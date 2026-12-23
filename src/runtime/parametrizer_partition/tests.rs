@@ -1,7 +1,7 @@
 use meticulous::ResultExt as _;
 use nervix_models::FieldName;
 
-use super::*;
+use super::{test_fixtures::test_table, *};
 use crate::runtime_schema::RuntimeValue;
 
 pub(super) fn tenant(name: &str) -> BranchKey {
@@ -304,41 +304,6 @@ fn a_delayed_older_report_does_not_change_lru_order() {
     owner.place(tenant("C"), at(3));
     assert!(!owner.registry.contains_key(&a));
     assert!(owner.registry.contains_key(&b));
-}
-
-#[test]
-fn a_released_key_is_not_drained_before_the_claimant_forgets_it() {
-    let mut owner = ParametrizerPartition::new(
-        subject(),
-        NonZeroUsize::new(2).expect("positive limit"),
-        std::time::Duration::from_millis(5),
-        Vec::new(),
-        BranchRegistry::new(),
-    );
-    let a = tenant("A");
-    let created = owner.place(a.clone(), at(1));
-    let incarnation = created.incarnation;
-    let (outcome, released) = owner.release(&a);
-    assert!(matches!(
-        outcome,
-        PartitionClaimOutcome::Released(ReleasedKey::Branch(_))
-    ));
-    let released = released.expect("the first release is published");
-    assert_eq!(released.changes[0].kind, BranchDecisionKind::Release);
-    assert!(
-        owner.release(&a).1.is_none(),
-        "retry must keep the same lifetime"
-    );
-    assert_eq!(owner.registry.incarnation_of(&a), Some(incarnation));
-    let removed = owner.forget(&a).expect("forget publishes removal");
-    assert_eq!(removed.changes[0].kind, BranchDecisionKind::Remove);
-    assert!(owner.forget(&a).is_none(), "forget is idempotent");
-    let after = followed_after([
-        &created.publication.expect("creation was published"),
-        &released,
-        &removed,
-    ]);
-    assert!(after.entry(&a).is_none());
 }
 
 /// A generator makes output without input, so it hears at once that its branch drains. Everything

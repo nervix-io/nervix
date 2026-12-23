@@ -212,15 +212,20 @@ fn work_of(report: BranchWorkReport) -> NodeWork {
 
 impl ParametrizerPartition {
     /// The living branches that took no input for their `TTL` at `now`, least recently active
-    /// first. The partition that a key moves to decides about the key's branch, so a branch of such
-    /// a key is not among them.
-    fn quiet_branches(&self, now: Timestamp) -> Vec<NamedBranch> {
-        let idle = self.registry.idle_keys(now, self.ttl, |key, _| {
+    /// first. A branch that a claim still depends on where it is is not among them. A key held
+    /// outside its partition that nothing claims leaves too, and a claimant that comes later finds
+    /// it gone and starts it afresh. Each call begins one scan of the owner's part in a change of
+    /// the partition count.
+    fn quiet_branches(&mut self, now: Timestamp) -> Vec<NamedBranch> {
+        let ttl = self.ttl;
+        let held_keys_stay = self
+            .transition
+            .as_mut()
+            .is_some_and(|transition| transition.begin_expiry_scan(now, ttl));
+        let idle = self.registry.idle_keys(now, ttl, |key, _| {
             !self.is_living(key)
-                || self
-                    .transition
-                    .as_ref()
-                    .is_some_and(|transition| transition.misplaces(&Some(key.clone())))
+                || self.owes_forget(key)
+                || (held_keys_stay && self.holds_outside_place(key))
         });
         idle.into_iter()
             .filter_map(|key| {
@@ -259,12 +264,19 @@ impl ParametrizerPartition {
     ) -> (Vec<AskedBranch>, Option<BranchTablePublication>) {
         let mut changes = Vec::new();
         let mut draining = Vec::new();
+        // A claimant can have taken a key over while the nodes answered. A record of another key that
+        // is held outside its place may wait behind that one.
+        let keys_are_leaving = self
+            .transition
+            .as_ref()
+            .is_some_and(OwnerTransition::gave_since_scan);
         for asked in quiet {
             let branch = &asked.branch;
             // The branch can have taken input, moved to another partition or been removed while the
             // nodes answered.
             if !self.holds(branch, BranchTableStanding::Living)
                 || !self.registry.is_idle(&branch.key, now, self.ttl)
+                || (keys_are_leaving && self.holds_outside_place(&branch.key))
             {
                 continue;
             }

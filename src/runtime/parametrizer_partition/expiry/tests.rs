@@ -1,8 +1,9 @@
 //! What the owner decides about idle and draining branches from the answers of two nodes.
 
-use std::slice;
+use std::{num::NonZeroU16, slice};
 
 use futures_util::FutureExt as _;
+use nervix_models::ResolvedParametrizerPartitions;
 
 use super::{
     super::tests::{clock_at, subject, tenant},
@@ -23,6 +24,27 @@ fn owner_of(limit: usize) -> ParametrizerPartition {
         Vec::new(),
         BranchRegistry::new(),
     )
+}
+
+impl ParametrizerPartition {
+    /// Run one whole expiry scan at `now`, whose nodes have nothing of any branch in motion. Returns
+    /// the removal it publishes.
+    pub(in crate::runtime::parametrizer_partition) fn expire(
+        &mut self,
+        now: Timestamp,
+    ) -> Option<BranchTablePublication> {
+        let asked = |branch: NamedBranch| AskedBranch {
+            branch,
+            answers: vec![FINISHED],
+        };
+        let quiet = self.quiet_branches(now).into_iter().map(asked).collect();
+        let (drained, _) = self.drain_idle_branches(now, quiet);
+        let rounds = drained.into_iter().map(|before| {
+            let now = asked(before.branch.clone());
+            (before, now)
+        });
+        self.settle_draining_branches(rounds).removal
+    }
 }
 
 fn named(owner: &ParametrizerPartition, key: &BranchKey) -> NamedBranch {
@@ -253,8 +275,25 @@ fn a_key_that_moved_while_the_nodes_answered_is_left_to_its_new_partition() {
     let (quiet, draining) = (named(&owner, &acme), named(&owner, &beta));
     let round = asked(&draining, [NodeWork::UNKNOWN; 2]);
     let (beta_drains, _) = owner.drain_idle_branches(second(6), vec![round]);
-    owner.release(&acme);
-    owner.release(&beta);
+    // The parametrizer's only partition becomes two others.
+    let two = ResolvedParametrizerPartitions::Direct(NonZeroU16::MIN.saturating_add(1));
+    let change = UnitPartitionTransition {
+        parametrizer: subject().parametrizer,
+        epoch: subject().epoch,
+        current: RelayPartitioning::of_partitions(two),
+        previous: RelayPartitioning::Whole,
+        unit: Unit::SINGLE,
+    };
+    owner.transition = Some(OwnerTransition::begin(
+        &Runtime::default(),
+        &subject(),
+        change,
+        &owner.registry,
+    ));
+    for key in [&acme, &beta] {
+        let (released, _) = owner.release(key);
+        assert!(matches!(released, PartitionClaimOutcome::Released(_)));
+    }
 
     let round = asked(&quiet, [NodeWork::UNKNOWN; 2]);
     let (acme_drains, drain) = owner.drain_idle_branches(second(6), vec![round]);
@@ -263,20 +302,6 @@ fn a_key_that_moved_while_the_nodes_answered_is_left_to_its_new_partition() {
     let settled = owner.settle_draining_branches(beta_drains.into_iter().zip([round]));
     assert!(settled.removal.is_none() && settled.moving.is_empty() && !settled.unheard);
     assert_eq!(owner.registry.len(), 2);
-}
-
-#[test]
-fn a_released_branch_is_left_to_the_partition_that_claims_it() {
-    let mut owner = owner_of(4);
-    let acme = tenant("acme");
-    owner.place(acme.clone(), second(1));
-    assert_eq!(
-        owner.quiet_branches(second(20)),
-        [named(&owner, &acme)],
-        "its TTL has passed long ago"
-    );
-    owner.release(&acme);
-    assert_eq!(owner.quiet_branches(second(20)), []);
 }
 
 #[test]

@@ -182,8 +182,11 @@ partition's share in the same revision. While keys move to the partitions of a n
 partition applies the share of the count that schedules it: a partition of the new count its share
 under the new count, and a partition kept only for the keys the previous count placed there its
 share under the previous count. A key that still lies outside its partition counts toward the
-partition that holds it until it moves. A partition that neither count schedules holds only keys
-waiting to move or expire; it takes no new key, so no share applies to it.
+partition that holds it until it moves. A key that a partition took over stays there until its former
+partition has let it go, even as the least recently used one. Until then a full partition can hold a
+few branches more than its share, and its next new key or maintenance pass brings it back. A partition
+that neither count schedules holds only keys waiting to move or expire; it takes no new key, so no
+share applies to it.
 
 ### Changing the partition count
 
@@ -211,7 +214,7 @@ state, its inferencer's declared state and its materialized row. A direct materi
 claims every row the partitions of the previous count hold for it as soon as it starts, since a row
 is read far more often than it is written. A record that a `REQUIRED WAIT` dependency held in the old partition
 when the key moved is refused, and its source sends it again to the key's new partition. A key that
-never reappears expires by the branch's TTL in the partition that held it. A materialized read of a
+never reappears expires by the branch's TTL, and everything a partition holds for it leaves with it. A materialized read of a
 key that may still lie in its old partition reads the old partition when the new one has no row, so
 `REQUIRED SKIP` and defaults apply only to a row that exists in neither.
 
@@ -300,10 +303,12 @@ described in [Metrics And Observability](metrics-and-observability.md). A backup
 restores every key into the partition the restored count places it in, and the restored parametrizer
 begins its first partition epoch with no keys pending.
 
-A parametrizer none of whose entities keeps state per key, no deduplicator, window or WASM processor, no
-inferencer that declares state and no materialized relay, has nothing to move: its new count applies at once and its epoch has no
-transition. [Data-Plane Concurrency](data-plane-concurrency.md#partition-transitions-and-key-claims)
-owns the claim protocol and its bounds.
+The parametrizer's own partitions hold the lifetime of every branch, which moves with its key, so
+every count change begins a transition. When none of its entities keeps state per key, no
+deduplicator, window or WASM processor, no inferencer that declares state and no materialized relay,
+only the lines of the parametrizer's partitions show keys to move.
+[Data-Plane Concurrency](data-plane-concurrency.md#partition-transitions-and-key-claims) owns the
+claim protocol and its bounds.
 
 ## Altering Relays
 
@@ -529,7 +534,8 @@ parametrizer partition that runs on the physical clock. A branch is never releas
 clock. The first scan after that boundary drains it, and removes it in the same pass when nothing of
 it is in motion. The scan interval is therefore release latency added on top of the TTL, never early
 expiry, and accelerating `TIME RATE` shortens the TTL in real time without changing the scan
-interval.
+interval. While a change of the partition count runs, a branch that has to move to another partition
+can stay longer, as [Repartitioning](partitioned-branches.md#repartitioning) describes.
 
 ## Materialized State
 

@@ -30,7 +30,6 @@ use super::{
     claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd},
     entity_drop,
     materialized_read::MaterializedStateWait,
-    parametrizer_partition::FollowedBranch,
     processor_branch_events::{BranchCommands, beside_commands},
     processor_partition_moves::{
         ClaimProgress, ClaimProgressOutcome, HolderKeyRequest, HolderStepStart,
@@ -703,21 +702,33 @@ async fn incarnation_of_input(
     }
     loop {
         nervix_primitives::task::consume_budget().await;
+        if let Ok(Some(incarnation)) =
+            runtime_handle.followed_branch_incarnation(domain, parametrizer, key)
+        {
+            return Some(incarnation);
+        }
         match runtime_handle
-            .follow_branch(domain, parametrizer, key)
+            .refresh_branch_partition_view(domain, parametrizer, key)
             .await
         {
-            FollowedBranch::Held(incarnation) => return Some(incarnation),
-            FollowedBranch::Removed => return None,
-            FollowedBranch::Unknown => {
-                nervix_primitives::declare_timer!(
-                    retry,
-                    "Retry the branch table refresh after an owner or transport failure",
-                    setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(runtime_handle.branch_follow_retry_interval())
-                )
-                .await;
+            Ok(()) => {
+                if let Ok(decision) =
+                    runtime_handle.followed_branch_incarnation(domain, parametrizer, key)
+                {
+                    return decision;
+                }
             }
+            Err(error) => runtime_handle.events().report_error(format!(
+                "processor branch table refresh in domain '{}' will retry: {error:#}",
+                domain.as_str(),
+            )),
         }
+        nervix_primitives::declare_timer!(
+            retry,
+            "Retry the branch table refresh after an owner or transport failure",
+            setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(runtime_handle.branch_follow_retry_interval())
+        )
+        .await;
     }
 }
 
