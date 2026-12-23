@@ -485,6 +485,10 @@ impl Runtime {
 }
 
 #[cfg(test)]
+#[path = "in_process_owner.rs"]
+pub(super) mod in_process_owner;
+
+#[cfg(test)]
 #[path = "replica_catch_up_tests.rs"]
 mod tests;
 

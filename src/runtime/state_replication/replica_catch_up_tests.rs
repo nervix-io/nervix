@@ -16,13 +16,12 @@ use nervix_models::{
     CheckpointLineage, CheckpointRevision, DomainNodeRef, ModelKind, ModelName, SchemaFingerprint,
     Timestamp, WasmStateGenerations,
 };
-use nervix_primitives::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-    blocking::Mutex,
-};
+use nervix_primitives::sync::Arc;
 
-use super::*;
+use super::{
+    in_process_owner::{InProcessOwner, OwnerRequest},
+    *,
+};
 
 const DEDUPLICATOR: &str = "dedup_orders";
 
@@ -35,117 +34,12 @@ fn rev(lsm: u64) -> CheckpointRevision {
     CheckpointRevision::new(CheckpointLineage::new(0), lsm)
 }
 
-/// A request a replica round sent its owner.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum OwnerRequest {
-    /// The entity's branch lifecycle, when newer than the revision the replica holds.
-    Lifecycle { after_lsm: Option<u64> },
-    /// One page of the owner's catalog of the entity's branch checkpoints.
-    Listing,
-    /// The checkpoint of one branch, when newer than the revision the replica holds.
-    Checkpoint {
-        branch: Option<BranchKey>,
-        after_lsm: Option<u64>,
-    },
-}
-
-/// An owner runtime a replica reaches in the same process, recording every request it answers.
-struct InProcessOwner {
-    runtime: Runtime,
-    /// The replica whose store the owner's checkpoints are received into.
-    replica: Runtime,
-    node: ClusterNodeName,
-    requests: Mutex<Vec<OwnerRequest>>,
-    /// Whether every catalog read fails, as one does when the owner does not answer in time.
-    listing_fails: AtomicBool,
-}
-
-impl InProcessOwner {
-    fn record(&self, request: OwnerRequest) {
-        self.requests.lock().push(request);
-    }
-}
-
-impl StateOwner for InProcessOwner {
-    fn node(&self) -> &ClusterNodeName {
-        &self.node
-    }
-
-    async fn checkpoint_after(
-        &self,
-        placement: &RuntimeStatePlacement,
-        after: Option<CheckpointRevision>,
-    ) -> error_stack::Result<Option<ReceivedCopy>, StateReplicationError> {
-        let after_lsm = after.map(|revision| revision.lsm);
-        self.record(OwnerRequest::Checkpoint {
-            branch: placement.branch_key.clone(),
-            after_lsm,
-        });
-        let Some(source) = self
-            .runtime
-            .capture_state_checkpoint(placement, after_lsm)
-            .await?
-        else {
-            return Ok(None);
-        };
-        self.replica
-            .receive_in_process(&self.runtime, placement, source)
-            .await
-            .map(Some)
-    }
-
-    async fn lifecycle_after(
-        &self,
-        placement: &RuntimeStatePlacement,
-        after: Option<CheckpointRevision>,
-    ) -> error_stack::Result<
-        Option<(PersistedRuntimeStateEntry, nervix_execution::Reservation)>,
-        StateReplicationError,
-    > {
-        let after_lsm = after.map(|revision| revision.lsm);
-        self.record(OwnerRequest::Lifecycle { after_lsm });
-        let Some(source) = self
-            .runtime
-            .capture_state_checkpoint(placement, after_lsm)
-            .await?
-        else {
-            return Ok(None);
-        };
-        self.runtime
-            .read_in_process(source)
-            .await
-            .change_context(StateReplicationError::Capture {
-                placement: placement.clone(),
-            })
-            .map(Some)
-    }
-
-    async fn checkpoint_listing(
-        &self,
-        lifecycle: &RuntimeStatePlacement,
-        after: Option<BranchCheckpointCursor>,
-    ) -> error_stack::Result<OwnerCheckpointListing, StateReplicationError> {
-        self.record(OwnerRequest::Listing);
-        if self.listing_fails.load(Ordering::Relaxed) {
-            return Err(Report::new(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "the checkpoint catalog request timed out",
-            ))
-            .change_context(StateReplicationError::Request {
-                target: self.node.clone(),
-                placement: lifecycle.clone(),
-            }));
-        }
-        Ok(self.runtime.branch_checkpoint_listing(lifecycle, after))
-    }
-}
-
 #[nervix_primitives::test]
 async fn runtime_report_chain_replica_catalog_failure() {
     use crate::runtime::report_observer::ReportLogObserver;
 
     let mut replica = CaughtUpReplica::new(1);
-    replica.owner.listing_fails.store(true, Ordering::Relaxed);
+    replica.owner.fail_listings();
     let mut logs = ReportLogObserver::new();
     let requests = logs.observe(replica.round()).await;
     assert!(requests.contains(&OwnerRequest::Listing));
@@ -154,7 +48,8 @@ async fn runtime_report_chain_replica_catalog_failure() {
         record.fields["error"],
         format!(
             "failed to request {} from node '{}': the checkpoint catalog request timed out",
-            replica.branch_lru, replica.owner.node
+            replica.branch_lru,
+            replica.owner.node()
         )
     );
 }
@@ -220,13 +115,11 @@ impl<State> CaughtUpReplica<State> {
             .install_replica_branch_lru_snapshot(&branch_lru, &lifecycle, named_branches)
             .expect("the branch lifecycle installs");
         Self {
-            owner: InProcessOwner {
-                replica: replica.clone(),
-                runtime: owner,
-                node: ClusterNodeName::parse("node-1").expect("valid node name"),
-                requests: Mutex::new(Vec::new()),
-                listing_fails: AtomicBool::new(false),
-            },
+            owner: InProcessOwner::new(
+                owner,
+                replica.clone(),
+                ClusterNodeName::parse("node-1").expect("valid node name"),
+            ),
             replica,
             branch_lru,
             branch_states,
@@ -274,7 +167,7 @@ impl<State> CaughtUpReplica<State> {
                 round,
             )
             .await;
-        std::mem::take(&mut *self.owner.requests.lock())
+        self.owner.take_requests()
     }
 
     /// Leave with the replica's lifecycle the owner's offer of the entity's changes as the owner
@@ -586,7 +479,7 @@ async fn an_announced_branch_is_fetched_while_the_catalog_cannot_be_read() {
     let mut replica = CaughtUpReplica::new(4);
     replica.round().await;
     let revised = replica.revise(1);
-    replica.owner.listing_fails.store(true, Ordering::Relaxed);
+    replica.owner.fail_listings();
 
     replica.lifecycle.announce_branch(
         replica.branches[1].clone(),
