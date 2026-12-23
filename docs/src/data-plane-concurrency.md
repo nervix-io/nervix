@@ -3,12 +3,14 @@
 Committed node capabilities are control-plane configuration. A retained outbound peer pool owns
 their coherent receive-bound publication; changing it replaces neither slots nor stream-release
 waiters. Relay sends read that retained publication after their existing target selection.
-`RelaySliceCursor` owns contiguous unadmitted ranges and decides which part of a batch goes next: it
-judges a part against the bounds its receiver named, and halves one with more rows than either node
-describes at once. Only confirmed admission advances its prefix,
-and the remote ACK owner admits the same registration range. Refusal and cancellation never
-reassign an admitted prefix. The publication/cursor Shuttle check explores a lowering publication
-racing stale sizing and admission; it observes owner operations, not ArcSwap internals or networks.
+`RelaySliceCursor` in `nervix-relay-slicing` owns contiguous unadmitted ranges and decides which part
+of a batch goes next: it judges a part against the bounds its receiver named, and halves one with more
+rows than either node describes at once. Only confirmed admission advances its prefix, and the remote
+ACK owner admits the same registration range. Refusal and cancellation never reassign an admitted
+prefix. The cursor is a synchronous decision over full-width row counts and sizes, and the Kani proofs
+`relay-part-fit`, `relay-part-cut`, `relay-part-admission` and `relay-part-bounds` prove it. The
+publication/cursor Shuttle check explores a lowering publication racing stale sizing and admission;
+it observes owner operations, not ArcSwap internals or networks.
 The real-transport tests and public native-client rolling scenarios cover the wire and row shares.
 
 *Plexus, the Nervix graph definition language.*

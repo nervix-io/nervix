@@ -111,5 +111,7 @@ impl RelaySliceCursor {
     }
 }
 
+#[cfg(kani)]
+mod kani_proofs;
 #[cfg(test)]
 mod properties;

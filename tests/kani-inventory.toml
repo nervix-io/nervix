@@ -521,3 +521,51 @@ solver = "cadical"
 source = "crates/revision-installation/src/installation/kani_proofs.rs"
 timeout_seconds = 45
 witnesses = 4
+
+[[proof]]
+assumptions = "the batch has rows left: fewer rows are admitted than it has, and the selected part has at least one row and at most all that are left, the only positions a new batch with rows and every step of these four proofs leave while rows are left"
+bound = "every usize batch length, admitted prefix and part with rows left, with every pair of NonZeroU64 bounds a receiver named or with none, and every u64 size judged as decoded bytes or as body bytes"
+harness = "kani_proofs::a_part_is_cut_exactly_when_it_is_above_its_own_bound"
+id = "relay-part-fit"
+invariant = "a part travels as it is unless its size is above the receiver's own bound for that size; a part above it is cut to a shorter one of at least one row that starts at the same row, and a single row above it is reported as too large"
+package = "nervix-relay-slicing"
+solver = "cadical"
+source = "crates/relay-slicing/src/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 6
+
+[[proof]]
+assumptions = "the batch has rows left: fewer rows are admitted than it has, and the selected part has at least one row and at most all that are left, the only positions a new batch with rows and every step of these four proofs leave while rows are left"
+bound = "every usize batch length, admitted prefix and part with rows left"
+harness = "kani_proofs::a_refused_part_is_halved_down_to_one_row"
+id = "relay-part-cut"
+invariant = "a part of several rows keeps exactly its first half, which has at least one row and starts at the same row, and a single row stays selected and is reported as the smallest part"
+package = "nervix-relay-slicing"
+solver = "cadical"
+source = "crates/relay-slicing/src/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 4
+
+[[proof]]
+assumptions = "the batch has rows left: fewer rows are admitted than it has, and the selected part has at least one row and at most all that are left, the only positions a new batch with rows and every step of these four proofs leave while rows are left"
+bound = "every usize length of a new batch, and every usize batch length, admitted prefix and part with rows left"
+harness = "kani_proofs::an_admitted_part_is_followed_by_the_rows_behind_it"
+id = "relay-part-admission"
+invariant = "a new batch is selected whole from its first row; after an admission the next part starts at the first row behind the admitted one and has as many rows as it or all that are left, and the batch ends exactly when no row is left"
+package = "nervix-relay-slicing"
+solver = "cadical"
+source = "crates/relay-slicing/src/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 5
+
+[[proof]]
+assumptions = "the batch has rows left: fewer rows are admitted than it has, and the selected part has at least one row and at most all that are left, the only positions a new batch with rows and every step of these four proofs leave while rows are left"
+bound = "every usize batch length, admitted prefix and part with rows left, every pair of NonZeroU64 bounds named before or none, every pair named by the refusal, and every u64 size"
+harness = "kani_proofs::a_refusal_only_tightens_the_bounds_of_a_batch"
+id = "relay-part-bounds"
+invariant = "after a refusal a size is within the batch's bounds exactly when it is within the bounds of that refusal and of every one before it, for the body and the decoded size apart, and the selected part is unchanged"
+package = "nervix-relay-slicing"
+solver = "cadical"
+source = "crates/relay-slicing/src/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 3
