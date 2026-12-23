@@ -283,6 +283,21 @@ expect_status 'sources sharing an event ID cannot be judged' 2 "${strict}" \
     --source "acked=${tmp_dir}/accepted-acked.ndjson" --source "unacked=${tmp_dir}/accepted-shared.ndjson"
 expect_status 'an empty accepted ledger cannot be judged' 2 "${strict}" \
     --output "${tmp_dir}/output-exact.ndjson" --result "${tmp_dir}/strict.json" --source "acked=${tmp_dir}/none.ndjson"
+# The sources are read at the same time, and the verdict still names the one that cannot be judged.
+{ cat "${tmp_dir}/accepted-unacked.ndjson"; printf '{"sequence": 4}\n'; } >"${tmp_dir}/accepted-nameless.ndjson"
+expect_status 'an accepted record without an event ID cannot be judged' 2 "${strict}" \
+    --output "${tmp_dir}/output-exact.ndjson" --result "${tmp_dir}/strict.json" \
+    --source "acked=${tmp_dir}/accepted-acked.ndjson" --source "unacked=${tmp_dir}/accepted-nameless.ndjson"
+jq -e '.verdict == "invalid" and .message == "the accepted ledger of unacked holds a record without an event_id"' \
+    "${tmp_dir}/strict.json" >/dev/null || fail 'the verdict does not name the source it cannot judge'
+# The event IDs of a whole lost burst are longer than one argument of a command may be.
+jq -nc 'range(12000) | {event_id: "run-burst-\(.)", branch_name: "alpha", sequence: ., content: "r"}' \
+    >"${tmp_dir}/accepted-burst.ndjson"
+expect_status 'a whole lost burst fails' 1 strict_verdict "${tmp_dir}/output-exact.ndjson" \
+    --source "burst=${tmp_dir}/accepted-burst.ndjson"
+jq -e '.symptoms == [{name: "missing-records", sources: [{source: "burst", count: 12000}]}]
+       and (.sources.burst.missing_ids | length) == 12000 and .sources.acked.verdict == "pass"' \
+    "${tmp_dir}/strict.json" >/dev/null || fail 'the records of a lost burst are not all named as missing'
 
 # --- The message-error counters ------------------------------------------------------------------
 
