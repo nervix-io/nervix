@@ -1866,7 +1866,9 @@ their own commit and start-coordination owner: their writer captures offsets dir
 the existing initialization guard for its final write. They do not pass through a branch
 publication request or acquire a synthetic branch lifetime. A new periodically snapshotted branch
 kind specializes the shared carrier with its codec and restore logic and joins the existing typed
-composition and state routes.
+composition and state routes. The state of a branch that begins is placed in the [owner
+history](#checkpoint-replication) of the node's own run of the unit, never in the committed
+owner's.
 
 ### Window and WASM state
 
