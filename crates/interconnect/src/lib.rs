@@ -35,6 +35,7 @@ use rkyv::{Archive, Deserialize, Serialize};
 use strum::IntoStaticStr;
 use thiserror::Error;
 
+mod application_progress;
 mod authentication;
 mod branch_ownership;
 pub use branch_ownership::{
@@ -80,6 +81,11 @@ mod simulation_utc;
 mod wasm_state;
 mod wire;
 
+pub use application_progress::{
+    ApplicationCompletionPeersRequest, ApplicationCompletionPeersResponse, ApplicationProgress,
+    ApplicationProgressPhase, ApplicationProgressReceipt, ApplicationProgressReport,
+    ApplicationRevisionRequest, HttpsListenerInstallation, RuntimeApplicationFailure,
+};
 pub use authentication::TransportClock;
 pub use client_endpoints::{
     ClientEndpoint, ClientEndpointEntity, ClientEndpointsAwaitedRequest,
@@ -127,13 +133,10 @@ pub use pool::PoolClass;
 #[doc(hidden)]
 pub use request::RkyvMessage;
 pub use request::{
-    ApplicationCompletionPeersRequest, ApplicationCompletionPeersResponse, ApplicationHealthProbe,
-    ApplicationProgress, ApplicationProgressPhase, ApplicationProgressReceipt,
-    ApplicationProgressReport, ApplicationRevisionRequest, DomainClockAttachReceipt,
-    DomainClockAttachRequest, HandlerRegistrationError, HttpsListenerInstallation,
-    InterconnectDuplexRequest, InterconnectRequest, InterconnectStreamRequest,
-    RemoteRequestFailure, RequestContext, RequestError, RequestFitError, RequestSubquota,
-    RuntimeApplicationFailure, StreamHandlerError, StreamingResponse,
+    ApplicationHealthProbe, DomainClockAttachReceipt, DomainClockAttachRequest,
+    HandlerRegistrationError, InterconnectDuplexRequest, InterconnectRequest,
+    InterconnectStreamRequest, RemoteRequestFailure, RequestContext, RequestError, RequestFitError,
+    RequestSubquota, StreamHandlerError, StreamingResponse,
 };
 use request::{RequestEnvelope, RequestState, ResponseEnvelope};
 pub use retry::{LinkState, PeerRetry, PeerRunChanges, RetryEnd, Undelivered};

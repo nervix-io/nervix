@@ -21,10 +21,11 @@ use nervix_arbitrary::{Arbitrary, Domain};
 use nervix_execution::Executor;
 use nervix_models::ClusterNodeName;
 
-use super::{
+use super::{InterconnectRequest, RkyvMessage};
+use crate::{
     ApplicationCompletionPeersRequest, ApplicationCompletionPeersResponse, ApplicationProgress,
     ApplicationProgressReceipt, ApplicationProgressReport, ApplicationRevisionRequest,
-    HttpsListenerInstallation, InterconnectRequest, RkyvMessage, RuntimeApplicationFailure,
+    HttpsListenerInstallation, RuntimeApplicationFailure,
 };
 
 /// The current progress messages one generated input describes.
