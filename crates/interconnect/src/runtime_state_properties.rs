@@ -23,15 +23,15 @@ use nervix_models::{
 use super::*;
 use crate::{
     CaptureOwnershipHandoffStateRequest, ConfirmOwnershipHandoffStateRequest,
-    DescribeIngestorRequest, DomainDrainStatusEnvelope, DrainExchange, DrainProgress,
-    DrainQuestion, DrainStatus, DrainUpdate, DrainWatch, DuplexCodec,
+    DescribeIngestorRequest, DomainDrainStatusEnvelope, DomainRestEnvelope, DrainExchange,
+    DrainProgress, DrainQuestion, DrainStatus, DrainUpdate, DrainWatch, DuplexCodec,
     EmitterPublishingDrainStateEnvelope, EmitterPublishingDrainStatusEnvelope, EntityDrainRequest,
     EntityDrainStatusEnvelope, EntityDrainStep, EntityGatePurpose, EntityGateReleaseRequest,
     EntityGateRequest, OwnershipHandoffFailure, OwnershipHandoffResponse,
     PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PausedDomainDrainRequest,
-    PrepareOwnershipHandoffStateRequest, PublicationRehearsalRequest, PublicationRehearsalStep,
-    RecordDeliveryRequest, RehearsedParkedRecords, RehearsedShare, RemoteOperationSubject,
-    TransportError, UnitPartitionHoldings,
+    PausedDrainStep, PrepareOwnershipHandoffStateRequest, PublicationRehearsalRequest,
+    PublicationRehearsalStep, RecordDeliveryRequest, RehearsedParkedRecords, RehearsedShare,
+    RemoteOperationSubject, TransportError, UnitPartitionHoldings,
     backup::{BackupCutDrainRequest, BackupCutDrainStep, BackupDrainStatus},
     domain_stop::{
         StopDrainRequest, StopDrainStatus, StopDrainStep, StopReportAnswer, StopReportRequest,
@@ -1232,15 +1232,21 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                     _ => EntityDrainStep::Settle,
                 },
             });
-            let mut ending_orderings = Vec::new();
+            let mut ending_processors = Vec::new();
             for _ in 0..messages.arbitrary.entropy().count(3) {
-                ending_orderings.push(messages.arbitrary.rule_name());
+                let processor: ModelName = messages.arbitrary.rule_name();
+                ending_processors.push(NodeRef::new(messages.arbitrary.model_kind(), processor));
             }
             let paused = DrainWatch::PausedDomain(PausedDomainDrainRequest {
                 coordination: coordination.clone(),
                 domain: domain.clone(),
                 revision: messages.number(),
-                ending_orderings,
+                step: if messages.arbitrary.entropy().flag() {
+                    PausedDrainStep::Rest
+                } else {
+                    PausedDrainStep::Release
+                },
+                ending_processors,
             });
             let step = match messages.arbitrary.entropy().byte() % 3 {
                 0 => BackupCutDrainStep::Quiet,
@@ -1404,6 +1410,15 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                 outstanding_acks: messages.number(),
                 buffered_emitter_messages: messages.number(),
                 emitter_publishing: pending.emitter_publishing.clone(),
+                rest: if messages.arbitrary.entropy().flag() {
+                    Some(DomainRestEnvelope {
+                        graph_work: messages.number(),
+                        unparked_acks: messages.number(),
+                        relay_admissions: messages.number(),
+                    })
+                } else {
+                    None
+                },
             };
             let cut_status = BackupDrainStatus {
                 admitting_ingestors: messages.number(),

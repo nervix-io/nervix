@@ -484,11 +484,11 @@ fn selecting_unit(branch: ProcessorBranchTask, restore_pending: bool) -> Schedul
             SelectedStateBranches::answer(response, &instances, selection, restore_pending);
         }
     });
-    let (held_rows, _unit) = watch::channel(HeldRowOrdering::Continues);
+    let (course, _unit) = watch::channel(UnitCourse::RunsOn);
     ScheduledNodeTask {
         commands,
         reads,
-        held_rows,
+        course,
         task,
     }
 }

@@ -34,7 +34,8 @@ use crate::{
             CheckpointsWithoutLiveState, DeferredCommand, DeferredCommands, EventBoundary,
             EventEnd, run_beside_commands,
         },
-        processor_branch_task::{HeldRowOrdering, ProcessorBranchStopMode},
+        processor_branch_task::ProcessorBranchStopMode,
+        unit_course::UnitCourse,
     },
     runtime_ack::AckSet,
     runtime_schema::{RuntimeValue, test_runtime_row},
@@ -190,15 +191,14 @@ fn release_held(buffer: &mut ReordererOutputBuffer, released: &mut Vec<RelayReco
 /// buffer; it runs each batch through the production driver beside its commands, answering an
 /// inspection from the copy it took as the batch began and keeping every stop but a drop for the
 /// batch's end, and tells `taken`, when given, that it holds the batch; and it ends on a stop or a
-/// drop. It follows the unit's `held_rows` as the production one does: when the key ends it
-/// releases every row it holds in that key's order, and every batch that reaches it afterwards
-/// with that batch; a stop's finalizing flush reads the unit's `held_rows` again and releases what
-/// is left.
+/// drop. It follows the unit's `course` as the production one does: when the unit ends for good it
+/// releases every row it holds in its key's order, and every batch that reaches it afterwards with
+/// that batch; a stop's finalizing flush reads the unit's `course` again and releases what is left.
 async fn branch_task(
     mut commands: mpsc::Receiver<ProcessorBranchCommand>,
     mut input: mpsc::Receiver<(RelayRecordBatch, Arc<super::super::ReordererOrdering>)>,
     mut capacity: Capacity,
-    mut held_rows: watch::Receiver<HeldRowOrdering>,
+    mut course: watch::Receiver<UnitCourse>,
     taken: Option<mpsc::Sender<()>>,
     ended: StdArc<AtomicBool>,
 ) -> ModelBranchEnd {
@@ -207,8 +207,8 @@ async fn branch_task(
     let mut events = HandledEvents::default();
     let mut deferred = DeferredCommands::new();
     let mut receiving = true;
-    let mut ordering = HeldRowOrdering::observe(&mut held_rows);
-    let mut watching_ordering = true;
+    let mut on_course = UnitCourse::observe(&mut course);
+    let mut watching_course = true;
     let checkpoints = CheckpointsWithoutLiveState::of(ModelKind::Reorderer);
     let end = loop {
         nervix_primitives::task::consume_budget().await;
@@ -231,13 +231,13 @@ async fn branch_task(
                     panic!("the model never asks its branch for a checkpoint between batches");
                 }
             },
-            changed = held_rows.changed(), if watching_ordering => {
+            changed = course.changed(), if watching_course => {
                 if changed.is_err() {
-                    watching_ordering = false;
+                    watching_course = false;
                     continue;
                 }
-                ordering = HeldRowOrdering::observe(&mut held_rows);
-                if ordering == HeldRowOrdering::Ends {
+                on_course = UnitCourse::observe(&mut course);
+                if on_course == UnitCourse::Ends {
                     release_held(&mut buffer, &mut released);
                 }
             }
@@ -263,7 +263,7 @@ async fn branch_task(
                             .means_peer_left("model drop requester");
                         break BranchEnd::Dropped;
                     }
-                    if ordering == HeldRowOrdering::Ends {
+                    if on_course == UnitCourse::Ends {
                         release_held(&mut buffer, &mut released);
                     }
                     if let Some(taken) = &taken {
@@ -277,7 +277,7 @@ async fn branch_task(
         }
     };
     ended.store(true, Ordering::Relaxed);
-    if end == BranchEnd::Stopped && HeldRowOrdering::current(&held_rows) == HeldRowOrdering::Ends {
+    if end == BranchEnd::Stopped && UnitCourse::current(&course) == UnitCourse::Ends {
         release_held(&mut buffer, &mut released);
     }
     ModelBranchEnd {
@@ -325,7 +325,7 @@ struct ModelBranch {
     commands: mpsc::Sender<ProcessorBranchCommand>,
     batches: mpsc::Sender<(RelayRecordBatch, Arc<super::super::ReordererOrdering>)>,
     /// The unit's side of the signal its branches read at their finalizing flush.
-    held_rows: watch::Sender<HeldRowOrdering>,
+    course: watch::Sender<UnitCourse>,
     branch: nervix_primitives::task::JoinHandle<ModelBranchEnd>,
     ended: StdArc<AtomicBool>,
 }
@@ -347,13 +347,13 @@ impl ModelBranch {
             continued_copy: None,
         });
         let (batches, batch_requests) = mpsc::channel(1);
-        let (held_rows, held_rows_receiver) = watch::channel(HeldRowOrdering::Continues);
+        let (course, unit_course) = watch::channel(UnitCourse::RunsOn);
         let ended = StdArc::new(AtomicBool::new(false));
         let branch = nervix_primitives::task::spawn(branch_task(
             command_requests,
             batch_requests,
             capacity,
-            held_rows_receiver,
+            unit_course,
             taken,
             ended.clone(),
         ));
@@ -361,7 +361,7 @@ impl ModelBranch {
             task,
             commands,
             batches,
-            held_rows,
+            course,
             branch,
             ended,
         }
@@ -378,7 +378,7 @@ fn inspections_racing_batches_and_the_end() {
             task,
             commands,
             batches,
-            held_rows: _unit,
+            course: _unit,
             branch,
             ended,
         } = model;
@@ -648,9 +648,9 @@ enum KeyEnds {
     BeforeRows,
 }
 
-/// A change that replaces a reorderer's key ends the key for the unit, as
-/// `ScheduledNodeTask::end_held_row_ordering` does, while inspections race the batches, the end and
-/// the handoff. Every row leaves once, under the key that admitted it: the rows the branch held
+/// A change that replaces a reorderer's key puts the unit on the course of one that ends, as
+/// `ScheduledNodeTask::put_on_course` does, while inspections race the batches, the end and the
+/// handoff. Every row leaves once, under the key that admitted it: the rows the branch held
 /// when the key ended leave together, in that key's order, whether the branch sees the end before
 /// the handoff or only at its finalizing flush, and a row that arrives after the end leaves with
 /// its own batch. Every inspection answers the whole batches the branch holds in arrival order,
@@ -665,12 +665,12 @@ fn a_branch_releases_its_held_rows_once_when_its_key_ends(key_ends: KeyEnds) {
             task,
             commands,
             batches,
-            held_rows,
+            course,
             branch,
             ended,
         } = model;
         if key_ends == KeyEnds::BeforeRows {
-            HeldRowOrdering::end(&held_rows);
+            UnitCourse::Ends.publish(&course);
         }
         // The source hands every batch over and waits until the branch holds it, as the gate a
         // change closes waits for what is already in motion.
@@ -688,7 +688,7 @@ fn a_branch_releases_its_held_rows_once_when_its_key_ends(key_ends: KeyEnds) {
         let inspector = {
             let task = task.clone();
             let ended = ended.clone();
-            let key = held_rows.subscribe();
+            let unit = course.subscribe();
             nervix_primitives::task::spawn(async move {
                 for _ in 0..INSPECTIONS {
                     let ended_before = ended.load(Ordering::Relaxed);
@@ -698,7 +698,7 @@ fn a_branch_releases_its_held_rows_once_when_its_key_ends(key_ends: KeyEnds) {
                                 !ended_before,
                                 "a branch task that ended before the request answered it"
                             );
-                            let key_ended = HeldRowOrdering::current(&key) == HeldRowOrdering::Ends;
+                            let key_ended = UnitCourse::current(&unit) == UnitCourse::Ends;
                             assert_copy_under_key(copy, key_ends, key_ended);
                         }
                         Err(error) => assert!(
@@ -711,7 +711,7 @@ fn a_branch_releases_its_held_rows_once_when_its_key_ends(key_ends: KeyEnds) {
         };
         source.await.assured(MODEL_TASK_JOINS);
         if key_ends == KeyEnds::BeforeHandoff {
-            HeldRowOrdering::end(&held_rows);
+            UnitCourse::Ends.publish(&course);
         }
         commands
             .send(ProcessorBranchCommand::Stop(

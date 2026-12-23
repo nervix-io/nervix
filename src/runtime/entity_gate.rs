@@ -509,6 +509,8 @@ pub(crate) struct DomainDrainStatus {
     pub(crate) outstanding_acks: usize,
     pub(crate) buffered_emitter_messages: usize,
     pub(crate) emitter_publishing: Vec<EmitterPublishingDrainStatus>,
+    /// What else the node reads while the domain's units rest; none before they do.
+    pub(crate) rest: Option<DomainRestStatus>,
 }
 
 impl DomainDrainStatus {
@@ -2676,6 +2678,7 @@ impl Runtime {
             outstanding_acks: self.domain_outstanding_work(domain),
             buffered_emitter_messages,
             emitter_publishing,
+            rest: None,
         }
     }
 }

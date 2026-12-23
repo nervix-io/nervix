@@ -19,7 +19,8 @@
 //! A question about a whole domain either stands or settles. A standing question announces each
 //! new reading until its coordinator withdraws it, because only the coordinator sees every node's
 //! readings, and a node whose part drained still releases the work another node's flush sends it
-//! later. A settling question answers with the first reading that settles it.
+//! later. A settling question answers with the first reading that settles it. Which results a paused
+//! domain's units leave alone while it drains, [`super::domain_rest`] decides.
 //!
 //! Two questions name graph nodes instead. One asks them to deliver the rows they hold, for a hold
 //! elsewhere that waits until an ingestor's records are finished. It stands too, and announces
@@ -41,6 +42,7 @@
 use std::{collections::BTreeSet, convert::Infallible};
 
 use futures_util::stream::FuturesUnordered;
+use nervix_interconnect::PausedDrainStep;
 use nervix_primitives::sync::futures::Notified;
 
 use super::{
@@ -74,6 +76,9 @@ pub(in crate::runtime) enum DomainAcknowledgements {
     /// Every root apart from those whose pending shares wait on `REQUIRED WAIT`, as a backup cut
     /// does, like a planned handoff.
     ExceptParked,
+    /// Every root, and again every root apart from the parked ones, as a paused domain's drain does
+    /// while the domain's units rest: it tells a record on its way from one that waits for a state.
+    EveryAndUnparked,
     /// Only the roots that resolved and whose acknowledgement is still on its way to its source,
     /// as a stop's view and a node's save do. The work an unresolved root waits for shows with
     /// whatever holds it, in motion or held.
@@ -81,12 +86,17 @@ pub(in crate::runtime) enum DomainAcknowledgements {
 }
 
 impl DomainAcknowledgements {
-    /// The count of `roots` that announces when one of these acknowledgements ends.
-    fn count_of(self, roots: &AckRootTracker) -> &DrainCount {
+    /// Adds a registration with each count of `roots` that announces when one of these
+    /// acknowledgements ends.
+    fn observe<'a>(self, roots: &'a AckRootTracker, counts: &mut Vec<DrainCountObserver<'a>>) {
         match self {
-            Self::Every => roots.drain_count(false),
-            Self::ExceptParked => roots.drain_count(true),
-            Self::OnTheirWay => roots.confirmed_count(),
+            Self::Every => counts.push(roots.drain_count(false).observe()),
+            Self::ExceptParked => counts.push(roots.drain_count(true).observe()),
+            Self::EveryAndUnparked => {
+                counts.push(roots.drain_count(false).observe());
+                counts.push(roots.drain_count(true).observe());
+            }
+            Self::OnTheirWay => counts.push(roots.confirmed_count().observe()),
         }
     }
 }
@@ -188,7 +198,9 @@ impl DomainDrainOwners {
         }
         if let Some(acks) = &self.acks {
             motion.acknowledgements = match acknowledgements {
-                Some(DomainAcknowledgements::Every) => acks.outstanding(),
+                Some(DomainAcknowledgements::Every | DomainAcknowledgements::EveryAndUnparked) => {
+                    acks.outstanding()
+                }
                 Some(DomainAcknowledgements::ExceptParked) => {
                     acks.outstanding_for_ownership_handoff()
                 }
@@ -250,7 +262,7 @@ impl DomainDrainOwners {
             counts.push(counters.admitted_count().observe());
         }
         if let (Some(acks), Some(acknowledgements)) = (&self.acks, acknowledgements) {
-            counts.push(acknowledgements.count_of(acks).observe());
+            acknowledgements.observe(acks, &mut counts);
         }
         for relay in &self.relays {
             counts.push(relay.transit().drain_count().observe());
@@ -391,19 +403,26 @@ impl Runtime {
     /// withdraws the question. The part drained when no ingestor admits or has rows it took in left
     /// to hand on, no generator produces, no acknowledgement root is unresolved and no emitter holds
     /// a message. While the node holds any work of the domain it pushes the work on with force
-    /// flushes, the work that reaches it after its part drained included. First it ends the ordering
-    /// key of each of `ending_orderings` that runs here, whose key the change that paused the domain
-    /// replaces: their branches release what they hold, in that key's order, while the rest of the
-    /// domain still carries it on.
+    /// flushes, the work that reaches it after its part drained included.
+    ///
+    /// First it puts the domain's processor units on the course that `step` gives them, once: a
+    /// question that did so again later could undo what the next step's question did. The change that
+    /// paused the domain ends the state of the units of `ending`. A reorderer among them releases what
+    /// it holds, in the order of the key that ends, while the rest of the domain still carries it on.
     pub(crate) async fn drain_paused_domain(
         &self,
         domain: &DomainName,
         revision: u64,
-        ending_orderings: &[nervix_models::ReordererName],
+        step: PausedDrainStep,
+        ending: &[NodeRef],
         mut progress: impl FnMut(DomainDrainStatus),
     ) -> Infallible {
         self.wait_until_applied(domain, revision).await;
-        self.end_held_row_orderings(domain, ending_orderings);
+        self.begin_paused_drain_step(domain, revision, step, ending);
+        let acknowledgements = match step {
+            PausedDrainStep::Release => DomainAcknowledgements::Every,
+            PausedDrainStep::Rest => DomainAcknowledgements::EveryAndUnparked,
+        };
         loop {
             nervix_primitives::task::consume_budget().await;
             // No reading settles a standing question, so its hold ends only when the coordinator
@@ -412,54 +431,17 @@ impl Runtime {
                 DomainQuestion {
                     domain,
                     reach: DrainReach::Domain,
-                    acknowledgements: Some(DomainAcknowledgements::Every),
+                    acknowledgements: Some(acknowledgements),
                     flush: FlushDemand::WhileHolding,
-                    read: |runtime: &Self| runtime.domain_drain_status(domain),
+                    read: |runtime: &Self| match step {
+                        PausedDrainStep::Release => runtime.domain_drain_status(domain),
+                        PausedDrainStep::Rest => runtime.domain_rest_status(domain),
+                    },
                     settled: |_: &DomainDrainStatus| false,
                 },
                 &mut progress,
             )
             .await;
-        }
-    }
-
-    /// Ends the ordering key of every unit on this node of each reorderer of `reorderers` in
-    /// `domain`. Each of their branches releases the rows it holds in the order of that key, and
-    /// every row that reaches it later at once, until the change replaces the unit or the domain
-    /// runs on without it.
-    fn end_held_row_orderings(
-        &self,
-        domain: &DomainName,
-        reorderers: &[nervix_models::ReordererName],
-    ) {
-        if reorderers.is_empty() {
-            return;
-        }
-        let mut ending = BTreeSet::new();
-        for reorderer in reorderers {
-            ending.insert(ModelName::from(reorderer));
-        }
-        let Some(execution) = self.inner.executions.get(domain) else {
-            return;
-        };
-        for (owner, task) in &execution.node_tasks {
-            if owner.node.kind == ModelKind::Reorderer && ending.contains(&owner.node.identifier) {
-                task.end_held_row_ordering();
-            }
-        }
-    }
-
-    /// Takes back every end of a held-row key in `domain`'s units on this node: the domain runs
-    /// on, and a change that ends a key applies by replacing the units it ends it for, so a unit
-    /// still here whose key ended belongs to a change that never applied.
-    pub(super) fn continue_held_row_orderings(&self, domain: &DomainName) {
-        let Some(execution) = self.inner.executions.get(domain) else {
-            return;
-        };
-        for (owner, task) in &execution.node_tasks {
-            if owner.node.kind == ModelKind::Reorderer {
-                task.continue_held_row_ordering();
-            }
         }
     }
 

@@ -316,7 +316,7 @@ async fn a_branch_an_expiry_stops_holds_its_input_while_its_sibling_takes_input(
         domain: &domain,
         template: &template,
         domain_clock: &domain_clock,
-        held_rows: &continuing_held_rows(),
+        course: &course_that_runs_on(),
         stop: &stop,
     };
     let input = batch_for(&runtime, &domain, &beta);
@@ -942,7 +942,7 @@ mod shuttle_checks {
                     domain: &domain,
                     template: &template,
                     domain_clock: &domain_clock,
-                    held_rows: &continuing_held_rows(),
+                    course: &course_that_runs_on(),
                     stop: &stop,
                 };
                 let input = batch_for(&runtime, &domain, &beta);
@@ -1076,7 +1076,7 @@ mod shuttle_checks {
                 domain: &domain,
                 template: &template,
                 domain_clock: &domain_clock,
-                held_rows: &continuing_held_rows(),
+                course: &course_that_runs_on(),
                 stop: &stop,
             },
             &mut instances,

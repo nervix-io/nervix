@@ -29,12 +29,12 @@ use nervix_consensus::{
     ConsensusConflict, ConsensusError, DomainMutationLease, OrphanedPauseRecovery,
 };
 use nervix_interconnect::{
-    DomainDrainStatusEnvelope, PausedDomainDrainRequest, RemoteOperationFailure,
+    DomainDrainStatusEnvelope, PausedDomainDrainRequest, PausedDrainStep, RemoteOperationFailure,
     backup::{BackupCutDrainRequest, BackupCutDrainStep, BackupDrainStatus},
 };
 use nervix_models::{
     ClusterNodeName, CreateDomain, CreateStatement, DomainClockState, DomainName, DomainStartPoint,
-    DomainState, DomainStatus, QuiesceLevel, ReordererName, TimestampError,
+    DomainState, DomainStatus, NodeRef, QuiesceLevel, TimestampError,
 };
 use nervix_primitives::{
     sync::watch,
@@ -57,6 +57,10 @@ use super::{
     transaction::{QuiescenceAttempt, TransactionStepImpactRecorder},
 };
 use crate::runtime::{LocalDomainDrainStatus, RuntimeError};
+
+mod paused_drain_rounds;
+use paused_drain_rounds::{PausedDrainRounds, PausedRound, PausedRoundEnd};
+
 #[derive(Debug, Error)]
 pub(in crate::application) enum DomainAlterError {
     #[error("domain '{domain}' already has a model alteration in progress")]
@@ -126,10 +130,11 @@ pub(in crate::application) enum DomainAlterError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::application) enum DomainDrainMode<'a> {
     /// A model alteration's drain, which gives every node `timeout` from when the drain begins. The
-    /// reorderers whose ordering key the alteration replaces release the rows they hold during it.
+    /// processors whose state the alteration ends send what they hold or what falls due in them
+    /// during it.
     Alteration {
         timeout: Duration,
-        ending_orderings: &'a [ReordererName],
+        ending_processors: &'a [NodeRef],
     },
     /// A quiesced backup cut's drain, which polls until the cut's own `deadline`. The cut counts
     /// its budget from before its lease, so the steps before the drain have already spent part of
@@ -150,12 +155,35 @@ impl DomainDrainMode<'_> {
 }
 
 /// What one node is asked to drain of a paused domain: its part once it applied `revision`, the
-/// state that paused the domain, after it ended the ordering key of each of `ending_orderings`.
+/// state that paused the domain, and put the domain's units on the course that `step` gives them.
+/// Those of `ending_processors` end with the state they keep.
 #[derive(Debug, Clone, Copy)]
 struct PausedDrainQuestion<'a> {
     domain: &'a DomainName,
     revision: u64,
-    ending_orderings: &'a [ReordererName],
+    step: PausedDrainStep,
+    ending_processors: &'a [NodeRef],
+}
+
+/// One drain of a paused domain, whose rounds all ask the same nodes and share one deadline.
+struct PausedDrain<'a> {
+    domain: &'a DomainName,
+    nodes: BTreeSet<ClusterNodeName>,
+    revision: u64,
+    deadline: Instant,
+    ending_processors: &'a [NodeRef],
+}
+
+impl PausedDrain<'_> {
+    /// What `round` asks each node.
+    fn question(&self, round: PausedRound) -> PausedDrainQuestion<'_> {
+        PausedDrainQuestion {
+            domain: self.domain,
+            revision: self.revision,
+            step: round.step(),
+            ending_processors: self.ending_processors,
+        }
+    }
 }
 
 /// What a backup cut's drain still waited for when the cut's deadline passed.
@@ -220,10 +248,6 @@ enum PausedPart {
 }
 
 impl PausedPart {
-    fn is_drained(&self) -> bool {
-        matches!(self, Self::Read(status) if status.is_drained())
-    }
-
     fn pending(&self) -> PendingReading<DomainDrainStatusEnvelope> {
         match self {
             Self::Awaited => PendingReading::Unannounced,
@@ -295,14 +319,16 @@ struct CutStepAnswer<'a> {
     answer: Result<BackupDrainStatus, UnansweredDrain>,
 }
 
-/// The drain's report of what a paused domain still waited for when its ceiling passed, beneath
-/// which the pending node's question report lies when that question ended without an answer.
+/// The drain's report of what `round` still waited for in a paused domain when the drain's ceiling
+/// passed, beneath which the pending node's question report lies when that question ended without an
+/// answer.
 fn paused_drain_timeout(
     domain: &DomainName,
+    round: PausedRound,
     parts: &PausedParts,
     mut unanswered: BTreeMap<&ClusterNodeName, Report<DrainAskError>>,
 ) -> Report<DomainAlterError> {
-    let pending = parts.iter().find(|(_, part)| !part.is_drained());
+    let pending = parts.iter().find(|(_, part)| !round.is_done_by(part));
     let Some((node, part)) = pending else {
         return Report::new(DomainAlterError::QuiesceTimeout {
             outstanding: DrainOutstanding {
@@ -503,15 +529,15 @@ impl SessionServiceImpl {
         }
     }
 
-    /// Pauses `domain` for an alteration and drains it. The reorderers of `ending_orderings`, whose
-    /// ordering key the alteration replaces, release the rows they hold during the drain, in the
-    /// order of the key that admitted them, while the rest of the domain still carries them on.
+    /// Pauses `domain` for an alteration and drains it. The processors of `ending_processors`, whose
+    /// state the alteration ends, send what they hold or what falls due in them during the drain,
+    /// while the rest of the domain still carries it on.
     pub(in crate::application) async fn pause_and_drain_domain_for_alter(
         &self,
         domain: &DomainName,
         mutation: Option<&DomainMutationLease>,
         impact: Option<&TransactionStepImpactRecorder>,
-        ending_orderings: &[ReordererName],
+        ending_processors: &[NodeRef],
     ) -> Result<Option<QuiescenceAttempt>, Report<DomainAlterError>> {
         self.pause_and_drain_domain(
             domain,
@@ -519,7 +545,7 @@ impl SessionServiceImpl {
             impact,
             DomainDrainMode::Alteration {
                 timeout: self.inner.runtime.domain_drain_timeout(),
-                ending_orderings,
+                ending_processors,
             },
         )
         .await
@@ -610,9 +636,9 @@ impl SessionServiceImpl {
         let drained = match mode {
             DomainDrainMode::Alteration {
                 timeout,
-                ending_orderings,
+                ending_processors,
             } => {
-                self.drain_domain_before_step(domain, timeout, ending_orderings)
+                self.drain_domain_before_step(domain, timeout, ending_processors)
                     .await
             }
             DomainDrainMode::Backup { deadline } => {
@@ -638,12 +664,12 @@ impl SessionServiceImpl {
 
     /// Drains a pause this transaction engaged for its current step before the coordinator that
     /// engaged it stopped. That coordinator may have stopped before its drain finished, and this
-    /// node, a new leader among them, may not have installed the paused state yet. The reorderers of
-    /// `ending_orderings`, whose ordering key the step replaces, release what they hold meanwhile.
+    /// node, a new leader among them, may not have installed the paused state yet. The processors of
+    /// `ending_processors`, whose state the step ends, send what is left in them meanwhile.
     pub(in crate::application) async fn drain_adopted_domain_pause(
         &self,
         domain: &DomainName,
-        ending_orderings: &[ReordererName],
+        ending_processors: &[NodeRef],
     ) -> Result<(), Report<DomainAlterError>> {
         self.apply_current_cluster_state()
             .await
@@ -653,19 +679,21 @@ impl SessionServiceImpl {
         self.drain_domain_before_step(
             domain,
             self.inner.runtime.domain_drain_timeout(),
-            ending_orderings,
+            ending_processors,
         )
         .await
     }
 
-    /// Drains the paused `domain` before the step that needs its pause changes anything. The
-    /// reorderers of `ending_orderings`, whose ordering key the step replaces, release what they
-    /// hold meanwhile.
+    /// Drains the paused `domain` before the step that needs its pause changes anything, in the
+    /// rounds that [`PausedDrainRounds`] decides, until nothing is in motion in the domain and
+    /// nothing starts in it any more. The processors of `ending_processors`, whose state the step
+    /// ends, send what is left in them meanwhile. A window and a WASM guest that go on keep what
+    /// falls due in them until the domain runs on.
     async fn drain_domain_before_step(
         &self,
         domain: &DomainName,
         timeout: Duration,
-        ending_orderings: &[ReordererName],
+        ending_processors: &[NodeRef],
     ) -> Result<(), Report<DomainAlterError>> {
         #[cfg(feature = "testing")]
         self.refuse_forced_domain_drain(
@@ -673,37 +701,49 @@ impl SessionServiceImpl {
             crate::fault_injection::PausedDomainDrain::BeforeStep,
         )
         .await?;
-        self.wait_for_paused_domain_drain_with_timeout(domain, timeout, ending_orderings)
-            .await
+        let drain = self
+            .begin_paused_drain(domain, timeout, ending_processors)
+            .await?;
+        let schedule = self.inner.consensus.current_schedule().await;
+        let scheduled = schedule.domain(domain);
+        let mut rounds = PausedDrainRounds::new(
+            scheduled
+                .iter()
+                .flat_map(|scheduled| scheduled.schedule.nodes.keys()),
+            ending_processors,
+        );
+        let mut next = Some(PausedRound::Release);
+        while let Some(round) = next {
+            nervix_primitives::task::consume_budget().await;
+            let ended = self.run_paused_drain_round(&drain, round).await?;
+            next = rounds.after(ended);
+        }
+        Ok(())
     }
 
     /// Drains the paused domain after the change that paused it applied, or while a new leader
-    /// recovers it, when no reorderer's ordering is left to end.
+    /// recovers it, when no processor's state is left to end.
+    ///
+    /// The change is committed, so this waits for the outcome of every record alone: a failure here
+    /// takes back a change that applied, and nothing beyond that outcome may cause one.
     pub(in crate::application) async fn wait_for_paused_domain_drain(
         &self,
         domain: &DomainName,
     ) -> Result<(), Report<DomainAlterError>> {
-        self.wait_for_paused_domain_drain_with_timeout(
-            domain,
-            self.inner.runtime.domain_drain_timeout(),
-            &[],
-        )
-        .await
+        let timeout = self.inner.runtime.domain_drain_timeout();
+        let drain = self.begin_paused_drain(domain, timeout, &[]).await?;
+        self.run_paused_drain_round(&drain, PausedRound::AfterChange)
+            .await?;
+        Ok(())
     }
 
-    /// Drains the paused domain on every live node. Each node is asked once, all at once, and
-    /// announces its part as it changes, once it applied the state that paused the domain; the
-    /// drain ends when every node's newest reading shows its part drained. A node whose question
-    /// ends without an answer is asked again once it can answer: when it returns, or when the run
-    /// that failed ended. Only the drain's `timeout` ends the wait otherwise. Every node asked
-    /// ends the ordering key of each of `ending_orderings` that runs on it, so their branches
-    /// release what they hold while the drain carries it on.
-    pub(in crate::application) async fn wait_for_paused_domain_drain_with_timeout(
+    /// Begins a drain of the paused domain on every live node, which has to end within `timeout`.
+    async fn begin_paused_drain<'a>(
         &self,
-        domain: &DomainName,
+        domain: &'a DomainName,
         timeout: Duration,
-        ending_orderings: &[ReordererName],
-    ) -> Result<(), Report<DomainAlterError>> {
+        ending_processors: &'a [NodeRef],
+    ) -> Result<PausedDrain<'a>, Report<DomainAlterError>> {
         let mut nodes = self
             .inner
             .cluster
@@ -725,27 +765,40 @@ impl SessionServiceImpl {
                 domain: domain.clone(),
             }));
         };
-        let deadline = Instant::now() + timeout;
+        Ok(PausedDrain {
+            domain,
+            nodes,
+            revision,
+            deadline: Instant::now() + timeout,
+            ending_processors,
+        })
+    }
+
+    /// Runs one round of a paused domain's drain. Each node is asked once, all at once, and
+    /// announces its part as it changes, once it applied the state that paused the domain; the
+    /// round ends when every node's newest reading shows nothing that it waits for. A node whose
+    /// question ends without an answer is asked again once it can answer: when it returns, or when
+    /// the run that failed ended. Only the drain's deadline ends the wait otherwise.
+    async fn run_paused_drain_round(
+        &self,
+        drain: &PausedDrain<'_>,
+        round: PausedRound,
+    ) -> Result<PausedRoundEnd, Report<DomainAlterError>> {
+        let domain = drain.domain;
+        let deadline = drain.deadline;
         let (parts, mut observed) = watch::channel(
-            nodes
+            drain
+                .nodes
                 .iter()
                 .map(|node| (node.clone(), PausedPart::Awaited))
                 .collect::<PausedParts>(),
         );
         let parts = &parts;
-        let mut questions = nodes
+        let mut questions = drain
+            .nodes
             .iter()
             .map(|node| {
-                self.ask_paused_domain_drain(
-                    node,
-                    PausedDrainQuestion {
-                        domain,
-                        revision,
-                        ending_orderings,
-                    },
-                    parts,
-                    AskAgain::Now,
-                )
+                self.ask_paused_domain_drain(node, drain.question(round), parts, AskAgain::Now)
             })
             .collect::<FuturesUnordered<_>>();
         let mut unanswered = BTreeMap::new();
@@ -757,17 +810,18 @@ impl SessionServiceImpl {
         tokio::pin!(ceiling);
         loop {
             nervix_primitives::task::consume_budget().await;
-            if observed
-                .borrow_and_update()
-                .values()
-                .all(PausedPart::is_drained)
-            {
-                return Ok(());
+            if let Some(ended) = round.end(&observed.borrow_and_update()) {
+                return Ok(ended);
             }
             nervix_primitives::select! {
                 biased;
                 () = &mut ceiling => {
-                    return Err(paused_drain_timeout(domain, &observed.borrow(), unanswered));
+                    return Err(paused_drain_timeout(
+                        domain,
+                        round,
+                        &observed.borrow(),
+                        unanswered,
+                    ));
                 }
                 Some(EndedQuestion { node, unanswered: ended }) = questions.next(),
                     if !questions.is_empty() =>
@@ -782,11 +836,7 @@ impl SessionServiceImpl {
                     });
                     questions.push(self.ask_paused_domain_drain(
                         node,
-                        PausedDrainQuestion {
-                            domain,
-                            revision,
-                            ending_orderings,
-                        },
+                        drain.question(round),
                         parts,
                         ended.ask_again,
                     ));
@@ -840,7 +890,8 @@ impl SessionServiceImpl {
         let PausedDrainQuestion {
             domain,
             revision,
-            ending_orderings,
+            step,
+            ending_processors,
         } = question;
         Box::pin(async move {
             ask_again.wait(&self.inner.interconnect, node).await;
@@ -861,7 +912,7 @@ impl SessionServiceImpl {
             };
             if node == self.inner.consensus.local_node_id() {
                 match self
-                    .answer_paused_domain_drain(domain, revision, ending_orderings, announce)
+                    .answer_paused_domain_drain(domain, revision, step, ending_processors, announce)
                     .await {}
             }
             let asked = self
@@ -871,7 +922,8 @@ impl SessionServiceImpl {
                         coordination,
                         domain: domain.clone(),
                         revision,
-                        ending_orderings: ending_orderings.to_vec(),
+                        step,
+                        ending_processors: ending_processors.to_vec(),
                     },
                     announce,
                 )
@@ -885,18 +937,20 @@ impl SessionServiceImpl {
     }
 
     /// Drains this node's part of a paused domain once it applied `revision`, announcing each new
-    /// reading to `progress` until the coordinator withdraws the question. Each reorderer of
-    /// `ending_orderings` that runs here releases what its branches hold first.
+    /// reading to `progress` until the coordinator withdraws the question. First it puts the domain's
+    /// units on the course that `step` gives them, those of `ending_processors` on the one of a unit
+    /// that ends.
     pub(in crate::application) async fn answer_paused_domain_drain(
         &self,
         domain: &DomainName,
         revision: u64,
-        ending_orderings: &[ReordererName],
+        step: PausedDrainStep,
+        ending_processors: &[NodeRef],
         mut progress: impl FnMut(DomainDrainStatusEnvelope),
     ) -> Infallible {
         self.inner
             .runtime
-            .drain_paused_domain(domain, revision, ending_orderings, |status| {
+            .drain_paused_domain(domain, revision, step, ending_processors, |status| {
                 progress(domain_drain_status_envelope(status));
             })
             .await
@@ -1516,6 +1570,7 @@ mod tests {
     use meticulous::{OptionExt as _, ResultExt as _};
     #[cfg(feature = "testing")]
     use nervix_consensus::{ConsensusError, ConsensusTestProbe, StorageBoundary};
+    use nervix_interconnect::DomainRestEnvelope;
     use nervix_models::{DomainConfig, DomainPace};
 
     #[cfg(feature = "testing")]
@@ -1538,6 +1593,7 @@ mod tests {
             outstanding_acks,
             buffered_emitter_messages: 0,
             emitter_publishing: Vec::new(),
+            rest: None,
         }
     }
 
@@ -1571,7 +1627,12 @@ mod tests {
             ),
             (named::<ClusterNodeName>("node-3"), PausedPart::Awaited),
         ]);
-        let report = paused_drain_timeout(&drain_domain(), &parts, BTreeMap::new());
+        let report = paused_drain_timeout(
+            &drain_domain(),
+            PausedRound::Release,
+            &parts,
+            BTreeMap::new(),
+        );
         let DomainAlterError::QuiesceTimeout { outstanding } = report.current_context() else {
             panic!("the drain's ceiling is a quiesce timeout");
         };
@@ -1591,13 +1652,41 @@ mod tests {
         );
     }
 
+    /// While the domain's units rest, a node with nothing but work in its graph is what the drain
+    /// waits for, and the report counts that work beside the rest.
+    #[test]
+    fn a_paused_drain_timeout_names_the_work_a_resting_domain_still_moves() {
+        let mut reading = paused_reading(0);
+        reading.rest = Some(DomainRestEnvelope {
+            graph_work: 3,
+            unparked_acks: 0,
+            relay_admissions: 12,
+        });
+        let parts = PausedParts::from([(
+            named::<ClusterNodeName>("node-1"),
+            PausedPart::Read(reading),
+        )]);
+        let report =
+            paused_drain_timeout(&drain_domain(), PausedRound::Rest, &parts, BTreeMap::new());
+        assert_eq!(
+            report.current_context().to_string(),
+            "timed out draining domain 'draining' on node 'node-1': 3 outstanding work item(s) \
+             (ingestors=0, generators=0, acknowledgements=0, emitter_buffers=0, graph_work=3)"
+        );
+    }
+
     /// A node that announced nothing, as it does until it applied the pause, and a node whose
     /// question ended keep their own wording, and an ended question's report stays beneath.
     #[test]
     fn a_paused_drain_timeout_says_why_a_pending_node_announced_no_reading() {
         let unannounced =
             PausedParts::from([(named::<ClusterNodeName>("node-1"), PausedPart::Awaited)]);
-        let report = paused_drain_timeout(&drain_domain(), &unannounced, BTreeMap::new());
+        let report = paused_drain_timeout(
+            &drain_domain(),
+            PausedRound::Release,
+            &unannounced,
+            BTreeMap::new(),
+        );
         assert_eq!(
             report.current_context().to_string(),
             "timed out draining domain 'draining': node 'node-1' announced nothing since it was \
@@ -1611,6 +1700,7 @@ mod tests {
         });
         let report = paused_drain_timeout(
             &drain_domain(),
+            PausedRound::Release,
             &unanswered,
             BTreeMap::from([(&ended, failure)]),
         );
@@ -1622,7 +1712,12 @@ mod tests {
         assert!(report.contains::<DrainAskError>());
 
         let drained = PausedParts::from([(ended, PausedPart::Read(paused_reading(0)))]);
-        let report = paused_drain_timeout(&drain_domain(), &drained, BTreeMap::new());
+        let report = paused_drain_timeout(
+            &drain_domain(),
+            PausedRound::Release,
+            &drained,
+            BTreeMap::new(),
+        );
         assert_eq!(
             report.current_context().to_string(),
             "timed out draining domain 'draining'"
@@ -1989,7 +2084,7 @@ mod tests {
         assert_eq!(
             DomainDrainMode::Alteration {
                 timeout: Duration::from_secs(30),
-                ending_orderings: &[],
+                ending_processors: &[],
             }
             .application_bound(),
             ApplicationBound::ClusterBudget

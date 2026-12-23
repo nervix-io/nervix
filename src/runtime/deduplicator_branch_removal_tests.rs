@@ -168,7 +168,7 @@ impl DeduplicatorUnit {
             domain: &self.context.domain,
             template: &self.template,
             domain_clock: &self.domain_clock,
-            held_rows: &self.context.held_rows,
+            course: &self.context.course,
             stop: &stop,
         };
         dispatch_processor_node_input(

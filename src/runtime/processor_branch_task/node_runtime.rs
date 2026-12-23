@@ -100,7 +100,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
     let ProcessorRuntimeContext {
         runtime_handle,
         domain,
-        held_rows,
+        course,
     } = context;
     // Builds that wait for capacity go on on tasks of their own, which share the template rather
     // than copy it.
@@ -158,7 +158,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
     let restore_context = ProcessorRuntimeContext {
         runtime_handle: runtime_handle.clone(),
         domain: domain.clone(),
-        held_rows,
+        course,
     };
     let mut pending_restore = Some(PendingProcessorBranchRestore::new(restored_handoffs));
     let mut restore_attempt = None::<ProcessorBranchRestoreAttempt>;
@@ -799,7 +799,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     domain: &domain,
                     template: &template,
                     domain_clock: &domain_clock,
-                    held_rows: &restore_context.held_rows,
+                    course: &restore_context.course,
                     stop: &stop,
                 };
                 let branches = instances.len();
@@ -939,7 +939,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         domain: &domain,
                         template: &template,
                         domain_clock: &domain_clock,
-                        held_rows: &restore_context.held_rows,
+                        course: &restore_context.course,
                         stop: &stop,
                     },
                     &mut instances,
@@ -1323,7 +1323,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     domain: &domain,
                     template: &template,
                     domain_clock: &domain_clock,
-                    held_rows: &restore_context.held_rows,
+                    course: &restore_context.course,
                     stop: &stop,
                 },
                 &mut instances,
@@ -1409,7 +1409,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
-            held_rows: &restore_context.held_rows,
+            course: &restore_context.course,
             stop: &stop,
         };
         nervix_primitives::expect_lint!(
@@ -1449,7 +1449,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                                 domain: &domain,
                                 template: &template,
                                 domain_clock: &domain_clock,
-                                held_rows: &restore_context.held_rows,
+                                course: &restore_context.course,
                                 stop: &stop,
                             },
                             &mut instances,

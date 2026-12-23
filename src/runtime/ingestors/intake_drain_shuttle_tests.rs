@@ -212,9 +212,15 @@ impl PlannedOperation {
             Operation::Rebuild => {
                 match self
                     .runtime
-                    .drain_paused_domain(domain, PAUSING_REVISION, &[], |status| {
-                        unit.drain_answered(status.is_drained());
-                    })
+                    .drain_paused_domain(
+                        domain,
+                        PAUSING_REVISION,
+                        PausedDrainStep::Release,
+                        &[],
+                        |status| {
+                            unit.drain_answered(status.is_drained());
+                        },
+                    )
                     .await {}
             }
             Operation::Backup => {

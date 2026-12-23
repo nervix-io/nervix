@@ -610,14 +610,10 @@ async fn rows_held_under_an_ending_key_are_released_by_the_finalizing_flush() {
         .assured("the test domain is running");
     // A force flush that keeps the key keeps the row: it is due neither by MAX TIME nor by the
     // route's flush.
-    node.branch
-        .force_flush(HeldRowOrdering::Continues, &snapshot)
-        .await;
+    node.branch.force_flush(UnitCourse::RunsOn, &snapshot).await;
     assert_eq!(reorderer_held_rows(&node), 1);
 
-    node.branch
-        .force_flush(HeldRowOrdering::Ends, &snapshot)
-        .await;
+    node.branch.force_flush(UnitCourse::Ends, &snapshot).await;
     assert_eq!(
         reorderer_held_rows(&node),
         0,
@@ -671,7 +667,7 @@ async fn reorderer_deadline_failure_removes_the_rows_whose_acks_it_answers() {
         .snapshot()
         .assured("the test domain is running before its clock stops");
     node.stop_clock();
-    node.branch.tick(&snapshot).await;
+    node.branch.tick(UnitCourse::RunsOn, &snapshot).await;
 
     assert_eq!(reorderer_held_rows(&node), 0);
     assert!(matches!(completion.wait().await, AckOutcome::NoAck(_)));
@@ -905,9 +901,7 @@ async fn a_buffered_route_refused_during_force_flush_answers_its_input() {
         .domain_clock
         .snapshot()
         .assured("the test domain clock is running");
-    node.branch
-        .force_flush(HeldRowOrdering::Continues, &snapshot)
-        .await;
+    node.branch.force_flush(UnitCourse::RunsOn, &snapshot).await;
 
     let expected = "junction 'node' internal error in domain 'default': failed to forward output \
                     to relay 'outgoing': this branch holds no part of the relay";
@@ -1211,7 +1205,7 @@ async fn a_correlator_timeout_its_branch_cannot_deliver_fails_as_an_internal_err
         .snapshot()
         .assured("the test domain's clock is running");
 
-    node.branch.tick(&snapshot).await;
+    node.branch.tick(UnitCourse::RunsOn, &snapshot).await;
 
     let expected = "correlator 'node' internal error in domain 'default': failed to forward the \
                     timeout message to relay 'expired': this branch holds no part of the relay";

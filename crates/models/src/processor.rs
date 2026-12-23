@@ -1735,6 +1735,21 @@ pub struct CreateWindowProcessor {
     pub error_arms: ErrorArms,
 }
 
+impl CreateWindowProcessor {
+    /// The part of this definition that gives the rows a window retains their meaning: everything
+    /// but its labels and its error arms. An arm decides what becomes of an error, so two
+    /// definitions that differ only there go on from each other's state.
+    pub fn state_definition(&self) -> Self {
+        let mut definition = self.clone();
+        definition.labels = crate::EntityLabels::default();
+        definition.error_arms = ErrorArms::NONE;
+        for route in &mut definition.output_routes.routes {
+            route.error_arms = ErrorArms::NONE;
+        }
+        definition
+    }
+}
+
 /// The state allowance of one concrete window branch. Sketch windows require a byte limit.
 #[derive(
     Debug,

@@ -217,26 +217,26 @@ impl OpenWindowFixture {
         (runtime, domain)
     }
 
-    /// Publishes the schemas of the relays the processor reads and writes.
-    fn publish_relay_schemas(&self, runtime: &Runtime, domain: &DomainName) {
-        runtime.inner.domain_routings.insert(
-            domain.clone(),
-            StdArc::new(ArcSwap::from_pointee(DomainRoutingSnapshot {
-                relay_schemas: [
-                    (self.input_relay.clone(), self.input_schema.clone()),
-                    (self.output_relay.clone(), self.output_schema.clone()),
-                ]
-                .into_iter()
-                .collect(),
-                ..DomainRoutingSnapshot::default()
-            })),
-        );
+    /// The routing with the schemas of the relays the processor reads and writes.
+    fn routing(&self) -> DomainRoutingSnapshot {
+        DomainRoutingSnapshot {
+            relay_schemas: [
+                (self.input_relay.clone(), self.input_schema.clone()),
+                (self.output_relay.clone(), self.output_schema.clone()),
+            ]
+            .into_iter()
+            .collect(),
+            ..DomainRoutingSnapshot::default()
+        }
     }
 
     /// Publishes the input and output schemas and runs the relay owner that receives completed
     /// windows, so it can resolve the acknowledgements of rows contained in them.
     fn start_output(&self, runtime: &Runtime, domain: &DomainName) -> RelayOwnerTask {
-        self.publish_relay_schemas(runtime, domain);
+        runtime.inner.domain_routings.insert(
+            domain.clone(),
+            StdArc::new(ArcSwap::from_pointee(self.routing())),
+        );
         let output = self
             .template
             .relays

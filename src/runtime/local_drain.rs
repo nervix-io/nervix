@@ -113,6 +113,22 @@ impl LocalDomainDrainStatus {
             || self.publishing_emitters != 0
     }
 
+    /// How much work the domain's graph has in hand between its intake and its emitters: batches its
+    /// relays hold or admitted while the observation read, work of its graph nodes, and flushes they
+    /// owe.
+    pub(crate) fn graph_work(&self) -> usize {
+        let mut work = 0;
+        for count in [
+            self.admitting_relays,
+            self.buffered_relay_batches,
+            self.node_work_items,
+            self.force_flush_obligations,
+        ] {
+            Self::tally(&mut work, count);
+        }
+        work
+    }
+
     /// Observes what `domain` holds, reading `sources` in the one order that keeps moving work
     /// visible.
     ///

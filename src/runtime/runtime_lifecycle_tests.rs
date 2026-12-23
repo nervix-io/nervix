@@ -79,6 +79,7 @@ fn idle_execution(domain: &DomainName) -> DomainExecution {
         parametrized_entrypoints: HashMap::default(),
         endpoint_routes: HashMap::default(),
         node_tasks: HashMap::default(),
+        units_run_on_since: None,
         emitter_tasks: HashMap::default(),
         generator_tasks: HashMap::default(),
         reingestor_tasks: HashMap::default(),

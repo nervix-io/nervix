@@ -911,7 +911,8 @@ impl SessionServiceImpl {
                     .answer_paused_domain_drain(
                         &request.domain,
                         request.revision,
-                        &request.ending_orderings,
+                        request.step,
+                        &request.ending_processors,
                         |status| {
                             progress(DrainStatus::PausedDomain(status));
                         },
@@ -1029,6 +1030,7 @@ mod tests {
             outstanding_acks: 3,
             buffered_emitter_messages: 4,
             emitter_publishing: Vec::new(),
+            rest: None,
         };
         let cut = BackupDrainStatus {
             admitting_ingestors: 1,

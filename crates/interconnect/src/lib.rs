@@ -26,8 +26,8 @@ use nervix_models::{
     CoordinationIdentity, DomainClockProgress, DomainName, EmitterName, FieldName, IngestorName,
     LookupName, ModelKind, ModelName, NodeEndpoint, NodePrerequisites, NodeRef,
     OwnershipStateRecoveryOutcome, OwnershipStateReset, PrerequisiteMismatch, RelayName,
-    RemoteAckRegistration, RemoteAckResolution, RemoteRuntimeRecordMetadata, ReordererName,
-    ReportedError, ResourceName, SHORTEST_POSITIVE_DURATION, SubscriptionBinding, Timestamp, Unit,
+    RemoteAckRegistration, RemoteAckResolution, RemoteRuntimeRecordMetadata, ReportedError,
+    ResourceName, SHORTEST_POSITIVE_DURATION, SubscriptionBinding, Timestamp, Unit,
     WasmStateResetScope,
 };
 use nervix_primitives::sync::watch;
@@ -877,6 +877,24 @@ pub struct DomainDrainStatusEnvelope {
     pub outstanding_acks: u64,
     pub buffered_emitter_messages: u64,
     pub emitter_publishing: Vec<EmitterPublishingDrainStatusEnvelope>,
+    /// What the node also reads while the domain's processor units rest, in answer to
+    /// [`PausedDrainStep::Rest`] alone.
+    pub rest: Option<DomainRestEnvelope>,
+}
+
+/// What a node reads of a paused domain only while the domain's processor units rest.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DomainRestEnvelope {
+    /// What the domain's graph on the node has in hand between its intake and its emitters: batches
+    /// its relays hold or admitted during the reading, work of its graph nodes, and flushes they
+    /// owe. A message parked on `REQUIRED WAIT` is not part of it.
+    pub graph_work: u64,
+    /// The outstanding acknowledgements, apart from those that only wait on `REQUIRED WAIT`.
+    pub unparked_acks: u64,
+    /// Every batch the domain's relays on the node have admitted, as it stood before the rest of the
+    /// reading. It only tells whether two readings are the same: if they differ here, a batch entered
+    /// a relay between them.
+    pub relay_admissions: u64,
 }
 
 impl DomainDrainStatusEnvelope {
@@ -886,6 +904,19 @@ impl DomainDrainStatusEnvelope {
             && self.active_generators == 0
             && self.outstanding_acks == 0
             && self.buffered_emitter_messages == 0
+    }
+
+    /// Whether nothing is on its way through the domain on the node while the domain's units rest.
+    /// Records that wait for a state on `REQUIRED WAIT` can be left.
+    pub fn is_still(&self) -> bool {
+        let Some(rest) = &self.rest else {
+            return false;
+        };
+        self.active_ingestors == 0
+            && self.active_generators == 0
+            && self.buffered_emitter_messages == 0
+            && rest.graph_work == 0
+            && rest.unparked_acks == 0
     }
 }
 
@@ -1000,6 +1031,19 @@ pub struct EntityDrainRequest {
     pub step: EntityDrainStep,
 }
 
+/// What the processor units of a paused domain do with the results that fall due in them while the
+/// domain drains. A window and a WASM guest start results as time passes, and a paused domain's
+/// clock runs on.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum PausedDrainStep {
+    /// They send them, because a record in motion can wait for a state that only such a result
+    /// brings.
+    Release,
+    /// They leave them for the unit that goes on from their state once the domain runs on, so that
+    /// everything in motion comes to an end.
+    Rest,
+}
+
 /// Asks a node to drain its part of a paused domain under a state that includes the pause, and to
 /// announce each new reading of it until the coordinator withdraws the question.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -1009,11 +1053,12 @@ pub struct PausedDomainDrainRequest {
     /// The runtime revision whose application paused the domain on the asking node. The node
     /// announces a reading only once it applied this revision itself.
     pub revision: u64,
-    /// The reorderers whose ordering key the change that paused the domain replaces, each named
-    /// once. Every branch of theirs on the node releases the rows it holds, in the order of the key
-    /// that admitted them, before the node's part drains, and every row that reaches it during the
-    /// pause at once.
-    pub ending_orderings: Vec<ReordererName>,
+    pub step: PausedDrainStep,
+    /// The processors whose state no unit goes on from after the change that paused the domain, each
+    /// named once. A reorderer among them releases the rows it holds, in the order of the key that
+    /// admitted them, before the node's part drains, and every row that reaches it during the pause at
+    /// once. A window or a WASM processor among them sends what falls due in it at either step.
+    pub ending_processors: Vec<NodeRef>,
 }
 
 /// Asks a node to deliver the rows the named graph nodes hold on it, and those that reach them

@@ -815,16 +815,16 @@ impl Runtime {
         else {
             return Err(missing_desired());
         };
-        let old_spec = {
+        let installed = {
             let Some(execution) = self.inner.executions.get(domain) else {
                 return Err(processor_swap_unavailable());
             };
-            execution
-                .revision
-                .processors
-                .processor(entity.kind, &entity.identifier)
-                .cloned()
+            execution.revision.clone()
         };
+        let old_spec = installed
+            .processors
+            .processor(entity.kind, &entity.identifier)
+            .cloned();
         let Some(old_spec) = old_spec else {
             return Err(Report::new(ExecutionBuildError::MissingInstalledNode {
                 node: entity.clone(),
@@ -836,7 +836,7 @@ impl Runtime {
         // state the previous task reads, so it waits until nothing else of the swap can fail, and
         // the units whose state it deletes start their replacements only after it.
         let mut purges_state = false;
-        let mut held_row_ordering = HeldRowOrdering::Continues;
+        let mut ends_state = false;
         for purge in state_purges.get(entity).into_iter().flatten() {
             match purge {
                 nervix_models::StatePurge::DeduplicatorKeyspace => {
@@ -848,9 +848,7 @@ impl Runtime {
                 // The rows a reorderer holds were admitted under the key this swap replaces, so
                 // each branch of the previous task releases them in that key's order as it hands
                 // over, before the replacement takes any input.
-                nervix_models::StatePurge::ReordererBuffer => {
-                    held_row_ordering = HeldRowOrdering::Ends;
-                }
+                nervix_models::StatePurge::ReordererBuffer => ends_state = true,
                 // Window, correlator, inferencer and WASM state is carried through the branch
                 // handoff rather than persisted per keyspace, so their replacements start from the
                 // flushed snapshot instead of a purge.
@@ -910,9 +908,14 @@ impl Runtime {
             let had_old_task = old_task.is_some();
             if let Some(old_task) = old_task {
                 journal.step(step).record_previous(previous_plan);
-                if held_row_ordering == HeldRowOrdering::Ends {
-                    old_task.end_held_row_ordering();
-                }
+                let course = if ends_state || !revision.continues_unit_state(&installed, &owner) {
+                    UnitCourse::Ends
+                } else if executes_locally {
+                    UnitCourse::Replaced
+                } else {
+                    UnitCourse::HandedOver
+                };
+                old_task.put_on_course(course);
                 let handoffs = old_task
                     .handoff()
                     .await
@@ -984,6 +987,7 @@ impl Runtime {
             replacement,
             old_spec,
         } = attach;
+        let course = self.starting_unit_course(domain, owner.node.kind);
         let Some(mut execution) = self.inner.executions.get_mut(domain) else {
             return Err(Report::new(ExecutionBuildError::ExecutionUnavailable {
                 step: ExecutionStep::ProcessorSwap,
@@ -1034,7 +1038,7 @@ impl Runtime {
             inputs.push((relay, input));
         }
         let task = spawn_processor_node_runtime_with_handoffs(
-            ProcessorRuntimeContext::new(self.clone(), domain.clone()),
+            ProcessorRuntimeContext::on_course(self.clone(), domain.clone(), course),
             &execution.shutdown,
             plan.template,
             inputs,

@@ -5,9 +5,10 @@
 //! - **Owns.** The delivery invariant of a processor's timer across the end of its branch: exactly
 //!   one of the branch a change ends and the branch that continues it sends the result, whatever
 //!   moment of the change the time runs out at.
-//! - **Depends on.** The production branch loop with its timers and its last flush, the hold, the
-//!   drain and the freeze of a planned move, a domain clock the check holds, the open window
-//!   fixture and the server Shuttle runner.
+//! - **Depends on.** The production branch loop with its timers and its last flush, the course its
+//!   unit is put on, the hold, the drain and the freeze of a planned move, the drain and the
+//!   withdrawal of a rebuilt domain, a domain clock the check holds, the open window fixture and the
+//!   server Shuttle runner.
 //! - **Must not know.** How a copy travels between nodes, or what decides a move.
 
 #![cfg_attr(
@@ -15,11 +16,19 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use nervix_interconnect::{EntityDrainRequest, EntityDrainStep, EntityGatePurpose};
-use nervix_models::{AckMode, CheckpointLineage, CoordinationIdentity, EntityGateTargets};
+use nervix_interconnect::{
+    EntityDrainRequest, EntityDrainStep, EntityGatePurpose, PausedDrainStep,
+};
+use nervix_models::{
+    AckMode, CheckpointLineage, CoordinationIdentity, DomainNodeRef, EntityGateTargets,
+};
 
 use super::*;
-use crate::runtime_ack::AckRootTracker;
+use crate::{
+    registry::ExecutionRevision,
+    runtime::{entity_gate::DomainDrainStatus, test_fixtures::place_test_units},
+    runtime_ack::AckRootTracker,
+};
 
 /// How long the window is in its domain's time, and how long a hold may take to be taken up.
 /// Shuttle ends a wait of less than a year at once, so a branch that waits for this window goes on
@@ -31,6 +40,19 @@ const INCARNATION: u64 = 5;
 
 /// Room in the relay for more results than any check may see, so no branch waits for a reader.
 const RELAY_ROOM: usize = 4;
+
+/// The runtime revision whose application paused the domain, for a change that rebuilds it.
+const PAUSED_AT: u64 = 7;
+
+/// The node that runs the window when a check starts.
+fn source() -> ClusterNodeName {
+    named("node-1")
+}
+
+/// The node a move takes the window to.
+fn destination() -> ClusterNodeName {
+    named("node-2")
+}
 
 /// The instant the window's one row came at, as the fixture stamps it.
 fn opened_at() -> Timestamp {
@@ -54,9 +76,8 @@ fn one_result() -> Vec<RuntimeValue> {
 }
 
 impl OpenWindowFixture {
-    /// The same processor with windows that are `width` long instead of three messages, writing to
-    /// the relay `services` serves.
-    fn timed(width: Duration, services: Arc<RelayBoundaryServices>) -> Self {
+    /// The same processor with windows that are `width` long instead of three messages.
+    fn timed(width: Duration) -> Self {
         let mut fixture = Self::new();
         let window = fixture
             .template
@@ -77,11 +98,129 @@ impl OpenWindowFixture {
         *step_messages = None;
         *width_duration = Some(width);
         *step_duration = Some(width);
-        fixture.template.relays.insert(
-            fixture.output_relay.clone(),
-            RelayProcessorRelayTemplate { services },
-        );
         fixture
+    }
+
+    /// Builds the relay the window writes to on `node` anew, as a build of the domain does.
+    fn build_output(&mut self, node: &Runtime, domain: &DomainName) -> WindowOutput {
+        let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(RELAY_ROOM));
+        let results =
+            RelayRuntimeFanIn::new(fanout.runtime_consumer_receiver_for_mode(AckMode::Attached));
+        node.inner.relay_boundary_fanouts.insert(
+            DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, self.output_relay.clone()),
+            fanout.clone(),
+        );
+        let services = RelayBoundaryServices::new(
+            fanout,
+            1,
+            0,
+            Vec::new(),
+            None,
+            RelayPartitioning::Whole,
+            Arc::new(AckRootTracker::default()),
+        );
+        self.template.relays.insert(
+            self.output_relay.clone(),
+            RelayProcessorRelayTemplate {
+                services: Arc::new(services),
+            },
+        );
+        WindowOutput {
+            owner: self.start_output(node, domain),
+            results,
+        }
+    }
+
+    /// A revision of `domain` that runs the window's unit on `node`.
+    fn revision_on(&self, domain: &DomainName, node: &ClusterNodeName) -> Arc<ExecutionRevision> {
+        let unit = &self.template.owner;
+        let mut revision = test_execution_revision(domain, Vec::new());
+        place_test_units(&mut revision, &unit.node, [unit.unit], node);
+        revision
+    }
+
+    /// Installs the execution that runs the window's unit on `node`, on `course` from its start, and
+    /// builds the unit's branch from the window the node has.
+    async fn start_unit(
+        &self,
+        node: &Runtime,
+        domain: &DomainName,
+        key: &Option<BranchKey>,
+        course: UnitCourse,
+    ) -> ProcessorBranchTask {
+        let revision = self.revision_on(domain, &source());
+        install_test_domain_revision(node, domain, revision, self.routing());
+        // The check runs the unit's one branch itself, so nothing answers the unit's commands.
+        let (commands, _unanswered) = mpsc::channel(1);
+        let unit = scheduled_unit_without_reads(commands, nervix_primitives::task::spawn(async {}));
+        unit.put_on_course(course);
+        let mut context = ProcessorRuntimeContext::new(node.clone(), domain.clone());
+        context.course = unit.course.subscribe();
+        node.inner
+            .executions
+            .get_mut(domain)
+            .assured("the execution was installed above")
+            .node_tasks
+            .insert(self.template.owner.clone(), unit);
+        PreparedProcessorBranch::prepare(
+            context,
+            &self.template,
+            key.clone(),
+            ProcessorBranchLifetime::Restored,
+            INCARNATION,
+            &RetainedStateOpening::OnNodeExecutor,
+        )
+        .await
+        .assured("the node has the window its branch restores")
+        .start(VecDeque::new())
+    }
+}
+
+/// The relay the window writes to: its owner, and the one consumer that reads the results.
+struct WindowOutput {
+    owner: RelayOwnerTask,
+    results: RelayRuntimeFanIn,
+}
+
+impl WindowOutput {
+    /// Stops the relay and returns every result it handed on until then. The owner hands on one batch
+    /// at a time, so they are taken while it stops.
+    async fn close(self) -> Vec<RuntimeValue> {
+        let Self { owner, mut results } = self;
+        let mut stopping = std::pin::pin!(owner.stop(TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
+        }));
+        let mut counts = Vec::new();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            nervix_primitives::select! {
+                biased;
+                batch = results.recv() => {
+                    let batch = batch.assured("the fixture's template keeps the relay open");
+                    counts.append(&mut Self::counted_rows(batch));
+                }
+                stopped = &mut stopping => {
+                    stopped.assured("the relay owner hands on what it holds and stops");
+                    break;
+                }
+            }
+        }
+        // The owner can hand on its last batch between the two looks above.
+        while let RelayTryRecv::Batch(batch) = results.try_recv() {
+            counts.append(&mut Self::counted_rows(batch));
+        }
+        counts
+    }
+
+    /// How many rows each result in `batch` counted.
+    fn counted_rows(batch: RelayRecordBatch) -> Vec<RuntimeValue> {
+        let mut counts = Vec::new();
+        for index in 0..batch.record_batch().num_rows() {
+            let row = batch.runtime_row(index).assured("the batch has this row");
+            counts.push(row_value(&row, "samples").assured("a result counts its rows"));
+        }
+        batch.ack_success();
+        counts
     }
 }
 
@@ -102,31 +241,20 @@ struct ChangedWindow {
     acme: Option<BranchKey>,
     node: Runtime,
     branch: ProcessorBranchTask,
-    /// The owner of the relay the window writes to. A node that continues the window writes to the
-    /// same relay.
-    output: RelayOwnerTask,
-    results: RelayRuntimeFanIn,
+    /// The relay the window writes to. A node that continues a window that moved writes to the same
+    /// relay, and a rebuild of the domain builds another.
+    output: WindowOutput,
+    /// The results that left the relay so far.
+    counts: Vec<RuntimeValue>,
 }
 
 impl ChangedWindow {
     async fn open() -> Self {
-        let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(RELAY_ROOM));
-        let results =
-            RelayRuntimeFanIn::new(fanout.runtime_consumer_receiver_for_mode(AckMode::Attached));
-        let services = RelayBoundaryServices::new(
-            fanout,
-            1,
-            0,
-            Vec::new(),
-            None,
-            RelayPartitioning::Whole,
-            Arc::new(AckRootTracker::default()),
-        );
-        let fixture = OpenWindowFixture::timed(TWO_YEARS, Arc::new(services));
+        let mut fixture = OpenWindowFixture::timed(TWO_YEARS);
         let domain = domain("changed");
         let acme = string_branch_key("tenant", "acme");
         let node = Self::node_at(&fixture, &domain, opened_at());
-        let output = fixture.start_output(&node, &domain);
+        let output = fixture.build_output(&node, &domain);
         let payload = fixture
             .open_window(
                 node.executor(),
@@ -148,13 +276,7 @@ impl ChangedWindow {
         )
         .assured("the node places the window it opens");
         let branch = fixture
-            .build_branch(
-                &node,
-                &domain,
-                &acme,
-                ProcessorBranchLifetime::Restored,
-                INCARNATION,
-            )
+            .start_unit(&node, &domain, &acme, UnitCourse::RunsOn)
             .await;
         Self {
             fixture,
@@ -163,7 +285,7 @@ impl ChangedWindow {
             node,
             branch,
             output,
-            results,
+            counts: Vec::new(),
         }
     }
 
@@ -178,7 +300,6 @@ impl ChangedWindow {
             ModelKind::WindowProcessor,
             fixture.processor.clone(),
         );
-        fixture.publish_relay_schemas(&node, domain);
         node.domain_clock_lifecycle(domain)
             .assured("the node installed the domain above")
             .hold(now);
@@ -281,8 +402,9 @@ impl ChangedWindow {
     /// Ends the branch once its unit runs on another node.
     async fn depart(&self, departure: Departure) {
         match departure {
-            Departure::Swap => self.swap_out().await,
+            Departure::Swap => self.swap_out(UnitCourse::HandedOver).await,
             Departure::Rebuild => {
+                self.withdraw_for(&destination());
                 let releasing = nervix_primitives::task::spawn(self.release());
                 self.end_branch_in(ProcessorBranchStopMode::Detach).await;
                 releasing
@@ -292,8 +414,27 @@ impl ChangedWindow {
         }
     }
 
-    /// Swaps the unit out, whether it moved away or is replaced in place.
-    async fn swap_out(&self) {
+    /// Takes the domain's execution off the node, which tells the window's unit what becomes of it,
+    /// for a rebuild after which `owner` runs the unit.
+    fn withdraw_for(&self, owner: &ClusterNodeName) {
+        let desired = self.fixture.revision_on(&self.domain, owner);
+        self.node
+            .withdraw_domain_execution(&self.domain, Some(&desired), Some(&source()))
+            .assured("the node runs the execution the check installed");
+    }
+
+    /// Swaps the unit out, which moved away, is replaced in place or loses its state, as `course`
+    /// says.
+    async fn swap_out(&self, course: UnitCourse) {
+        self.node
+            .inner
+            .executions
+            .get(&self.domain)
+            .assured("the node runs the execution the check installed")
+            .node_tasks
+            .get(self.unit())
+            .assured("the check installed the window's unit")
+            .put_on_course(course);
         let (response, handoff) = oneshot::channel();
         self.end_branch_in(ProcessorBranchStopMode::Handoff(response))
             .await;
@@ -312,6 +453,10 @@ impl ChangedWindow {
     /// the window's deadline on until that branch ends.
     async fn continue_elsewhere(&self, copy: PersistedRuntimeStateEntry) {
         let destination = Self::node_at(&self.fixture, &self.domain, due_at());
+        destination.inner.domain_routings.insert(
+            self.domain.clone(),
+            StdArc::new(ArcSwap::from_pointee(self.fixture.routing())),
+        );
         destination
             .resumed_window_processor_state(
                 self.fixture
@@ -349,48 +494,118 @@ impl ChangedWindow {
             .await;
     }
 
-    /// Every result that reached the window's relay, once no branch can send another. The relay's
-    /// owner hands on one batch at a time, so they are taken while it stops.
-    async fn results(self) -> Vec<RuntimeValue> {
-        self.release().await;
-        let Self {
-            output,
-            mut results,
-            ..
-        } = self;
-        let mut stopping = std::pin::pin!(output.stop(TaskStopWait::Finish {
-            report_after: Duration::from_secs(1),
-        }));
-        let mut counts = Vec::new();
+    /// Drains the paused domain while its units rest, as the coordinator of a change that rebuilds
+    /// the domain has every node do: until two rounds in a row show nothing in motion and the same
+    /// number of batches the relays admitted.
+    async fn rest(&mut self) {
+        self.node.record_applied_runtime_revision(PAUSED_AT, []);
+        let mut earlier = None;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let admitted = self.round_of_rest().await;
+            if earlier == Some(admitted) {
+                return;
+            }
+            earlier = Some(admitted);
+        }
+    }
+
+    /// Asks the node for one round of rest, while the relay's consumer takes what arrives, and
+    /// returns what the domain's relays had admitted by the first reading with nothing in motion.
+    async fn round_of_rest(&mut self) -> u64 {
+        let (announced, mut readings) = watch::channel(None);
+        let mut question = std::pin::pin!(self.node.drain_paused_domain(
+            &self.domain,
+            PAUSED_AT,
+            PausedDrainStep::Rest,
+            &[],
+            |status| {
+                announced.send_replace(Some(status));
+            },
+        ));
         loop {
             nervix_primitives::task::consume_budget().await;
             nervix_primitives::select! {
                 biased;
-                batch = results.recv() => {
+                batch = self.output.results.recv() => {
                     let batch = batch.assured("the fixture's template keeps the relay open");
-                    counts.append(&mut Self::counted_rows(batch));
+                    self.counts.append(&mut WindowOutput::counted_rows(batch));
                 }
-                stopped = &mut stopping => {
-                    stopped.assured("the relay owner hands on what it holds and stops");
-                    break;
+                never = &mut question => match never {},
+                announced = readings.changed() => {
+                    announced.assured("the question keeps its sender for as long as it stands");
+                    if let Some(admitted) = Self::admitted_at_rest(&readings.borrow_and_update()) {
+                        return admitted;
+                    }
                 }
             }
         }
-        // The owner can hand on its last batch between the two looks above.
-        while let RelayTryRecv::Batch(batch) = results.try_recv() {
-            counts.append(&mut Self::counted_rows(batch));
-        }
-        counts
     }
 
-    /// How many rows each result in `batch` counted.
-    fn counted_rows(batch: RelayRecordBatch) -> Vec<RuntimeValue> {
-        let mut counts = Vec::new();
-        for index in 0..batch.record_batch().num_rows() {
-            let row = batch.runtime_row(index).assured("the batch has this row");
-            counts.push(row_value(&row, "samples").assured("a result counts its rows"));
+    /// What the domain's relays had admitted, if the reading shows nothing in motion.
+    fn admitted_at_rest(reading: &Option<DomainDrainStatus>) -> Option<u64> {
+        let Some(status) = reading else {
+            return None;
+        };
+        let rest = status
+            .rest
+            .assured("a round of rest announces what moves in the resting domain");
+        if status.outstanding_acks != 0 || rest.graph_work != 0 || rest.unparked_acks != 0 {
+            return None;
         }
-        batch.ack_success();
+        Some(rest.relay_admissions)
+    }
+
+    /// Rebuilds the drained domain in place: the relay ends beside the branch, and the domain is still
+    /// paused when the unit that continues the window starts.
+    async fn rebuild_here(self) -> Self {
+        self.withdraw_for(&source());
+        let Self {
+            mut fixture,
+            domain,
+            acme,
+            node,
+            branch,
+            output,
+            mut counts,
+        } = self;
+        let closing = nervix_primitives::task::spawn(output.close());
+        fixture
+            .end_branch(
+                &node,
+                &domain,
+                &acme,
+                &branch,
+                ProcessorBranchStopMode::Detach,
+            )
+            .await;
+        counts.append(&mut closing.await.assured("the relay's owner runs to its end"));
+        let output = fixture.build_output(&node, &domain);
+        let branch = fixture
+            .start_unit(&node, &domain, &acme, UnitCourse::Rests)
+            .await;
+        Self {
+            fixture,
+            domain,
+            acme,
+            node,
+            branch,
+            output,
+            counts,
+        }
+    }
+
+    /// Lets the domain run on, as the pass that applies the end of its pause does.
+    fn run_on(&self) {
+        self.node
+            .let_units_run_on(&self.domain, Some(PAUSED_AT + 1));
+    }
+
+    /// Every result that reached a relay of the window, once no branch can send another.
+    async fn results(self) -> Vec<RuntimeValue> {
+        self.release().await;
+        let mut counts = self.counts;
+        counts.append(&mut self.output.close().await);
         counts
     }
 }
@@ -417,7 +632,7 @@ async fn a_moved_window_leaves_a_result_due_after_its_copy_to_its_next_owner() {
 }
 
 /// A move that is called off gives the window back to its branch, copy or not: what fell due
-/// meanwhile leaves from the branch, and the branch that replaces it later doesn't send it again.
+/// meanwhile leaves from the branch, or from the one that replaces it right afterwards.
 #[nervix_primitives::test]
 async fn a_window_whose_move_is_called_off_sends_what_fell_due_meanwhile() {
     let window = ChangedWindow::open().await;
@@ -425,7 +640,7 @@ async fn a_window_whose_move_is_called_off_sends_what_fell_due_meanwhile() {
     drop(window.copy().await);
     window.clock().hold(due_at());
     window.release().await;
-    window.swap_out().await;
+    window.swap_out(UnitCourse::Replaced).await;
     window.continue_here().await;
     assert_eq!(window.results().await, one_result());
 }
@@ -439,22 +654,51 @@ async fn a_moved_window_that_the_same_commit_alters_sends_what_fell_due_after_it
     window.freeze().await;
     drop(window.copy().await);
     window.clock().hold(due_at());
-    window.swap_out().await;
+    window.swap_out(UnitCourse::Ends).await;
     assert_eq!(window.results().await, one_result());
 }
 
 /// The move of another unit freezes this one with its placement group, and the same change replaces
-/// this one in place. Nobody copied its window, so the branch that ends sends what fell due while it
-/// was frozen, before its replacement starts from what it leaves.
+/// this one in place. The branch that ends leaves what fell due while it was frozen in its window,
+/// and the replacement, which starts from that window, sends it.
 #[nervix_primitives::test]
-async fn a_window_frozen_for_another_units_move_sends_what_fell_due_as_it_is_replaced() {
+async fn a_window_frozen_for_another_units_move_leaves_what_fell_due_to_its_replacement() {
     let window = ChangedWindow::open().await;
     window.freeze().await;
     window.clock().hold(due_at());
-    window.swap_out().await;
+    window.swap_out(UnitCourse::Replaced).await;
     window.release().await;
     window.continue_here().await;
     assert_eq!(window.results().await, one_result());
+}
+
+/// A change that rebuilds the domain in place ends the window's relay beside its branch. What falls
+/// due while the domain rests stays in the window through the rebuild, and the unit that continues it
+/// sends it by itself, but only once the domain runs on: another node can still run the old relays.
+#[nervix_primitives::test]
+async fn a_window_rebuilt_in_place_sends_what_fell_due_once_its_domain_runs_on() {
+    let mut window = ChangedWindow::open().await;
+    window.rest().await;
+    window.clock().hold(due_at());
+    window.rest().await;
+    assert_eq!(window.counts, Vec::new(), "a resting window sends nothing");
+    let mut window = window.rebuild_here().await;
+    window.rest().await;
+    assert_eq!(
+        window.counts,
+        Vec::new(),
+        "the unit that continues the window rests until the domain runs on"
+    );
+    window.run_on();
+    let batch = window
+        .output
+        .results
+        .recv()
+        .await
+        .assured("the fixture's template keeps the relay open");
+    assert_eq!(WindowOutput::counted_rows(batch), one_result());
+    window.end_branch_in(ProcessorBranchStopMode::Detach).await;
+    assert_eq!(window.results().await, Vec::new());
 }
 
 #[cfg(feature = "shuttle")]
@@ -479,50 +723,58 @@ mod shuttle_checks {
         ReplacementInAMove,
         /// A change replaces the unit in place. Nothing freezes it.
         Replacement,
+        /// A change pauses the domain, drains it while its units rest and rebuilds it in place.
+        Rebuild,
     }
 
     /// Invariant: the window's result reaches its relay exactly once. The domain's clock reaches the
     /// window's deadline in a task of its own, so in some schedule the time runs out before the
-    /// freeze, between the freeze and the copy, between the copy and the end of the branch, inside
-    /// its last flush, or after it. A branch that waits for its clock polls its two inputs in an
-    /// order it draws at random, which the depth-first search refuses.
+    /// freeze or the rest, between the freeze and the copy, between the copy and the end of the
+    /// branch, inside its last flush, or after it. A branch that waits for its clock polls its two
+    /// inputs in an order it draws at random, which the depth-first search refuses.
     fn one_result_leaves_whenever_the_window_falls_due(change: Change) {
         check_spinning_interleavings(move || shuttle::future::block_on(one_result_leaves(change)));
     }
 
     async fn one_result_leaves(change: Change) {
-        let window = ChangedWindow::open().await;
+        let mut window = ChangedWindow::open().await;
         let clock = window.clock();
         let time = nervix_primitives::task::spawn(async move { clock.hold(due_at()) });
-        let copy = match change {
+        match change {
             Change::Move(departure) => {
                 window.freeze().await;
                 let copy = window.copy().await;
                 window.depart(departure).await;
-                Some(copy)
+                time.await.assured(MODEL_TASK_JOINS);
+                window.continue_elsewhere(copy).await;
             }
             Change::MoveCalledOff => {
                 window.freeze().await;
                 drop(window.copy().await);
                 window.release().await;
-                window.swap_out().await;
-                None
+                window.swap_out(UnitCourse::Replaced).await;
+                time.await.assured(MODEL_TASK_JOINS);
+                window.continue_here().await;
             }
             Change::ReplacementInAMove => {
                 window.freeze().await;
-                window.swap_out().await;
+                window.swap_out(UnitCourse::Replaced).await;
                 window.release().await;
-                None
+                time.await.assured(MODEL_TASK_JOINS);
+                window.continue_here().await;
             }
             Change::Replacement => {
-                window.swap_out().await;
-                None
+                window.swap_out(UnitCourse::Replaced).await;
+                time.await.assured(MODEL_TASK_JOINS);
+                window.continue_here().await;
             }
-        };
-        time.await.assured(MODEL_TASK_JOINS);
-        match copy {
-            Some(copy) => window.continue_elsewhere(copy).await,
-            None => window.continue_here().await,
+            Change::Rebuild => {
+                window.rest().await;
+                window = window.rebuild_here().await;
+                window.run_on();
+                time.await.assured(MODEL_TASK_JOINS);
+                window.end_branch_in(ProcessorBranchStopMode::Detach).await;
+            }
         }
         assert_eq!(
             window.results().await,
@@ -554,5 +806,10 @@ mod shuttle_checks {
     #[test]
     fn shuttle_a_result_due_as_the_move_of_another_unit_replaces_its_unit_leaves_once() {
         one_result_leaves_whenever_the_window_falls_due(Change::ReplacementInAMove);
+    }
+
+    #[test]
+    fn shuttle_a_result_due_while_its_domain_is_drained_and_rebuilt_in_place_leaves_once() {
+        one_result_leaves_whenever_the_window_falls_due(Change::Rebuild);
     }
 }

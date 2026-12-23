@@ -1170,9 +1170,9 @@ impl SessionServiceImpl {
                 .filter(|change| change.level.requires_entity_pause())
                 .map(|change| change.node.clone())
                 .collect::<Vec<_>>();
-            // The reorderers whose ordering key the change replaces release what they hold during
-            // its domain pause's drain, while the rest of the domain still carries it on.
-            let ending_orderings = planned.quiesce().ending_orderings();
+            // The processors whose state the change ends send what is left in them during its domain
+            // pause's drain, while the rest of the domain still carries it on.
+            let ending_processors = planned.ending_processors();
             let is_noop = planned.is_noop();
             let changes_vhosts = planned.changes_vhosts();
             let mut cluster_entity_gate = None;
@@ -1400,7 +1400,7 @@ impl SessionServiceImpl {
                     &domain,
                     domain_mutation.as_ref(),
                     transaction_step.as_ref().map(|step| step.actual),
-                    &ending_orderings,
+                    &ending_processors,
                 ))
                 .await;
                 let attempt = match pause {
@@ -1431,7 +1431,7 @@ impl SessionServiceImpl {
                 && requires_domain_pause
                 && adopted_domain_pause
                 && let Err(error) =
-                    Box::pin(self.drain_adopted_domain_pause(&domain, &ending_orderings)).await
+                    Box::pin(self.drain_adopted_domain_pause(&domain, &ending_processors)).await
             {
                 // The step records this failure, and its application completion releases the
                 // adopted pause under the transaction's lease before the outcome is recorded.

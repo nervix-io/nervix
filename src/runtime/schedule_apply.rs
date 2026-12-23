@@ -398,6 +398,11 @@ impl Runtime {
             }
             self.retire_unassigned_ingestors(domain, pass.local_node_id);
         }
+        if let nervix_models::DomainStatus::Running | nervix_models::DomainStatus::Stopping =
+            domain_status
+        {
+            self.let_units_run_on(domain, pass.revision);
+        }
 
         if !desired.passive_only && !matches!(delta, ExecutionDelta::Unchanged) {
             self.release_unassigned_graph_state(domain, pass.local_node_id);
@@ -423,8 +428,6 @@ impl Runtime {
             }
             self.release_domain_ingestor_quiesce(domain);
             self.release_domain_stop_intake(domain);
-            // A pause whose drain ended a key and then ran out resumes the units it left.
-            self.continue_held_row_orderings(domain);
         }
         Ok(())
     }

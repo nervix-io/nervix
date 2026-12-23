@@ -63,21 +63,20 @@ pub(super) fn scheduled_unit_without_reads(
 ) -> ScheduledNodeTask {
     let (reads, _unread) =
         mpsc::channel(crate::runtime::processor_branch_task::PROCESSOR_UNIT_READ_CAPACITY);
-    let (held_rows, _unit) = watch::channel(HeldRowOrdering::Continues);
+    let (course, _unit) = watch::channel(UnitCourse::RunsOn);
     ScheduledNodeTask {
         commands,
         reads,
-        held_rows,
+        course,
         task,
     }
 }
 
-/// The held-row ordering of a unit whose key never ends, for a test that dispatches a unit's input
-/// without the unit's handle: nothing publishes on it, so a branch reads `Continues` and stops
-/// watching.
-pub(super) fn continuing_held_rows() -> watch::Receiver<HeldRowOrdering> {
-    let (_unit, held_rows) = watch::channel(HeldRowOrdering::Continues);
-    held_rows
+/// The course of a unit that runs on for good, for a test that dispatches a unit's input without the
+/// unit's handle: nothing publishes on it, so a branch reads `RunsOn` and stops watching.
+pub(super) fn course_that_runs_on() -> watch::Receiver<UnitCourse> {
+    let (_unit, course) = watch::channel(UnitCourse::RunsOn);
+    course
 }
 
 /// Duration text `humantime` panicked on instead of refusing: spans that add up to the last second
@@ -1701,6 +1700,7 @@ pub(super) fn install_test_domain_revision(
             parametrized_entrypoints: HashMap::default(),
             endpoint_routes: HashMap::default(),
             node_tasks: HashMap::default(),
+            units_run_on_since: None,
             emitter_tasks: HashMap::default(),
             generator_tasks: HashMap::default(),
             reingestor_tasks: HashMap::default(),

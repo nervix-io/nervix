@@ -520,10 +520,10 @@ fn dedup_users_fixture() -> (Arc<CompiledSchema>, Arc<BranchTemplate>) {
     (schema, template)
 }
 
-/// A branch the unit builds for a key's first batch follows the unit's held-row ordering, as a
-/// restored branch does, so a change that ends the key its rows were admitted under reaches it.
+/// A branch the unit builds for a key's first batch follows the unit's course, as a restored branch
+/// does, so a change that ends what the branch keeps reaches it.
 #[nervix_primitives::test]
-async fn a_branch_built_for_a_first_batch_follows_its_units_held_row_ordering() {
+async fn a_branch_built_for_a_first_batch_follows_its_units_course() {
     let runtime = Runtime::default();
     let domain = domain("default");
     install_unpaced_test_domain(&runtime, &domain);
@@ -538,7 +538,7 @@ async fn a_branch_built_for_a_first_batch_follows_its_units_held_row_ordering() 
     let domain_clock = runtime
         .bind_domain_clock(&domain)
         .expect("the fixture installs a running unpaced clock");
-    let (unit, held_rows) = watch::channel(HeldRowOrdering::Continues);
+    let (unit, course) = watch::channel(UnitCourse::RunsOn);
     let (_domain, stop) = watch::channel(false);
     let batch = RelayRecordBatch::from_messages(
         schema,
@@ -556,7 +556,7 @@ async fn a_branch_built_for_a_first_batch_follows_its_units_held_row_ordering() 
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
-            held_rows: &held_rows,
+            course: &course,
             stop: &stop,
         },
         &mut instances,
@@ -576,7 +576,7 @@ async fn a_branch_built_for_a_first_batch_follows_its_units_held_row_ordering() 
     );
     assert!(
         unit.receiver_count() > 1,
-        "the new branch watches the unit's own publication of its held-row ordering"
+        "the new branch watches the unit's own publication of its course"
     );
 }
 
@@ -621,7 +621,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
-            held_rows: &continuing_held_rows(),
+            course: &course_that_runs_on(),
             stop: &stop,
         },
         &mut instances,
@@ -640,7 +640,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
-            held_rows: &continuing_held_rows(),
+            course: &course_that_runs_on(),
             stop: &stop,
         },
         &mut instances,
@@ -662,7 +662,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
-            held_rows: &continuing_held_rows(),
+            course: &course_that_runs_on(),
             stop: &stop,
         },
         &mut instances,
@@ -732,7 +732,7 @@ async fn an_unparametrized_processor_offers_its_lifecycle_as_its_branch_appears(
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
-            held_rows: &continuing_held_rows(),
+            course: &course_that_runs_on(),
             stop: &stop,
         },
         &mut instances,
@@ -819,7 +819,7 @@ async fn processor_dispatch_hands_dequeued_work_into_branch_mailbox() {
             domain_clock: &runtime
                 .bind_domain_clock(&domain)
                 .expect("the fixture installs a running unpaced clock"),
-            held_rows: &continuing_held_rows(),
+            course: &course_that_runs_on(),
             stop: &stop,
         },
         &mut instances,
@@ -900,7 +900,7 @@ async fn accepted_processor_input_records_branch_activity_at_its_own_domain_time
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
-            held_rows: &continuing_held_rows(),
+            course: &course_that_runs_on(),
             stop: &stop,
         },
         &mut instances,

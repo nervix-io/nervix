@@ -1258,8 +1258,7 @@ impl Runtime {
         let route_stop = self.domain_route_stop(domain);
         self.stop_domain_ingestors(domain, route_stop, self.graceful_task_stop())
             .await;
-        if let Some((_, mut execution)) = self.inner.executions.remove(domain) {
-            execution.routing.deactivate();
+        if let Some(execution) = self.withdraw_domain_execution(domain, None, None) {
             self.stop_domain_execution(domain, execution, self.emitter_finish_deadline())
                 .await;
         }
@@ -1334,8 +1333,7 @@ impl Runtime {
             self.publish_stop_step(RuntimeStopStep::Execution {
                 domain: domain.clone(),
             });
-            if let Some((_, mut execution)) = self.inner.executions.remove(domain) {
-                execution.routing.deactivate();
+            if let Some(execution) = self.withdraw_domain_execution(domain, None, None) {
                 // A test build can hold the teardown here, where it can hold a rebuild's too: the
                 // domain's execution is out of the node, and its tasks still run.
                 #[cfg(feature = "testing")]
