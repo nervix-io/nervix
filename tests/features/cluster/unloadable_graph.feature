@@ -217,6 +217,9 @@ Feature: A server that cannot load the committed graphs
       """
       "sequence":3
       """
+    # Work can move while a backup without a pause runs, so it asks every server that runs graphs.
+    When the CLI backs up "domain {{base}} --without-pause" from node "node-1" into "live.nvxb" reporting JSON
+    Then the CLI backup succeeded with a JSON report naming domain "{{base}}"
     And node "node-3" observability path "/readyz" eventually responds with 503 and contains "SHOW CLUSTER STATUS"
     # A change of the refused domain replaces its stored definitions on every server.
     When within "30s" client "operator" executes these Plexus commands

@@ -196,6 +196,9 @@ others keep running and changing their graphs without it:
   knows its branch, and waits for no follower that runs no graph. The records of a partition this
   node owned wait until the partition has moved.
 - **Clocks.** It produces no domain clock.
+- **Backups.** Work can move while a backup [without a pause](./backup-and-restore.md) runs, so that
+  backup asks every live node for the state it owns. It does not ask this node, which is given no
+  work and would answer even for a healthy domain with the graph it refuses.
 - **Leadership.** It still votes, so an election can make it the leader. A leader without graphs
   moves no work and answers a committed change of a graph as failed, so it asks the voters to elect
   another node: the first in name order that is live, is not stopping and has reported that it runs
