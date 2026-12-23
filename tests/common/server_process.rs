@@ -64,7 +64,7 @@ use super::{
         TestSession, dev_tls_ca_path, open_raw_session, publish_http_uri_with_headers,
         run_command_via_client, test_basic_authorization,
     },
-    http_load::HttpLoad,
+    http_intake::HttpIntake,
     node_liveness::{ReadinessHistory, ReadinessProbeOutcome},
     node_startup::{NODE_START_ATTEMPTS, StartupPorts},
     phase_deadline::PhaseDeadline,
@@ -1531,6 +1531,11 @@ impl ServerProcess {
         )
     }
 
+    /// The address of `path` on the process's HTTP listener.
+    pub(crate) fn http_uri(&self, path: &str) -> String {
+        format!("http://{}{path}", loopback(self.configuration.ports.http))
+    }
+
     /// Posts `payload` to an HTTP endpoint the process serves for virtual host `host`, returning
     /// once the endpoint has admitted it.
     pub(crate) async fn publish_http(
@@ -1539,7 +1544,7 @@ impl ServerProcess {
         path: &str,
         payload: &str,
     ) -> io::Result<()> {
-        let uri = format!("http://{}{path}", loopback(self.configuration.ports.http));
+        let uri = self.http_uri(path);
         publish_http_uri_with_headers(uri, host, payload.as_bytes(), "application/json", &[]).await
     }
 
@@ -1550,49 +1555,45 @@ impl ServerProcess {
         path: &str,
         payload: &str,
     ) -> io::Result<()> {
-        let admitted = timeout(LOG_TIMEOUT, self.poll_http_admission(host, path, payload)).await;
-        match admitted {
+        let intake = HttpIntake::Admitting {
+            uri: self.http_uri(path),
+            host: host.to_string(),
+        };
+        self.post_until_taken(&intake, payload).await
+    }
+
+    /// Posts `payload` to `intake`, an endpoint this process serves, until the endpoint takes it.
+    pub(crate) async fn post_until_taken(
+        &mut self,
+        intake: &HttpIntake,
+        payload: &str,
+    ) -> io::Result<()> {
+        let taken = timeout(LOG_TIMEOUT, self.poll_http_intake(intake, payload)).await;
+        match taken {
             Ok(result) => result,
             Err(_) => Err(io::Error::other(format!(
-                "nervix-server did not admit an HTTP payload within {}\n{}",
+                "nervix-server did not take an HTTP payload within {}\n{}",
                 humantime::format_duration(LOG_TIMEOUT),
                 self.log_tail()
             ))),
         }
     }
 
-    async fn poll_http_admission(
-        &mut self,
-        host: &str,
-        path: &str,
-        payload: &str,
-    ) -> io::Result<()> {
+    async fn poll_http_intake(&mut self, intake: &HttpIntake, payload: &str) -> io::Result<()> {
         loop {
             nervix_primitives::task::consume_budget().await;
             if let Some(status) = self.observe_exit()? {
                 return Err(io::Error::other(format!(
-                    "nervix-server exited with {} before it admitted the HTTP payload\n{}",
+                    "nervix-server exited with {} before it took the HTTP payload\n{}",
                     describe_exit(status),
                     self.log_tail()
                 )));
             }
-            if self.publish_http(host, path, payload).await.is_ok() {
+            if intake.post_once(payload).await.is_ok() {
                 return Ok(());
             }
             sleep(POLL_INTERVAL).await;
         }
-    }
-
-    /// Starts HTTP traffic against this process, which goes on beside the caller's other work.
-    pub(crate) fn start_http_load(
-        &self,
-        host: &str,
-        path: &str,
-        first_id: u64,
-        payload_templates: Vec<String>,
-    ) -> io::Result<HttpLoad> {
-        let uri = format!("http://{}{path}", loopback(self.configuration.ports.http));
-        HttpLoad::start(uri, host, first_id, payload_templates)
     }
 
     /// Replaces the node's interconnect private key with a FIFO that nothing ever opens for

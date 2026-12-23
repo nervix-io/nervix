@@ -4145,12 +4145,7 @@ impl Cluster {
             .nodes
             .get(node_id)
             .unwrap_or_else(|| panic!("unknown node '{node_id}'"));
-        AcknowledgedHttpPublisher {
-            client: reqwest::Client::new(),
-            uri: handle.spec.http_uri(path),
-            host: host.to_owned(),
-            wait,
-        }
+        AcknowledgedHttpPublisher::new(handle.spec.http_uri(path), host, wait)
     }
 
     pub(crate) fn spawn_http_publish(
@@ -6603,6 +6598,17 @@ pub(crate) struct AcknowledgedHttpPublisher {
 }
 
 impl AcknowledgedHttpPublisher {
+    /// Posts to the endpoint at `uri` that virtual host `host` serves, and waits at most `wait`
+    /// for each payload's graph acknowledgement.
+    pub(crate) fn new(uri: String, host: &str, wait: Duration) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            uri,
+            host: host.to_owned(),
+            wait,
+        }
+    }
+
     async fn post(&self, payload: &str) -> io::Result<reqwest::Response> {
         self.client
             .post(&self.uri)

@@ -4,7 +4,7 @@
 //!
 //! - **Owns.** Posting numbered payloads to one HTTP endpoint, one after another at a bounded rate,
 //!   counting the ones the endpoint admitted, and ending between two payloads.
-//! - **Depends on.** The address of a node's HTTP listener and the harness's HTTP request.
+//! - **Depends on.** The endpoint, which decides whether its answer takes a payload.
 //! - **Must not know.** Whether the node is a process of its own or runs inside this one, or what
 //!   its graph makes of a payload.
 
@@ -17,7 +17,7 @@ use nervix_primitives::{
     time::{sleep, timeout},
 };
 
-use super::cluster::publish_http_uri_with_headers;
+use super::http_intake::HttpIntake;
 
 /// How long the load waits after one payload's answer before it posts the next payload.
 const PAUSE: Duration = Duration::from_millis(10);
@@ -65,11 +65,10 @@ impl std::fmt::Debug for HttpLoad {
 }
 
 impl HttpLoad {
-    /// Posts the templates to `uri` over and over in the order given, each payload with the next
-    /// number from `first_id` on.
+    /// Posts the templates to `intake` over and over in the order given, each payload with the
+    /// next number from `first_id` on.
     pub(crate) fn start(
-        uri: String,
-        host: &str,
+        intake: HttpIntake,
         first_id: u64,
         payload_templates: Vec<String>,
     ) -> io::Result<Self> {
@@ -93,8 +92,7 @@ impl HttpLoad {
         let traffic = Traffic {
             ending: ending.clone(),
             observation: publish,
-            uri,
-            host: host.to_string(),
+            intake,
             payload_templates,
         };
         Ok(Self {
@@ -102,6 +100,11 @@ impl HttpLoad {
             observation,
             _task: AbortOnDropHandle::new(nervix_primitives::task::spawn(traffic.run(first_id))),
         })
+    }
+
+    /// How many payloads the endpoint admitted so far.
+    pub(crate) fn admitted(&self) -> u64 {
+        self.observation.borrow().admitted
     }
 
     /// Waits until the endpoint admitted `expected` payloads in all.
@@ -136,7 +139,7 @@ impl HttpLoad {
             Ok(result) => result,
             Err(_) => Err(io::Error::other(format!(
                 "the endpoint admitted {} of {expected} HTTP load payloads within {}",
-                self.observation.borrow().admitted,
+                self.admitted(),
                 humantime::format_duration(OBSERVATION_TIMEOUT),
             ))),
         }
@@ -144,8 +147,8 @@ impl HttpLoad {
 
     /// Waits until the endpoint admitted `more` payloads beyond the ones it admitted so far.
     pub(crate) async fn wait_for_more_admissions(&mut self, more: u64) -> io::Result<()> {
-        let admitted = self.observation.borrow().admitted;
-        let expected = admitted
+        let expected = self
+            .admitted()
             .checked_add(more)
             .assured("one scenario posts far fewer than u64::MAX payloads");
         self.wait_for_admissions(expected).await
@@ -194,8 +197,7 @@ impl HttpLoad {
 struct Traffic {
     ending: CancellationToken,
     observation: watch::Sender<Observation>,
-    uri: String,
-    host: String,
+    intake: HttpIntake,
     payload_templates: Vec<String>,
 }
 
@@ -210,15 +212,7 @@ impl Traffic {
                 return;
             }
             let payload = template.replace(NUMBER, &number.to_string());
-            let published = publish_http_uri_with_headers(
-                self.uri.clone(),
-                &self.host,
-                payload.as_bytes(),
-                "application/json",
-                &[],
-            )
-            .await;
-            if let Err(error) = published {
+            if let Err(error) = self.intake.post_once(&payload).await {
                 let error = error.to_string();
                 self.say(admitted, Standing::Refused { error });
                 return;

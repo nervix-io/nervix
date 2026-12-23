@@ -2836,7 +2836,9 @@ its leading dashes and the value is written as the command line reads it, for ex
 cluster's own from that node's next launch on, in the order the scenario named them, by rendering
 the node's settings as options, appending the named ones and reading the result with the server's
 own options groups, so a later setting of the same name replaces an earlier one and no setting
-needs a step of its own.
+needs a step of its own. A member of a real-process cluster takes its named settings as options of
+its command line, at its first launch and at every restart, so a scenario names them before the step
+that starts the cluster.
 
 A setting the node refuses fails its launch before the node is spawned, with the refusal's whole
 report, and that failure is terminal. A scenario whose subject is the refusal starts the node with

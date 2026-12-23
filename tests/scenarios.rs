@@ -213,7 +213,7 @@ use crate::common::{
         HeldResourceUpload, HeldUploadProgress, ServerProcess, ServerProcessLaunch,
         ServerProcessOption, describe_exit,
     },
-    server_process_cluster::ServerProcessCluster,
+    server_process_cluster::{ProcessClusterStart, ServerProcessCluster},
     sqs_answer_hold::SqsAnswerHold,
     sqs_answer_script::{SqsAnswerScript, SqsRefusal, SqsRequestRefusal},
     stallable_tcp_proxy::StallableTcpProxy,
@@ -881,6 +881,8 @@ struct ScenarioWorld {
     named_background_plexus: BTreeMap<String, AbortOnDropHandle<Result<String, String>>>,
     background_command_result:
         Option<AbortOnDropHandle<std::io::Result<nervix_client_wire::CommandOutcome>>>,
+    /// Command requests that named clients run in the background.
+    client_requests: domain_sync::ClientRequests,
     background_http_publish: Option<AbortOnDropHandle<std::io::Result<()>>>,
     background_https_publish: Option<BackgroundHttpsPublish>,
     stallable_tcp_proxies: BTreeMap<String, StallableTcpProxy>,
@@ -12184,6 +12186,7 @@ async fn given_memory_pressure_is_configured(
 /// sets it and the value written as the command line reads it. A setting applies over the
 /// cluster's own settings from the node's next start, and tags replace the node's tags, each read
 /// and validated exactly as `nervix-server` reads them, so a scenario needs no step per option.
+/// The members of a real-process cluster take what a scenario names before the cluster starts.
 #[given(regex = r"^(\S+) starts with (\S+) = (\S+)$")]
 fn given_node_starts_with_setting(
     world: &mut ScenarioWorld,
@@ -12191,6 +12194,10 @@ fn given_node_starts_with_setting(
     name: String,
     value: String,
 ) {
+    assert!(
+        world.server_process_cluster.is_none(),
+        "a real-process cluster has read the settings of its members when it started"
+    );
     let node_id = expand_placeholders(world, &node_id);
     if name == NODE_TAGS_OPTION {
         match world.cluster.as_mut() {

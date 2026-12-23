@@ -14,7 +14,11 @@
 
 use cucumber::{gherkin::Step, then, when};
 
-use crate::{ScenarioWorld, common::http_load::HttpLoad, docstring, expand_placeholders};
+use crate::{
+    ScenarioWorld,
+    common::{http_intake::HttpIntake, http_load::HttpLoad},
+    docstring, expand_placeholders,
+};
 
 /// The one load of a scenario.
 #[derive(Debug)]
@@ -72,7 +76,8 @@ fn when_http_load_on_node_begins(
         .cluster()
         .http_uri(&node, &path)
         .unwrap_or_else(|error| panic!("node {node:?} serves no HTTP endpoint: {error}"));
-    keep_load(world, HttpLoad::start(uri, &host, first_id, templates));
+    let intake = HttpIntake::Admitting { uri, host };
+    keep_load(world, HttpLoad::start(intake, first_id, templates));
 }
 
 /// Posts to one member of a real-process cluster.
@@ -92,12 +97,41 @@ fn when_http_load_on_server_process_node_begins(
     let host = expand_placeholders(world, &host);
     let path = expand_placeholders(world, &path);
     let templates = payload_templates(world, step);
-    let started = world
+    let uri = world
         .server_process_cluster
         .as_ref()
         .expect("a preceding step started a real-process cluster")
-        .start_http_load(&node, &host, &path, first_id, templates);
-    keep_load(world, started);
+        .http_uri(&node, &path)
+        .unwrap_or_else(|error| panic!("the HTTP load has no node to post to: {error}"));
+    let intake = HttpIntake::Admitting { uri, host };
+    keep_load(world, HttpLoad::start(intake, first_id, templates));
+}
+
+/// Posts to an endpoint of one member of a real-process cluster that answers once the graph has
+/// completed a payload. Every payload this load counts has therefore changed all it changes.
+#[when(
+    expr = "acknowledged HTTP load on server process node {string} begins at id {int} with host \
+            {string} path {string}"
+)]
+fn when_acknowledged_http_load_on_server_process_node_begins(
+    world: &mut ScenarioWorld,
+    node: String,
+    first_id: u64,
+    host: String,
+    path: String,
+    #[step] step: &Step,
+) {
+    let node = expand_placeholders(world, &node);
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let templates = payload_templates(world, step);
+    let intake = world
+        .server_process_cluster
+        .as_ref()
+        .expect("a preceding step started a real-process cluster")
+        .acknowledging_intake(&node, &host, &path)
+        .unwrap_or_else(|error| panic!("the HTTP load has no node to post to: {error}"));
+    keep_load(world, HttpLoad::start(intake, first_id, templates));
 }
 
 /// Posts to a single server process.
@@ -115,12 +149,13 @@ fn when_http_load_against_server_process_begins(
     let host = expand_placeholders(world, &host);
     let path = expand_placeholders(world, &path);
     let templates = payload_templates(world, step);
-    let started = world
+    let uri = world
         .server_process
         .as_ref()
         .expect("a nervix-server process must be started first")
-        .start_http_load(&host, &path, first_id, templates);
-    keep_load(world, started);
+        .http_uri(&path);
+    let intake = HttpIntake::Admitting { uri, host };
+    keep_load(world, HttpLoad::start(intake, first_id, templates));
 }
 
 #[then(expr = "the HTTP load admits at least {int} payloads")]
@@ -138,6 +173,13 @@ async fn then_http_load_admits_more(world: &mut ScenarioWorld, more: u64) {
         .wait_for_more_admissions(more)
         .await
         .unwrap_or_else(|error| panic!("{error}"));
+}
+
+/// Keeps how far the load came by now, for a scenario that says what must survive from here on.
+#[then(expr = "the number of payloads the HTTP load got admitted is saved as placeholder {string}")]
+fn then_admitted_payloads_are_saved(world: &mut ScenarioWorld, placeholder: String) {
+    let admitted = running_load(world).admitted();
+    world.placeholders.insert(placeholder, admitted.to_string());
 }
 
 /// Ends the load between two payloads, so its endpoint admitted every payload it posted.

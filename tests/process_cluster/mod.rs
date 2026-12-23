@@ -2,10 +2,11 @@
 //! keep running or after the whole cluster restarts.
 //!
 //! Layer: test harness.
-//! - **Owns.** Starting real-process clusters with a registry-view build hold or a seeded state
-//!   snapshot interval, naming members by role, killing and restarting one or all members from
-//!   their databases, posting HTTP payloads, connecting clients, and reading public descriptions
-//!   and cluster status through the leader.
+//! - **Owns.** Starting real-process clusters with a registry-view build hold, a seeded state
+//!   snapshot interval or the settings and tags a scenario names for single nodes, naming members
+//!   by role, killing and restarting one or all members from their databases, posting HTTP
+//!   payloads, connecting clients, and reading public descriptions and cluster status through the
+//!   leader.
 //! - **Depends on.** The real-process cluster fixture, the scenario's placeholders, its named
 //!   clients and its Plexus statement splitting.
 //! - **Must not know.** How the server reacts to a fault; scenarios observe that through the
@@ -30,6 +31,55 @@ impl ScenarioWorld {
         self.server_process_cluster
             .as_mut()
             .verified("a preceding step started a real-process cluster")
+    }
+
+    /// Starts the scenario's one real-process cluster. Beside `options`, which every member takes,
+    /// each member takes the settings and tags the scenario named for it.
+    async fn start_process_cluster(&mut self, node_count: usize, options: &[ServerProcessOption]) {
+        assert!(
+            self.server_process_cluster.is_none(),
+            "a scenario starts at most one real-process cluster"
+        );
+        initialize_scenario_identity(self);
+        let start = ProcessClusterStart {
+            options: options.to_vec(),
+            member_options: self.named_member_options(),
+            bootstrap_held: self.server_process_held_ports.take(),
+        };
+        let started = ServerProcessCluster::start_members_with(node_count, start).await;
+        self.server_process_cluster =
+            Some(started.unwrap_or_else(|error| {
+                panic!("failed to start the real-process cluster: {error}")
+            }));
+    }
+
+    /// The settings and tags the scenario named for single nodes, as options of each node's
+    /// command line. The last value named for a setting is the one the node starts with, as in an
+    /// in-process cluster.
+    fn named_member_options(&self) -> BTreeMap<String, Vec<ServerProcessOption>> {
+        let mut named = BTreeMap::<&str, BTreeMap<&str, &str>>::new();
+        for (node_id, settings) in &self.cluster_config.node_setting_overrides {
+            let options = named.entry(node_id).or_default();
+            for setting in settings {
+                options.insert(&setting.name, &setting.value);
+            }
+        }
+        for (node_id, tags) in &self.cluster_config.node_tags {
+            let options = named.entry(node_id).or_default();
+            options.insert(NODE_TAGS_OPTION, tags);
+        }
+        let mut member_options = BTreeMap::new();
+        for (node_id, options) in named {
+            let mut written = Vec::new();
+            for (name, value) in options {
+                written.push(ServerProcessOption::Written {
+                    option: format!("--{name}"),
+                    value: value.to_string(),
+                });
+            }
+            member_options.insert(node_id.to_string(), written);
+        }
+        member_options
     }
 }
 
@@ -90,18 +140,7 @@ fn given_another_socket_holds_next_bootstrap_member_port(
 #[given("a 3 node nervix-server process cluster is started")]
 #[when("a 3 node nervix-server process cluster is started")]
 async fn given_plain_server_process_cluster_is_started(world: &mut ScenarioWorld) {
-    assert!(
-        world.server_process_cluster.is_none(),
-        "a scenario starts at most one real-process cluster"
-    );
-    initialize_scenario_identity(world);
-    let started = match world.server_process_held_ports.take() {
-        Some(held) => ServerProcessCluster::start_holding_bootstrap_ports(&[], held).await,
-        None => ServerProcessCluster::start(&[]).await,
-    };
-    world.server_process_cluster = Some(
-        started.unwrap_or_else(|error| panic!("failed to start the real-process cluster: {error}")),
-    );
+    world.start_process_cluster(3, &[]).await;
 }
 
 /// Starts three real processes, each of which holds the first registry view build of a start
@@ -110,15 +149,9 @@ async fn given_plain_server_process_cluster_is_started(world: &mut ScenarioWorld
 async fn given_server_process_cluster_with_registry_view_build_holds_is_started(
     world: &mut ScenarioWorld,
 ) {
-    assert!(
-        world.server_process_cluster.is_none(),
-        "a scenario starts at most one real-process cluster"
-    );
-    initialize_scenario_identity(world);
-    let started = ServerProcessCluster::start(&[ServerProcessOption::RegistryViewBuildHold]).await;
-    world.server_process_cluster = Some(
-        started.unwrap_or_else(|error| panic!("failed to start the real-process cluster: {error}")),
-    );
+    world
+        .start_process_cluster(3, &[ServerProcessOption::RegistryViewBuildHold])
+        .await;
 }
 
 /// Starts a cluster of one or three real processes whose first bootstrap seeds the state snapshot
@@ -132,21 +165,14 @@ async fn given_sized_server_process_cluster_is_started(
     node_count: usize,
     interval: String,
 ) {
-    assert!(
-        world.server_process_cluster.is_none(),
-        "a scenario starts at most one real-process cluster"
-    );
     let interval =
         parse_duration_text(&interval).expect("the state snapshot interval is a valid duration");
-    initialize_scenario_identity(world);
-    let started = ServerProcessCluster::start_sized(
-        node_count,
-        &[ServerProcessOption::StateSnapshotInterval(interval)],
-    )
-    .await;
-    world.server_process_cluster = Some(
-        started.unwrap_or_else(|error| panic!("failed to start the real-process cluster: {error}")),
-    );
+    world
+        .start_process_cluster(
+            node_count,
+            &[ServerProcessOption::StateSnapshotInterval(interval)],
+        )
+        .await;
 }
 
 #[when(
@@ -196,6 +222,64 @@ async fn when_server_process_node_eventually_accepts_http_payload(
         .await
         .unwrap_or_else(|error| {
             panic!("server process node '{node_id}' never admitted the http payload: {error}")
+        });
+}
+
+/// Posts to an endpoint that answers once the graph has completed the payload, until it says so,
+/// as it does once the member has installed the endpoint. An attempt that is refused may still have
+/// reached the graph, so a scenario that counts records sends a payload its graph knows again.
+#[when(
+    expr = "server process node {string} eventually acknowledges http payload with host {string} \
+            path {string}"
+)]
+async fn when_server_process_node_eventually_acknowledges_http_payload(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    host: String,
+    path: String,
+    #[step] step: &Step,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let payload = expand_placeholders(world, docstring(step));
+    let cluster = world.process_cluster_mut();
+    let intake = cluster
+        .acknowledging_intake(&node_id, &host, &path)
+        .unwrap_or_else(|error| panic!("the payload has no node to go to: {error}"));
+    cluster
+        .post_until_taken(&node_id, &intake, &payload)
+        .await
+        .unwrap_or_else(|error| {
+            panic!("server process node '{node_id}' did not acknowledge the payload: {error}")
+        });
+}
+
+/// Posts once to an endpoint that answers once the graph has completed the payload. Any other
+/// answer fails the step, so the payload has changed all it changes, and has done so once.
+#[when(
+    expr = "server process node {string} acknowledges one http payload with host {string} path \
+            {string}"
+)]
+async fn when_server_process_node_acknowledges_one_http_payload(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    host: String,
+    path: String,
+    #[step] step: &Step,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let payload = expand_placeholders(world, docstring(step));
+    world
+        .process_cluster()
+        .acknowledging_intake(&node_id, &host, &path)
+        .unwrap_or_else(|error| panic!("the payload has no node to go to: {error}"))
+        .post_once(&payload)
+        .await
+        .unwrap_or_else(|error| {
+            panic!("server process node '{node_id}' did not acknowledge the payload: {error}")
         });
 }
 
