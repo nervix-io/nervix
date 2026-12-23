@@ -186,6 +186,11 @@ pub(crate) enum ServerProcessOption {
     ShutdownTimeout(Duration),
     /// Arm both service-ending controls at separate paths in each child process's private directory.
     FatalShutdownTriggers,
+    /// Let a scenario fail `operation`, a local database operation named
+    /// `<database>:<store>:<operation>`, once in the process it chooses, and break a flush of that
+    /// process's node database in the background. Both wait for their trigger in the process's
+    /// private directory.
+    LocalDatabaseFailures { operation: Option<String> },
     /// Arm, in each child process's private directory, the trigger whose file holds the first
     /// registry view build of the next start between two domains.
     RegistryViewBuildHold,
@@ -251,6 +256,10 @@ pub(crate) enum TraceCollectorEndpoint {
     /// `NERVIX_NODE_TRACE_EXPORT_OTLP_ENDPOINT`, the option's environment twin.
     EnvironmentTwin(String),
 }
+
+/// The private trigger files of [`ServerProcessOption::LocalDatabaseFailures`].
+const LOCAL_DATABASE_TRIGGER: &str = "fail-local-database";
+const LOCAL_DATABASE_BACKGROUND_TRIGGER: &str = "fail-local-database-background";
 
 /// The option that provisions the default user's initial password, which the fixture writes
 /// unless a scenario writes it itself.
@@ -339,6 +348,20 @@ impl ServerProcessOption {
                     .env(
                         "NERVIX_TEST_NODE_FILE_FAULT_TRIGGER",
                         root.join(NODE_FILE_FAULT_TRIGGER),
+                    );
+            }
+            Self::LocalDatabaseFailures { operation } => {
+                if let Some(operation) = operation {
+                    command.env("NERVIX_TEST_LOCAL_DATABASE_FAILURE", operation);
+                }
+                command
+                    .env(
+                        "NERVIX_TEST_LOCAL_DATABASE_TRIGGER",
+                        root.join(LOCAL_DATABASE_TRIGGER),
+                    )
+                    .env(
+                        "NERVIX_TEST_LOCAL_DATABASE_BACKGROUND_TRIGGER",
+                        root.join(LOCAL_DATABASE_BACKGROUND_TRIGGER),
                     );
             }
             Self::RegistryViewBuildHold => {
@@ -1660,6 +1683,17 @@ impl ServerProcess {
                     "unknown vital test service {service:?}"
                 )));
             }
+        };
+        std::fs::write(self.root.path().join(file), b"")
+    }
+
+    /// Fails the next local database operation [`ServerProcessOption::LocalDatabaseFailures`]
+    /// armed in this process, or with `background`, a flush of its node database.
+    pub(crate) fn trigger_local_database_failure(&self, background: bool) -> io::Result<()> {
+        let file = if background {
+            LOCAL_DATABASE_BACKGROUND_TRIGGER
+        } else {
+            LOCAL_DATABASE_TRIGGER
         };
         std::fs::write(self.root.path().join(file), b"")
     }
