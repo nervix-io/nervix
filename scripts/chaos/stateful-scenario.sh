@@ -776,7 +776,7 @@ run_stateful() {
                      materialized_relay: ($enrich[0] | {verdict, checks, versions_after_recovery, replay_duplicates, durability, failures}),
                      wasm_processor: ($counter[0] | {verdict, checks, replay_excess_after_recovery, replay_duplicates, durability, failures}),
                      inferencer: ($inferencer[0] | {verdict, checks, restored_counts, final_counts, count_excess, replay_duplicates, durability, failures}),
-                     inspection: ($inspection[0] | {verdict, owners, stages, outage, failover_refusals, stale_continuation, failures})},
+                     inspection: ($inspection[0] | {verdict, owners, stages, outage, failover_refusals, resumed_continuation, failures})},
           evidence_class: (if $fault == "none" then "healthy baseline" else "process and network faults on one host; host power loss and storage corruption are not established" end),
           qualification_limit: $milestone[0].not_observable}' \
         >"${artifact_dir}/results/${scenario}-progress.json"

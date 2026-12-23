@@ -15,12 +15,12 @@ Feature: State reads in key order
       CREATE UNPACED DOMAIN {{domain}};
       CREATE RESOURCE inference;
       UPLOAD RESOURCE inference VERSION '{{onnx_model}}';
-      CREATE SCHEMA event ( tenant STRING, user_id I64, txn_id I64, vector ARRAY<F32, 2> );
+      CREATE SCHEMA event ( tenant STRING, user_id I64, txn_id I64, vector ARRAY< F32, 2 > );
       CREATE SCHEMA payment ( tenant STRING, user_id I64, txn_id I64, amount I64 );
       CREATE SCHEMA paid ( txn_id I64, amount I64 );
       CREATE SCHEMA summary ( samples I64 );
-      CREATE SCHEMA scored ( score ARRAY<F32, 1> );
-      CREATE SCHEMA running_state ( total ARRAY<F32, 2> );
+      CREATE SCHEMA scored ( score ARRAY< F32, 1 > );
+      CREATE SCHEMA running_state ( total ARRAY< F32, 2 > );
       CREATE SCHEMA txn ( txn_id I64 );
       CREATE SCHEMA user_key ( tenant STRING, user_id I64 );
       CREATE JAQ JSON CODEC event_codec TO SCHEMA event
@@ -71,9 +71,9 @@ Feature: State reads in key order
         TO summaries SET samples = COUNT(input.txn_id);
       CREATE INFERENCER running FROM incoming
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector, 'state_in' DENSE TENSOR<F32>[2] = state.total }
-        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' DENSE TENSOR<F32>[2] }
-        OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
+        INPUTS { 'features' DENSE TENSOR< F32 >[2] = input.vector, 'state_in' DENSE TENSOR< F32 >[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' DENSE TENSOR< F32 >[2] }
+        OUTPUT SCHEMA { 'score' DENSE TENSOR< F32 >[1] }
         PARAMETRIZED BY by_user
         TO scored SET score = score FLUSH IMMEDIATE;
       START;
