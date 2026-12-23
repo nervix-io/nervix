@@ -36,7 +36,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::{
     net::{TcpListener as TokioTcpListener, TcpSocket, TcpStream},
     stream::StreamExt,
-    sync::{CancellationToken, oneshot, watch},
+    sync::{CancellationToken, watch},
     task::JoinHandle,
     time::{Instant, sleep},
 };
@@ -786,8 +786,9 @@ impl StallableTcpProxy {
     /// Forward `bytes` more bytes clients write, counted across every connection, then cut the
     /// connection that carries the next one: the proxy forwards none of that connection's later
     /// bytes and resets it, as a connection that breaks partway through a transfer, and leaves
-    /// `dependency` of its other side. The cut fires once, and connections opened after it are
-    /// forwarded as before.
+    /// `dependency` of its other side. The client never reads what the dependency answers to the
+    /// last bytes or to the end of its stream. The cut fires once, and connections opened after it
+    /// are forwarded as before.
     pub(crate) fn cut_after(&self, bytes: usize, dependency: DependencySide) {
         self.cut.send_replace(CutState::Armed {
             remaining: bytes,
@@ -846,13 +847,19 @@ struct ForwardingGates {
 }
 
 /// Forward one accepted connection in both directions through the stall gate until it ends, a
-/// reset is requested or its client writes past the armed cut.
-async fn forward_through_stall_gate(
-    downstream: &mut TcpStream,
-    upstream: &mut TcpStream,
+/// reset is requested or its client writes past the armed cut. A cut ends both directions first, and
+/// only then hands the dependency the last bytes before it and, where the cut ends the dependency's
+/// side, the end of its stream: no answer to either reaches the client.
+async fn forward_through_stall_gate<Downstream, Upstream>(
+    downstream: &mut Downstream,
+    upstream: &mut Upstream,
     gates: ForwardingGates,
     context: ForwardingContext<'_>,
-) -> ForwardingEnd {
+) -> ForwardingEnd
+where
+    Downstream: AsyncRead + AsyncWrite + Unpin,
+    Upstream: AsyncRead + AsyncWrite + Unpin,
+{
     let ForwardingGates {
         gate,
         mut resets,
@@ -860,71 +867,86 @@ async fn forward_through_stall_gate(
         delivered,
         cancellation,
     } = gates;
-    // Told once the client writes past the armed cut, which ends both directions at once.
-    let (cut_reached, cut_observed) = oneshot::channel();
     let stopped = cancellation.clone();
-    let (downstream_read, downstream_write) = downstream.split();
-    let (upstream_read, upstream_write) = upstream.split();
-    let upstream_gate = gate.clone();
-    let upstream_cancellation = cancellation.clone();
-    let upstream_copy = async {
-        let copied = copy_through_stall_gate(
-            downstream_read,
-            upstream_write,
-            upstream_gate,
-            upstream_cancellation,
-            CopyAccounting {
-                cut: Some(&cut),
-                delivered: None,
-            },
-        )
-        .await;
-        if let Ok(CopyEnd::Cut(dependency)) = copied {
-            cut_reached
-                .send(dependency)
-                .discarded("a connection that already ended needs no cut");
-        }
-        copied
-    };
-    let downstream_copy = async {
-        match context.protocol {
-            ForwardingProtocol::Tcp => {
-                copy_through_stall_gate(
-                    upstream_read,
-                    downstream_write,
-                    gate,
-                    cancellation,
+    let forwarded = async {
+        let copied = {
+            let (downstream_read, downstream_write) = tokio::io::split(&mut *downstream);
+            let (upstream_read, upstream_write) = tokio::io::split(&mut *upstream);
+            let upstream_gate = gate.clone();
+            let upstream_cancellation = cancellation.clone();
+            // A reached cut is this direction's error, so it ends the other one at once.
+            let upstream_copy = async {
+                let copied = copy_through_stall_gate(
+                    downstream_read,
+                    upstream_write,
+                    upstream_gate,
+                    upstream_cancellation,
                     CopyAccounting {
-                        cut: None,
-                        delivered: Some(&delivered),
+                        cut: Some(&cut),
+                        delivered: None,
                     },
                 )
-                .await
+                .await;
+                if let Ok(CopyEnd::Cut(reached)) = copied {
+                    return Err(reached);
+                }
+                copied.discarded("a forwarded connection ends with whichever side failed");
+                Ok(())
+            };
+            let downstream_copy = async {
+                let copied = match context.protocol {
+                    ForwardingProtocol::Tcp => {
+                        copy_through_stall_gate(
+                            upstream_read,
+                            downstream_write,
+                            gate,
+                            cancellation,
+                            CopyAccounting {
+                                cut: None,
+                                delivered: Some(&delivered),
+                            },
+                        )
+                        .await
+                    }
+                    ForwardingProtocol::Pulsar => forward_pulsar_responses(
+                        upstream_read,
+                        downstream_write,
+                        gate,
+                        cancellation,
+                        &context,
+                    )
+                    .await
+                    .map(|()| CopyEnd::Ended),
+                };
+                copied.discarded("a forwarded connection ends with whichever side failed");
+                Ok(())
+            };
+            tokio::try_join!(upstream_copy, downstream_copy)
+        };
+        let Err(ReachedCut {
+            last_bytes,
+            dependency,
+        }) = copied
+        else {
+            return ForwardingEnd::Finished;
+        };
+        let handed_over = async {
+            upstream.write_all(&last_bytes).await?;
+            match dependency {
+                // The dependency reads every forwarded byte, then the end of the stream.
+                DependencySide::Ends => upstream.shutdown().await,
+                DependencySide::StaysOpen => Ok(()),
             }
-            ForwardingProtocol::Pulsar => forward_pulsar_responses(
-                upstream_read,
-                downstream_write,
-                gate,
-                cancellation,
-                &context,
-            )
+        };
+        handed_over
             .await
-            .map(|()| CopyEnd::Ended),
-        }
+            .discarded("a dependency that closed its side takes nothing more");
+        ForwardingEnd::Cut(dependency)
     };
-    let both_directions = async { tokio::join!(upstream_copy, downstream_copy) };
     nervix_primitives::select! {
         biased;
-        Ok(dependency) = cut_observed => ForwardingEnd::Cut(dependency),
         _ = stopped.cancelled() => ForwardingEnd::Stopped,
-        (upstream_copied, downstream_copied) = both_directions => {
-            if let Ok(CopyEnd::Cut(dependency)) = upstream_copied {
-                return ForwardingEnd::Cut(dependency);
-            }
-            upstream_copied.discarded("a forwarded connection ends with whichever side failed");
-            downstream_copied.discarded("a forwarded connection ends with whichever side failed");
-            ForwardingEnd::Finished
-        }
+        end = forwarded => end,
         requested = resets.changed() => match requested {
             Ok(()) => ForwardingEnd::ResetRequested,
             Err(_) => ForwardingEnd::Stopped,
@@ -933,12 +955,21 @@ async fn forward_through_stall_gate(
 }
 
 /// How one direction of a forwarded connection stopped copying.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 enum CopyEnd {
     /// Its reader ended or the proxy stopped.
     Ended,
     /// The client wrote a byte past the armed cut, which was not forwarded.
-    Cut(DependencySide),
+    Cut(ReachedCut),
+}
+
+/// Where the client's direction stopped at the armed cut.
+#[derive(Debug)]
+struct ReachedCut {
+    /// The bytes before the cut that this direction read last, which it did not forward.
+    last_bytes: Vec<u8>,
+    /// What the cut leaves of the dependency's side.
+    dependency: DependencySide,
 }
 
 /// Hold one connection a silent proxy accepted, reading nothing and writing nothing, until a reset
@@ -972,8 +1003,6 @@ impl Drop for StallableTcpProxy {
     }
 }
 
-/// Copy one direction of a forwarded connection. Only the client's direction passes `cut`, so
-/// only bytes a client writes count against an armed cut.
 /// What one direction of a forwarded connection counts as it copies.
 struct CopyAccounting<'a> {
     /// The armed cut the client's bytes count toward, in the client-to-dependency direction.
@@ -982,6 +1011,8 @@ struct CopyAccounting<'a> {
     delivered: Option<&'a watch::Sender<u64>>,
 }
 
+/// Copy one direction of a forwarded connection. Only the client's direction passes `cut`, so
+/// only bytes a client writes count against an armed cut.
 async fn copy_through_stall_gate<Reader, Writer>(
     mut reader: Reader,
     mut writer: Writer,
@@ -1035,13 +1066,11 @@ where
                 forwarded,
                 dependency,
             } => {
-                writer.write_all(&buffer[..forwarded]).await?;
-                match dependency {
-                    // The dependency reads every forwarded byte, then the end of the stream.
-                    DependencySide::Ends => writer.shutdown().await?,
-                    DependencySide::StaysOpen => {}
-                }
-                return Ok(CopyEnd::Cut(dependency));
+                buffer.truncate(forwarded);
+                return Ok(CopyEnd::Cut(ReachedCut {
+                    last_bytes: buffer,
+                    dependency,
+                }));
             }
         }
     }
@@ -1116,4 +1145,152 @@ async fn wait_for_proxy_resume(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cut_answer_tests {
+    //! Layer: test harness.
+    //! Owns: the regression for an answer the cut itself draws from a dependency.
+    //! Depends on: the forwarding of one connection, over streams in memory.
+    //! Must not know: sockets, Nervix or any protocol a connection carries.
+
+    /// A dependency can answer what the cut does to it, the last bytes it gets and the end of its
+    /// stream, before the proxy's thread runs again and ends the client's connection. This one
+    /// always does. Its client must read none of it: the connection broke in the middle of what the
+    /// client wrote, so whether the dependency took it is unknown.
+    #[nervix_primitives::test]
+    async fn a_client_never_reads_what_the_cut_draws_from_its_dependency() {
+        use std::{
+            pin::Pin,
+            task::{Context, Poll, Waker},
+        };
+
+        use tokio::io::ReadBuf;
+
+        use super::*;
+
+        /// Answers every write and the end of its stream at once, and keeps what it saw of both.
+        #[derive(Default)]
+        struct PromptDependency {
+            read: Vec<u8>,
+            ended: bool,
+            unread_answers: Vec<u8>,
+            answers_awaited: Option<Waker>,
+        }
+
+        impl PromptDependency {
+            fn answer(&mut self, answer: &[u8]) {
+                self.unread_answers.extend_from_slice(answer);
+                if let Some(reader) = self.answers_awaited.take() {
+                    reader.wake();
+                }
+            }
+        }
+
+        impl AsyncWrite for PromptDependency {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                bytes: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.read.extend_from_slice(bytes);
+                self.answer(b"[an answer to these bytes]");
+                Poll::Ready(Ok(bytes.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                self.ended = true;
+                self.answer(b"[an answer to a request that ended early]");
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncRead for PromptDependency {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                context: &mut Context<'_>,
+                buffer: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.unread_answers.is_empty() {
+                    self.answers_awaited = Some(context.waker().clone());
+                    return Poll::Pending;
+                }
+                buffer.put_slice(&std::mem::take(&mut self.unread_answers));
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        for dependency in [DependencySide::Ends, DependencySide::StaysOpen] {
+            nervix_primitives::task::consume_budget().await;
+            let (mut client, mut downstream) = tokio::io::duplex(1024);
+            client
+                .write_all(b"abcdefg")
+                .await
+                .assured("the stream holds far more than seven bytes");
+            let mut upstream = PromptDependency::default();
+            let (_paused, paused) = watch::channel(false);
+            let (_stall, stall) = watch::channel(Stall::default());
+            let (_resets, resets) = watch::channel(());
+            let (cut, _) = watch::channel(CutState::Armed {
+                remaining: 5,
+                dependency,
+            });
+            let (delivered, _) = watch::channel(0);
+            let (_announced, announced_max_message_size) = watch::channel(None);
+            let (accepted, _) = watch::channel(Vec::new());
+
+            let end = forward_through_stall_gate(
+                &mut downstream,
+                &mut upstream,
+                ForwardingGates {
+                    gate: StallGate {
+                        paused,
+                        stall,
+                        ordinal: 0,
+                    },
+                    resets,
+                    cut,
+                    delivered,
+                    cancellation: CancellationToken::new(),
+                },
+                ForwardingContext {
+                    protocol: ForwardingProtocol::Tcp,
+                    local_addr: SocketAddr::new(HOST, 0),
+                    connection: &ConnectionEnd {
+                        accepted,
+                        ordinal: 0,
+                    },
+                    announced_max_message_size,
+                },
+            )
+            .await;
+
+            assert!(
+                matches!(end, ForwardingEnd::Cut(left) if left == dependency),
+                "the cut that leaves {dependency:?} ended the connection as {end:?}"
+            );
+            assert_eq!(
+                upstream.read, b"abcde",
+                "the dependency got the bytes before the cut"
+            );
+            assert_eq!(upstream.ended, dependency == DependencySide::Ends);
+            drop(downstream);
+            let mut answers = String::new();
+            client
+                .read_to_string(&mut answers)
+                .await
+                .assured("a stream in memory ends once its other side is dropped");
+            assert_eq!(
+                answers, "",
+                "the client read an answer the cut drew ({dependency:?})"
+            );
+        }
+    }
 }
