@@ -714,6 +714,7 @@ mod peer_retry;
 mod relay_body_queue;
 mod relay_grant_capacity;
 mod relay_owners;
+mod relay_row_descriptions;
 mod relay_send_progress;
 pub(crate) mod resolver;
 mod stream_opening;
@@ -1939,7 +1940,8 @@ fn each_relay_grant_refusal_counts_under_its_own_reason_and_fails_a_request_by_i
             | RelayGrantRefusal::ContentConflict
             | RelayGrantRefusal::OutOfOrder
             | RelayGrantRefusal::AdmissionActive
-            | RelayGrantRefusal::ChannelUnopened => StreamResetReason::Peer,
+            | RelayGrantRefusal::ChannelUnopened
+            | RelayGrantRefusal::RowDescriptions => StreamResetReason::Peer,
         };
         assert_eq!(class, expected, "{refusal}");
         assert_eq!(

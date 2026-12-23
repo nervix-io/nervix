@@ -3,7 +3,9 @@
 Committed node capabilities are control-plane configuration. A retained outbound peer pool owns
 their coherent receive-bound publication; changing it replaces neither slots nor stream-release
 waiters. Relay sends read that retained publication after their existing target selection.
-`RelaySliceCursor` owns contiguous unadmitted ranges. Only confirmed admission advances its prefix,
+`RelaySliceCursor` owns contiguous unadmitted ranges and decides which part of a batch goes next: it
+judges a part against the bounds its receiver named, and halves one with more rows than either node
+describes at once. Only confirmed admission advances its prefix,
 and the remote ACK owner admits the same registration range. Refusal and cancellation never
 reassign an admitted prefix. The publication/cursor Shuttle check explores a lowering publication
 racing stale sizing and admission; it observes owner operations, not ArcSwap internals or networks.

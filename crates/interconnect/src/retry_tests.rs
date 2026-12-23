@@ -510,6 +510,10 @@ fn an_envelope_failure_no_later_send_avoids_ends_its_sends_as_a_requests_does() 
             },
             RetryEnd::Unavoidable,
         ),
+        (
+            TransportError::RelayRowDescriptions { limit: 1 },
+            RetryEnd::Unavoidable,
+        ),
     ];
     for (failure, end) in cases {
         let failed = Report::new(failure);

@@ -206,6 +206,7 @@ class InventoryTests(unittest.TestCase):
             "relay-channel-lifetimes",
             "partition-follower-rounds",
             "interconnect-slot-lifetimes",
+            "interconnect-relay-parts",
             "runtime-checkpoint-description-wire",
             "runtime-state-replication-wire",
             "runtime-state-replication-malformed",

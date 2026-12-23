@@ -144,10 +144,16 @@ mod tests {
                     while cursor.admitted_rows() < cursor.total_rows() {
                         let observed = reader.receive_bounds().expect("published claim");
                         cursor.refuse(observed);
-                        while u64::try_from(cursor.part_rows()).expect("eight rows")
-                            > observed.relay_batch_bytes.get()
-                        {
-                            assert!(cursor.shrink());
+                        loop {
+                            // Each row takes one byte, so every claim fits one row.
+                            let part = u64::try_from(cursor.part_rows()).expect("eight rows");
+                            match cursor.fit_body(part) {
+                                crate::RelayPartFit::Fits => break,
+                                crate::RelayPartFit::Cut => {}
+                                crate::RelayPartFit::RowTooLarge => {
+                                    panic!("one row fits every claim")
+                                }
+                            }
                         }
                         let actual = reader.receive_bounds().expect("published claim");
                         if u64::try_from(cursor.part_rows()).expect("eight rows")
