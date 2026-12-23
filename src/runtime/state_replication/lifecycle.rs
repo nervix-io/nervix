@@ -109,6 +109,25 @@ impl Runtime {
         self.inner.state_replication_routing.retire(placement);
     }
 
+    /// Whether this node publishes the branch lifecycle `placement` places at `lsm` of its present
+    /// owner run, or a newer one. A processor unit publishes the lifecycle it restored at once, an
+    /// entry point only once the lifecycle changes or a sync asks for it.
+    pub(in crate::runtime) fn publishes_branch_list(
+        &self,
+        placement: &RuntimeStatePlacement,
+        lsm: u64,
+    ) -> bool {
+        let Some(lifecycle) = self.branch_lifecycle(placement) else {
+            return false;
+        };
+        let Some(published) = lifecycle.latest() else {
+            return false;
+        };
+        let revision =
+            nervix_models::CheckpointRevision::new(placement.checkpoint_lineage.current(), lsm);
+        published.revision() >= revision
+    }
+
     /// Store and publish the branch list `placement` places as the last reader of a suspended
     /// ingestor left it, unless this node's store and its replicas can read it already. Nothing
     /// changes the list while the ingestor's plan suspends it, and the schedule may have carried it

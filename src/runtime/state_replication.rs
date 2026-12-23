@@ -163,25 +163,6 @@ impl Runtime {
         Ok(())
     }
 
-    /// Whether this node publishes the branch lifecycle `placement` places at `lsm` of its present
-    /// owner run, or a newer one. A processor unit publishes the lifecycle it restored at once, an
-    /// entry point only once the lifecycle changes or a sync asks for it.
-    pub(super) fn publishes_branch_list(
-        &self,
-        placement: &RuntimeStatePlacement,
-        lsm: u64,
-    ) -> bool {
-        let Some(lifecycle) = self.branch_lifecycle(placement) else {
-            return false;
-        };
-        let Some(published) = lifecycle.latest() else {
-            return false;
-        };
-        let revision =
-            nervix_models::CheckpointRevision::new(placement.checkpoint_lineage.current(), lsm);
-        published.revision() >= revision
-    }
-
     /// Offer a branch lifecycle to this node's replicas at once, without writing it to storage:
     /// the periodic lifecycle snapshot persists it.
     pub(super) fn publish_branch_lru_snapshot(
