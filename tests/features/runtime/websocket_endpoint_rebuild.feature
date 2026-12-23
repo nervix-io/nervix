@@ -250,7 +250,8 @@ Feature: A WebSocket endpoint keeps its connections while a statement replaces i
   # REJECT RETRY AFTER turns clients away with its declared delay for as long as the ingestor has no
   # running copy. A connection that sends nothing meanwhile is not turned away. One that sends data is,
   # also while it still signals: the endpoint accepts data from the first frame, so closing is the only
-  # way to tell the client that a frame was not taken.
+  # way to tell the client that a frame was not taken. Where the endpoint answers each frame, the answer
+  # says so instead, and the connection stays open.
   @websocket_endpoint_rebuild_reject
   Scenario Outline: A rejecting WebSocket endpoint names its delay until its ingestor's next copy runs on <nodes> nodes
     Given a <nodes> node nervix cluster is started
@@ -276,6 +277,11 @@ Feature: A WebSocket endpoint keeps its connections while a statement replaces i
         ON QUIESCE REJECT RETRY AFTER 3s DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE WEBSOCKETS ENDPOINT answered ON edge PATH '/answered' WITH SIGNALING PROTOCOL greeting;
+      CREATE WEBSOCKETS ENDPOINT INGESTOR answered_source FROM answered MODE ACK MAX 8 ACK TIMEOUT 2m
+        ON QUIESCE REJECT RETRY AFTER 3s DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
       START;
       """
     When these Plexus commands are executed on the leader node
@@ -298,7 +304,21 @@ Feature: A WebSocket endpoint keeps its connections while a statement replaces i
       """
       {"tenant":"beta","seq":1}
       """
-    And the teardown of domain "{{domain}}" on node "<intake>" holds
+    And endpoint websocket "answered" is opened on node "<intake>" host "ws-rebuild-{{test_id}}.example.com" path "/answered"
+    Then endpoint websocket "answered" receives a JSON frame
+      """
+      {"ready":true}
+      """
+    When a payload is sent on endpoint websocket "answered"
+      """
+      {"ready":true}
+      """
+    And a payload is sent on endpoint websocket "answered"
+      """
+      {"tenant":"gamma","seq":1}
+      """
+    Then endpoint websocket "answered" acknowledges with "completed" cause "none"
+    When the teardown of domain "{{domain}}" on node "<intake>" holds
     And the ingestor start of domain "{{domain}}" on node "<intake>" holds
     And these Plexus commands begin executing in the background
       """
@@ -316,9 +336,19 @@ Feature: A WebSocket endpoint keeps its connections while a statement replaces i
       {"tenant":"beta","seq":2}
       """
     Then endpoint websocket "signaling" closes with retry code 1013
+    When a payload is sent on endpoint websocket "answered"
+      """
+      {"tenant":"gamma","seq":2}
+      """
+    Then endpoint websocket "answered" acknowledges with "not_admitted" cause "suspended"
     When the teardown of domain "{{domain}}" on node "<intake>" leaves its hold
     Then the ingestor start of domain "{{domain}}" on node "<intake>" reaches its hold
     And a WebSocket upgrade on node "<intake>" host "ws-rebuild-{{test_id}}.example.com" path "/events" answers HTTP 503 asking to retry after "3"
+    When a payload is sent on endpoint websocket "answered"
+      """
+      {"tenant":"gamma","seq":2}
+      """
+    Then endpoint websocket "answered" acknowledges with "not_admitted" cause "suspended"
     When the ingestor start of domain "{{domain}}" on node "<intake>" leaves its hold
     Then within "90s" the background Plexus execution reaches a successful outcome
     When a payload is sent on endpoint websocket "quiet"
@@ -326,10 +356,16 @@ Feature: A WebSocket endpoint keeps its connections while a statement replaces i
       {"tenant":"eta","seq":2}
       """
     Then endpoint websocket "quiet" answers a ping within "30s"
+    When a payload is sent on endpoint websocket "answered"
+      """
+      {"tenant":"gamma","seq":2}
+      """
+    Then endpoint websocket "answered" acknowledges with "completed" cause "none"
     And within "60s" the relay subscription receives the "seq" values of each "tenant" exactly once in order
       """
       eta: 1 2
       beta: 1
+      gamma: 1 2
       """
     And the relay subscription does not receive a payload within "2s"
 
@@ -824,6 +860,290 @@ Feature: A WebSocket endpoint keeps its connections while a statement replaces i
       """
       eta: 1
       acme: 1
+      """
+    And the relay subscription does not receive a payload within "2s"
+
+    Examples:
+      | nodes | intake |
+      | 1     | node-1 |
+      | 3     | node-3 |
+
+  # Several ingestors can read one endpoint, and some of them may answer while others do not. During a
+  # pause an ingestor that does not answer keeps a frame as it arrives, while the client waits for the
+  # ones that do. A client that sends its next frame meanwhile is not turned away: an ingestor has its
+  # first frame already, so sending that frame again on a new connection would deliver it twice. The
+  # next frame waits for its turn.
+  @websocket_endpoint_mixed_replies
+  Scenario Outline: A client that sends on during a pause keeps its connection once an ingestor kept its frame on <nodes> nodes
+    Given a <nodes> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge ws-rebuild-{{test_id}}.example.com;
+      CREATE SIGNALING PROTOCOL greeting FORMAT JSON
+        ON CONNECT ACCEPT DATA SEND JAQ '{"ready":true}' WAIT JAQ '.ready == true' TIMEOUT 2m;
+      CREATE WEBSOCKETS ENDPOINT ingress ON edge PATH '/events' WITH SIGNALING PROTOCOL greeting;
+      CREATE WEBSOCKETS ENDPOINT INGESTOR answering_source FROM ingress MODE ACK MAX 8 ACK TIMEOUT 2m
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE WEBSOCKETS ENDPOINT INGESTOR quiet_source FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL SET tenant = concat('quiet-', input.tenant)
+        PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      START;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SUBSCRIPTION observed TO events;
+      """
+    And endpoint websocket "sensor" is opened on node "<intake>" host "ws-rebuild-{{test_id}}.example.com" path "/events"
+    Then endpoint websocket "sensor" receives a JSON frame
+      """
+      {"ready":true}
+      """
+    When a payload is sent on endpoint websocket "sensor"
+      """
+      {"ready":true}
+      """
+    And a payload is sent on endpoint websocket "sensor"
+      """
+      {"tenant":"eta","seq":1}
+      """
+    Then endpoint websocket "sensor" acknowledges with "completed" cause "none"
+    When the teardown of domain "{{domain}}" on node "<intake>" holds
+    And these Plexus commands begin executing in the background
+      """
+      ALTER PARAMETRIZER by_tenant SET MAX BRANCHES 2048;
+      """
+    Then the teardown of domain "{{domain}}" on node "<intake>" reaches its hold
+    When a payload is sent on endpoint websocket "sensor"
+      """
+      {"tenant":"eta","seq":2}
+      """
+    And a payload is sent on endpoint websocket "sensor"
+      """
+      {"tenant":"acme","seq":1}
+      """
+    Then endpoint websocket "sensor" stays open and silent for "2s"
+    When the teardown of domain "{{domain}}" on node "<intake>" leaves its hold
+    Then within "90s" the background Plexus execution reaches a successful outcome
+    And endpoint websocket "sensor" acknowledges with "completed" cause "none"
+    And endpoint websocket "sensor" acknowledges with "completed" cause "none"
+    When a payload is sent on endpoint websocket "sensor"
+      """
+      {"tenant":"eta","seq":3}
+      """
+    Then endpoint websocket "sensor" acknowledges with "completed" cause "none"
+    And within "60s" the relay subscription receives the "seq" values of each "tenant" exactly once in order
+      """
+      eta: 1 2 3
+      acme: 1
+      quiet-eta: 1 2 3
+      quiet-acme: 1
+      """
+    And the relay subscription does not receive a payload within "2s"
+
+    Examples:
+      | nodes | intake |
+      | 1     | node-1 |
+      | 3     | node-3 |
+
+  # Altering an ingestor holds it for as long as ENTITY_GATE_DEADLINE allows. A slow node may start the
+  # ingestor's next copy only after that. What the endpoint took during the hold still belongs to the
+  # ingestor, so its next copy delivers it. A connection, a new client or a request that arrives after
+  # the hold waits for that copy.
+  @endpoint_alteration_outlasts_its_hold
+  Scenario Outline: An endpoint delivers what it kept during an alteration that outlasts its hold on <nodes> nodes
+    Given a <nodes> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE WIRE JSON CODEC next_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge ws-rebuild-{{test_id}}.example.com;
+      CREATE WEBSOCKETS ENDPOINT stream ON edge PATH '/stream';
+      CREATE WEBSOCKETS ENDPOINT INGESTOR stream_source FROM stream MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE HTTP ENDPOINT posts ON edge PATH '/posts';
+      CREATE HTTP ENDPOINT INGESTOR posts_source FROM posts MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      START;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER CLUSTER SET ENTITY_GATE_DEADLINE = 20s;
+      CREATE SUBSCRIPTION observed TO events;
+      """
+    And endpoint websocket "early" is opened on node "<intake>" host "ws-rebuild-{{test_id}}.example.com" path "/stream"
+    And a payload is sent on endpoint websocket "early"
+      """
+      {"tenant":"eta","seq":1}
+      """
+    Then endpoint websocket "early" answers a ping within "30s"
+    When the ingestor start of domain "{{domain}}" on node "<intake>" holds
+    And these Plexus commands begin executing in the background
+      """
+      BEGIN;
+      ALTER WEBSOCKETS ENDPOINT INGESTOR stream_source SET DECODE USING next_codec;
+      ALTER HTTP ENDPOINT INGESTOR posts_source SET DECODE USING next_codec;
+      COMMIT;
+      """
+    # The hold is on, and the intake node runs no copy of either ingestor.
+    Then the ingestor start of domain "{{domain}}" on node "<intake>" reaches its hold
+    When a payload is sent on endpoint websocket "early"
+      """
+      {"tenant":"eta","seq":2}
+      """
+    Then endpoint websocket "early" answers a ping within "10s"
+    When endpoint request "kept" is posted on node "<intake>" host "ws-rebuild-{{test_id}}.example.com" path "/posts"
+      """
+      {"tenant":"acme","seq":1}
+      """
+    Then endpoint request "kept" answers HTTP 202
+    # The hold ends at its deadline, before either ingestor's next copy starts.
+    And within "60s" node "<intake>" eventually reports describe ingestor "stream_source" as "status: stopped"
+    And within "60s" node "<intake>" eventually reports describe ingestor "posts_source" as "status: stopped"
+    When a payload is sent on endpoint websocket "early"
+      """
+      {"tenant":"eta","seq":3}
+      """
+    Then endpoint websocket "early" stays open and silent for "2s"
+    When endpoint websocket "late" is opened on node "<intake>" host "ws-rebuild-{{test_id}}.example.com" path "/stream"
+    And a payload is sent on endpoint websocket "late"
+      """
+      {"tenant":"beta","seq":1}
+      """
+    Then endpoint websocket "late" stays open and silent for "2s"
+    When endpoint request "late" is posted on node "<intake>" host "ws-rebuild-{{test_id}}.example.com" path "/posts"
+      """
+      {"tenant":"acme","seq":2}
+      """
+    Then endpoint request "late" has not answered within "2s"
+    When the ingestor start of domain "{{domain}}" on node "<intake>" leaves its hold
+    Then within "90s" the background Plexus execution reaches a terminal outcome
+    And endpoint request "late" answers HTTP 202
+    When a payload is sent on endpoint websocket "early"
+      """
+      {"tenant":"eta","seq":4}
+      """
+    And a payload is sent on endpoint websocket "late"
+      """
+      {"tenant":"beta","seq":2}
+      """
+    Then endpoint websocket "early" answers a ping within "30s"
+    And endpoint websocket "late" answers a ping within "30s"
+    And within "60s" the relay subscription receives the "seq" values of each "tenant" exactly once in order
+      """
+      eta: 1 2 3 4
+      acme: 1 2
+      beta: 1 2
+      """
+    And the relay subscription does not receive a payload within "2s"
+
+    Examples:
+      | nodes | intake |
+      | 1     | node-1 |
+      | 3     | node-3 |
+
+  # A slow node may also reach the change only after the hold has ended. The ingestor's previous copy
+  # then runs on until the node stops it, outside any hold. Its connections stay with the ingestor all
+  # the same: each frame reaches every ingestor of the endpoint, and its client is told so only once
+  # all of them delivered it.
+  @websocket_endpoint_restart_after_its_hold
+  Scenario Outline: A WebSocket client keeps every ingestor of its endpoint when one restarts after its hold on <nodes> nodes
+    Given a <nodes> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE WIRE JSON CODEC next_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge ws-rebuild-{{test_id}}.example.com;
+      CREATE SIGNALING PROTOCOL greeting FORMAT JSON
+        ON CONNECT ACCEPT DATA SEND JAQ '{"ready":true}' WAIT JAQ '.ready == true' TIMEOUT 2m;
+      CREATE WEBSOCKETS ENDPOINT ingress ON edge PATH '/events' WITH SIGNALING PROTOCOL greeting;
+      CREATE WEBSOCKETS ENDPOINT INGESTOR steady_source FROM ingress MODE ACK MAX 8 ACK TIMEOUT 2m
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE WEBSOCKETS ENDPOINT INGESTOR changing_source FROM ingress MODE ACK MAX 8 ACK TIMEOUT 2m
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME DECODE USING event_codec
+        TO events INHERIT ALL SET tenant = concat('changing-', input.tenant)
+        PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      START;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER CLUSTER SET ENTITY_GATE_DEADLINE = 10s;
+      CREATE SUBSCRIPTION observed TO events;
+      """
+    And endpoint websocket "sensor" is opened on node "<intake>" host "ws-rebuild-{{test_id}}.example.com" path "/events"
+    Then endpoint websocket "sensor" receives a JSON frame
+      """
+      {"ready":true}
+      """
+    When a payload is sent on endpoint websocket "sensor"
+      """
+      {"ready":true}
+      """
+    And a payload is sent on endpoint websocket "sensor"
+      """
+      {"tenant":"eta","seq":1}
+      """
+    Then endpoint websocket "sensor" acknowledges with "completed" cause "none"
+    When runtime installation on node "<intake>" is paused
+    And these Plexus commands begin executing in the background
+      """
+      ALTER WEBSOCKETS ENDPOINT INGESTOR changing_source SET DECODE USING next_codec;
+      """
+    Then node "<intake>" reaches its runtime installation pause
+    # The hold ends at its deadline, while the intake node still runs the previous copy.
+    And within "60s" node "<intake>" eventually reports describe ingestor "changing_source" as "status: running"
+    When the ingestor start of domain "{{domain}}" on node "<intake>" holds
+    And runtime installation on node "<intake>" is released
+    # The previous copy has stopped, and the next one has not started.
+    Then the ingestor start of domain "{{domain}}" on node "<intake>" reaches its hold
+    When a payload is sent on endpoint websocket "sensor"
+      """
+      {"tenant":"acme","seq":1}
+      """
+    Then endpoint websocket "sensor" stays open and silent for "2s"
+    When the ingestor start of domain "{{domain}}" on node "<intake>" leaves its hold
+    Then within "90s" the background Plexus execution reaches a terminal outcome
+    And endpoint websocket "sensor" acknowledges with "completed" cause "none"
+    When a payload is sent on endpoint websocket "sensor"
+      """
+      {"tenant":"eta","seq":2}
+      """
+    Then endpoint websocket "sensor" acknowledges with "completed" cause "none"
+    And within "60s" the relay subscription receives the "seq" values of each "tenant" exactly once in order
+      """
+      eta: 1 2
+      acme: 1
+      changing-eta: 1 2
+      changing-acme: 1
       """
     And the relay subscription does not receive a payload within "2s"
 

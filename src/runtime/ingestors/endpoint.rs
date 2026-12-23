@@ -487,8 +487,8 @@ pub(super) mod tests {
     }
 
     /// Applies to `runtime` the schedule in which the fixture's domain declares exactly
-    /// `ingestors`, as [`start_endpoint_ingestors`] describes them. An ingestor the domain runs and
-    /// the schedule leaves out is dropped.
+    /// `ingestors`, as [`start_endpoint_ingestors`] describes them, and starts those that run on no
+    /// copy yet. An ingestor the domain runs and the schedule leaves out is dropped.
     pub(super) async fn apply_endpoint_ingestors(
         runtime: &Runtime,
         domain: &DomainName,
@@ -496,6 +496,29 @@ pub(super) mod tests {
         ingestors: &[EndpointIngestorFixture<'_>],
         wire_format: CodecWireFormat,
     ) {
+        let local_node = fixture_node();
+        let schedule =
+            endpoint_ingestor_schedule(domain, endpoint_type, ingestors, wire_format, &local_node);
+        runtime
+            .apply_cluster_schedule(&local_node, &ClusterSchedule::from_iter([schedule]))
+            .await
+            .expect("the endpoint ingestors' schedule applies");
+    }
+
+    /// The node a fixture's runtime stands for.
+    pub(super) fn fixture_node() -> ClusterNodeName {
+        ClusterNodeName::parse("node-1").expect("valid name")
+    }
+
+    /// The schedule in which the fixture's domain declares exactly `ingestors`, as
+    /// [`start_endpoint_ingestors`] describes them, and `node` runs each of them.
+    pub(super) fn endpoint_ingestor_schedule(
+        domain: &DomainName,
+        endpoint_type: EndpointType,
+        ingestors: &[EndpointIngestorFixture<'_>],
+        wire_format: CodecWireFormat,
+        node: &ClusterNodeName,
+    ) -> ScheduledDomain {
         let schema = named::<SchemaName>("event");
         let wire_schema = named::<WireSchemaName>("event_wire");
         let codec = named::<CodecName>("event_json");
@@ -589,7 +612,7 @@ pub(super) mod tests {
                     })
                 }
             };
-            models.push(scheduled_model(Model::Ingestor(CreateIngestor {
+            let ingestor = scheduled_model(Model::Ingestor(CreateIngestor {
                 labels: Default::default(),
                 name: fixture.name.clone(),
                 output_routes: with_inherit_all(ProcessorOutputs::single(relay.clone()))
@@ -604,19 +627,10 @@ pub(super) mod tests {
                 timestamp_source: None,
                 error_arms: nervix_models::ErrorArms::NONE,
                 filter_where: None,
-            })));
+            }));
+            models.push(ingestor.placed_on(Some(node.clone()), vec![node.clone()]));
         }
-        runtime
-            .apply_cluster_schedule(
-                &ClusterNodeName::parse("node-1").expect("valid name"),
-                &ClusterSchedule::from_iter([ScheduledDomain::new(
-                    domain.clone(),
-                    models,
-                    Vec::new(),
-                )]),
-            )
-            .await
-            .expect("the endpoint ingestors' schedule applies");
+        ScheduledDomain::new(domain.clone(), models, Vec::new())
     }
 
     #[nervix_primitives::test]

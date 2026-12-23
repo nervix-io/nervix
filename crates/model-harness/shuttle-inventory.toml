@@ -322,6 +322,7 @@ checks = [
   "runtime::endpoint_acknowledgement::shuttle_tests::shuttle_endpoint_intake_stop_wakes_a_held_response_without_waiting_for_ingestor_close",
   "runtime::endpoint_acknowledgement::shuttle_tests::shuttle_endpoint_every_binding_starts_before_a_shared_request_waits_for_acknowledgements",
   "runtime::endpoint_pause::shuttle_tests::shuttle_endpoint_a_frame_is_answered_by_the_ingestor_a_drop_leaves",
+  "runtime::endpoint_pause::shuttle_tests::shuttle_endpoint_a_frame_is_called_off_at_every_ingestor_or_at_none",
   "runtime::endpoint_pause::shuttle_tests::shuttle_endpoint_a_request_a_stand_in_keeps_wakes_the_next_copys_replay",
   "runtime::endpoint_pause::shuttle_tests::shuttle_endpoint_a_request_admitted_before_a_pause_takes_its_ingestion_time",
   "runtime::endpoint_pause::shuttle_tests::shuttle_endpoint_an_acknowledged_connections_frames_cross_a_rebuild_once_and_in_order",

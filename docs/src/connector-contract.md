@@ -5732,18 +5732,19 @@ scheduled, so a capped hint reads shorter there.
   definitions and seats share one immutable publication. HTTP resolves it once per request; a
   WebSocket retains its route, the seats on it and its signaling protocol for the connection,
   including data accepted during signaling. The lifetimes of one ingestor take its seat in turn, so
-  a connection goes on with the next one. A lifetime that ends inside its ingestor's quiesce, as the
-  rebuild of a paused domain ends it, leaves a stand-in in its seat that admits only into that
-  quiesce: a request on the route, a connection's next frame, or whatever still holds the ended
-  intake follows `ON QUIESCE`, and the ingestor's next lifetime delivers what the quiesce kept. Once
-  the quiesce has ended, what the stand-in takes waits there for that next lifetime. An ending
-  outside a quiesce ends the seat before withdrawing it, so a retained route cannot attach to a
-  replacement ingestor. A request already holding an intake may finish. Configured routes without a
-  live intake reject with HTTP 503, and an established WebSocket closes with 1013 on its next
-  refused payload, during signaling too. Where other ingestors of the endpoint are left, they alone
-  decide what the client is told. An ingestor whose next lifetime replies to frames otherwise, or
-  whose route changed its signaling protocol, takes another seat, and the connections of the first
-  close the same way, as do those that lose their last ingestor in `MODE ACK`.
+  a connection goes on with the next one. A lifetime that stops leaves a stand-in in its seat until
+  the ingestor's next one starts. The stand-in admits only into the ingestor's quiesce, which
+  outlives both: a request on the route, a connection's next frame, or whatever still holds the
+  ended intake follows `ON QUIESCE`, during a pause and outside one, and the next lifetime delivers
+  what the quiesce kept. The seat ends with the ingestor, when a statement drops it or replaces it
+  with another entity, when its node no longer runs it, or when its domain stops, so a retained
+  route cannot attach to a replacement ingestor. A request already holding an intake may finish.
+  Configured routes without a live intake reject with HTTP 503, and an established WebSocket closes
+  with 1013 on its next payload that no ingestor takes and no acknowledgement reports, during
+  signaling too. Where other ingestors of the endpoint are left, they alone decide what the client
+  is told. An ingestor whose next lifetime replies to frames otherwise, or whose route changed its
+  signaling protocol, takes another seat, and the connections of the first close the same way, as do
+  those that lose their last ingestor in `MODE ACK`.
   Domain teardown removes only that domain's definitions and ends its bound lifetimes, preserving
   other domains publishing the same host and path. The host continues to own quiesce, buffering,
   decoding, routing, flush cadence, and error reporting.

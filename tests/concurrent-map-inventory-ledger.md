@@ -540,23 +540,26 @@ outcomes. External smoke and soak integration belongs to Typed Ratchet 10.
 
 ## Endpoint intake publication evidence
 
-Configured definitions and bound source lifetimes are published through `EndpointIntakeRoutes`.
-HTTP resolves a borrowed host/path once; an established WebSocket keeps its route and signaling
-protocol, including signaling data intake. The source lifetime's optional intake fences admission
-through retained routes before unbind or domain withdrawal publishes the replacement. A lease
-already admitted may finish; closing a preceding source removes only its exact allocation.
-Intakes need not implement `Clone`.
+Configured definitions and the seats of their ingestors are published through
+`EndpointIntakeRoutes`. HTTP resolves a borrowed host/path once; an established WebSocket keeps its
+route, the seats on it and its signaling protocol, including signaling data intake. Each seat
+publishes who takes its ingestor's requests, so a retained route follows the ingestor from one
+source to the next, and a vacated seat fences admission through it. A lease already admitted may
+finish; closing a preceding source gives up only the seats that exact source has. Intakes need not
+implement `Clone`.
 
 `endpoint_requests_reuse_bound_routes` dispatches real JSON requests and observes the prepared
 output-route reference count during header capture, requiring it to stay steady across requests.
-The registered `endpoint-route-table` Bolero target exercises bind, unbind, replace, domain
-withdrawal and clear against an independent visible-route and retained-lifetime reference.
+The registered `endpoint-route-table` Bolero target exercises bind, unbind, hand-over, the end of an
+ingestor, replace, domain withdrawal and clear against an independent visible-route, seat and
+retained-lifetime reference.
 Unit regressions cover shared intake allocations, other-domain preservation, exact unbind
 identity, teardown and retained signaling allocation.
 
-The production owner uses the existing opaque `ArcSwap` and `ArcSwapOption` boundary. Shuttle
-checks whole-domain publication, concurrent replacement and unbind with a retained request, and
-teardown with a retained table. Loom does not model those publication internals. Listener and
+The production owner uses the existing opaque `ArcSwap` boundary, and its changes take turns on one
+thread-blocking lock no request takes. Shuttle checks whole-domain publication, concurrent
+replacement and unbind with a retained request, a hand-over and a rebuild with a retained connection,
+and teardown with a retained table. Loom does not model those publication internals. Listener and
 network contracts remain with their existing owners.
 
 [Typed Ratchet 12](https://app.clickup.com/t/86bc9v76a) retains the validation counts, coverage,

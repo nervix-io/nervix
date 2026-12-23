@@ -921,17 +921,19 @@ An ingestor has one seat on each route it reads. A seat is an allocation of its 
 table that lists the route, and it publishes through `ArcSwap` who has it: a source of the ingestor,
 the stand-in such a source leaves, or nobody. The ingestor's sources take the seat in turn. A
 request or a connection that resolved the route holds the seat, so it reaches whichever source has
-it when its body or its next frame is complete.
+it when its body or its next frame is complete. The seats and the ingestor's quiesce control have
+one lifetime, the ingestor's on this node, which no single source ends.
 
 Each source's intake lifetime owns a `TaskTracker` for request handoffs. A request reads the seat,
 registers a token with the intake it finds there, and then checks that admission to that tracker is
 open. The count and closed bit share one atomic state, so a close either counts the handoff or
 refuses it. A source gives its seats up before it closes. Whoever a closed source refuses therefore
 reads the seat again and finds what followed, and one that finds the same closed source there was
-cut by an enforced stop, which leaves nothing to follow. Unbind vacates the source's seats, closes
-its admission permanently and withdraws the seats. A vacated seat takes no later request, including
-after a replacement with the same identity starts. Configuration withdrawal removes the route, while
-ingestor withdrawal retains the endpoint definition so it can report unavailable intake.
+cut by an enforced stop, which leaves nothing to follow. The end of an ingestor vacates its seats,
+closes the admission of whoever had them permanently and withdraws them. A vacated seat takes no
+later request, including after a replacement with the same identity starts. Configuration withdrawal
+removes the route, while ingestor withdrawal retains the endpoint definition so it can report
+unavailable intake.
 
 A request or a frame borrows an intake at every seat of its route before it dispatches to any. A
 vacated seat takes no part: the ingestors that are left decide what the client is told, and with
@@ -945,23 +947,33 @@ any more: its refusal counts only when no other ingestor of the route is left to
 what became of the payload. Counted beside the others' success, it would have the client repeat a
 payload they delivered.
 
-A source that stops while its ingestor's quiesce is engaged, as the rebuild of a paused domain stops
-it, hands over instead of unbinding: a stand-in takes its seats, and then the source closes. The
-stand-in is a lifetime of the same identity whose intake holds the ingestor's quiesce control,
-request policy and counters, never its graph: what it admits the quiesce decides, retaining it in
-the pause buffer or refusing it as the mode declares, and nothing it admits is dispatched live. A
-request that resolved its route while the source ran and completed its body after the stop is
-decided the same way. Once the quiesce has ended, a request or a WebSocket frame the stand-in takes
-waits in the pause buffer for the ingestor's next source, and `REJECT RETRY AFTER` goes on refusing
-it with the declared delay. Such a request can arrive after the next source's replay loop found the
-buffer empty, so that loop registers for the buffer's retention notification before it looks at the
-buffer again and never misses one. That next source takes the stand-in's seat when it binds, without
-ending the stand-in, and its replay delivers what the quiesce kept, including what a request still
-holding the stand-in left there.
+A source that stops hands over: a stand-in takes its seats, and then the source closes. The stand-in
+is a lifetime of the same identity whose intake holds the ingestor's quiesce control, request policy
+and counters, never its graph: what it admits the quiesce decides, retaining it in the pause buffer
+or refusing it as the mode declares, and nothing it admits is dispatched live. A request that
+resolved its route while the source ran and completed its body after the stop is decided the same
+way. While no cause holds the quiesce, because the pause has ended or there was none, a request or a
+WebSocket frame the stand-in takes waits in the pause buffer for the ingestor's next source, and
+`REJECT RETRY AFTER` refuses it with the declared delay. Such a request can arrive after the next
+source's replay loop found the buffer empty, so that loop registers for the buffer's retention
+notification before it looks at the buffer again and never misses one. That next source takes the
+stand-in's seat when it binds, without ending the stand-in, and its replay delivers what the quiesce
+kept, including what a request still holding the stand-in left there.
+
+A source that its node cuts off, because its task panicked or the node's termination ended it,
+closes without a stand-in. No statement replaces it, so nothing would take what a stand-in kept, and
+its clients are turned away instead.
 
 A connection goes on with the source that takes its seat. Its frames stay in order: it hands one
 frame over at a time, the quiesce keeps frames oldest first and counts one that is out for delivery
 as kept, and a source takes a frame live only while the quiesce keeps none.
+
+A frame can wait at several ingestors of its route, and each resumes on its own. All of them share
+one decision about the frame, an atomic that leaves its open state once. The first ingestor that
+takes the frame sets it to taken, and the others then keep it until they deliver it too. A client
+that sends its next frame sets it to called off, if no ingestor was first, and then none delivers
+the frame. The client is therefore told to send a frame again only where no ingestor delivers it.
+The decision carries no data and guards none: the payload stays with each quiesce's own claim.
 
 A connection stays only with the terms it opened under. Where the ingestor's next source replies to
 frames otherwise than the one before it, or the domain's next execution publishes another definition
@@ -976,11 +988,14 @@ end of the last ingestor that replies to a connection's frames changes its terms
 nothing would answer its client: while ingestors that send no reply are left on the route, its next
 frame is refused for the whole route in the same way.
 
-Removing the ingestor's quiesce control, which discards what it kept, ends and withdraws its
-stand-ins' seats. A paused domain's rebuild keeps the domain's routes published from the stop of its
-execution to the installation of the next one, whose publication replaces the domain's definitions
-and keeps each stand-in on a route the domain still publishes; a rebuild that ends without
-installing withdraws them as a stop does.
+The ingestor's end removes its quiesce control, which discards what it kept, and ends its seats,
+whoever has them. That happens when a statement drops the ingestor or replaces it with another
+entity, when an applied schedule no longer runs it on this node, and when its domain stops or goes.
+The expiry of an entity hold only releases the quiesce, so an alteration that outlasts its hold
+loses nothing the quiesce kept. A paused domain's rebuild keeps the domain's routes published from
+the stop of its execution to the installation of the next one, whose publication replaces the
+domain's definitions and keeps each stand-in on a route the domain still publishes; a rebuild that
+ends without installing withdraws them as a stop does.
 
 The unit that stops its source waits for the closed tracker to empty before stopping its routes.
 An admitted request holds its token through decoding and the handoff to those routes. A request
@@ -1026,29 +1041,30 @@ the restore selection retains its existing scope.
 The bounded outcome-body property checks the public projection separately.
 
 Unit regressions and the registered Bolero operation sequence, which includes a source's hand-over
-to a stand-in, the ending of an ingestor's stand-ins, and sources and definitions whose terms differ
-from the ones before them, exercise the production owner, its seats, retained lifetimes and what one
-request or frame borrows across a route. Shuttle races whole-domain publication with resolution,
-unbind with admitted requests and replacement, a hand-over with a request and with a frame that hold
-the stopping source's seat, a rebuild with a connection that follows its ingestor through it, a
-source on other terms with a connection that closes and opens again, the end of a connection's only
-replies with its frames, each of which reaches every ingestor or none, domain teardown with retained
-routes, a stopping domain's withdrawal with a retained request, and a called-off stop's restoration
-with an unbind. Four further Shuttle checks drive the table together with the quiesce. One races a
-request the quiesce let in live with a pause that publishes itself in the domain's clock before the
-quiesce engages, so that the request takes its ingestion time wherever the pause lands. One races a
-request a stand-in keeps after the quiesce ended with the next source's replay loop, which it always
-wakes. Two race a connection's frames, with and without replies, with the end of the quiesce, the
-next source's bind and its replay, and find each frame delivered once and in order. One more races a
-frame that waits at two ingestors with the drop of the first and the resume of the second, which
-alone delivers and answers it. These checks treat publication operations as opaque scheduling
-points. The order the owner relies on, a seat's next occupant published before the previous one's
-closed bit, lies inside the publication and task-tracker implementations: no new memory-ordering
-protocol is introduced, and Loom does not model their internals. Listener ownership and network
-primitives retain their existing contracts; Turmoil is outside this owner's scope. Public scenarios
-cover one and three nodes, and the external chaos `endpoints` workload qualifies this owner against
-immutable images in the smoke and soak suites. The inventory ledger records the routing measurement
-and verification evidence.
+to a stand-in, the end of an ingestor, and sources and definitions whose terms differ from the ones
+before them, exercise the production owner, its seats, retained lifetimes and what one request or
+frame borrows across a route. Shuttle races whole-domain publication with resolution, unbind with
+admitted requests and replacement, a hand-over with a request and with a frame that hold the
+stopping source's seat, a rebuild with a connection that follows its ingestor through it, a source
+on other terms with a connection that closes and opens again, the end of a connection's only replies
+with its frames, each of which reaches every ingestor or none, domain teardown with retained routes,
+a stopping domain's withdrawal with a retained request, and a called-off stop's restoration with an
+unbind. Further Shuttle checks drive the table together with the quiesce. One races a request the
+quiesce let in live with a pause that publishes itself in the domain's clock before the quiesce
+engages, so that the request takes its ingestion time wherever the pause lands. One races a request
+a stand-in keeps after the quiesce ended with the next source's replay loop, which it always wakes.
+Two race a connection's frames, with and without replies, with the replacement of its source inside
+a pause and outside one, the next source's bind and its replay, and find each frame delivered once
+and in order. One races a frame that waits at two ingestors with the drop of the first and the
+resume of the second, which alone delivers and answers it. One races the call-off of such a frame
+with the resume of both, and finds it delivered by both or by neither. These checks treat
+publication operations as opaque scheduling points. The order the owner relies on, a seat's next
+occupant published before the previous one's closed bit, lies inside the publication and
+task-tracker implementations: no new memory-ordering protocol is introduced, and Loom does not model
+their internals. Listener ownership and network primitives retain their existing contracts; Turmoil
+is outside this owner's scope. Public scenarios cover one and three nodes, and the external chaos
+`endpoints` workload qualifies this owner against immutable images in the smoke and soak suites. The
+inventory ledger records the routing measurement and verification evidence.
 
 ## Emitter Construction Observations
 

@@ -552,7 +552,7 @@ mod held_tests {
         buffer.account(50);
         buffer.release(100);
         assert_eq!(held(&memory), (50, 50));
-        buffer.end();
+        buffer.end(IngestorQuiesceEnd::Stopped);
         assert_eq!(held(&memory), (0, 0));
     }
 

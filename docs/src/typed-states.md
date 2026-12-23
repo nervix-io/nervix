@@ -1261,11 +1261,15 @@ the whole route. A departed or vacated seat takes no part in a frame, which the 
 ingestors decide; without one that replies, a connection opened with replies loses its frame for the
 whole route too. A retained request or WebSocket therefore cannot take a vacated seat for a
 replacement ingestor with the same node identity. A stand-in's intake holds the quiesce and never
-the graph, so what reaches it follows the quiesce. A reseated or departed seat keeps its stand-in
+the graph, so what reaches it follows the quiesce. A source that stops leaves its seat to a
+stand-in, since the ingestor's next source takes it. Only the ingestor's end on the node vacates it,
+or a cut that ends the source before it could stop. A reseated or departed seat keeps its stand-in
 for a request already on its way there. A lease loaded before an ending may complete; later
 admission finds what the seat holds then. Domain teardown ends the domain's seats, and a replacement
-of its definitions keeps those a stand-in has, preserving other domains. Unbind names the exact
-lifetime so a preceding ingestor's close cannot end its replacement.
+of its definitions keeps those a stand-in has, preserving other domains. A close names the exact
+lifetime so a preceding ingestor's close cannot end its replacement. A frame that waits at several
+ingestors is open, taken or called off, one state for all of them that leaves open once, so no
+ingestor can deliver a frame that another gave back to its client.
 
 Endpoint request policy is either unacknowledged or a typed acknowledged plan carrying positive
 capacity, physical timeout and retry delay. The decision boundary validates once that these
