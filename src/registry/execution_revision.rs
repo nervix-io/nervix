@@ -16,9 +16,9 @@ use error_stack::{Report, ResultExt as _};
 use indexmap::IndexMap;
 use meticulous::ResultExt as _;
 use nervix_models::{
-    ClusterNodeName, ClusterSchedule, DomainName, DynamicModelUpdate, EntityGateTargets,
-    FlushPolicy, ModelKind, ModelName, NodeRef, NodeUnitRef, OwnershipStateComponent,
-    OwnershipStateRecoveryOutcome, OwnershipTransition, ParametrizerName,
+    ClusterNodeName, ClusterSchedule, DomainName, DomainNodeUnitRef, DynamicModelUpdate,
+    EntityGateTargets, FlushPolicy, ModelKind, ModelName, NodeRef, NodeUnitRef,
+    OwnershipStateComponent, OwnershipStateRecoveryOutcome, OwnershipTransition, ParametrizerName,
     ParametrizerPartitionEpoch, PlacedNode, ResolvedParametrization, ScheduledDomain,
     ScheduledNode, SchemaFingerprint, StatePurge, Unit, WasmStateGenerations, WasmStateReset,
 };
@@ -619,6 +619,17 @@ impl PlannedClusterRevision {
             );
         }
         Ok(Self { domains })
+    }
+
+    /// Whether `unit` executes on `node` once this revision is applied.
+    pub(crate) fn executes_on(&self, unit: &DomainNodeUnitRef, node: &ClusterNodeName) -> bool {
+        let Some(domain) = self.domains.get(&unit.entity.domain) else {
+            return false;
+        };
+        let Some(entity) = domain.revision.nodes.get(&unit.entity.node) else {
+            return false;
+        };
+        entity.unit_executes_on(unit.unit, node)
     }
 }
 

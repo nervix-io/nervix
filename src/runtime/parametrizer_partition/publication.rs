@@ -159,9 +159,14 @@ impl FollowerNews for Runtime {
     }
 
     fn store(&self, owner: &mut ParametrizerPartition) -> Result<(), RemoteOperationFailure> {
-        self.persist_partition_registry(owner).map_err(|error| {
-            RemoteOperationFailure::failed(subject_failure(&owner.subject), format!("{error:#}"))
-        })
+        match self.persist_partition_registry(owner) {
+            // The followers of an owner another node replaced still learn what it decides.
+            Ok(RegistrySave::Stored | RegistrySave::Superseded) => Ok(()),
+            Err(error) => Err(RemoteOperationFailure::failed(
+                subject_failure(&owner.subject),
+                format!("{error:#}"),
+            )),
+        }
     }
 
     /// Placements and activity reports wait for the owner's lock, which this news is sent under,

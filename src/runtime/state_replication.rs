@@ -115,6 +115,8 @@ pub(in crate::runtime) use replica_readiness::ReplicaReadinessLedger;
 use routing::ReplicatedState;
 pub(crate) use routing::StateReplicationRequest;
 pub(in crate::runtime) use tasks::{CheckpointWriter, StateSnapshotTasks};
+use unit_lineages::UnitHistory;
+pub(in crate::runtime) use unit_lineages::UnitLineages;
 
 impl Runtime {
     /// One process-local lifetime per constructed state, without changing record publication.
@@ -850,8 +852,9 @@ impl Runtime {
             snapshots.push(runtime.checkpoint().await?);
         }
         let unit_key = DomainNodeUnitRef::new(entity.in_domain(domain), unit);
+        // The record is what this node's own entry point formed, whoever owns the unit by now.
         let lineage = match self.inner.checkpoint_lineages.get(&unit_key) {
-            Some(lineage) => lineage.current(),
+            Some(histories) => histories.of(UnitHistory::LocalRun).current(),
             None => CheckpointLineage::new(0),
         };
         if snapshots.len() == 1 {
@@ -918,7 +921,7 @@ impl Runtime {
         unit: Unit,
     ) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {
         let placement = self
-            .state_placement_for_unit(
+            .run_state_placement_for_unit(
                 domain,
                 RuntimeStateKind::BranchLru,
                 entity.kind,
@@ -2849,6 +2852,7 @@ pub(in crate::runtime) mod routing;
 mod schedule_installation;
 mod state_sync_answer;
 mod tasks;
+mod unit_lineages;
 mod wasm_processor_state;
 
 #[cfg(test)]

@@ -341,8 +341,8 @@ impl ReplicatedBranchLifecycle {
         self.latest.load_full()
     }
 
-    /// Replace the lifecycle this node holds with `snapshot`, as its owner publishes a new one or
-    /// an ownership transfer activates one.
+    /// Replace the lifecycle this node holds with `snapshot`, as an ownership transfer activates
+    /// one.
     pub(super) fn publish(&self, snapshot: PersistedRuntimeStateEntry) {
         let checkpoint = StdArc::new(BranchLifecycleCheckpoint::new(snapshot));
         self.latest.store(Some(checkpoint));
@@ -370,26 +370,63 @@ impl ReplicatedBranchLifecycle {
         }
     }
 
+    /// Hold `snapshot`, which this node's own run of the unit saved, in the history `lineage` names
+    /// for that run. Returns whether it is held.
+    ///
+    /// Only the lifecycle of a later owner stays held instead. This node keeps the copy for that
+    /// owner then, and confirms to it what it holds. Within its own history the run alone says what
+    /// is held, whatever the numbers: one that begins again can number its lifecycles below those
+    /// an abandoned attempt left here.
+    pub(super) fn publish_own(
+        &self,
+        snapshot: PersistedRuntimeStateEntry,
+        lineage: &CheckpointLineageHandle,
+    ) -> bool {
+        let checkpoint = StdArc::new(BranchLifecycleCheckpoint::new(snapshot));
+        self.hold_own(&checkpoint, lineage, |held, own| held.lineage > own.lineage)
+    }
+
     /// Hold `checkpoint`, a lifecycle this node's own unit formed beside its loop, unless this node
     /// already holds the same revision or a newer one.
-    ///
-    /// The unit's owner history can have gone on since `checkpoint` was formed, and the lifecycle
-    /// held here went on with it ([`Self::advance_lineage`]). So `checkpoint` is held in the
-    /// history that `lineage` names by now, and never loses to its own predecessor.
     pub(super) fn install_own(
         &self,
         checkpoint: &StdArc<BranchLifecycleCheckpoint>,
         lineage: &CheckpointLineageHandle,
     ) {
-        self.latest.rcu(|current| {
-            let checkpoint = BranchLifecycleCheckpoint::in_lineage(checkpoint, lineage.current());
-            match current {
-                Some(current) if current.revision() >= checkpoint.revision() => {
-                    Some(StdArc::clone(current))
+        self.hold_own(checkpoint, lineage, |held, own| held >= own);
+    }
+
+    /// Put `checkpoint`, which this node's own run of the unit formed, in the place of what is held,
+    /// unless that `outranks` it. Returns whether it did.
+    ///
+    /// The run's owner history can have gone on since `checkpoint` was formed, and the lifecycle
+    /// held here went on with it ([`Self::advance_lineage`]). So `checkpoint` is held in the
+    /// history that `lineage` names by now, and never loses to its own predecessor. A history that
+    /// begins while nothing is held yet has nothing here to carry along, so the history is read
+    /// once more after `checkpoint` is held.
+    fn hold_own(
+        &self,
+        checkpoint: &StdArc<BranchLifecycleCheckpoint>,
+        lineage: &CheckpointLineageHandle,
+        outranks: impl Fn(CheckpointRevision, CheckpointRevision) -> bool,
+    ) -> bool {
+        loop {
+            let history = lineage.current();
+            let own = BranchLifecycleCheckpoint::in_lineage(checkpoint, history);
+            let previous = self.latest.rcu(|current| match current {
+                Some(held) if outranks(held.revision(), own.revision()) => {
+                    Some(StdArc::clone(held))
                 }
-                _ => Some(checkpoint),
+                _ => Some(StdArc::clone(&own)),
+            });
+            if lineage.current() != history {
+                continue;
             }
-        });
+            return match previous {
+                Some(held) => !outranks(held.revision(), own.revision()),
+                None => true,
+            };
+        }
     }
 
     /// Whether the newest lifecycle checkpoint this node holds names the branch `key` identifies.

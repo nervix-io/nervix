@@ -2589,12 +2589,14 @@ pub(super) async fn shutdown_all_entrypoint_branches(
     }
 }
 
+/// Where the run of a unit on this node keeps its lifecycle: under the identity the committed
+/// schedule publishes for the unit, in the history that run forms its state in.
 pub(super) fn branch_lru_placement(
     runtime: &Runtime,
     domain: &DomainName,
     template: &BranchTemplate,
 ) -> error_stack::Result<RuntimeStatePlacement, StateIdentityError> {
-    runtime.state_placement_for_unit(
+    runtime.run_state_placement_for_unit(
         domain,
         RuntimeStateKind::BranchLru,
         template.owner.node.kind,
@@ -2723,9 +2725,7 @@ pub(super) fn persist_branch_lru_snapshot<V>(
         .change_context(BranchLruSnapshotError::Unplaced)?;
     let _publication = runtime.backup_publication(domain);
     let snapshot = branch_lru_snapshot(instances)?;
-    runtime
-        .persist_branch_lru_snapshot(placement, snapshot)
-        .change_context(BranchLruSnapshotError::Persist { lsm })?;
+    runtime.persist_branch_lru_snapshot(placement, snapshot)?;
     *last_persisted_lsm = lsm;
     Ok(())
 }
@@ -2750,18 +2750,13 @@ pub(super) fn handoff_branch_lru_snapshot<V>(
             .copy_branch_lru_snapshot(&previous, replacement)
             .change_context(BranchLruSnapshotError::Handoff);
     };
-    let lsm = instances.version();
-    if lsm == 0 {
+    if instances.version() == 0 {
         return Ok(());
     }
     let _publication = runtime.backup_publication(&previous.domain);
     let snapshot = branch_lru_snapshot(instances)?;
-    runtime
-        .persist_branch_lru_snapshot(previous, snapshot.clone())
-        .change_context(BranchLruSnapshotError::Persist { lsm })?;
-    runtime
-        .persist_branch_lru_snapshot(replacement, snapshot)
-        .change_context(BranchLruSnapshotError::Persist { lsm })
+    runtime.persist_branch_lru_snapshot(previous, snapshot.clone())?;
+    runtime.persist_branch_lru_snapshot(replacement, snapshot)
 }
 
 fn branch_lru_snapshot<V>(

@@ -16,22 +16,37 @@
 use error_stack::{Report, ResultExt as _};
 
 use super::{
-    BranchLruSnapshotError, PersistedRuntimeStateEntry, Runtime, RuntimePersistenceError,
-    RuntimeStatePlacement, RuntimeStateStore,
+    BranchLruSnapshotError, PersistedRuntimeStateEntry, Runtime, RuntimeStatePlacement,
+    RuntimeStateStore,
 };
 
+#[cfg(test)]
+#[path = "lifecycle_saves_tests.rs"]
+mod tests;
+
 impl Runtime {
-    /// Persist the branch lifecycle an owner formed, hold it as the lifecycle replicas
+    /// Persist the branch lifecycle a run of a unit formed, hold it as the lifecycle replicas
     /// synchronize, and offer it to them.
+    ///
+    /// The lifecycle is saved in the history `placement` carries, which is the history of the run
+    /// that formed it ([`Self::run_state_placement_for_unit`]). A node learns that another node owns
+    /// a unit before its own run of the unit has stopped, and what that run saves last must not pass
+    /// for the new owner's. Once the store or the node keeps the new owner's lifecycle, that one
+    /// stays, and this save fails: nothing of it is held, offered or stored.
     pub(in crate::runtime) fn persist_branch_lru_snapshot(
         &self,
         placement: RuntimeStatePlacement,
         mut snapshot: PersistedRuntimeStateEntry,
-    ) -> Result<(), Report<RuntimePersistenceError>> {
+    ) -> error_stack::Result<(), BranchLruSnapshotError> {
         snapshot.lineage = placement.checkpoint_lineage.current();
         let lsm = snapshot.lsm;
         if let Some(store) = self.inner.state_store.as_ref() {
-            store.persist_captured_snapshot(&placement, &snapshot)?;
+            let written = store
+                .persist_captured_snapshot(&placement, &snapshot)
+                .change_context(BranchLruSnapshotError::Persist { lsm })?;
+            if !written {
+                require_later_own_lifecycle(store, &placement, lsm)?;
+            }
         }
         let lifecycle = nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
@@ -39,13 +54,17 @@ impl Runtime {
              replicas",
             self.replicated_branch_lifecycle(&placement),
         );
-        lifecycle.publish(snapshot);
+        if !lifecycle.publish_own(snapshot, &placement.checkpoint_lineage) {
+            return Err(Report::new(BranchLruSnapshotError::Superseded { lsm }));
+        }
         self.announce_checkpoint(&placement, lifecycle.replication(), lsm);
         Ok(())
     }
 
-    /// Offer a branch lifecycle to this node's replicas at once, without writing it to storage:
-    /// the periodic lifecycle snapshot persists it.
+    /// Offer the branch lifecycle a run of a unit formed to this node's replicas at once, without
+    /// writing it to storage: the periodic lifecycle snapshot persists it. Its history is the one
+    /// `placement` carries, as for [`Self::persist_branch_lru_snapshot`], and a node that keeps the
+    /// lifecycle of a later owner by then goes on holding that one and offers nothing.
     pub(in crate::runtime) fn publish_branch_lru_snapshot(
         &self,
         placement: RuntimeStatePlacement,
@@ -54,8 +73,9 @@ impl Runtime {
         snapshot.lineage = placement.checkpoint_lineage.current();
         let lsm = snapshot.lsm;
         let lifecycle = self.replicated_branch_lifecycle(&placement);
-        lifecycle.publish(snapshot);
-        self.announce_checkpoint(&placement, lifecycle.replication(), lsm);
+        if lifecycle.publish_own(snapshot, &placement.checkpoint_lineage) {
+            self.announce_checkpoint(&placement, lifecycle.replication(), lsm);
+        }
     }
 
     /// Carries an unrestored lifecycle to a same-node replacement whose schema identity changed.
@@ -70,19 +90,24 @@ impl Runtime {
         &self,
         source: &RuntimeStatePlacement,
         destination: RuntimeStatePlacement,
-    ) -> error_stack::Result<(), RuntimePersistenceError> {
+    ) -> error_stack::Result<(), BranchLruSnapshotError> {
         let _publication = self.backup_publication(&destination.domain);
-        if let Some(lifecycle) = self.restorable_branch_lru_snapshot(source)? {
+        let lifecycle = self
+            .restorable_branch_lru_snapshot(source)
+            .change_context(BranchLruSnapshotError::Read)?;
+        if let Some(lifecycle) = lifecycle {
             self.persist_branch_lru_snapshot(destination, lifecycle.snapshot)?;
         }
         Ok(())
     }
 }
 
-/// Checks that the lifecycle the store kept instead of the one of `revision` settles the same
-/// claims, which only a later one of the same unit does. A lifecycle of a later owner history than
-/// the unit's own is another owner's, which never learned of the claims that wait here, so their
-/// holders keep their keys.
+/// Checks that the lifecycle the store kept instead of the one of `revision` counts as storing it,
+/// which only a later one of the same run does.
+///
+/// A lifecycle of a later history than the run's own, which `placement` carries, is another owner's.
+/// It can lack every branch that began here since, and it never learned of the claims that wait for
+/// this one, so their holders keep their keys.
 pub(in crate::runtime) fn require_later_own_lifecycle(
     store: &RuntimeStateStore,
     placement: &RuntimeStatePlacement,

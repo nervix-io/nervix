@@ -22,7 +22,7 @@ impl Runtime {
                       followers see it"
         )
     )]
-    async fn publish_partition_removals(
+    pub(super) async fn publish_partition_removals(
         &self,
         service: &Arc<ParametrizerPartitionService>,
         owner: &mut ParametrizerPartition,
@@ -251,12 +251,15 @@ impl Runtime {
                 if scan_due {
                     next_expiration_scan = Instant::now() + scan_interval;
                 }
-                if let Err(error) = runtime.persist_partition_registry(owner) {
-                    runtime.events().report_error(format!(
-                        "failed to persist parametrizer partition before handoff: {error:#}"
-                    ));
-                    continue;
-                }
+                let registry = match runtime.persist_partition_registry(owner) {
+                    Ok(registry) => registry,
+                    Err(error) => {
+                        runtime.events().report_error(format!(
+                            "failed to persist parametrizer partition before handoff: {error:#}"
+                        ));
+                        continue;
+                    }
+                };
                 if !service.table_is_current(owner, &runtime)
                     && let Err(error) = nervix_primitives::expect_lint!(
                         nervix::lifecycle_call,
@@ -271,6 +274,11 @@ impl Runtime {
                     ));
                     // The old holder keeps a moved key until the new owner's complete
                     // table is visible to every running follower.
+                    continue;
+                }
+                if registry == RegistrySave::Superseded {
+                    // No stored registry of this owner names the keys it claimed, so their
+                    // holders keep them.
                     continue;
                 }
                 // The table is persistent: clone one immutable view for this pass while the

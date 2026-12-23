@@ -1634,7 +1634,7 @@ impl Runtime {
             let holder_placement = RuntimeStatePlacement::from_remote(checkpoint.placement)
                 .change_context(PartitionClaimError::ReleasedPlacement)?;
             let target = self
-                .state_placement_for_unit(
+                .run_state_placement_for_unit(
                     &subject.domain,
                     state,
                     subject.entity.kind,

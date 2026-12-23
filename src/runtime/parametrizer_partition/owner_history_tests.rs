@@ -4,7 +4,8 @@
 //!
 //! - **Owns.** Tests of the registry a partition's owner stores once its node learned that another
 //!   node owns the partition, also when a new partition epoch began with that owner, and once its
-//!   own ownership went on in a later history.
+//!   own ownership went on in a later history. Also of what an owner still answers and tells the
+//!   nodes that follow it once the node keeps the registry of the owner that replaced it.
 //! - **Depends on.** The production owner histories, the installation and stop of a partition's
 //!   service, a state store and a loopback cluster of one node.
 //! - **Must not know.** How a replica compares registries, or how a promoted one is chosen.
@@ -20,6 +21,9 @@ use std::{
 };
 
 use nervix_execution::Executor;
+use nervix_interconnect::{
+    PartitionClaimOutcome, PartitionClaimStep, PartitionClaimSubject, RemoteOperationFailure,
+};
 use nervix_models::{
     CheckpointLineage, ClusterSchedule, NodeSchedule, ParametrizerPartitionEpoch,
     ResolvedParametrizerPartitions, ScheduledDomain,
@@ -32,9 +36,10 @@ use super::{
 use crate::{
     registry::PlannedClusterRevision,
     runtime::{
-        RuntimeEnvironment, RuntimeSettings, decode_branch_lru_snapshot,
+        RuntimeEnvironment, RuntimeSettings, RuntimeStatePlacement, decode_branch_lru_snapshot,
         test_fixtures::{
-            attach_loopback_cluster, domain, install_unpaced_test_domain, named, scheduled_model,
+            attach_loopback_cluster, branch_lifecycle_snapshot, domain,
+            install_unpaced_test_domain, named, scheduled_model,
         },
     },
 };
@@ -193,10 +198,8 @@ impl OwnedPartition {
             .await;
     }
 
-    /// The history the stored registry was formed in, and the branches it names.
-    fn stored(&self) -> Option<(CheckpointLineage, BTreeSet<String>)> {
-        let placement = self
-            .runtime
+    fn placement(&self) -> RuntimeStatePlacement {
+        self.runtime
             .state_placement_for_unit(
                 &self.domain,
                 RuntimeStateKind::BranchLru,
@@ -205,10 +208,33 @@ impl OwnedPartition {
                 Unit::SINGLE,
                 None,
             )
-            .expect("the published schedule places the partition's registry");
+            .expect("the published schedule places the partition's registry")
+    }
+
+    /// Leaves this node the registry another owner formed in [`LATER_HISTORY`], which names each
+    /// of `keys` and is the owner's first, as the replica of that owner stores it.
+    fn keep_new_owners_registry(&self, keys: &[&str]) {
+        let branches = keys.iter().map(|key| Some(tenant(key))).collect::<Vec<_>>();
+        let registry = PersistedRuntimeStateEntry {
+            lineage: LATER_HISTORY,
+            ..branch_lifecycle_snapshot(1, &branches)
+        };
+        let written = self
+            .runtime
+            .inner
+            .state_store
+            .as_ref()
+            .expect("the runtime has a state store")
+            .persist_captured_snapshot(&self.placement(), &registry)
+            .expect("the state store takes the new owner's registry");
+        assert!(written, "the new owner's registry is the later one");
+    }
+
+    /// The history the stored registry was formed in, and the branches it names.
+    fn stored(&self) -> Option<(CheckpointLineage, BTreeSet<String>)> {
         let stored = self
             .runtime
-            .stored_runtime_state_snapshot(&placement)
+            .stored_runtime_state_snapshot(&self.placement())
             .expect("the state store reads the registry")?;
         let branches = decode_branch_lru_snapshot(&stored.payload)
             .expect("the registry decodes")
@@ -294,13 +320,128 @@ async fn a_partition_of_the_epoch_before_stores_its_registry_in_its_own_history(
     let owner = owner
         .as_mut()
         .expect("the service of the epoch before still decides about its branches");
-    partition
+    let saved = partition
         .runtime
         .persist_partition_registry(owner)
         .expect("the service of the epoch before stores its registry");
 
+    assert_eq!(saved, RegistrySave::Stored);
     assert_eq!(
         partition.stored(),
         naming(FIRST_HISTORY, &["alpha", "gamma"])
+    );
+}
+
+/// The node keeps the registry of the owner that replaced it as soon as it is that owner's replica.
+/// A registry the replaced owner forms after that is not stored, however often it tries.
+#[nervix_primitives::test]
+async fn a_partition_never_counts_its_registry_as_stored_once_the_node_keeps_the_new_owners() {
+    let partition = OwnedPartition::new().await;
+    partition.create("alpha").await;
+    partition.learn_owner(OTHER, LATER_HISTORY);
+    partition.keep_new_owners_registry(&["alpha", "beta"]);
+
+    let service = partition.service();
+    let mut owner = service.owner.lock().await;
+    let owner = owner
+        .as_mut()
+        .expect("the replaced owner still decides about its branches");
+    for _ in 0..2 {
+        let saved = partition
+            .runtime
+            .persist_partition_registry(owner)
+            .expect("a registry the node did not keep is no failure of its store");
+        assert_eq!(saved, RegistrySave::Superseded);
+    }
+
+    assert_eq!(
+        partition.stored(),
+        naming(LATER_HISTORY, &["alpha", "beta"])
+    );
+}
+
+/// The nodes that still run the schedule of the replaced owner follow its decisions until they
+/// apply the new one, so they learn of a branch it ended although its registry is not stored.
+#[nervix_primitives::test]
+async fn a_replaced_partition_still_tells_its_followers_which_branches_it_ended() {
+    let partition = OwnedPartition::new().await;
+    partition.create("alpha").await;
+    partition.learn_owner(OTHER, LATER_HISTORY);
+    partition.keep_new_owners_registry(&["alpha", "beta"]);
+
+    let service = partition.service();
+    let mut owner = service.owner.lock().await;
+    let owner = owner
+        .as_mut()
+        .expect("the replaced owner still decides about its branches");
+    let day = at(24 * 60 * 60 * 1000);
+    let ended = owner
+        .expire(day)
+        .expect("a branch idle for longer than its lifetime ends");
+    let told = partition
+        .runtime
+        .publish_partition_removals(&service, owner, ended, BranchEvictionReason::Ttl)
+        .await;
+
+    assert!(told, "the followers of the replaced owner get its decision");
+    assert!(service.view.load().entry(&tenant("alpha")).is_none());
+}
+
+/// A claimant forgets the claimed key at its holder once the claim is settled. A holder that was
+/// replaced settles nothing: the registry of its successor never learned of the claim, and the
+/// successor answers for its keys.
+#[nervix_primitives::test]
+async fn a_replaced_partition_answers_no_claim_of_its_keys() {
+    let partition = OwnedPartition::new().await;
+    partition.create("alpha").await;
+    let key = tenant("alpha");
+    let service = partition.service();
+    let current = RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Direct(
+        nonzero_ext::nonzero!(2u16),
+    ));
+    let subject = PartitionClaimSubject {
+        domain: partition.domain.clone(),
+        entity: NodeRef::new(ModelKind::Parametrizer, named::<ModelName>("by_tenant")),
+        epoch: service.subject.epoch,
+        holder: Unit::SINGLE,
+        claimant: current
+            .unit_of(&Some(key.clone()))
+            .expect("the key lies in one of the two partitions"),
+    };
+    {
+        let mut owner = service.owner.lock().await;
+        let owner = owner.as_mut().expect("the node owns the partition");
+        owner.transition = Some(UnitPartitionTransition {
+            parametrizer: service.subject.parametrizer.clone(),
+            epoch: service.subject.epoch,
+            current,
+            previous: RelayPartitioning::Whole,
+            unit: Unit::SINGLE,
+        });
+    }
+    let answer = |step| {
+        let key = Some(key.clone());
+        partition
+            .runtime
+            .answer_parametrizer_partition_claim(&subject, key, step)
+    };
+    let released = answer(PartitionClaimStep::Release)
+        .await
+        .expect("the partition's owner releases its key");
+    assert!(
+        matches!(released, PartitionClaimOutcome::Released(_)),
+        "the owner hands the key's branch over, found {released:?}"
+    );
+
+    partition.learn_owner(OTHER, LATER_HISTORY);
+    partition.keep_new_owners_registry(&["alpha", "beta"]);
+    let forgotten = answer(PartitionClaimStep::Forget).await;
+    assert!(
+        matches!(forgotten, Err(RemoteOperationFailure::NotReady { .. })),
+        "the claimant asks the key's present owner, found {forgotten:?}"
+    );
+    assert_eq!(
+        partition.stored(),
+        naming(LATER_HISTORY, &["alpha", "beta"])
     );
 }

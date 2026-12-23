@@ -1905,6 +1905,27 @@ acknowledgement from the old history cannot confirm a new one. The state key sti
 placement. This lets an owner restore from its local save and publish a lower numbered checkpoint
 without waiting for its old local counter to pass a replica's copy from the previous run.
 
+A node keeps two owner histories of each unit. One is the committed owner's, which assignments,
+replicas and reads name. The other is the history in which the node's own run of the unit forms its
+state, and everything the run saves is placed in it, a branch's state as well as the unit's
+lifecycle, which lists its branches. While the node owns the unit, both are one handle, so whatever
+the run holds and saves follows its owner into a later history. A node installs the histories of a
+newly committed schedule before it stops the units that schedule gives to other nodes. From then on
+the two differ, until the node runs the unit again: the committed owner's goes on, and the run
+stays in its own. A parametrizer partition's owner keeps the handle of its run beside its registry,
+because the service of the partition epoch before still decides and saves when the next epoch has
+begun, possibly on another node.
+
+Every lifecycle is saved in one place, whichever task saves it: a unit's loop, an entry point, a
+handover, a backup or a partition's owner. The save writes the store, then replaces the lifecycle
+the node holds, and then offers it to the replicas. A lifecycle of a later owner stays where it is,
+in the store and in memory. The save fails then, so the unit does not count its lifecycle as stored
+and settles no claim by it. A partition's owner that was replaced still tells its followers what it
+decided, because they run the schedule in which it is the owner, but it settles no claimed key. A
+lifecycle that enters the node's memory reads its run's history again afterwards, so one that is
+held just as a later history of the same owner begins ends up in that history. The offers between
+two saves follow the same rule and store nothing.
+
 Branch-aggregate byte capture keeps the narrow `lifecycle_call` expectation for scanning the
 metrics inventory at an explicit snapshot boundary. Each placement retains one encoded snapshot
 under its own blocking mutex. Capture reads the dirty revision first and chooses that revision's
@@ -2108,8 +2129,9 @@ variable branch keys while preserving ordered cursor progress.
 The catalog and each announcement include the owner's committed history beside the local revision.
 A later history wins even when its local revision is lower. When the same owner continues through a
 new committed placement, it reannounces idle branches in the new history so replicas revisit them
-without waiting for another input. A former owner's stored copy retains its earlier history when
-it rejoins as a replica; catch-up replaces it with the current owner's copy.
+without waiting for another input. A former owner's stored copies, the lifecycle it saved last
+among them, retain its earlier history when it rejoins as a replica; catch-up replaces them with the
+current owner's.
 
 A round runs when the task starts and when the owner offers a checkpoint or what changed among the
 entity's branches. It synchronizes the lifecycle, reads the catalog's changes, and looks only at the
@@ -3074,7 +3096,14 @@ has just forgotten the key, which a later count change gives back to it. The ext
 [moved-branch](./cluster-chaos.md#moved-branch) repeats the first crash on the packaged image, while
 another key still has to move.
 `shuttle_a_saved_lifecycle_is_held_as_a_later_owner_history_begins` races the save's step into the
-node's memory with the beginning of a later owner history.
+node's memory with the beginning of a later owner history, and so does
+`shuttle_a_units_first_saved_lifecycle_is_held_as_a_later_owner_history_begins` on a node that held
+no lifecycle before. Both cover the save beside the loop and the loop's own.
+`shuttle_a_lost_units_last_lifecycle_never_replaces_the_new_owners` races the last save of a unit its
+node lost with the first lifecycle the node installs for the new owner. The scenario `A branch that
+began while its former owner was away outlives the new owner` and the external chaos scenario
+[replaced-owner](./cluster-chaos.md#replaced-owner) bring a former owner back as the replica of its
+successor and then lose the successor.
 
 ## Ordering Fences
 

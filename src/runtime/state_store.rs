@@ -2215,19 +2215,21 @@ impl RuntimeStateStore {
 
     /// Persist a snapshot under the owner history stamped when its contents were captured.
     /// A schedule change racing the storage write must not relabel the earlier owner's bytes.
+    /// Returns whether it was written: the store keeps a checkpoint of a later revision instead.
     pub(in crate::runtime) fn persist_captured_snapshot(
         &self,
         placement: &RuntimeStatePlacement,
         snapshot: &PersistedRuntimeStateEntry,
-    ) -> error_stack::Result<(), RuntimePersistenceError> {
+    ) -> error_stack::Result<bool, RuntimePersistenceError> {
         let writer = self.latest_snapshot_writer();
-        writer.write_latest_snapshot_checked_in_line(
+        let written = writer.write_latest_snapshot_checked_in_line(
             placement,
             snapshot.revision(),
             &snapshot.payload,
             false,
         )?;
-        writer.persist(PersistMode::Buffer)
+        writer.persist(PersistMode::Buffer)?;
+        Ok(written)
     }
 
     /// Publish a captured checkpoint durably without changing its owner history.

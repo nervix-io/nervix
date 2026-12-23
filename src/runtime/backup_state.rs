@@ -517,7 +517,7 @@ impl Runtime {
                     })?
             };
             let placement = self
-                .state_placement_for_unit(
+                .run_state_placement_for_unit(
                     domain,
                     RuntimeStateKind::BranchLru,
                     entity.kind,
@@ -530,7 +530,7 @@ impl Runtime {
                     identifier: entity.identifier.clone(),
                 })?;
             self.persist_branch_lru_snapshot(placement, snapshot)
-                .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?;
+                .change_context(OwnershipHandoffError::Persistence)?;
         }
         Ok(())
     }
