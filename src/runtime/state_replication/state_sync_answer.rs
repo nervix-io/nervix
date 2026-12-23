@@ -59,8 +59,10 @@ impl Runtime {
             // A guest saves after every callback, so its newest save moves on while its replicas
             // ask. The stored copy covers what was offered last and then stays until the next
             // offer, so each replica finds the revision it was described.
-            self.fail_branch_state_write_if_armed(placement)
-                .change_context_lazy(capture)?;
+            self.inner
+                .fault_injection
+                .wait_for_held_branch_state_writes()
+                .await;
             state
                 .store_offered(store)
                 .await
@@ -92,8 +94,10 @@ impl Runtime {
                 .change_context_lazy(capture)?
                 != Some(revision)
             {
-                self.fail_branch_state_write_if_armed(placement)
-                    .change_context_lazy(capture)?;
+                self.inner
+                    .fault_injection
+                    .wait_for_held_branch_state_writes()
+                    .await;
                 store
                     .persist_captured_snapshot(placement, &live)
                     .change_context_lazy(capture)?;

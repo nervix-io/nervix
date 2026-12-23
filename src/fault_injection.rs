@@ -542,8 +542,8 @@ struct FaultInjectionState {
     /// either is set, every node answers every checkpoint offer it receives that it is not ready
     /// for it, and once both are cleared it tells each owner it declined that it is ready again.
     state_replica_refusals: watch::Sender<StateReplicaRefusals>,
-    /// While set, no node's snapshots of branch-local state reach its stable storage.
-    branch_state_writes_failing: AtomicBool,
+    /// While set, every write of a branch-local state snapshot waits, on every node.
+    branch_state_writes_held: watch::Sender<bool>,
     /// While set, every coordinated WASM reset fails while building its fresh guest instance.
     wasm_state_reset_fresh_initialization_failing: AtomicBool,
     /// While set, every node keeps the lists of branches it replicates of parametrizer partitions.
@@ -779,7 +779,7 @@ impl Default for FaultInjection {
                 domain_clock_initial_elapsed: DashMap::default(),
                 state_replicas_skip_first_synchronization: AtomicBool::new(false),
                 state_replica_refusals: watch::Sender::new(StateReplicaRefusals::default()),
-                branch_state_writes_failing: AtomicBool::new(false),
+                branch_state_writes_held: watch::Sender::new(false),
                 wasm_state_reset_fresh_initialization_failing: AtomicBool::new(false),
                 replicated_branch_lists_kept: AtomicBool::new(false),
                 shutdown_drain_skipped: AtomicBool::new(false),
@@ -2062,19 +2062,17 @@ impl FaultInjection {
         pause.release();
     }
 
-    /// Make every write of branch-local state fail to reach a node's stable storage, as a failing
-    /// disk would, until [`Self::restore_branch_state_writes`]: the periodic and the last write of
-    /// each branch, and the write that stores what a replica asks for.
-    pub fn fail_branch_state_writes(&self) {
-        self.inner
-            .branch_state_writes_failing
-            .store(true, Ordering::Release);
+    /// Hold every write of branch-local state back on every node, as a disk does that takes no
+    /// writes for a while without failing one, until [`Self::release_branch_state_writes`]: the
+    /// periodic and the last write of each branch, and the write that stores what a replica asks
+    /// for.
+    pub fn hold_branch_state_writes(&self) {
+        self.inner.branch_state_writes_held.send_replace(true);
     }
 
-    pub fn restore_branch_state_writes(&self) {
-        self.inner
-            .branch_state_writes_failing
-            .store(false, Ordering::Release);
+    /// Let every write [`Self::hold_branch_state_writes`] holds back go on.
+    pub fn release_branch_state_writes(&self) {
+        self.inner.branch_state_writes_held.send_replace(false);
     }
 
     /// Make fresh guest construction fail before a reset publishes its new generation.
@@ -2696,10 +2694,14 @@ impl FaultInjection {
         configured
     }
 
-    pub(crate) fn branch_state_writes_fail(&self) -> bool {
+    /// Waits while a scenario holds back the writes of branch-local state.
+    pub(crate) async fn wait_for_held_branch_state_writes(&self) {
         self.inner
-            .branch_state_writes_failing
-            .load(Ordering::Acquire)
+            .branch_state_writes_held
+            .subscribe()
+            .wait_for(|held| !held)
+            .await
+            .assured("the switch's sender lives as long as this handle");
     }
 
     pub(crate) fn wasm_state_reset_fresh_initialization_fails(&self) -> bool {

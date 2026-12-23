@@ -275,7 +275,7 @@ impl Runtime {
                 placement: placement.clone(),
             })
         };
-        let assignment = state.assignment.load();
+        let assignment = state.assignment().load();
         let Some(assignment) = assignment.as_ref() else {
             return Err(superseded());
         };

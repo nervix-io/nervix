@@ -45,7 +45,8 @@ use super::{
 ///
 /// The codec owns its published representation and how it writes that representation, including
 /// bounded sealing when needed. Each branch's state holds one value of the codec, which keeps what
-/// writing that branch needs besides its generations; a codec that needs nothing takes no space.
+/// writing that branch needs besides its generations; a codec that needs nothing takes no space and
+/// is its own default.
 /// The branch-state owner records persistence only after it succeeds.
 #[cfg_attr(
     nervix_lint,
@@ -55,9 +56,7 @@ use super::{
                   boundaries"
     )
 )]
-pub(super) trait BranchSnapshotCodec:
-    Debug + Default + Send + Sync + Sized + 'static
-{
+pub(super) trait BranchSnapshotCodec: Debug + Send + Sync + Sized + 'static {
     type Published: Debug + Send + Sync + 'static;
 
     fn persist_after(
@@ -95,7 +94,7 @@ impl<C: BranchSnapshotCodec> ReplicatedBranchState<C> {
             .map(CatalogRegistration::inspection_identity)
     }
 
-    /// Retain the codec's initial publication under its exact placement.
+    /// Retain the initial publication of a codec that needs nothing under its exact placement.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(reason = "builds the codec's own initial value once, as its branch's \
@@ -104,11 +103,23 @@ impl<C: BranchSnapshotCodec> ReplicatedBranchState<C> {
     pub(super) fn from_generations(
         placement: RuntimeStatePlacement,
         generations: PublishedGenerations<C::Published>,
+    ) -> Self
+    where
+        C: Default,
+    {
+        Self::with_codec(placement, generations, C::default())
+    }
+
+    /// Retain the initial publication `codec` writes under its exact placement.
+    pub(super) fn with_codec(
+        placement: RuntimeStatePlacement,
+        generations: PublishedGenerations<C::Published>,
+        codec: C,
     ) -> Self {
         Self {
             placement,
             generations,
-            codec: C::default(),
+            codec,
             replication: CheckpointReplication::new(),
             catalog: None,
             held_state: None,

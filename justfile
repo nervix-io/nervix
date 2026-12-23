@@ -6133,6 +6133,11 @@ test-chaos-relocated-chain:
 test-chaos-credential-renewal:
     exec bash scripts/chaos/tests/credential-renewal-self-test.sh
 
+# Run the database-failure option checks, its deployment overlays and its verdict without the other
+# external harness checks; rendering the overlays needs the Compose plugin but no daemon.
+test-chaos-database-failure:
+    exec bash scripts/chaos/tests/database-failure-self-test.sh
+
 # Run the observed-handoff option checks, its record generator and its verdict without the other
 # external harness checks.
 test-chaos-observed-handoff:

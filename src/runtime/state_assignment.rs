@@ -224,7 +224,7 @@ mod tests {
             StateReplicationError::Superseded { .. }
         ));
         runtime.clear_state_identities(&domain);
-        assert!(state.assignment.load().is_none());
+        assert!(state.assignment().load().is_none());
         assert!(matches!(
             runtime
                 .check_wasm_state_authority(&state)

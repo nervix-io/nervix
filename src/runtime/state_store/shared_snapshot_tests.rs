@@ -31,6 +31,7 @@ fn store(path: &std::path::Path, executor: Executor) -> Arc<RuntimeStateStore> {
             database,
             executor,
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .assured("the state store opens"),
     )
@@ -185,6 +186,41 @@ async fn an_older_payload_never_replaces_a_newer_checkpoint() {
     assert_eq!(chunk_keys(&store), 3);
 }
 
+/// A write of state the schedule ended stores nothing, whichever form its payload takes, and the
+/// checkpoint before it stays for the purge that ends the state's lifetime to remove.
+#[nervix_primitives::test]
+async fn a_payload_nothing_restores_any_more_is_not_written() {
+    let directory = tempfile::tempdir().assured("the test directory opens");
+    let store = store(directory.path(), Executor::default());
+    let ended = payload(RESTORE_STATE_CHUNK_BYTES + 1);
+    assert!(
+        store
+            .persist_shared_snapshot(&placement(), revision(1), ended.clone())
+            .await
+            .assured("the state is current as this payload is written")
+    );
+
+    for late in [payload(3), payload(2 * RESTORE_STATE_CHUNK_BYTES)] {
+        assert!(
+            !store
+                .persist_shared_snapshot_while(&placement(), revision(2), late, || false)
+                .await
+                .assured("a payload that comes too late is refused without a failure")
+        );
+    }
+
+    assert_eq!(stored(&store).map(|snapshot| snapshot.payload), Some(ended));
+    let released = store.staging_signals().take().released;
+    store
+        .reclaim_released_copies(&released, || Ok(()))
+        .assured("the maintenance runs");
+    assert_eq!(
+        chunk_keys(&store),
+        2,
+        "the refused payload leaves no chunk of its own"
+    );
+}
+
 /// A write cut short between two chunks keeps the checkpoint before it, and the maintenance takes
 /// back exactly the chunks it left.
 #[nervix_primitives::test]
@@ -205,7 +241,7 @@ async fn a_write_cut_short_leaves_the_previous_checkpoint_and_no_chunks() {
     let mut checks = 0;
     let cut = store
         .latest_snapshot_writer()
-        .write_shared_snapshot(&placement(), revision(2), &next, &mut || {
+        .write_shared_snapshot(&placement(), revision(2), &next, &|| true, &mut || {
             checks += 1;
             if checks == 8 {
                 return Err(Report::new(RuntimePersistenceError::Cancelled));
@@ -251,7 +287,7 @@ async fn writing_the_stored_checkpoint_again_never_damages_it() {
     let mut checks = 0;
     let cut = store
         .latest_snapshot_writer()
-        .write_shared_snapshot(&placement(), revision(4), &bytes, &mut || {
+        .write_shared_snapshot(&placement(), revision(4), &bytes, &|| true, &mut || {
             checks += 1;
             if checks == 6 {
                 return Err(Report::new(RuntimePersistenceError::Cancelled));

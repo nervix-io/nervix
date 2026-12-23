@@ -13,8 +13,8 @@ is replaced.
 
 The central rule is that a guest's state works like the state of a window or a deduplicator. An
 input is answered once the callback that decided it succeeded, its output was delivered and the
-guest's state is saved in memory. No message waits for a replica or for a disk, so a replica or a
-disk that is slow, failing or gone never holds one up and never refuses one. The price is that a
+guest's state is saved in memory. No message waits for a replica or for a disk, so a slow disk, or
+a replica that is slow, failing or gone, never holds one up and never refuses one. The price is that a
 copy is always a little behind: when the node that runs a branch is lost, the changes made since the
 last copy are lost with it, and their inputs, which were answered, are not sent again. [What
 Survives A Failure](#what-survives-a-failure) states how much that can be.
@@ -73,8 +73,8 @@ branch lifecycle checkpoint from its active supervisors before
 it reads its state. The cut asks no guest to save, because every callback already left its save in
 memory. It takes the newest save of each branch: from memory while the disk does not hold it yet,
 and otherwise from the database snapshot that also holds the node's other state. A cut therefore
-waits for no replica and for no write, and a disk that fails to take saves meanwhile leaves nothing
-out of the archive. The archive stores a typed descriptor for each saved branch: processor, schema
+waits for no replica and for no write, and a save the disk has not taken yet is in the archive all
+the same. The archive stores a typed descriptor for each saved branch: processor, schema
 fingerprint, typed branch key and its fingerprint, generation, and save revision. Raw guest bytes
 occupy a separate section with a measured length and digest. `WITHOUT PAUSE` exports each branch's
 newest save the same way, with crash-consistent semantics; `WITHOUT STATE` omits them. Capture
@@ -184,17 +184,17 @@ state](./data-plane-concurrency.md#acknowledgement-state).
 
 | What happens | What is left of a branch's state |
 | --- | --- |
-| A replica is lost, or a replica or the owner's disk takes no copies for a while | All of it. No message waits, none is refused, and the copies catch up when they can |
+| A replica is lost or takes no copies for a while, or the owner's disk is slow | All of it. No message waits, none is refused, and the copies catch up when they can |
 | A guest callback fails, or the guest cannot save | Everything up to the last callback that succeeded |
 | A graceful stop or restart, a planned move, or a backup and its restore | All of it |
-| The owner's process crashes or an enforced stop ends it, and the same node goes on | The newest save that node wrote. The changes after it are lost: at most those of one `RUNTIME_STATE_SNAPSHOT_INTERVAL`, thirty seconds by default |
+| The owner's process crashes, its [node database fails](./shutdown.md#local-database-failures) or an enforced stop ends it, and the same node goes on | The newest save that node wrote. The changes after it are lost: at most those of one `RUNTIME_STATE_SNAPSHOT_INTERVAL`, thirty seconds by default |
 | The owner is lost, and another node of the processor holds a copy | The newest copy that reached such a node. The changes after it are lost: about those of one `--runtime-state-publication-interval`, one second by default, and of the time the copy takes to cross |
 | The owner is lost, and no other node holds a copy | Nothing. The branch starts over with a fresh guest |
 | A host loses power and comes back | The newest save its disk kept, which can be older than the newest one written, because a periodic write does not wait for the disk to synchronize |
 
 The inputs whose changes a crash or a lost owner takes were already answered, so their sources do
-not send them again. A copy the owner could not make for a longer time, because the disk or the
-replica took none, is that much older. These are the guarantees of a [window or a
+not send them again. A copy the owner could not make for a longer time, because the disk was slow or
+the replica took none, is that much older. These are the guarantees of a [window or a
 deduplicator](./shutdown.md#what-survives), and the settings are the same ones.
 
 ## Guest Lifecycle
@@ -365,9 +365,11 @@ so it still makes the last write of a branch whose own task is gone.
   offered, and a graceful stop of the domain waits for that write. An enforced stop leaves the last
   write as it was.
 
-A failed write or a replica that takes nothing refuses no input, discards no instance and changes
-nothing in memory. The write is reported at `warn` and tried again at the next interval, and a
-replica takes the newest save once it is ready again.
+A slow write or a replica that takes nothing refuses no input, discards no instance and changes
+nothing in memory, and a replica takes the newest save once it is ready again. A write or a
+synchronization the node's database fails is a [local database
+failure](./shutdown.md#local-database-failures): the node stops at once, as for every kind of state,
+and the branch's next owner continues from its newest copy.
 
 One save of a branch is written at a time, and a write always takes the newest one, so a branch
 holds its newest save and at most the one being written. Both count in the state line of the node's
@@ -944,8 +946,11 @@ Nervix guarantees:
 1. **No answer before the save.** An `ATTACHED` WASM processor releases no successful
    acknowledgement until the guest's state, which reflects the input, is saved in its owner's
    memory.
-2. **No message waits for a copy.** A disk or a replica that is slow, failing or gone delays and
-   refuses no input and discards no instance. Its copy catches up once it takes copies again.
+2. **No message waits for a copy.** A slow disk, or a replica that is slow, failing or gone, delays
+   and refuses no input and discards no instance. Its copy catches up once it can be made. A write or
+   synchronization the node's database fails stops the node at once, as for every kind of state; the
+   branch's next owner continues from its newest copy, see [Local Database
+   Failures](shutdown.md#local-database-failures).
 3. **A failure undoes nothing answered.** A callback or a save that fails leaves the newest save in
    place and discards the instance, and what the callback changed with it.
 4. **Planned operations lose nothing.** A graceful stop, a restart, a planned move, and a backup
@@ -984,8 +989,6 @@ Nervix does not provide, and these limits apply:
 - **Forced recovery can reset state without a verdict.** A recovery preparation that fails
   recreates the processor's state. One that runs past its budget is prepared again by the next
   scheduling pass instead.
-- **A node whose storage failed a synchronization takes no more copies** until it restarts. Its
-  branches go on in memory, so a crash then loses their changes since the last write that succeeded.
 - **A whole-cluster restart keeps ownership** only for owners that answer the new leader's health
   probes before those have failed for the whole node-unavailability timeout, ten seconds by default.
 - **Evicted branches keep their state on the nodes that hold it.** A branch key that returns after
@@ -1007,8 +1010,8 @@ Nervix does not provide, and these limits apply:
 ## Qualification Evidence
 
 The WASM state qualification takes a replica, a disk, a guest or the owner away while interleaved
-records of two branches run, on one node and on three nodes with one replica. A disk that fails
-every write and a replica that declines every offer are harness-only faults.
+records of two branches run, on one node and on three nodes with one replica. A disk that holds
+every write back and a replica that declines every offer are harness-only faults.
 
 | Guarantee | Evidence |
 | --- | --- |

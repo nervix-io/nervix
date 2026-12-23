@@ -227,9 +227,7 @@ impl ConfiguredFaultInjection {
         std::future::pending::<()>().await;
     }
 
-    pub(in crate::runtime) fn branch_state_writes_fail(&self) -> bool {
-        false
-    }
+    pub(in crate::runtime) async fn wait_for_held_branch_state_writes(&self) {}
 
     pub(in crate::runtime) fn wasm_state_reset_fresh_initialization_fails(&self) -> bool {
         false

@@ -118,10 +118,14 @@ impl WasmStateResetPreparation {
 /// One branch a reset took out of its unit and has not started again.
 pub(super) struct PreparedWasmStateResetBranch {
     pub(super) key: Option<BranchKey>,
+    /// The incarnation the branch keeps. A reset gives a branch a fresh guest, not a new lifetime,
+    /// and the partition that decided this one ends a branch that runs under any other. Absent when
+    /// neither the unit nor a partition named one.
+    pub(super) incarnation: Option<u64>,
     /// The first state of the branch's fresh guest. Absent when no fresh guest came up, and once a
     /// commit made it the branch's newest save.
     pub(super) initial_state: Option<Vec<u8>>,
-    /// The lifetime the reset ended, which an aborted reset restarts.
+    /// What the branch the reset stopped handed over, from which an aborted reset restarts it.
     pub(super) previous: Option<ProcessorBranchHandoff>,
 }
 

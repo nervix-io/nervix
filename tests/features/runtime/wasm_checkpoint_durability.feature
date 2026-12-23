@@ -1,16 +1,17 @@
 Feature: WASM guest-state checkpoint durability
   A WASM processor saves its guest's state in memory after every callback, answers the callback's
   inputs and takes the next one. The copy to each replica and the write to the owner's disk follow
-  on their own, so a replica or a disk that is slow, failing or gone never holds up or refuses a
-  message.
+  on their own, so a slow disk, or a replica that is slow, failing or gone, never holds up or
+  refuses a message.
 
   The guests of these scenarios number the rows or the batches of each branch and keep the
   even-numbered ones. That number is the state they save, so what a branch emits proves which state
   it continued from: a count that went back, or a message that was never counted, turns the parity
   of everything that follows.
 
-  # The source is sequential, so its offset moves past a message only once Nervix answered it. Each
-  # failure lasts until the scenario ends it, and the revisions show how far each copy fell behind.
+  # The source is sequential, so its offset moves past a message only once Nervix answered it. The
+  # replica refuses every copy, and then the disk holds every write back too, until the scenario
+  # ends both. The revisions show how far each copy fell behind.
   # Once the disk and the replica take copies again, they hold the newest save, not each one missed.
   Scenario Outline: A replica and a disk that take no copies hold up no answer on <cluster_size> nodes with <replica_count> replicas
     Given Kafka is running
@@ -87,7 +88,7 @@ Feature: WASM guest-state checkpoint durability
     Then within "60s" Kafka consumer group "wasm_checkpoint_copies_group_{{test_id}}" next offset for topic "wasm_checkpoint_copies_in_{{test_id}}" partition 0 is "at least 4"
     And within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have published revision 2 and persisted revision 2
     And within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have published revision 2 and <replica_count> replicas at revision 1
-    When runtime state snapshots fail to reach stable storage on every node
+    When runtime state snapshots wait for stable storage on every node
     And Kafka message is published to topic "wasm_checkpoint_copies_in_{{test_id}}"
       """
       {"tenant":"alpha","sequence":3}

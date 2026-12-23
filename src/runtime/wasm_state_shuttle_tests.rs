@@ -563,6 +563,8 @@ fn shuttle_an_evicted_branch_answers_its_replica_and_returns_from_its_last_save(
 /// A reset gives the branch its next lifetime while a task of the lifetime it ends still saves and
 /// writes. The new lifetime's memory and disk only ever hold the fresh guest's first save, and once
 /// the reset is published the former task may save no more and no replica is answered from its state.
+/// The purge that follows the publication removes what the former lifetime stored, and none of its
+/// writes stores anything behind that purge.
 fn a_reset_beside_the_lifetime_it_ends(database: &Database) {
     shuttle::future::block_on(async {
         let former = OwnedBranch::start(database);
@@ -604,6 +606,7 @@ fn a_reset_beside_the_lifetime_it_ends(database: &Database) {
         );
         let mut fresh = PreparedWasmStateResetBranch {
             key: key.clone(),
+            incarnation: Some(1),
             initial_state: Some(guest_bytes(FRESH)),
             previous: None,
         };
@@ -625,6 +628,9 @@ fn a_reset_beside_the_lifetime_it_ends(database: &Database) {
             Some((1, FRESH)),
             "the new lifetime starts from another save"
         );
+        next.runtime
+            .purge_stale_runtime_state(&domain)
+            .assured("the state store takes every write of the check");
         let next_snapshots = next.start_snapshot_task();
         straggler.await.assured(MODEL_TASK_JOINS);
         snapshots.finish().await;
@@ -639,6 +645,11 @@ fn a_reset_beside_the_lifetime_it_ends(database: &Database) {
         assert!(
             stored.payload == guest_bytes(FRESH),
             "the disk holds an ended lifetime's save as the new one's"
+        );
+        assert_eq!(
+            former.stored_save(),
+            None,
+            "a write of the ended lifetime stored a save behind the purge"
         );
     });
 }

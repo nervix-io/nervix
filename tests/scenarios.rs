@@ -302,6 +302,7 @@ mod postgres_fixtures;
 mod postgres_rules;
 mod process_cluster;
 mod process_fatal_shutdown;
+mod process_local_database;
 mod process_node_files;
 mod processor_state_inspection;
 mod pulsar_delivery;
@@ -10369,15 +10370,16 @@ async fn when_runtime_state_replicas_take_offers_again(world: &mut ScenarioWorld
     world.fault_injection.accept_state_replica_offers();
 }
 
-/// Every node's disk refuses the snapshots of branch-local runtime state, as a failing disk would.
-#[when("runtime state snapshots fail to reach stable storage on every node")]
-async fn when_runtime_state_snapshots_fail_to_reach_stable_storage(world: &mut ScenarioWorld) {
-    world.fault_injection.fail_branch_state_writes();
+/// Every node's disk holds back the snapshots of branch-local runtime state, as one does that
+/// takes no writes for a while without failing any.
+#[when("runtime state snapshots wait for stable storage on every node")]
+async fn when_runtime_state_snapshots_wait_for_stable_storage(world: &mut ScenarioWorld) {
+    world.fault_injection.hold_branch_state_writes();
 }
 
 #[when("runtime state snapshots reach stable storage again on every node")]
 async fn when_runtime_state_snapshots_reach_stable_storage_again(world: &mut ScenarioWorld) {
-    world.fault_injection.restore_branch_state_writes();
+    world.fault_injection.release_branch_state_writes();
 }
 
 #[when("fresh WASM reset guest initialization fails on every node")]
@@ -45553,6 +45555,7 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                 world.fault_injection.release_all_held_applications();
                 let backup_gates_released = world.fault_injection.release_all_backup_cut_pauses();
                 world.fault_injection.release_all_iceberg_staging_removals();
+                world.fault_injection.release_branch_state_writes();
                 // A step that failed while any semaphore was held full leaves no node's work parked
                 // behind its shutdown.
                 world.fault_injection.release_all_execution();

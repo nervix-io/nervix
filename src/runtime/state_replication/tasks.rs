@@ -476,20 +476,6 @@ impl Runtime {
         }
     }
 
-    /// Fails the write of `placement`'s state while a scenario has every write of branch-local
-    /// state fail, as a failing disk would.
-    pub(super) fn fail_branch_state_write_if_armed(
-        &self,
-        placement: &RuntimeStatePlacement,
-    ) -> RuntimeStateResult<()> {
-        if !self.inner.fault_injection.branch_state_writes_fail() {
-            return Ok(());
-        }
-        Err(RuntimeStateOperationError::checkpoint(format!(
-            "a scenario has the write of {placement} fail"
-        )))
-    }
-
     /// Write what a branch published last through its codec, and return the revision once it is on
     /// this node's disk, or `None` when the disk holds it already.
     async fn write_published_branch_state(
@@ -497,7 +483,10 @@ impl Runtime {
         state: &PublishedBranchState,
         store: &RuntimeStateStore,
     ) -> RuntimeStateResult<Option<u64>> {
-        self.fail_branch_state_write_if_armed(state.placement())?;
+        self.inner
+            .fault_injection
+            .wait_for_held_branch_state_writes()
+            .await;
         state
             .persist_published(store, &self.inner.executor, &self.inner.snapshot_staging)
             .await
@@ -1761,9 +1750,15 @@ impl Runtime {
             })
             .collect::<Vec<_>>();
         for placement in stale_wasm {
-            self.inner
+            let removed = self
+                .inner
                 .replicated_wasm_processor_states
                 .remove(&placement);
+            // The last write of a lifetime a reset ended may still wait for one before it. It keeps
+            // the state, whose newest save nothing restores any more.
+            if let Some((_, state)) = removed {
+                state.end_lifetime();
+            }
         }
         #[cfg_attr(
             nervix_lint,

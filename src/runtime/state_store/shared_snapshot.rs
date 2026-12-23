@@ -27,16 +27,35 @@ impl RuntimeStateStore {
     /// takes a fixed allowance of bulk memory whatever the payload's size. `payload` lives until
     /// the write ended, also when the caller left before that, so whatever it keeps for the length
     /// of the write covers the write. A caller that leaves ends the write at the next chunk.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(reason = "borrows the bytes of the immutable payload the caller \
-                                   shares; the write itself remains analyzed")
-    )]
     pub(in crate::runtime) async fn persist_shared_snapshot(
         &self,
         placement: &RuntimeStatePlacement,
         revision: CheckpointRevision,
         payload: impl AsRef<[u8]> + Send + 'static,
+    ) -> error_stack::Result<bool, RuntimePersistenceError> {
+        self.persist_shared_snapshot_while(placement, revision, payload, || true)
+            .await
+    }
+
+    /// As [`Self::persist_shared_snapshot`], for a write that can come after the schedule ended the
+    /// state it writes: nothing is written once `is_current` denies that anything restores the
+    /// checkpoint again.
+    ///
+    /// The write asks under the installation barrier. The purge of the state a schedule ended takes
+    /// that barrier after the schedule is installed, so no such checkpoint stays behind it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "borrows the bytes of the immutable payload the caller shares and reads \
+                      whether its state is current; the write itself remains analyzed"
+        )
+    )]
+    pub(in crate::runtime) async fn persist_shared_snapshot_while(
+        &self,
+        placement: &RuntimeStatePlacement,
+        revision: CheckpointRevision,
+        payload: impl AsRef<[u8]> + Send + 'static,
+        is_current: impl Fn() -> bool + Send + 'static,
     ) -> error_stack::Result<bool, RuntimePersistenceError> {
         let writer = self.latest_snapshot_writer();
         let placement = placement.clone();
@@ -58,6 +77,7 @@ impl RuntimeStateStore {
                     &placement,
                     revision,
                     payload.as_ref(),
+                    &is_current,
                     &mut || {
                         cancellation
                             .check()
@@ -76,14 +96,16 @@ impl RuntimeStateStore {
 
 impl LatestSnapshotWriter {
     /// Write `payload` as the checkpoint of `placement` at `revision` unless the placement takes
-    /// none, with `check` before each chunk, and return whether it was written.
+    /// none or `is_current` denies it, with `check` before each chunk, and return whether it was
+    /// written.
     ///
     /// Non-security BLAKE3: names and checks node-owned checkpoint chunks.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(
             reason = "the admitted storage caller supplies the cancellation check of one bounded \
-                      chunk; local callbacks remain analyzed"
+                      chunk and one read of the schedule's published assignment; local callbacks \
+                      remain analyzed"
         )
     )]
     fn write_shared_snapshot(
@@ -91,18 +113,22 @@ impl LatestSnapshotWriter {
         placement: &RuntimeStatePlacement,
         revision: CheckpointRevision,
         payload: &[u8],
+        is_current: &impl Fn() -> bool,
         check: &mut impl FnMut() -> error_stack::Result<(), RuntimePersistenceError>,
     ) -> error_stack::Result<bool, RuntimePersistenceError> {
         check()?;
         if payload.len() <= RESTORE_STATE_CHUNK_BYTES {
-            return self.write_owned_snapshot(
-                placement,
-                PersistedRuntimeStateEntry {
-                    lineage: revision.lineage,
-                    lsm: revision.lsm,
-                    payload: payload.to_vec(),
-                },
-            );
+            let snapshot = PersistedRuntimeStateEntry {
+                lineage: revision.lineage,
+                lsm: revision.lsm,
+                payload: payload.to_vec(),
+            };
+            return self.with_installation(|| {
+                if !is_current() {
+                    return Ok(false);
+                }
+                self.replace_owned_snapshot(placement, snapshot)
+            });
         }
         let mut hasher = blake3::Hasher::new();
         for chunk in payload.chunks(RESTORE_STATE_CHUNK_BYTES) {
@@ -116,12 +142,20 @@ impl LatestSnapshotWriter {
             digest: *hasher.finalize().as_bytes(),
         };
         self.with_installation(|| {
+            if !is_current() {
+                return Ok(false);
+            }
             let Some(replaced) = self.replaceable(placement, revision)? else {
                 return Ok(false);
             };
             let chunks = chunk_prefix(&replaced.key, &metadata);
-            if let Err(cut) = copies::write_chunks(&self.checkpoint_chunks, &chunks, payload, check)
-            {
+            if let Err(cut) = copies::write_chunks(
+                &self.failures,
+                &self.checkpoint_chunks,
+                &chunks,
+                payload,
+                check,
+            ) {
                 // No header selects what was written so far, unless the same checkpoint was stored
                 // before: the maintenance tells the two apart.
                 self.staging_signals.copy_released(chunks);

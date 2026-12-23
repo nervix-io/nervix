@@ -65,7 +65,7 @@ Feature: Guest saves above the bulk budget
     Then within "300s" DESCRIBE DOMAIN section "input_output" metric "messages_total" "sent" relay "raw_metrics" across physical nodes totals 4
     And within "300s" the restore subscription receives one isolated even row for each of 2 tenants
     # The third round's saves reach no disk, so a cut can take them only from the owners' memory.
-    When runtime state snapshots fail to reach stable storage on every node
+    When runtime state snapshots wait for stable storage on every node
     And round 3 of Kafka messages for 2 restore tenants is published to topic "backup_guest_in_{{test_id}}"
     Then within "300s" DESCRIBE DOMAIN section "input_output" metric "messages_total" "sent" relay "raw_metrics" across physical nodes totals 6
     And within "300s" the 2 branches of WASM PROCESSOR "filter_even_rows" have published revision 3

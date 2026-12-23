@@ -49,9 +49,6 @@ use super::{
 #[derive(Debug)]
 pub(super) struct ReplicatedWasmProcessorState {
     pub(super) saves: ReplicatedBranchState<WasmSnapshotCodec>,
-    /// What says whether this node still holds the lifetime and the ownership these saves belong
-    /// to. The branch task reads it before each save.
-    pub(super) assignment: SharedStateAssignment,
     /// Whether the latest attempt to save failed, which left the save before it the newest one.
     latest_save_failed: AtomicBool,
 }
@@ -63,9 +60,10 @@ pub(super) enum WasmGuestSave {
     Nothing,
     /// What the guest's newest save returned.
     Held(Arc<SavedGuestState>),
-    /// The branch left its unit, and its newest save is on this node's disk alone. A key that
-    /// returns starts a new state from the stored copy.
-    Stored,
+    /// Memory keeps no save of the branch any more. Either the branch left its unit, and a key that
+    /// returns starts a new state from the copy on this node's disk, or a reset ended the lifetime,
+    /// and nothing restores its saves again.
+    Released,
 }
 
 /// The bytes a guest returned when it saved its state. Everything that reads the save shares them:
@@ -102,13 +100,16 @@ pub(super) struct ObservedGuestState {
 ///
 /// The bytes the guest returned are the stored payload, so a write reads the buffer every other
 /// reader shares and encodes nothing.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct WasmSnapshotCodec {
     /// The permit to write one save of the branch. The write itself keeps it until it ended, also
     /// when its caller stopped waiting, and a save is chosen for writing only under it. A branch
     /// therefore holds its newest save and at most the one being written. The branch task never
     /// takes it.
     writing: StdArc<Mutex<()>>,
+    /// What says whether this node still holds the lifetime and the ownership the saves belong to.
+    /// The branch task reads it before each save, and a write before it stores one.
+    assignment: SharedStateAssignment,
 }
 
 /// A save on its way to the disk, with the branch's permit to write one.
@@ -225,7 +226,9 @@ impl BranchSnapshotCodec for WasmSnapshotCodec {
 
 impl ReplicatedBranchState<WasmSnapshotCodec> {
     /// Write the save `newest` holds under `permit`, and return its revision once the store took
-    /// it. `None` when the generation holds no save or the store keeps a newer copy.
+    /// it. `None` when the generation holds no save, the store keeps a newer copy, or the schedule
+    /// has given the branch another lifetime, as a reset does while the last write of the one it
+    /// ends is still on its way.
     ///
     /// From here on the write alone keeps the save. A caller that kept it too would still hold it
     /// once the permit is free again, beside the next save being written and the newest one.
@@ -245,8 +248,15 @@ impl ReplicatedBranchState<WasmSnapshotCodec> {
             _permit: permit,
         };
         drop(newest);
+        let placement = self.placement.clone();
+        let assignment = self.codec.assignment.clone();
+        let names_this_lifetime = move || match assignment.load().as_ref() {
+            Some(current) => current.names(&placement),
+            // No schedule is installed, so nothing has ended the lifetime.
+            None => true,
+        };
         let written = store
-            .persist_shared_snapshot(&self.placement, revision, writing)
+            .persist_shared_snapshot_while(&self.placement, revision, writing, names_this_lifetime)
             .await
             .change_context(RuntimeStateOperationError::Persistence)?;
         Ok(written.then_some(revision.lsm))
@@ -276,7 +286,6 @@ impl ReplicatedWasmProcessorState {
         let line = state_memory::line(runtime.executor());
         let Self {
             saves,
-            assignment,
             latest_save_failed,
         } = Self::from_checkpoint(placement, initial, assignment, Some(&line));
         let saves = saves.account(runtime, |generation, memory| {
@@ -286,7 +295,6 @@ impl ReplicatedWasmProcessorState {
         });
         Self {
             saves,
-            assignment,
             latest_save_failed,
         }
     }
@@ -306,9 +314,12 @@ impl ReplicatedWasmProcessorState {
             ),
             Some(_) | None => PublishedGenerations::restored(0, WasmGuestSave::Nothing),
         };
-        Self {
-            saves: ReplicatedBranchState::from_generations(placement, generations),
+        let codec = WasmSnapshotCodec {
+            writing: StdArc::new(Mutex::new(())),
             assignment,
+        };
+        Self {
+            saves: ReplicatedBranchState::with_codec(placement, generations, codec),
             latest_save_failed: AtomicBool::new(false),
         }
     }
@@ -318,13 +329,17 @@ impl ReplicatedWasmProcessorState {
     pub(super) fn cataloged(self, catalog: &BranchCheckpointCatalog) -> Self {
         Self {
             saves: self.saves.cataloged(catalog),
-            assignment: self.assignment,
             latest_save_failed: self.latest_save_failed,
         }
     }
 
     pub(super) fn placement(&self) -> &RuntimeStatePlacement {
         &self.saves.placement
+    }
+
+    /// The schedule's current assignment of the unit these saves belong to.
+    pub(super) fn assignment(&self) -> &SharedStateAssignment {
+        &self.saves.codec.assignment
     }
 
     /// The guest-state lifetime these saves belong to.
@@ -373,8 +388,9 @@ impl ReplicatedWasmProcessorState {
     /// The newest save, which a new guest instance restores, or `None` while the guest has saved
     /// nothing in this lifetime.
     ///
-    /// Refuses the state of a branch that left its unit. Its save is on the disk alone, and
-    /// restoring nothing in its place would silently start the guest over.
+    /// Refuses a state that keeps no save in memory any more. The save of a branch that left its
+    /// unit is on the disk alone, and restoring nothing in its place would silently start the guest
+    /// over.
     pub(super) fn newest_save(
         &self,
     ) -> error_stack::Result<Option<GuestSave>, StateReplicationError> {
@@ -382,17 +398,17 @@ impl ReplicatedWasmProcessorState {
         match &newest.value {
             WasmGuestSave::Nothing => Ok(None),
             WasmGuestSave::Held(state) => Ok(Some(Self::held_save(&newest, state))),
-            WasmGuestSave::Stored => Err(Report::new(StateReplicationError::Superseded {
+            WasmGuestSave::Released => Err(Report::new(StateReplicationError::Superseded {
                 placement: self.saves.placement.clone(),
             })),
         }
     }
 
     /// The revision of the state this node keeps in memory, under the history it owned the state
-    /// in, or `None` once the branch's newest save is on the disk alone.
+    /// in, or `None` once memory keeps no save of the branch any more.
     pub(super) fn resident_revision(&self) -> Option<CheckpointRevision> {
         let newest = self.saves.generations.load();
-        if let WasmGuestSave::Stored = &newest.value {
+        if let WasmGuestSave::Released = &newest.value {
             return None;
         }
         Some(CheckpointRevision::new(
@@ -402,7 +418,7 @@ impl ReplicatedWasmProcessorState {
     }
 
     /// The revision of the save this node keeps in memory, or `None` when memory holds none: the
-    /// guest has saved nothing in this lifetime, or its newest save is on the disk alone.
+    /// guest has saved nothing in this lifetime, or its newest save left memory.
     pub(super) fn held_revision(&self) -> Option<CheckpointRevision> {
         let newest = self.saves.generations.load();
         let WasmGuestSave::Held(_) = &newest.value else {
@@ -439,7 +455,8 @@ impl ReplicatedWasmProcessorState {
         }
     }
 
-    /// One read of this state for an inspection, or `None` for a branch that left its unit.
+    /// One read of this state for an inspection, or `None` once memory keeps no save of the branch
+    /// any more.
     ///
     /// `replicas` are the replicas the schedule assigns to the branch's unit. What each reported
     /// and what the disk holds are read before the newest save, so neither ever appears to be
@@ -459,7 +476,7 @@ impl ReplicatedWasmProcessorState {
         let newest = match &newest.value {
             WasmGuestSave::Nothing => None,
             WasmGuestSave::Held(state) => Some(Self::held_save(&newest, state)),
-            WasmGuestSave::Stored => return None,
+            WasmGuestSave::Released => return None,
         };
         let placement = &self.saves.placement;
         Some(ObservedGuestState {
@@ -526,7 +543,21 @@ impl ReplicatedWasmProcessorState {
         if let WasmGuestSave::Held(_) = &newest.value
             && newest.revision <= generations.last_persisted_lsm()
         {
-            generations.replace_at_revision(&newest, WasmGuestSave::Stored);
+            generations.replace_at_revision(&newest, WasmGuestSave::Released);
+        }
+    }
+
+    /// Drop the newest save from memory as the schedule ends this lifetime, whether or not the disk
+    /// holds it, since nothing restores it again.
+    ///
+    /// The last write of the lifetime may still wait for the one before it. It then finds nothing
+    /// to store, and the branch keeps no more than the save being written beside the newest one of
+    /// its next lifetime.
+    pub(super) fn end_lifetime(&self) {
+        let generations = &self.saves.generations;
+        let newest = generations.load();
+        if let WasmGuestSave::Held(_) = &newest.value {
+            generations.replace_at_revision(&newest, WasmGuestSave::Released);
         }
     }
 }
@@ -542,11 +573,16 @@ mod tests {
     use meticulous::ResultExt as _;
     use nervix_models::{
         CheckpointLineage, HeldMemoryHolder, ModelKind, ModelName, SchemaFingerprint, Unit,
+        WasmStateGenerations, WasmStateResetScope,
     };
     use nervix_primitives::publication::ArcSwapOption;
 
     use super::*;
-    use crate::runtime::test_fixtures::{domain, named, string_branch_key};
+    use crate::runtime::{
+        ScheduledStateIdentity,
+        state_assignment::ScheduledStateAssignment,
+        test_fixtures::{domain, named, string_branch_key},
+    };
 
     fn placement() -> RuntimeStatePlacement {
         placement_in(CheckpointLineage::new(0))
@@ -570,6 +606,19 @@ mod tests {
 
     fn unassigned() -> SharedStateAssignment {
         Arc::new(ArcSwapOption::empty())
+    }
+
+    /// The schedule's assignment of the branch's unit in the lifetimes `generations` names.
+    fn assigned(generations: WasmStateGenerations) -> StdArc<ScheduledStateAssignment> {
+        StdArc::new(ScheduledStateAssignment {
+            checkpoint_lineage: CheckpointLineage::new(0),
+            identity: ScheduledStateIdentity {
+                schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
+                inferencer_model: None,
+                wasm_state_generations: Some(generations),
+            },
+            checkpoint_owners: None,
+        })
     }
 
     /// The state of a branch whose guest has saved nothing.
@@ -867,6 +916,46 @@ mod tests {
             refused.current_context(),
             StateReplicationError::Superseded { .. }
         ));
+    }
+
+    /// A reset ends a lifetime while its last write is still on its way. Once the schedule names
+    /// the next lifetime the write stores nothing, and the save it was for leaves memory with the
+    /// lifetime.
+    #[nervix_primitives::test]
+    async fn a_lifetime_a_reset_ended_writes_nothing_more_and_leaves_memory() {
+        let directory = tempfile::tempdir().assured("the state directory opens");
+        let runtime = runtime(&directory);
+        let mut generations = WasmStateGenerations::first();
+        let assignment: SharedStateAssignment =
+            Arc::new(ArcSwapOption::new(Some(assigned(generations.clone()))));
+        let state = ReplicatedWasmProcessorState::new(placement(), None, assignment.clone());
+        state.save(vec![1]);
+        assert_eq!(
+            persist(&state, &runtime).await.assured("the store is open"),
+            Some(1),
+            "the schedule names the lifetime"
+        );
+
+        state.save(vec![2]);
+        generations.begin_reset(&WasmStateResetScope::AllBranches);
+        assignment.store(Some(assigned(generations)));
+        assert_eq!(
+            persist(&state, &runtime).await.assured("the store is open"),
+            None
+        );
+        assert_eq!(on_disk(&runtime), Some(stored_copy(1, vec![1])));
+
+        state.end_lifetime();
+        assert_eq!(state.held_revision(), None);
+        assert!(state.observe(&[]).is_none());
+        assert!(
+            state.newest_save().is_err(),
+            "nothing restores a save of the ended lifetime"
+        );
+        assert_eq!(
+            persist(&state, &runtime).await.assured("the store is open"),
+            None
+        );
     }
 
     /// The node counts the newest save, and an earlier one for exactly as long as something reads

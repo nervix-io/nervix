@@ -907,9 +907,9 @@ writes and replica copies of earlier saves share the runner's CPU, memory and di
 that follows them, so every wait after published input is bounded at 300 seconds. A sent total
 counts the inputs the ingestor sent, not the ones the guest has saved, so before its first cut the
 fixture waits until both branches have published the save of their third input. No cut then drains
-an input still on its way. Runtime snapshots fail to reach stable storage on every node from before
-that third input until the source domain's last cut, so its saves are in the owners' memory alone
-and every cut can take them only from there. After the cuts both branches are still at their third
+an input still on its way. Runtime snapshots wait for stable storage on every node from before that
+third input until the source domain's last cut, so its saves are in the owners' memory alone and
+every cut can take them only from there. After the cuts both branches are still at their third
 revision: a cut that asked a guest to save again would have published another.
 
 The large materialized restore fixture prepares its rows through an acknowledged client producer.

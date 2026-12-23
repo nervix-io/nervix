@@ -118,6 +118,21 @@ pub(super) fn processor_reset_target_keys(
     }
 }
 
+/// The incarnation a reset leaves the branch of `key` under: the one its unit holds it under, or the
+/// one its partition names when the unit has no such branch. None for unparametrized work that is not
+/// running, whose incarnation no partition decides.
+fn kept_incarnation(
+    instances: &ProcessorBranches,
+    published_view: Option<&BranchTableView>,
+    key: &Option<BranchKey>,
+) -> Option<u64> {
+    if let Some(held) = instances.incarnation_of(key) {
+        return Some(held);
+    }
+    let entry = published_view?.entry(key.as_ref()?)?;
+    Some(entry.incarnation)
+}
+
 async fn restore_processor_wasm_state_reset_branches(
     runtime: &Runtime,
     domain: &DomainName,
@@ -132,7 +147,12 @@ async fn restore_processor_wasm_state_reset_branches(
         let Some(handoff) = previous else {
             continue;
         };
-        let restored_at = handoff.restored_at;
+        let ProcessorBranchHandoff {
+            restored_at,
+            incarnation,
+            pending_materialized,
+            ..
+        } = handoff;
         let task = nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
             "the missing or replacement branch installs one retained task under its branch key \
@@ -141,9 +161,9 @@ async fn restore_processor_wasm_state_reset_branches(
                 ProcessorRuntimeContext::new(runtime.clone(), domain.clone()),
                 template,
                 key.clone(),
-                handoff.pending_materialized,
+                pending_materialized,
                 ProcessorBranchLifetime::Restored,
-                handoff.incarnation,
+                incarnation,
             )
         )
         .await
@@ -155,7 +175,12 @@ async fn restore_processor_wasm_state_reset_branches(
             "the branch creation transition registers its one metric identity",
             runtime.observe_branch_created(domain, template.parametrizer.as_ref(), &key)
         );
-        instances.insert_changed(key, restored_at, ProcessorBranchSlot::Live(task));
+        instances.insert_external_changed(
+            key,
+            restored_at,
+            incarnation,
+            ProcessorBranchSlot::Live(task),
+        );
     }
     Ok(())
 }
@@ -213,10 +238,11 @@ pub(super) struct ResetPreparationRequest {
     then: AfterPreparation,
 }
 
-/// One branch a reset's preparation reaches: its key, and its running slot unless the unit has
-/// no branch for the key yet.
+/// One branch a reset's preparation reaches: its key, the incarnation it keeps, and its running slot
+/// unless the unit has no branch for the key yet.
 pub(super) struct ResetTarget {
     key: Option<BranchKey>,
+    incarnation: Option<u64>,
     running: Option<Arc<ProcessorBranchSlot>>,
 }
 
@@ -390,10 +416,15 @@ impl ProcessorWasmStateResetContext<'_> {
                 },
                 None => None,
             };
+            let incarnation = kept_incarnation(instances, published_view.as_deref(), &key);
             if running.is_some() {
                 instances.replace_state(&key, ProcessorBranchSlot::Changing);
             }
-            reached.push(ResetTarget { key, running });
+            reached.push(ResetTarget {
+                key,
+                incarnation,
+                running,
+            });
         }
         let WasmStateResetPreparation {
             request,
@@ -546,7 +577,7 @@ impl ProcessorWasmStateResetContext<'_> {
 }
 
 /// Stops each branch a reset reaches, which hands over the lifetime it ends, and builds its fresh
-/// guest, one branch after another.
+/// guest, one branch after another. The last write of an ended lifetime goes on beside this.
 async fn prepare_reset_targets(
     runtime: &Runtime,
     domain: &DomainName,
@@ -581,7 +612,7 @@ async fn prepare_reset_targets(
                         &target.key,
                         slot.live()
                             .verified("a reset's preparation is given only running branches"),
-                        ProcessorBranchStopMode::Handoff(response),
+                        ProcessorBranchStopMode::Reset(response),
                         runtime.graceful_task_stop()
                     )
                 )
@@ -618,12 +649,14 @@ async fn prepare_reset_targets(
         match initial_state {
             Ok(initial_state) => branches.push(PreparedWasmStateResetBranch {
                 key: target.key,
+                incarnation: target.incarnation,
                 initial_state: Some(initial_state),
                 previous,
             }),
             Err(error) => {
                 branches.push(PreparedWasmStateResetBranch {
                     key: target.key,
+                    incarnation: target.incarnation,
                     initial_state: None,
                     previous,
                 });
@@ -719,8 +752,12 @@ impl ProcessorWasmStateResetContext<'_> {
         response.send(result).means_peer_left(PUBLICATION_REQUESTER);
     }
 
-    /// Starts the fresh branch of each branch the reset prepared and has not started yet, with the
-    /// first state of its guest as its newest save in memory.
+    /// Starts each branch the reset prepared and has not started yet again, with a fresh guest and
+    /// that guest's first state as the branch's newest save in memory.
+    ///
+    /// The branch keeps its incarnation. Under another one the unit would take it for a branch its
+    /// partition replaced, and stop it at the next change of the partition's branch table or before
+    /// the branch's next batch, which would then wait for the disk.
     ///
     /// The replicas learn of the branches as they learn of any other branch that appears, and the
     /// saves reach them and the disk at the pace of every branch's state. A commit that failed to
@@ -767,6 +804,10 @@ impl ProcessorWasmStateResetContext<'_> {
                 runtime.save_fresh_wasm_state(domain, &processor, template.owner.unit, branch)
             )?;
             let key = branch.key.clone();
+            let incarnation = match branch.incarnation {
+                Some(kept) => kept,
+                None => instances.next_incarnation(),
+            };
             let task = nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "the missing or replacement branch installs one retained task under its branch \
@@ -777,7 +818,7 @@ impl ProcessorWasmStateResetContext<'_> {
                     key.clone(),
                     VecDeque::new(),
                     ProcessorBranchLifetime::Appeared,
-                    instances.next_incarnation(),
+                    incarnation,
                 )
             )
             .await
@@ -787,8 +828,13 @@ impl ProcessorWasmStateResetContext<'_> {
                 "the branch creation transition registers its one metric identity",
                 runtime.observe_branch_created(domain, template.parametrizer.as_ref(), &key)
             );
-            instances.insert_changed(key, execution_now, ProcessorBranchSlot::Live(task));
-            // The branch runs, so nothing of the lifetime it replaces is needed any more.
+            instances.insert_external_changed(
+                key,
+                execution_now,
+                incarnation,
+                ProcessorBranchSlot::Live(task),
+            );
+            // The branch runs, so nothing of the guest it replaces is needed any more.
             current.unstarted.pop_front();
         }
         nervix_primitives::expect_lint!(

@@ -796,9 +796,9 @@ Nothing here waits for a disk or for another node. The copies of the newest save
 own, as those of a window or a deduplicator do. Nervix offers the newest save to the processor's
 replicas at most once per `--runtime-state-publication-interval`, one second by default. It writes
 the newest save to the owner's disk every `RUNTIME_STATE_SNAPSHOT_INTERVAL`, thirty seconds by
-default, before it describes a save to a replica, and once more when the branch stops. A replica or
-a disk that is slow, failing or gone therefore holds up no input and refuses none, and its copy
-catches up once it takes copies again. `SHOW CLUSTER STATUS` lists the replicas the schedule
+default, before it describes a save to a replica, and once more when the branch stops. A slow
+disk, or a replica that is slow, failing or gone, therefore holds up no input and refuses none, and
+its copy catches up once it can be made. `SHOW CLUSTER STATUS` lists the replicas the schedule
 assigns. [Recovery, Replay And Duplicates](#recovery-replay-and-duplicates) says what the time
 between two copies means when an owner is lost.
 
@@ -826,9 +826,14 @@ its [stage](#failure-diagnostics), whatever the processor's error arms, and then
   input, pending output and timeouts. The branch never continues from that state: its next input
   instantiates the guest again from the newest save.
 
-A disk or a replica that takes no copy is not a failed save. The node logs a write that failed at
-`warn` and tries it again at the next interval, a replica fetches the newest save once it is ready
-again, and meanwhile no input is refused and no instance is discarded.
+A copy that comes late is not a failed save. While the disk is slow, or a replica is slow, failing
+or gone, the branch goes on from the newest save in memory: no input is refused, no instance is
+discarded, and the copy catches up once it can be made.
+
+A write or a synchronization that the node's database itself fails is not a failed save either. It
+is a [local database failure](shutdown.md#local-database-failures): the node exits at once, as for
+every other kind of state, and the branch's next owner continues from the newest copy it holds, as
+after a crash. An ingestor with acknowledgements redelivers the inputs the node had not answered.
 
 `SHOW WASM PROCESSOR <processor> STATE` reads each unit's scheduled binding and state lifetime at
 the unit's owner, beside a read-only sample of that owner's newest saves and their copies, and
