@@ -147,10 +147,10 @@ use crate::common::{
         TestSession, TypedBrokerHeader, WebsocketExchangeAction,
         assert_kafka_consumer_group_next_offset_through, bind_rabbitmq_queue,
         client_connect_options, client_domain, command_connect_options, create_redis_user,
-        delete_rabbitmq_queue, delete_sqs_queue, dev_tls_ca_path, ensure_rabbitmq_exchange,
-        ensure_rabbitmq_queue, ensure_sqs_queue, observe_kafka_through, observe_sqs,
-        observe_sqs_fifo_without_content_deduplication, publish_kafka_record_through, publish_sqs,
-        wait_for_redis_channel_subscribers,
+        delete_rabbitmq_queue, delete_sqs_queue, dev_tls_ca_path, ensure_kafka_topic_partitions,
+        ensure_rabbitmq_exchange, ensure_rabbitmq_queue, ensure_sqs_queue, observe_kafka_through,
+        observe_sqs, observe_sqs_fifo_without_content_deduplication, publish_kafka,
+        publish_kafka_record_through, publish_sqs, wait_for_redis_channel_subscribers,
     },
     cluster_teardown::CLUSTER_TEARDOWN_BUDGET,
     command_probe::{CommandPause, CommandProbe, CommandProbes, ProbeReply},
@@ -166,7 +166,6 @@ use crate::common::{
         REDIS_TLS_ADDR, RUSTFS_ADDR, SQS_ENDPOINT, SQS_TLS_ENDPOINT, TestDependencies,
     },
     grpc_receiver::{CapturedCall, GrpcAnswer, GrpcReceiver},
-    http_load::HttpLoad,
     http_proxy::{HttpProxy, PROXY_STOP_BUDGET},
     http_receiver::{
         CapturedRequest, ClientCertificatePolicy, HttpReceiver, LengthPolicy, RECEIVER_STOP_BUDGET,
@@ -940,7 +939,7 @@ struct ScenarioWorld {
     server_process_held_ports: Option<StartupPorts>,
     deadlock_report: Option<deadlock_reports::ReportFixture>,
     node_trace_export: Option<NodeTraceExport>,
-    http_load: Option<HttpLoad>,
+    http_load: Option<http_load::ScenarioHttpLoad>,
     held_resource_upload: Option<HeldResourceUpload>,
     /// When the last signal was sent to the server process, taken before the signal is delivered
     /// so an exit measured against it can only look later, never earlier.
@@ -5822,8 +5821,8 @@ async fn then_server_process_is_terminated_by_signal_within(
 #[when("the server process is restarted")]
 async fn when_server_process_is_restarted(world: &mut ScenarioWorld) {
     assert!(
-        world.http_load.is_none(),
-        "server process HTTP load must stop before the process restarts"
+        !world.http_load_goes_on(),
+        "the HTTP load must stop before the process restarts"
     );
     world
         .server_process
@@ -5837,8 +5836,8 @@ async fn when_server_process_is_restarted(world: &mut ScenarioWorld) {
 #[when("the server process is restarted from its existing database")]
 async fn when_server_process_is_restarted_from_existing_database(world: &mut ScenarioWorld) {
     assert!(
-        world.http_load.is_none(),
-        "server process HTTP load must stop before the process restarts"
+        !world.http_load_goes_on(),
+        "the HTTP load must stop before the process restarts"
     );
     world
         .server_process
@@ -12900,24 +12899,26 @@ async fn given_onnx_fixture_resource_directory_exists(
     world: &mut ScenarioWorld,
     placeholder: String,
 ) {
-    if world.temp_root.is_none() {
-        world.temp_root = Some(
-            crate::common::runner_offload::off_the_runner(|| {
-                tempfile::Builder::new()
-                    .prefix("nervix-inference-fixtures-")
-                    .tempdir()
-                    .expect("the scenario owns its fixture root")
-            })
-            .await,
-        );
-    }
-    let base_dir = world
-        .temp_root
-        .as_ref()
-        .expect("the fixture root was initialized")
-        .path()
-        .to_path_buf();
+    let base_dir = scenario_fixture_root(world).await;
     place_onnx_fixture_resource_directory_at(world, base_dir, &placeholder).await;
+}
+
+/// The directory for the fixtures of a scenario whose nodes are processes of their own. It belongs
+/// to the scenario and outlives them.
+async fn scenario_fixture_root(world: &mut ScenarioWorld) -> PathBuf {
+    if let Some(root) = &world.temp_root {
+        return root.path().to_path_buf();
+    }
+    let root = crate::common::runner_offload::off_the_runner(|| {
+        tempfile::Builder::new()
+            .prefix("nervix-scenario-fixtures-")
+            .tempdir()
+            .expect("the scenario owns its fixture root")
+    })
+    .await;
+    let path = root.path().to_path_buf();
+    world.temp_root = Some(root);
+    path
 }
 
 #[given(expr = "node {string} has ONNX fixture resource directory {string}")]
@@ -13315,6 +13316,22 @@ async fn given_node_has_state_counting_wasm_processor_fixture_resource_directory
     .await;
 }
 
+/// The same guest for a scenario whose nodes are processes of their own.
+#[given(expr = "a state-counting WASM processor fixture resource directory {string} exists")]
+async fn given_state_counting_wasm_processor_fixture_resource_directory_exists(
+    world: &mut ScenarioWorld,
+    placeholder: String,
+) {
+    let base_dir = scenario_fixture_root(world).await;
+    place_generated_wasm_processor_fixture_at(
+        world,
+        &base_dir,
+        &placeholder,
+        state_counting_wasm_fixture("counted_events"),
+    )
+    .await;
+}
+
 #[given(
     expr = "node {string} has memory-growing WASM processor fixture growing {int} MiB a batch in \
             resource directory {string}"
@@ -13431,6 +13448,15 @@ async fn place_generated_wasm_processor_fixture(
         .cluster()
         .node_base_dir(node_id)
         .expect("node base dir should exist");
+    place_generated_wasm_processor_fixture_at(world, &base_dir, placeholder, wasm).await;
+}
+
+async fn place_generated_wasm_processor_fixture_at(
+    world: &mut ScenarioWorld,
+    base_dir: &Path,
+    placeholder: &str,
+    wasm: Vec<u8>,
+) {
     let resource_dir = base_dir.join("fixtures").join(placeholder);
     if tokio::fs::try_exists(&resource_dir)
         .await
@@ -34138,9 +34164,7 @@ async fn given_kafka_topic_exists_with_partitions(
     let topic = expand_placeholders(world, &topic);
     let partitions =
         i32::try_from(partitions).assured("Kafka partition counts in cucumber features fit i32");
-    world
-        .cluster()
-        .ensure_kafka_topic_partitions(&topic, partitions)
+    ensure_kafka_topic_partitions(world.dependencies.endpoints(), &topic, partitions)
         .await
         .expect("failed to create kafka topic");
 }
@@ -36035,9 +36059,7 @@ async fn when_kafka_message_is_published(
     let topic = expand_placeholders(world, &topic);
     let payload = expand_placeholders(world, docstring(step));
     world.last_publish_at = Some(Instant::now());
-    world
-        .cluster()
-        .publish_kafka(&topic, &payload)
+    publish_kafka(world.dependencies.endpoints(), &topic, &payload)
         .await
         .expect("failed to publish kafka message");
 }

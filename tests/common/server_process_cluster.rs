@@ -34,6 +34,7 @@ use tempfile::TempDir;
 
 use super::{
     cluster::{InterconnectTestCa, TestSession},
+    http_load::HttpLoad,
     node_startup::StartupPorts,
     phase_deadline::PhaseDeadline,
     process_cluster_convergence::{ClusterConvergence, ConvergenceError},
@@ -527,6 +528,19 @@ impl ServerProcessCluster {
         self.member(node_id)?
             .publish_http(host, path, payload)
             .await
+    }
+
+    /// Starts HTTP traffic against one member, which goes on beside the caller's other work.
+    pub(crate) fn start_http_load(
+        &self,
+        node_id: &str,
+        host: &str,
+        path: &str,
+        first_id: u64,
+        payload_templates: Vec<String>,
+    ) -> io::Result<HttpLoad> {
+        self.member(node_id)?
+            .start_http_load(host, path, first_id, payload_templates)
     }
 
     /// Posts `payload` to the HTTP endpoints of `node_id` until the member admits it, as a member

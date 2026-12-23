@@ -1577,7 +1577,7 @@ impl ServerProcess {
         }
     }
 
-    /// Starts a bounded-rate HTTP load that replaces `{{load_id}}` in each payload template.
+    /// Starts HTTP traffic against this process, which goes on beside the caller's other work.
     pub(crate) fn start_http_load(
         &self,
         host: &str,

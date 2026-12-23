@@ -1,9 +1,10 @@
 //! Steps that keep HTTP traffic going beside the steps that follow them.
 //!
 //! Layer: test harness.
-//! - **Owns.** Starting the one load a scenario has against its server process, and waiting for
-//!   what its endpoint admits.
-//! - **Depends on.** The load generator, the scenario world and the server process's address.
+//! - **Owns.** Starting the one load a scenario has against a node of an in-process cluster, a
+//!   member of a real-process cluster or a single server process, waiting for what its endpoint
+//!   admits, and ending it with the number of payloads the endpoint admitted.
+//! - **Depends on.** The load generator, the scenario world and the clusters' addresses.
 //! - **Must not know.** What a graph makes of the payloads.
 
 #![cfg_attr(
@@ -13,8 +14,93 @@
 
 use cucumber::{gherkin::Step, then, when};
 
-use crate::{ScenarioWorld, docstring, expand_placeholders};
+use crate::{ScenarioWorld, common::http_load::HttpLoad, docstring, expand_placeholders};
 
+/// The one load of a scenario.
+#[derive(Debug)]
+pub(crate) enum ScenarioHttpLoad {
+    /// It posts one payload after another.
+    Running(HttpLoad),
+    /// A step ended it, and its endpoint had admitted every payload it posted.
+    Ended { admitted: u64 },
+}
+
+/// The payload templates a step lists, one per line.
+fn payload_templates(world: &ScenarioWorld, step: &Step) -> Vec<String> {
+    let mut templates = Vec::new();
+    for line in expand_placeholders(world, docstring(step)).lines() {
+        let line = line.trim();
+        if !line.is_empty() {
+            templates.push(line.to_string());
+        }
+    }
+    templates
+}
+
+fn keep_load(world: &mut ScenarioWorld, started: std::io::Result<HttpLoad>) {
+    let load = started.unwrap_or_else(|error| panic!("failed to start the HTTP load: {error}"));
+    assert!(
+        world.http_load.is_none(),
+        "a scenario starts at most one HTTP load"
+    );
+    world.http_load = Some(ScenarioHttpLoad::Running(load));
+}
+
+fn running_load(world: &mut ScenarioWorld) -> &mut HttpLoad {
+    match &mut world.http_load {
+        Some(ScenarioHttpLoad::Running(load)) => load,
+        Some(ScenarioHttpLoad::Ended { .. }) => panic!("a preceding step ended the HTTP load"),
+        None => panic!("a preceding step starts the HTTP load"),
+    }
+}
+
+/// Posts to one node of an in-process cluster.
+#[when(expr = "HTTP load on node {string} begins at id {int} with host {string} path {string}")]
+fn when_http_load_on_node_begins(
+    world: &mut ScenarioWorld,
+    node: String,
+    first_id: u64,
+    host: String,
+    path: String,
+    #[step] step: &Step,
+) {
+    let node = expand_placeholders(world, &node);
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let templates = payload_templates(world, step);
+    let uri = world
+        .cluster()
+        .http_uri(&node, &path)
+        .unwrap_or_else(|error| panic!("node {node:?} serves no HTTP endpoint: {error}"));
+    keep_load(world, HttpLoad::start(uri, &host, first_id, templates));
+}
+
+/// Posts to one member of a real-process cluster.
+#[when(
+    expr = "HTTP load on server process node {string} begins at id {int} with host {string} path \
+            {string}"
+)]
+fn when_http_load_on_server_process_node_begins(
+    world: &mut ScenarioWorld,
+    node: String,
+    first_id: u64,
+    host: String,
+    path: String,
+    #[step] step: &Step,
+) {
+    let node = expand_placeholders(world, &node);
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let templates = payload_templates(world, step);
+    let started = world
+        .server_process_cluster
+        .as_ref()
+        .expect("a preceding step started a real-process cluster")
+        .start_http_load(&node, &host, &path, first_id, templates);
+    keep_load(world, started);
+}
+
+/// Posts to a single server process.
 #[when(
     expr = "HTTP load against the server process begins at id {int} with host {string} path \
             {string}"
@@ -26,34 +112,58 @@ fn when_http_load_against_server_process_begins(
     path: String,
     #[step] step: &Step,
 ) {
-    assert!(
-        world.http_load.is_none(),
-        "a scenario starts at most one server process HTTP load"
-    );
     let host = expand_placeholders(world, &host);
     let path = expand_placeholders(world, &path);
-    let payload_templates = expand_placeholders(world, docstring(step))
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(ToOwned::to_owned)
-        .collect::<Vec<_>>();
-    let load = world
+    let templates = payload_templates(world, step);
+    let started = world
         .server_process
         .as_ref()
         .expect("a nervix-server process must be started first")
-        .start_http_load(&host, &path, first_id, payload_templates)
-        .unwrap_or_else(|error| panic!("failed to start server process HTTP load: {error}"));
-    world.http_load = Some(load);
+        .start_http_load(&host, &path, first_id, templates);
+    keep_load(world, started);
 }
 
-#[then(expr = "the server process load admits at least {int} payloads")]
-async fn then_server_process_load_admits_at_least(world: &mut ScenarioWorld, expected: u64) {
-    world
-        .http_load
-        .as_mut()
-        .expect("server process HTTP load must be started first")
+#[then(expr = "the HTTP load admits at least {int} payloads")]
+async fn then_http_load_admits_at_least(world: &mut ScenarioWorld, expected: u64) {
+    running_load(world)
         .wait_for_admissions(expected)
         .await
         .unwrap_or_else(|error| panic!("{error}"));
+}
+
+/// Shows that the graph still takes its input, whatever the scenario did since the load began.
+#[then(expr = "the HTTP load admits {int} more payloads")]
+async fn then_http_load_admits_more(world: &mut ScenarioWorld, more: u64) {
+    running_load(world)
+        .wait_for_more_admissions(more)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+}
+
+/// Ends the load between two payloads, so its endpoint admitted every payload it posted.
+#[when("the HTTP load ends")]
+async fn when_http_load_ends(world: &mut ScenarioWorld) {
+    let Some(ScenarioHttpLoad::Running(load)) = world.http_load.take() else {
+        panic!("a preceding step starts the HTTP load, and this one ends it once");
+    };
+    let admitted = load.end().await.unwrap_or_else(|error| panic!("{error}"));
+    world.http_load = Some(ScenarioHttpLoad::Ended { admitted });
+}
+
+impl ScenarioWorld {
+    /// Whether the scenario's load still posts payloads.
+    pub(crate) fn http_load_goes_on(&self) -> bool {
+        matches!(self.http_load, Some(ScenarioHttpLoad::Running(_)))
+    }
+
+    /// How many payloads the scenario's load got admitted before a step ended it.
+    pub(crate) fn admitted_by_ended_http_load(&self) -> u64 {
+        match &self.http_load {
+            Some(ScenarioHttpLoad::Ended { admitted }) => *admitted,
+            Some(ScenarioHttpLoad::Running(_)) => {
+                panic!("the HTTP load still posts payloads; a preceding step ends it")
+            }
+            None => panic!("a preceding step starts the HTTP load, and another one ends it"),
+        }
+    }
 }

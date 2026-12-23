@@ -7921,7 +7921,8 @@ async fn read_pulsar_admin_value(client: &reqwest::Client, url: &str) -> String 
     }
 }
 
-async fn publish_kafka(
+/// Publishes one payload to `topic` of the scenario's broker, whichever nodes read it.
+pub(crate) async fn publish_kafka(
     dependencies: &DependencyEndpoints,
     topic: &str,
     payload: &str,
@@ -8169,7 +8170,8 @@ async fn wait_for_kafka_topic_absent(
     }
 }
 
-async fn ensure_kafka_topic_partitions(
+/// Creates `topic` with this many partitions on the scenario's broker, or grows it to them.
+pub(crate) async fn ensure_kafka_topic_partitions(
     dependencies: &DependencyEndpoints,
     topic: &str,
     partitions: i32,
