@@ -4494,9 +4494,9 @@ other domain. A withdrawn route returns HTTP 404.
 An endpoint that is declared but that no ingestor reads from returns HTTP 503. Once the endpoint, or
 its `VHOST`, is dropped, its paths return HTTP 404. This needs no other change in the domain.
 
-A hostname can move to another domain. One domain drops its endpoints and its `VHOST`, and another
-domain takes the same name for a `VHOST` of its own. A node can learn of both changes at once, for
-example after it was cut off for a while. It then answers every path of the hostname from the first
+A hostname can move to another domain. One domain drops its endpoints and its `VHOST`, and once that
+has finished another domain takes the same name for a `VHOST` of its own. A node can learn of both
+changes at once, for example after it was cut off for a while. It then answers every path of the hostname from the first
 domain until the ingestors of the second one run, and from then on every path from the second one. A
 request never finds some paths of each. An HTTP request that the first domain accepted finishes
 there, and a WebSocket connection opened there closes with 1013 on its next frame. A node that learns
