@@ -4580,7 +4580,8 @@ This is a chaos reproduction for [Graceful Lifecycle: Find why a rebuilt domain 
 branch's row](https://app.clickup.com/t/1k5v1m796cd). A client that follows a relay through a node
 of the cluster must receive every row of the relay for as long as that node belongs to the cluster.
 A node that is silent for a few seconds, as a busy or frozen server is, still belongs to it: what is
-sent to it waits.
+sent to it waits until the node answers, or until it has been silent for
+`NODE_UNAVAILABILITY_TIMEOUT` and the cluster finds it unavailable.
 
 **The graph.** `fixtures/paused-subscriber.plexus` runs in its own domain, `chaos_subscribed`: a Kafka
 reader, the unparametrized relay `subscribed_records`, and an emitter that delivers every record of
@@ -4622,11 +4623,11 @@ The paused follower may also run part of the baseline graph. The pause ends well
 would give the follower up, so the baseline path keeps its strict ledger too.
 
 **On the base revision.** The relay's owner sent a relay's rows only to the nodes gossip called live at
-that moment. On a developer worker gossip gave the follower up 3.5 seconds into the pause. The owner
+that moment. On a developer worker gossip gave the follower up 2.8 seconds into the pause. The owner
 had held the pause's first record back for the follower until then. It gave that delivery up and
 sent every later record of the pause to the emitter alone, until gossip heard the follower again
-half a second after the pause. The client never received those 52 records, no notice told it, and no
-node logged a loss. The emitter delivered all 165 records of the run.
+a third of a second after the pause. The client never received those 52 records, no notice told it, and no
+node logged a loss. The emitter delivered all 144 records of the run.
 
 **Evidence.** `paused-subscriber/` keeps the client's stamped transcript in `subscriber.log`, its rows
 and notices, the accepted and emitted ledgers, the placement before and after the pause, the pause's
