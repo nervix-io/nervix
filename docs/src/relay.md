@@ -550,7 +550,8 @@ The table name `record` is required. The optional clauses are ordered: `WHERE <c
 format is text. `LIMIT` is positive and cannot exceed the serving node's inspection row capability.
 `WHERE` filters across `partition` (`U32`, parametrized relays only), `branch.<field>` (the
 parametrizer's key fields), and `state.<column>` (the relay's fields plus its appended
-`ingested_at_low_watermark` and `ingested_at_high_watermark` columns). Every non-WASM
+`ingested_at_low_watermark` and `ingested_at_high_watermark` columns). A `DECIMAL` field compares
+only with another `DECIMAL`, of any digits, since no literal writes one yet. Every non-WASM
 `SHOW ... STATE` statement shares these clauses, the flat `StateTablePage` envelope, continuation
 fencing and refusals; [State Inspection](state-inspection.md) describes how a read is answered
 across them.

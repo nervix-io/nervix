@@ -353,6 +353,10 @@ function typeName(fieldType: wire.FieldType | null): string {
       const list = member(type.shape(new wire.ListFieldType()) as wire.ListFieldType | null);
       return `LIST<${typeName(list.element())}>`;
     }
+    case wire.FieldTypeShape.DecimalFieldType: {
+      const decimal = member(type.shape(new wire.DecimalFieldType()) as wire.DecimalFieldType | null);
+      return `DECIMAL<${decimal.precision()},${decimal.scale()}>`;
+    }
     default:
       throw new Error(`undeclared field type shape ${type.shapeType()}`);
   }
@@ -454,6 +458,8 @@ function renderValue(cell: wire.Cell): string {
       return `datetime:${wide(value(new wire.DatetimeCell()).unixNanos())}`;
     case wire.CellValue.DurationCell:
       return `duration:${wide(value(new wire.DurationCell()).nanoseconds())}`;
+    case wire.CellValue.DecimalCell:
+      return `decimal:${hex(member(value(new wire.DecimalCell()).unscaledArray()))}`;
     case wire.CellValue.ListCell: {
       const list = value(new wire.ListCell());
       const elements: string[] = [];
@@ -1828,7 +1834,7 @@ function describeRecordLines(id: bigint, record: wire.DescribeRecord): string[] 
         }
         case wire.DescribeUnitResult.InferencerUnitFacts: {
           const facts = member(unit.result(new wire.InferencerUnitFacts()) as wire.InferencerUnitFacts | null);
-          lines.push(`DESCRIBE_INFERENCER branches=${facts.branches()} state_bytes=${facts.stateBytes()} sessions=${facts.sessions()} session_bytes=${facts.sessionBytes()} published_revision=${optionalNumber(facts.publishedRevision())} persisted_revision=${optionalNumber(facts.persistedRevision())}`);
+          lines.push(`DESCRIBE_INFERENCER branches=${facts.branches()} state_bytes=${facts.stateBytes()} sessions=${facts.sessions()} session_bytes=${facts.sessionBytes()} run_bytes=${facts.runBytes()} published_revision=${optionalNumber(facts.publishedRevision())} persisted_revision=${optionalNumber(facts.persistedRevision())}`);
           for (let r = 0; r < facts.replicasLength(); r += 1) {
             const replica = member(facts.replicas(r));
             lines.push(`DESCRIBE_REPLICA node=${replica.node()} replicated_revision=${optionalNumber(replica.replicatedRevision())}`);

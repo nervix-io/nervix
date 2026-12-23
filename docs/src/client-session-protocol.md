@@ -1632,9 +1632,19 @@ Plexus type has exactly one cell type, `DATETIME` travels as signed nanoseconds 
 `BYTES` travels as raw octets. The batch a client producer submits and an emitter consumer receives
 is Arrow, where a `DURATION` field is a `Duration(Nanosecond)` column of the same signed counts; a
 duration column of another unit or an integer column is another schema and is refused. The text a
-client renders a row in writes a duration as its literal, such as `"1h 30m"`. A sensitive field is
-written as `RedactedCell` in every row, whether or not it held a value, so the frame reveals neither
-the value nor its nullness. A null in a nullable field is `NullCell`; a list element is never null
+client renders a row in writes a duration as its literal, such as `"1h 30m"`. A `DECIMAL<p, s>`
+field's type is a `DecimalFieldType` naming its precision and scale, and each value travels as a
+`DecimalCell` holding only its unscaled integer, the value times ten to its scale, in two's
+complement little-endian order: 16 bytes for a precision up to 38, 32 above it. The cell repeats no
+digits, so it cannot contradict its schema; a reader combines the cell with its field's type, and
+holding a batch to its schema refuses a decimal cell of another width than its field's or with more
+digits than its precision. Text writes a decimal in its canonical form, `"19.90"`, every digit of
+its scale written, and the JSON projection of an inspection writes its unscaled integer, which the
+section's schema scales. The batch a client producer submits and an emitter consumer receives is
+Arrow, where a decimal field is a `Decimal128` column up to 38 digits and a `Decimal256` column
+above, of exactly the field's precision and scale; a value with more digits than the precision
+refuses the batch as invalid data. A sensitive field is written as `RedactedCell` in every row,
+whether or not it held a value, so the frame reveals neither the value nor its nullness. A null in a nullable field is `NullCell`; a list element is never null
 or redacted. A null fixed array has no visible elements: physical child nulls masked by its Arrow
 validity are not encoded.
 
@@ -3054,11 +3064,14 @@ The JSON projection names the verdict `lost`: `null`, or an object with `incarna
 A row of a live node carries its `held_memory`, which the answering node asked that node for when
 the command ran: a `NodeHeldMemoryReport` with the required total and a line, holder and bytes, for
 each kind of holder the node reported (`Ingest`, `Buffers`, `Relays`, `WaitingForRoom`,
-`Deliveries`, `Emitters`, `Generators`, `State`), or a `NodeHeldMemoryUnavailable` with the reason,
-display text only, when the node gave no figures. The total counts a buffer that batches share once;
-a line counts what holders of its kind hold now, so a batch that two kinds hold counts in both and
-the lines need not add up to the total. `State` counts what stateful processors, materialized relays
-and loaded lookup tables keep. A row of a node that is not live carries none. The JSON projection
+`Deliveries`, `Emitters`, `Generators`, `State`, `Sessions`, `Runs`, `Guests`), or a
+`NodeHeldMemoryUnavailable` with the reason, display text only, when the node gave no figures. The
+total counts a buffer that batches share once; a line counts what holders of its kind hold now, so a
+batch that two kinds hold counts in both and the lines need not add up to the total. `State` counts
+what stateful processors, materialized relays and loaded lookup tables keep; `Sessions` the
+inferencers' loaded model sessions, each once on the node; `Runs` the working memory of model runs
+in progress; and `Guests` the linear memory and tables of WASM guests. A row of a node that is not
+live carries none. The JSON projection
 names it `held_memory`: `null`, `{"Reported":{"total_bytes":…,"lines":[{"holder":…,"bytes":…}]}}` or
 `{"Unavailable":{"reason":…}}`, with each `holder` under its schema name, such as `"State"`. A
 decoder accepts lines of any holder it knows in any order.
@@ -3192,7 +3205,8 @@ terminal `CommandOutcome`, in the order its parts became ready. `DescribeStarted
 node, the zero-based statement index, how many units will report and the lines of the description
 that need no owner. Each `DescribeUnitRecord` gives a unit's `PlacementUnit`, its owner when it has
 one, the `DescribeUnitResult` union (`StateInspectionCounts`, an inferencer's `InferencerUnitFacts`
-with its state, loaded model sessions and their native memory and each scheduled replica's
+with its state, the loaded model sessions its branches run and the native memory they hold, the
+working memory of their runs in progress and each scheduled replica's
 `InferencerReplicaFacts`, or the `StateInspectionRefused` that takes their place) and the lines a
 reader prints for it; units arrive as their owners answer, in no fixed order, and a later record for
 a unit replaces an earlier one. `DescribeMetricsRecord` carries the metrics lines the owners

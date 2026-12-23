@@ -381,6 +381,7 @@ impl InferencerUnitDescription {
                 ));
                 lines.push(format!("{prefix}sessions: {}", state.sessions));
                 lines.push(format!("{prefix}session bytes: {}", state.session_bytes));
+                lines.push(format!("{prefix}run bytes: {}", state.run_bytes));
                 lines.push(format!(
                     "{prefix}published revision: {}",
                     revision(state.published_revision)
@@ -405,6 +406,7 @@ impl InferencerUnitDescription {
                     "private state bytes",
                     "sessions",
                     "session bytes",
+                    "run bytes",
                     "published revision",
                     "persisted revision",
                 ] {

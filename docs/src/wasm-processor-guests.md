@@ -100,6 +100,15 @@ waits. A guest whose linear memory and table together would exceed the whole poo
 charged, so it fails at once instead of waiting, as a [guest failure](#guest-failures) the processor's
 own error arms handle, and Nervix discards that branch's instance.
 
+What every guest is charged counts in its node's held memory too, on the `guests` line of
+`nervix_held_memory_by_holder_bytes`, `DESCRIBE CLUSTER` and `SHOW NODES`, from its creation until it
+ends, at whatever size it grows to. `DESCRIBE WASM PROCESSOR` reports, for each execution unit, how
+many guests of the unit's branches live on their owner (`guests:`) and what their linear memory and
+tables are charged together (`guest bytes:`), read when the command asks that owner. A guest that
+grows its memory or table shows the growth there as soon as the growth is charged, and its figures
+go with it when its branch ends or Nervix discards it. The scratch guests below count on the node's
+`guests` line while they live and in no unit's figures.
+
 The scratch guests Nervix creates only to discard them are charged too, each from a share of
 state-read memory it takes before anything else, so none waits for state-read room while it holds
 other memory:
@@ -346,7 +355,10 @@ ProcessorType { kind: Vec, element: ProcessorType }
 Treat nanosecond integers as a boundary format and convert them to your guest's
 typed timestamp or duration representation immediately after decoding. A guest returns a
 `DURATION` the same way, as a `Duration(Nanosecond)` column, and may declare one in a section of its
-[state description](#state-description).
+[state description](#state-description). The protocol has no `DECIMAL` type yet, so a WASM processor
+whose input or output schema holds one, alone or as a list element, is refused when it is created,
+naming the field: `WASM processor 'scorer' in domain 'trading' cannot pass DECIMAL field 'price'
+to its guest: a WASM guest does not read or write a DECIMAL`.
 
 Treat this as configuration for the branch. Store what you need in guest state; reject it only when the processor cannot run correctly.
 

@@ -117,6 +117,7 @@ impl Serialize for CanonicalValueJson<'_> {
             RuntimeValue::String(value) => value.serialize(serializer),
             RuntimeValue::Datetime(value) => serializer.serialize_str(&value.to_rfc3339()),
             RuntimeValue::Duration(value) => serializer.serialize_str(&value.to_string()),
+            RuntimeValue::Decimal(value) => serializer.serialize_str(&value.to_string()),
             RuntimeValue::F32(value) => {
                 serialize_canonical_float(f64::from(value.into_inner()), serializer)
             }
@@ -758,13 +759,14 @@ impl BranchKey {
 
     /// A runtime value of any kind a branch field holds: integers of every width, booleans, text, a
     /// datetime anywhere a timestamp reaches with a whole-minute offset as RFC 3339 writes one, a
-    /// duration of any signed count of nanoseconds, finite floats of any bit pattern, signed zeros
-    /// and subnormals included, and arrays and lists nested `depth` levels at most. The VM turns a non-finite float result into a row error, so
-    /// no branch is keyed by one.
+    /// duration of any signed count of nanoseconds, a decimal of any digits of either width, finite
+    /// floats of any bit pattern, signed zeros and subnormals included, and arrays and lists nested
+    /// `depth` levels at most. The VM turns a non-finite float result into a row error, so no branch
+    /// is keyed by one.
     fn generated_value(arbitrary: &mut nervix_arbitrary::Arbitrary<'_>, depth: u8) -> RuntimeValue {
         use meticulous::{OptionExt as _, ResultExt as _};
 
-        let kinds = if depth == 0 { 14 } else { 16 };
+        let kinds = if depth == 0 { 15 } else { 17 };
         match arbitrary.entropy().byte() % kinds {
             0 => RuntimeValue::String(arbitrary.string()),
             1 => RuntimeValue::Bool(arbitrary.entropy().flag()),
@@ -828,6 +830,10 @@ impl BranchKey {
                 arbitrary.entropy().any_i64(),
             )),
             14 => {
+                let decimal = arbitrary.decimal_type();
+                RuntimeValue::Decimal(Box::new(arbitrary.decimal_value(decimal)))
+            }
+            15 => {
                 let next = depth
                     .checked_sub(1)
                     .verified("a nested kind is drawn above depth zero");
@@ -1080,6 +1086,17 @@ mod tests {
             (
                 "f_f64",
                 RuntimeValue::F64(ordered_float::OrderedFloat(-1.0e-300)),
+            ),
+            (
+                "g_decimal",
+                RuntimeValue::Decimal(Box::new(
+                    nervix_models::DecimalValue::read(
+                        "-0.50",
+                        nervix_models::DecimalDigits::new(40, 4)
+                            .assured("forty digits are within the bounds"),
+                    )
+                    .assured("the text is a value of forty digits"),
+                )),
             ),
         ];
         let key = BranchKey::from_fields(fields.into_iter().map(|(name, value)| {

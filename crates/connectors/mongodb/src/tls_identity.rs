@@ -9,9 +9,10 @@
 //!   file as an ordinary blocking call through the node's bounded executor, charged before it runs
 //!   and checked for cancellation between its parts. The client's last handle releases the
 //!   file for removal through the same executor.
-//! - **Depends on.** The connector contract's reading of a client's TLS paths, resolved client
-//!   entries, the node's bounded executor, `error-stack`, `thiserror`, `strum`, `tempfile`, and the
-//!   `mongodb` driver's TLS options.
+//! - **Depends on.** The `tls_files` module, which it tells the files an identity comes from; the
+//!   connector contract's reading of a client's TLS paths, resolved client entries, the node's
+//!   bounded executor, `error-stack`, `thiserror`, `strum`, `tempfile`, and the `mongodb` driver's
+//!   TLS options.
 //! - **Must not know.** Models or Plexus, resource installation, graph execution or another
 //!   connector.
 
@@ -43,6 +44,8 @@ use nervix_models::ClientConfigEntry;
 use tempfile::{NamedTempFile, TempPath};
 use thiserror::Error;
 use tracing::warn;
+
+use crate::tls_files::MongoDbTlsFiles;
 
 #[derive(Debug, Error)]
 pub(crate) enum MongoDbTlsError {
@@ -97,6 +100,8 @@ pub(crate) struct MongoDbClientOptions {
 pub(crate) struct PreparedMongoDbClient {
     pub(crate) options: ClientOptions,
     pub(crate) identity: Option<MongoDbIdentity>,
+    /// The files the client's identity comes from, when it has one.
+    pub(crate) tls_files: Option<MongoDbTlsFiles>,
 }
 
 /// The private file retained through client preparation and the lifetime of the shared client.
@@ -208,22 +213,46 @@ impl MongoDbClientOptions {
         executor: &Executor,
     ) -> error_stack::Result<PreparedMongoDbClient, MongoDbTlsError> {
         let Self { mut options, tls } = self;
-        let identity = match tls {
+        match tls {
             ClientTls::Native(tls) => {
+                let tls_files = match &tls {
+                    // An address names one file for both parts of its identity.
+                    Some(Tls::Enabled(TlsOptions {
+                        cert_key_file_path: Some(both),
+                        ..
+                    })) => Some(MongoDbTlsFiles::new(
+                        both.clone(),
+                        both.clone(),
+                        executor.clone(),
+                    )),
+                    _ => None,
+                };
                 options.tls = tls;
-                None
+                Ok(PreparedMongoDbClient {
+                    options,
+                    identity: None,
+                    tls_files,
+                })
             }
             ClientTls::Identity {
                 options: mut tls,
                 files,
             } => {
+                let tls_files = MongoDbTlsFiles::new(
+                    files.certificate.clone(),
+                    files.private_key.clone(),
+                    executor.clone(),
+                );
                 let identity = files.prepare(executor).await?;
                 tls.cert_key_file_path = Some(identity.path().to_path_buf());
                 options.tls = Some(Tls::Enabled(tls));
-                Some(identity)
+                Ok(PreparedMongoDbClient {
+                    options,
+                    identity: Some(identity),
+                    tls_files: Some(tls_files),
+                })
             }
-        };
-        Ok(PreparedMongoDbClient { options, identity })
+        }
     }
 }
 

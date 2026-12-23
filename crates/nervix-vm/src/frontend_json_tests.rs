@@ -16,7 +16,7 @@
 
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_models::{Expression as ModelExpression, ParseAsType, RouteConstruction};
+use nervix_models::{DecimalType, Expression as ModelExpression, ParseAsType, RouteConstruction};
 use nervix_primitives::sync::{Arc, StdArc};
 
 use super::{
@@ -54,6 +54,13 @@ fn read_target(value: &SpannedExpr) -> &JsonTarget {
         panic!("the read yields the value it finds, found {extraction:?}");
     };
     target
+}
+
+fn decimal(precision: u64, scale: u64) -> ParseAsType {
+    ParseAsType::Decimal(
+        DecimalType::new(precision, scale)
+            .assured("every test digit pair is within DECIMAL's bounds"),
+    )
 }
 
 fn assert_refused<T: std::fmt::Debug>(result: FrontendResult<T>, expected: FrontendErrorKind) {
@@ -215,6 +222,25 @@ fn a_declared_type_no_json_value_holds_is_refused_as_the_written_type_is() {
             DataType::Duration(TimeUnit::Nanosecond),
             "DURATION",
             JsonTargetDefect::NoJsonDuration,
+        ),
+        (
+            DataType::Decimal128(10, 2),
+            "DECIMAL<10, 2>",
+            JsonTargetDefect::NoJsonDecimal(decimal(10, 2)),
+        ),
+        (
+            DataType::Decimal256(40, 4),
+            "DECIMAL<40, 4>",
+            JsonTargetDefect::NoJsonDecimal(decimal(40, 4)),
+        ),
+        (
+            DataType::List(StdArc::new(Field::new(
+                "item",
+                DataType::Decimal128(10, 2),
+                false,
+            ))),
+            "VEC<DECIMAL<10, 2>>",
+            JsonTargetDefect::NoJsonDecimal(decimal(10, 2)),
         ),
     ] {
         let expected = FrontendErrorKind::UnreadableJsonTarget {

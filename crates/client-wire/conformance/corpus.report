@@ -75,6 +75,8 @@ FIELD maybe_secret I64 nullable sensitive
 FIELD triple FIXED_LIST<I32,3> required public
 FIELD pairs LIST<FIXED_LIST<U8,2>> required public
 FIELD wait DURATION required public
+FIELD price DECIMAL<10,2> required public
+FIELD amounts LIST<DECIMAL<76,6>> required public
 PARAMETRIZER tenants
 KEY tenant STRING required public
 KEY region U16 nullable public
@@ -249,6 +251,9 @@ NODE_HELD_LINE holder=Deliveries bytes=4
 NODE_HELD_LINE holder=Emitters bytes=5
 NODE_HELD_LINE holder=Generators bytes=6
 NODE_HELD_LINE holder=State bytes=7
+NODE_HELD_LINE holder=Sessions bytes=8
+NODE_HELD_LINE holder=Runs bytes=9
+NODE_HELD_LINE holder=Guests bytes=10
 NODE_RECORD revision=18446744073709551615 cpu_count=24 memory_limit=none architecture=str:7838365f3634
 NODE_TAG key=str:6f776e6572 value=str:4461746120ce943d4f7073
 NODE_TAG key=str:7a6f6e65 value=str:6575
@@ -477,7 +482,7 @@ DESCRIBE_LINE str:696e666572656e6365723a2072756e6e696e67
 DESCRIBE_LINE str:73746174653a2063617272696564
 FRAME server_describe_inferencer_2_unit_sessions.nxsm
 REPLY 33 DESCRIBE_UNIT placement=single owner=node-1
-DESCRIBE_INFERENCER branches=3 state_bytes=18446744073709551615 sessions=2 session_bytes=268435456 published_revision=18446744073709551615 persisted_revision=none
+DESCRIBE_INFERENCER branches=3 state_bytes=18446744073709551615 sessions=2 session_bytes=268435456 run_bytes=65536 published_revision=18446744073709551615 persisted_revision=none
 DESCRIBE_REPLICA node=node-2 replicated_revision=0
 DESCRIBE_REPLICA node=node-3 replicated_revision=none
 DESCRIBE_LINE str:6f776e65723d6e6f64652d31206272616e636865733d332073746174655f62797465733d31383434363734343037333730393535313631352073657373696f6e733d322073657373696f6e5f62797465733d323638343335343536
@@ -614,8 +619,8 @@ FRAME server_request_waiting.nxsm
 REPLY 9 PROGRESS WAITING id=stop-orders kind=Stop since=1700000000000000000
 FRAME server_rows.nxsm
 EVENT ROWS name=live generation=18446744073709551615
-ROW [tenant=str:61636d65 region=null token=redacted] u8=u8:0 i8=i8:-128 u16=u16:0 i16=i16:-32768 u32=u32:0 i32=i32:-2147483648 u64=u64:0 i64=i64:-9223372036854775808 f32=f32:80000000 f64=f64:fff0000000000000 flag=bool:false text=str: seen_at=datetime:-9223372036854775808 note=null secret=redacted maybe_secret=redacted triple=list[i32:-2147483648,i32:0,i32:2147483647] pairs=list[] wait=duration:-9223372036854775808
-ROW [tenant=str:61636d65 region=null token=redacted] u8=u8:255 i8=i8:127 u16=u16:65535 i16=i16:32767 u32=u32:4294967295 i32=i32:2147483647 u64=u64:18446744073709551615 i64=i64:9223372036854775807 f32=f32:7fc00001 f64=f64:0000000000000001 flag=bool:true text=str:c3bc6ec3af63c3b864c3a920f09fa6802000 seen_at=datetime:9223372036854775807 note=str:70726573656e74 secret=redacted maybe_secret=redacted triple=list[i32:1,i32:2,i32:3] pairs=list[list[u8:0,u8:255],list[u8:7,u8:8]] wait=duration:9223372036854775807
+ROW [tenant=str:61636d65 region=null token=redacted] u8=u8:0 i8=i8:-128 u16=u16:0 i16=i16:-32768 u32=u32:0 i32=i32:-2147483648 u64=u64:0 i64=i64:-9223372036854775808 f32=f32:80000000 f64=f64:fff0000000000000 flag=bool:false text=str: seen_at=datetime:-9223372036854775808 note=null secret=redacted maybe_secret=redacted triple=list[i32:-2147483648,i32:0,i32:2147483647] pairs=list[] wait=duration:-9223372036854775808 price=decimal:011cf4abfdffffffffffffffffffffff amounts=list[decimal:010000000000000000f06a8e0e5a8a8886d69a17544b9bf84aea66ee5833e4e9,decimal:0000000000000000000000000000000000000000000000000000000000000000]
+ROW [tenant=str:61636d65 region=null token=redacted] u8=u8:255 i8=i8:127 u16=u16:65535 i16=i16:32767 u32=u32:4294967295 i32=i32:2147483647 u64=u64:18446744073709551615 i64=i64:9223372036854775807 f32=f32:7fc00001 f64=f64:0000000000000001 flag=bool:true text=str:c3bc6ec3af63c3b864c3a920f09fa6802000 seen_at=datetime:9223372036854775807 note=str:70726573656e74 secret=redacted maybe_secret=redacted triple=list[i32:1,i32:2,i32:3] pairs=list[list[u8:0,u8:255],list[u8:7,u8:8]] wait=duration:9223372036854775807 price=decimal:ffe30b54020000000000000000000000 amounts=list[decimal:ffffffffffffffffff0f9571f1a57577792965e8abb46407b5159911a7cc1b16]
 FRAME server_session_opened.nxsm
 EVENT SESSION_OPENED frame=4194304 transfer=67108864 depth=64 entries=262144 string=67108864 snapshot_interval_nanos=750000000 command_retry_validity_nanos=600000000000 web_console_request_timeout_nanos=45000000000 web_console_connect_timeout_nanos=4000000000 web_console_retry_backoff_nanos=300000000 web_console_retry_max_backoff_nanos=6000000000 web_console_restoration_backoff_nanos=2000000000 web_console_restore_frame_capacity=8
 FRAME server_session_opened_before_parameters.nxsm
@@ -651,6 +656,8 @@ FIELD maybe_secret I64 nullable sensitive
 FIELD triple FIXED_LIST<I32,3> required public
 FIELD pairs LIST<FIXED_LIST<U8,2>> required public
 FIELD wait DURATION required public
+FIELD price DECIMAL<10,2> required public
+FIELD amounts LIST<DECIMAL<76,6>> required public
 PARAMETRIZER tenants
 KEY tenant STRING required public
 KEY region U16 nullable public
