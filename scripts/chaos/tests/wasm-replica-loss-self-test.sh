@@ -43,6 +43,7 @@ expect_setup_rejection 'an expected failure names a symptom of the scenario' \
 artifact_dir="${tmp_dir}"
 run_id=run
 script_dir="${chaos_dir}"
+scenario=wasm-replica-loss
 case_dir="${tmp_dir}/wasm-replica-loss"
 mkdir -p "${artifact_dir}"/{fixtures,results,traffic} "${case_dir}"
 # shellcheck source=../wasm-replica-loss-scenario.sh
@@ -78,7 +79,6 @@ jq -e -s 'length == (map(.event_id) | unique | length)' "${case_dir}/accepted.nd
 
 # --- Sending a burst -------------------------------------------------------------------------------
 
-scenario=wasm-replica-loss
 # Stands in for a producer. The first burst of a source has the manifest to itself, so no other
 # producer may be under way. Every later burst ends only once both sources' producers are.
 burst_load_produce() {

@@ -897,6 +897,13 @@
           "run": ["wasm-replica-loss"]
         },
         {
+          "id": "wasm-reset-owner-loss",
+          "shard": 7,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of a replica that took copies of a reset state for ones it already held",
+          "run": ["wasm-reset-owner-loss"]
+        },
+        {
           "id": "repartition-holder-loss",
           "shard": 18,
           "budget_minutes": 24,

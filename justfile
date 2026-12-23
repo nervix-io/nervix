@@ -6122,6 +6122,11 @@ test-chaos-moved-branch:
 test-chaos-wasm-replica-loss:
     exec bash scripts/chaos/tests/wasm-replica-loss-self-test.sh
 
+# Run the wasm-reset-owner-loss option checks, its rounds, the resets it asks for, how it recognizes
+# the server that took over, and its strict verdict without the other external harness checks.
+test-chaos-wasm-reset-owner-loss:
+    exec bash scripts/chaos/tests/wasm-reset-owner-loss-self-test.sh
+
 # Run the relocated-chain option checks, its burst generator, its expected results, the readings it
 # names as lost and its strict verdict without the other external harness checks.
 test-chaos-relocated-chain:

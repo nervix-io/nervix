@@ -160,6 +160,9 @@ declare -A scenario_verdict_symptoms=(
     [wasm-replica-loss]='guest-total-went-back records-missing-from-total records-counted-twice
         processing-paused duplicate-records missing-records changed-records unexpected-records
         negative-acknowledgements emitter-failures'
+    [wasm-reset-owner-loss]='guest-total-went-back reset-state-returned records-counted-twice
+        duplicate-records missing-records changed-records unexpected-records
+        negative-acknowledgements emitter-failures'
     [relocated-chain]='chain-readings-lost direct-readings-lost moves-refused chain-results
         direct-results negative-acknowledgements emitter-failures'
     [observed-handoff]='change-reported-failed records-stalled duplicate-records missing-records
@@ -317,7 +320,8 @@ while [[ "$#" -gt 0 ]]; do
                 overall_timeout=1800
             elif [[ "${scenario}" == returning-branch || "${scenario}" == moved-branch \
                 || "${scenario}" == observed-handoff || "${scenario}" == paused-endpoint \
-                || "${scenario}" == crowded-relays || "${scenario}" == wasm-replica-loss ]]; then
+                || "${scenario}" == crowded-relays || "${scenario}" == wasm-replica-loss \
+                || "${scenario}" == wasm-reset-owner-loss ]]; then
                 record_count=180
                 overall_timeout=1200
             elif [[ "${scenario}" == stopped-requests ]]; then
@@ -624,7 +628,7 @@ if [[ "${scenario}" == binding-endpoints && -z "${binding_image_ref}" ]]; then
 fi
 case "${scenario}" in
     baseline | rolling-restart | leader-crash | follower-crash | ingestor-owner-crash | ingestor-instances-owner-crash | emitter-owner-crash | pause-resume | partition-recovery | degraded-links | backup | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | graceful-stop | stopped-intake | alteration-handover | key-failures) ;;
-    correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | iceberg-commit-drop | acknowledgements | inferencer-errors | wasm-replica-loss | crowded-relays) ;;
+    correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | iceberg-commit-drop | acknowledgements | inferencer-errors | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays) ;;
     capability-roll | parameter-return | parameter-live | prerequisite-refusal | repartition | database-failure | credential-renewal) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
 esac
@@ -707,7 +711,7 @@ case "${repartition_state_replicas}" in
 esac
 case "${scenario}" in
     stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | alteration-handover | key-failures) recovery_scenario=true ;;
-    correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | iceberg-commit-drop | acknowledgements | inferencer-errors | wasm-replica-loss | crowded-relays) recovery_scenario=true ;;
+    correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | iceberg-commit-drop | acknowledgements | inferencer-errors | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays) recovery_scenario=true ;;
     repartition | database-failure | credential-renewal) recovery_scenario=true ;;
 esac
 if [[ "${node_settings_scenario}" == true ]]; then
@@ -1086,7 +1090,7 @@ case "${scenario}" in
         # One record every two seconds keeps the bounded fixture flowing through all four cases.
         load_interval_ms=2000
         ;;
-    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | iceberg-commit-drop | inferencer-errors | wasm-replica-loss | crowded-relays | capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal)
+    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | iceberg-commit-drop | inferencer-errors | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal)
         # One record a second keeps the bounded fixture flowing through the slowest case.
         load_interval_ms=1000
         ;;
@@ -1128,9 +1132,9 @@ if [[ "${scenario}" == returning-branch || "${scenario}" == moved-branch ]]; the
     # No state replica: every node restarts from its own volume.
     export CHAOS_STATE_SNAPSHOT_INTERVAL=1s
 fi
-if [[ "${scenario}" == wasm-replica-loss ]]; then
-    # One state replica is the copy whose server the run takes away, and a one-second snapshot
-    # interval saves the state beside it.
+if [[ "${scenario}" == wasm-replica-loss || "${scenario}" == wasm-reset-owner-loss ]]; then
+    # One state replica is the copy whose server the run takes away, or the one that takes the
+    # processor over, and a one-second snapshot interval saves the state beside it.
     export CHAOS_STATE_SNAPSHOT_INTERVAL=1s
     export CHAOS_REPLICA_COUNT=1
 fi
@@ -2093,10 +2097,10 @@ finish() {
             fi
         elif [[ "${scenario}" == graceful-stop || "${scenario}" == key-failures || "${scenario}" == observed-handoff \
             || "${scenario}" == credential-renewal || "${scenario}" == crowded-relays \
-            || "${scenario}" == wasm-replica-loss ]]; then
+            || "${scenario}" == wasm-replica-loss || "${scenario}" == wasm-reset-owner-loss ]]; then
             # A graceful stop, the key failures, an observed handoff, a credential renewal, the
-            # crowded relays and the loss of a WASM replica run only on three nodes, and an expected
-            # failure is part of their run.
+            # crowded relays and the loss of a WASM replica or of a reset processor's owner run only
+            # on three nodes, and an expected failure is part of their run.
             reproducer="$(printf 'just chaos run %q --image %q --records %q' \
                 "${scenario}" "${reproducer_image}" "${record_count}")"
             if ((${#expected_failure_symptoms[@]} > 0)); then
@@ -2246,7 +2250,7 @@ finish() {
             done
             local case_directory
             for case_directory in stale former-owner restart stateful stateful/database-failure repartition endpoints lifetimes domain-time mixed graceful-stop \
-                stopped-intake alteration-handover key-failures correlator-comparison window-result window-terminal returning-branch moved-branch observed-handoff relocated-chain paused-endpoint stopped-requests iceberg-commit-drop inferencer-errors wasm-replica-loss crowded-relays capability-roll parameter-return \
+                stopped-intake alteration-handover key-failures correlator-comparison window-result window-terminal returning-branch moved-branch observed-handoff relocated-chain paused-endpoint stopped-requests iceberg-commit-drop inferencer-errors wasm-replica-loss wasm-reset-owner-loss crowded-relays capability-roll parameter-return \
                 parameter-live prerequisite-refusal credential-renewal; do
                 [[ -d "${artifact_dir}/${case_directory}" ]] || continue
                 while IFS= read -r evidence_path; do
@@ -3121,7 +3125,7 @@ elif [[ "${scenario}" == returning-branch ]]; then
     scenario_topics=(chaos_returning_input chaos_returning_totals)
 elif [[ "${scenario}" == moved-branch ]]; then
     scenario_topics=(chaos_moved_input chaos_moved_totals)
-elif [[ "${scenario}" == wasm-replica-loss ]]; then
+elif [[ "${scenario}" == wasm-replica-loss || "${scenario}" == wasm-reset-owner-loss ]]; then
     scenario_topics=(chaos_replica_loss_no_ack_input chaos_replica_loss_ack_input chaos_replica_loss_counted)
 elif [[ "${scenario}" == relocated-chain ]]; then
     scenario_topics=(chaos_chain_ack_input chaos_chain_no_ack_input chaos_chain_direct_input
@@ -3601,6 +3605,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=wasm-replica-loss-scenario.sh
         source "${script_dir}/wasm-replica-loss-scenario.sh"
         run_wasm_replica_loss
+    elif [[ "${scenario}" == wasm-reset-owner-loss ]]; then
+        # shellcheck source=wasm-reset-owner-loss-scenario.sh
+        source "${script_dir}/wasm-reset-owner-loss-scenario.sh"
+        run_wasm_reset_owner_loss
     elif [[ "${scenario}" == relocated-chain ]]; then
         # shellcheck source=relocated-chain-scenario.sh
         source "${script_dir}/relocated-chain-scenario.sh"
