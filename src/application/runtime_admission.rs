@@ -27,9 +27,8 @@ use meticulous::ResultExt as _;
 use nervix_consensus::{ConsensusRuntimeState, Observer, RuntimeAdmissionReadError};
 use nervix_interconnect::Transport;
 use nervix_models::{ClusterNodeName, ClusterParameterRecord, DomainName};
-use nervix_primitives::{
-    sync::{Arc, CancellationToken, Mutex, OwnedMutexGuard, StdArc, blocking::OnceLock, watch},
-    task::Cancelled,
+use nervix_primitives::sync::{
+    Arc, CancellationToken, Mutex, OwnedMutexGuard, StdArc, blocking::OnceLock, watch,
 };
 use tracing::{debug, info, warn};
 
@@ -444,10 +443,8 @@ impl InstallationTurn {
             drop(turn);
             outcome
         });
-        match task.await {
-            Ok(outcome) => Some(outcome),
-            Err(Cancelled) => None,
-        }
+        // A cancelled section has no outcome; a panic in it re-raises in this join.
+        task.await.ok()
     }
 }
 

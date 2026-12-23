@@ -263,11 +263,9 @@ impl UnitSteps {
             Lane::Unit => *unit = None,
             Lane::Branches => *branches = None,
         }
-        // A step's panic never arrives here: its join re-raises it.
-        match ended {
-            Ok(done) => Some(done),
-            Err(Cancelled) => None,
-        }
+        // A cancelled step has no outcome; a step's panic never arrives here, since its join
+        // re-raises it.
+        ended.ok()
     }
 }
 

@@ -16,7 +16,7 @@
 use std::{future::Future, pin::Pin};
 
 use nervix_execution::CapacityWaits;
-use nervix_primitives::task::{AbortOnDropHandle, Cancelled};
+use nervix_primitives::task::AbortOnDropHandle;
 
 /// One attempt at a piece of work that its task owns until the work ends.
 ///
@@ -189,9 +189,7 @@ impl<T> DetachedAttempt<T> {
         )
     )]
     pub(super) async fn ended(&mut self) -> Option<T> {
-        match (&mut self.work).await {
-            Ok(outcome) => Some(outcome),
-            Err(Cancelled) => None,
-        }
+        // A cancelled attempt has no outcome; a panic in it re-raises in this join.
+        (&mut self.work).await.ok()
     }
 }
