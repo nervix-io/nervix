@@ -1,13 +1,13 @@
 @unreplicated_state_failover
 Feature: A failover names every state no replica keeps
-  Some state a graph node keeps lives only in its owner's memory: a reorderer holds rows until
-  their release, and a correlator holds records until their partner arrives. No snapshot saves them
-  and no replica copies them. When the owner is lost, the node that takes the graph node over
-  starts it without them. SHOW CLUSTER STATUS names each such state among the failover's resets,
-  with the cause no_replica, also when every replicated state of the graph node continued from its
-  replica. A graph node that keeps only replicated state names none.
+  Some state a graph node keeps lives only in its owner's memory: a correlator holds records until
+  their partner arrives, and no snapshot saves them and no replica copies them. When the owner is
+  lost, the node that takes the graph node over starts it without them. SHOW CLUSTER STATUS names
+  each such state among the failover's resets, with the cause no_replica, also when every replicated
+  state of the graph node continued from its replica. A graph node that keeps only replicated state,
+  as a reorderer keeps the rows it holds, names none.
 
-  Scenario: Losing the owner of a reorderer and a correlator that hold rows of two branches names their rows, and a junction's failover names none
+  Scenario: Losing the owner of a reorderer and a correlator that hold rows of two branches names the correlator's records, and neither the reorderer's nor a junction's failover names any
     Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
@@ -86,12 +86,15 @@ Feature: A failover names every state no replica keeps
     # until a settlement arrives, which none does.
     Then within "30s" client "reader" sees reorderer "held_notifications" hold 4 rows
     And within "30s" client "reader" sees correlator "settle_notifications" hold 4 rows
-    When node "node-3" is stopped
+    # The replica holds a copy of the reorderer's rows before the owner is lost.
+    When physical time passes for "5s"
+    And runtime state replicas stop following their owners
+    And node "node-3" is stopped
     Then node "node-1" eventually observes a stable leader
-    And within "60s" node "node-1" eventually reports scheduled "reorderer" "held_notifications" taken over from "node-3" resetting "reorderer_rows:no_replica"
+    And within "60s" node "node-1" eventually reports scheduled "reorderer" "held_notifications" taken over from "node-3" with no reset caused by "no_replica"
     And within "60s" node "node-1" eventually reports scheduled "correlator" "settle_notifications" taken over from "node-3" resetting "correlator_records:no_replica"
     And within "60s" node "node-1" eventually reports scheduled "junction" "route_notifications" taken over from "node-3" with no reset caused by "no_replica"
-    # The report is true: the node that took the reorderer and the correlator over holds none of
-    # their rows.
-    And within "30s" client "reader" sees reorderer "held_notifications" hold 0 rows
+    # The report is true: the nodes that took them over hold every row of the reorderer and no
+    # record of the correlator.
+    And within "30s" client "reader" sees reorderer "held_notifications" hold 4 rows
     And within "30s" client "reader" sees correlator "settle_notifications" hold 0 rows

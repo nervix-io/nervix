@@ -195,6 +195,8 @@ The whole read, every unit and page included, runs under the serving node's
 Published generations are immutable, so a read of a deduplicator, window, inferencer or
 materialized relay never waits for the branch task. The rows a reorderer or correlator holds are
 owned by their branch task alone, so the read asks the task through its existing request channel.
+A reorderer branch also publishes its rows, for its replicas and for a restart, but at most once per
+`--runtime-state-publication-interval`, so a read shows what the task holds and never that copy.
 Each route and each side keeps an immutable journal of what it holds, and the task answers at
 once, even while a batch of it waits for a worker or for memory, with a snapshot of that journal
 taken at the end of its last event; the reader copies the selected rows from it on its own task.
@@ -241,9 +243,10 @@ its exclusion rules.
 
 A stopped domain keeps its placement but runs no unit. A materialized relay read of a stopped domain
 reads the stored state without starting the domain, and its origin reports the `stored` stage. The
-rows a reorderer or correlator holds live only in their running branch tasks, so a read of a
+rows a reorderer or correlator holds are read only from their running branch tasks, so a read of a
 stopped one is refused as `owner_unavailable`, and its `DESCRIBE` reports every count of every unit
-as unavailable for the same reason.
+as unavailable for the same reason. That includes a reorderer whose stop was enforced: the rows of
+its last snapshot show again once `START` runs its branches.
 
 ## The Envelope
 

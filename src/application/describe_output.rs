@@ -1871,10 +1871,10 @@ mod tests {
         assert_eq!(EmitterInstanceStatus::Stopped.to_string(), "stopped");
     }
 
-    /// A reorderer's held rows and a correlator's held records live only in their running branch
-    /// tasks, so their descriptions say that no snapshot persists them and no replica copies them.
+    /// A snapshot persists the rows a reorderer holds and its replicas copy them, while a
+    /// correlator's held records live only in its running branch tasks. Each description says so.
     #[test]
-    fn a_reorderer_and_a_correlator_describe_what_they_hold_as_neither_persisted_nor_replicated() {
+    fn only_a_reorderer_describes_what_it_holds_as_persisted_and_replicated() {
         let entropy = [0_u8; 256];
         let mut arbitrary =
             nervix_arbitrary::Arbitrary::new(&entropy, nervix_arbitrary::Domain::Plexus);
@@ -1883,14 +1883,11 @@ mod tests {
             format_reorderer_describe_output(name.clone(), &arbitrary.create_reorderer(), None);
         let correlator =
             format_correlator_describe_output(name, &arbitrary.create_correlator(), None);
-        for description in [reorderer, correlator] {
+        for (description, kept) in [(reorderer, true), (correlator, false)] {
             let description = description.assured("a generated model renders as canonical Plexus");
-            assert!(
-                description.contains(
-                    "branch-local: true\npersistent state: false\nreplicated state: false\n"
-                ),
-                "{description}"
-            );
+            let expected =
+                format!("branch-local: true\npersistent state: {kept}\nreplicated state: {kept}\n");
+            assert!(description.contains(&expected), "{description}");
         }
     }
 

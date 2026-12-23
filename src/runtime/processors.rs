@@ -34,11 +34,11 @@ use super::{
     BranchBufferDeadline, BranchBufferTimer, BranchBufferTimingResult, BranchKey, BranchRuntime,
     BranchScope, CompiledDeduplicatorKeyProgram, CompiledProgramWithMaterializedInterest,
     CorrelatorBranchState, DeduplicatorKeyspace, DomainClock, DomainExecutionSnapshot,
-    HeldReordererBatch, HeldRowsJournal, HeldRowsSnapshot, KeyPartErrors, PendingMaterializedBatch,
-    RelayBoundaryServices, RelayMessage, RelayRecordBatch, ReplicatedWasmProcessorState,
-    ReplicatedWindowProcessorState, RuntimeFlushPolicy, RuntimeInputCollectPolicy,
-    RuntimeInputCollector, SharedRemoteAckTiming, WasmGuestStateResetFence, WasmLiveInstance,
-    WindowAccumulatorPlan, WindowProcessorState,
+    HeldReordererBatch, HeldRowSchemas, HeldRowsCopy, HeldRowsJournal, HeldRowsSnapshot,
+    KeyPartErrors, PendingMaterializedBatch, RelayBoundaryServices, RelayMessage, RelayRecordBatch,
+    ReplicatedWasmProcessorState, ReplicatedWindowProcessorState, RuntimeFlushPolicy,
+    RuntimeInputCollectPolicy, RuntimeInputCollector, SharedRemoteAckTiming,
+    WasmGuestStateResetFence, WasmLiveInstance, WindowAccumulatorPlan, WindowProcessorState,
     inferencer::{InferenceSession, PreparedInference},
 };
 use crate::{
@@ -313,6 +313,8 @@ pub(super) enum RelayProcessorOperationTemplate {
     Reorderer {
         output_routes: RelayProcessorOutputsTemplate,
         order_by: crate::registry::ProcessorKeyPlan,
+        /// What the rows a branch holds are, for the copy it keeps of them.
+        held_schemas: Arc<HeldRowSchemas>,
         max_time: Duration,
         compiled_program: Option<CompiledReordererProgram>,
     },
@@ -427,8 +429,13 @@ pub(super) enum RelayProcessorOperationNode {
         order_by: crate::registry::ProcessorKeyPlan,
         max_time: Duration,
         compiled_program: Option<Box<CompiledReordererProgram>>,
+        /// What each route holds. Every batch the branch takes reaches every route, and a route
+        /// releases everything it holds at once, so each route holds the newest batches of the
+        /// route that holds the most.
         output_buffers: Vec<ReordererOutputBuffer>,
         arrival_sequence: u64,
+        /// The copy of what the routes hold that outlives this branch task.
+        held_copy: HeldRowsCopy,
     },
     Correlator {
         output_routes: RelayProcessorOutputsNode,
@@ -1129,6 +1136,11 @@ impl ReordererOutputBuffer {
 
     pub(super) fn is_empty(&self) -> bool {
         self.pending.is_empty()
+    }
+
+    /// How many batches this route holds.
+    pub(super) fn held_batches(&self) -> usize {
+        self.pending.len()
     }
 
     pub(super) fn first_received_at(&self) -> Option<Timestamp> {
