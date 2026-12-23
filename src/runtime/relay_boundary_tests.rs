@@ -1083,7 +1083,7 @@ impl JoinedRelayOwner {
     }
 
     /// A delivery of one row on `key` whose acknowledgement a remote watch reports.
-    async fn delivery(&self, key: &Option<BranchKey>, watched_rows: usize) -> RelayPayload {
+    async fn delivery(&self, key: &Option<BranchKey>) -> RelayPayload {
         let batch_ipc = self
             .schema
             .batch_from_test_rows([[("user_id".to_string(), RuntimeValue::U32(42))]])
@@ -1109,7 +1109,7 @@ impl JoinedRelayOwner {
                     .metadata()
                     .to_remote(),
             ],
-            acks: vec![Some(self.stale_registration.clone()); watched_rows],
+            acks: vec![Some(self.stale_registration.clone())],
             admission: None,
         }
     }
@@ -1141,7 +1141,7 @@ async fn a_remote_ingress_waits_for_its_failover_owner_to_install() {
         .replace_live_nodes(&[local.clone()].into_iter().collect());
 
     let key = u32_branch_key("user_id", 42);
-    let delivery = owner.delivery(&key, 1).await;
+    let delivery = owner.delivery(&key).await;
     let mut fanned_out = owner.services.subscription_receiver();
     let handling = owner
         .runtime
@@ -1189,14 +1189,15 @@ async fn a_remote_ingress_waits_for_its_failover_owner_to_install() {
     owner.runtime.shutdown().await;
 }
 
-/// A delivery whose acknowledgement watches the relay budget cannot hold yet is held back before
-/// admission rather than refused, and reaches its relay once the memory that filled the budget
-/// returns.
+/// A granted delivery holds all the relay memory it needs, so it reaches its relay while other
+/// deliveries hold everything else of the budget, and asks the budget for nothing more.
 #[nervix_primitives::test]
-async fn a_delivery_held_for_its_acknowledgement_watches_reaches_its_relay_once_room_returns() {
+async fn a_granted_delivery_reaches_its_relay_while_the_relay_memory_is_full() {
     let owner = JoinedRelayOwner::start().await;
     let key = u32_branch_key("user_id", 42);
-    let delivery = owner.delivery(&key, 1).await;
+    let delivery = owner
+        .runtime
+        .granted_relay_payload(owner.delivery(&key).await);
     let owner_task = owner
         .runtime
         .spawn_relay_owner_task(
@@ -1209,37 +1210,21 @@ async fn a_delivery_held_for_its_acknowledgement_watches_reaches_its_relay_once_
         .expect("a whole relay schedules its single unit");
     // The relay's subscribers see every batch its owner fans out, and hold no acknowledgement.
     let mut fanned_out = owner.services.subscription_receiver();
-    let memory = owner.relay_memory();
-    let room = memory
-        .capacity_bytes
-        .checked_sub(memory.reserved_bytes)
-        .expect("a budget never reserves more than its capacity");
-    let occupied = owner
+    let room = owner.relay_memory().available_bytes();
+    let others = owner
         .runtime
         .executor()
         .try_reserve(nervix_execution::MemoryClass::Relay, room)
         .expect("the fixture takes the rest of the relay budget");
+    let granted = owner.relay_memory().granted;
 
-    let handling = owner
-        .runtime
-        .handle_remote_stream_payload_with_owner_ingress(delivery, true);
-    let mut handling = std::pin::pin!(handling);
-    let held = timeout(Duration::from_millis(200), handling.as_mut()).await;
-    assert!(
-        held.is_err(),
-        "a delivery whose watches the full budget cannot hold is held back, not refused"
-    );
-    assert!(
-        matches!(fanned_out.try_recv(), RelayTryRecv::Empty),
-        "a held delivery has not reached its relay"
-    );
-    assert_eq!(owner.relay_memory().refused, 0);
-
-    drop(occupied);
-    timeout(Duration::from_secs(30), handling)
-        .await
-        .expect("the held delivery is admitted once room returns")
-        .expect("the held delivery reaches its relay");
+    timeout(
+        Duration::from_secs(30),
+        owner.runtime.handle_granted_relay_payload(delivery, true),
+    )
+    .await
+    .expect("a granted delivery waits for no relay memory")
+    .expect("the granted delivery reaches its relay");
     let delivered = timeout(Duration::from_secs(30), fanned_out.recv())
         .await
         .expect("the relay owner fans the delivered batch out")
@@ -1248,58 +1233,19 @@ async fn a_delivery_held_for_its_acknowledgement_watches_reaches_its_relay_once_
         delivered.key, key,
         "the relay owner fans the batch out on its own branch"
     );
+    let memory = owner.relay_memory();
+    assert_eq!(memory.refused, 0);
+    assert_eq!(
+        memory.granted, granted,
+        "the delivery took nothing from the budget after its grant"
+    );
+    drop(others);
     owner_task
         .stop(crate::runtime::TaskStopWait::Finish {
             report_after: Duration::from_secs(1),
         })
         .await
         .expect("relay owner should drain");
-    owner.runtime.shutdown().await;
-}
-
-/// Watches the whole relay budget could never hold are refused before the rows are decoded, and
-/// the refusal keeps the execution admission cause beneath the runtime context, rendered once.
-#[nervix_primitives::test]
-async fn acknowledgement_watches_larger_than_the_relay_budget_keep_their_typed_cause() {
-    let owner = JoinedRelayOwner::start().await;
-    let capacity = owner.relay_memory().capacity_bytes;
-    let too_many = usize::try_from(capacity / 1024 + 1)
-        .expect("the default relay budget's watch count fits in usize");
-    let delivery = owner.delivery(&None, too_many).await;
-
-    let Err(error) = owner
-        .runtime
-        .handle_remote_stream_payload_with_owner_ingress(delivery, true)
-        .await
-    else {
-        panic!("watches larger than the whole relay budget are refused");
-    };
-
-    assert!(matches!(
-        error.current_context(),
-        RuntimeError::RemoteAckAdmission { .. }
-    ));
-    let cause = error
-        .downcast_ref::<nervix_execution::AdmissionError>()
-        .expect("the admission refusal stays beneath the runtime context");
-    assert!(matches!(
-        cause,
-        nervix_execution::AdmissionError::ExceedsBudget { .. }
-    ));
-    let watches = u64::try_from(too_many).expect("the fixture's watch count fits in u64");
-    let watch_bytes = watches
-        .checked_mul(1024)
-        .expect("the fixture's watch charge fits in u64");
-    let requested = watch_bytes
-        .checked_add(4096)
-        .expect("the fixture's watch charge leaves room for the task's share");
-    assert_eq!(
-        format!("{error:#}"),
-        format!(
-            "could not own remote acknowledgements in domain 'default': an operation of \
-             {requested} bytes exceeds the whole relay memory budget of {capacity} bytes"
-        )
-    );
     owner.runtime.shutdown().await;
 }
 
@@ -2395,7 +2341,7 @@ async fn a_decoded_body_is_bounded_by_the_payload_it_carries() {
     let decoded = schema
         .decode_arrow_body(
             &generous,
-            body.clone(),
+            &mut crate::runtime_schema::granted_relay_body(&generous, body.to_vec()),
             generous.limits().relay_decoded_bytes.as_u64(),
         )
         .await
@@ -2428,7 +2374,7 @@ async fn a_decoded_body_is_bounded_by_the_payload_it_carries() {
     schema
         .decode_arrow_body(
             &executor,
-            body,
+            &mut crate::runtime_schema::granted_relay_body(&executor, body.to_vec()),
             executor.limits().relay_decoded_bytes.as_u64(),
         )
         .await
@@ -2559,7 +2505,10 @@ async fn a_three_destination_fanout_shares_one_encoded_body() {
         let decoded = schema
             .decode_arrow_body(
                 &executor,
-                payload.batch_ipc.clone(),
+                &mut crate::runtime_schema::granted_relay_body(
+                    &executor,
+                    payload.batch_ipc.to_vec(),
+                ),
                 executor.limits().relay_decoded_bytes.as_u64(),
             )
             .await

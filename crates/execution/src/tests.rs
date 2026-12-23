@@ -203,6 +203,96 @@ fn charged_bytes_keep_their_own_size_and_the_room_their_only_holder_keeps() {
     assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, 0);
 }
 
+/// Bytes that arrived under a charge for more than themselves lend the rest to work on them. The
+/// class counts the lent part once, and has to hold nothing more for it, so a full class cannot
+/// hold the work back.
+#[test]
+fn charged_bytes_lend_the_room_beyond_their_own_size_while_their_class_is_full() {
+    let executor = Executor::default();
+    let relay = || executor.memory(MemoryClass::Relay);
+    let operation = executor
+        .try_reserve(MemoryClass::Relay, 1000)
+        .expect("an empty relay budget takes a small operation");
+    let mut body = crate::ChargedBytes::from_owned(vec![7; 100], operation);
+    let others = executor
+        .try_reserve(MemoryClass::Relay, relay().available_bytes())
+        .expect("other work takes all the room the operation left");
+
+    let lent = body
+        .lend(900)
+        .expect("a body lends all the room its own charge holds");
+    assert_eq!(lent.bytes(), 900);
+    assert_eq!(relay().reserved_bytes, relay().capacity_bytes);
+    let refusal = body
+        .lend(1)
+        .expect_err("the charge for the bytes themselves is never lent");
+    assert_eq!(
+        refusal.current_context(),
+        &AdmissionError::ExceedsBudget {
+            class: MemoryClass::Relay.as_str(),
+            requested: 1,
+            capacity: 0,
+        }
+    );
+
+    body.take_back(lent)
+        .expect("the lent part joins the charge it came from");
+    assert_eq!(relay().reserved_bytes, relay().capacity_bytes);
+    assert_eq!(&*body, &[7; 100][..]);
+    body.keep_charge_for(250);
+    assert_eq!(
+        relay().available_bytes(),
+        650,
+        "the body keeps its bytes and the room asked for, the lent part included"
+    );
+
+    drop(others);
+    drop(body);
+    assert_eq!(relay().reserved_bytes, 0);
+}
+
+#[test]
+fn charged_bytes_another_handle_shares_lend_nothing_and_take_nothing_back() {
+    let executor = Executor::default();
+    let relay = || executor.memory(MemoryClass::Relay);
+    let operation = executor
+        .try_reserve(MemoryClass::Relay, 1000)
+        .expect("an empty relay budget takes a small operation");
+    let mut body = crate::ChargedBytes::from_owned(vec![7; 100], operation);
+
+    let shared = body.clone();
+    body.lend(1)
+        .expect_err("another handle may still need the room");
+    assert_eq!(relay().reserved_bytes, 1000);
+    drop(shared);
+
+    let lent = body
+        .lend(400)
+        .expect("the only handle lends its room again");
+    let shared = body.clone();
+    body.take_back(lent)
+        .expect_err("a charge another handle shares does not change");
+    assert_eq!(
+        relay().reserved_bytes,
+        600,
+        "a part that cannot join its charge returns to the class"
+    );
+    drop(shared);
+
+    let foreign = executor
+        .try_reserve(MemoryClass::Bulk, 10)
+        .expect("an empty bulk budget takes a small charge");
+    let refusal = body
+        .take_back(foreign)
+        .expect_err("a charge of another class never joins");
+    assert!(matches!(
+        refusal.current_context(),
+        AdmissionError::DifferentBudget { .. }
+    ));
+    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+    assert_eq!(relay().reserved_bytes, 600);
+}
+
 #[test]
 fn charged_bytes_hand_back_their_allocation_and_charge_only_to_their_only_whole_holder() {
     let executor = Executor::default();

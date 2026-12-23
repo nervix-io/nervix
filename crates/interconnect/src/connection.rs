@@ -70,7 +70,8 @@ use super::{
     BootstrapExpectation, ControlEnvelope, CoordinationIdentityAllocationError, Envelope,
     JoinProgress, JoinTerms, PeerTarget, PoolClass, ReceivedEnvelope, RelayAdmissionDecision,
     RelayAdmissionStatus, RelayChannelRetention, RelayDelivery, RelayGrantRefusal, RelayPayload,
-    RequestSubquota, TlsConfigBundle, TransportError, TransportIdentity, TransportOptions, wire,
+    RemoteAckWatchCharge, RequestSubquota, TlsConfigBundle, TransportError, TransportIdentity,
+    TransportOptions, wire,
 };
 use crate::{
     identity::CertificateIdentity,
@@ -101,6 +102,7 @@ mod published_tls;
 mod receive_window;
 mod relay;
 mod relay_admission_choice;
+mod relay_delivery_charge;
 mod relay_owner;
 mod relay_watermarks;
 use relay_admission_choice::{AdmissionChoice, ChosenAdmission};
@@ -612,6 +614,8 @@ struct BoundInboundConnection {
 struct RelayGrant {
     expires_at: Instant,
     reservation: Reservation,
+    /// The charge of the acknowledgement watches of the rows the delivery registers, if any does.
+    ack_watches: Option<RemoteAckWatchCharge>,
     admission: StdArc<RelayAdmissionRecord>,
     _expiry: CancelOnDrop,
 }
@@ -813,7 +817,9 @@ impl Drop for RelayBodyCompletionGuard {
     }
 }
 
-#[derive(Clone)]
+/// What the transport hands the application beside the body of a granted relay delivery: the
+/// delivery's admission, which the application decides once, and what its grant charged for the
+/// acknowledgement watches of the rows it registers.
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -826,6 +832,7 @@ impl Drop for RelayBodyCompletionGuard {
 )]
 pub struct RelayAdmission {
     record: StdArc<RelayAdmissionRecord>,
+    ack_watches: Option<RemoteAckWatchCharge>,
 }
 
 #[cfg_attr(
@@ -911,6 +918,14 @@ impl RelayAdmission {
                 unreachable!("admission selected or observed an irreversible verdict")
             }
         }
+    }
+
+    /// Take the charge of the acknowledgement watches of the rows this delivery registers, which
+    /// its grant took together with everything else the delivery needs. `None` for a delivery that
+    /// registers no row, and once it was taken. A charge the application never takes returns to its
+    /// class with this admission.
+    pub fn take_ack_watches(&mut self) -> Option<RemoteAckWatchCharge> {
+        self.ack_watches.take()
     }
 }
 

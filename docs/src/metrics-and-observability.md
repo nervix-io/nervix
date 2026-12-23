@@ -472,17 +472,18 @@ Relay admission:
   has not been retired, and transfer grants issued and not yet spent. These aggregate bounded
   authenticated peer owners. Ending a peer releases its protocol capacity immediately, including
   when the application still borrows an admitted intake; that intake's retained metadata stays
-  charged to relay memory until its last borrow ends. A delivery the receiver holds back because
-  its relay memory has no room for the delivery's acknowledgement watches stays an unresolved
-  attempt here, with its relay memory near `nervix_execution_memory_capacity_bytes`, and counts no
-  rejection until it is admitted
+  charged to relay memory until its last borrow ends. A delivery whose grant waits for relay memory
+  has no attempt here yet. It counts below as a grant refused for `memory` once that wait ends, with
+  the receiver's relay memory near `nervix_execution_memory_capacity_bytes`
 - `nervix_interconnect_relay_grant_refusals_total`: relay grants refused, by `direction` and
   `reason`. `direction="inbound"` counts the grants this node refused other nodes and
   `direction="outbound"` the refusals this node received for its own deliveries. The capacity
   reasons, `memory`, `queue_item`, `terminal_outcome` and `channel_busy`, hold the delivery back,
   and its sender asks again; a count of them that keeps rising on a sender means its deliveries are
   waiting for the receiver's room, and its ingestors are held with them. A stopping node also refuses
-  with `queue_item`, from the end of its relay intake until its interconnect stops. Every other reason
+  with `queue_item`, from the end of its relay intake until its interconnect stops. `receive_bounds`
+  asks the sender for the batch in smaller parts, because it exceeds the receiver's receive bounds or
+  because the receiver's whole relay memory could never hold the delivery. Every other reason
   fails the delivery at once. See [Held Deliveries](./interconnect.md#held-deliveries)
 - `nervix_interconnect_relay_admissions_total` and
   `nervix_interconnect_relay_admission_wait_seconds_total`: attempts resolved, by `outcome`

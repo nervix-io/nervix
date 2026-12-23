@@ -394,8 +394,8 @@ partition waits once its owner buffer and the fixed dispatch slots leading to it
 the relay's other partitions keep flowing. A producer waits for room in a full owner buffer before
 its batch enters the relay, so a change that fences the relay never waits for a producer that waits
 for the owner. A producer on another node also
-waits while the owner has no relay memory left for the acknowledgement watches of the rows it
-sends, until the owner has reported enough earlier rows, or for the grant of its next delivery, and
+waits while the owner has no relay memory left to grant its next delivery, whose charge covers the
+acknowledgement watches of the rows it sends, until the owner has reported enough earlier rows, and
 while its own node has no relay memory left to store the acknowledgements of the rows it sends; see
 [Capacity Planning](./capacity-planning.md) and
 [Held Deliveries](./interconnect.md#held-deliveries).

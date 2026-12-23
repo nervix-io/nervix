@@ -244,8 +244,8 @@ build pays for every one of those guards: the acquisition-order selection enters
 process-wide detector on each tracked acquisition and release, and the nodes of every scenario in
 one process share that detector, which is why a recurring pass takes guards in proportion to its
 live work and never to a fixed capacity.
-Record allocation and receiver batch watcher tasks reserve relay memory before creating their
-retained rows. A batch task multiplexes row progress and keepalive polls on its captured alive interval (100 milliseconds by default);
+Record allocation reserves relay memory before creating its retained rows, and a receiver batch
+watcher task takes the part of its delivery's grant that was charged for its rows. A batch task multiplexes row progress and keepalive polls on its captured alive interval (100 milliseconds by default);
 each row and the single task have fixed charges. The cadence remains shorter than a one-second
 ingestor ACK timeout while task cardinality stays bounded by admitted batches. Before admission, the
 delivering side reports the batch's records alive from inside the delivery itself: the task that
@@ -265,16 +265,23 @@ timer; it reads the interval once the work is pending and keeps it until the wor
 receiving side keeps the timing a delivery captured for that delivery's lifetime. An emitter's
 recurring beat reads it as each beat is armed, and a message-error route's beat when it is first
 armed and again after each beat fires or once nothing is buffered. A committed change therefore
-reaches a running owner at its next keepalive, or its next beat, with no rebuild. A receiver whose relay
-budget has no room for a batch's watches holds the unadmitted batch on its own channel lane and
-checks the budget again after the node's `--runtime-relay-memory-recheck` (10 milliseconds by
-default), or when the delivery's admission deadline arrives if that comes sooner. It polls the
+reaches a running owner at its next keepalive, or its next beat, with no rebuild.
+
+A receiver takes everything a delivery needs of its relay memory as one reservation, while the
+delivery holds nothing of that class. The grant divides the reservation between owners that never
+share a part: the body, whose own part also lends the room to decode it, and the watches of the rows
+the delivery registers. The watches' part moves by value from the grant through the delivery's
+admission to the batch task, which returns each watch's share as that watch ends. No step after the
+grant waits for the class, so a granted delivery never waits for memory that another granted
+delivery holds, and the handover adds no lock, no notification and no shared state beyond the
+budget's own atomic permit count.
+
+A sender storing a delivery's record acknowledgements waits for room inside the delivery's channel
+slot. It checks the budget again after the node's `--runtime-relay-memory-recheck` (10 milliseconds
+by default), or when the delivery's admission deadline arrives if that comes sooner. It polls the
 budget directly so each release into the class stays independent of the hold. It stays outside
 the budget's semaphore queue, whose released permits would otherwise go to the held charge
-ahead of the relay work that frees it. The batch task returns each watch's share as that watch
-ends, through its exclusively owned reservation, so the hold involves no shared state beyond the
-budget's own atomic permit count. A sender storing a delivery's record acknowledgements waits for
-room through the same hold, inside the delivery's channel slot, and a sender whose grant the
+ahead of the relay work that frees it. A sender whose grant the
 receiver refused for capacity, or whose send failed in transport, waits on its own retry timer
 before it asks again. Neither registers for a notification, so neither adds a wait-and-notify
 protocol: each ends on its own timer, the delivery's admission bound, its receiver leaving

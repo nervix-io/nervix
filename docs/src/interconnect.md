@@ -1091,17 +1091,19 @@ The reasons, protocol by protocol:
   what makes the cancellation hold. A terminal status whose answer never left stays answerable, so the query the sender
   repeats finds the same status.
 - **Relay grant.** A grant the receiver has no relay memory for waits for that memory. Its request is
-  read and decoded under one charge, and once it is known the whole charge of the operation it
-  grants, the batch's body, its decoded columns, decode scratch, the metadata the grant keeps and
-  the watermark the delivery's outcome records, is waited for while the grant holds nothing of the
-  class. The sender declares how long the
+  read and decoded under one charge, and once it is known the whole charge of the delivery it
+  grants, the batch's body, its decoded columns, decode scratch, the acknowledgement watches of the
+  rows it registers, the metadata the grant keeps and the watermark the delivery's outcome records,
+  is waited for while the grant holds nothing of the class. The sender declares how long the
   receiver may hold the grant (`x-nervix-grant-wait-nanos`): half the delivery's dispatch timeout,
   the same half it waits between asks, and at most half of what its exchange has left. A grant
-  still without room, or without a data-path permit to decode it, when that wait ends is answered with the
-  capacity refusal `RelayGrantRefusal::Memory`, which the delivery is held back on and asks again
-  with, so the exchange never outlasts the stall bound its sender gives it. An operation larger
-  than the whole relay budget, or a budget closed because the node stops, is refused with it too. A grant the receiver issued already holds its relay memory, so losing
-  its answer would leave the grant held until the sender reconciles the indeterminate attempt.
+  still without room, or without a data-path permit to decode it, when that wait ends is answered
+  with the capacity refusal `RelayGrantRefusal::Memory`, which the delivery is held back on and asks
+  again with, so the exchange never outlasts the stall bound its sender gives it. A budget closed
+  because the node stops is refused with it too, and a delivery the whole relay budget could never
+  hold is asked for in parts, as [Held Deliveries](#held-deliveries) describes. A grant the receiver
+  issued already holds its relay memory, so losing its answer would leave the grant held until the
+  sender reconciles the indeterminate attempt.
 - **Ack resolution.** An ack carries the outcome of a delivery its sender already resolved, which
   nothing presents again.
 - **Duplex streams.** One codec encodes and decodes every frame, the opening included, and every
@@ -1498,8 +1500,10 @@ The sender reads the claim through its already leased peer pool, without another
 lookup. Publication retains connection slots and stream-release waiters. An absent claim does not
 prevent bootstrap transport; the receiver still enforces its actual local limits.
 
-Before creating an attempt, a receiver answers an oversized new grant with `Resize` and its typed
-bounds. Existing attempts and terminal positions are resolved first. A definitive refusal advances
+Before creating an attempt, a receiver answers a new grant with `Resize` and typed bounds when the
+batch exceeds the receiver's own limits, which it then names, or when its whole relay budget could
+never hold the delivery, for which it names half of what the batch decodes into. Existing attempts
+and terminal positions are resolved first. A definitive refusal advances
 no sequence: the sender can re-encode a smaller contiguous row prefix at that unused position.
 Each admitted prefix advances the channel once and transfers only its own row registrations to
 the admission owner. Later refusals shrink only the remaining suffix; they never resend an admitted
@@ -1508,7 +1512,10 @@ ownership, the held channel gate returns an abandoned unused position, so a fail
 unsendable row or cancellation during sizing cannot leave a sequence gap for the next batch.
 It never returns an admitted position or a position of a different channel incarnation.
 Ordinary unchanged-bound fanout
-keeps its one shared encoded allocation. If an earlier attempt had an uncertain outcome, the sender
+keeps its one shared encoded allocation. A destination that asks for the batch in parts gives that
+allocation back before its first part waits for relay memory of its own, because deliveries that
+kept whole bodies through such waits could keep the memory from one another for good. The fan-out's
+next destination encodes the batch again. If an earlier attempt had an uncertain outcome, the sender
 uses its existing cancellation/reconciliation path instead of treating a later refusal as proof
 that the delivery was unused. These cursors, attempts and acknowledgement prefixes remain in memory.
 
@@ -1523,7 +1530,8 @@ A delivery proceeds as follows:
 3. The sender requests a grant over the management connection's reserved admission streams. The request identifies
    the delivery process, channel, sequence, encoded and logical decoded lengths, branch, relay, and acknowledgement shape.
 4. The receiver verifies the sender process epoch and delivery order. Before issuing a grant, it
-   reserves the encoded body, maximum decoded batch and scratch memory, an incoming queue item, and
+   reserves the encoded body, maximum decoded batch and scratch memory and the acknowledgement
+   watches of the rows the batch registers, all as one charge, an incoming queue item, and
    capacity for the eventual terminal admission outcome. A grant it cannot issue is answered with a
    typed refusal, never with an HTTP error, and the sender decides from the refusal's class alone:
    a capacity refusal holds the delivery back, and a permanent one fails it, as
@@ -1549,18 +1557,18 @@ A delivery proceeds as follows:
    with the typed `RemoteRelayDecodeError` beneath it, which names what the payload got wrong and
    keeps the decoder's own failure beneath that, and answers the payload's admission registration
    negatively with the whole chain rendered as the reason. A payload that carries no admission
-   registration is refused the same way, with no registration to answer. Once the body is
-   decoded, the delivery keeps only its body and its decoded columns charged and returns the rest
-   of its grant's reservation, the decode room it did not need, before the runtime takes the batch
-   in.
+   registration is refused the same way, with no registration to answer. Decoding uses the room the
+   grant reserved for it and asks the relay budget for nothing. Once the body is decoded, the
+   delivery keeps only its body, its decoded columns and its acknowledgement watches charged and
+   returns the rest of its grant's reservation, the decode room it did not need, before the runtime
+   takes the batch in.
 8. When the concrete runtime branch accepts the batch, the receiver sends a terminal admission
    outcome over the reserved management capacity. The sender can then release the channel for the
    next batch, whose grant can reach the receiver before the delivery of that outcome returns there
    and takes the channel's next position all the same, as
-   [Ordering, Retry, And Reconciliation](#ordering-retry-and-reconciliation) describes. A batch that
-   carries record acknowledgements is admitted only once the receiver has charged its
-   acknowledgement watches; while the relay budget has no room for them, the receiver holds the
-   batch back unadmitted, as
+   [Ordering, Retry, And Reconciliation](#ordering-retry-and-reconciliation) describes. The
+   acknowledgement watches of a batch that carries record acknowledgements start with its admission,
+   under the charge its grant already holds for them, as
    [Bounded Correlation And Peer Owners](#bounded-correlation-and-peer-owners) describes.
 9. If the send includes record acknowledgements, later acknowledgement events report downstream
    processing completion. Detached sends and subscription fan-out end at admission.
@@ -1747,20 +1755,18 @@ unit's new owner before it reached its former one releases its held shares and l
 acknowledgements to that next delivery. Completion of the last record returns the delivery storage
 and its charge.
 
-The receiver charges a batch's watches before it decodes the batch and before runtime admission.
-While the relay budget has no room for them, typically because the watches of earlier batches are
-still reporting their rows, the receiver holds the batch back instead of refusing it. The batch
-stays unadmitted, so the transport keeps reporting it alive and its sender keeps waiting, within the
-five-minute total admission bound; the sender's channel carries nothing else meanwhile, which
-pushes back on the ingestor that fills it. The held batch keeps the reservation
-of its grant. Every 10 milliseconds the receiver reads the budget and takes the charge once it
-fits. It never waits in the budget's queue, because a place there takes every byte the class
-releases until it is satisfied, which would keep the node's other relay work, including forwarding
-the rows whose acknowledgements end the watches it waits for, behind it. A held batch counts no
-refusal. The hold ends as soon as the sender cancels the delivery, its peer ends, or the runtime
-stops. Only watches larger than the whole budget, or a hold still without room when the
-five-minute bound has passed, are refused, with the typed admission cause beneath the runtime's
-`RemoteAckAdmission`. Each watch returns its row's share as soon as it delivers the row's terminal
+The receiver charges a batch's watches in the grant's one charge, together with everything else the
+delivery needs of the relay budget, and takes that charge while the delivery holds nothing there.
+Once granted, a delivery asks the budget for nothing more: its decoding uses the room the grant
+reserved for it, and its watches take their part of the charge along. A delivery that held its grant
+and then waited for more of the same budget could wait for good. The grants that wait in the
+budget's queue take every byte it releases, so once granted deliveries fill the budget, none of them
+would find the little it still needs, and none would finish and return what it holds. While the
+budget has no room, typically because the watches of earlier batches are still reporting their rows,
+the grant itself waits, and its sender keeps the batch, as [Held Deliveries](#held-deliveries)
+describes; the sender's channel carries nothing else meanwhile, which pushes back on the ingestor
+that fills it. A delivery that ends unadmitted returns its watches' charge with the rest of its
+grant. Each watch returns its row's share as soon as it delivers the row's terminal
 outcome, or ends because a newer run replaced the registering one or membership removed the
 registering node, so room returns at the rate rows are reported rather than a whole batch at a
 time; the task's share returns when the batch's last watch ends or the runtime shuts down. The
@@ -1892,9 +1898,18 @@ fails; an admitted prefix retains its acknowledgement owners. A later fitting de
 the unused position. Producer submissions are not route-buffer boundaries: rows from separate
 submissions can be collected into the same branch delivery under `FLUSH EACH`.
 
+A delivery that needs more than the receiver's whole relay budget is not held back, because no room
+that returns would be enough for it. A batch with very many acknowledged rows is one, since each row
+adds a watch to its charge. The receiver answers its grant with a receive bound of half of what the
+batch decodes into. The sender halves the batch's rows until a part decodes into no more than that,
+and asks for that part. A part that is still too large is halved again. The bound shapes this
+delivery alone, and the next one on the channel is asked for whole. A batch that decodes into too
+little to halve is refused for memory.
+
 A receiver refuses a grant for capacity when its relay budget cannot reserve the body, the largest
-decoded batch and decode scratch, when its application queue has no item left, when the capacity it
-keeps for terminal admission outcomes is taken, or when the delivery's channel still has an
+decoded batch, decode scratch and the acknowledgement watches of the batch's rows, when its
+application queue has no item left, when the capacity it keeps for terminal admission outcomes is
+taken, or when the delivery's channel still has an
 unadmitted batch. A node whose application no longer takes what its transport receives, as a
 stopping node's does not once its relay intake ended, refuses every new grant the same way: it could
 only take the body and refuse it. Its peers hold their batches back meanwhile, and the run that
@@ -1932,9 +1947,9 @@ before it announces it, and the owner marks the announcements it saw before it r
 no withdrawal is missed; the production-owner Shuttle check
 `shuttle_a_withdrawal_racing_a_relay_owners_wait_is_never_missed` races a withdrawal with that wait.
 
-Storing a delivery's record acknowledgements waits for room in the sender's own relay budget the
-way a receiver's watch charge does: it reads the budget every 10 milliseconds, registers for no
-release notification, and never queues in the budget. It waits inside the delivery's channel, so
+Storing a delivery's record acknowledgements waits for room in the sender's own relay budget: it
+reads the budget every 10 milliseconds, registers for no release notification, and never queues in
+the budget. It waits inside the delivery's channel, so
 the deliveries of one channel keep their order, and before the body is encoded, so a delivery
 waiting for record storage holds no encoded body. Ending the delivery's channel, by evicting its
 branch or retiring its route, ends the wait without storing anything and hands the shares it was
@@ -1957,7 +1972,8 @@ relay owner's runtime takes a batch in only once its buffer has room. Two relay 
 to each other's consumers could therefore pin each other's relay memory: each owner's buffer waits
 on a fan-out delivery the other node holds back, while the deliveries filling the other node's
 relay memory wait on that node's own full buffer. A received batch therefore returns the decode
-room of its grant as soon as it is decoded, keeping only its body and its decoded columns charged.
+room of its grant as soon as it is decoded, keeping only its body, its decoded columns and its
+rows' watches charged.
 Such a cycle then needs the decoded data of the deliveries waiting on full buffers, together with
 the encoded bodies of held senders, to fill the relay budgets of both nodes. The five-minute
 admission bound ends it, failing the held deliveries.
