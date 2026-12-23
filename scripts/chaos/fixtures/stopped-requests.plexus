@@ -1,0 +1,63 @@
+BEGIN;
+
+CREATE SCHEMA chaos_requests_record (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING
+);
+
+CREATE WIRE JSON SCHEMA chaos_requests_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING
+);
+
+CREATE WIRE JSON CODEC chaos_requests_json
+  FROM WIRE SCHEMA chaos_requests_wire
+  TO SCHEMA chaos_requests_record;
+
+// The program counts to a large number and hands the record on unchanged, so a request spends about
+// two seconds on its node after the endpoint admitted it and before its record reaches the relay.
+CREATE JAQ JSON CODEC chaos_requests_costly
+  TO SCHEMA chaos_requests_record
+  WITH JAQ TRANSFORMATIONS ON INGESTION 'reduce range(0; 20000000) as $step (.; .)';
+
+CREATE SCHEMA chaos_requests_branch_key (
+  branch_name STRING
+);
+
+CREATE PARAMETRIZER chaos_requests_branch SCHEMA chaos_requests_branch_key TTL 1h PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
+
+CREATE RELAY chaos_requests_records SCHEMA chaos_requests_record PARAMETRIZED BY chaos_requests_branch CAPACITY 1;
+
+CREATE KAFKA CLIENT chaos_requests_kafka
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+CREATE VHOST chaos_requests_edge chaos-requests.example;
+
+CREATE HTTP ENDPOINT chaos_requests_ingress ON chaos_requests_edge PATH '/records';
+
+// Every sender waits for the outcome of its record, which is the emitter's answer from Kafka.
+CREATE HTTP ENDPOINT INGESTOR chaos_requests_source
+  FROM chaos_requests_ingress MODE ACK MAX 64 ACK TIMEOUT 5m ON QUIESCE REJECT RETRY AFTER 1s
+  DECODE USING chaos_requests_costly
+  TO chaos_requests_records
+    INHERIT ALL
+    PARAMETRIZED BY chaos_requests_branch SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER chaos_requests_output
+  FROM chaos_requests_records
+  ATTACHED
+  TO chaos_requests_kafka TOPIC 'chaos_requests_output'
+    MODE ACK PARALLEL MAX 16 ACK TIMEOUT 5m RETRY POLICY BACKOFF 200ms MAX 5s
+    ENCODE USING chaos_requests_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;

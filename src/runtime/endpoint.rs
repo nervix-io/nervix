@@ -124,10 +124,16 @@ pub(crate) struct EndpointGraphIntake {
     /// Consumes a body the ingestor's codec refuses.
     pub(super) decode_rejections: DecodeRejections,
     pub(super) unfolding_refused: prometheus::IntCounter,
-    /// The work the ingestor's execution unit admitted, which a payload its quiesce let dispatch
-    /// joins until it reached its graph, so a drain, an ownership handoff and a graceful stop wait
-    /// for it.
-    pub(super) work: Arc<NodeQuiesceCounters>,
+}
+
+/// What lets a request that went in live finish through a planned operation, held until the
+/// request's last rows are in the graph.
+struct AdmittedRequest {
+    /// Counts the request among its ingestor's work, which a drain, an ownership handoff and a
+    /// graceful stop wait for.
+    _work: NodeQuiesceWorkGuard,
+    /// Keeps the ingestor's routes alive while the ingestor ends.
+    _handoff: TaskTrackerToken,
 }
 
 impl EndpointIngestBinding {
@@ -715,7 +721,7 @@ impl Runtime {
                     Some(deadline),
                     protocol,
                 ) {
-                    EndpointPauseIntake::Live => (
+                    EndpointPauseIntake::Live(work) => (
                         EndpointRequestWindow::run_admitted_until(
                             async {
                                 nervix_primitives::select! {
@@ -734,7 +740,10 @@ impl Runtime {
                                 metadata,
                                 observed_at,
                                 protocol,
-                                handoff,
+                                AdmittedRequest {
+                                    _work: work,
+                                    _handoff: handoff,
+                                },
                             ),
                         )
                         .await,
@@ -777,8 +786,11 @@ impl Runtime {
             None,
             protocol,
         ) {
-            EndpointPauseIntake::Live => {
-                let _handoff = handoff;
+            EndpointPauseIntake::Live(work) => {
+                let _admitted = AdmittedRequest {
+                    _work: work,
+                    _handoff: handoff,
+                };
                 let graph = binding.graph.as_ref().assured(LIVE_INTAKE_HAS_A_GRAPH);
                 let payload = BufferedIngestPayload::new(
                     payload,
@@ -836,6 +848,11 @@ impl Runtime {
     /// message answers at once with the refusal, and one it refused partway answers with it once
     /// the messages before the failure were acknowledged; either is consumed as a decode
     /// rejection.
+    ///
+    /// `admitted` ends once the last message is dispatched, before the wait for the
+    /// acknowledgement: from then on the graph counts the request's messages, and a drain that does
+    /// not wait for what the graph holds, as a stop's does not wait for held work, does not wait for
+    /// the request either.
     async fn dispatch_acknowledged_endpoint_binding(
         &self,
         graph: &EndpointGraphIntake,
@@ -843,7 +860,7 @@ impl Runtime {
         metadata: IngestMetadataRow<'_>,
         observed_at: Timestamp,
         protocol: ConnectorKind,
-        handoff: TaskTrackerToken,
+        admitted: AdmittedRequest,
     ) -> EndpointRequestOutcome {
         let intake = &graph.intake;
         let context = &intake.context;
@@ -945,7 +962,7 @@ impl Runtime {
         if collector.input_refused() {
             return EndpointRequestOutcome::Refused(EndpointInputRefusal::Route);
         }
-        drop(handoff);
+        drop(admitted);
         nervix_primitives::select! {
             biased;
             outcome = await_acknowledgement(completion) => outcome.refused_after(refused),
@@ -957,15 +974,14 @@ impl Runtime {
     /// the normal size while the rest of it is decoded.
     ///
     /// A message waits when decoding needs a data-path permit or room for its next piece. The
-    /// caller holds the handoff token while this runs, so a graceful stop keeps the routes alive.
-    /// A body its codec refuses is consumed as a decode rejection.
+    /// caller holds the [`AdmittedRequest`] while this runs, so a drain waits for it and a graceful
+    /// stop keeps the routes alive. A body its codec refuses is consumed as a decode rejection.
     async fn dispatch_endpoint_binding(
         &self,
         graph: &EndpointGraphIntake,
         payload: BufferedIngestPayload,
         protocol: ConnectorKind,
     ) -> EndpointNoAckIntake {
-        let _admitted = NodeQuiesceWorkGuard::begin(graph.work.clone());
         let intake = &graph.intake;
         let context = &intake.context;
         // One request's builders are sized for the single payload this intake decodes; a payload
@@ -1078,9 +1094,9 @@ const LIVE_INTAKE_HAS_A_GRAPH: &str =
     "only a running copy's quiesce lets a request in live, and a running copy has its graph";
 
 /// How the ingestor's quiesce takes a complete request that reached `binding`. A running copy can
-/// let it in live. A stand-in never does: while the quiesce holds, the mode decides as it does for
-/// any request, and once the quiesce has ended an HTTP request waits in the pause buffer for the
-/// ingestor's next copy, which delivers it.
+/// let it in live, counted among its work. A stand-in never does: while the quiesce holds, the mode
+/// decides as it does for any request, and once the quiesce has ended an HTTP request waits in the
+/// pause buffer for the ingestor's next copy, which delivers it.
 fn endpoint_pause_intake<'a>(
     binding: &'a EndpointIngestBinding,
     payload: &[u8],
@@ -1089,10 +1105,14 @@ fn endpoint_pause_intake<'a>(
     deadline: Option<Instant>,
     protocol: ConnectorKind,
 ) -> EndpointPauseIntake<'a> {
-    match binding.graph {
-        Some(_) => binding
-            .quiesce
-            .pause_endpoint(payload, metadata, observed_at, deadline),
+    match &binding.graph {
+        Some(graph) => binding.quiesce.pause_endpoint(
+            &graph.intake.work,
+            payload,
+            metadata,
+            observed_at,
+            deadline,
+        ),
         None => binding.quiesce.hold_endpoint(
             payload,
             metadata,

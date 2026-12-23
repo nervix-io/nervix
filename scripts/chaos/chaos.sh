@@ -41,9 +41,11 @@ Usage:
   just chaos run window-result --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run window-terminal --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run returning-branch --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run moved-branch --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run relocated-chain --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run observed-handoff --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run paused-endpoint --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run stopped-requests --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run hostname-handover --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run mixed-instability --image IMAGE [--seed N] [--duration 30m] [--policy POLICY]
       [--coverage LIST] [--plan FILE] [--max-memory-bytes N] [--max-recovery-backlog N] [--max-pending N]
@@ -225,6 +227,9 @@ window-terminal  Burst loads from an acknowledged and an unacknowledged Kafka so
 returning-branch  A window branch that returns after its key's former branch ended, and a crash of
                   every node that leaves a list of branches older than the returning branch's saved
                   window, judged by an exact result ledger (one-node, three-node by default)
+moved-branch  Window branches that a partition count change moves to new partitions, and a crash of
+              every node before those partitions' next regular save of their lists of branches,
+              judged by an exact result ledger (one-node, three-node by default)
 relocated-chain  Planned moves while readings are on their way to a window: a collecting junction
                  together with the window it feeds, from two servers, and a window alone under a
                  flood, judged by the exact result ledger of each window (three-node)
@@ -235,6 +240,9 @@ paused-endpoint  Posts to an HTTP endpoint that keeps its records during a pause
                  while statements pause and rebuild its domain thirty times, judged strictly: every
                  post answered, none with 404 or 503, and every record answered 202 delivered
                  exactly once (one-node, three-node by default)
+stopped-requests  Twelve domain STOPs, each while every node decodes an HTTP request whose sender waits
+                  for its outcome, judged strictly: every request the endpoint admitted answered
+                  completed and its record delivered exactly once (one-node, three-node by default)
 hostname-handover  Two hostnames pass to another domain while one node is cut off, which then
                    catches up on the release and the claim at once with every path under traffic,
                    judged strictly: the whole set of the former owner up to one instant and the
@@ -288,7 +296,7 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | repartition | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | observed-handoff | relocated-chain | paused-endpoint | hostname-handover | acknowledgements | inferencer-errors)
+            stateful | repartition | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | hostname-handover | acknowledgements | inferencer-errors)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal)

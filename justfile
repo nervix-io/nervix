@@ -6105,6 +6105,12 @@ test-chaos-window-terminal:
 test-chaos-returning-branch:
     exec bash scripts/chaos/tests/returning-branch-self-test.sh
 
+# Run the moved-branch option checks, its record generator, its expected results, the readings it
+# names as lost, the moves it waits for and its strict verdict without the other external harness
+# checks.
+test-chaos-moved-branch:
+    exec bash scripts/chaos/tests/moved-branch-self-test.sh
+
 # Run the relocated-chain option checks, its burst generator, its expected results, the readings it
 # names as lost and its strict verdict without the other external harness checks.
 test-chaos-relocated-chain:
@@ -6125,6 +6131,11 @@ test-chaos-observed-handoff:
 # without the other external harness checks.
 test-chaos-paused-endpoint:
     exec bash scripts/chaos/tests/paused-endpoint-self-test.sh
+
+# Run the stopped-requests option checks, its record generator, its reading of a run's answers and its
+# verdict without the other external harness checks.
+test-chaos-stopped-requests:
+    exec bash scripts/chaos/tests/stopped-requests-self-test.sh
 
 # Run the hostname-handover option checks, its record generator, its client's routes mode and its
 # verdict without the other external harness checks.

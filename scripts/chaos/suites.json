@@ -191,6 +191,13 @@
           "run": ["alteration-handover", "--nodes", "3"]
         },
         {
+          "id": "hostname-handover",
+          "shard": 15,
+          "budget_minutes": 12,
+          "note": "a node that was cut off installs a hostname's release and its claim together, with every route under traffic",
+          "run": ["hostname-handover", "--nodes", "3"]
+        },
+        {
           "id": "alteration-handover-error-arm",
           "shard": 17,
           "budget_minutes": 12,
@@ -233,13 +240,6 @@
           "shard": 1,
           "budget_minutes": 7,
           "run": ["cluster-restart", "--nodes", "3"]
-        },
-        {
-          "id": "hostname-handover",
-          "shard": 1,
-          "budget_minutes": 12,
-          "note": "a node that was cut off installs a hostname's release and its claim together, with every route under traffic",
-          "run": ["hostname-handover", "--nodes", "3"]
         },
         {
           "id": "mixed-seed-45",
@@ -292,6 +292,20 @@
           "budget_minutes": 12,
           "note": "posts to an HTTP endpoint while statements pause and rebuild its domain",
           "run": ["paused-endpoint", "--nodes", "3"]
+        },
+        {
+          "id": "stopped-requests-1",
+          "shard": 18,
+          "budget_minutes": 12,
+          "note": "domain STOPs while the node has acknowledged HTTP requests in hand",
+          "run": ["stopped-requests", "--nodes", "1"]
+        },
+        {
+          "id": "stopped-requests-3",
+          "shard": 10,
+          "budget_minutes": 12,
+          "note": "domain STOPs while every node has an acknowledged HTTP request in hand",
+          "run": ["stopped-requests", "--nodes", "3"]
         },
         {
           "id": "mixed-seed-136",
@@ -846,6 +860,13 @@
           "budget_minutes": 15,
           "note": "the chaos reproduction of Branch Ownership 13",
           "run": ["returning-branch", "--nodes", "3"]
+        },
+        {
+          "id": "moved-branch",
+          "shard": 1,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of the claims that asked a holder to forget a branch before the new partition's saved list named it",
+          "run": ["moved-branch", "--nodes", "3"]
         },
         {
           "id": "repartition-holder-loss",
