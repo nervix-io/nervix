@@ -18,14 +18,6 @@ use error_stack::ResultExt as _;
 use super::*;
 use crate::registry::ExecutionNode;
 
-fn retain_scheduled_peers(owner: &mut ParametrizerPartition, peers: &[ClusterNodeName]) {
-    for peer in peers {
-        if !owner.peers.contains(peer) {
-            owner.peers.push(peer.clone());
-        }
-    }
-}
-
 impl Runtime {
     /// Apply a changed share before a scheduled owner resumes. A new owner has no local view yet;
     /// an existing owner publishes its removals after the registry has been persisted.
@@ -142,7 +134,6 @@ impl Runtime {
             owner.last_persisted_lsm = lsm;
             self.release_restored_branch_lru_snapshot(restored);
         }
-        owner.needs_resync = true;
         if let Some(unit) = UnitPartitionTransition::of(node, subject.unit) {
             owner.transition = Some(OwnerTransition::begin(self, subject, unit, &owner.registry));
         }
@@ -239,12 +230,11 @@ impl Runtime {
                     {
                         current.limit = limit;
                         current.ttl = ttl;
-                        current.needs_resync = true;
                         current.limit_needs_trim = true;
                         // An ingress node can keep using an existing branch without another
                         // place request. Keep its publication subscription across a revision
                         // that leaves this owner in place.
-                        retain_scheduled_peers(current, &peers);
+                        current.followers.reschedule(&peers);
                         self.enforce_installed_partition_limit(current, Some(existing))?;
                         continue;
                     }

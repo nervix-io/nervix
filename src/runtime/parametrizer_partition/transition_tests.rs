@@ -21,7 +21,9 @@
 use std::{collections::BTreeMap, num::NonZeroU16, time::Duration};
 
 use meticulous::ResultExt as _;
-use nervix_interconnect::{PartitionTransitionAnswer, PartitionTransitionRequest};
+use nervix_interconnect::{
+    BranchPublicationResponse, PartitionTransitionAnswer, PartitionTransitionRequest, Transport,
+};
 use nervix_models::{
     AckMode, ClusterSchedule, CreateParametrizer, CreateRelay, CreateSchema, ExternalPartition,
     InheritedPartitionOrigin, Model, NodeEndpoint, NodeSchedule, NodeUnitRef,
@@ -29,7 +31,14 @@ use nervix_models::{
     ResolvedParametrization, ResolvedParametrizerPartitions, ScheduledDomain, SchemaField,
     SchemaFingerprint,
 };
-use nervix_primitives::{sync::Notify, task::yield_now, time::timeout};
+use nervix_primitives::{
+    sync::{
+        Notify,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::yield_now,
+    time::timeout,
+};
 use nonzero_ext::nonzero;
 
 use super::{
@@ -278,7 +287,21 @@ impl TestNode {
             domain("default"),
             unpaced_domain_state("default"),
         )]));
-        Self { runtime }
+        let node = Self { runtime };
+        node.transport()
+            .replace_live_nodes(&BTreeSet::from([local()]));
+        node
+    }
+
+    /// The transport of this node's cluster, in which no other node is alive.
+    fn transport(&self) -> Transport {
+        let dispatcher = self
+            .runtime
+            .inner
+            .remote_dispatcher
+            .load_full()
+            .expect("the test node joined its loopback cluster");
+        dispatcher.interconnect.clone()
     }
 
     /// Applies `scheduled`, then ends the partitions' own scans and claims, so that a branch moves
@@ -393,43 +416,47 @@ impl TestNode {
         assert_eq!(answer, Ok(BranchOwnershipAnswer::Reported));
     }
 
+    /// Brings every follower of partition `unit` to its owner's table, as the owner's maintenance
+    /// does.
+    async fn bring_followers_up_to_date(&self, unit: Unit) {
+        let service = self.service(unit);
+        let mut guard = service.owner.lock().await;
+        let owner = guard.as_mut().expect("this node owns the partition");
+        service
+            .publish_table(owner, None, &self.runtime)
+            .await
+            .expect("every follower takes the owner's table");
+    }
+
     /// Has partition `unit` take over the keys others hold for it, as its maintenance does once
     /// every follower has the owner's table.
     async fn take_keys_over(&self, unit: Unit) {
-        self.owner(unit, |owner| owner.needs_resync = false).await;
+        self.bring_followers_up_to_date(unit).await;
         self.runtime.claim_moved_keys(&self.service(unit)).await;
     }
 
-    /// Gives partition `unit` one follower, which has the owner's table so far, then hears each
-    /// publication and answers none.
+    /// Gives partition `unit` one follower. It takes the owner's table as it is now, then hears
+    /// whatever else the owner tells it and answers none of it.
     async fn follow_silently(&self, unit: Unit) -> SilentFollower {
-        let dispatcher = self
-            .runtime
-            .inner
-            .remote_dispatcher
-            .load_full()
-            .expect("the test node joined its loopback cluster");
-        let transport = &dispatcher.interconnect;
+        let transport = self.transport();
         transport.register_outbound_target(local(), NodeEndpoint::from(transport.local_addr()));
-        let heard = Arc::new(Notify::new());
+        let follower = SilentFollower::default();
         transport
-            .register_handler::<BranchOwnershipRequest, _, _>({
-                let heard = heard.clone();
-                move |_context, _request| {
-                    let heard = heard.clone();
-                    async move {
-                        heard.notify_one();
-                        std::future::pending::<BranchOwnershipResponse>().await
-                    }
+            .register_handler::<BranchPublicationRequest, _, _>({
+                let follower = follower.clone();
+                move |_context, news| {
+                    let follower = follower.clone();
+                    async move { follower.take(news).await }
                 }
             })
-            .assured("the test node answers partition owners in this one place");
+            .assured("the test node hears partition owners in this one place");
         self.owner(unit, |owner| {
-            owner.peers = vec![local()];
-            owner.needs_resync = false;
+            owner.followers = PartitionFollowers::new([local()]);
         })
         .await;
-        SilentFollower { heard }
+        self.bring_followers_up_to_date(unit).await;
+        follower.silent.store(true, Ordering::SeqCst);
+        follower
     }
 
     /// How many live branches of `by_tenant` this node reports.
@@ -472,12 +499,36 @@ impl TestNode {
     }
 }
 
-/// A follower that hears what its partition's owner tells it, and never answers.
+/// A follower that hears what its partition's owner tells it. While it is silent it never answers.
+#[derive(Clone, Default)]
 struct SilentFollower {
+    silent: Arc<AtomicBool>,
     heard: Arc<Notify>,
 }
 
 impl SilentFollower {
+    /// Answers `news` with the table it brings, unless this follower is silent.
+    async fn take(&self, news: BranchPublicationRequest) -> BranchPublicationResponse {
+        if self.silent.load(Ordering::SeqCst) {
+            self.heard.notify_one();
+            std::future::pending::<()>().await;
+        }
+        let version = match news {
+            BranchPublicationRequest::Publish(change) => change.version,
+            BranchPublicationRequest::ReplaceTable { version, .. } => version,
+        };
+        BranchPublicationResponse {
+            result: Ok(HeldBranchTable {
+                version: Some(version),
+            }),
+        }
+    }
+
+    /// From now on this follower takes whatever its partition's owner tells it.
+    fn answer_again(&self) {
+        self.silent.store(false, Ordering::SeqCst);
+    }
+
     /// Runs `request` until it tells this follower something, and ends it there, as when the node
     /// that made it stops. Returns the answer of a request that had nothing to tell.
     async fn cut_short<T>(&self, request: impl Future<Output = T>) -> Option<T> {
@@ -575,9 +626,9 @@ impl KeyToMove {
         }
     }
 
-    /// Runs the claimant's maintenance after it took the branch over while a follower may not know
-    /// it there. The former partition keeps the branch until every follower does.
-    async fn moves_once_every_follower_knows_it(&self, node: &TestNode) {
+    /// Asserts that the former partition keeps the branch while the claimant, which took it over,
+    /// has followers that may not know it there.
+    async fn stays_while_a_follower_may_not_know_it(&self, node: &TestNode) {
         node.runtime
             .claim_moved_keys(&node.service(self.claimant))
             .await;
@@ -585,7 +636,11 @@ impl KeyToMove {
             node.holds(self.holder, &self.key).await,
             "a follower may not have seen the branch in its new partition yet"
         );
+    }
 
+    /// Asserts that the former partition forgets the branch once every follower of the claimant
+    /// knows it there.
+    async fn moves_once_every_follower_knows_it(&self, node: &TestNode) {
         node.take_keys_over(self.claimant).await;
         assert!(
             !node.holds(self.holder, &self.key).await,
@@ -948,6 +1003,8 @@ async fn a_claim_cut_short_while_it_tells_followers_leaves_the_branch_with_its_f
         "the partition answers before its follower knows the branch: {placed:?}"
     );
 
+    moving.stays_while_a_follower_may_not_know_it(&node).await;
+    follower.answer_again();
     moving.moves_once_every_follower_knows_it(&node).await;
 }
 
@@ -1214,6 +1271,7 @@ async fn a_branch_taken_over_outlives_its_ttl_until_its_former_partition_forgot_
         );
     })
     .await;
+    follower.answer_again();
     node.take_keys_over(moving.claimant).await;
     assert_eq!(
         node.pending(&moving.epoch),
@@ -1303,7 +1361,7 @@ async fn a_full_partition_keeps_a_branch_until_its_former_partition_forgot_it() 
             "the partition answers before its follower knows the branch: {placed:?}"
         );
 
-        node.owner(claimant, |owner| owner.peers.clear()).await;
+        follower.answer_again();
         node.place(&arriving, at(3))
             .await
             .assured("the partition has a place for the key at once");
@@ -1355,7 +1413,7 @@ async fn a_record_that_asks_again_finds_the_branch_it_had_taken_over() {
         "the partition answers before its follower knows the branch: {placed:?}"
     );
 
-    node.owner(claimant, |owner| owner.peers.clear()).await;
+    follower.answer_again();
     node.place(&staying, at(3))
         .await
         .assured("the partition has a place for the other key at once");
@@ -1404,7 +1462,7 @@ async fn a_partition_takes_no_further_branch_over_while_a_follower_is_behind() {
         "the follower has yet to hear of the first branch"
     );
 
-    node.owner(claimant, |owner| owner.peers.clear()).await;
+    follower.answer_again();
     let placed = node
         .place(&second, at(2))
         .await
@@ -1426,7 +1484,6 @@ async fn a_smaller_share_removes_a_branch_once_its_former_partition_forgot_it() 
 
     let (settled, recent) = (tenant("settled"), tenant("recent"));
     node.owner(moving.claimant, |owner| {
-        owner.peers.clear();
         owner.place(settled.clone(), at(3));
         owner.place(recent.clone(), at(4));
         owner.limit = NonZeroUsize::MIN;
@@ -1442,6 +1499,7 @@ async fn a_smaller_share_removes_a_branch_once_its_former_partition_forgot_it() 
     })
     .await;
 
+    follower.answer_again();
     node.take_keys_over(moving.claimant).await;
     node.owner(moving.claimant, |owner| {
         assert!(owner.limit_needs_trim, "the next pass goes on");
@@ -1531,8 +1589,6 @@ async fn a_new_key_evicts_no_branch_that_an_earlier_request_waits_for() {
 #[nervix_primitives::test]
 async fn a_taken_over_branch_that_was_not_stored_stays_with_its_former_partition() {
     let (node, moving) = KeyToMove::start().await;
-    node.owner(moving.claimant, |owner| owner.needs_resync = false)
-        .await;
 
     let assignment = node
         .runtime
@@ -1555,6 +1611,7 @@ async fn a_taken_over_branch_that_was_not_stored_stays_with_its_former_partition
     );
     assignment.store(stored_as);
 
+    moving.stays_while_a_follower_may_not_know_it(&node).await;
     moving.moves_once_every_follower_knows_it(&node).await;
 }
 

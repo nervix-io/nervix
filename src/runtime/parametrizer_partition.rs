@@ -15,9 +15,13 @@
 
 use std::{collections::BTreeSet, num::NonZeroUsize};
 
+#[cfg(test)]
+pub(super) mod follower_tests;
+mod followers;
 mod install;
 mod lifecycle_offers;
 mod maintenance;
+mod publication;
 mod requests;
 mod transition;
 #[cfg(all(test, feature = "shuttle"))]
@@ -32,9 +36,9 @@ use meticulous::OptionExt as _;
 use nervix_interconnect::{
     BranchActivitySource, BranchDecisionChange, BranchDecisionKind, BranchOwnershipAnswer,
     BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject, BranchPlaceMode,
-    BranchTableEntryWire, BranchTablePageRequest, BranchTablePublication, PartitionClaimOutcome,
-    PartitionClaimStep, PartitionClaimSubject, PoolClass, ReleasedBranch, ReleasedKey,
-    RemoteOperationFailure, RemoteOperationSubject, RuntimeStateKind,
+    BranchPublicationRequest, BranchTableEntryWire, BranchTablePageRequest, BranchTablePublication,
+    HeldBranchTable, PartitionClaimOutcome, PartitionClaimStep, PartitionClaimSubject, PoolClass,
+    ReleasedBranch, ReleasedKey, RemoteOperationFailure, RemoteOperationSubject, RuntimeStateKind,
 };
 use nervix_models::{
     ClusterNodeName, DomainName, DomainNodeRef, DomainNodeUnitRef, ModelKind, ModelName, NodeRef,
@@ -48,7 +52,7 @@ use nervix_primitives::{
 };
 use nervix_recovery::Reported as _;
 
-use self::transition::OwnerTransition;
+use self::{followers::PartitionFollowers, transition::OwnerTransition};
 use super::{
     BranchKey, BranchRegistry, BranchSnapshotEntry, NodeSave, PersistedRuntimeStateEntry,
     RelayPartitioning, Runtime,
@@ -110,9 +114,12 @@ impl BranchTableView {
         self.branches.get(key).copied()
     }
 
+    /// This view after `publication`, or nothing when the change does not lead on from this view.
+    /// A view at another revision than the one the change follows either missed a change before it
+    /// or already has it.
     pub(super) fn apply(&self, publication: &BranchTablePublication) -> Option<Self> {
-        if publication.version <= self.version {
-            return Some(self.clone());
+        if publication.follows != self.version {
+            return None;
         }
         let mut next = self.clone();
         for change in &publication.changes {
@@ -188,9 +195,8 @@ pub(super) struct ParametrizerPartition {
     pub(super) subject: BranchPartitionSubject,
     pub(super) limit: NonZeroUsize,
     pub(super) ttl: std::time::Duration,
-    pub(super) peers: Vec<ClusterNodeName>,
+    followers: PartitionFollowers,
     pub(super) last_persisted_lsm: u64,
-    pub(super) needs_resync: bool,
     /// A changed share, a restored registry or a branch that could not leave yet needs one capacity
     /// pass before its next publication.
     pub(super) limit_needs_trim: bool,
@@ -302,7 +308,7 @@ impl ParametrizerPartition {
         subject: BranchPartitionSubject,
         limit: NonZeroUsize,
         ttl: std::time::Duration,
-        peers: Vec<ClusterNodeName>,
+        followers: Vec<ClusterNodeName>,
         registry: BranchRegistry<BranchKey, ()>,
     ) -> Self {
         let mut table = BranchTable {
@@ -325,9 +331,8 @@ impl ParametrizerPartition {
             subject,
             limit,
             ttl,
-            peers,
+            followers: PartitionFollowers::new(followers),
             last_persisted_lsm: 0,
-            needs_resync: false,
             limit_needs_trim: false,
             transition: None,
         }
@@ -347,6 +352,27 @@ impl ParametrizerPartition {
                 pending_forget: None,
             },
         );
+    }
+
+    /// Move the published table to the registry's revision, and describe that step to the nodes
+    /// that follow the table.
+    ///
+    /// A step names the revision it follows, so whoever missed the step before it can tell. That
+    /// takes a new revision for every step: two different tables at one revision would look like
+    /// the same one.
+    fn publish_changes(&mut self, changes: Vec<BranchDecisionChange>) -> BranchTablePublication {
+        let version = self.registry.version();
+        let follows = std::mem::replace(&mut self.table.version, version);
+        assert!(
+            follows < version,
+            "every decision about a branch advances the registry's revision"
+        );
+        BranchTablePublication {
+            subject: self.subject.clone(),
+            follows,
+            version,
+            changes,
+        }
     }
 
     /// Remove only this owner's least recently active branches when a new schedule lowers its
@@ -404,14 +430,11 @@ impl ParametrizerPartition {
             })
             .collect();
         self.refresh_holdings();
-        self.table.version = self.registry.version();
-        Some(BranchTablePublication {
-            subject: self.subject.clone(),
-            version: self.table.version,
-            changes,
-        })
+        Some(self.publish_changes(changes))
     }
 
+    /// Join the removals a lowered share asks for to `publication`, as one step from the revision
+    /// before both.
     fn append_limit_removals(
         &mut self,
         publication: Option<BranchTablePublication>,
@@ -487,16 +510,11 @@ impl ParametrizerPartition {
                         .remove(&key)
                         .verified("the kept branch has one published table entry");
                     self.table.branches.insert(key.clone(), entry);
-                    self.table.version = self.registry.version();
-                    BranchTablePublication {
-                        subject: self.subject.clone(),
-                        version: self.table.version,
-                        changes: vec![BranchDecisionChange {
-                            key: BranchKey::to_remote_key(&Some(key.clone())),
-                            incarnation,
-                            kind: BranchDecisionKind::Keep,
-                        }],
-                    }
+                    self.publish_changes(vec![BranchDecisionChange {
+                        key: BranchKey::to_remote_key(&Some(key.clone())),
+                        incarnation,
+                        kind: BranchDecisionKind::Keep,
+                    }])
                 });
                 PlacedBranch {
                     incarnation,
@@ -521,7 +539,6 @@ impl ParametrizerPartition {
                         pending_forget: None,
                     },
                 );
-                self.table.version = self.registry.version();
                 changes.push(BranchDecisionChange {
                     key: BranchKey::to_remote_key(&Some(key)),
                     incarnation,
@@ -529,11 +546,7 @@ impl ParametrizerPartition {
                 });
                 PlacedBranch {
                     incarnation,
-                    publication: Some(BranchTablePublication {
-                        subject: self.subject.clone(),
-                        version: self.table.version,
-                        changes,
-                    }),
+                    publication: Some(self.publish_changes(changes)),
                 }
             }
         }
@@ -574,7 +587,6 @@ impl ParametrizerPartition {
                 pending_forget: Some(holder),
             },
         );
-        self.table.version = self.registry.version();
         if let Some(transition) = self.transition.as_mut() {
             transition.claimed_one();
         }
@@ -583,11 +595,7 @@ impl ParametrizerPartition {
             incarnation,
             kind: BranchDecisionKind::Create,
         });
-        let publication = BranchTablePublication {
-            subject: self.subject.clone(),
-            version: self.table.version,
-            changes,
-        };
+        let publication = self.publish_changes(changes);
         if self.limit_needs_trim {
             self.append_limit_removals(Some(publication), Some(&key))
                 .verified("the claim always publishes its new branch")
@@ -631,16 +639,11 @@ impl ParametrizerPartition {
             transition.confirm(key);
         }
         let publication = origin_changed.then(|| {
-            self.table.version = self.registry.version();
-            BranchTablePublication {
-                subject: self.subject.clone(),
-                version: self.table.version,
-                changes: vec![BranchDecisionChange {
-                    key: BranchKey::to_remote_key(&Some(key.clone())),
-                    incarnation,
-                    kind: BranchDecisionKind::Keep,
-                }],
-            }
+            self.publish_changes(vec![BranchDecisionChange {
+                key: BranchKey::to_remote_key(&Some(key.clone())),
+                incarnation,
+                kind: BranchDecisionKind::Keep,
+            }])
         });
         (true, publication)
     }
@@ -695,19 +698,12 @@ impl ParametrizerPartition {
                 .checked_add(1)
                 .verified("a released branch has room for its next registry revision"),
         );
-        self.table.version = self.registry.version();
-        (
-            outcome,
-            Some(BranchTablePublication {
-                subject: self.subject.clone(),
-                version: self.table.version,
-                changes: vec![BranchDecisionChange {
-                    key: BranchKey::to_remote_key(&Some(key.clone())),
-                    incarnation: entry.incarnation,
-                    kind: BranchDecisionKind::Drain,
-                }],
-            }),
-        )
+        let publication = self.publish_changes(vec![BranchDecisionChange {
+            key: BranchKey::to_remote_key(&Some(key.clone())),
+            incarnation: entry.incarnation,
+            kind: BranchDecisionKind::Drain,
+        }]);
+        (outcome, Some(publication))
     }
 
     fn forget(&mut self, key: &BranchKey) -> Option<BranchTablePublication> {
@@ -726,16 +722,11 @@ impl ParametrizerPartition {
         self.registry.remove(key);
         self.refresh_holdings();
         self.table.branches.remove(key);
-        self.table.version = self.registry.version();
-        Some(BranchTablePublication {
-            subject: self.subject.clone(),
-            version: self.table.version,
-            changes: vec![BranchDecisionChange {
-                key: BranchKey::to_remote_key(&Some(key.clone())),
-                incarnation,
-                kind: BranchDecisionKind::Remove,
-            }],
-        })
+        Some(self.publish_changes(vec![BranchDecisionChange {
+            key: BranchKey::to_remote_key(&Some(key.clone())),
+            incarnation,
+            kind: BranchDecisionKind::Remove,
+        }]))
     }
 
     /// What becomes of the branch of `key` once its TTL passed without activity. `held_keys_stay`
@@ -781,12 +772,7 @@ impl ParametrizerPartition {
             });
         }
         self.refresh_holdings();
-        self.table.version = self.registry.version();
-        Some(BranchTablePublication {
-            subject: self.subject.clone(),
-            version: self.table.version,
-            changes,
-        })
+        Some(self.publish_changes(changes))
     }
 }
 
@@ -862,52 +848,76 @@ impl ParametrizerPartitionService {
         }
     }
 
+    /// Take the change `publication` describes into this node's view. Returns whether the view took
+    /// it. A view that holds no table of the scheduled owner, or holds it at another revision than
+    /// the one the change follows, stays as it is.
     pub(super) fn publish(&self, publication: &BranchTablePublication) -> bool {
         if publication.subject != self.subject {
             return false;
         }
-        let valid = std::cell::Cell::new(true);
-        self.view.rcu(|current| match current.apply(publication) {
-            Some(next) => {
-                // RCU may retry after another publication wins its compare-and-swap. The
-                // notification must describe the final attempt, not an earlier failed one.
-                valid.set(true);
-                StdArc::new(next)
-            }
-            None => {
-                valid.set(false);
-                current.clone()
+        let taken = std::cell::Cell::new(true);
+        self.view.rcu(|current| {
+            // A change cannot repair the table of a previous owner, or stand in for a table that
+            // has not arrived. The owner sends the complete table then.
+            let next = if current.owner.as_ref() == Some(&self.scheduled_owner) {
+                current.apply(publication)
+            } else {
+                None
+            };
+            match next {
+                Some(next) => {
+                    // RCU may retry after another publication wins its compare-and-swap. The
+                    // notification must describe the final attempt, not an earlier failed one.
+                    taken.set(true);
+                    StdArc::new(next)
+                }
+                None => {
+                    taken.set(false);
+                    current.clone()
+                }
             }
         });
+        if !taken.get() {
+            return false;
+        }
         // Only a removal or drain can make a follower's retained handle stale. A create
         // already answers its waiting entry point; waking every follower to scan all its
         // handles would make admitting many distinct keys quadratic.
-        if valid.get()
-            && publication.changes.iter().any(|change| {
-                matches!(
-                    change.kind,
-                    BranchDecisionKind::Remove | BranchDecisionKind::Drain
-                )
-            })
-        {
-            self.changed.send_replace(self.view.load().version);
+        if publication.changes.iter().any(|change| {
+            matches!(
+                change.kind,
+                BranchDecisionKind::Remove | BranchDecisionKind::Drain
+            )
+        }) {
+            self.announce_view();
         }
-        // A replica of the partition continues a branch only once the registry it holds names the
-        // branch, so the owner offers its registry as branches are created.
-        let creates: u64 = publication
-            .changes
-            .iter()
-            .filter(|change| change.kind == BranchDecisionKind::Create)
-            .count()
-            .arch_into();
-        if valid.get() && creates > 0 {
-            self.created.send_modify(|created| {
-                *created = created
-                    .checked_add(creates)
-                    .assured("a partition creates fewer than 2^64 branches");
-            });
+        self.count_created(
+            publication
+                .changes
+                .iter()
+                .filter(|change| change.kind == BranchDecisionKind::Create)
+                .count(),
+        );
+        true
+    }
+
+    /// Wake whoever retains a branch of this node's view, to look whether the view still names it.
+    fn announce_view(&self) {
+        self.changed.send_replace(self.view.load().version);
+    }
+
+    /// Count `branches` more branches the published table created. A replica of the partition
+    /// continues a branch only once the registry it holds names the branch, so the owner offers
+    /// its registry as branches are created.
+    fn count_created(&self, branches: usize) {
+        if branches == 0 {
+            return;
         }
-        valid.get()
+        self.created.send_modify(|created| {
+            *created = created
+                .checked_add(branches.arch_into())
+                .assured("a partition creates fewer than 2^64 branches");
+        });
     }
 
     fn replace_view(&self, view: BranchTableView) {
@@ -918,24 +928,28 @@ impl ParametrizerPartitionService {
                 StdArc::new(view.clone())
             }
         });
-        self.changed.send_replace(self.view.load().version);
+        self.announce_view();
     }
 
-    /// Refresh the owner's local followers from its persisted full table after a missed change.
+    /// Bring the view of the owner's own node to the owner's table after the view missed a change.
+    /// The branches the view did not show until now count as created, as they do when their own
+    /// change reaches it.
     fn replace_from_owner(&self, owner: &ParametrizerPartition) {
+        let missed = self.view.load_full();
+        let created = owner
+            .table
+            .branches
+            .iter()
+            .filter(|(key, entry)| {
+                missed.entry(key).map(|held| held.incarnation) != Some(entry.incarnation)
+            })
+            .count();
         self.replace_view(BranchTableView {
             branches: owner.table.branches.clone(),
             version: owner.table.version,
             owner: Some(self.scheduled_owner.clone()),
         });
-    }
-
-    /// A full table from the currently scheduled owner supersedes the old owner's revision.
-    /// A promoted replica can resume from a lower durable revision than a follower last saw.
-    fn replace_view_after_handoff(&self, view: BranchTableView) {
-        let version = view.version;
-        self.view.store(StdArc::new(view));
-        self.changed.send_replace(version);
+        self.count_created(created);
     }
 }
 
@@ -1883,7 +1897,7 @@ impl Runtime {
             let Some(transition) = owner.transition_to_claim(key).cloned() else {
                 return Ok(None);
             };
-            if owner.needs_resync {
+            if !service.table_is_current(owner, self) {
                 // A branch taken over stays until it was forgotten, which waits for every follower.
                 // So this partition takes over no further one while its followers are behind.
                 let _backup_publication = self.backup_publication(&service.subject.domain);
@@ -2013,7 +2027,7 @@ impl Runtime {
                 BranchDecisionKind::Keep | BranchDecisionKind::Drain => {}
             }
         }
-        self.settle_claim_step(service, owner, Some(publication))
+        self.settle_claim_step(service, owner, Some(&publication))
             .await
     }
 
@@ -2021,9 +2035,8 @@ impl Runtime {
     /// follower.
     ///
     /// That can fail on the way, or end early together with the request it belongs to, as when an
-    /// entry point stops. So the followers count as behind until the last of them answered. Where
-    /// the step ends before that, the next one or the owner's maintenance sends them the complete
-    /// table.
+    /// entry point stops. A follower that has not confirmed the step by then stays behind, and the
+    /// next step or the owner's maintenance sends it the complete table.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -2035,23 +2048,12 @@ impl Runtime {
         &self,
         service: &ParametrizerPartitionService,
         owner: &mut ParametrizerPartition,
-        change: Option<BranchTablePublication>,
+        change: Option<&BranchTablePublication>,
     ) -> Result<(), RemoteOperationFailure> {
-        let were_behind = std::mem::replace(&mut owner.needs_resync, true);
         self.persist_partition_registry(owner).map_err(|error| {
             RemoteOperationFailure::failed(subject_failure(&owner.subject), format!("{error:#}"))
         })?;
-        if let Some(change) = &change {
-            service.publish(change);
-        }
-        if were_behind {
-            service.replace_from_owner(owner);
-            self.send_partition_table_snapshot(owner).await?;
-        } else if let Some(change) = change {
-            self.send_partition_publication(owner, change).await?;
-        }
-        owner.needs_resync = false;
-        Ok(())
+        service.publish_table(owner, change, self).await
     }
 
     /// Keep a moved key durable at its old owner until the claimant has stored its own
@@ -2116,10 +2118,11 @@ impl Runtime {
         // A released branch is stored even when this release changes nothing, since the one that
         // did may have failed to store it.
         if change.is_some()
-            || owner.needs_resync
             || matches!(outcome, PartitionClaimOutcome::Released(_))
+            || !service.table_is_current(owner, self)
         {
-            self.settle_claim_step(&service, owner, change).await?;
+            self.settle_claim_step(&service, owner, change.as_ref())
+                .await?;
         }
         Ok(outcome)
     }
@@ -2167,109 +2170,6 @@ impl Runtime {
         owner.last_persisted_lsm = lsm;
         Ok(())
     }
-
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "one changed branch-table revision is published to its scheduled peers"
-        )
-    )]
-    async fn send_partition_publication(
-        &self,
-        owner: &ParametrizerPartition,
-        publication: BranchTablePublication,
-    ) -> Result<(), RemoteOperationFailure> {
-        let dispatcher =
-            self.inner.remote_dispatcher.load_full().ok_or_else(|| {
-                RemoteOperationFailure::not_ready(subject_failure(&owner.subject))
-            })?;
-        let live = dispatcher
-            .cluster
-            .live_node_ids()
-            .await
-            .into_iter()
-            .collect::<BTreeSet<_>>();
-        // A scheduled peer that has left cannot acknowledge this transition. Its replacement
-        // installs a full table on the next schedule revision before following branch work.
-        for peer in owner.peers.iter().filter(|peer| live.contains(*peer)) {
-            let response = dispatcher
-                .request(peer, BranchOwnershipRequest::Publish(publication.clone()))
-                .await
-                .map_err(|error| {
-                    RemoteOperationFailure::failed(
-                        subject_failure(&owner.subject),
-                        format!("{error:#}"),
-                    )
-                })?;
-            let BranchOwnershipAnswer::Published { version } = response.result? else {
-                return Err(RemoteOperationFailure::failed(
-                    subject_failure(&owner.subject),
-                    "a follower returned the wrong publication answer",
-                ));
-            };
-            if version != publication.version {
-                return Err(RemoteOperationFailure::failed(
-                    subject_failure(&owner.subject),
-                    "a follower acknowledged another publication revision",
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "one owner handoff or missed revision resynchronizes scheduled peers"
-        )
-    )]
-    async fn send_partition_table_snapshot(
-        &self,
-        owner: &ParametrizerPartition,
-    ) -> Result<(), RemoteOperationFailure> {
-        let dispatcher =
-            self.inner.remote_dispatcher.load_full().ok_or_else(|| {
-                RemoteOperationFailure::not_ready(subject_failure(&owner.subject))
-            })?;
-        let live = dispatcher
-            .cluster
-            .live_node_ids()
-            .await
-            .into_iter()
-            .collect::<BTreeSet<_>>();
-        for peer in owner.peers.iter().filter(|peer| live.contains(*peer)) {
-            let response = dispatcher
-                .request(
-                    peer,
-                    BranchOwnershipRequest::ReplaceTable {
-                        subject: owner.subject.clone(),
-                        version: owner.table.version,
-                    },
-                )
-                .await
-                .map_err(|error| {
-                    RemoteOperationFailure::failed(
-                        subject_failure(&owner.subject),
-                        format!("{error:#}"),
-                    )
-                })?;
-            let BranchOwnershipAnswer::Published { version } = response.result? else {
-                return Err(RemoteOperationFailure::failed(
-                    subject_failure(&owner.subject),
-                    "a follower returned the wrong table answer",
-                ));
-            };
-            if version != owner.table.version {
-                return Err(RemoteOperationFailure::failed(
-                    subject_failure(&owner.subject),
-                    "a follower acknowledged another table revision",
-                ));
-            }
-        }
-        Ok(())
-    }
 }
 
 /// A partition table a test controls: the service this node keeps for one partition, either a
@@ -2290,6 +2190,7 @@ impl TestBranchPartition {
     ) {
         let publication = BranchTablePublication {
             subject: self.service.subject.clone(),
+            follows: self.service.view.load().version,
             version,
             changes: changes
                 .into_iter()
@@ -2576,13 +2477,6 @@ mod tests {
         assert!(after.entry(&b).is_none());
         assert!(after.entry(&c).is_some());
         assert_eq!(after.version, publication.version);
-        assert_eq!(
-            after
-                .apply(&publication)
-                .expect("duplicate is idempotent")
-                .version,
-            publication.version
-        );
     }
 
     #[test]

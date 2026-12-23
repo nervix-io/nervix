@@ -48,9 +48,7 @@ impl Runtime {
         // An HTTP or reingestor entry point can run on a node without a scheduled graph unit.
         // Give that node the complete table once, then include it in later publications. Without
         // this enrollment, each new key on that node fetches the growing table again.
-        if source != &service.scheduled_owner && !owner.peers.contains(source) {
-            owner.peers.push(source.clone());
-            owner.needs_resync = true;
+        if source != &service.scheduled_owner && owner.followers.enroll(source) {
             tracing::info!(
                 ?source,
                 ?subject,
@@ -178,32 +176,16 @@ impl Runtime {
                     BranchDecisionKind::Keep | BranchDecisionKind::Drain => {}
                 }
             }
-            service.publish(publication);
         }
-        if owner.needs_resync {
-            self.persist_partition_registry(owner).map_err(|error| {
-                RemoteOperationFailure::failed(subject_failure(subject), format!("{error:#}"))
-            })?;
-            service.replace_from_owner(owner);
+        if placed.publication.is_some() || !service.table_is_current(owner, self) {
             nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
-                "one missed publication makes this owner resynchronize its scheduled followers \
-                 before it answers another place",
-                self.send_partition_table_snapshot(owner),
+                "each branch-table revision is sent once to this partition's followers after its \
+                 placement decision, and a follower that missed one gets the complete table \
+                 before the owner answers another place",
+                service.publish_table(owner, placed.publication.as_ref(), self),
             )
             .await?;
-            owner.needs_resync = false;
-        } else if let Some(publication) = &placed.publication
-            && let Err(error) = nervix_primitives::expect_lint!(
-                nervix::lifecycle_call,
-                "each branch-table revision is sent once to this partition's scheduled followers \
-                 after its placement decision",
-                self.send_partition_publication(owner, publication.clone()),
-            )
-            .await
-        {
-            owner.needs_resync = true;
-            return Err(error);
         }
         Ok(BranchOwnershipAnswer::Placed {
             incarnation: placed.incarnation,
@@ -253,39 +235,22 @@ impl Runtime {
             if !reported {
                 return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
             }
-            if let Some(publication) = &publication {
-                service.publish(publication);
-            }
-            if owner.needs_resync {
-                self.persist_partition_registry(owner).map_err(|error| {
-                    RemoteOperationFailure::failed(subject_failure(&subject), format!("{error:#}"))
-                })?;
-                service.replace_from_owner(owner);
+            if publication.is_some() || !service.table_is_current(owner, self) {
                 nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
-                    "a missed branch-table revision makes the owner resynchronize its followers \
-                     before it answers another activity report",
-                    self.send_partition_table_snapshot(owner),
+                    "an inherited key's new origin is sent once to this partition's followers, \
+                     and a follower that missed a branch-table revision gets the complete table \
+                     before the owner answers another activity report",
+                    service.publish_table(owner, publication.as_ref(), self),
                 )
                 .await?;
-                owner.needs_resync = false;
-            } else if let Some(publication) = publication
-                && let Err(error) = nervix_primitives::expect_lint!(
-                    nervix::lifecycle_call,
-                    "the inherited key's new origin is sent to the partition followers",
-                    self.send_partition_publication(owner, publication),
-                )
-                .await
-            {
-                owner.needs_resync = true;
-                return Err(error);
             }
         }
         Ok(BranchOwnershipAnswer::Reported)
     }
 
-    /// Answer an authenticated request. A remote follower installs exactly the owner's published
-    /// transition, while only the scheduled owner may change a registry.
+    /// Answer what an authenticated entry point or follower asks this partition's owner. Only the
+    /// scheduled owner may change a registry.
     pub(crate) async fn answer_branch_ownership(
         &self,
         peer: &ClusterNodeName,
@@ -335,53 +300,6 @@ impl Runtime {
                 }
                 Ok(BranchOwnershipAnswer::Reported)
             }
-            BranchOwnershipRequest::Publish(publication) => {
-                let subject = &publication.subject;
-                if self.branch_partition_owner(subject).as_ref().ok() != Some(peer) {
-                    return Err(RemoteOperationFailure::rejected(subject_failure(subject)));
-                }
-                let service = self
-                    .branch_partition_service(subject)
-                    .map_err(|_| RemoteOperationFailure::unavailable(subject_failure(subject)))?;
-                if service.view.load().owner.as_ref() != Some(peer) {
-                    // Incremental changes cannot repair a table from a previous owner. The
-                    // current owner will retry with a complete table instead.
-                    return Err(RemoteOperationFailure::not_ready(subject_failure(subject)));
-                }
-                if !service.publish(&publication) {
-                    return Err(RemoteOperationFailure::rejected(subject_failure(subject)));
-                }
-                Ok(BranchOwnershipAnswer::Published {
-                    version: publication.version,
-                })
-            }
-            BranchOwnershipRequest::ReplaceTable { subject, version } => {
-                if self.branch_partition_owner(&subject).as_ref().ok() != Some(peer) {
-                    return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
-                }
-                let service = self
-                    .branch_partition_service(&subject)
-                    .map_err(|_| RemoteOperationFailure::unavailable(subject_failure(&subject)))?;
-                if service.subject != subject {
-                    return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
-                }
-                // The owner is waiting for this reply while it holds its placement lock. Query
-                // pages read its immutable published view without taking that lock.
-                let view = Box::pin(self.fetch_branch_partition_view(
-                    &subject,
-                    peer.clone(),
-                    Some(version),
-                ))
-                .await
-                .map_err(|error| {
-                    RemoteOperationFailure::failed(
-                        subject_failure(&subject),
-                        format!("could not fetch the branch table: {error:#}"),
-                    )
-                })?;
-                service.replace_view_after_handoff(view);
-                Ok(BranchOwnershipAnswer::Published { version })
-            }
         }
     }
 
@@ -401,7 +319,7 @@ impl Runtime {
     }
 
     /// Read a page without taking the owner's placement lock. The owner may be waiting for this
-    /// answer while it holds that lock to complete a follower's resynchronization.
+    /// answer while it holds that lock to bring a follower the complete table.
     fn answer_branch_table_query(
         &self,
         subject: &BranchPartitionSubject,

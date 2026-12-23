@@ -77,15 +77,19 @@ fn a_leaving_partition_answers_its_claimant(
         let domain = domain("default");
         let parametrizer = named::<ParametrizerName>("by_tenant");
         let entity = NodeRef::new(ModelKind::Parametrizer, ModelName::from(&parametrizer));
-        let service = runtime
-            .install_test_owned_branch_partition(&domain, &parametrizer, holder, named("node-1"))
-            .service;
+        let partition = runtime.install_test_owned_branch_partition(
+            &domain,
+            &parametrizer,
+            holder,
+            named("node-1"),
+        );
+        if let Some(kept) = kept {
+            partition.place(&tenant(kept), at(1)).await;
+        }
+        let service = partition.service;
         {
             let mut guard = service.owner.lock().await;
             let owner = guard.as_mut().assured("this node owns the partition");
-            if let Some(kept) = kept {
-                owner.place(tenant(kept), at(1));
-            }
             begin_transition(&runtime, owner, partitions(from), partitions(to));
         }
 

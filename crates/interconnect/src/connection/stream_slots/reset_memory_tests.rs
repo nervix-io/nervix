@@ -3,8 +3,9 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** The checks that each end announces a 4,096-byte header table, remembers each stream
-//!   it reset for five seconds and no longer, and remembers as many of them at once as h2's default
-//!   rule gives its connection, forgetting the one it reset longest ago beyond that.
+//!   it reset for five seconds and no longer, remembers as many of them at once as h2's default
+//!   rule gives its connection, forgetting the one it reset longest ago beyond that, and keeps the
+//!   connection of a peer that cancels everything it has open.
 //! - **Depends on.** Both ends' HTTP/2 configuration, the transport test fixture, HTTP/2 framing
 //!   and header compression, the paused clock and permitted in-memory I/O.
 //! - **Must not know.** What the streams carry, or why an end resets one.
@@ -54,6 +55,9 @@ const END_HEADERS: u8 = 0x4;
 /// SETTINGS_HEADER_TABLE_SIZE (RFC 9113 section 6.5.2).
 const HEADER_TABLE_SIZE: u16 = 0x1;
 
+/// SETTINGS_MAX_CONCURRENT_STREAMS (RFC 9113 section 6.5.2).
+const MAX_CONCURRENT_STREAMS: u16 = 0x3;
+
 /// The connection preface every HTTP/2 client sends first (RFC 9113 section 3.4).
 const CLIENT_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
@@ -102,6 +106,20 @@ impl Frame {
             })
             .collect()
     }
+}
+
+/// One frame as the scripted peer writes it (RFC 9113 section 4.1).
+fn frame_bytes(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(payload.len())
+        .expect("a scripted frame carries a few bytes")
+        .to_be_bytes();
+    let mut frame = Vec::with_capacity(HTTP2_FRAME_HEADER_BYTES + payload.len());
+    frame.extend_from_slice(&length[1..]);
+    frame.push(kind);
+    frame.push(flags);
+    frame.extend_from_slice(&stream.to_be_bytes());
+    frame.extend_from_slice(payload);
+    frame
 }
 
 /// The other end of a connection, writing and reading HTTP/2 frames itself, so a test decides
@@ -156,16 +174,7 @@ impl ScriptedPeer {
     }
 
     async fn write_frame(&mut self, kind: u8, flags: u8, stream: u32, payload: &[u8]) {
-        let length = u32::try_from(payload.len())
-            .expect("a scripted frame carries a few bytes")
-            .to_be_bytes();
-        let mut header = [0_u8; HTTP2_FRAME_HEADER_BYTES];
-        header[..3].copy_from_slice(&length[1..]);
-        header[3] = kind;
-        header[4] = flags;
-        header[5..].copy_from_slice(&stream.to_be_bytes());
-        self.write(&header).await;
-        self.write(payload).await;
+        self.write(&frame_bytes(kind, flags, stream, payload)).await;
     }
 
     async fn read_frame(&mut self) -> Frame {
@@ -421,13 +430,13 @@ async fn each_end_announces_the_header_table_every_connection_starts_with() {
         .await;
 }
 
-/// An end that accepted a connection lets its peer open 64 streams at once, so it remembers the
-/// 128 streams it reset last, twice that as h2's default rule counts, and forgets the one it reset
+/// An end that accepted a connection lets its peer open 129 streams at once, so it remembers the
+/// 258 streams it reset last, twice that as h2's default rule counts, and forgets the one it reset
 /// before them.
 #[nervix_primitives::test]
-async fn an_accepting_end_remembers_the_128_streams_it_reset_last() {
+async fn an_accepting_end_remembers_the_258_streams_it_reset_last() {
     let (mut peer, _settings, end) = accepting_end().await;
-    let remembered = 128;
+    let remembered = 258;
     let mut reset = Vec::with_capacity(remembered + 1);
     for index in 0..=remembered {
         let stream = client_stream(index);
@@ -435,6 +444,41 @@ async fn an_accepting_end_remembers_the_128_streams_it_reset_last() {
         reset.push(stream);
     }
     assert_remembers_all_but_the_first(&mut peer, &reset, "the accepting end").await;
+    end.abort();
+    end.await
+        .discarded("the test ended the connection it no longer drives");
+}
+
+/// A peer that cancels every request it has open, all before the accepting end has taken the first
+/// of them, keeps its connection. h2 reads every frame that has arrived before it hands out a
+/// stream, so one write that opens and cancels them reaches the end as exactly that.
+#[nervix_primitives::test]
+async fn an_accepting_end_keeps_a_peer_that_cancels_every_stream_it_may_open() {
+    let (mut peer, settings, end) = accepting_end().await;
+    let streams = settings
+        .get(&MAX_CONCURRENT_STREAMS)
+        .copied()
+        .expect("an accepting end announces how many streams its peer may open");
+    let streams = usize::try_from(streams).expect("a stream limit fits usize");
+    let mut frames = Vec::new();
+    for index in 0..streams {
+        frames.extend(frame_bytes(
+            HEADERS,
+            END_HEADERS,
+            client_stream(index),
+            REQUEST_HEAD,
+        ));
+    }
+    let cancelled = u32::from(h2::Reason::CANCEL).to_be_bytes();
+    for index in 0..streams {
+        frames.extend(frame_bytes(RST_STREAM, 0, client_stream(index), &cancelled));
+    }
+    assert!(
+        frames.len() < PIPE_BYTES,
+        "the frames reach the end in one write"
+    );
+    peer.write(&frames).await;
+    peer.open_dropped_stream(client_stream(streams)).await;
     end.abort();
     end.await
         .discarded("the test ended the connection it no longer drives");
@@ -450,7 +494,7 @@ async fn a_dialing_end_remembers_as_many_reset_streams_as_its_class_gives() {
     for class in PoolClass::ALL {
         let remembered = match class {
             PoolClass::Management | PoolClass::Relay => 128,
-            PoolClass::Commands => 66,
+            PoolClass::Commands => 258,
             PoolClass::Replication | PoolClass::Bulk => 50,
         };
         let (mut client, driver, mut peer, _settings) = dialing_end(state, class).await;
