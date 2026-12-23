@@ -17,10 +17,12 @@
 
 use std::{cmp::Ordering, ops::Bound};
 
+use arch_into::ArchInto as _;
 use equivalent::{Comparable, Equivalent};
+use meticulous::OptionExt as _;
 use nervix_models::BranchKeyPosition;
 
-use super::{BranchKeyOrder, OrderedBranchKey, SortBuffer, Sorted};
+use super::{BranchKeyOrder, BranchSortKey, SortBuffer, Sorted};
 use crate::{runtime::BranchKey, runtime_schema::RuntimeValue};
 
 /// Follows the bytes of a key in the place right after it. The bytes of another key that begin
@@ -75,6 +77,13 @@ impl KeyEdge {
     }
 }
 
+impl KeyEdge {
+    /// Whether this place lies after `key`.
+    pub(in crate::runtime) fn follows(&self, key: &BranchSortKey) -> bool {
+        self.compare(key) == Ordering::Greater
+    }
+}
+
 impl Ord for KeyEdge {
     fn cmp(&self, other: &Self) -> Ordering {
         let differ = self
@@ -100,14 +109,14 @@ impl PartialOrd for KeyEdge {
     }
 }
 
-impl Equivalent<OrderedBranchKey> for KeyEdge {
-    fn equivalent(&self, _: &OrderedBranchKey) -> bool {
+impl Equivalent<BranchSortKey> for KeyEdge {
+    fn equivalent(&self, _: &BranchSortKey) -> bool {
         false
     }
 }
 
-impl Comparable<OrderedBranchKey> for KeyEdge {
-    fn compare(&self, key: &OrderedBranchKey) -> Ordering {
+impl Comparable<BranchSortKey> for KeyEdge {
+    fn compare(&self, key: &BranchSortKey) -> Ordering {
         let Sorted { head, rest } = key.sorted();
         let head = head.map(u64::to_be_bytes);
         let key = head.as_flattened().iter().chain(rest);
@@ -119,16 +128,16 @@ impl Comparable<OrderedBranchKey> for KeyEdge {
 }
 
 /// The place right after a key a table was just asked for.
-pub(in crate::runtime) struct AfterKey<'a>(pub(in crate::runtime) &'a OrderedBranchKey);
+pub(in crate::runtime) struct AfterKey<'a>(pub(in crate::runtime) &'a BranchSortKey);
 
-impl Equivalent<OrderedBranchKey> for AfterKey<'_> {
-    fn equivalent(&self, _: &OrderedBranchKey) -> bool {
+impl Equivalent<BranchSortKey> for AfterKey<'_> {
+    fn equivalent(&self, _: &BranchSortKey) -> bool {
         false
     }
 }
 
-impl Comparable<OrderedBranchKey> for AfterKey<'_> {
-    fn compare(&self, key: &OrderedBranchKey) -> Ordering {
+impl Comparable<BranchSortKey> for AfterKey<'_> {
+    fn compare(&self, key: &BranchSortKey) -> Ordering {
         self.0.cmp(key).then(Ordering::Greater)
     }
 }
@@ -163,8 +172,8 @@ impl KeyRange {
     }
 
     /// Whether `key`, which follows the range's start, lies before its end.
-    pub(in crate::runtime) fn reaches(&self, key: &OrderedBranchKey) -> bool {
-        self.end.compare(key) == Ordering::Greater
+    pub(in crate::runtime) fn reaches(&self, key: &BranchSortKey) -> bool {
+        self.end.follows(key)
     }
 }
 
@@ -217,10 +226,20 @@ impl BranchKeyOrder {
     }
 }
 
-impl OrderedBranchKey {
-    /// This key's position, which names its place in the order outside a table.
+impl BranchSortKey {
+    /// The position of the key these bytes were made from, which names its place in the order
+    /// outside a table.
     pub(in crate::runtime) fn position(&self) -> BranchKeyPosition {
         self.sorted().position()
+    }
+
+    /// How many bytes that position has.
+    pub(in crate::runtime) fn position_bytes(&self) -> u64 {
+        let Sorted { head, rest } = self.sorted();
+        let head: u64 = std::mem::size_of_val(head).arch_into();
+        let rest: u64 = rest.len().arch_into();
+        head.checked_add(rest)
+            .assured("the bytes of one key in memory are countable")
     }
 }
 
@@ -238,24 +257,13 @@ impl Sorted<'_> {
 )]
 mod tests {
     use imbl::{GenericOrdMap, shared_ptr::DefaultSharedPtr};
-    use meticulous::OptionExt as _;
     use nervix_arbitrary::{Arbitrary, Domain};
-    use nervix_models::{ParseAsType, SchemaField};
+    use nervix_models::ParseAsType;
 
     use super::{
-        super::tests::{drawn, field, key, key_fields, neighbour, reordered_by, text},
+        super::tests::{drawn, field, key, key_fields, neighbour, placed, reordered_by, text},
         *,
     };
-
-    fn placed(
-        order: &BranchKeyOrder,
-        fields: &[SchemaField],
-        values: Vec<RuntimeValue>,
-    ) -> OrderedBranchKey {
-        order
-            .ordered(key(fields, values))
-            .assured("the key is of the declared schema")
-    }
 
     #[test]
     fn a_range_finds_the_keys_that_begin_with_its_values() {
@@ -264,11 +272,11 @@ mod tests {
             field("user_id", ParseAsType::U32),
         ];
         let order = BranchKeyOrder::of(&fields);
-        let mut table = GenericOrdMap::<OrderedBranchKey, (&str, u32), DefaultSharedPtr>::new();
+        let mut table = GenericOrdMap::<BranchSortKey, (&str, u32), DefaultSharedPtr>::new();
         for tenant in ["", "acme", "acme\0", "acme corp", "beta"] {
             for user in 0..10 {
-                let values = vec![text(tenant), RuntimeValue::U32(user)];
-                table.insert(placed(&order, &fields, values), (tenant, user));
+                let branch = key(&fields, [text(tenant), RuntimeValue::U32(user)]);
+                table.insert(placed(&order, branch), (tenant, user));
             }
         }
         let found =
@@ -370,7 +378,7 @@ mod tests {
                     values.push(neighbour(&mut arbitrary, &value, &field.ty));
                     named.push(value);
                 }
-                let fixed = arbitrary.entropy().up_to(fields.len());
+                let fixed = arbitrary.entropy().pick([0, 1, 2, 3]).min(fields.len());
                 let next = fields.get(fixed).map(|field| {
                     let low = neighbour(&mut arbitrary, &named[fixed], &field.ty);
                     (field, low, named[fixed].clone(), values[fixed].clone())
@@ -409,7 +417,7 @@ mod tests {
                 let range = order
                     .range(&named[..fixed], low.as_ref(), high.as_ref())
                     .assured("the values are of the fields' types");
-                let key = placed(&order, &fields, values);
+                let key = placed(&order, key(&fields, values));
                 let follows = range.start().compare(&key) == Ordering::Less;
                 assert_eq!(follows && range.reaches(&key), inside);
             });
@@ -430,14 +438,11 @@ mod tests {
                     others.push(neighbour(&mut arbitrary, &value, &field.ty));
                     values.push(value);
                 }
-                let (left, right) = (key(&fields, values.clone()), key(&fields, others.clone()));
+                let (left, right) = (key(&fields, values), key(&fields, others));
                 let position = order
                     .position(&left)
                     .assured("the key is of the declared schema");
-                let (left, right) = (
-                    placed(&order, &fields, values),
-                    placed(&order, &fields, others),
-                );
+                let (left, right) = (placed(&order, left), placed(&order, right));
                 assert_eq!(left.position(), position);
                 let expected = left.cmp(&right);
                 // Positions compare as their keys do, and each edge lies beside its own key alone.

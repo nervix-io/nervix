@@ -533,7 +533,7 @@ pub use state_inspection::{
     StateInspectionBranchSelection, StateInspectionCounts, StateInspectionEntity,
     StateInspectionOrigin, StateInspectionPosition, StateInspectionRefusal,
     StateInspectionRejection, StateInspectionStage, StateTableColumn, StateTableColumnScope,
-    UnitPartitionCounts, fixed_state_tables,
+    StateTableRef, UnitPartitionCounts, fixed_state_tables,
 };
 pub use state_inspection_catalog::{StateInspectionFingerprints, StateInspectionKeyCatalog};
 pub use state_inspection_settings::{

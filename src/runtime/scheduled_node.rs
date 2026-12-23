@@ -128,6 +128,8 @@ pub(super) struct ScheduledNodeTask {
     pub(super) commands: mpsc::Sender<ProcessorNodeCommand>,
     /// The unit's reads, answered beside its lifecycle commands and its data work.
     pub(super) reads: mpsc::Sender<ProcessorUnitRead>,
+    /// Whether the unit runs every branch it restores. The channel closes as the task ends.
+    pub(super) restore: watch::Receiver<UnitRestore>,
     /// Whether the key the unit's held rows were admitted under ends with the unit, which its
     /// branches read as they stop.
     pub(super) held_rows: watch::Sender<HeldRowOrdering>,

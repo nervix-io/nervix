@@ -402,6 +402,7 @@ mod snapshot_staging;
 pub(crate) mod state_inspection_exchange;
 mod state_inspection_read;
 pub(crate) mod state_table_filter;
+pub(crate) mod state_table_read;
 mod swap_stops;
 #[cfg(feature = "benchmarks")]
 #[doc(hidden)]
@@ -643,7 +644,9 @@ use planning::{
     ProcessorPlanBindingContext, bind_published_processor_plans,
     materialize_ingestor_route_template, parse_branch_flush_policy, parse_input_collect_policy,
 };
-use processor_branch_restore::{PendingProcessorBranchRestore, ProcessorBranchRestoreAttempt};
+use processor_branch_restore::{
+    PendingProcessorBranchRestore, ProcessorBranchRestoreAttempt, UnitRestore,
+};
 pub(in crate::runtime) use processor_branch_task::{
     HeldRowOrdering, ProcessorRuntimeContext, spawn_processor_node_runtime,
     spawn_processor_node_runtime_with_handoffs,
@@ -668,7 +671,7 @@ pub(crate) use processor_state_inspection::{
 };
 use processor_state_inspection::{
     BranchStateView, HandledEvents, HeldCorrelatorRecord, HeldReordererBatch, HeldRowsView,
-    SelectedStateBranches, answer_branch_state,
+    SelectedStateBranch, SelectedStateBranches, answer_branch_state,
 };
 use processor_template::{
     MaterializedDependencyResolution, ProcessorInputFilterKind, ProcessorTemplateError,

@@ -1070,6 +1070,48 @@ impl WindowOpening {
     }
 }
 
+/// What opening a sealed window takes of the node's memory beside its parsed layout, by the
+/// opener's own charge rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) struct WindowOpeningNeed {
+    /// What the rows of both sections keep of the state-read class.
+    pub(in crate::runtime) kept: u64,
+    /// The most the opening holds of the bulk class at once, since it opens one section after the
+    /// other.
+    pub(in crate::runtime) working: u64,
+}
+
+impl WindowOpeningNeed {
+    /// What opening the sealed window `payload`, whose sections `layout` names, takes on
+    /// `executor`, read in place from the lengths the sections declare.
+    pub(in crate::runtime) fn of(
+        payload: &[u8],
+        executor: &Executor,
+        schemas: &WindowSnapshotSchemas<'_>,
+        layout: &layout::WindowCheckpointLayout,
+    ) -> Result<Self, Report<WindowSnapshotError>> {
+        let WindowOpening { input, arguments } = WindowOpening::of_sections(
+            executor,
+            schemas,
+            &payload[layout.input.clone()],
+            &payload[layout.arguments.clone()],
+        )?;
+        let rows = input
+            .kept()
+            .change_context(WindowSnapshotError::Admission)?;
+        let columns = arguments
+            .kept()
+            .change_context(WindowSnapshotError::Admission)?;
+        let kept = rows
+            .checked_add(columns)
+            .ok_or_else(|| Report::new(WindowSnapshotError::Admission))?;
+        Ok(Self {
+            kept,
+            working: input.working.max(arguments.working),
+        })
+    }
+}
+
 /// The state-read share the restore of the stored window `payload` admits as one charge before it
 /// opens either section: what both sections' openings declare their rows keep, a bound the opened
 /// rows give back the rest of.
@@ -1084,24 +1126,9 @@ pub(in crate::runtime) fn window_restore_share(
     let layout = layout::WindowCheckpointLayout::parse(payload, executor, None)
         .assured("a stored test window's layout parses")
         .assured("a stored test window has a lifetime");
-    let opening = WindowOpening::of_sections(
-        executor,
-        schemas,
-        &payload[layout.input.clone()],
-        &payload[layout.arguments.clone()],
-    )
-    .assured("a stored test window declares its opening");
-    let input = opening
-        .input
-        .kept()
-        .assured("a test window's input rows fit u64");
-    let arguments = opening
-        .arguments
-        .kept()
-        .assured("a test window's argument rows fit u64");
-    input
-        .checked_add(arguments)
-        .assured("a test window's rows fit u64")
+    WindowOpeningNeed::of(payload, executor, schemas, &layout)
+        .assured("a stored test window declares its opening")
+        .kept
 }
 
 /// Retains decoded input and argument admission while an observer holds their Arrow views.

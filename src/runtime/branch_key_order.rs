@@ -21,7 +21,7 @@ use std::cmp::Ordering;
 
 use equivalent::{Comparable, Equivalent};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_models::{FieldName, ParseAsType, SchemaField};
+use nervix_models::{DecimalType, DecimalWidth, FieldName, ParseAsType, SchemaField, i256};
 use nervix_primitives::sync::Arc;
 
 use super::BranchKey;
@@ -31,8 +31,8 @@ mod range;
 
 pub(super) use range::{AfterKey, KeyEdge, KeyRange};
 
-/// How many words of its sort bytes a stored key keeps beside it. A comparison these words decide
-/// reads no other memory, and they decide most of them.
+/// How many words of its sort bytes a key keeps in its slot of a table. A comparison these words
+/// decide reads no other memory. They have room for the text of a UUID, so few keys need more.
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
@@ -41,7 +41,7 @@ pub(super) use range::{AfterKey, KeyEdge, KeyRange};
                   the lookups and the memory of a hashed one"
     )
 )]
-const HEAD_WORDS: usize = 4;
+const HEAD_WORDS: usize = 5;
 
 const HEAD_BYTES: usize = HEAD_WORDS * size_of::<u64>();
 
@@ -135,28 +135,18 @@ impl BranchKeyOrder {
         Some(SortBytes::of(buffer))
     }
 
-    /// `key` as a table keeps it, or nothing when it is not a key of this parametrizer's schema.
+    /// `key` beside what it sorts by, or nothing when it is not a key of this parametrizer's
+    /// schema.
     pub(super) fn ordered(&self, key: BranchKey) -> Option<OrderedBranchKey> {
-        let bytes = self.sort_bytes(&key)?;
-        let rest = match bytes.rest() {
-            [] => None,
-            rest => Some(Arc::new(Box::from(rest))),
-        };
-        Some(OrderedBranchKey {
-            head: bytes.head,
-            rest,
-            key,
-        })
+        let sort_key = self.sort_bytes(&key)?.stored();
+        Some(OrderedBranchKey { sort_key, key })
     }
 }
 
-/// A branch key in its place among its parametrizer's others, as an ordered table keeps it.
+/// A branch key beside what it sorts by among its parametrizer's others.
 #[derive(Clone)]
 pub(super) struct OrderedBranchKey {
-    head: [u64; HEAD_WORDS],
-    /// The sort bytes the head has no room for. The map copies its keys when it publishes a
-    /// change, so they are shared, and the handle is thin because every slot of a table holds one.
-    rest: Option<Arc<Box<[u8]>>>,
+    sort_key: BranchSortKey,
     key: BranchKey,
 }
 
@@ -165,6 +155,30 @@ impl OrderedBranchKey {
         &self.key
     }
 
+    pub(super) fn sort_key(&self) -> &BranchSortKey {
+        &self.sort_key
+    }
+
+    pub(super) fn into_parts(self) -> (BranchSortKey, BranchKey) {
+        (self.sort_key, self.key)
+    }
+}
+
+/// What an ordered table sorts and finds one branch by: the values of its key, as bytes that
+/// compare the way the values do.
+///
+/// The key itself stands in the table's entry. A table copies a path of its tree for every change
+/// it publishes. These bytes are copied without reading any other memory, where a copy of the key
+/// would have to count one more owner of it.
+#[derive(Clone)]
+pub(super) struct BranchSortKey {
+    head: [u64; HEAD_WORDS],
+    /// The sort bytes the head has no room for. They are shared by every copy of this value, and
+    /// the handle is thin because every slot of a table holds one.
+    rest: Option<Arc<Box<[u8]>>>,
+}
+
+impl BranchSortKey {
     fn sorted(&self) -> Sorted<'_> {
         Sorted {
             head: &self.head,
@@ -176,25 +190,25 @@ impl OrderedBranchKey {
     }
 }
 
-impl Ord for OrderedBranchKey {
+impl Ord for BranchSortKey {
     fn cmp(&self, other: &Self) -> Ordering {
         self.sorted().compare(other.sorted())
     }
 }
 
-impl PartialOrd for OrderedBranchKey {
+impl PartialOrd for BranchSortKey {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl PartialEq for OrderedBranchKey {
+impl PartialEq for BranchSortKey {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other) == Ordering::Equal
     }
 }
 
-impl Eq for OrderedBranchKey {}
+impl Eq for BranchSortKey {}
 
 /// The bytes one key sorts by, which find it in a table without a copy of the key.
 pub(super) struct SortBytes {
@@ -232,16 +246,28 @@ impl SortBytes {
             rest: self.rest(),
         }
     }
+
+    /// These bytes as a table stores them.
+    fn stored(&self) -> BranchSortKey {
+        let rest = match self.rest() {
+            [] => None,
+            rest => Some(Arc::new(Box::from(rest))),
+        };
+        BranchSortKey {
+            head: self.head,
+            rest,
+        }
+    }
 }
 
-impl Equivalent<OrderedBranchKey> for SortBytes {
-    fn equivalent(&self, key: &OrderedBranchKey) -> bool {
+impl Equivalent<BranchSortKey> for SortBytes {
+    fn equivalent(&self, key: &BranchSortKey) -> bool {
         self.compare(key) == Ordering::Equal
     }
 }
 
-impl Comparable<OrderedBranchKey> for SortBytes {
-    fn compare(&self, key: &OrderedBranchKey) -> Ordering {
+impl Comparable<BranchSortKey> for SortBytes {
+    fn compare(&self, key: &BranchSortKey) -> Ordering {
         self.sorted().compare(key.sorted())
     }
 }
@@ -384,6 +410,23 @@ impl SortBuffer {
                 };
                 self.push(&sorted.to_be_bytes());
             }
+            // A decimal sorts as its unscaled integer, which one type stores in one width.
+            (RuntimeValue::Decimal(value), ParseAsType::Decimal(ty)) => {
+                if DecimalType::from(value.digits()) != *ty {
+                    return false;
+                }
+                match ty.width() {
+                    DecimalWidth::Bits128 => {
+                        let unscaled = value
+                            .unscaled_i128()
+                            .assured("a decimal stored in 128 bits has an integer that fits them");
+                        self.push(&(unscaled ^ i128::MIN).to_be_bytes());
+                    }
+                    DecimalWidth::Bits256 => {
+                        self.push(&(value.unscaled() ^ i256::MIN).to_be_bytes());
+                    }
+                }
+            }
             (RuntimeValue::String(value), ParseAsType::String) => self.push_text(value.as_bytes()),
             (RuntimeValue::Array(elements), ParseAsType::Array { element, len }) => {
                 return u32::try_from(elements.len()).is_ok_and(|length| length == len.get())
@@ -407,6 +450,7 @@ impl SortBuffer {
                 | ParseAsType::I64
                 | ParseAsType::Duration
                 | ParseAsType::Datetime
+                | ParseAsType::Decimal(_)
                 | ParseAsType::F32
                 | ParseAsType::F64
                 | ParseAsType::String
@@ -477,6 +521,7 @@ impl SortBuffer {
             | RuntimeValue::I32(_)
             | RuntimeValue::I64(_)
             | RuntimeValue::Duration(_)
+            | RuntimeValue::Decimal(_)
             | RuntimeValue::String(_) => {}
         }
     }
@@ -493,7 +538,7 @@ mod tests {
     use chrono::{DateTime, FixedOffset, TimeZone as _, Utc};
     use imbl::{GenericOrdMap, shared_ptr::DefaultSharedPtr};
     use nervix_arbitrary::{Arbitrary, Domain};
-    use nervix_models::DurationValue;
+    use nervix_models::{DecimalValue, DurationValue};
     use ordered_float::OrderedFloat;
 
     use super::{
@@ -546,12 +591,23 @@ mod tests {
         BranchKey::from_fields(names.zip(values)).assured("a test key holds a field")
     }
 
-    /// The only field of a schema that declares `ty`, and `value` in its place among that field's.
-    fn alone(ty: &ParseAsType, value: &RuntimeValue) -> OrderedBranchKey {
+    /// What a table keeps `key` by, which is of the schema `order` was made from.
+    pub(super) fn placed(order: &BranchKeyOrder, key: BranchKey) -> BranchSortKey {
+        let ordered = order
+            .ordered(key)
+            .assured("the key is of the declared schema");
+        ordered.into_parts().0
+    }
+
+    /// What `value` sorts by in a schema whose only field declares `ty`.
+    fn alone(ty: &ParseAsType, value: &RuntimeValue) -> BranchSortKey {
         let fields = [field("only", ty.clone())];
-        BranchKeyOrder::of(&fields)
-            .ordered(key(&fields, [value.clone()]))
-            .assured("the value is of the declared type")
+        placed(&BranchKeyOrder::of(&fields), key(&fields, [value.clone()]))
+    }
+
+    fn decimal(ty: DecimalType, unscaled: i256) -> RuntimeValue {
+        let value = DecimalValue::new(unscaled, ty.digits());
+        RuntimeValue::Decimal(Box::new(value.assured("a test decimal fits its type")))
     }
 
     #[test]
@@ -562,14 +618,12 @@ mod tests {
             field("area", ParseAsType::U64),
         ];
         let order = BranchKeyOrder::of(&fields);
-        let placed = |zone: &str, area: u64| {
-            order
-                .ordered(key(&fields, [text(zone), RuntimeValue::U64(area)]))
-                .assured("the key is of the declared schema")
+        let at = |zone: &str, area: u64| {
+            placed(&order, key(&fields, [text(zone), RuntimeValue::U64(area)]))
         };
-        assert!(placed("a", 10) < placed("b", 1));
-        assert!(placed("a", 9) < placed("a", 10));
-        assert!(placed("a", 10) == placed("a", 10));
+        assert!(at("a", 10) < at("b", 1));
+        assert!(at("a", 9) < at("a", 10));
+        assert!(at("a", 10) == at("a", 10));
     }
 
     #[test]
@@ -579,6 +633,10 @@ mod tests {
                 .single()
                 .assured("a test instant exists")
         };
+        let decimal_type = |precision: u64, scale: u64| {
+            DecimalType::new(precision, scale).assured("a test decimal is within the bounds")
+        };
+        let (price, wide) = (decimal_type(4, 2), decimal_type(76, 3));
         let ascending = [
             (
                 ParseAsType::Bool,
@@ -631,6 +689,25 @@ mod tests {
                 [i64::MIN, -1, 0, 1, i64::MAX]
                     .map(|nanos| RuntimeValue::Duration(DurationValue::from_nanoseconds(nanos)))
                     .to_vec(),
+            ),
+            // -99.99, -0.05, 0.00, 0.01, 19.90 and 99.99, whose text would sort 19.90 before 0.01.
+            (
+                ParseAsType::Decimal(price),
+                [-9_999, -5, 0, 1, 1_990, 9_999]
+                    .map(|unscaled| decimal(price, i256::from_i128(unscaled)))
+                    .to_vec(),
+            ),
+            (
+                ParseAsType::Decimal(wide),
+                [
+                    i256::from_parts(0, -1),
+                    i256::from_i128(-1),
+                    i256::ZERO,
+                    i256::from_i128(i128::MAX),
+                    i256::from_parts(0, 1),
+                ]
+                .map(|unscaled| decimal(wide, unscaled))
+                .to_vec(),
             ),
             (
                 ParseAsType::F32,
@@ -766,10 +843,9 @@ mod tests {
         for (ty, values) in equal {
             let fields = [field("only", ty)];
             let order = BranchKeyOrder::of(&fields);
-            let mut table = GenericOrdMap::<OrderedBranchKey, usize, DefaultSharedPtr>::new();
+            let mut table = GenericOrdMap::<BranchSortKey, usize, DefaultSharedPtr>::new();
             for (index, value) in values.iter().enumerate() {
-                let placed = order.ordered(key(&fields, [value.clone()]));
-                table.insert(placed.assured("the value is of the declared type"), index);
+                table.insert(placed(&order, key(&fields, [value.clone()])), index);
             }
             assert_eq!(table.len(), values.len(), "no key took another's place");
             // The plain writing of a value, a positive zero or an instant in UTC, comes first.
@@ -799,14 +875,10 @@ mod tests {
                 [text(&"x".repeat(tenant * 10)), RuntimeValue::U32(user)],
             )
         };
-        let mut table = GenericOrdMap::<OrderedBranchKey, (usize, u32), DefaultSharedPtr>::new();
+        let mut table = GenericOrdMap::<BranchSortKey, (usize, u32), DefaultSharedPtr>::new();
         for user in (0..100).rev() {
             for tenant in 0..5 {
-                let placed = order.ordered(branch(tenant, user));
-                table.insert(
-                    placed.assured("the key is of the declared schema"),
-                    (tenant, user),
-                );
+                table.insert(placed(&order, branch(tenant, user)), (tenant, user));
             }
         }
         let mut expected = Vec::new();
@@ -866,11 +938,25 @@ mod tests {
             &pair,
             vec![text("a"), RuntimeValue::Array(elements)]
         ));
+        // A decimal of other digits, even where it holds the same number.
+        let declared = DecimalType::new(10, 2).assured("a test decimal is within the bounds");
+        let priced = [field("price", ParseAsType::Decimal(declared))];
+        let order = BranchKeyOrder::of(&priced);
+        let takes_place = |precision: u64, scale: u64| {
+            let ty = DecimalType::new(precision, scale).assured("a test decimal is within bounds");
+            let price = decimal(ty, i256::ZERO);
+            order.sort_bytes(&key(&priced, [price])).is_some()
+        };
+        assert!(takes_place(10, 2));
+        assert!(!takes_place(11, 2));
+        assert!(!takes_place(10, 3));
     }
 
     /// A type a key field can have, its lists nested at most `depth` deep.
     fn key_type(arbitrary: &mut Arbitrary<'_>, depth: u8) -> ParseAsType {
+        let decimal = arbitrary.decimal_type();
         let scalar = arbitrary.entropy().pick([
+            ParseAsType::Decimal(decimal),
             ParseAsType::String,
             ParseAsType::Datetime,
             ParseAsType::F32,
@@ -969,6 +1055,9 @@ mod tests {
                 RuntimeValue::F32(OrderedFloat(value))
             }
             ParseAsType::F64 => RuntimeValue::F64(OrderedFloat(key_float(arbitrary))),
+            ParseAsType::Decimal(ty) => {
+                RuntimeValue::Decimal(Box::new(arbitrary.decimal_value(*ty)))
+            }
             ParseAsType::String => RuntimeValue::String(key_text(arbitrary)),
             ParseAsType::Vec { element } => {
                 let len = arbitrary.entropy().pick([0, 1, 2]);
@@ -1061,12 +1150,8 @@ mod tests {
                     right.push(other);
                 }
                 let (left, right) = (key(&fields, left), key(&fields, right));
-                let placed = |key: &BranchKey| {
-                    order
-                        .ordered(key.clone())
-                        .assured("the key is of the declared schema")
-                };
-                let found = placed(&left).cmp(&placed(&right));
+                let (before, after) = (placed(&order, left.clone()), placed(&order, right.clone()));
+                let found = before.cmp(&after);
                 if expected == Ordering::Equal {
                     assert_eq!(
                         found == Ordering::Equal,
@@ -1076,13 +1161,13 @@ mod tests {
                 } else {
                     assert_eq!(found, expected, "{left:?} against {right:?}");
                 }
-                assert_eq!(placed(&right).cmp(&placed(&left)), found.reverse());
+                assert_eq!(after.cmp(&before), found.reverse());
                 // A lookup compares its bytes as the stored key would compare.
                 let probe = order
                     .sort_bytes(&left)
                     .assured("the key is of the declared schema");
-                assert_eq!(probe.compare(&placed(&right)), found);
-                assert_eq!(probe.equivalent(&placed(&right)), found == Ordering::Equal);
+                assert_eq!(probe.compare(&after), found);
+                assert_eq!(probe.equivalent(&after), found == Ordering::Equal);
             });
     }
 

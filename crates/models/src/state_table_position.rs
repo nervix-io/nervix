@@ -129,9 +129,13 @@ pub struct HeldRowPosition {
     pub arrival: u64,
 }
 
-/// A key a deduplicator remembers, by when it was first seen and its number among the keys the
-/// branch first saw at that same instant. Keys seen at one instant expire together, so the number
-/// stays with the key for as long as the branch remembers it.
+/// A key a deduplicator remembers, by the latest time at which it or any key before it was first
+/// seen, and by its number among the keys that stand at that time.
+///
+/// The branch forgets its keys from the front, so a key is remembered at least as long as those
+/// before it, also when the domain was started again at an earlier time in between. Keys that stand
+/// at one time are forgotten together, so the number stays with the key for as long as the branch
+/// remembers it.
 #[derive(
     Debug,
     Clone,

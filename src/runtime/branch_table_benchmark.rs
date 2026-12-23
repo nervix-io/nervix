@@ -8,7 +8,7 @@
 
 use std::num::NonZeroUsize;
 
-use nervix_interconnect::{BranchPartitionSubject, BranchTableEntryWire};
+use nervix_interconnect::{BranchPartitionSubject, BranchTableEntryWire, BranchTablePublication};
 use nervix_models::{FieldName, ParseAsType, PartitionEpochNumber, SchemaField};
 
 use super::{
@@ -117,10 +117,15 @@ pub struct RecordKeys(Vec<Vec<(FieldName, RuntimeValue)>>);
 /// Keys that reach the partition's owner to be placed.
 pub struct NewKeys(Vec<BranchKey>);
 
-/// A partition this node owns, filled with `branches` keys, and the view its followers read.
+/// What the partition's owner decided, as every other node that follows the partition hears it.
+pub struct Decisions(Vec<BranchTablePublication>);
+
+/// A partition this node owns, filled with `branches` keys, the view its followers read, and the
+/// view another node keeps of it.
 pub struct BranchTableBenchmark {
     keys: BranchTableKeys,
     service: Arc<ParametrizerPartitionService>,
+    follower: Arc<ParametrizerPartitionService>,
     accepted: i64,
 }
 
@@ -159,6 +164,14 @@ impl BranchTableBenchmark {
     /// Fills a partition that admits any number of branches with the first `branches` keys.
     pub fn new(keys: BranchTableKeys, branches: u64) -> Self {
         let owner = Self::owner(keys, usize::MAX);
+        let follower = ParametrizerPartitionService::new(
+            owner.subject.clone(),
+            None,
+            Self::node(),
+            RelayPartitioning::Whole,
+            keys.order(),
+            1,
+        );
         let service = ParametrizerPartitionService::new(
             owner.subject.clone(),
             Some(owner),
@@ -170,6 +183,7 @@ impl BranchTableBenchmark {
         let mut benchmark = Self {
             keys,
             service,
+            follower,
             accepted: 0,
         };
         let present = NewKeys(
@@ -177,8 +191,36 @@ impl BranchTableBenchmark {
                 .map(|number| keys.key(number))
                 .collect(),
         );
-        benchmark.place(present);
+        drop(benchmark.place(present));
+        {
+            let guard = benchmark
+                .service
+                .owner
+                .try_lock()
+                .assured("only the measuring thread uses the partition");
+            let owner = guard.as_ref().assured("the fixture owns its partition");
+            benchmark
+                .follower
+                .view
+                .store(StdArc::new(Self::fetched(keys, owner)));
+        }
         benchmark
+    }
+
+    /// The view of a node that fetched the complete table of `owner`.
+    fn fetched(keys: BranchTableKeys, owner: &ParametrizerPartition) -> BranchTableView {
+        let entries = owner
+            .table
+            .branches
+            .values()
+            .map(|branch| BranchTableEntryWire {
+                key: BranchKey::to_remote_key(&Some(branch.key.clone())),
+                incarnation: branch.entry.incarnation,
+                draining: branch.entry.draining,
+            })
+            .collect();
+        BranchTableView::replace_from_wire(keys.order(), Self::node(), owner.table.version, entries)
+            .assured("the fixture's table holds valid keys")
     }
 
     pub fn record_keys(&self, numbers: impl IntoIterator<Item = u64>) -> RecordKeys {
@@ -236,14 +278,15 @@ impl BranchTableBenchmark {
             NonZeroUsize::new(owner.registry.len()).assured("a measured partition holds branches");
     }
 
-    /// Places each key with the owner and publishes the decision to this node's view.
-    pub fn place(&mut self, keys: NewKeys) {
+    /// Places each key with the owner and shows the decision to this node's followers.
+    pub fn place(&mut self, keys: NewKeys) -> Decisions {
         let mut guard = self
             .service
             .owner
             .try_lock()
             .assured("only the measuring thread uses the partition");
         let owner = guard.as_mut().assured("the fixture owns its partition");
+        let mut decisions = Vec::with_capacity(keys.0.len());
         for key in keys.0 {
             self.accepted += 1;
             let key = owner
@@ -251,17 +294,16 @@ impl BranchTableBenchmark {
                 .ordered(key)
                 .assured("the fixture's schema declares its keys");
             let placed = owner.place(key, Timestamp::from_unix_nanos(self.accepted));
-            if let Some(publication) = &placed.publication {
-                assert!(
-                    self.service.publish(publication),
-                    "the owner's decision applies to the table it publishes"
-                );
+            if let Some(publication) = placed.publication {
+                self.service.publish_own(owner, &publication);
+                decisions.push(publication);
             }
         }
+        Decisions(decisions)
     }
 
-    /// Expires every branch but the `kept` most recently active ones, as one publication.
-    pub fn expire_all_but(&mut self, kept: i64) {
+    /// Expires every branch but the `kept` most recently active ones, as one decision.
+    pub fn expire_all_but(&mut self, kept: i64) -> Decisions {
         let mut guard = self
             .service
             .owner
@@ -271,17 +313,29 @@ impl BranchTableBenchmark {
         let lifetime = i64::try_from(owner.ttl.as_nanos()).assured("the fixture's TTL is one hour");
         // A branch is idle once its last activity lies a whole lifetime back.
         let now = Timestamp::from_unix_nanos(self.accepted - kept + lifetime);
+        let mut decisions = Vec::new();
         if let Some(publication) = owner.expire(now) {
+            self.service.publish_own(owner, &publication);
+            decisions.push(publication);
+        }
+        Decisions(decisions)
+    }
+
+    /// Applies the owner's decisions on the other node that follows the partition.
+    pub fn follow(&self, decisions: Decisions) {
+        for publication in decisions.0 {
             assert!(
-                self.service.publish(&publication),
-                "the owner's decision applies to the table it publishes"
+                self.follower.publish(&publication),
+                "the owner's decision continues the table its follower holds"
             );
         }
     }
 
-    /// How many branches the published view holds.
+    /// How many branches the view on the owner's node holds, once the other node holds as many.
     pub fn branches(&self) -> u64 {
-        self.service.view.load().branches.len().arch_into()
+        let own = self.service.view.load().branches.len();
+        assert_eq!(self.follower.view.load().branches.len(), own);
+        own.arch_into()
     }
 
     /// What `measure` finds retained by an owner's registry and table filled with the first
@@ -302,17 +356,8 @@ impl BranchTableBenchmark {
             drop(owner.place(key, Timestamp::from_unix_nanos(at)));
         }
         let owned = measure() - before;
-        drop(owner);
         let before = measure();
-        let entries = Self::arrivals(branches)
-            .map(|number| BranchTableEntryWire {
-                key: BranchKey::to_remote_key(&Some(keys.key(number))),
-                incarnation: number,
-                draining: false,
-            })
-            .collect();
-        let view = BranchTableView::replace_from_wire(keys.order(), Self::node(), 1, entries)
-            .assured("the fixture's table holds valid keys");
+        let view = Self::fetched(keys, &owner);
         let followed = measure() - before;
         drop(view);
         RetainedBranchTable { owned, followed }

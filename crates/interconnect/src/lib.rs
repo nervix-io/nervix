@@ -2099,5 +2099,11 @@ pub use state_inspection::{
     StatePageBody,
 };
 
+mod state_table_read;
+pub use state_table_read::{
+    ReadStateTablePage, StateTableCopies, StateTableDescriptorRoom, StateTablePageDescriptor,
+    StateTablePageReply, StateTableRunTransfer,
+};
+
 mod wasm_state_inspection;
 pub use wasm_state_inspection::{ReadWasmStatePage, WasmStatePageFrame};

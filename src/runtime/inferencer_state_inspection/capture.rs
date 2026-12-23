@@ -327,7 +327,7 @@ impl CapturedBranch {
 
 impl RetainedBranch {
     /// `state`'s identity at `generation`, with that publication retained.
-    fn retain(
+    pub(super) fn retain(
         state: &ReplicatedInferencerState,
         generation: StdArc<Generation<Option<InferencerGeneration>>>,
         replicas: &BTreeSet<ClusterNodeName>,

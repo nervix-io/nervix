@@ -295,6 +295,14 @@ impl MaterializedRelayReads {
         }
     }
 
+    /// Where one unit publishes its installed states, when this node knows the unit.
+    pub(in crate::runtime) fn of_unit(
+        &self,
+        unit: Unit,
+    ) -> Option<&state_replication::routing::MaterializedRelayPublication> {
+        self.by_unit.get(&unit)
+    }
+
     /// The installed states of one unit, which hold the records of the keys that unit owns.
     pub(in crate::runtime) fn unit_states(&self, unit: Unit) -> Vec<MaterializedRelayStateRead> {
         match self.by_unit.get(&unit) {

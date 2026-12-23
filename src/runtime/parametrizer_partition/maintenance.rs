@@ -49,7 +49,7 @@ impl Runtime {
             ));
             return false;
         }
-        service.publish(&publication);
+        service.publish_own(owner, &publication);
         if let Err(error) = nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
             "each persisted partition removal reaches its scheduled followers or triggers a \
@@ -289,21 +289,21 @@ impl Runtime {
                 }
                 // The table is persistent: clone one immutable view for this pass while the
                 // owner clears successful forgets in its current table.
-                for (key, entry) in owner.table.clone().branches.iter() {
-                    let Some(holder) = entry.pending_forget else {
+                for (sort_key, branch) in owner.table.clone().branches.iter() {
+                    let Some(holder) = branch.entry.pending_forget else {
                         continue;
                     };
                     if nervix_primitives::expect_lint!(
                         nervix::lifecycle_call,
                         "a moved key is forgotten only after its claimant has the branch \
                          lifetime; a failed attempt retries on the next maintenance tick",
-                        runtime.forget_claimed_partition_key(owner, key.key(), holder),
+                        runtime.forget_claimed_partition_key(owner, &branch.key, holder),
                     )
                     .await
                     .is_ok()
-                        && let Some(entry) = owner.table.branches.get_mut(key)
+                        && let Some(branch) = owner.table.branches.get_mut(sort_key)
                     {
-                        entry.pending_forget = None;
+                        branch.entry.pending_forget = None;
                     }
                 }
                 runtime.reconcile_claim_catalog(&service, owner).await;

@@ -219,7 +219,7 @@ impl Headers {
             appended: Vec::new(),
             key_fields: Vec::new(),
         };
-        assert_buffers(std::slice::from_ref(&section), capacity.buffers()?);
+        assert_buffers(section.columns(), capacity.buffers()?);
         Ok(section)
     }
 }
@@ -337,7 +337,7 @@ impl State {
             appended: Vec::new(),
             key_fields: Vec::new(),
         };
-        assert_buffers(std::slice::from_ref(&section), capacity.buffers()?);
+        assert_buffers(section.columns(), capacity.buffers()?);
         Ok(section)
     }
 }

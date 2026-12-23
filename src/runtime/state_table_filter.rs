@@ -18,14 +18,14 @@
 use arrow_array::{Array, ArrayRef, UInt32Array};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{Executor, MemoryClass};
+use nervix_execution::{Executor, MemoryClass, Reservation};
 use nervix_models::{Expression, ORDERING_KEY_SCOPE, SchemaField, Timestamp};
 use nervix_primitives::sync::StdArc;
 use nervix_vm::{
     CompileBinding, CompileError, CompileErrorCode, CompiledPredicate, ExecutionContext,
-    PredicateCompileOptions, SchemaSensitivity, SemanticScopePolicy, TypedArray, TypedBatch,
-    UdfSignatures, Volatility, compile_predicate_with_options_for_bindings, expr_semantics,
-    lower_expression, program::Expr,
+    PredicateCompileOptions, RowSelection, SchemaSensitivity, SemanticScopePolicy, TypedArray,
+    TypedBatch, UdfSignatures, Volatility, compile_predicate_with_options_for_bindings,
+    expr_semantics, lower_expression, program::Expr,
 };
 
 use super::{
@@ -335,11 +335,29 @@ impl CompiledStateTableFilter {
         if row_count == 0 {
             return Ok(Vec::new());
         }
+        let chunk = self.chunk(partition, chunk, row_count)?;
+        let charge = executor
+            .reserve(MemoryClass::Bulk, chunk.bytes())
+            .await
+            .change_context(StateTableFilterError::Admission)?;
+        let selected = chunk.evaluate(executor, charge, now).await?;
+        nervix_execution::yield_unit().await;
+        Ok(selected.iter().collect())
+    }
+
+    /// The projected columns of `row_count` rows of one unit, ready for the condition. Nothing is
+    /// charged or evaluated yet.
+    pub(in crate::runtime) fn chunk(
+        &self,
+        partition: u32,
+        columns: ChunkColumns,
+        row_count: usize,
+    ) -> error_stack::Result<FilterChunk<'_>, StateTableFilterError> {
         let ChunkColumns {
             branch,
             state,
             ordering_key,
-        } = chunk;
+        } = columns;
         let mut columns = Vec::with_capacity(
             usize::from(self.reads_partition) + branch.len() + state.len() + ordering_key.len(),
         );
@@ -351,34 +369,58 @@ impl CompiledStateTableFilter {
         columns.extend(branch);
         columns.extend(state);
         columns.extend(ordering_key);
-
         let batch = TypedBatch::try_new_with_row_count(
             self.predicate.input_schema().clone(),
             columns,
             row_count,
         )
         .change_context(StateTableFilterError::Projection)?;
+        Ok(FilterChunk {
+            predicate: &self.predicate,
+            batch,
+        })
+    }
+}
 
-        let charge = batch.payload_bytes().unwrap_or(0).max(1);
-        let reservation = executor
-            .reserve(MemoryClass::Bulk, charge)
-            .await
-            .change_context(StateTableFilterError::Admission)?;
+/// Some rows of a state table, projected to the columns a condition reads.
+pub(in crate::runtime) struct FilterChunk<'a> {
+    predicate: &'a CompiledPredicate,
+    batch: TypedBatch,
+}
 
+impl FilterChunk<'_> {
+    /// The bulk memory the condition is evaluated within.
+    pub(in crate::runtime) fn bytes(&self) -> u64 {
+        self.batch.payload_bytes().unwrap_or(0).max(1)
+    }
+
+    /// Evaluates the condition while `charge` holds the chunk's bytes, and tells the rows it holds
+    /// for by their index in the chunk. A row it is null for, or fails on, is none of them.
+    pub(in crate::runtime) async fn evaluate(
+        self,
+        executor: &Executor,
+        charge: Reservation,
+        now: Timestamp,
+    ) -> error_stack::Result<RowSelection, StateTableFilterError> {
         let context = ExecutionContext::new(now);
-        let result = execute_vm_predicate_in_context(executor, &self.predicate, &batch, &context)
-            .await
-            .change_context(StateTableFilterError::Execution)?;
-
-        drop(batch);
-        drop(reservation);
-        nervix_execution::yield_unit().await;
-
-        let selected = match result.selected_rows() {
-            nervix_vm::RowSelection::All(count) => (0..*count).collect(),
-            nervix_vm::RowSelection::Selected(indices) => indices.clone(),
-        };
-        Ok(selected)
+        let result =
+            execute_vm_predicate_in_context(executor, self.predicate, &self.batch, &context)
+                .await
+                .change_context(StateTableFilterError::Execution)?;
+        drop(self);
+        drop(charge);
+        if result.errors().is_error_free() {
+            return Ok(result.selected_rows().clone());
+        }
+        // The VM keeps a row its predicate failed on among the rows it selects, and numbers the
+        // failures by the order of that selection.
+        let mut matched = Vec::with_capacity(result.selected_rows().len());
+        for (selected, row) in result.selected_rows().iter().enumerate() {
+            if result.errors().row(selected).is_empty() {
+                matched.push(row);
+            }
+        }
+        Ok(RowSelection::Selected(matched))
     }
 }
 

@@ -1406,6 +1406,7 @@ async fn processor_handoff_drains_ready_batches_from_every_input() {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (commands, command_rx) = mpsc::channel(1);
     let (_reads, read_rx) = mpsc::channel(PROCESSOR_UNIT_READ_CAPACITY);
+    let (restore, _restored) = watch::channel(UnitRestore::Pending);
     let (response, handoffs) = nervix_primitives::sync::oneshot::channel();
     commands
         .send(ProcessorNodeCommand::Handoff { response })
@@ -1420,6 +1421,7 @@ async fn processor_handoff_drains_ready_batches_from_every_input() {
             commands: command_rx,
             reads: read_rx,
             claim_reports: None,
+            restore,
         },
         Vec::new(),
         Duration::from_secs(60),

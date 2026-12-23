@@ -176,12 +176,15 @@ pub(super) fn structure_row_charge(
     })
 }
 
+/// The state charge of `snapshot`, counted as its branch counts it, or nothing when the page goes
+/// without the memory counting takes.
 pub(super) fn snapshot_charge(
     snapshot: &WindowProcessorStateSnapshot,
     plan: &WindowAccumulatorPlan,
+    charging: Charging,
     memory: &mut Reservation,
     cancellation: &Cancellation,
-) -> ReadResult<u64> {
+) -> ReadResult<Option<u64>> {
     use std::collections::hash_map::Entry;
     let mut arguments = ahash::HashMap::default();
     let mut charge = WindowStateCharge::new(plan);
@@ -189,18 +192,22 @@ pub(super) fn snapshot_charge(
         cancellation
             .check()
             .change_context(ProcessorStatePageError::Admission)?;
-        reserve_bytes(memory, 160)?;
+        if !charging.grow(memory, 160)? {
+            return Ok(None);
+        }
         let key = Arc::as_ptr(entry.arguments.batch());
         let columns = match arguments.entry(key) {
             Entry::Occupied(entry) => Arc::clone(entry.get()),
             Entry::Vacant(slot) => {
-                reserve_bytes(memory, page_memory::slots::<WindowArgumentColumns>(1)?)?;
                 let columns = u64::try_from(entry.arguments.batch().batch().num_columns())
                     .assured("an argument column count fits u64");
-                let bytes = columns
+                let decoding = columns
                     .checked_mul(256)
                     .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
-                reserve_bytes(memory, bytes)?;
+                let slot_bytes = page_memory::slots::<WindowArgumentColumns>(1)?;
+                if !charging.grow(memory, add_bytes(slot_bytes, decoding)?)? {
+                    return Ok(None);
+                }
                 let decoded =
                     WindowArgumentColumns::from_snapshot_batch(plan, entry.arguments.batch())
                         .change_context(ProcessorStatePageError::Columns)?;
@@ -214,6 +221,7 @@ pub(super) fn snapshot_charge(
     let bytes = charge
         .finish()
         .change_context(ProcessorStatePageError::Columns)?;
-    u64::try_from(bytes)
-        .map_err(|error| Report::new(error).change_context(ProcessorStatePageError::Admission))
+    let bytes = u64::try_from(bytes)
+        .map_err(|error| Report::new(error).change_context(ProcessorStatePageError::Admission))?;
+    Ok(Some(bytes))
 }

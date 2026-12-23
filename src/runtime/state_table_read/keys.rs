@@ -1,0 +1,557 @@
+//! The branches one page of a state table comes to.
+//!
+//! Layer: data plane.
+//! - **Owns.** Which branches a unit answers for, their order, and where among them a page begins
+//!   and ends.
+//! - **Depends on.** The published branch tables of a parametrizer's partitions, its committed
+//!   partition epoch, and what units publish about the keys they hold outside their partition.
+//! - **Must not know.** What state a branch has, which rows a condition selects, or what other
+//!   units answered.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(data_plane, reason = "owns the boundary declared above")
+)]
+
+use std::ops::Bound;
+
+use error_stack::{Report, ResultExt as _};
+use meticulous::OptionExt as _;
+use nervix_interconnect::StateTableCopies;
+use nervix_models::{
+    BranchKeyPosition, DomainName, DomainNodeRef, DomainNodeUnitRef, NodeRef, ParametrizerName,
+    PartitionEpochNumber, ResolvedParametrization, StateTableBranchPosition, StateTableBranchRows,
+    StateTableRowPosition, Unit,
+};
+use nervix_primitives::sync::{Arc, StdArc};
+
+use super::{ReadResult, StateTableRead};
+use crate::{
+    runtime::{
+        BranchKey, RelayPartitioning, Runtime,
+        branch_key_order::{BranchKeyOrder, BranchSortKey, KeyEdge, KeyRange},
+        parametrizer_partition::{BranchTableView, BranchWalk, WalkedBranch},
+        partition_holdings::UnitHoldings,
+        processor_state_inspection::ProcessorStatePageError,
+    },
+    runtime_schema::RuntimeValue,
+};
+
+/// The part of a table's keys that a read is about: those whose first fields have the values
+/// `fixed`, in the order the key's schema declares them, and whose next field lies between `lower`
+/// and `upper`.
+#[derive(Clone)]
+pub(crate) struct StateTableSeek {
+    pub(crate) fixed: Vec<RuntimeValue>,
+    pub(crate) lower: Bound<RuntimeValue>,
+    pub(crate) upper: Bound<RuntimeValue>,
+}
+
+/// One branch a page comes to.
+#[derive(Clone)]
+pub(in crate::runtime) enum PageKey {
+    /// All of unparametrized state.
+    Unparametrized,
+    Branch(WalkedBranch),
+}
+
+impl PageKey {
+    pub(in crate::runtime) fn key(&self) -> Option<&BranchKey> {
+        match self {
+            Self::Unparametrized => None,
+            Self::Branch(branch) => Some(&branch.key),
+        }
+    }
+
+    /// The key a unit's state names the branch by.
+    pub(in crate::runtime) fn state_key(&self) -> Option<BranchKey> {
+        self.key().cloned()
+    }
+
+    pub(super) fn position(&self) -> Option<BranchKeyPosition> {
+        match self {
+            Self::Unparametrized => None,
+            Self::Branch(branch) => Some(branch.sort_key.position()),
+        }
+    }
+
+    /// How long the branch's position is, which is also about what the values of its key take.
+    pub(super) fn position_bytes(&self) -> u64 {
+        match self {
+            Self::Unparametrized => 0,
+            Self::Branch(branch) => branch.sort_key.position_bytes(),
+        }
+    }
+
+    /// What naming the branch in a page descriptor takes beside the record of its run.
+    pub(super) fn descriptor_bytes(&self) -> ReadResult<u64> {
+        let footprint = BranchKey::remote_footprint(&self.state_key())
+            .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
+        Ok(footprint.archived)
+    }
+}
+
+/// One row of one branch by their positions.
+pub(super) struct BranchRow {
+    pub(super) branch: Option<BranchKeyPosition>,
+    pub(super) row: StateTableRowPosition,
+}
+
+/// What a page comes to next.
+pub(super) enum NextBranch {
+    /// A branch whose copy in this unit the page reads.
+    Listed(PageKey),
+    /// A branch that another unit, or another page, answers for.
+    Elsewhere(PageKey),
+}
+
+/// The branches of one unit that a page examines, in key order.
+pub(in crate::runtime) struct UnitBranches {
+    keys: UnitKeys,
+    copies: ListedCopies,
+}
+
+enum UnitKeys {
+    /// The one branch of unparametrized state, until the page has come to it.
+    Unparametrized {
+        pending: bool,
+    },
+    Tables(BranchWalk),
+    Stored(StoredKeys),
+}
+
+/// The keys of the rows a unit has stored, for state whose domain runs no branch.
+struct StoredKeys {
+    keys: Arc<StoredBranches>,
+    next: usize,
+    range: KeyRange,
+}
+
+/// The branches of a stored copy of one unit's state in key order. A stopped domain publishes no
+/// branch table, so its state is read in the order of the keys that were stored with it.
+pub(in crate::runtime) struct StoredBranches {
+    branches: Vec<StoredBranch>,
+}
+
+/// One stored branch, by the place its row has in the stored copy.
+struct StoredBranch {
+    branch: WalkedBranch,
+    row: usize,
+}
+
+impl StoredBranches {
+    /// Orders the branches of `rows`, the keys of a stored copy in its own order. Each row belongs
+    /// to a branch whose key has the schema of `order`.
+    pub(in crate::runtime) fn of<'a>(
+        order: &BranchKeyOrder,
+        rows: impl ExactSizeIterator<Item = Option<&'a BranchKey>>,
+    ) -> ReadResult<Self> {
+        let mut branches = Vec::with_capacity(rows.len());
+        for (row, key) in rows.enumerate() {
+            let ordered = key
+                .and_then(|key| order.ordered(key.clone()))
+                .ok_or_else(|| Report::new(ProcessorStatePageError::Branch))?;
+            let (sort_key, key) = ordered.into_parts();
+            branches.push(StoredBranch {
+                branch: WalkedBranch { sort_key, key },
+                row,
+            });
+        }
+        branches.sort_unstable_by(|left, right| left.branch.sort_key.cmp(&right.branch.sort_key));
+        Ok(Self { branches })
+    }
+
+    /// The one row of unparametrized state, which no key names.
+    pub(in crate::runtime) fn unparametrized() -> Self {
+        Self {
+            branches: Vec::new(),
+        }
+    }
+
+    /// What ordering `rows` branches allocates.
+    pub(in crate::runtime) fn bytes(rows: usize) -> ReadResult<u64> {
+        crate::runtime::processor_state_inspection::memory::slots::<StoredBranch>(rows)
+    }
+
+    /// The place of `key`'s row in the stored copy.
+    pub(in crate::runtime) fn row(&self, key: &BranchSortKey) -> Option<usize> {
+        let found = self
+            .branches
+            .binary_search_by(|stored| stored.branch.sort_key.cmp(key))
+            .ok()?;
+        Some(self.branches[found].row)
+    }
+
+    /// The first branch that follows `edge`.
+    fn first_after(&self, edge: &KeyEdge) -> usize {
+        self.branches
+            .partition_point(|stored| edge.follows(&stored.branch.sort_key))
+    }
+}
+
+/// Which copies of its keys a unit lists in a page.
+enum ListedCopies {
+    All,
+    /// The keys the current partition count places in `unit`.
+    PlacedIn {
+        partitioning: RelayPartitioning,
+        unit: Unit,
+    },
+    /// The keys the unit has held since before the epoch, and no input of it has claimed.
+    AwaitingClaim(StdArc<UnitHoldings>),
+    /// The keys input of the epoch has claimed in the unit.
+    Claimed(StdArc<UnitHoldings>),
+}
+
+impl ListedCopies {
+    fn lists(&self, key: &BranchKey) -> bool {
+        match self {
+            Self::All => true,
+            Self::PlacedIn { partitioning, unit } => partitioning
+                .unit_of(&Some(key.clone()))
+                .is_ok_and(|placed| placed == *unit),
+            Self::AwaitingClaim(holdings) => holdings.misplaced.contains_key(&key.fingerprint()),
+            Self::Claimed(holdings) => !holdings.misplaced.contains_key(&key.fingerprint()),
+        }
+    }
+}
+
+impl UnitBranches {
+    pub(super) fn next(&mut self) -> Option<NextBranch> {
+        let branch = match &mut self.keys {
+            UnitKeys::Unparametrized { pending } => {
+                if !std::mem::take(pending) {
+                    return None;
+                }
+                return Some(NextBranch::Listed(PageKey::Unparametrized));
+            }
+            UnitKeys::Tables(walk) => walk.next()?,
+            UnitKeys::Stored(stored) => stored.next()?,
+        };
+        let listed = self.copies.lists(&branch.key);
+        let key = PageKey::Branch(branch);
+        if listed {
+            Some(NextBranch::Listed(key))
+        } else {
+            Some(NextBranch::Elsewhere(key))
+        }
+    }
+}
+
+impl Iterator for StoredKeys {
+    type Item = WalkedBranch;
+
+    fn next(&mut self) -> Option<WalkedBranch> {
+        let stored = self.keys.branches.get(self.next)?;
+        if !self.range.reaches(&stored.branch.sort_key) {
+            return None;
+        }
+        self.next = self
+            .next
+            .checked_add(1)
+            .assured("a stored copy has fewer rows than its address space has bytes");
+        Some(stored.branch.clone())
+    }
+}
+
+/// How the branches of one graph node are ordered and divided, as this node has applied it.
+pub(in crate::runtime) struct TableBranches {
+    divided: Option<DividedBranches>,
+}
+
+impl Runtime {
+    /// How the branches of `node` are ordered and divided, when this node has applied the partition
+    /// `epoch` a read names.
+    pub(super) fn table_branches(
+        &self,
+        domain: &DomainName,
+        node: &NodeRef,
+        epoch: PartitionEpochNumber,
+    ) -> ReadResult<TableBranches> {
+        let execution = self
+            .inner
+            .executions
+            .get(domain)
+            .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?;
+        let revision = &execution.revision;
+        let applied = revision
+            .nodes
+            .get(node)
+            .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?;
+        let Some(parametrization) = &applied.resolved_parametrization else {
+            return Ok(TableBranches { divided: None });
+        };
+        let (parametrizer, schema, partitions) = match parametrization {
+            ResolvedParametrization::Unparametrized => return Ok(TableBranches { divided: None }),
+            ResolvedParametrization::AwaitingTopology { .. } => {
+                return Err(Report::new(ProcessorStatePageError::Unapplied));
+            }
+            ResolvedParametrization::Parametrized {
+                parametrizer,
+                schema,
+                partitions,
+            } => (parametrizer, schema, partitions),
+        };
+        let mut divided = DividedBranches {
+            parametrizer: parametrizer.clone(),
+            order: BranchKeyOrder::of(&schema.fields),
+            epoch: PartitionEpochNumber::FIRST,
+            current: RelayPartitioning::of_partitions(*partitions),
+            previous: None,
+        };
+        // The resolved node can lag the committed epoch while a domain stops or starts again. The
+        // epoch carries the partition count that divides the keys.
+        if let Some(committed) = revision.partition_epochs.get(parametrizer) {
+            divided.epoch = committed.number;
+            divided.current = RelayPartitioning::of_partitions(committed.partitions);
+            if let Some(transition) = &committed.transition {
+                divided.previous = Some(RelayPartitioning::of_partitions(transition.previous));
+            }
+        }
+        if divided.epoch != epoch {
+            return Err(Report::new(ProcessorStatePageError::Unapplied));
+        }
+        Ok(TableBranches {
+            divided: Some(divided),
+        })
+    }
+}
+
+/// The branches of a parametrized graph node.
+struct DividedBranches {
+    parametrizer: ParametrizerName,
+    order: BranchKeyOrder,
+    epoch: PartitionEpochNumber,
+    current: RelayPartitioning,
+    /// The partitioning keys still move from.
+    previous: Option<RelayPartitioning>,
+}
+
+impl TableBranches {
+    /// The order of the branches' keys, or nothing for unparametrized state.
+    pub(in crate::runtime) fn order(&self) -> Option<&BranchKeyOrder> {
+        Some(&self.divided.as_ref()?.order)
+    }
+}
+
+/// Where a page begins and ends among the branches of its unit.
+pub(in crate::runtime) struct PageBranches {
+    pub(super) branches: UnitBranches,
+    /// The row of its first branch the page continues after.
+    pub(super) after: Option<BranchRow>,
+}
+
+/// The branches a page reads, before it is known what lists them.
+struct PageScope {
+    range: KeyRange,
+    after: Option<BranchRow>,
+}
+
+impl DividedBranches {
+    /// The part of the key order the page reads.
+    fn scope(&self, read: &StateTableRead<'_>) -> ReadResult<PageScope> {
+        let StateTableSeek {
+            fixed,
+            lower,
+            upper,
+        } = &read.seek;
+        // The reader planned the seek by the key schema of the state it names. A node that does
+        // not take the values has another schema installed.
+        let mut range = self
+            .order
+            .range(fixed, lower.as_ref(), upper.as_ref())
+            .ok_or_else(|| Report::new(ProcessorStatePageError::Unapplied))?;
+        if let Some(until) = &read.until {
+            range = range.ending_at(KeyEdge::after(until));
+        }
+        let Some(StateTableBranchPosition { branch, rows }) = &read.after else {
+            return Ok(PageScope { range, after: None });
+        };
+        let Some(branch) = branch else {
+            return Err(Report::new(ProcessorStatePageError::Position));
+        };
+        Ok(match rows {
+            StateTableBranchRows::All => PageScope {
+                range: range.starting_at(KeyEdge::after(branch)),
+                after: None,
+            },
+            StateTableBranchRows::Through(row) => PageScope {
+                range: range.starting_at(KeyEdge::before(branch)),
+                after: Some(BranchRow {
+                    branch: Some(branch.clone()),
+                    row: *row,
+                }),
+            },
+        })
+    }
+}
+
+impl TableBranches {
+    /// The one branch of unparametrized state after what an earlier page examined.
+    fn unparametrized(read: &StateTableRead<'_>) -> ReadResult<PageBranches> {
+        if read.until.is_some() || !matches!(read.copies, StateTableCopies::Held) {
+            return Err(Report::new(ProcessorStatePageError::Position));
+        }
+        let mut pending = true;
+        let mut after = None;
+        if let Some(StateTableBranchPosition { branch, rows }) = &read.after {
+            if branch.is_some() {
+                return Err(Report::new(ProcessorStatePageError::Position));
+            }
+            match rows {
+                StateTableBranchRows::All => pending = false,
+                StateTableBranchRows::Through(row) => {
+                    after = Some(BranchRow {
+                        branch: None,
+                        row: *row,
+                    });
+                }
+            }
+        }
+        Ok(PageBranches {
+            branches: UnitBranches {
+                keys: UnitKeys::Unparametrized { pending },
+                copies: ListedCopies::All,
+            },
+            after,
+        })
+    }
+
+    /// The branches of `stored`, a stored copy of the unit's state, that the page reads.
+    pub(in crate::runtime) fn stored(
+        &self,
+        read: &StateTableRead<'_>,
+        stored: &Arc<StoredBranches>,
+    ) -> ReadResult<PageBranches> {
+        let Some(divided) = &self.divided else {
+            return Self::unparametrized(read);
+        };
+        let copies = match read.copies {
+            StateTableCopies::Held => ListedCopies::All,
+            StateTableCopies::PlacedIn(unit) => ListedCopies::PlacedIn {
+                partitioning: divided.current,
+                unit,
+            },
+            // Nothing claims a key of a domain that does not run.
+            StateTableCopies::AwaitingClaim | StateTableCopies::Claimed => {
+                return Err(Report::new(ProcessorStatePageError::Unapplied));
+            }
+        };
+        let PageScope { range, after } = divided.scope(read)?;
+        let next = stored.first_after(range.start());
+        Ok(PageBranches {
+            branches: UnitBranches {
+                keys: UnitKeys::Stored(StoredKeys {
+                    keys: stored.clone(),
+                    next,
+                    range,
+                }),
+                copies,
+            },
+            after,
+        })
+    }
+
+    /// The branches the published tables of the page's unit list, for state that `node` keeps.
+    ///
+    /// While keys move, a branch's entry stands in the table of the unit that held the key, in the
+    /// table of the one that claimed it, or in both, and the state of the branch can still lie in
+    /// a unit its entry has left. The page therefore walks the tables of every unit the key can
+    /// come from or go to. The new owner shows a branch before the old one forgets it, and a key
+    /// moves at most once in an epoch, so a branch missing from a table that was read before the
+    /// move and from one read after it stands in the second reading of the first.
+    pub(in crate::runtime) fn published(
+        &self,
+        runtime: &Runtime,
+        read: &StateTableRead<'_>,
+        node: &NodeRef,
+    ) -> ReadResult<PageBranches> {
+        let Some(divided) = &self.divided else {
+            return Self::unparametrized(read);
+        };
+        let PageScope { range, after } = divided.scope(read)?;
+        let copies = divided.listed_copies(runtime, read, node)?;
+        let mut views = Vec::new();
+        for unit in divided.table_units(read) {
+            views.push(divided.view(runtime, read.domain, unit)?);
+        }
+        if divided.previous.is_some() {
+            for unit in divided.table_units(read) {
+                let view = divided.view(runtime, read.domain, unit)?;
+                if !views.iter().any(|seen| StdArc::ptr_eq(seen, &view)) {
+                    views.push(view);
+                }
+            }
+        }
+        Ok(PageBranches {
+            branches: UnitBranches {
+                keys: UnitKeys::Tables(BranchWalk::over(views, range)),
+                copies,
+            },
+            after,
+        })
+    }
+}
+
+impl DividedBranches {
+    fn listed_copies(
+        &self,
+        runtime: &Runtime,
+        read: &StateTableRead<'_>,
+        node: &NodeRef,
+    ) -> ReadResult<ListedCopies> {
+        let holdings = || {
+            let unit = DomainNodeUnitRef::new(
+                DomainNodeRef::new(read.domain.clone(), node.clone()),
+                read.unit,
+            );
+            let holdings = runtime
+                .unit_holdings(&unit)
+                .ok_or_else(|| Report::new(ProcessorStatePageError::Unrestored))?;
+            if holdings.epoch != self.epoch {
+                return Err(Report::new(ProcessorStatePageError::Unapplied));
+            }
+            Ok(holdings)
+        };
+        Ok(match read.copies {
+            StateTableCopies::Held => ListedCopies::All,
+            StateTableCopies::PlacedIn(unit) => ListedCopies::PlacedIn {
+                partitioning: self.current,
+                unit,
+            },
+            StateTableCopies::AwaitingClaim => ListedCopies::AwaitingClaim(holdings()?),
+            StateTableCopies::Claimed => ListedCopies::Claimed(holdings()?),
+        })
+    }
+
+    /// The units whose tables can list a branch the page reads.
+    fn table_units(&self, read: &StateTableRead<'_>) -> Vec<Unit> {
+        let Some(previous) = self.previous else {
+            return vec![read.unit];
+        };
+        let mut units = previous.units();
+        if let StateTableCopies::PlacedIn(target) = read.copies {
+            units.retain(|unit| previous.may_move(*unit, self.current, target));
+        }
+        for unit in match read.copies {
+            StateTableCopies::PlacedIn(target) => vec![target],
+            _ => self.current.units(),
+        } {
+            if !units.contains(&unit) {
+                units.push(unit);
+            }
+        }
+        units
+    }
+
+    fn view(
+        &self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        unit: Unit,
+    ) -> ReadResult<StdArc<BranchTableView>> {
+        runtime
+            .branch_partition_view_for_unit(domain, &self.parametrizer, unit)
+            .change_context(ProcessorStatePageError::Unrestored)
+    }
+}

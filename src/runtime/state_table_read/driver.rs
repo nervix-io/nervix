@@ -1,0 +1,885 @@
+//! The examination of a unit's branches and rows for one page of a state table.
+//!
+//! Layer: data plane.
+//! - **Owns.** The order of the examination, judging a condition over the rows it comes to, when a
+//!   page ends, and how far it has come.
+//! - **Depends on.** The branches of a unit in key order, the rows a kind of state lists for one of
+//!   them, the state-table filter and bounded execution admission.
+//! - **Must not know.** Where a kind keeps its state, how a page is encoded, or what other units
+//!   answered.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(data_plane, reason = "owns the boundary declared above")
+)]
+
+use std::future::Future;
+
+use error_stack::Report;
+use meticulous::OptionExt as _;
+use nervix_execution::{
+    COOPERATIVE_UNIT_BYTES, Cancellation, CooperativeUnits, Executor, MemoryClass, Reservation,
+    yield_unit,
+};
+use nervix_models::{
+    BranchKeyPosition, HeldRowPosition, SeenKeyPosition, StateTableBranchPosition,
+    StateTableBranchRows, StateTableReach, StateTableRowPosition, StateTableRowPositions,
+};
+use nervix_primitives::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Instant, timeout_at},
+};
+use nervix_vm::{RowSelection, TypedArray};
+
+use super::{
+    ReadResult, StateTableRead,
+    keys::{BranchRow, NextBranch, PageBranches, PageKey, UnitBranches},
+    page::{Charging, PageRows, RowCharge, StateTableColumns, StateTablePage},
+};
+use crate::runtime::{
+    processor_state_inspection::{
+        ProcessorStatePageError, ProcessorStateTableFilter, map_processor_filter_error,
+        memory::VecGrowth,
+    },
+    state_table_filter::{ChunkColumns, FilterChunk, STATE_TABLE_FILTER_CHUNK_ROWS},
+};
+
+/// How one kind of state table finds and lists the rows of a branch.
+pub(in crate::runtime) trait StateTableSource:
+    Send + Sync + Sized + 'static
+{
+    /// What the source holds of a branch while its rows are examined.
+    type Branch: Send + Sync;
+    /// One row, with everything it refers to.
+    type Row: Send + Sync + 'static;
+    type Position: RowPosition;
+
+    /// Whether finding a branch costs less than asking a condition about its key.
+    const OPENS_FREELY: bool = false;
+
+    /// Finds what the unit holds of one branch as it is now.
+    fn open(
+        &mut self,
+        executor: &Executor,
+        key: &PageKey,
+        limits: OpenLimits,
+    ) -> impl Future<Output = ReadResult<Opened<Self::Branch>>> + Send;
+
+    /// The branch's rows after `after`, in the order this kind gives them.
+    fn rows<'a>(
+        &'a self,
+        branch: &'a Self::Branch,
+        after: Option<Self::Position>,
+    ) -> impl Iterator<Item = ReadResult<RowStep<Self::Position, Self::Row>>> + Send + 'a;
+
+    /// The bytes the values of a row take.
+    fn bytes(&self, row: &Self::Row) -> ReadResult<u64>;
+
+    /// What a page allocates for a row whose values take `bytes`. The `first` row also takes what
+    /// the page's columns begin with.
+    fn charge(&self, row: &Self::Row, bytes: u64, first: bool) -> ReadResult<RowCharge>;
+
+    /// The state column at `index`, for a condition that reads it.
+    fn state_column<'a>(
+        &'a self,
+        index: usize,
+        rows: impl ExactSizeIterator<Item = &'a Self::Row> + Clone,
+    ) -> ReadResult<TypedArray>;
+
+    /// The column of the ordering key's field at `index`, which only a reorderer has.
+    fn ordering_key_column<'a>(
+        &'a self,
+        _index: usize,
+        _rows: impl ExactSizeIterator<Item = &'a Self::Row> + Clone,
+    ) -> ReadResult<TypedArray> {
+        Err(Report::new(ProcessorStatePageError::Filter))
+    }
+
+    /// Gathers the page's rows, of which there is at least one, into columns.
+    fn columns(
+        self,
+        rows: Vec<Self::Row>,
+        cancellation: &Cancellation,
+    ) -> ReadResult<StateTableColumns>;
+
+    /// Whether the branches the unit was found without really have no state in it. A unit whose
+    /// state was loaded or taken away while the page was read cannot say so.
+    fn confirm(&self) -> ReadResult<()> {
+        Ok(())
+    }
+}
+
+/// What a source may take to find one branch.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::runtime) struct OpenLimits {
+    pub(in crate::runtime) charging: Charging,
+    /// The instant the examination ends at.
+    pub(in crate::runtime) deadline: Instant,
+}
+
+/// What a source found of one branch.
+pub(in crate::runtime) enum Opened<B> {
+    Held(B),
+    /// The unit holds no state of the branch.
+    Absent,
+    /// The page has no room or no time to find out.
+    Full,
+}
+
+impl<B> Opened<B> {
+    pub(in crate::runtime) fn map<T>(self, held: impl FnOnce(B) -> T) -> Opened<T> {
+        match self {
+            Self::Held(branch) => Opened::Held(held(branch)),
+            Self::Absent => Opened::Absent,
+            Self::Full => Opened::Full,
+        }
+    }
+}
+
+/// What a source comes to next among the rows of a branch.
+pub(in crate::runtime) enum RowStep<P, R> {
+    Row {
+        position: P,
+        row: R,
+    },
+    /// A row that an earlier page examined, or that the table no longer shows.
+    Passed,
+}
+
+/// Where a row of one kind stands in its branch.
+pub(in crate::runtime) trait RowPosition: Copy + Send + Sync + 'static {
+    /// This kind's position, or nothing when `position` is one of another kind.
+    fn read(position: StateTableRowPosition) -> Option<Self>;
+
+    /// What a read that came to this row has examined of its branch.
+    fn through(self) -> StateTableBranchRows;
+
+    fn list(positions: Vec<Self>) -> StateTableRowPositions;
+}
+
+/// The position of the only row a branch keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) struct OnlyRow;
+
+impl RowPosition for OnlyRow {
+    fn read(_: StateTableRowPosition) -> Option<Self> {
+        None
+    }
+
+    fn through(self) -> StateTableBranchRows {
+        StateTableBranchRows::All
+    }
+
+    fn list(_: Vec<Self>) -> StateTableRowPositions {
+        StateTableRowPositions::OnePerBranch
+    }
+}
+
+/// The sequence number a window admitted a row under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) struct WindowSequence(pub(in crate::runtime) u64);
+
+impl RowPosition for WindowSequence {
+    fn read(position: StateTableRowPosition) -> Option<Self> {
+        match position {
+            StateTableRowPosition::Sequence(sequence) => Some(Self(sequence)),
+            _ => None,
+        }
+    }
+
+    fn through(self) -> StateTableBranchRows {
+        StateTableBranchRows::Through(StateTableRowPosition::Sequence(self.0))
+    }
+
+    fn list(positions: Vec<Self>) -> StateTableRowPositions {
+        let sequences = positions.into_iter().map(|position| position.0).collect();
+        StateTableRowPositions::Sequences(sequences)
+    }
+}
+
+/// The index of an accumulator among those a window's plan declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) struct AccumulatorIndex(pub(in crate::runtime) u32);
+
+impl RowPosition for AccumulatorIndex {
+    fn read(position: StateTableRowPosition) -> Option<Self> {
+        match position {
+            StateTableRowPosition::Accumulator(index) => Some(Self(index)),
+            _ => None,
+        }
+    }
+
+    fn through(self) -> StateTableBranchRows {
+        StateTableBranchRows::Through(StateTableRowPosition::Accumulator(self.0))
+    }
+
+    fn list(positions: Vec<Self>) -> StateTableRowPositions {
+        let indexes = positions.into_iter().map(|position| position.0).collect();
+        StateTableRowPositions::Accumulators(indexes)
+    }
+}
+
+/// The number of a record among those its correlator side ever held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) struct HeldRecordNumber(pub(in crate::runtime) u64);
+
+impl RowPosition for HeldRecordNumber {
+    fn read(position: StateTableRowPosition) -> Option<Self> {
+        match position {
+            StateTableRowPosition::HeldRecord(number) => Some(Self(number)),
+            _ => None,
+        }
+    }
+
+    fn through(self) -> StateTableBranchRows {
+        StateTableBranchRows::Through(StateTableRowPosition::HeldRecord(self.0))
+    }
+
+    fn list(positions: Vec<Self>) -> StateTableRowPositions {
+        let numbers = positions.into_iter().map(|position| position.0).collect();
+        StateTableRowPositions::HeldRecords(numbers)
+    }
+}
+
+impl RowPosition for HeldRowPosition {
+    fn read(position: StateTableRowPosition) -> Option<Self> {
+        match position {
+            StateTableRowPosition::HeldRow(row) => Some(row),
+            _ => None,
+        }
+    }
+
+    fn through(self) -> StateTableBranchRows {
+        StateTableBranchRows::Through(StateTableRowPosition::HeldRow(self))
+    }
+
+    fn list(positions: Vec<Self>) -> StateTableRowPositions {
+        StateTableRowPositions::HeldRows(positions)
+    }
+}
+
+impl RowPosition for SeenKeyPosition {
+    fn read(position: StateTableRowPosition) -> Option<Self> {
+        match position {
+            StateTableRowPosition::SeenKey(key) => Some(key),
+            _ => None,
+        }
+    }
+
+    fn through(self) -> StateTableBranchRows {
+        StateTableBranchRows::Through(StateTableRowPosition::SeenKey(self))
+    }
+
+    fn list(positions: Vec<Self>) -> StateTableRowPositions {
+        StateTableRowPositions::SeenKeys(positions)
+    }
+}
+
+/// Whether a page has examined anything yet. Until then its read has nothing to answer with, and
+/// may be given up while it waits for memory.
+#[derive(Debug, Default)]
+pub(crate) struct ReadProgress(AtomicBool);
+
+impl ReadProgress {
+    pub(crate) fn has_examined(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn examine(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Examines the branches of `page` in order and returns the rows `read` selects among theirs.
+pub(in crate::runtime) async fn read_page<S: StateTableSource>(
+    executor: &Executor,
+    mut source: S,
+    page: PageBranches,
+    read: &StateTableRead<'_>,
+    progress: &ReadProgress,
+) -> ReadResult<StateTablePage> {
+    let PageBranches {
+        mut branches,
+        after,
+    } = page;
+    let mut resume = None;
+    if let Some(BranchRow { branch, row }) = after {
+        let Some(position) = S::Position::read(row) else {
+            return Err(Report::new(ProcessorStatePageError::Position));
+        };
+        resume = Some(Resume { branch, position });
+    }
+    let mut examination = Examination {
+        executor,
+        condition: Condition::of::<S>(read),
+        names_every_branch: read.names_every_branch,
+        deadline: read.deadline,
+        page: PageRows::begin(executor, read.bounds)?,
+        chunk: Chunk::empty(executor),
+        judged_together: 1,
+        examined: Examined {
+            reached: None,
+            progress,
+        },
+    };
+    let flow = examination
+        .examine(&mut source, &mut branches, resume)
+        .await?;
+    source.confirm()?;
+    let Examination {
+        page,
+        chunk,
+        examined,
+        ..
+    } = examination;
+    drop(chunk);
+    let reached = match (flow, examined.reached) {
+        (Flow::GoOn, _) => Some(StateTableReach::End),
+        (Flow::Stop, None) => None,
+        (Flow::Stop, Some(reached)) => Some(StateTableReach::Branch(StateTableBranchPosition {
+            branch: reached.branch.position(),
+            rows: reached.rows,
+        })),
+    };
+    page.finish(executor, source, reached).await
+}
+
+/// Where in the middle of a branch a page goes on.
+struct Resume<P> {
+    branch: Option<BranchKeyPosition>,
+    position: P,
+}
+
+/// What the read's condition is asked about.
+#[derive(Clone, Copy)]
+enum Condition<'a> {
+    None,
+    /// A condition that reads the key alone, asked once for each branch before the branch is
+    /// opened.
+    OfKeys(&'a ProcessorStateTableFilter),
+    OfRows(&'a ProcessorStateTableFilter),
+}
+
+impl<'a> Condition<'a> {
+    fn of<S: StateTableSource>(read: &'a StateTableRead<'_>) -> Self {
+        let Some(condition) = &read.condition else {
+            return Self::None;
+        };
+        // A page that names every branch must open each of them. Its reader then keeps one copy of
+        // the branch, so the condition says which of its rows the reader gets.
+        let asks_keys = condition.filter.is_branch_only_invariant()
+            && !S::OPENS_FREELY
+            && !read.names_every_branch;
+        if asks_keys {
+            Self::OfKeys(condition)
+        } else {
+            Self::OfRows(condition)
+        }
+    }
+}
+
+/// Whether an examination goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    GoOn,
+    /// The page has no room or no time for what comes next.
+    Stop,
+}
+
+/// The last branch a page examined, and which of its rows.
+struct Reached {
+    branch: PageKey,
+    rows: StateTableBranchRows,
+}
+
+/// How far a page has come.
+struct Examined<'a> {
+    reached: Option<Reached>,
+    progress: &'a ReadProgress,
+}
+
+impl Examined<'_> {
+    fn reach(&mut self, branch: PageKey, rows: StateTableBranchRows) {
+        self.reached = Some(Reached { branch, rows });
+        self.progress.examine();
+    }
+
+    /// A page that has examined nothing cannot answer without what it charges.
+    fn charging(&self) -> Charging {
+        match self.reached {
+            None => Charging::Required,
+            Some(_) => Charging::Optional,
+        }
+    }
+}
+
+/// A row the examination has come to and not judged yet.
+pub(super) struct Candidate<S: StateTableSource> {
+    pub(super) position: S::Position,
+    pub(super) row: S::Row,
+    pub(super) bytes: u64,
+}
+
+/// Rows of consecutive branches that a condition judges together.
+struct Chunk<S: StateTableSource> {
+    memory: Reservation,
+    branches: Vec<ChunkBranch>,
+    rows: Vec<Candidate<S>>,
+    /// The bytes of the rows, and of the keys a condition may read beside them.
+    bytes: u64,
+    /// The last branch the examination has finished since the chunk's last row.
+    finished: Option<PageKey>,
+}
+
+/// One branch of a chunk, and how many of the chunk's rows are its own.
+struct ChunkBranch {
+    key: PageKey,
+    rows: usize,
+}
+
+impl<S: StateTableSource> Chunk<S> {
+    fn empty(executor: &Executor) -> Self {
+        Self {
+            memory: executor.charge_nothing(MemoryClass::Bulk),
+            branches: Vec::new(),
+            rows: Vec::new(),
+            bytes: 0,
+            finished: None,
+        }
+    }
+
+    /// Whether another row of `bytes` is judged together with the chunk's, of which there are at
+    /// most `limit`. Any row is judged alone.
+    fn joins(&self, bytes: u64, limit: usize) -> bool {
+        if self.branches.is_empty() {
+            return true;
+        }
+        let fits = self
+            .bytes
+            .checked_add(bytes)
+            .is_some_and(|bytes| bytes <= COOPERATIVE_UNIT_BYTES);
+        fits && self.rows.len() < limit && self.branches.len() < STATE_TABLE_FILTER_CHUNK_ROWS
+    }
+
+    /// Makes room for one more branch and row. The first ones are charged as `charging` says. A
+    /// chunk that has rows is judged as it is when there is no room for more.
+    fn make_room(&mut self, charging: Charging) -> ReadResult<bool> {
+        let branches = VecGrowth::next(&self.branches, 1)?;
+        let rows = VecGrowth::next(&self.rows, 1)?;
+        let bytes = branches
+            .bytes
+            .checked_add(rows.bytes)
+            .assured("the slots of one chunk are addressable");
+        let charging = if self.rows.capacity() == 0 {
+            charging
+        } else {
+            Charging::Optional
+        };
+        if !charging.grow(&mut self.memory, bytes)? {
+            return Ok(false);
+        }
+        branches.allocate(&mut self.branches);
+        rows.allocate(&mut self.rows);
+        Ok(true)
+    }
+
+    /// Comes to `key`, which has had no row in the chunk so far.
+    fn begin_branch(&mut self, key: PageKey) {
+        self.finished = None;
+        self.branches.push(ChunkBranch { key, rows: 0 });
+    }
+
+    fn push(&mut self, candidate: Candidate<S>, key_bytes: u64) {
+        self.bytes = [candidate.bytes, key_bytes]
+            .into_iter()
+            .try_fold(self.bytes, u64::checked_add)
+            .assured("a chunk holds one row or a cooperative unit of bytes");
+        self.rows.push(candidate);
+        let branch = self
+            .branches
+            .last_mut()
+            .assured("a chunk comes to a branch before it takes one of its rows");
+        branch.rows = branch
+            .rows
+            .checked_add(1)
+            .assured("a chunk's row limit bounds its branches");
+    }
+
+    /// The key of each row's branch.
+    fn row_keys(&self) -> impl Iterator<Item = &PageKey> + Clone {
+        self.branches
+            .iter()
+            .flat_map(|branch| std::iter::repeat_n(&branch.key, branch.rows))
+    }
+}
+
+/// One page's examination of the branches of its unit.
+struct Examination<'a, S: StateTableSource> {
+    executor: &'a Executor,
+    condition: Condition<'a>,
+    names_every_branch: bool,
+    deadline: Instant,
+    page: PageRows<S>,
+    chunk: Chunk<S>,
+    /// How many rows the condition is asked about at once. The number doubles with each answer, so
+    /// a condition too slow to judge a full chunk within the read's time limit still brings every
+    /// page some rows further.
+    judged_together: usize,
+    examined: Examined<'a>,
+}
+
+impl<S: StateTableSource> Examination<'_, S> {
+    /// Examines branch after branch until none is left or the page stops.
+    async fn examine(
+        &mut self,
+        source: &mut S,
+        branches: &mut UnitBranches,
+        mut resume: Option<Resume<S::Position>>,
+    ) -> ReadResult<Flow> {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if self.is_out_of_time() {
+                self.judge_chunk(source).await?;
+                return Ok(Flow::Stop);
+            }
+            let Some(next) = branches.next() else {
+                return self.judge_chunk(source).await;
+            };
+            let key = match next {
+                NextBranch::Listed(key) => key,
+                NextBranch::Elsewhere(key) => {
+                    resume = None;
+                    if !self.page.come_to(&key, self.charging())? {
+                        self.judge_chunk(source).await?;
+                        return Ok(Flow::Stop);
+                    }
+                    self.finish(key);
+                    continue;
+                }
+            };
+            let after = match resume.take() {
+                Some(resume) if resume.branch == key.position() => Some(resume.position),
+                _ => None,
+            };
+            if let Flow::Stop = self.examine_branch(source, key, after).await? {
+                return Ok(Flow::Stop);
+            }
+        }
+    }
+
+    /// Examines the rows of one branch after `after`.
+    async fn examine_branch(
+        &mut self,
+        source: &mut S,
+        key: PageKey,
+        after: Option<S::Position>,
+    ) -> ReadResult<Flow> {
+        if !self.page.come_to(&key, self.charging())? {
+            self.judge_chunk(source).await?;
+            return Ok(Flow::Stop);
+        }
+        if let Condition::OfKeys(condition) = self.condition {
+            // A full page asks about no further branch. The next page does.
+            let holds = if self.page.rows_left() == 0 {
+                None
+            } else {
+                self.judge_key(condition, &key).await?
+            };
+            match holds {
+                Some(true) => {}
+                Some(false) => {
+                    self.finish(key);
+                    return Ok(Flow::GoOn);
+                }
+                None => {
+                    self.judge_chunk(source).await?;
+                    return Ok(Flow::Stop);
+                }
+            }
+        }
+        let limits = OpenLimits {
+            charging: self.charging(),
+            deadline: self.deadline,
+        };
+        let branch = match source.open(self.executor, &key, limits).await? {
+            Opened::Held(branch) => branch,
+            Opened::Absent => {
+                self.finish(key);
+                return Ok(Flow::GoOn);
+            }
+            Opened::Full => {
+                self.judge_chunk(source).await?;
+                return Ok(Flow::Stop);
+            }
+        };
+        self.examine_rows(source, key, &branch, after).await
+    }
+
+    async fn examine_rows(
+        &mut self,
+        source: &S,
+        key: PageKey,
+        branch: &S::Branch,
+        after: Option<S::Position>,
+    ) -> ReadResult<Flow> {
+        let key_bytes = key.position_bytes();
+        let mut begun = false;
+        if self.names_every_branch {
+            if !self.chunk.make_room(self.examined.charging())? {
+                if let Flow::Stop = self.judge_chunk(source).await? {
+                    return Ok(Flow::Stop);
+                }
+                if !self.chunk.make_room(self.examined.charging())? {
+                    return Ok(Flow::Stop);
+                }
+            }
+            self.chunk.begin_branch(key.clone());
+            begun = true;
+        }
+        let mut passed = CooperativeUnits::new();
+        for step in source.rows(branch, after) {
+            let (position, row) = match step? {
+                RowStep::Row { position, row } => (position, row),
+                RowStep::Passed => {
+                    passed.item().await;
+                    continue;
+                }
+            };
+            if self.page.rows_left() == 0 {
+                // This row shows that the table goes on, so the page says where.
+                self.judge_chunk(source).await?;
+                return Ok(Flow::Stop);
+            }
+            let bytes = source.bytes(&row)?;
+            let judged = bytes
+                .checked_add(key_bytes)
+                .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
+            let joins = self.chunk.joins(judged, self.chunk_rows())
+                && self.chunk.make_room(self.examined.charging())?;
+            if !joins {
+                if let Flow::Stop = self.judge_chunk(source).await? {
+                    return Ok(Flow::Stop);
+                }
+                begun = false;
+                if self.is_out_of_time() || !self.chunk.make_room(self.examined.charging())? {
+                    return Ok(Flow::Stop);
+                }
+                if self.page.rows_left() == 0 {
+                    return Ok(Flow::Stop);
+                }
+            }
+            if !begun {
+                self.chunk.begin_branch(key.clone());
+                begun = true;
+            }
+            let candidate = Candidate {
+                position,
+                row,
+                bytes,
+            };
+            self.chunk.push(candidate, key_bytes);
+        }
+        self.finish(key);
+        Ok(Flow::GoOn)
+    }
+
+    /// How the page charges what it comes to next. Rows that wait to be judged are something to
+    /// answer with, so the page then ends rather than run again within a larger share.
+    fn charging(&self) -> Charging {
+        if self.chunk.branches.is_empty() {
+            self.examined.charging()
+        } else {
+            Charging::Optional
+        }
+    }
+
+    /// How many rows are judged together. Without a condition, as many as the page may still take.
+    fn chunk_rows(&self) -> usize {
+        match self.condition {
+            Condition::OfRows(_) => self.judged_together,
+            Condition::None | Condition::OfKeys(_) => {
+                STATE_TABLE_FILTER_CHUNK_ROWS.min(self.page.rows_left())
+            }
+        }
+    }
+
+    /// Whether the page has something to answer with and no time to go on.
+    fn is_out_of_time(&self) -> bool {
+        let began = self.examined.reached.is_some() || !self.chunk.branches.is_empty();
+        began && Instant::now() >= self.deadline
+    }
+
+    /// The examination has come past the last row of `key`.
+    fn finish(&mut self, key: PageKey) {
+        if self.chunk.branches.is_empty() {
+            self.examined.reach(key, StateTableBranchRows::All);
+        } else {
+            self.chunk.finished = Some(key);
+        }
+    }
+
+    /// Judges the rows the chunk holds, and takes those the condition selects into the page.
+    async fn judge_chunk(&mut self, source: &S) -> ReadResult<Flow> {
+        let Some(selection) = self.select(source).await? else {
+            return Ok(Flow::Stop);
+        };
+        let Self {
+            page,
+            chunk,
+            examined,
+            names_every_branch,
+            ..
+        } = self;
+        chunk.bytes = 0;
+        let mut selected = selection.iter().peekable();
+        let mut rows = chunk.rows.drain(..).enumerate();
+        let mut previous = None;
+        for ChunkBranch { key, rows: count } in chunk.branches.drain(..) {
+            if let Some(previous) = previous.replace(key.clone()) {
+                examined.reach(previous, StateTableBranchRows::All);
+            }
+            if *names_every_branch && !page.name(&key, examined.charging())? {
+                return Ok(Flow::Stop);
+            }
+            let mut through = None;
+            let mut has_room = true;
+            for (index, candidate) in rows.by_ref().take(count) {
+                let position = candidate.position;
+                if selected.next_if_eq(&index).is_some() {
+                    let charging = match through {
+                        None => examined.charging(),
+                        Some(_) => Charging::Optional,
+                    };
+                    has_room = page.take(source, &key, candidate, charging)?;
+                }
+                if !has_room {
+                    break;
+                }
+                through = Some(position);
+            }
+            if let Some(position) = through {
+                examined.reach(key, position.through());
+            }
+            if !has_room {
+                return Ok(Flow::Stop);
+            }
+        }
+        drop(rows);
+        if let Some(finished) = chunk.finished.take() {
+            examined.reach(finished, StateTableBranchRows::All);
+        }
+        yield_unit().await;
+        Ok(Flow::GoOn)
+    }
+
+    /// Which of the chunk's rows the condition holds for, or nothing without room or time to ask.
+    async fn select(&mut self, source: &S) -> ReadResult<Option<RowSelection>> {
+        let rows = self.chunk.rows.len();
+        let Condition::OfRows(condition) = self.condition else {
+            return Ok(Some(RowSelection::All(rows)));
+        };
+        if rows == 0 {
+            return Ok(Some(RowSelection::All(0)));
+        }
+        let charging = self.examined.charging();
+        // The columns a condition reads repeat values of the rows and of their keys.
+        let memory = charging
+            .reserve(self.executor, MemoryClass::Bulk, self.chunk.bytes.max(1))
+            .await?;
+        let Some(memory) = memory else {
+            return Ok(None);
+        };
+        let filter = &condition.filter;
+        let values = self.chunk.rows.iter().map(|candidate| &candidate.row);
+        let branch = filter
+            .project_mixed_branch_columns(self.chunk.row_keys().map(PageKey::key), rows)
+            .map_err(map_processor_filter_error)?;
+        let mut state = Vec::with_capacity(filter.state_columns().len());
+        for index in filter.state_columns() {
+            state.push(source.state_column(*index, values.clone())?);
+        }
+        let mut ordering_key = Vec::with_capacity(filter.key_columns().len());
+        for index in filter.key_columns() {
+            ordering_key.push(source.ordering_key_column(*index, values.clone())?);
+        }
+        let columns = ChunkColumns {
+            branch,
+            state,
+            ordering_key,
+        };
+        let chunk = filter
+            .chunk(condition.partition, columns, rows)
+            .map_err(map_processor_filter_error)?;
+        let selection = self.evaluate(condition, chunk, memory, charging).await?;
+        if selection.is_some() {
+            self.judged_together = self
+                .judged_together
+                .checked_mul(2)
+                .assured("the rows judged together are at most a full chunk")
+                .min(STATE_TABLE_FILTER_CHUNK_ROWS);
+        }
+        Ok(selection)
+    }
+
+    /// Whether the condition holds for `key`, or nothing without room or time to ask.
+    async fn judge_key(
+        &self,
+        condition: &ProcessorStateTableFilter,
+        key: &PageKey,
+    ) -> ReadResult<Option<bool>> {
+        let charging = self.charging();
+        let memory = charging
+            .reserve(
+                self.executor,
+                MemoryClass::Bulk,
+                key.position_bytes().max(1),
+            )
+            .await?;
+        let Some(memory) = memory else {
+            return Ok(None);
+        };
+        let branch = condition
+            .filter
+            .project_single_branch_columns(key.key(), 1)
+            .map_err(map_processor_filter_error)?;
+        let columns = ChunkColumns {
+            branch,
+            state: Vec::new(),
+            ordering_key: Vec::new(),
+        };
+        let chunk = condition
+            .filter
+            .chunk(condition.partition, columns, 1)
+            .map_err(map_processor_filter_error)?;
+        let selection = self.evaluate(condition, chunk, memory, charging).await?;
+        Ok(selection.map(|selection| !selection.is_empty()))
+    }
+
+    /// Asks the condition about `chunk`, whose columns were projected within `memory`.
+    async fn evaluate(
+        &self,
+        condition: &ProcessorStateTableFilter,
+        chunk: FilterChunk<'_>,
+        mut memory: Reservation,
+        charging: Charging,
+    ) -> ReadResult<Option<RowSelection>> {
+        if let Some(missing) = chunk.bytes().checked_sub(memory.bytes())
+            && !charging.grow(&mut memory, missing)?
+        {
+            return Ok(None);
+        }
+        let evaluated = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait of a condition for the data path by the read's time limit",
+            timeout_at(
+                self.deadline,
+                chunk.evaluate(self.executor, memory, condition.now)
+            ),
+        )
+        .await;
+        match evaluated {
+            Ok(selection) => Ok(Some(selection.map_err(map_processor_filter_error)?)),
+            Err(_) => Ok(None),
+        }
+    }
+}

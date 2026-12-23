@@ -1,0 +1,143 @@
+//! One page of a state table, read from the unit that keeps it in the order of its branches.
+//!
+//! Layer: data plane.
+//! - **Owns.** The contract of an owner's page read, which kind of state answers it, and the
+//!   records a materialized relay answers with.
+//! - **Depends on.** Its driver, page and branch modules, the state each kind publishes or holds,
+//!   and bounded execution admission.
+//! - **Must not know.** Statements, continuations, what other units of the table answer, sessions,
+//!   or how a page travels.
+//!
+//! A page walks the branches of one unit in key order from the place an earlier page ended at. It
+//! looks each branch's state up when its turn comes, so it reads every branch as it is then, and
+//! it holds nothing between two pages. Each kind of state says how its rows are found, in which
+//! order they stand and where each of them stands; the driver does the rest once for all kinds.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(data_plane, reason = "owns the boundary declared above")
+)]
+#![cfg_attr(
+    nervix_lint,
+    nervix::context(
+        observer,
+        reason = "operators read state tables on explicit request, outside all data work"
+    )
+)]
+
+mod driver;
+mod keys;
+mod materialized;
+mod page;
+mod restored;
+
+use error_stack::Report;
+use nervix_execution::Executor;
+use nervix_interconnect::StateTableCopies;
+use nervix_models::{
+    BranchKeyPosition, DomainName, ModelKind, PartitionEpochNumber, ProcessorStateSection,
+    StateTableBranchPosition, StateTableRef, Unit,
+};
+use nervix_primitives::time::Instant;
+
+pub(crate) use self::{
+    driver::ReadProgress,
+    keys::StateTableSeek,
+    page::{
+        RemoteStateTableReply, StateTableColumns, StateTablePage, StateTablePageBounds,
+        StateTableReply, StateTableRun,
+    },
+};
+pub(super) use self::{
+    driver::{
+        AccumulatorIndex, HeldRecordNumber, OnlyRow, OpenLimits, Opened, RowStep, StateTableSource,
+        WindowSequence, read_page,
+    },
+    keys::{PageKey, TableBranches},
+    page::{Charging, RowCharge},
+    restored::RestoredUnit,
+};
+use super::{
+    Runtime,
+    processor_state_inspection::{ProcessorStatePageError, ProcessorStateTableFilter},
+};
+
+pub(super) type ReadResult<T> = error_stack::Result<T, ProcessorStatePageError>;
+
+/// What one page of a state table is asked of the unit that keeps it.
+pub(crate) struct StateTableRead<'a> {
+    pub(crate) domain: &'a DomainName,
+    pub(crate) table: &'a StateTableRef,
+    pub(crate) unit: Unit,
+    /// The partition epoch the unit was chosen under.
+    pub(crate) epoch: PartitionEpochNumber,
+    pub(crate) copies: StateTableCopies,
+    /// Whether the page names every branch it finds, also those none of whose rows it holds.
+    pub(crate) names_every_branch: bool,
+    pub(crate) seek: StateTableSeek,
+    /// Where the page continues, or nothing to begin with the first branch.
+    pub(crate) after: Option<StateTableBranchPosition>,
+    /// The last branch the page may read.
+    pub(crate) until: Option<BranchKeyPosition>,
+    pub(crate) condition: Option<ProcessorStateTableFilter>,
+    pub(crate) bounds: StateTablePageBounds,
+    /// The instant the page stops examining rows. It then answers with what it has.
+    pub(crate) deadline: Instant,
+}
+
+impl Runtime {
+    /// Reads one page of a state table from a unit this node keeps.
+    ///
+    /// The caller runs the read within allowances of the memory classes it takes
+    /// ([`Executor::within_allowance`]). A page takes what it needs for its first row or branch as
+    /// a charge it requires, which runs the read again within a larger share when it does not fit.
+    /// After that it takes only what the share has room for, and ends where the room does.
+    pub(crate) async fn read_state_table_page(
+        &self,
+        executor: &Executor,
+        read: &StateTableRead<'_>,
+        progress: &ReadProgress,
+    ) -> ReadResult<StateTablePage> {
+        let node = read.table.entity();
+        let branches = self.table_branches(read.domain, &node, read.epoch)?;
+        match read.table {
+            StateTableRef::Relay(relay) => {
+                self.read_relay_records(executor, read, relay, &branches, progress)
+                    .await
+            }
+            StateTableRef::Processor { processor, section } => match (processor.kind, section) {
+                (
+                    ModelKind::Deduplicator | ModelKind::WindowProcessor,
+                    ProcessorStateSection::Keys
+                    | ProcessorStateSection::Rows
+                    | ProcessorStateSection::Header
+                    | ProcessorStateSection::Accumulators,
+                ) => {
+                    self.read_published_table(
+                        executor, read, processor, *section, &branches, progress,
+                    )
+                    .await
+                }
+                (
+                    ModelKind::Inferencer,
+                    ProcessorStateSection::Header | ProcessorStateSection::State,
+                ) => {
+                    self.read_inferencer_table(
+                        executor, read, processor, *section, &branches, progress,
+                    )
+                    .await
+                }
+                (
+                    ModelKind::Reorderer | ModelKind::Correlator,
+                    ProcessorStateSection::Pending
+                    | ProcessorStateSection::Left
+                    | ProcessorStateSection::Right,
+                ) => {
+                    self.read_held_table(executor, read, processor, *section, &branches, progress)
+                        .await
+                }
+                _ => Err(Report::new(ProcessorStatePageError::NoSuchTable)),
+            },
+        }
+    }
+}

@@ -52,10 +52,11 @@ use super::{
         ChunkColumns, STATE_TABLE_FILTER_CHUNK_ROWS, project_runtime_rows_column,
         typed_array_from_arrow,
     },
+    state_table_read::Charging,
     window_state::{
-        AdmittedWindowSnapshot, WindowAccumulatorSnapshot, WindowProcessorStateSnapshot,
-        WindowPublishedSnapshot, WindowSnapshotError, WindowSnapshotSchemas,
-        decode_window_processor_layout, layout::WindowCheckpointLayout,
+        AdmittedWindowSnapshot, WindowAccumulatorSnapshot, WindowOpeningNeed,
+        WindowProcessorStateSnapshot, WindowPublishedSnapshot, WindowSnapshotError,
+        WindowSnapshotSchemas, decode_window_processor_layout, layout::WindowCheckpointLayout,
     },
     window_state_charge::WindowStateCharge,
 };
@@ -63,6 +64,7 @@ use super::{
 mod capture;
 mod columns;
 mod page;
+mod tables;
 mod window;
 
 #[cfg(test)]
@@ -182,6 +184,7 @@ struct WindowRow {
     entry: super::window_state::WindowEntrySnapshot,
 }
 
+#[derive(Clone, Copy)]
 struct HeaderRow {
     revision: u64,
     rows: u64,
@@ -192,6 +195,7 @@ struct HeaderRow {
     bytes: u64,
 }
 
+#[derive(Clone, Copy)]
 struct StructureRow {
     index: u32,
     kind: WindowAggregateStorageKind,

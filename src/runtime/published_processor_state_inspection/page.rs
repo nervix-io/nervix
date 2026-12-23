@@ -98,7 +98,8 @@ impl PublishedPage {
             .checked_add(page.returned)
             .ok_or_else(|| Report::new(ProcessorStatePageError::Position))?;
         let sections = page.sections(&plan, table, cancellation)?;
-        page_memory::assert_buffers(&sections, page.column_bytes);
+        let columns = sections.iter().flat_map(|section| section.columns());
+        page_memory::assert_buffers(columns, page.column_bytes);
         let mut windows = Vec::with_capacity(decoded_count);
         for branch in branches {
             if let OpenState::Window(WindowRead::Decoded { admitted, .. }) = branch.state {
@@ -206,7 +207,8 @@ impl PublishedPage {
             start
         };
         let sections = page.sections(&plan, table, &cancellation)?;
-        page_memory::assert_buffers(&sections, page.column_bytes);
+        let columns = sections.iter().flat_map(|section| section.columns());
+        page_memory::assert_buffers(columns, page.column_bytes);
         let mut windows = Vec::with_capacity(decoded_count);
         for branch in branches {
             if let OpenState::Window(WindowRead::Decoded { admitted, .. }) = branch.state {
@@ -574,7 +576,14 @@ impl PublishedPage {
         if let Some(resident) = resident {
             self.count_window_memory(resident, cancellation)?;
         }
-        let charge = window::snapshot_charge(snapshot, plan, &mut self.memory, cancellation)?;
+        let charge = window::snapshot_charge(
+            snapshot,
+            plan,
+            Charging::Required,
+            &mut self.memory,
+            cancellation,
+        )?
+        .assured("a required charge is admitted or refused with an error");
         self.count_bytes(charge)?;
         match table {
             Some(ProcessorStateSection::Header) => {

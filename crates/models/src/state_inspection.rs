@@ -15,8 +15,8 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BranchKeyFingerprint, ClusterNodeIdentity, DomainNodeRef, FieldName, ModelKind, SchemaField,
-    Unit,
+    BranchKeyFingerprint, ClusterNodeIdentity, DomainNodeRef, FieldName, ModelKind, NodeRef,
+    RelayName, SchemaField, Unit,
 };
 
 /// The single state table name offered by every materialized relay.
@@ -487,6 +487,27 @@ impl ProcessorStateSection {
             Self::Pending | Self::Left | Self::Right | Self::Keys | Self::Rows | Self::State => {
                 Vec::new()
             }
+        }
+    }
+}
+
+/// The state table one read returns: the records of a materialized relay, or one section of what a
+/// stateful processor keeps.
+#[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub enum StateTableRef {
+    Relay(RelayName),
+    Processor {
+        processor: NodeRef,
+        section: ProcessorStateSection,
+    },
+}
+
+impl StateTableRef {
+    /// The graph node whose state the table shows.
+    pub fn entity(&self) -> NodeRef {
+        match self {
+            Self::Relay(relay) => NodeRef::new(ModelKind::Relay, relay.clone()),
+            Self::Processor { processor, .. } => processor.clone(),
         }
     }
 }

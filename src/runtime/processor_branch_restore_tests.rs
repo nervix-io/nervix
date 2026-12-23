@@ -72,6 +72,7 @@ struct OpenWindowFixture {
 struct RunningProcessor {
     commands: mpsc::Sender<ProcessorNodeCommand>,
     reads: mpsc::Sender<ProcessorUnitRead>,
+    restore: watch::Receiver<UnitRestore>,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
@@ -502,6 +503,7 @@ impl OpenWindowFixture {
         let (shutdown, shutdown_rx) = watch::channel(false);
         let (commands, command_rx) = mpsc::channel(1);
         let (reads, read_rx) = mpsc::channel(1);
+        let (restore_tx, restore) = watch::channel(UnitRestore::Pending);
         let claim_reports = if in_transition {
             Some(commands.clone())
         } else {
@@ -519,6 +521,7 @@ impl OpenWindowFixture {
                 commands: command_rx,
                 reads: read_rx,
                 claim_reports,
+                restore: restore_tx,
             },
             handoffs,
             expiration_scan_interval,
@@ -526,6 +529,7 @@ impl OpenWindowFixture {
         RunningProcessor {
             commands,
             reads,
+            restore,
             shutdown,
             task,
         }
@@ -631,6 +635,32 @@ impl RunningProcessor {
             keys.push(branch.key);
         }
         Ok(keys)
+    }
+
+    /// Whether the processor runs a branch for `key`, or its refusal to tell.
+    async fn runs_branch(
+        &self,
+        key: &Option<BranchKey>,
+    ) -> error_stack::Result<bool, BranchStateReadError> {
+        let (response, answer) = oneshot::channel();
+        self.reads
+            .send(ProcessorUnitRead::FindStateBranch {
+                key: key.clone(),
+                response,
+            })
+            .await
+            .expect("the processor takes its read");
+        let found = timeout(WAIT, answer)
+            .await
+            .expect("the processor answers its read")
+            .expect("the processor keeps its response")?;
+        if let Some(found) = &found {
+            assert_eq!(
+                &found.key, key,
+                "the processor names the branch it was asked for"
+            );
+        }
+        Ok(found.is_some())
     }
 
     async fn handoff(self) -> Vec<ProcessorBranchHandoff> {
@@ -2701,9 +2731,27 @@ async fn a_processor_restoring_its_branches_refuses_to_name_the_branches_an_insp
             "the selection is refused as unrestored, found {refusal:?}"
         );
     }
+    let refusal = processor
+        .runs_branch(&beta)
+        .await
+        .expect_err("a processor that has not restored its branches cannot tell which it runs");
+    assert!(
+        matches!(refusal.current_context(), BranchStateReadError::Unrestored),
+        "the question for one branch is refused as unrestored, found {refusal:?}"
+    );
+    assert_eq!(
+        *processor.restore.borrow(),
+        UnitRestore::Pending,
+        "a reader of published states learns that some can still be missing"
+    );
 
     filled.release();
     let restored = processor.restored_lifecycle().await;
+    assert_eq!(
+        *processor.restore.borrow(),
+        UnitRestore::Finished,
+        "a reader of published states learns that every restored branch shows its state"
+    );
     assert_eq!(
         branch_lifetimes(&restored),
         vec![(alpha.clone(), 3), (beta.clone(), 4)],
@@ -2733,7 +2781,27 @@ async fn a_processor_restoring_its_branches_refuses_to_name_the_branches_an_insp
         Vec::<Option<BranchKey>>::new(),
         "a parametrized processor holds no unparametrized state"
     );
+    for (key, runs) in [
+        (&alpha, true),
+        (&beta, true),
+        (&string_branch_key("tenant", "gamma"), false),
+        (&None, false),
+    ] {
+        let found = processor
+            .runs_branch(key)
+            .await
+            .expect("a restored processor tells which branches it runs");
+        assert_eq!(
+            found, runs,
+            "the processor runs exactly the branches it restored"
+        );
+    }
+    let restore = processor.restore.clone();
     processor.stop().await;
+    assert!(
+        restore.has_changed().is_err(),
+        "a reader of published states learns that the processor has ended"
+    );
 }
 
 #[cfg_attr(

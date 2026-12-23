@@ -26,6 +26,7 @@ mod materialized_state;
 mod processor_descriptions;
 mod processor_state;
 mod state_table_plan;
+mod state_table_seek;
 
 use std::{collections::BTreeSet, num::NonZeroU64};
 

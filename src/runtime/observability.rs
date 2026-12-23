@@ -762,9 +762,9 @@ impl Runtime {
             let Ok(view) = self.branch_partition_view_for_unit(domain, &parametrizer, unit) else {
                 continue;
             };
-            branches.extend(view.branches.keys().map(|key| {
+            branches.extend(view.branches.values().map(|branch| {
                 nervix_dataflow_graph::DataflowBranchStatistics {
-                    branch: key.key().fingerprint().to_string(),
+                    branch: branch.key.fingerprint().to_string(),
                     statistics: Default::default(),
                 }
             }));

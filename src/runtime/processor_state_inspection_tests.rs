@@ -472,22 +472,35 @@ fn selecting_unit(branch: ProcessorBranchTask, restore_pending: bool) -> Schedul
     );
     let (commands, held_commands) = mpsc::channel(1);
     let (reads, mut requests) = mpsc::channel(PROCESSOR_UNIT_READ_CAPACITY);
+    let (restoring, restore) = watch::channel(if restore_pending {
+        UnitRestore::Pending
+    } else {
+        UnitRestore::Finished
+    });
     let task = nervix_primitives::task::spawn(async move {
         // The unit holds its commands as a production unit does; an inspection sends it none.
         let _held_commands = held_commands;
+        let _restoring = restoring;
         while let Some(read) = requests.recv().await {
             nervix_primitives::task::consume_budget().await;
-            let ProcessorUnitRead::SelectStateBranches {
-                selection,
-                response,
-            } = read;
-            SelectedStateBranches::answer(response, &instances, selection, restore_pending);
+            match read {
+                ProcessorUnitRead::SelectStateBranches {
+                    selection,
+                    response,
+                } => {
+                    SelectedStateBranches::answer(response, &instances, selection, restore_pending);
+                }
+                ProcessorUnitRead::FindStateBranch { key, response } => {
+                    SelectedStateBranch::answer(response, &instances, key, restore_pending);
+                }
+            }
         }
     });
     let (held_rows, _unit) = watch::channel(HeldRowOrdering::Continues);
     ScheduledNodeTask {
         commands,
         reads,
+        restore,
         held_rows,
         task,
     }
@@ -853,7 +866,7 @@ fn gathering_nested_columns_charges_selected_values_and_their_offsets() {
         key_fields: Vec::new(),
     };
     assert_eq!(section.payload[0].len(), 2);
-    memory::assert_buffers(&[section], admitted);
+    memory::assert_buffers(section.columns(), admitted);
     assert!(
         admitted < 100_000,
         "the unselected string never joins the output charge"

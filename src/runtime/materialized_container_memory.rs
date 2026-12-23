@@ -33,6 +33,7 @@ use std::mem::size_of;
 use arch_into::ArchInto as _;
 use arrow_schema::Schema as ArrowSchema;
 use error_stack::{Report, ResultExt as _};
+use meticulous::OptionExt as _;
 use nervix_execution::{ChargedBytes, CpuSemaphore, Executor, MemoryClass, Reservation};
 use nervix_models::{InheritedRemoteBranchKey, RemoteRuntimeElementValue, RemoteRuntimeField};
 
@@ -565,6 +566,9 @@ pub(in crate::runtime) struct ContainerOpening {
     pub(in crate::runtime) sections: u64,
     /// The opened rows' views and uniqueness table.
     pub(in crate::runtime) metadata: u64,
+    /// The most an opener that copies the container's sections one after another holds of the bulk
+    /// class at once: the header or one section, beside its decoder's scratch.
+    pub(in crate::runtime) working: u64,
 }
 
 impl ContainerOpening {
@@ -620,6 +624,8 @@ struct OpeningCount<'a> {
     scratch: u64,
     /// What the opened rows keep of the sections added so far.
     sections: u64,
+    /// The most the header or any one section added so far takes beside its scratch.
+    working: u64,
 }
 
 impl<'a> OpeningCount<'a> {
@@ -646,6 +652,9 @@ impl<'a> OpeningCount<'a> {
             kept_metadata: metadata,
             scratch: header_bytes(),
             sections: 0,
+            working: header_bytes()
+                .checked_mul(2)
+                .assured("two copies of a header of a few words fit u64"),
         })
     }
 
@@ -684,6 +693,13 @@ impl<'a> OpeningCount<'a> {
             .sections
             .checked_add(opening.kept)
             .ok_or_else(too_large)?;
+        for (section, scratch) in [
+            (group.identities, opening.identity_scratch),
+            (group.columns, opening.column_scratch),
+        ] {
+            let working = section.max(1).checked_add(scratch).ok_or_else(too_large)?;
+            self.working = self.working.max(working);
+        }
         Ok(())
     }
 
@@ -693,6 +709,7 @@ impl<'a> OpeningCount<'a> {
             scratch: self.scratch,
             sections: self.sections,
             metadata: self.metadata,
+            working: self.working,
         }
     }
 }

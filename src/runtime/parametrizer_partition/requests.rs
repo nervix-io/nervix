@@ -122,7 +122,7 @@ impl Runtime {
                     BranchDecisionKind::Keep | BranchDecisionKind::Drain => {}
                 }
             }
-            service.publish(publication);
+            service.publish_own(owner, publication);
         }
         if owner.needs_resync {
             self.persist_partition_registry(owner).map_err(|error| {
@@ -198,7 +198,7 @@ impl Runtime {
                 return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
             }
             if let Some(publication) = &publication {
-                service.publish(publication);
+                service.publish_own(owner, publication);
             }
             if owner.needs_resync {
                 self.persist_partition_registry(owner).map_err(|error| {
@@ -386,13 +386,13 @@ impl Runtime {
         loop {
             let entries = view
                 .branches
-                .iter()
+                .values()
                 .skip(start)
                 .take(count)
-                .map(|(key, entry)| BranchTableEntryWire {
-                    key: BranchKey::to_remote_key(&Some(key.key().clone())),
-                    incarnation: entry.incarnation,
-                    draining: entry.draining,
+                .map(|branch| BranchTableEntryWire {
+                    key: BranchKey::to_remote_key(&Some(branch.key.clone())),
+                    incarnation: branch.entry.incarnation,
+                    draining: branch.entry.draining,
                 })
                 .collect();
             let answer = BranchOwnershipAnswer::Table {

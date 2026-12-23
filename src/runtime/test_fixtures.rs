@@ -62,10 +62,12 @@ pub(super) fn scheduled_unit_without_reads(
 ) -> ScheduledNodeTask {
     let (reads, _unread) =
         mpsc::channel(crate::runtime::processor_branch_task::PROCESSOR_UNIT_READ_CAPACITY);
+    let (_restoring, restore) = watch::channel(UnitRestore::Finished);
     let (held_rows, _unit) = watch::channel(HeldRowOrdering::Continues);
     ScheduledNodeTask {
         commands,
         reads,
+        restore,
         held_rows,
         task,
     }

@@ -8,7 +8,7 @@
 use std::{fs, ops::Range, path::PathBuf};
 
 use arch_into::ArchInto as _;
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
 use nervix_primitives::time::Instant;
 use nervix_server::runtime::branch_table_benchmark::{
@@ -48,10 +48,14 @@ struct Samples {
     resolve_mostly_present: Vec<f64>,
     /// The same, when 9 of 10 records name a new key.
     resolve_mostly_new: Vec<f64>,
-    /// Placing a new key below the partition's limit and publishing the decision.
+    /// Placing a new key below the partition's limit and showing the decision on the owner's node.
     create: Vec<f64>,
-    /// Expiring one idle branch of a batch and publishing the decision.
+    /// Applying that decision on another node that follows the partition.
+    follow_create: Vec<f64>,
+    /// Expiring one idle branch of a batch and showing the decision on the owner's node.
     expire: Vec<f64>,
+    /// Applying one branch's share of that decision on another node.
+    follow_expire: Vec<f64>,
     /// Placing a new key at the partition's limit, which retires the least recently active branch.
     retire_and_create: Vec<f64>,
     /// What the owner keeps for each branch, in bytes.
@@ -106,7 +110,9 @@ fn measure(keys: BranchTableKeys, branches: u64, effort: Effort) -> Samples {
         resolve_mostly_present: Vec::new(),
         resolve_mostly_new: Vec::new(),
         create: Vec::new(),
+        follow_create: Vec::new(),
         expire: Vec::new(),
+        follow_expire: Vec::new(),
         retire_and_create: Vec::new(),
         owned_bytes: per_branch(footprint.owned, branches),
         followed_bytes: per_branch(footprint.followed, branches),
@@ -158,23 +164,34 @@ fn measure(keys: BranchTableKeys, branches: u64, effort: Effort) -> Samples {
     let held = i64::try_from(branches).assured("a measured partition's branches fit i64");
     for _ in 0..effort.rounds {
         let input = benchmark.new_keys(fresh(batch));
+        let mut decisions = None;
+        samples.create.push(per_operation(batch, || {
+            decisions = Some(benchmark.place(input));
+        }));
+        let created = decisions.take().verified("the round placed its keys");
         samples
-            .create
-            .push(per_operation(batch, || benchmark.place(input)));
+            .follow_create
+            .push(per_operation(batch, || benchmark.follow(created)));
+        samples.expire.push(per_operation(batch, || {
+            decisions = Some(benchmark.expire_all_but(held));
+        }));
+        let expired = decisions.take().verified("the round expired its branches");
         samples
-            .expire
-            .push(per_operation(batch, || benchmark.expire_all_but(held)));
+            .follow_expire
+            .push(per_operation(batch, || benchmark.follow(expired)));
         assert_eq!(benchmark.branches(), branches);
     }
     benchmark.close_to_new_branches();
-    // The owner counts its active branches for every key it places at its limit, so one placement
-    // costs as much as its partition is large.
+    // Retiring the least recently active branch moves every other one up in the registry's activity
+    // order, so one placement costs as much as its partition is large.
     let retired = (100_000 / branches).clamp(3, 100);
     for _ in 0..effort.rounds {
         let input = benchmark.new_keys(fresh(retired));
-        samples
-            .retire_and_create
-            .push(per_operation(retired, || benchmark.place(input)));
+        let mut decisions = None;
+        samples.retire_and_create.push(per_operation(retired, || {
+            decisions = Some(benchmark.place(input));
+        }));
+        benchmark.follow(decisions.verified("the round placed its keys"));
         assert_eq!(benchmark.branches(), branches);
     }
     samples
@@ -193,14 +210,16 @@ fn main() {
     }
     println!("nanoseconds per operation, fastest and middle round; bytes per branch");
     println!(
-        "{:<13}{:>8}{:>14}{:>16}{:>14}{:>14}{:>14}{:>18}{:>8}{:>10}",
+        "{:<13}{:>8}{:>12}{:>16}{:>12}{:>12}{:>15}{:>15}{:>15}{:>16}{:>8}{:>10}",
         "keys",
         "branches",
         "make key",
         "mostly present",
         "mostly new",
         "create",
+        "follow create",
         "expire",
+        "follow expire",
         "retire+create",
         "owner",
         "follower"
@@ -215,14 +234,16 @@ fn main() {
                 format!("{:.0}/{:.0}", ordered[0], ordered[ordered.len() / 2])
             };
             println!(
-                "{:<13}{:>8}{:>14}{:>16}{:>14}{:>14}{:>14}{:>18}{:>8.0}{:>10.0}",
+                "{:<13}{:>8}{:>12}{:>16}{:>12}{:>12}{:>15}{:>15}{:>15}{:>16}{:>8.0}{:>10.0}",
                 samples.keys,
                 samples.branches,
                 shown(&samples.make_key),
                 shown(&samples.resolve_mostly_present),
                 shown(&samples.resolve_mostly_new),
                 shown(&samples.create),
+                shown(&samples.follow_create),
                 shown(&samples.expire),
+                shown(&samples.follow_expire),
                 shown(&samples.retire_and_create),
                 samples.owned_bytes,
                 samples.followed_bytes,

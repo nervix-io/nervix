@@ -53,7 +53,7 @@ impl Runtime {
         }
         self.persist_partition_registry(owner)?;
         if let Some(service) = service {
-            service.publish(&publication);
+            service.publish_own(owner, &publication);
         }
         Ok(())
     }

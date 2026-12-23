@@ -138,6 +138,19 @@ impl MaterializedRelayPublication {
         }
     }
 
+    /// Whether any state of this relay unit is installed, of the whole unit or of one branch.
+    pub(in crate::runtime) fn holds_state(&self) -> bool {
+        let routes = self.current.load();
+        routes
+            .values()
+            .any(|route| route.materialized_read().is_some())
+    }
+
+    /// The state installed for the whole unit, which holds the records of all of its branches.
+    pub(in crate::runtime) fn unit_state(&self) -> Option<MaterializedRelayStateRead> {
+        self.current.load().get(&None)?.materialized_read()
+    }
+
     /// Whether a copy of any branch state of this relay unit is installed and current.
     pub(in crate::runtime) fn holds_current_state(&self) -> bool {
         self.current.load().values().any(|route| route.is_current())

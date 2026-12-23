@@ -231,6 +231,12 @@ pub(super) enum ProcessorUnitRead {
         selection: nervix_models::StateInspectionBranchSelection,
         response: oneshot::Sender<error_stack::Result<SelectedStateBranches, BranchStateReadError>>,
     },
+    /// Names the branch task that runs for one key, without waiting for it.
+    FindStateBranch {
+        key: Option<BranchKey>,
+        response:
+            oneshot::Sender<error_stack::Result<Option<SelectedStateBranch>, BranchStateReadError>>,
+    },
 }
 
 /// How many reads a unit's read channel queues. A reader waits for room, and every read awaits
@@ -285,6 +291,9 @@ pub(super) struct ProcessorNodeChannels {
     /// A sender into `commands` the supervisor hands its claim tasks, present while its
     /// parametrizer's keys move between units.
     pub(super) claim_reports: Option<mpsc::Sender<ProcessorNodeCommand>>,
+    /// Where the supervisor tells that it runs every branch it restores. It drops the sender as it
+    /// ends.
+    pub(super) restore: watch::Sender<UnitRestore>,
 }
 
 /// Whether the key that admitted the rows a reorderer holds outlives the unit that holds them.
@@ -393,10 +402,12 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
     } else {
         None
     };
+    let (restore_tx, restore) = watch::channel(UnitRestore::Pending);
     let channels = ProcessorNodeChannels {
         commands: command_rx,
         reads: read_rx,
         claim_reports,
+        restore: restore_tx,
     };
     let task = if template.owner.node.kind == ModelKind::Inferencer {
         let metrics = context.runtime_handle.inferencer_state_metrics(
@@ -431,6 +442,7 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
     ScheduledNodeTask {
         commands,
         reads,
+        restore,
         held_rows,
         task,
     }

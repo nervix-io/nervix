@@ -12,7 +12,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use std::num::NonZeroU64;
+use std::{mem::size_of, num::NonZeroU64};
 
 use ahash::HashSet;
 use meticulous::OptionExt as _;
@@ -20,11 +20,20 @@ use nervix_execution::{HeldBytes, HeldLine};
 use nervix_primitives::sync::Arc;
 
 use super::state_memory::slots;
+use crate::std_collection_memory::{grown_vector_peak, hash_set_bytes, hash_table_peak};
 
 /// Where a journal lists one entry it holds: entries are listed in the order they were held. The
 /// identity is never zero, so a holder keeps an optional one in eight bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct HeldEntry(NonZeroU64);
+
+impl HeldEntry {
+    /// The entry's number. A journal numbers what it holds upwards for as long as it lives, and
+    /// uses no number twice.
+    pub(super) fn number(self) -> u64 {
+        self.0.get()
+    }
+}
 
 /// The entries one holder holds, in the order it took them, kept so that a snapshot of them costs
 /// two pointer copies whatever the holder holds.
@@ -323,6 +332,18 @@ impl<E> HeldRowsSnapshot<E> {
             .collect()
     }
 
+    /// What listing the entries takes at most beside the snapshot, or nothing when that does not
+    /// fit a `u64`. At most as many entries were released since the base as are held, so at most
+    /// twice as many were taken since.
+    pub(super) fn listing_bytes(&self) -> Option<u64> {
+        let held = self.held.checked_mul(size_of::<(HeldEntry, &E)>())?;
+        let taken = grown_vector_peak(held.checked_mul(2)?)?;
+        let released = hash_table_peak(hash_set_bytes::<HeldEntry>(self.held)?)?;
+        let lists = u64::try_from(held.checked_add(taken)?).ok()?;
+        lists.checked_add(released)
+    }
+
+    /// The entries held with their identities, in the order they were held.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(
@@ -330,7 +351,7 @@ impl<E> HeldRowsSnapshot<E> {
                       entries held and the releases since the base"
         )
     )]
-    fn held_entries(&self) -> Vec<(HeldEntry, &E)> {
+    pub(super) fn held_entries(&self) -> Vec<(HeldEntry, &E)> {
         let mut released = HashSet::default();
         // What was taken since the base, newest first: the groups newest first, and each group's
         // changes from its newest.

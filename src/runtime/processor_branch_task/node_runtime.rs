@@ -37,6 +37,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         commands: command_rx,
         mut reads,
         mut claim_reports,
+        restore: restore_state,
     } = channels;
     let ProcessorRuntimeContext {
         runtime_handle,
@@ -242,6 +243,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             match installed {
                 Ok(recoveries) => {
                     pending_restore = None;
+                    restore_state.send_replace(UnitRestore::Finished);
                     lifecycle_offers.resumed(instances.appearances());
                     if recoveries.any() && template.parametrizer.is_some() {
                         windows_await_list = true;
@@ -624,6 +626,10 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     selection,
                     pending_restore.is_some(),
                 );
+                continue;
+            }
+            UnitEvent::Read(Some(ProcessorUnitRead::FindStateBranch { key, response })) => {
+                SelectedStateBranch::answer(response, &instances, key, pending_restore.is_some());
                 continue;
             }
             UnitEvent::Read(None) => {

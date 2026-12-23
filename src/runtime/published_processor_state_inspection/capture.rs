@@ -8,7 +8,7 @@
 use super::*;
 
 impl ReadPlan {
-    fn prepare(
+    pub(super) fn prepare(
         operation: &RelayProcessorOperationTemplate,
         memory: &mut Reservation,
         cancellation: &Cancellation,
@@ -404,6 +404,47 @@ pub(super) async fn open_sealed_window(
         .map_err(unopened_window)?;
     decoded.metadata = Some(admitted._memory);
     Ok(decoded)
+}
+
+/// Opens the sealed window of `generation` within what `node` has free at this moment, or answers
+/// nothing when that is too little. It waits for no memory, so a page asks for a window this way
+/// that it can go without.
+pub(super) async fn try_open_sealed_window(
+    node: &Executor,
+    generation: StdArc<Generation<Option<WindowPublishedSnapshot>>>,
+    schemas: WindowSnapshotSchemas<'_>,
+) -> ReadResult<Option<AdmittedWindowSnapshot>> {
+    let sealed = sealed_publication(&generation)
+        .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?;
+    let length = u64::try_from(sealed.len()).assured("a resident window's length fits u64");
+    let metadata = WindowCheckpointLayout::metadata_share(length).map_err(unopened_window)?;
+    let Ok(metadata) = node.try_reserve(MemoryClass::RestoreMetadata, metadata) else {
+        return Ok(None);
+    };
+    let (generation, admitted) = WindowCheckpointLayout::open_owned(
+        &node.allowance_of(metadata),
+        generation,
+        sealed_publication,
+    )
+    .await
+    .map_err(unopened_window)?;
+    let admitted = admitted.ok_or_else(|| Report::new(ProcessorStatePageError::Unrestored))?;
+    let payload = sealed_publication(&generation)
+        .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?;
+    let need = WindowOpeningNeed::of(payload, node, &schemas, &admitted.layout)
+        .map_err(unopened_window)?;
+    let Ok(kept) = node.try_reserve(MemoryClass::StateRead, need.kept) else {
+        return Ok(None);
+    };
+    let Ok(working) = node.try_reserve(MemoryClass::Bulk, need.working) else {
+        return Ok(None);
+    };
+    let within = node.allowance_of(kept).allowance_of(working);
+    let mut decoded = decode_window_processor_layout(payload, &within, schemas, admitted.layout)
+        .await
+        .map_err(unopened_window)?;
+    decoded.metadata = Some(admitted._memory);
+    Ok(Some(decoded))
 }
 
 /// Why a page could not open a sealed window. A window larger than a whole memory class is one this

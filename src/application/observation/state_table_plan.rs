@@ -208,7 +208,7 @@ pub(crate) fn plan_direct_lookup(
     DirectStateTableLookup { partition, branch }
 }
 
-fn collect_conjuncts<'a>(expr: &'a Expression, out: &mut Vec<&'a Expression>) {
+pub(super) fn collect_conjuncts<'a>(expr: &'a Expression, out: &mut Vec<&'a Expression>) {
     if let Expression::Binary {
         operator: BinaryOperator::And,
         left,
@@ -236,7 +236,7 @@ fn match_field_equality<'a>(
     }
 }
 
-fn extract_signed_integer(expr: &Expression) -> Option<i128> {
+pub(super) fn extract_signed_integer(expr: &Expression) -> Option<i128> {
     match expr {
         Expression::Literal(Literal::I64(value)) => Some(i128::from(*value)),
         Expression::Unary {
@@ -347,7 +347,7 @@ fn extract_branch_float_literal(inner: &Expression, expected: &ParseAsType) -> O
     JsonNumber::from_f64(normalized).map(JsonValue::Number)
 }
 
-fn extract_float_literal(expr: &Expression) -> Option<f64> {
+pub(super) fn extract_float_literal(expr: &Expression) -> Option<f64> {
     match expr {
         Expression::Literal(Literal::F64(value)) => Some(value.value()),
         Expression::Unary {

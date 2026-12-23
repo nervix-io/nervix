@@ -1,0 +1,713 @@
+//! The rows that reorderers and correlators hold, as state tables.
+//!
+//! Layer: data plane.
+//! - **Owns.** Finding the running branch of one key, the order and the positions of the rows it
+//!   holds, and the columns those rows give a page.
+//! - **Depends on.** The unit task's registry of branches, what a branch task answers an
+//!   inspection with, and the page driver.
+//! - **Must not know.** How rows come to be held or released, conditions, or how a page travels.
+//!
+//! A page asks the unit for one branch at a time, by the key its walk has come to, and then the
+//! branch for what it held at the end of its last event. The unit answers beside its data work and
+//! the branch beside its current event, so a read waits for neither.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(data_plane, reason = "owns the boundary declared above")
+)]
+#![cfg_attr(
+    nervix_lint,
+    nervix::context(
+        observer,
+        reason = "operator inspections read what a branch task holds on explicit request"
+    )
+)]
+
+use nervix_models::HeldRowPosition;
+use nervix_vm::TypedArray;
+
+use super::{memory as page_memory, *};
+use crate::runtime::{
+    processor_key_columns::named_key_column,
+    state_table_read::{
+        HeldRecordNumber, OpenLimits, Opened, PageKey, ReadProgress, RowCharge, RowStep,
+        StateTableColumns, StateTablePage, StateTableRead, StateTableSource, TableBranches,
+        read_page,
+    },
+};
+
+type ReadResult<T> = error_stack::Result<T, ProcessorStatePageError>;
+
+impl Runtime {
+    /// Reads a page of the rows that the branches of a reorderer or correlator unit hold.
+    pub(in crate::runtime) async fn read_held_table(
+        &self,
+        executor: &Executor,
+        read: &StateTableRead<'_>,
+        processor: &NodeRef,
+        section: ProcessorStateSection,
+        branches: &TableBranches,
+        progress: &ReadProgress,
+    ) -> ReadResult<StateTablePage> {
+        // A stopped domain runs neither a unit nor a branch table. That no unit runs is what its
+        // reader has to learn.
+        let unit = HeldUnit {
+            reads: self.processor_unit_reads(read.domain, processor, read.unit)?,
+        };
+        let branches = branches.published(self, read, processor)?;
+        match (processor.kind, section) {
+            (ModelKind::Reorderer, ProcessorStateSection::Pending) => {
+                let source = PendingTable {
+                    unit,
+                    key_fields: None,
+                };
+                read_page(executor, source, branches, read, progress).await
+            }
+            (ModelKind::Correlator, ProcessorStateSection::Left) => {
+                let source = WaitingTable {
+                    unit,
+                    side: CorrelatorSide::Left,
+                };
+                read_page(executor, source, branches, read, progress).await
+            }
+            (ModelKind::Correlator, ProcessorStateSection::Right) => {
+                let source = WaitingTable {
+                    unit,
+                    side: CorrelatorSide::Right,
+                };
+                read_page(executor, source, branches, read, progress).await
+            }
+            _ => Err(Report::new(ProcessorStatePageError::NoSuchTable)),
+        }
+    }
+
+    /// Where the task of one processor unit takes its reads.
+    pub(super) fn processor_unit_reads(
+        &self,
+        domain: &DomainName,
+        processor: &NodeRef,
+        unit: Unit,
+    ) -> ReadResult<mpsc::Sender<ProcessorUnitRead>> {
+        let execution = self
+            .inner
+            .executions
+            .get(domain)
+            .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?;
+        let task = execution
+            .node_tasks
+            .get(&NodeUnitRef::new(processor.clone(), unit))
+            .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?;
+        Ok(task.reads.clone())
+    }
+}
+
+impl SelectedStateBranch {
+    /// Answers which branch a unit runs for `key`. A unit that has not restored its branches yet
+    /// cannot tell, so it refuses rather than hiding what it is about to install. Asking is no
+    /// activity of the branch.
+    pub(in crate::runtime) fn answer(
+        response: oneshot::Sender<error_stack::Result<Option<Self>, BranchStateReadError>>,
+        instances: &ProcessorBranches,
+        key: Option<BranchKey>,
+        restore_pending: bool,
+    ) {
+        let answer = if restore_pending {
+            Err(Report::new(BranchStateReadError::Unrestored))
+        } else {
+            Ok(Self::running(instances, key))
+        };
+        response
+            .send(answer)
+            .means_peer_left("processor state inspection requester");
+    }
+
+    /// The branch that runs for `key`. One that a step of the unit is changing holds nothing a
+    /// table lists: these processors change a branch only to end it.
+    fn running(instances: &ProcessorBranches, key: Option<BranchKey>) -> Option<Self> {
+        let slot = instances.get(&key)?;
+        slot.live()?;
+        Some(Self { key, slot })
+    }
+}
+
+impl HeldRowsView {
+    /// Whether a table of the branch may list a row. State of another kind is left to the reader of
+    /// the table, which refuses it.
+    fn may_list_rows(&self) -> bool {
+        match self {
+            Self::Reorderer(held) => held
+                .routes
+                .iter()
+                .flat_map(|routes| routes.iter())
+                .any(|route| !route.batches.is_empty()),
+            Self::Correlator(held) => !held.left.is_empty() || !held.right.is_empty(),
+            Self::Unsupported => true,
+        }
+    }
+}
+
+/// The task that runs the branches of one processor unit.
+struct HeldUnit {
+    reads: mpsc::Sender<ProcessorUnitRead>,
+}
+
+impl HeldUnit {
+    /// What the branch of `key` held at the end of its last event.
+    async fn open(&self, key: &PageKey, limits: OpenLimits) -> ReadResult<Opened<HeldRowsView>> {
+        let held = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait for what a branch holds by the read's time limit",
+            timeout_at(limits.deadline, self.held_rows(key.state_key())),
+        )
+        .await;
+        let Ok(held) = held else {
+            return Ok(Opened::Full);
+        };
+        match held? {
+            Some(view) if view.may_list_rows() => Ok(Opened::Held(view)),
+            Some(_) | None => Ok(Opened::Absent),
+        }
+    }
+
+    async fn held_rows(&self, key: Option<BranchKey>) -> ReadResult<Option<HeldRowsView>> {
+        let mut running = self.find(&key).await?;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let Some(asked) = running else {
+                return Ok(None);
+            };
+            let error = match inspect_branch_view(asked.task()).await {
+                Ok(view) => return Ok(Some(view.held)),
+                Err(error) => error,
+            };
+            // A unit takes a branch from its registry before it stops the branch's task. It now
+            // runs none for the key, or another one. A task that ended without that stays listed,
+            // and nothing can say what its branch holds.
+            running = self.find(&key).await?;
+            if let Some(listed) = &running
+                && Arc::ptr_eq(&listed.slot, &asked.slot)
+            {
+                return Err(error.change_context(ProcessorStatePageError::Branch));
+            }
+        }
+    }
+
+    /// The branch the unit runs for `key`.
+    async fn find(&self, key: &Option<BranchKey>) -> ReadResult<Option<SelectedStateBranch>> {
+        let (response, found) = oneshot::channel();
+        self.reads
+            .send(ProcessorUnitRead::FindStateBranch {
+                key: key.clone(),
+                response,
+            })
+            .await
+            .map_err(|_| Report::new(ProcessorStatePageError::Unavailable))?;
+        match found.await {
+            Ok(found) => found.map_err(unanswered_unit),
+            Err(_) => Err(Report::new(ProcessorStatePageError::Unavailable)),
+        }
+    }
+}
+
+/// Why a unit did not tell which branches it runs.
+pub(super) fn unanswered_unit(
+    error: Report<BranchStateReadError>,
+) -> Report<ProcessorStatePageError> {
+    let context = match error.current_context() {
+        BranchStateReadError::Unrestored => ProcessorStatePageError::Unrestored,
+        _ => ProcessorStatePageError::Branch,
+    };
+    error.change_context(context)
+}
+
+/// The rows a reorderer holds back.
+struct PendingTable {
+    unit: HeldUnit,
+    /// The fields of the ordering key, as the first branch the page opened names them.
+    key_fields: Option<Vec<FieldRef>>,
+}
+
+/// What one branch of a reorderer holds back.
+struct PendingBranch {
+    held: ReordererHeldRows,
+    /// How many parts the ordering key of a row has.
+    key_parts: usize,
+    /// Holds the list of a route's batches while the page goes through them.
+    _listing: Reservation,
+}
+
+/// One row a reorderer holds back on one output route.
+struct PendingRow {
+    row: RuntimeRow,
+    /// The ordering keys of the row's batch, one for each of its rows.
+    row_order: Arc<ReordererOrdering>,
+    /// The route the row waits on, numbered from zero in declaration order.
+    output: u32,
+    received_at: Timestamp,
+    /// When the route releases its rows, as the branch would have done it when it was asked.
+    release_at: Timestamp,
+}
+
+impl PendingRow {
+    fn key(&self) -> &[ReorderKeyPart] {
+        &self.row_order[self.row.row_index()].key
+    }
+}
+
+/// The rows of one branch after a position: route after route, and in each route in the order the
+/// reorderer took them.
+struct PendingRows<'a> {
+    branch: &'a PendingBranch,
+    after: Option<HeldRowPosition>,
+    routes: std::iter::Skip<std::iter::Enumerate<std::slice::Iter<'a, ReordererRouteHeld>>>,
+    route: Option<PendingRouteRows<'a>>,
+}
+
+/// The rows of one route, batch after batch.
+struct PendingRouteRows<'a> {
+    output: u32,
+    release_at: Timestamp,
+    batches: std::vec::IntoIter<&'a HeldReordererBatch>,
+    batch: Option<PendingBatchRows<'a>>,
+}
+
+struct PendingBatchRows<'a> {
+    held: &'a HeldReordererBatch,
+    /// The indexes of the rows that are still to come.
+    rows: std::ops::Range<usize>,
+}
+
+impl<'a> PendingRows<'a> {
+    fn of(branch: &'a PendingBranch, after: Option<HeldRowPosition>) -> Self {
+        let first: usize = match after {
+            Some(after) => after.route.arch_into(),
+            None => 0,
+        };
+        let routes = branch.held.routes.as_deref().unwrap_or_default();
+        Self {
+            branch,
+            after,
+            routes: routes.iter().enumerate().skip(first),
+            route: None,
+        }
+    }
+
+    /// Goes on to the next row, batch or route. Tells nothing when the last route has ended.
+    fn step(&mut self) -> error_stack::Result<Option<PendingStep>, BranchStateReadError> {
+        loop {
+            let Some(route) = &mut self.route else {
+                let Some((index, held)) = self.routes.next() else {
+                    return Ok(None);
+                };
+                self.route = PendingRouteRows::of(index, held, &self.branch.held)?;
+                continue;
+            };
+            let Some(batch) = &mut route.batch else {
+                let Some(held) = route.batches.next() else {
+                    self.route = None;
+                    continue;
+                };
+                let rows = 0..held.batch.batch().num_rows();
+                let mut batch = PendingBatchRows { held, rows };
+                if let Some(after) = self.after
+                    && after.route == route.output
+                {
+                    batch.skip_through(after.arrival);
+                }
+                if batch.rows.is_empty() {
+                    return Ok(Some(RowStep::Passed));
+                }
+                route.batch = Some(batch);
+                continue;
+            };
+            let Some(index) = batch.rows.next() else {
+                route.batch = None;
+                continue;
+            };
+            let held = batch.held;
+            return Ok(Some(route.row(held, index, self.branch.key_parts)?));
+        }
+    }
+}
+
+type PendingStep = RowStep<HeldRowPosition, PendingRow>;
+
+impl Iterator for PendingRows<'_> {
+    type Item = ReadResult<PendingStep>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.step()
+            .change_context(ProcessorStatePageError::Columns)
+            .transpose()
+    }
+}
+
+impl<'a> PendingRouteRows<'a> {
+    /// The rows of the route at `index`, or nothing when it holds none.
+    fn of(
+        index: usize,
+        route: &'a ReordererRouteHeld,
+        held: &ReordererHeldRows,
+    ) -> error_stack::Result<Option<Self>, BranchStateReadError> {
+        let batches = route.batches.entries();
+        let Some(first) = batches.first() else {
+            return Ok(None);
+        };
+        let flush = route
+            .flush
+            .ok_or_else(|| Report::new(BranchStateReadError::Row))?;
+        let release_at = flush.release_at(first.received_at, held.max_time, held.taken_at);
+        let output = u32::try_from(index).map_err(|_| Report::new(BranchStateReadError::Row))?;
+        Ok(Some(Self {
+            output,
+            release_at,
+            batches: batches.into_iter(),
+            batch: None,
+        }))
+    }
+
+    fn row(
+        &self,
+        held: &HeldReordererBatch,
+        index: usize,
+        key_parts: usize,
+    ) -> error_stack::Result<PendingStep, BranchStateReadError> {
+        let Some(order) = held.row_order.get(index) else {
+            return Err(Report::new(BranchStateReadError::OrderKey));
+        };
+        if order.key.len() != key_parts {
+            return Err(Report::new(BranchStateReadError::OrderKey));
+        }
+        let Some(metadata) = held.metadata.row(index) else {
+            return Err(Report::new(BranchStateReadError::Row));
+        };
+        let row = RuntimeRow::new(held.batch.clone(), index, metadata)
+            .change_context(BranchStateReadError::Row)?;
+        Ok(RowStep::Row {
+            position: HeldRowPosition {
+                route: self.output,
+                arrival: order.arrival_sequence,
+            },
+            row: PendingRow {
+                row,
+                row_order: held.row_order.clone(),
+                output: self.output,
+                received_at: held.received_at,
+                release_at: self.release_at,
+            },
+        })
+    }
+}
+
+impl PendingBatchRows<'_> {
+    /// Leaves out the rows that arrived up to `arrival`. A reorderer numbers its rows as they
+    /// arrive, so the numbers of a batch rise with the indexes of its rows.
+    fn skip_through(&mut self, arrival: u64) {
+        let passed = self
+            .held
+            .row_order
+            .partition_point(|order| order.arrival_sequence <= arrival);
+        self.rows.start = passed.min(self.rows.end);
+    }
+}
+
+impl StateTableSource for PendingTable {
+    type Branch = PendingBranch;
+    type Position = HeldRowPosition;
+    type Row = PendingRow;
+
+    async fn open(
+        &mut self,
+        executor: &Executor,
+        key: &PageKey,
+        limits: OpenLimits,
+    ) -> ReadResult<Opened<PendingBranch>> {
+        let held = match self.unit.open(key, limits).await? {
+            Opened::Held(HeldRowsView::Reorderer(held)) => held,
+            Opened::Held(_) => return Err(Report::new(ProcessorStatePageError::NoSuchTable)),
+            Opened::Absent => return Ok(Opened::Absent),
+            Opened::Full => return Ok(Opened::Full),
+        };
+        let fields = reorderer_key_fields(&held)?;
+        let key_parts = fields.len();
+        // One unit runs one program for all of its branches, so they agree on the key's fields.
+        if *self.key_fields.get_or_insert_with(|| fields.clone()) != fields {
+            return Err(Report::new(ProcessorStatePageError::Columns));
+        }
+        let mut listing = 0;
+        for route in held.routes.as_deref().unwrap_or_default() {
+            listing = listing.max(listing_charge(&route.batches)?);
+        }
+        let listing = limits
+            .charging
+            .reserve(executor, MemoryClass::Bulk, listing)
+            .await?;
+        Ok(match listing {
+            Some(listing) => Opened::Held(PendingBranch {
+                held,
+                key_parts,
+                _listing: listing,
+            }),
+            None => Opened::Full,
+        })
+    }
+
+    fn rows<'a>(
+        &'a self,
+        branch: &'a PendingBranch,
+        after: Option<HeldRowPosition>,
+    ) -> impl Iterator<Item = ReadResult<PendingStep>> + Send + 'a {
+        PendingRows::of(branch, after)
+    }
+
+    fn bytes(&self, row: &PendingRow) -> ReadResult<u64> {
+        Ok(held_row_bytes(&row.row))
+    }
+
+    fn charge(&self, row: &PendingRow, bytes: u64, first: bool) -> ReadResult<RowCharge> {
+        let timing = page_memory::slots::<i64>(2)?;
+        let metadata = page_memory::add(timing, page_memory::slots::<u32>(1)?)?;
+        let mut columns = page_memory::add(
+            page_memory::payload_row(&row.row, first)?,
+            page_memory::fixed_columns(metadata, 3, first)?,
+        )?;
+        let mut body = page_memory::add(bytes, metadata)?;
+        for (field, part) in self.named_key_fields().iter().zip(row.key()) {
+            let values = page_memory::add(page_memory::slots::<u64>(1)?, part.value_bytes())?;
+            // A decimal's column is wider than the one slot any other scalar takes.
+            body = page_memory::add(body, values.max(part.projected_bytes()))?;
+            columns = page_memory::add(
+                columns,
+                page_memory::key_part(part, field.data_type(), first)?,
+            )?;
+        }
+        Ok(RowCharge { columns, body })
+    }
+
+    /// The columns of the rows' own schema, then their route, received time and release deadline.
+    fn state_column<'a>(
+        &'a self,
+        index: usize,
+        rows: impl ExactSizeIterator<Item = &'a PendingRow> + Clone,
+    ) -> ReadResult<TypedArray> {
+        let Some(first) = rows.clone().next() else {
+            return Err(Report::new(ProcessorStatePageError::Filter));
+        };
+        let column = match index.checked_sub(first.row.batch().batch().num_columns()) {
+            None => {
+                let rows = rows.map(|row| &row.row).collect::<Vec<_>>();
+                project_runtime_rows_column(&rows, index)
+            }
+            Some(0) => Ok(TypedArray::UInt32(UInt32Array::from_iter_values(
+                rows.map(|row| row.output),
+            ))),
+            Some(1) => typed_array_from_arrow(timestamp_column(rows.map(|row| row.received_at))),
+            Some(2) => typed_array_from_arrow(timestamp_column(rows.map(|row| row.release_at))),
+            Some(_) => return Err(Report::new(ProcessorStatePageError::Filter)),
+        };
+        column.map_err(map_processor_filter_error)
+    }
+
+    fn ordering_key_column<'a>(
+        &'a self,
+        index: usize,
+        rows: impl ExactSizeIterator<Item = &'a PendingRow> + Clone,
+    ) -> ReadResult<TypedArray> {
+        let field = self
+            .named_key_fields()
+            .get(index)
+            .ok_or_else(|| Report::new(ProcessorStatePageError::Filter))?;
+        let count = rows.len();
+        let parts = rows.map(|row| &row.key()[index]);
+        let column = named_key_column(field.data_type(), parts, count)
+            .change_context(ProcessorStatePageError::Columns)?;
+        typed_array_from_arrow(column).map_err(map_processor_filter_error)
+    }
+
+    /// Appends the output route, the received time and the release deadline, then every field of
+    /// the ordering key, which the table names in its `ordering_key` scope.
+    fn columns(
+        self,
+        rows: Vec<PendingRow>,
+        cancellation: &Cancellation,
+    ) -> ReadResult<StateTableColumns> {
+        cancellation
+            .check()
+            .change_context(ProcessorStatePageError::Admission)?;
+        let payload = payload_columns(rows.iter().map(|row| &row.row))?;
+        let output = UInt32Array::from_iter_values(rows.iter().map(|row| row.output));
+        let mut appended: Vec<ArrayRef> = vec![
+            StdArc::new(output),
+            timestamp_column(rows.iter().map(|row| row.received_at)),
+            timestamp_column(rows.iter().map(|row| row.release_at)),
+        ];
+        let key_fields = self.key_fields.unwrap_or_default();
+        for (index, field) in key_fields.iter().enumerate() {
+            cancellation
+                .check()
+                .change_context(ProcessorStatePageError::Admission)?;
+            let parts = rows.iter().map(|row| &row.key()[index]);
+            let column = named_key_column(field.data_type(), parts, rows.len())
+                .change_context(ProcessorStatePageError::Columns)?;
+            appended.push(column);
+        }
+        Ok(StateTableColumns {
+            payload,
+            appended,
+            key_fields,
+        })
+    }
+}
+
+impl PendingTable {
+    /// The fields of the ordering key. A page has no row before it has opened a branch.
+    fn named_key_fields(&self) -> &[FieldRef] {
+        self.key_fields.as_deref().unwrap_or_default()
+    }
+}
+
+/// The records that wait for a partner on one side of a correlator.
+struct WaitingTable {
+    unit: HeldUnit,
+    side: CorrelatorSide,
+}
+
+/// What waits on that side in one branch.
+struct WaitingBranch {
+    records: HeldRowsSnapshot<HeldCorrelatorRecord>,
+    max_time: Duration,
+    /// Holds the list of the records while the page goes through them.
+    _listing: Reservation,
+}
+
+/// One record that waits for a partner.
+struct WaitingRow {
+    row: RuntimeRow,
+    received_at: Timestamp,
+    timeout_at: Timestamp,
+}
+
+impl StateTableSource for WaitingTable {
+    type Branch = WaitingBranch;
+    type Position = HeldRecordNumber;
+    type Row = WaitingRow;
+
+    async fn open(
+        &mut self,
+        executor: &Executor,
+        key: &PageKey,
+        limits: OpenLimits,
+    ) -> ReadResult<Opened<WaitingBranch>> {
+        let held = match self.unit.open(key, limits).await? {
+            Opened::Held(HeldRowsView::Correlator(held)) => held,
+            Opened::Held(_) => return Err(Report::new(ProcessorStatePageError::NoSuchTable)),
+            Opened::Absent => return Ok(Opened::Absent),
+            Opened::Full => return Ok(Opened::Full),
+        };
+        let records = match self.side {
+            CorrelatorSide::Left => held.left,
+            CorrelatorSide::Right => held.right,
+        };
+        if records.is_empty() {
+            return Ok(Opened::Absent);
+        }
+        let listing = limits
+            .charging
+            .reserve(executor, MemoryClass::Bulk, listing_charge(&records)?)
+            .await?;
+        Ok(match listing {
+            Some(listing) => Opened::Held(WaitingBranch {
+                records,
+                max_time: held.max_time,
+                _listing: listing,
+            }),
+            None => Opened::Full,
+        })
+    }
+
+    /// In the order the side took them, which is the order of their numbers.
+    fn rows<'a>(
+        &'a self,
+        branch: &'a WaitingBranch,
+        after: Option<HeldRecordNumber>,
+    ) -> impl Iterator<Item = ReadResult<RowStep<HeldRecordNumber, WaitingRow>>> + Send + 'a {
+        let mut records = branch.records.held_entries();
+        if let Some(HeldRecordNumber(after)) = after {
+            let passed = records.partition_point(|(entry, _)| entry.number() <= after);
+            records.drain(..passed);
+        }
+        records.into_iter().map(move |(entry, held)| {
+            let timeout_at = checked_add_duration_to_timestamp(held.received_at, branch.max_time);
+            Ok(RowStep::Row {
+                position: HeldRecordNumber(entry.number()),
+                row: WaitingRow {
+                    row: held.row.clone(),
+                    received_at: held.received_at,
+                    timeout_at,
+                },
+            })
+        })
+    }
+
+    fn bytes(&self, row: &WaitingRow) -> ReadResult<u64> {
+        Ok(held_row_bytes(&row.row))
+    }
+
+    fn charge(&self, row: &WaitingRow, bytes: u64, first: bool) -> ReadResult<RowCharge> {
+        let timing = page_memory::slots::<i64>(2)?;
+        Ok(RowCharge {
+            columns: page_memory::add(
+                page_memory::payload_row(&row.row, first)?,
+                page_memory::fixed_columns(timing, 2, first)?,
+            )?,
+            body: page_memory::add(bytes, timing)?,
+        })
+    }
+
+    /// The columns of the records' own schema, then when each arrived and stops waiting.
+    fn state_column<'a>(
+        &'a self,
+        index: usize,
+        rows: impl ExactSizeIterator<Item = &'a WaitingRow> + Clone,
+    ) -> ReadResult<TypedArray> {
+        let Some(first) = rows.clone().next() else {
+            return Err(Report::new(ProcessorStatePageError::Filter));
+        };
+        let column = match index.checked_sub(first.row.batch().batch().num_columns()) {
+            None => {
+                let rows = rows.map(|row| &row.row).collect::<Vec<_>>();
+                project_runtime_rows_column(&rows, index)
+            }
+            Some(0) => typed_array_from_arrow(timestamp_column(rows.map(|row| row.received_at))),
+            Some(1) => typed_array_from_arrow(timestamp_column(rows.map(|row| row.timeout_at))),
+            Some(_) => return Err(Report::new(ProcessorStatePageError::Filter)),
+        };
+        column.map_err(map_processor_filter_error)
+    }
+
+    fn columns(
+        self,
+        rows: Vec<WaitingRow>,
+        cancellation: &Cancellation,
+    ) -> ReadResult<StateTableColumns> {
+        cancellation
+            .check()
+            .change_context(ProcessorStatePageError::Admission)?;
+        Ok(StateTableColumns {
+            payload: payload_columns(rows.iter().map(|row| &row.row))?,
+            appended: vec![
+                timestamp_column(rows.iter().map(|row| row.received_at)),
+                timestamp_column(rows.iter().map(|row| row.timeout_at)),
+            ],
+            key_fields: Vec::new(),
+        })
+    }
+}
+
+/// What listing the entries of `held` takes at most. A charge is of at least one byte.
+fn listing_charge<E>(held: &HeldRowsSnapshot<E>) -> ReadResult<u64> {
+    let bytes = held
+        .listing_bytes()
+        .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
+    Ok(bytes.max(1))
+}

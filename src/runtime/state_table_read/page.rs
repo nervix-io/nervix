@@ -1,0 +1,496 @@
+//! The rows one page of a state table takes, and the memory it takes them within.
+//!
+//! Layer: data plane.
+//! - **Owns.** Taking rows into a page within its bounds, naming the branches they belong to, and
+//!   what the page sets aside for a reply to another node.
+//! - **Depends on.** What a kind of state says a row costs, the page's bulk memory and the bounds
+//!   of a page descriptor.
+//! - **Must not know.** How rows are found or judged, what other units hold, or how a reply is
+//!   encoded.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(data_plane, reason = "owns the boundary declared above")
+)]
+
+use arrow_array::ArrayRef;
+use arrow_schema::FieldRef;
+use error_stack::{Report, ResultExt as _};
+use meticulous::OptionExt as _;
+use nervix_execution::{CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation};
+use nervix_interconnect::{PoolClass, StateTableDescriptorRoom};
+use nervix_models::{SchemaField, StateTableReach, StateTableRowPositions};
+
+use super::{
+    ReadResult, StateTableSource,
+    driver::{Candidate, RowPosition as _},
+    keys::PageKey,
+};
+use crate::runtime::{
+    BranchKey,
+    processor_state_inspection::{
+        PageReply, ProcessorStatePageError, ProcessorStatePageMemory, ReplyMemory,
+        memory::{self as page_memory, VecGrowth},
+    },
+};
+
+/// How a page reaches its reader, which decides what taking a row also sets aside.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum StateTableReply {
+    /// This node presents the page itself and writes its rows as Row frames.
+    Local,
+    /// Another node reads the page.
+    Remote(RemoteStateTableReply),
+}
+
+/// What a page sets aside to travel as a descriptor and Arrow bodies.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RemoteStateTableReply {
+    /// What the page may still put into its descriptor.
+    room: StateTableDescriptorRoom,
+    /// The memory the descriptor is encoded within.
+    descriptor: u64,
+    /// The most the framing of one body adds to its rows.
+    framing: u64,
+    /// The encoded bodies the reader has free memory for.
+    preferred_body_bytes: u32,
+}
+
+impl RemoteStateTableReply {
+    /// The reply of a page whose rows have `fields`, or nothing when no descriptor can name them.
+    pub(crate) fn new(
+        executor: &Executor,
+        fields: &Vec<SchemaField>,
+        preferred_body_bytes: u32,
+    ) -> Option<Self> {
+        let framing = PageReply::body_framing(executor);
+        // A body within this many row bytes stays within the bound of one section once it is framed.
+        let undivided = executor
+            .limits()
+            .snapshot_section_bytes
+            .as_u64()
+            .checked_sub(framing)?;
+        let limit = PoolClass::Bulk.payload_limit(executor);
+        Some(Self {
+            room: StateTableDescriptorRoom::for_fields(fields, limit, undivided)?,
+            descriptor: PageReply::descriptor_share(executor),
+            framing,
+            preferred_body_bytes,
+        })
+    }
+
+    /// The memory the bodies of rows of `row_bytes` are encoded within.
+    fn bodies(&self, room: &StateTableDescriptorRoom, row_bytes: u64) -> Option<u64> {
+        let framing = self.framing.checked_mul(room.most_bodies(row_bytes)?)?;
+        row_bytes.checked_add(framing)
+    }
+}
+
+impl StateTableReply {
+    /// What a page begins with room for: `rows` rows of at most `bytes` together, the rows it has
+    /// under examination, and its reply. A page that needs more for its first row asks again.
+    pub(crate) fn initial_share(self, executor: &Executor, rows: u64, bytes: u64) -> u64 {
+        let free = executor.memory(MemoryClass::Bulk).available_bytes().max(1);
+        match self.seed(rows, bytes) {
+            Some(seed) => seed.min(free),
+            None => free,
+        }
+    }
+
+    fn seed(self, rows: u64, bytes: u64) -> Option<u64> {
+        let slots = rows.checked_mul(Self::ROW_SLOTS)?;
+        let examined =
+            Self::EXAMINED_CHUNKS.checked_mul(nervix_execution::COOPERATIVE_UNIT_BYTES)?;
+        let page = bytes.checked_add(slots)?.checked_add(examined)?;
+        match self {
+            Self::Local => Some(page),
+            Self::Remote(reply) => page
+                .checked_add(bytes)?
+                .checked_add(reply.descriptor)?
+                .checked_add(reply.framing),
+        }
+    }
+
+    /// What one row takes in the lists of a page beside its columns, for a page's first share.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "a first estimate of the row, run and position slots a page then charges \
+                      exactly"
+        )
+    )]
+    const ROW_SLOTS: u64 = 256;
+
+    /// The rows under examination take their slots and the columns a condition reads of them.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "a first estimate of the examined rows' slots and columns, which are then \
+                      charged exactly"
+        )
+    )]
+    const EXAMINED_CHUNKS: u64 = 4;
+}
+
+/// The effective bounds of one page.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StateTablePageBounds {
+    pub(crate) rows: usize,
+    /// The most bytes the values of the page's rows take together.
+    pub(crate) bytes: u64,
+    pub(crate) reply: StateTableReply,
+}
+
+/// One page of the rows a unit keeps in a state table.
+pub(crate) struct StateTablePage {
+    /// The branches of the page in key order, each with its share of the page's rows.
+    pub(crate) runs: Vec<StateTableRun>,
+    /// Where each row stands in its branch.
+    pub(crate) positions: StateTableRowPositions,
+    /// How far the page examined the unit's branches, or nothing when it examined none.
+    pub(crate) reached: Option<StateTableReach>,
+    pub(crate) columns: StateTableColumns,
+    pub(crate) memory: ProcessorStatePageMemory,
+}
+
+/// One branch of a page and how many of the page's rows are its own.
+pub(crate) struct StateTableRun {
+    pub(crate) branch: Option<BranchKey>,
+    pub(crate) rows: usize,
+}
+
+/// The rows of a page as Arrow columns. A page without rows has none.
+#[derive(Default)]
+pub(crate) struct StateTableColumns {
+    pub(crate) payload: Vec<ArrayRef>,
+    /// The columns the table adds to its rows' own.
+    pub(crate) appended: Vec<ArrayRef>,
+    /// The fields of a key the rows' owner builds, as its program types them.
+    pub(crate) key_fields: Vec<FieldRef>,
+}
+
+/// Whether a page may go without what it charges.
+///
+/// A page that has examined nothing has nothing to answer with, so it runs again within a larger
+/// share when a charge does not fit. A page that has examined something ends there instead, and
+/// the read goes on with the next page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum Charging {
+    Required,
+    Optional,
+}
+
+impl Charging {
+    /// Takes `bytes` of `class`, or nothing when the page goes without them.
+    pub(in crate::runtime) async fn reserve(
+        self,
+        executor: &Executor,
+        class: MemoryClass,
+        bytes: u64,
+    ) -> ReadResult<Option<Reservation>> {
+        match self {
+            Self::Required => {
+                let charge = executor
+                    .reserve(class, bytes)
+                    .await
+                    .change_context(ProcessorStatePageError::Admission)?;
+                Ok(Some(charge))
+            }
+            Self::Optional => Ok(executor.try_reserve(class, bytes).ok()),
+        }
+    }
+
+    /// Adds `bytes` to `memory`, and tells whether the page has them.
+    pub(in crate::runtime) fn grow(self, memory: &mut Reservation, bytes: u64) -> ReadResult<bool> {
+        let target = page_memory::add(memory.bytes(), bytes)?;
+        match self {
+            Self::Required => {
+                memory
+                    .grow_to(target)
+                    .change_context(ProcessorStatePageError::Admission)?;
+                Ok(true)
+            }
+            Self::Optional => Ok(memory.try_grow_to(target).is_ok()),
+        }
+    }
+}
+
+/// What taking one row into a page allocates.
+pub(in crate::runtime) struct RowCharge {
+    /// Gathering the row into the page's columns.
+    pub(in crate::runtime) columns: u64,
+    /// The row's part of an encoded body.
+    pub(in crate::runtime) body: u64,
+}
+
+/// The rows a page has taken so far.
+pub(super) struct PageRows<S: StateTableSource> {
+    memory: Reservation,
+    reply: StateTableReply,
+    rows_left: usize,
+    bytes_left: u64,
+    rows: Vec<S::Row>,
+    positions: Vec<S::Position>,
+    runs: Vec<StateTableRun>,
+    /// The bytes charged for gathering the rows into columns.
+    columns: u64,
+    /// The bytes of the rows' bodies without any framing.
+    row_bytes: u64,
+}
+
+impl<S: StateTableSource> PageRows<S> {
+    /// An empty page. One that travels sets its descriptor aside before anything else.
+    pub(super) fn begin(executor: &Executor, bounds: StateTablePageBounds) -> ReadResult<Self> {
+        let mut memory = executor.charge_nothing(MemoryClass::Bulk);
+        if let StateTableReply::Remote(reply) = bounds.reply {
+            page_memory::require(&mut memory, reply.descriptor)?;
+        }
+        Ok(Self {
+            memory,
+            reply: bounds.reply,
+            rows_left: bounds.rows,
+            bytes_left: bounds.bytes,
+            rows: Vec::new(),
+            positions: Vec::new(),
+            runs: Vec::new(),
+            columns: 0,
+            row_bytes: 0,
+        })
+    }
+
+    /// How many more rows the page may take.
+    pub(super) fn rows_left(&self) -> usize {
+        self.rows_left
+    }
+
+    /// Makes room for the position of `branch`, which the page may end at.
+    pub(super) fn come_to(&mut self, branch: &PageKey, charging: Charging) -> ReadResult<bool> {
+        let StateTableReply::Remote(reply) = &mut self.reply else {
+            return Ok(true);
+        };
+        match reply
+            .room
+            .at_position(branch.position_bytes(), self.row_bytes)
+        {
+            Some(room) => {
+                reply.room = room;
+                Ok(true)
+            }
+            None => Self::past_descriptor(charging),
+        }
+    }
+
+    /// Names `branch` in the page, whether or not the page takes a row of it.
+    pub(super) fn name(&mut self, branch: &PageKey, charging: Charging) -> ReadResult<bool> {
+        if self.runs.last().is_some_and(|run| run.is_of(branch)) {
+            return Ok(true);
+        }
+        let mut reply = self.reply;
+        if let StateTableReply::Remote(remote) = &mut reply {
+            let key = branch.descriptor_bytes()?;
+            let Some(room) = remote.room.with_run(key, self.row_bytes) else {
+                return Self::past_descriptor(charging);
+            };
+            remote.room = room;
+        }
+        let growth = VecGrowth::next(&self.runs, 1)?;
+        if !charging.grow(&mut self.memory, growth.bytes)? {
+            return Ok(false);
+        }
+        growth.allocate(&mut self.runs);
+        self.reply = reply;
+        self.runs.push(StateTableRun {
+            branch: branch.key().cloned(),
+            rows: 0,
+        });
+        Ok(true)
+    }
+
+    /// Takes one row of `branch`, and tells whether the page had room for it.
+    pub(super) fn take(
+        &mut self,
+        source: &S,
+        branch: &PageKey,
+        candidate: Candidate<S>,
+        charging: Charging,
+    ) -> ReadResult<bool> {
+        if self.rows_left == 0 {
+            return Ok(false);
+        }
+        if candidate.bytes > self.bytes_left {
+            return match charging {
+                Charging::Required => Err(Report::new(ProcessorStatePageError::TooLarge)),
+                Charging::Optional => Ok(false),
+            };
+        }
+        let named = self.runs.len();
+        if !self.name(branch, charging)? {
+            return Ok(false);
+        }
+        let taken = self.take_named(source, candidate, charging)?;
+        if !taken {
+            self.runs.truncate(named);
+        }
+        Ok(taken)
+    }
+
+    /// Takes one row of the branch the page named last.
+    fn take_named(
+        &mut self,
+        source: &S,
+        candidate: Candidate<S>,
+        charging: Charging,
+    ) -> ReadResult<bool> {
+        let row = source.charge(&candidate.row, candidate.bytes, self.rows.is_empty())?;
+        let rows = VecGrowth::next(&self.rows, 1)?;
+        let positions = VecGrowth::next(&self.positions, 1)?;
+        let mut charge = page_memory::add(row.columns, rows.bytes)?;
+        charge = page_memory::add(charge, positions.bytes)?;
+        let mut reply = self.reply;
+        let mut row_bytes = self.row_bytes;
+        if let StateTableReply::Remote(remote) = &mut reply {
+            row_bytes = page_memory::add(row_bytes, row.body)?;
+            let Some(room) = remote.room.with_row(row_bytes) else {
+                return Self::past_descriptor(charging);
+            };
+            let bodies = remote.bodies(&room, row_bytes).ok_or_else(Self::overflow)?;
+            // The reader named what it has room for now. It takes a page of one row regardless.
+            if !self.rows.is_empty() && bodies > u64::from(remote.preferred_body_bytes) {
+                return Ok(false);
+            }
+            let held = remote
+                .bodies(&remote.room, self.row_bytes)
+                .ok_or_else(Self::overflow)?;
+            let added = bodies
+                .checked_sub(held)
+                .assured("a page with one more row has no fewer or shorter bodies");
+            charge = page_memory::add(charge, added)?;
+            remote.room = room;
+        }
+        if !charging.grow(&mut self.memory, charge)? {
+            return Ok(false);
+        }
+        rows.allocate(&mut self.rows);
+        positions.allocate(&mut self.positions);
+        self.reply = reply;
+        self.row_bytes = row_bytes;
+        self.columns = page_memory::add(self.columns, row.columns)?;
+        self.rows_left = self
+            .rows_left
+            .checked_sub(1)
+            .assured("a full page takes no row");
+        self.bytes_left = self
+            .bytes_left
+            .checked_sub(candidate.bytes)
+            .assured("a page takes no row past its bytes");
+        self.rows.push(candidate.row);
+        self.positions.push(candidate.position);
+        let run = self
+            .runs
+            .last_mut()
+            .assured("a page names a branch before it takes one of its rows");
+        run.rows = run
+            .rows
+            .checked_add(1)
+            .assured("a page's row limit bounds its runs");
+        Ok(true)
+    }
+
+    /// What it means that a descriptor has no room left: a page that holds something ends there,
+    /// and nothing can name what does not fit a descriptor of its own.
+    fn past_descriptor(charging: Charging) -> ReadResult<bool> {
+        match charging {
+            Charging::Required => Err(Report::new(ProcessorStatePageError::TooLarge)),
+            Charging::Optional => Ok(false),
+        }
+    }
+
+    fn overflow() -> Report<ProcessorStatePageError> {
+        Report::new(ProcessorStatePageError::Admission)
+    }
+
+    /// Gathers the rows into columns, and leaves what the page set aside for its reply.
+    pub(super) async fn finish(
+        self,
+        executor: &Executor,
+        source: S,
+        reached: Option<StateTableReach>,
+    ) -> ReadResult<StateTablePage> {
+        let Self {
+            memory,
+            reply,
+            rows,
+            positions,
+            runs,
+            columns: admitted,
+            row_bytes,
+            ..
+        } = self;
+        let gathered = if rows.is_empty() {
+            GatheredRows {
+                memory,
+                columns: StateTableColumns::default(),
+            }
+        } else {
+            executor
+                .run(
+                    CpuForm::Behind(CpuSemaphore::Control),
+                    memory,
+                    move |memory, cancellation| {
+                        let columns = source.columns(rows, cancellation)?;
+                        let arrays = columns.payload.iter().chain(&columns.appended);
+                        page_memory::assert_buffers(arrays, admitted);
+                        Ok::<_, Report<ProcessorStatePageError>>(GatheredRows { memory, columns })
+                    },
+                )
+                .await
+                .change_context(ProcessorStatePageError::Admission)??
+        };
+        let (memory, reply) = match reply {
+            StateTableReply::Local => (gathered.memory, None),
+            StateTableReply::Remote(remote) => {
+                let bodies = remote
+                    .bodies(&remote.room, row_bytes)
+                    .ok_or_else(Self::overflow)?;
+                let (descriptor, rest) = gathered
+                    .memory
+                    .split(remote.descriptor)
+                    .change_context(ProcessorStatePageError::Admission)?;
+                let (bodies, rest) = rest
+                    .split(bodies)
+                    .change_context(ProcessorStatePageError::Admission)?;
+                let reply = ReplyMemory {
+                    descriptor,
+                    bodies,
+                    framing: remote.framing,
+                };
+                (rest, Some(reply))
+            }
+        };
+        Ok(StateTablePage {
+            runs,
+            positions: S::Position::list(positions),
+            reached,
+            columns: gathered.columns,
+            memory: ProcessorStatePageMemory {
+                _reservation: memory,
+                _windows: Vec::new(),
+                reply,
+            },
+        })
+    }
+}
+
+/// A page's columns, and the memory that holds them.
+struct GatheredRows {
+    memory: Reservation,
+    columns: StateTableColumns,
+}
+
+impl StateTableRun {
+    fn is_of(&self, branch: &PageKey) -> bool {
+        self.branch.as_ref().map(BranchKey::fingerprint) == branch.key().map(BranchKey::fingerprint)
+    }
+}

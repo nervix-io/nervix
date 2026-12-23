@@ -39,6 +39,7 @@ use super::{
 };
 use crate::runtime_schema::batch_payload_bytes;
 
+mod held_table;
 pub(super) mod memory;
 
 /// What one branch task copies of the rows it holds: the rows after the first `skip` of them, in
@@ -853,12 +854,18 @@ impl SelectedStateBranches {
 /// Why one unit's owner page could not be read.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ProcessorStatePageError {
-    #[error("the processor's unit has no task on this node")]
+    #[error("this node does not run the unit")]
     Unavailable,
-    #[error("a branch of the processor could not be read")]
+    #[error("a branch of the unit could not be read")]
     Branch,
-    #[error("the processor has not restored its branches")]
+    #[error("the unit has not restored its branches")]
     Unrestored,
+    #[error("this node has not applied the graph the read was planned under")]
+    Unapplied,
+    #[error("the graph node keeps no such state table")]
+    NoSuchTable,
+    #[error("the stored copy of the unit's state could not be opened")]
+    Stored,
     #[error("the continuation position does not belong to this state")]
     Position,
     #[error("the page could not obtain bounded execution or memory")]
@@ -1127,6 +1134,13 @@ pub(crate) struct ProcessorStateSectionColumns {
     pub(crate) appended: Vec<ArrayRef>,
     /// A reorderer's order-key fields as its key program types them; empty for a correlator side.
     pub(crate) key_fields: Vec<FieldRef>,
+}
+
+impl ProcessorStateSectionColumns {
+    /// Every column of the returned rows.
+    pub(super) fn columns(&self) -> impl Iterator<Item = &ArrayRef> {
+        self.payload.iter().chain(&self.appended)
+    }
 }
 
 /// A run of consecutive returned rows that belong to one section and one branch.
@@ -1403,7 +1417,11 @@ impl Runtime {
                         ModelKind::Correlator => correlator_sections(copies, &admitted, table)?,
                         _ => return Err(Report::new(ProcessorStatePageError::Columns)),
                     };
-                    memory::assert_buffers(&gathered.sections, admitted.columns);
+                    let columns = gathered
+                        .sections
+                        .iter()
+                        .flat_map(|section| section.columns());
+                    memory::assert_buffers(columns, admitted.columns);
                     assert_eq!(gathered.runs.capacity(), admitted.runs);
                     let memory = HeldRowsMemory {
                         memory: charge,
@@ -1514,7 +1532,11 @@ impl Runtime {
                         ModelKind::Correlator => correlator_sections(copies, &admitted, table)?,
                         _ => return Err(Report::new(ProcessorStatePageError::Columns)),
                     };
-                    memory::assert_buffers(&gathered.sections, admitted.columns);
+                    let columns = gathered
+                        .sections
+                        .iter()
+                        .flat_map(|section| section.columns());
+                    memory::assert_buffers(columns, admitted.columns);
                     assert_eq!(gathered.runs.capacity(), admitted.runs);
                     Ok(HeldSections {
                         gathered,
