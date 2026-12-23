@@ -66,6 +66,7 @@ impl Runtime {
         if !lifecycle.publish_own(snapshot, &placement.checkpoint_lineage) {
             return Err(Report::new(BranchLruSnapshotError::Superseded { lsm }));
         }
+        self.announce_branch_lifecycles();
         self.announce_checkpoint(&placement, lifecycle.replication(), lsm);
         Ok(())
     }
@@ -83,6 +84,7 @@ impl Runtime {
         let lsm = snapshot.lsm;
         let lifecycle = self.replicated_branch_lifecycle(&placement);
         if lifecycle.publish_own(snapshot, &placement.checkpoint_lineage) {
+            self.announce_branch_lifecycles();
             self.announce_checkpoint(&placement, lifecycle.replication(), lsm);
         }
     }

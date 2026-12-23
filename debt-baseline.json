@@ -5,7 +5,7 @@
   "functions_over_complexity_30": 102,
   "non_aws_lc_crypto": 60,
   "testing_feature_struct_fields": 0,
-  "timer_expectations": 37,
+  "timer_expectations": 33,
   "branch_inversion_sites": [
     "nervix_interconnect::runtime_state::BranchCheckpointPage::removed",
     "nervix_interconnect::state_inspection::MaterializedPartitionFilter::excluded",
@@ -73,7 +73,7 @@
     "nervix_server::runtime::materialized_state::{impl#5}::rebind_key::entries",
     "nervix_server::runtime::materialized_state::{impl#5}::remove_key::entries",
     "nervix_server::runtime::materialized_state::{impl#5}::update_last_by_timestamp::entries",
-    "nervix_server::runtime::materialized_state::{impl#8}::install::entries",
+    "nervix_server::runtime::materialized_state::{impl#9}::install::entries",
     "nervix_server::runtime::message_error_delivery::MessageErrorRouteTask::pending",
     "nervix_server::runtime::message_error_delivery::{impl#3}::flush_all::keys",
     "nervix_server::runtime::message_error_delivery::{impl#3}::flush_due::keys",
@@ -172,11 +172,7 @@
     "src/application/scheduling.rs | nervix_server::application::scheduling::{impl}::wait_for_shutdown_drain_leader | async::sleep | Stopping node polls for a leader before releasing its cordon. https://app.clickup.com/t/86bd72dnh",
     "src/application/start_placement.rs | nervix_server::application::start_placement::{impl}::wait_for_start_placement | async::sleep | START waits \"for the cluster to change\" by sleeping one scheduling interval. https://app.clickup.com/t/86bd72dxj",
     "src/cluster.rs | nervix_server::cluster::{impl}::let_terminating_advertisement_propagate | async::sleep | Stopping node keeps gossiping two rounds so peers hear terminating. https://app.clickup.com/t/86bd72dnh",
-    "src/runtime/materialized_read.rs | nervix_server::runtime::materialized_read::{impl}::resolve_materialized_dependencies_for_batch | async::sleep | REQUIRED WAIT recheck for a held batch (hybrid). https://app.clickup.com/t/86bd9guq8",
-    "src/runtime/processor_branch_task.rs | nervix_server::runtime::processor_branch_task::run_processor_branch_task | async::sleep | REQUIRED WAIT recheck in a branch task (hybrid). https://app.clickup.com/t/86bd9guq8",
-    "src/runtime/processor_branch_task/node_runtime.rs | nervix_server::runtime::processor_branch_task::node_runtime::run_processor_node_runtime | runtime_wake::after | Rechecks a failed branch restore or partition claim alongside branch maintenance. https://app.clickup.com/t/86bd9guq8",
     "src/runtime/relay_memory_hold.rs | nervix_server::runtime::relay_memory_hold::{impl}::charge | async::sleep_until | Poll the relay memory class for room. https://app.clickup.com/t/86bd821rz",
-    "src/runtime/relay_state_task.rs | nervix_server::runtime::relay_state_task::{impl}::spawn_relay_state_task | runtime_wake::after | Rechecks partition claims and persisted revisions alongside the branch expiry scan. https://app.clickup.com/t/86bd9guq8",
     "src/runtime/remote_ack_owner.rs | nervix_server::runtime::remote_ack_owner::{impl}::run | async::sleep_until | Registrar sweep. membership poll and admission bound. https://app.clickup.com/t/86bd5uj3h",
     "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::dispatch_admitted_relay_payload | async::sleep_until | The next delivery position waits on the resend delay after an interrupted body. https://app.clickup.com/t/86bd8220c",
     "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::dispatch_relay_payload | async::sleep_until | Resend after a capacity refusal or a failed send. https://app.clickup.com/t/86bd8220c",
@@ -196,7 +192,6 @@
   },
   "timer_expectation_renames": {
     "crates/interconnect/src/connection/relay.rs | nervix_interconnect::connection::relay::{impl}::cancel_relay_until_resolved | async::sleep_until | A dropped delivery asks its receiver to cancel until the answer is terminal. https://app.clickup.com/t/86bd7cnbk": "crates/interconnect/src/connection/relay.rs | nervix_interconnect::connection::relay::{impl}::cancel_relay_until_resolved | async::sleep_until | A dropped delivery asks its receiver to cancel until the answer is terminal. https://app.clickup.com/t/86bd8220c",
-    "src/runtime/processor_branch_task.rs | nervix_server::runtime::processor_branch_task::run_processor_node_runtime | runtime_wake::after | Rechecks a failed branch restore or partition claim alongside branch maintenance. https://app.clickup.com/t/86bd9guq8": "src/runtime/processor_branch_task/node_runtime.rs | nervix_server::runtime::processor_branch_task::node_runtime::run_processor_node_runtime | runtime_wake::after | Rechecks a failed branch restore or partition claim alongside branch maintenance. https://app.clickup.com/t/86bd9guq8",
     "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::dispatch_admitted_relay_payload | async::sleep_until | The next delivery position waits on the resend delay after an interrupted body. https://app.clickup.com/t/86bd7cnbk": "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::dispatch_admitted_relay_payload | async::sleep_until | The next delivery position waits on the resend delay after an interrupted body. https://app.clickup.com/t/86bd8220c",
     "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::dispatch_relay_payload | async::sleep_until | Resend after a capacity refusal or a failed send. https://app.clickup.com/t/86bd7cnbk": "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::dispatch_relay_payload | async::sleep_until | Resend after a capacity refusal or a failed send. https://app.clickup.com/t/86bd8220c"
   }
