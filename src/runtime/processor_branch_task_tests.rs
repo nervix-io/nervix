@@ -1197,18 +1197,6 @@ async fn a_frozen_branch_answers_a_force_flush_at_once_only_once_it_holds_nothin
             requests: None,
         },
     ));
-    // An inspection is answered from the branch's loop, which has taken part in force flushes and
-    // seen its freeze by then.
-    let inspect = async |commands: &mpsc::Sender<ProcessorBranchCommand>| {
-        let (response, answer) = oneshot::channel();
-        commands
-            .send(ProcessorBranchCommand::Inspect { response })
-            .await
-            .assured("the running branch takes commands");
-        answer
-            .await
-            .assured("the running branch answers an inspection");
-    };
     inspect(&commands).await;
 
     runtime.force_flush_domain(&domain);
@@ -1269,6 +1257,19 @@ async fn a_frozen_branch_answers_a_force_flush_at_once_only_once_it_holds_nothin
         })
         .await
         .expect("the fixture relay owner stops");
+}
+
+/// Inspects a running branch. The answer comes from the branch's loop, which has taken part in force
+/// flushes and seen its freeze by then.
+async fn inspect(commands: &mpsc::Sender<ProcessorBranchCommand>) {
+    let (response, answer) = oneshot::channel();
+    commands
+        .send(ProcessorBranchCommand::Inspect { response })
+        .await
+        .assured("the running branch takes commands");
+    answer
+        .await
+        .assured("the running branch answers an inspection");
 }
 
 /// Runs `branch` until a detach stop ends it, as a domain's teardown ends each branch.
