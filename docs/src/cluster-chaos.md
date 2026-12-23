@@ -5432,8 +5432,9 @@ for deliveries could hold at once.
 **The graph.** `fixtures/crowded-sender.plexus` runs in its own domain, `chaos_sender`. Node-3 owns
 its sixteen unparametrized relays and the emitter that reads them all. Node-2 runs both sources: an
 acknowledged Kafka source writes to relays 1 to 8, and a [source without
-acknowledgements](#sources-without-acknowledgements) to relays 9 to 16. Every route holds what it
-reads for a second, up to 6 MiB, so each relay gets its records in one batch. The run places every
+acknowledgements](#sources-without-acknowledgements) to relays 9 to 16. A Kafka message holds 50
+records as a JSON array, which both sources' JAQ codec unfolds. Every route holds what it reads for
+a second, up to 6 MiB, so each relay gets its records in one batch. The run places every
 part with `RELOCATE` before `START`, and reads its owner from `DESCRIBE`.
 
 **The sequence.**

@@ -105,6 +105,11 @@ for ((relay = 1; relay <= crowded_sender_relays; relay++)); do
 done
 grep -Fq "TOPIC 'chaos_sender_unacked_input' OFFSET BY CONSUMER GROUP 'chaos_sender_unacked' START AT EARLIEST MODE NO ACK " \
     <<<"${graph_words}" || fail 'the second source is not one without acknowledgements'
+# Every Kafka message holds a JSON array of records, which the sources' codec unfolds.
+grep -Fq "CREATE JAQ JSON CODEC sender_record_unfold TO SCHEMA sender_record WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';" \
+    <<<"${graph_words}" || fail 'no codec unfolds the arrays the sources read'
+[[ "$(grep -c '^  DECODE USING sender_record_unfold$' "${graph}")" == "${#crowded_sender_sources[@]}" ]] \
+    || fail 'a source does not unfold the arrays of records it reads'
 crowded_sender_plan >"${tmp_dir}/plan.txt"
 [[ "$(wc -l <"${tmp_dir}/plan.txt")" == $((crowded_sender_relays + 3)) \
     && "$(grep -c ' node-3$' "${tmp_dir}/plan.txt")" == $((crowded_sender_relays + 1)) ]] \

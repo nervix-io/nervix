@@ -9,6 +9,10 @@ CREATE SCHEMA sender_record (
   content STRING
 );
 
+CREATE JAQ JSON CODEC sender_record_unfold
+  TO SCHEMA sender_record
+  WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+
 CREATE WIRE JSON SCHEMA sender_record_wire MODE STRICT (
   event_id STRING,
   source STRING,
@@ -52,7 +56,7 @@ CREATE KAFKA CLIENT sender_destination
 
 CREATE KAFKA TOPIC INGESTOR sender_acked
   FROM sender_source TOPIC 'chaos_sender_acked_input' OFFSET BY CONSUMER GROUP 'chaos_sender_acked' START AT EARLIEST MODE ACK PARALLEL MAX 1024 BATCH TIMEOUT 100ms ACK TIMEOUT 3m RETRY POLICY BACKOFF 200ms MAX 1s ON QUIESCE SUSPEND
-  DECODE USING sender_record_json
+  DECODE USING sender_record_unfold
   TO sender_relay_1
     INHERIT ALL
     WHERE lane = 1
@@ -96,7 +100,7 @@ CREATE KAFKA TOPIC INGESTOR sender_acked
 
 CREATE KAFKA TOPIC INGESTOR sender_unacked
   FROM sender_source TOPIC 'chaos_sender_unacked_input' OFFSET BY CONSUMER GROUP 'chaos_sender_unacked' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND
-  DECODE USING sender_record_json
+  DECODE USING sender_record_unfold
   TO sender_relay_9
     INHERIT ALL
     WHERE lane = 9
