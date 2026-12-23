@@ -160,6 +160,7 @@ declare -A scenario_verdict_symptoms=(
     [window-terminal]='window-results negative-acknowledgements emitter-failures'
     [returning-branch]='window-results returning-row-lost'
     [moved-branch]='window-results readings-lost change-unfinished'
+    [held-rows]='missing-records duplicate-records changed-records unexpected-records order-broken'
     [relocated-chain]='chain-readings-lost direct-readings-lost moves-refused chain-results
         direct-results negative-acknowledgements emitter-failures'
     [observed-handoff]='change-reported-failed records-stalled duplicate-records missing-records
@@ -179,6 +180,9 @@ declare -A scenario_verdict_symptoms=(
         duplicate-records drop-refused committed-records-discarded'
     [crowded-relays]='duplicate-records missing-records changed-records unexpected-records
         negative-acknowledgements emitter-failures'
+    [hostname-handover]='statement-refused mixed-routes hostname-gap released-routes-kept
+        hostname-not-taken-over cross-delivery unanswered-posts unexpected-answers
+        duplicate-records missing-records changed-records unexpected-records'
     [inferencer-errors]='inferencer-scores inferencer-audit inferencer-error-duplicates
         inferencer-error-records negative-acknowledgements emitter-failures'
     [database-failure]='node-kept-running durable-progress-stalled acknowledged-after-failure
@@ -308,7 +312,8 @@ while [[ "$#" -gt 0 ]]; do
                 || "${scenario}" == database-failure ]]; then
                 record_count=1000
                 overall_timeout=2700
-            elif [[ "${scenario}" == endpoints || "${scenario}" == binding-endpoints ]]; then
+            elif [[ "${scenario}" == endpoints || "${scenario}" == binding-endpoints \
+                || "${scenario}" == held-rows ]]; then
                 record_count=1000
                 overall_timeout=1800
             elif [[ "${scenario}" == lifetimes ]]; then
@@ -324,6 +329,9 @@ while [[ "$#" -gt 0 ]]; do
                 overall_timeout=600
             elif [[ "${scenario}" == window-terminal || "${scenario}" == relocated-chain ]]; then
                 record_count=180
+                overall_timeout=1800
+            elif [[ "${scenario}" == hostname-handover ]]; then
+                record_count=1000
                 overall_timeout=1800
             elif [[ "${scenario}" == returning-branch || "${scenario}" == moved-branch \
                 || "${scenario}" == observed-handoff || "${scenario}" == traded-keys \
@@ -644,10 +652,12 @@ if [[ "${scenario}" == binding-endpoints && -z "${binding_image_ref}" ]]; then
     setup_error 'binding-endpoints requires --binding-image'
 fi
 case "${scenario}" in
+    hostname-handover) ;;
     baseline | rolling-restart | leader-crash | follower-crash | ingestor-owner-crash | ingestor-instances-owner-crash | emitter-owner-crash | pause-resume | partition-recovery | degraded-links | backup | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | graceful-stop | stopped-intake | stopped-poll | alteration-handover | key-failures) ;;
     correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | iceberg-commit-drop | acknowledgements | inferencer-errors | state-defaults | crowded-relays) ;;
     capability-roll | parameter-return | parameter-live | prerequisite-refusal | repartition | database-failure | credential-renewal) ;;
     slow-replica) ;;
+    held-rows) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
 esac
 # The node-settings scenarios start every node through node-launch.sh, which applies the settings
@@ -728,10 +738,12 @@ case "${repartition_state_replicas}" in
     *) setup_error '--state-replicas must be 0 or 1' ;;
 esac
 case "${scenario}" in
+    hostname-handover) recovery_scenario=true ;;
     stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-poll | alteration-handover | key-failures) recovery_scenario=true ;;
     correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | iceberg-commit-drop | acknowledgements | inferencer-errors | state-defaults | crowded-relays) recovery_scenario=true ;;
     repartition | database-failure | credential-renewal) recovery_scenario=true ;;
     slow-replica) recovery_scenario=true ;;
+    held-rows) recovery_scenario=true ;;
 esac
 if [[ "${node_settings_scenario}" == true ]]; then
     recovery_scenario=true
@@ -1119,10 +1131,18 @@ case "${scenario}" in
         # One record a second keeps the bounded fixture flowing through the hold.
         load_interval_ms=1000
         ;;
+    held-rows)
+        # One record a second keeps the fixture flowing until the held notifications have left.
+        load_interval_ms=1000
+        ;;
     mixed-instability)
         # One record a second keeps the fixture flowing through a long timeline of disturbances; a
         # replay produces at the interval its run recorded.
         load_interval_ms="${replay_load_interval_ms:-1000}"
+        ;;
+    hostname-handover)
+        # One record a second keeps the bounded fixture flowing until both hostnames passed.
+        load_interval_ms=1000
         ;;
     *)
         load_interval_ms=500
@@ -1164,6 +1184,12 @@ if [[ "${scenario}" == returning-branch || "${scenario}" == moved-branch ]]; the
     # within each hold of the scenario, before it raises the interval and after it lowers it again.
     # No state replica: every node restarts from its own volume.
     export CHAOS_STATE_SNAPSHOT_INTERVAL=1s
+fi
+if [[ "${scenario}" == held-rows ]]; then
+    # One state replica, which follows what the reorderer publishes every second. The owner saves its
+    # state only every ten minutes, so no save falls between the burst and the kill.
+    export CHAOS_REPLICA_COUNT=1
+    export CHAOS_STATE_SNAPSHOT_INTERVAL=10m
 fi
 if [[ "${scenario}" == repartition ]]; then
     # The stateful options, with the replica count the run chooses: without a replica the units its
@@ -1426,6 +1452,8 @@ elif [[ "${scenario}" == iceberg-commit-drop ]]; then
     compose_args+=(--file "${script_dir}/compose.iceberg-commit-drop.yaml" --profile iceberg-commit-drop)
 elif [[ "${scenario}" == binding-endpoints ]]; then
     compose_args+=(--profile binding)
+elif [[ "${scenario}" == hostname-handover ]]; then
+    compose_args+=(--profile hostname-handover)
 elif [[ "${scenario}" == lifetimes ]]; then
     compose_args+=(--profile lifetimes)
 elif [[ "${scenario}" == graceful-stop || "${scenario}" == stopped-intake || "${scenario}" == parameter-live ]]; then
@@ -1876,7 +1904,7 @@ finish() {
         done < <(docker container ls --quiet --filter "label=io.nervix.chaos.run=${run_id}" \
             --filter label=io.nervix.chaos.role=node 2>/dev/null)
     fi
-    if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == relocated-chain ]]; then
+    if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == relocated-chain || "${scenario}" == hostname-handover ]]; then
         local heal_prefix=network
         if [[ "${scenario}" == partition-recovery ]]; then
             heal_prefix=partition
@@ -2096,6 +2124,7 @@ finish() {
                 reproducer+="$(printf ' --outage-seconds %q' "${outage_seconds}")"
             fi
         elif [[ "${scenario}" == alteration-handover || "${scenario}" == stopped-intake || "${scenario}" == stopped-poll \
+            || "${scenario}" == hostname-handover \
             || "${scenario}" == correlator-comparison || "${scenario}" == window-result || "${scenario}" == window-terminal || "${scenario}" == returning-branch || "${scenario}" == moved-branch \
             || "${scenario}" == relocated-chain || "${scenario}" == traded-keys || "${scenario}" == new-keys \
             || "${scenario}" == paused-endpoint || "${scenario}" == stopped-requests \
@@ -2139,6 +2168,13 @@ finish() {
             # A graceful stop, the key failures, an observed handoff, the state defaults, a slow
             # replica, a credential renewal and the crowded relays run only on three nodes, and an
             # expected failure is part of their run.
+            reproducer="$(printf 'just chaos run %q --image %q --records %q' \
+                "${scenario}" "${reproducer_image}" "${record_count}")"
+            if ((${#expected_failure_symptoms[@]} > 0)); then
+                reproducer+="$(printf ' --expect-failure %q' "$(IFS=,; printf '%s' "${expected_failure_symptoms[*]}")")"
+            fi
+        elif [[ "${scenario}" == held-rows ]]; then
+            # The held rows run only on three nodes, and an expected failure is part of their run.
             reproducer="$(printf 'just chaos run %q --image %q --records %q' \
                 "${scenario}" "${reproducer_image}" "${record_count}")"
             if ((${#expected_failure_symptoms[@]} > 0)); then
@@ -2298,12 +2334,27 @@ finish() {
                     \( -name '*.json' -o -name '*.ndjson' -o -name 'pumba*.txt' -o -name '*.log' \) \
                     -size +0c 2>/dev/null | sort)
             done
+            # What a held-rows run read of its reorderer and of both sources, and its verdict.
+            if [[ "${scenario}" == held-rows ]]; then
+                while IFS= read -r evidence_path; do
+                    evidence_paths+=("${evidence_path#"${artifact_dir}/"}")
+                done < <(find "${artifact_dir}/held-rows" -maxdepth 1 -type f \
+                    \( -name '*.json' -o -name '*.ndjson' \) -size +0c 2>/dev/null | sort)
+            fi
             # A credential renewal's steps: each step's record, signal, logs and probe documents.
             if [[ -d "${artifact_dir}/credential-renewal/steps" ]]; then
                 while IFS= read -r evidence_path; do
                     evidence_paths+=("${evidence_path#"${artifact_dir}/"}")
                 done < <(find "${artifact_dir}/credential-renewal/steps" -mindepth 2 -maxdepth 2 -type f \
                     \( -name '*.json' -o -name '*.ndjson' -o -name '*.log' \) -size +0c 2>/dev/null | sort)
+            fi
+            # A hostname hand-over's plan, routes, posts, revisions and network evidence.
+            if [[ -d "${artifact_dir}/hostname-handover" ]]; then
+                while IFS= read -r evidence_path; do
+                    evidence_paths+=("${evidence_path#"${artifact_dir}/"}")
+                done < <(find "${artifact_dir}/hostname-handover" -maxdepth 1 -type f \
+                    \( -name '*.json' -o -name '*.ndjson' -o -name 'pumba*.txt' -o -name '*.log' \) \
+                    -size +0c 2>/dev/null | sort)
             fi
         fi
         if [[ "${scenario}" == degraded-links ]]; then
@@ -2805,7 +2856,7 @@ if [[ "${uses_pumba}" == true ]]; then
 fi
 if [[ "${scenario}" == endpoints || "${scenario}" == paused-endpoint || "${scenario}" == stopped-requests \
     || "${scenario}" == stopped-poll \
-    || "${scenario}" == iceberg-commit-drop \
+    || "${scenario}" == iceberg-commit-drop || "${scenario}" == hostname-handover \
     || ( "${scenario}" == leader-crash && "${node_count}" == "3" ) \
     || "${scenario}" == credential-renewal ]]; then
     resolve_tool_image python "${CHAOS_PYTHON_IMAGE}"
@@ -2826,7 +2877,7 @@ fi
 if [[ "${scenario}" == lifetimes ]]; then
     resolve_tool_image postgres "${CHAOS_POSTGRES_IMAGE}"
 fi
-if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == backup-fault || "${scenario}" == restore-fault || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == relocated-chain ]]; then
+if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == backup-fault || "${scenario}" == restore-fault || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == relocated-chain || "${scenario}" == hostname-handover ]]; then
     resolve_tool_image nettools "${CHAOS_NETTOOLS_IMAGE}"
 fi
 # A recorded tool image is the one its recorded image ID names in a store of the recording kind, or
@@ -2907,7 +2958,8 @@ if [[ "${uses_pumba}" == true ]]; then
     elif [[ "${scenario}" == pause-resume || "${fault}" == *-pause ]]; then
         pumba_preflight=(pause --duration 1s impossible-chaos-preflight-target)
     elif [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${fault}" == *-partition \
-        || "${scenario}" == mixed-instability || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == relocated-chain ]]; then
+        || "${scenario}" == mixed-instability || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == relocated-chain \
+        || "${scenario}" == hostname-handover ]]; then
         pumba_preflight=(netem --duration 1s --target 192.0.2.1 loss --percent 100 impossible-chaos-preflight-target)
     fi
     run_bounded 30 docker run --rm \
@@ -2917,7 +2969,7 @@ if [[ "${uses_pumba}" == true ]]; then
         >"${artifact_dir}/diagnostics/pumba-docker-preflight.txt" 2>&1 \
         || setup_error 'Pumba cannot access the selected Docker daemon'
 fi
-if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == backup-fault || "${scenario}" == restore-fault || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == relocated-chain ]]; then
+if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == backup-fault || "${scenario}" == restore-fault || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == relocated-chain || "${scenario}" == hostname-handover ]]; then
     # Pumba's netem and iptables faults must take effect on this worker's kernel and heal on SIGTERM.
     network_preflight_status=0
     run_bounded 120 "${script_dir}/network-faults.sh" preflight --run-id "${run_id}" \
@@ -3003,6 +3055,11 @@ elif [[ "${scenario}" == stateful || "${scenario}" == repartition || "${scenario
     update_manifest '.fault = $fault | .deployment = {replica_count: ($replicas | tonumber), state_snapshot_interval: $interval}' \
         --arg fault "${fault}" --arg replicas "${CHAOS_REPLICA_COUNT:-0}" \
         --arg interval "${CHAOS_STATE_SNAPSHOT_INTERVAL:-30s}"
+elif [[ "${scenario}" == held-rows ]]; then
+    # The dollars in this jq filter are jq variables, not shell expansion.
+    # shellcheck disable=SC2016
+    update_manifest '.deployment = {replica_count: ($replicas | tonumber), state_snapshot_interval: $interval}' \
+        --arg replicas "${CHAOS_REPLICA_COUNT:-0}" --arg interval "${CHAOS_STATE_SNAPSHOT_INTERVAL:-30s}"
 elif [[ "${scenario}" == database-failure ]]; then
     # The dollars in this jq filter are jq variables, not shell expansion.
     # shellcheck disable=SC2016
@@ -3178,6 +3235,8 @@ elif [[ "${scenario}" == returning-branch ]]; then
     scenario_topics=(chaos_returning_input chaos_returning_totals)
 elif [[ "${scenario}" == moved-branch ]]; then
     scenario_topics=(chaos_moved_input chaos_moved_totals)
+elif [[ "${scenario}" == held-rows ]]; then
+    scenario_topics=(chaos_held_ack_input chaos_held_no_ack_input chaos_held_output)
 elif [[ "${scenario}" == relocated-chain ]]; then
     scenario_topics=(chaos_chain_ack_input chaos_chain_no_ack_input chaos_chain_direct_input
         chaos_chain_totals chaos_direct_totals)
@@ -3199,6 +3258,9 @@ elif [[ "${scenario}" == stopped-requests ]]; then
     scenario_topics=(chaos_requests_output)
 elif [[ "${scenario}" == crowded-relays ]]; then
     scenario_topics=(chaos_crowded_acked_input chaos_crowded_unacked_input chaos_crowded_output)
+elif [[ "${scenario}" == hostname-handover ]]; then
+    # Every domain delivers to a topic of its own, named after it.
+    scenario_topics=(chaos_handover_orders chaos_handover_billing chaos_handover_catalog chaos_handover_parcels)
 elif [[ "${scenario}" == acknowledgements ]]; then
     scenario_topics=(chaos_ack_healthy_input chaos_ack_oversized_input chaos_ack_output)
 elif [[ "${scenario}" == inferencer-errors ]]; then
@@ -3668,6 +3730,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=moved-branch-scenario.sh
         source "${script_dir}/moved-branch-scenario.sh"
         run_moved_branch
+    elif [[ "${scenario}" == held-rows ]]; then
+        # shellcheck source=held-rows-scenario.sh
+        source "${script_dir}/held-rows-scenario.sh"
+        run_held_rows
     elif [[ "${scenario}" == relocated-chain ]]; then
         # shellcheck source=relocated-chain-scenario.sh
         source "${script_dir}/relocated-chain-scenario.sh"
@@ -3700,6 +3766,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=crowded-relays-scenario.sh
         source "${script_dir}/crowded-relays-scenario.sh"
         run_crowded_relays
+    elif [[ "${scenario}" == hostname-handover ]]; then
+        # shellcheck source=hostname-handover-scenario.sh
+        source "${script_dir}/hostname-handover-scenario.sh"
+        run_hostname_handover
     elif [[ "${scenario}" == acknowledgements ]]; then
         # shellcheck source=acknowledgements-scenario.sh
         source "${script_dir}/acknowledgements-scenario.sh"

@@ -756,8 +756,10 @@ the execution is about to cut, and reports each cut at `warn` with its `domain`,
 What is cut is negatively acknowledged when the domain's execution stops: an ingestor with external
 acknowledgements redelivers it after the restart, and an ingestor in `MODE NO ACK` loses it. A
 window's retained rows are not cut: the window confirmed them as it admitted them, and its final
-checkpoint keeps them. These are the same cuts, by the same kinds, as a completed domain stop's
-report names.
+checkpoint keeps them. The rows a reorderer holds are cut although the node saves them while it
+runs: that copy continues them after a crash, and a stop that refuses the rows to their sources
+replaces it with an empty one. These are the same cuts, by the same kinds, as a completed domain
+stop's report names.
 
 **The final checkpoints.** The save then stops every domain's execution, as a completed domain
 stop's teardown stops it: each emitter finishes what its client holds within the domain drain
@@ -786,6 +788,21 @@ does. A task still stopping after the node's `--runtime-stop-report-after` (two 
 is reported once at `warn`, as `... is still finishing the work it holds; waiting for it`, and
 waited for further; the setting decides only when that report is written and never ends a stop.
 
+A processor or a parametrized route that still holds input when the domain's plan has left the node
+can no longer ask the owner of a branch's partition about that input, and it waits for no answer.
+The branch table the node holds of the partition decides instead: input of a branch the table names
+is processed, and any other input is refused, so its source sends it again. The node keeps those
+tables until every processor and route of the domain has ended. [Branch-Owned
+Runtime](branch-owned-runtime.md) describes the rule.
+
+A processor finds input in that state only when its domain is taken down without a completed drain,
+as after a save the shutdown timeout ended. The relay behind the processor ends in the same
+teardown, so it can refuse what the processor still delivers. The source sends such a record again,
+as it does one whose acknowledgement no longer reached it, so a record can arrive twice. A
+deduplicator that already [remembers the
+record](data-plane-concurrency.md#pass-through-and-terminal-nodes) drops the repeated copy, and the
+record is then lost.
+
 An enforced stop ends every task at once instead: a delivery a parametrized route still holds is
 cut, a processor task ends together with every branch task it holds, and what an ingestor's source
 has in hand is cut wherever it is on its way to the ingestor's routes. An emitter or an ingestor's
@@ -807,14 +824,18 @@ after the node stopped. Its unreleased acknowledgements are negatively acknowled
 finds whatever that checkpoint had already written to the node's storage, exactly as after a forced
 ending.
 
-A deduplicator, window or stateful inferencer branch also has a snapshot task, which writes what the
-branch published last on every snapshot interval and once more as the branch stops. That task
+A deduplicator, window, stateful inferencer or reorderer branch also has a snapshot task, which
+writes what the branch published last on every snapshot interval and once more as the branch stops.
+That task
 belongs to the runtime, not to its branch task, because it goes on after it: a branch ended at once,
 by an enforced stop or by the limit of the node's termination, before its own stop was reached
 published nothing as it went, so what it published before is the newest state a restart can restore,
 and the snapshot task still writes it. A branch that stops gracefully publishes its state first and
 waits for that write itself. A branch ended at once does not, so the stop of its domain waits for it
-instead.
+instead. A reorderer branch that stops gracefully publishes that it holds nothing, and that write
+ends before any row the stop cuts is negatively acknowledged, so a restart never finds a row that
+its source also sends again. When an enforced stop ended the domain, the branch leaves its last
+publication as it is, also when it ends by itself before the teardown reaches it.
 
 The state a node keeps for a scheduled node's placement has a checkpoint writer of the same kind:
 the materialized records of a relay, on its owner and on each replica, the offsets of a Kafka
@@ -829,8 +850,9 @@ the placement's other tasks.
 
 Once every task of a stopping domain execution has ended, the stop tells each checkpoint writer of
 the domain to make its last write, then waits, with no grace, for those writes and for the last
-write of each of the domain's deduplicator, window and stateful inferencer branches, and only then
-completes. `STOP`, a rebuild of the domain's execution and runtime teardown alike therefore never
+write of each of the domain's deduplicator, window, stateful inferencer and reorderer branches, and
+only then completes. `STOP`, a rebuild of the domain's execution and runtime teardown alike
+therefore never
 leave such a write
 running after the domain's stop, and a stopped domain's stored checkpoints are what its state held
 last. A [stopped backup cut](./backup-and-restore-architecture.md#cut-kinds) and a restart read
@@ -1165,16 +1187,27 @@ what its copy recorded. When no surviving node holds the lifecycle, every branch
 `SHOW CLUSTER STATUS` reports `state_recovery=reset` with `branch_lifecycle:missing_checkpoint` and
 `deduplicator:expired_branch_metadata` or `window_processor:expired_branch_metadata`.
 
+A forced recovery of a reorderer continues the rows its branches held in the same way, so a promoted
+replica releases, in order, the rows of the copy it last received. Suppose a reorderer holds 500
+rows when its owner is lost, and its replica received a copy of 498 of them. The replica releases
+those 498. The two rows taken in after that copy come again only from a source that waits for their
+acknowledgement. A row that such a source sends again although the copy holds it is passed on twice.
+A branch without a surviving copy starts empty and reports `reorderer_rows:missing_checkpoint`, and
+without a surviving lifecycle the resets name `reorderer_rows:expired_branch_metadata`. [Held Rows
+When A Node Is Lost](processors.md#held-rows-when-a-node-is-lost) describes what a restored branch
+does.
+
 Some state a graph node keeps lives only in its owner's memory: nothing saves it and no replica
-copies it. It is the rows a reorderer holds, the records a correlator holds, the messages a
-`REQUIRED WAIT` retains, the records an emitter has not completed, the rows an Iceberg emitter
-staged for its next commit, and what an ingestor's `RATE LIMIT` still allows; [What Each Graph Node
+copies it. It is the records a correlator holds, the messages a `REQUIRED WAIT` retains, the records
+an emitter has not completed, the rows an Iceberg emitter staged for its next commit, and what an
+ingestor's `RATE LIMIT` still allows; [What Each Graph Node
 Keeps](control-plane.md#what-each-graph-node-keeps) lists them by kind. A forced recovery cannot
 continue any of them, whatever becomes of the replicated state, so the graph node starts without
 them. `SHOW CLUSTER STATUS` names each one the graph node keeps among the recovery's resets, with the
-cause `no_replica`: a reorderer whose replica continued its branch lifecycle and metrics reports
-`state_recovery=reset resets=reorderer_rows:no_replica`, and one that also lost those reports them
-beside it. The lost owner cannot say what it held, so the report claims no count, and a graph node
+cause `no_replica`: a correlator whose replica continued its branch lifecycle and metrics reports
+`state_recovery=reset resets=correlator_records:no_replica`, and one that also lost those reports
+them beside it. The lost owner cannot say what it held, so the report claims no count, and a graph
+node
 that held nothing at that moment is reported the same way. A junction keeps no such state, so its
 recovery names none.
 
@@ -1452,23 +1485,26 @@ emitter once the stop ends its task: the domain drain timeout from that moment, 
 domain. It then publishes the domain's stop to its processors, emitters, generators, reingestors,
 and the placement tasks that replicate state at once, and then waits for the domain's tasks kind by
 kind: relay owners and materialized relay state, each of which is told to stop when its turn comes,
-then processors, emitters, generators, reingestors, and the placement tasks that replicate state. No
-task has a stop limit of its own: each is waited for until it has finished the work in its hands and
-ended, and one still stopping after the node's `--runtime-stop-report-after` is reported once at
-`warn`, as `stopping task is still finishing the work it holds; waiting for it` with the domain, the
-task's kind and its name, or with the relay owner, relay state or processor branch wording for those
-tasks, and waited for further. Here, in terminal teardown, the node's termination limits that wait:
-a task still running once the shutdown timeout has passed is ended at once and reported, as [Saving
-What The Node Holds](#saving-what-the-node-holds) describes for an execution no save stopped. An
-emitter finishes its emitter by the deadline its domain's stop gave it, so its own wait ends there,
-and the node's termination limits that wait too. Once the domain's tasks have ended, its stop tells
-the checkpoint writer of each placement's state to make its last write, and waits for those writes
-and for the last write of each of its deduplicator, window and stateful inferencer branches, which a
-branch ended at once left to its snapshot task, before teardown moves to the next domain.
+then processors, emitters, generators, reingestors with their routes, and the placement tasks that
+replicate state. No task has a stop limit of its own: each is waited for until it has finished the
+work in its hands and ended, and one still stopping after the node's `--runtime-stop-report-after`
+is reported once at `warn`, as `stopping task is still finishing the work it holds; waiting for it`
+with the domain, the task's kind and its name, or with the relay owner, relay state or processor
+branch wording for those tasks, and waited for further. Here, in terminal teardown, the node's
+termination limits that wait: a task still running once the shutdown timeout has passed is ended at
+once and reported, as [Saving What The Node Holds](#saving-what-the-node-holds) describes for an
+execution no save stopped. An emitter finishes its emitter by the deadline its domain's stop gave
+it, so its own wait ends there, and the node's termination limits that wait too. Once the domain's
+tasks have ended, its stop tells the checkpoint writer of each placement's state to make its last
+write, and waits for those writes and for the last write of each of its deduplicator, window and
+stateful inferencer branches, which a branch ended at once left to its snapshot task, before
+teardown moves to the next domain.
 
 The routes of an ingestor or a reingestor that divide rows into branches have no limit of their
 own either. A domain's stop ends an ingestor's routes when it stops the ingestor, before the domain's
-other tasks, and a reingestor's routes once the domain's other tasks have ended. Each route takes
+other tasks, and a reingestor's routes once the reingestor's own tasks have ended. A route that
+waits for the owner of a branch's partition takes no more input, which holds up the tasks that feed
+it, so the stop tells every route how it ends before it waits for those tasks. Each route takes
 the input it was handed, waits for every branch's delivery in hand and every one queued behind it,
 writes its final branch snapshot and removes its branches, however long those deliveries wait. A
 delivery that waits on a peer ends at that peer's request deadline, or when failure detection judges
@@ -1533,20 +1569,23 @@ clock that the same committed revision carries, because a branch that loses its 
 own and with it the count of what it held. An enforced stop's teardown, once a request's
 `ENFORCE AFTER` or the licensing stop's fixed time has passed, records what it cuts and ends the
 tasks at once, with no time of their own: emitters get no time to finish, every relay, processor,
-generator, reingestor and placement task ends where it is, and each deduplicator, window, inferencer
-and WASM processor branch keeps the last snapshot it took before the stop instead of writing what it
-published since; a window that continues from a running copy after `START` is reported as [What
-Survives](#what-survives) describes. What the domain's ingestors have in hand is cut the same way: a
-request, a frame, a client batch or a payload from a broker or a poll that is still being decoded or
-still waiting for its routes, and a payload a pause retained that is being delivered. The client of
-a request or a batch that was cut hears that its outcome is unknown, with cause `interrupted`,
-because some of its rows can be in the graph already. A broker's payload stays unconfirmed, so the
-broker delivers it again after the next `START`, and a transport that keeps no positions loses what
-was cut. Each node keeps what its teardown cut, by entity and kind, until the owner collects it into
-the stop's report. The owner asks every node for its report at once over the drain exchange, and a
-node answers as soon as its teardown ended, announced by its record of the cut. A node that left
-before it answered, or that restarted or never ran the domain and so holds no report for that stop,
-is unreported, and a node that becomes live while the owner collects is asked too. See [Stopping A
+generator, reingestor and placement task ends where it is, and each deduplicator, window,
+inferencer, reorderer and WASM processor branch keeps the last snapshot it took before the stop
+instead of writing what it published since; a window that continues from a running copy after
+`START` is reported as [What Survives](#what-survives) describes. The report lists what a reorderer
+held as cut, because its sources are told that the rows were not processed. The rows of its last
+snapshot continue after `START` all the same. What the domain's ingestors have in hand is cut the
+same way: a request, a frame, a client batch or a payload from a broker or a poll that is still
+being decoded or still waiting for its routes, and a payload a pause retained that is being
+delivered. The client of a request or a batch that was cut hears that its outcome is unknown, with
+cause `interrupted`, because some of its rows can be in the graph already. A broker's payload stays
+unconfirmed, so the broker delivers it again after the next `START`, and a transport that keeps no
+positions loses what was cut. Each node keeps what its teardown cut, by entity and kind, until the
+owner collects it into the stop's report. The owner asks every node for its report at once over the
+drain exchange, and a node answers as soon as its teardown ended, announced by its record of the
+cut. A node that left before it answered, or that restarted or never ran the domain and so holds no
+report for that stop, is unreported, and a node that becomes live while the owner collects is asked
+too. See [Stopping A
 Domain](./domains-and-time.md#stopping-a-domain) for the statement, its clauses and its answers.
 
 Generators and reingestors are waited for together. A generator reads its source relay from the
@@ -1562,8 +1601,8 @@ client as it stops, within that client's own declared deadlines, and a source wh
 answer costs the stop that wait once rather than once for each unit.
 
 Once every domain has stopped, runtime teardown tells the snapshot task of every deduplicator,
-window and stateful inferencer branch that is still waiting for its branch, one no domain stop
-ended, to write what that
+window, stateful inferencer and reorderer branch that is still waiting for its branch, one no domain
+stop ended, to write what that
 branch published last, and every checkpoint writer no domain stop told to make its last write, and
 waits for all of them. A snapshot task and a checkpoint writer hold the runtime and its storage,
 so these waits, the domain's and this one, are what keep the node database from being released
@@ -1743,6 +1782,7 @@ strongly consistent, selected runtime state is checkpointed, and the hot path is
 | Durable handoff and forced-recovery preparations | Preserved, then reconciled or activated | Preserved, then reconciled or activated |
 | Runtime-state checkpoints: Kafka domain offsets, deduplicator and window state, materialized relay records | Written once more before their domain's stop completes: Kafka domain offsets and materialized relay records once the tasks that change them have ended, and a deduplicator or window branch what it published last, including a branch an enforced stop ended; a materialized relay, and a window whose retained rows exceed one 8 MiB snapshot section, are sealed to quota-owned files and written as segments synchronized before their header | Reopen at the last completed periodic checkpoint; a window continues without the rows it confirmed after that checkpoint, which no source sends again |
 | Stateful inferencer tensors | The branch's final published tensor generation is persisted before its stop completes, including a branch an enforced stop ended; `STOP` and `START` retain it | Reopen at the newest surviving snapshot for the same model identity and branch incarnation; admitted inputs after that snapshot are not replayed |
+| Rows a reorderer holds | Cut and negatively acknowledged; the branch's last snapshot is an empty one, so none returns beside the row its source sends again | Continue, in order, from the newest surviving snapshot. Rows taken in after it come again only from a source that waits for their acknowledgement; a row of the snapshot that such a source sends again is passed on twice |
 | WASM guest-state checkpoints | Every checkpoint that released an acknowledgement is already synchronized | Reopen at the newest checkpoint on the node's storage, which covers every acknowledged input |
 | Restored backup state: materialized relay rows, WASM guest saves, Kafka domain offsets, branch lifecycle, deduplicator keys and window state | A restore synchronizes a complete chunked namespace and its atomic active-generation pointer before releasing the stopped domain's START gate or resuming its archived lifecycle | Reopens pointer and checkpoints from one complete database view on each assigned owner and replica; a durable pointer alone does not release an incomplete replicated installation gate. A resumed domain retains every restored kind. A normal START continues saved guest state, ingestor positions, branch incarnations, deduplicator keys and windows, and resets materialized rows |
 | External ingestor offsets and emitter commits | Complete when the drain succeeds | Only the external connector's own delivery and transaction guarantee applies |
@@ -1805,7 +1845,11 @@ Branch-local processor state survives only to its latest publication. A branch t
 stop or a forced exit ends keeps what it had published and loses the changes it made afterwards.
 Stateful inference publishes after every admitted batch. Eviction publishes an empty final
 generation, so a returning branch begins with `INITIALIZE`; dropping the inferencer removes its
-snapshots.
+snapshots. A reorderer publishes the rows it holds at most once per
+`--runtime-state-publication-interval` while they change, and once that it holds none after it has
+released them. A row it released after its last publication is still in that copy, so a branch that
+continues from the copy releases the row again; [Held Rows When A Node Is
+Lost](processors.md#held-rows-when-a-node-is-lost) describes the whole contract.
 
 A window confirms each row as it admits it. After a crash, a forced ending, a forced recovery or a
 host power loss, a window branch therefore continues from the newest surviving copy of its window,
@@ -1925,20 +1969,31 @@ failed. See [Judging A Run Lost](./interconnect.md#judging-a-run-lost) and
 A processor task restores the branches its branch lifecycle checkpoint names before it takes any
 input. It reads the checkpoint an ownership transfer left for the node, else the lifecycle the node
 holds, else the one its storage keeps, and each branch resumes the incarnation the checkpoint
-records. A window branch therefore reopens the window its retained rows hold, and a deduplicator or
-WASM branch resumes the state it checkpointed. One restore reports once, at `info`, the window
+records. A window branch therefore reopens the window its retained rows hold, a reorderer branch
+holds the rows of its copy again, each in the route that held it, and a deduplicator or WASM branch
+resumes the state it checkpointed. One restore reports once, at `info`, the window
 branches that reopened a running copy rather than a final one, as [What Survives](#what-survives)
 describes. A deduplicator checkpoint names the incarnation its keys belong to, and a branch resumes
 only its own: [Deduplicator keys](data-plane-concurrency.md#deduplicator-keys) describes what becomes
 of keys from another lifetime of the branch key. The restore reads only the node's state and the
-processor's execution plan, which carries the schema a window's retained rows are read under, so it
-does not wait for the domain's routing, which installation publishes after it starts the tasks.
+processor's execution plan, which carries the schema a window's retained rows and a reorderer's held
+rows are read under, so it does not wait for the domain's routing, which installation publishes
+after it starts the tasks.
+
+A restored branch of a parametrized reorderer releases none of the rows it continued with until its
+unit has found the branch in the list of the parametrizer partition that owns it. The two are
+recovered apart, so a copy can belong to a branch the partition has since evicted. The unit compares
+its branches with that list as soon as the list is known here, and again whenever it changes. A
+branch the list names releases what is due, and a branch it does not name ends with its rows. Input
+that reaches the branch also proves that the partition has it. An unparametrized reorderer has one
+branch, which nothing removes, and waits for nothing.
 
 A window reopens in the node's state-read memory, which it takes whole before it opens anything and
-gives back once its rows are the running window's. Any number of windows that reopen together
-therefore wait for each other and all reopen, as long as the pool holds the largest of them. A
-window the pool could never hold is refused at once: its processor logs the bytes the window needs
-beside the pool's size, and tries again after its backoff until the node is started with a larger
+gives back once its rows are the running window's. The held rows of a reorderer branch reopen the
+same way. Any number of windows and held rows that reopen together therefore wait for each other and
+all reopen, as long as the pool holds the largest of them. One the pool could never hold is refused
+at once: its processor logs the bytes it needs beside the pool's size, and tries again after its
+backoff until the node is started with a larger
 [`--execution-state-read-memory-bytes`](sizing.md). A materialized relay's units start the same way,
 one after another on each node, so the pool need only hold the largest of them.
 
@@ -1951,10 +2006,11 @@ A restore installs every branch or none. It builds each branch and opens its ret
 starts the branch tasks only once all of them are built, and releases a transferred checkpoint only
 after that.
 
-Opening a branch's retained state waits for capacity rather than being refused. A window decode
-that finds its memory class full waits for room, ahead of any charge that asks after it, and a
-charge or a decode of an inferencer's carried state waits for room or a data-path permit the same
-way. While the restore waits, the task handles commands as described below. The first room or
+Opening a branch's retained state waits for capacity rather than being refused. A decode of a window
+or of held rows that finds its memory class full waits for room, ahead of any charge that asks after
+it, and a charge or a decode of an inferencer's carried state waits for room or a data-path permit
+the same way. While the restore waits, the task handles commands as described below. The first room
+or
 permit that frees goes to the waiting restore, which continues the same attempt. While an ordinary restore makes
 progress, commands such as the lifecycle checkpoint of an ownership handoff wait until it has
 installed every branch.

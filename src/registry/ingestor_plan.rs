@@ -539,6 +539,22 @@ impl IngestorStartPlan {
         plan
     }
 
+    /// The endpoint whose requests this ingestor takes, for one that reads a server endpoint.
+    pub(in crate::registry) fn endpoint(&self) -> Option<&EndpointName> {
+        let IngestorInputPlan::Transport(input) = &self.input else {
+            return None;
+        };
+        match &input.source {
+            IngestorConnectorPlan::Http(HttpIngestorStartPlan::Endpoint(
+                HttpEndpointIngestorStartPlan(intake),
+            ))
+            | IngestorConnectorPlan::Websockets(WebsocketsIngestorStartPlan::Endpoint(
+                WebsocketsEndpointIngestorStartPlan(intake),
+            )) => Some(&intake.endpoint),
+            _ => None,
+        }
+    }
+
     /// Whether replacing this input retires external state that outlives its execution.
     /// Routes and codecs do not identify the MQTT session, so changing them alone retains it.
     /// A changed owned Pulsar ingestor needs a resolved subscription comparison at composition;

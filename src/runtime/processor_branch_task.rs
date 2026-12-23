@@ -146,10 +146,9 @@ pub(super) struct ProcessorBranchTask {
     /// enforced stop ends one, ends every branch with it rather than leaving them running without
     /// an owner.
     pub(super) task: nervix_primitives::sync::blocking::Mutex<Option<AbortOnDropHandle<()>>>,
-    /// Whether a restore continued the branch's window from a running copy, one the branch had
-    /// published while it kept running. When the partition's list of branches then does not name
-    /// the branch, the rows of that copy are lost with it.
-    pub(super) continued_window: bool,
+    /// The copy a restore continued the branch from, when the partition's list of branches decides
+    /// whether the branch keeps the rows of that copy.
+    pub(super) continued_copy: Option<ContinuedCopy>,
 }
 
 pub(super) struct ProcessorBranchInput {
@@ -173,8 +172,9 @@ pub(super) struct ProcessorSnapshotTask {
     pub(super) requests: Option<mpsc::Receiver<ProcessorSnapshotRequest>>,
 }
 
-/// What spawning a processor's snapshot task produced. Stateful inferencers, deduplicators and
-/// window processors answer snapshot requests; other processors still report their spawned task.
+/// What spawning a processor's snapshot task produced. Stateful inferencers, deduplicators, window
+/// processors and reorderers answer snapshot requests; other processors still report their spawned
+/// task.
 pub(super) struct SpawnedSnapshotTask {
     pub(super) task: Option<JoinHandle<()>>,
     pub(super) requests: Option<mpsc::Receiver<ProcessorSnapshotRequest>>,
@@ -437,8 +437,10 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
     }
 }
 
+mod branch_question;
 mod lifecycle_offers;
 mod node_runtime;
+use branch_question::BatchBranch;
 pub(super) use node_runtime::run_processor_node_runtime;
 
 /// An event the unit took that waits for what came before it.
@@ -568,6 +570,8 @@ pub(super) struct ProcessorNodeDispatchContext<'a> {
     /// The unit's publication of whether the key its held rows were admitted under ended, which
     /// every branch the unit builds for a key's first batch follows, as its restored branches do.
     pub(super) held_rows: &'a watch::Receiver<HeldRowOrdering>,
+    /// The domain's shutdown, which is what tells the unit to stop.
+    pub(super) stop: &'a watch::Receiver<bool>,
 }
 
 impl ProcessorNodeDispatchContext<'_> {
@@ -736,136 +740,61 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
     let Some(accepted_at) = context.accept(&key, &batch) else {
         return DispatchedInput::Done;
     };
-    let owned_incarnation = if let (Some(parametrizer), Some(branch_key)) =
-        (template.parametrizer.as_ref(), key.as_ref())
-    {
-        let incarnation = loop {
-            if let Ok(Some(incarnation)) =
-                runtime_handle.entrypoint_branch_incarnation(domain, parametrizer, branch_key)
-            {
-                break incarnation;
-            }
-            match runtime_handle
-                .refresh_branch_partition_view(domain, parametrizer, branch_key)
+    let owned_incarnation = match (template.parametrizer.as_ref(), key.as_ref()) {
+        (Some(parametrizer), Some(branch_key)) => {
+            match context
+                .learn_branch(parametrizer, branch_key, accepted_at)
                 .await
             {
-                Ok(()) => match runtime_handle.entrypoint_branch_incarnation(
-                    domain,
-                    parametrizer,
-                    branch_key,
-                ) {
-                    Ok(Some(incarnation)) => break incarnation,
-                    Ok(None) => {
-                        // A complete current-owner table says this branch was removed while
-                        // its input was in flight. The old lifetime cannot consume it.
-                        runtime_handle.handle_internal_processor_error_for_acks(
-                            domain,
-                            template.owner.node.kind,
-                            &template.owner.node.identifier,
-                            batch.acks.iter(),
-                            &Report::new(ProcessorBranchTaskError::OwnerDecision {
-                                branch: BranchScope::from(&key),
-                            }),
-                        );
-                        return DispatchedInput::Done;
-                    }
-                    Err(_) => {}
-                },
-                Err(error) => runtime_handle.events().report_error(format!(
-                    "processor branch table refresh in domain '{}' will retry: {error:#}",
-                    domain.as_str(),
-                )),
-            }
-            nervix_primitives::declare_timer!(
-                retry,
-                "Retry the branch table refresh after an owner or transport failure",
-                setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(runtime_handle.branch_follow_retry_interval())
-            )
-            .await;
-        };
-        Some(incarnation)
-    } else {
-        None
-    };
-    if let Some(incarnation) = owned_incarnation {
-        if let (Some(parametrizer), Some(branch_key)) =
-            (template.parametrizer.as_ref(), key.as_ref())
-        {
-            loop {
-                match runtime_handle
-                    .report_branch_activity(
+                BatchBranch::Held(incarnation) => Some(incarnation),
+                BatchBranch::Ended(error) => {
+                    runtime_handle.handle_internal_processor_error_for_acks(
                         domain,
-                        parametrizer,
-                        branch_key,
-                        incarnation,
-                        nervix_interconnect::BranchActivitySource::ProcessorInput,
-                        accepted_at,
-                    )
-                    .await
-                {
-                    Ok(()) => break,
-                    Err(error) => {
-                        if runtime_handle
-                            .refresh_branch_partition_view(domain, parametrizer, branch_key)
-                            .await
-                            .is_ok()
-                            && let Ok(decision) = runtime_handle.entrypoint_branch_incarnation(
-                                domain,
-                                parametrizer,
-                                branch_key,
-                            )
-                            && decision != Some(incarnation)
-                        {
-                            runtime_handle.handle_internal_processor_error_for_acks(
-                                domain,
-                                template.owner.node.kind,
-                                &template.owner.node.identifier,
-                                batch.acks.iter(),
-                                &error.change_context(ProcessorBranchTaskError::OwnerDecision {
-                                    branch: BranchScope::from(&key),
-                                }),
-                            );
-                            return DispatchedInput::Done;
-                        }
-                        tracing::debug!(
-                            domain = domain.as_str(),
-                            branch = %BranchScope::from(&key),
-                            error = %format_args!("{error:#}"),
-                            "processor branch activity will retry after owner handoff"
-                        );
-                        nervix_primitives::declare_timer!(
-                            retry,
-                            "Retry reporting processor branch activity after an owner or transport failure",
-                            setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(
-                                runtime_handle.branch_follow_retry_interval(),
-                            )
-                        )
-                        .await;
+                        template.owner.node.kind,
+                        &template.owner.node.identifier,
+                        batch.acks.iter(),
+                        &error,
+                    );
+                    return DispatchedInput::Done;
+                }
+                BatchBranch::UnnamedAtStop(error) => {
+                    tracing::debug!(
+                        domain = domain.as_str(),
+                        processor = template.owner.node.identifier.as_str(),
+                        branch = %BranchScope::from(&key),
+                        error = %format_args!("{error:#}"),
+                        "a stopping processor unit refused a batch of a branch it does not know"
+                    );
+                    for ack in batch.acks.iter() {
+                        ack.no_ack("the processor unit stopped before it knew the batch's branch");
                     }
+                    return DispatchedInput::Done;
                 }
             }
         }
-        if instances
+        _ => None,
+    };
+    if let Some(incarnation) = owned_incarnation
+        && instances
             .incarnation_of(&key)
             .is_some_and(|stored| stored != incarnation)
-            && let Some(slot) = instances.remove(&key)
-            && let Some(task) = slot.live()
-        {
-            nervix_primitives::expect_lint!(
-                nervix::lifecycle_call,
-                "the partition owner published one removal of this branch incarnation; its \
-                 follower task ends once",
-                stop_processor_branch_task(
-                    domain,
-                    &template.owner.node.identifier,
-                    &key,
-                    task,
-                    ProcessorBranchStopMode::Evict,
-                    runtime_handle.graceful_task_stop(),
-                )
-                .await,
-            );
-        }
+        && let Some(slot) = instances.remove(&key)
+        && let Some(task) = slot.live()
+    {
+        nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "the partition owner published one removal of this branch incarnation; its follower \
+             task ends once",
+            stop_processor_branch_task(
+                domain,
+                &template.owner.node.identifier,
+                &key,
+                task,
+                ProcessorBranchStopMode::Evict,
+                runtime_handle.graceful_task_stop(),
+            )
+            .await,
+        );
     }
     if let Some(state) = context.branch_for_input(instances, &key, accepted_at) {
         deliver_processor_node_input(context, instances, state, key, relay, batch, dequeued_work)
@@ -1386,6 +1315,7 @@ impl PreparedProcessorBranch {
         let quiesce_counters = context
             .runtime_handle
             .unit_quiesce_counters(&context.domain, branch.owner.clone());
+        let awaited_listing = branch.awaited_listing(&processor);
         let task = nervix_primitives::task::spawn(run_processor_branch_task(
             context,
             ProcessorBranchRunIdentity {
@@ -1403,7 +1333,7 @@ impl PreparedProcessorBranch {
             commands: command_tx,
             delivery_lifetime,
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
-            continued_window: false,
+            continued_copy: awaited_listing.map(ContinuedCopy::HeldRows),
         }
     }
 }
@@ -1492,6 +1422,8 @@ async fn run_processor_branch_task(
         runtime_handle.force_flush_participant(&domain, quiesce_counters.clone())
     );
     let mut quiesce_gauges = BranchQuiesceGauges::new(quiesce_counters.clone());
+    // What a restored branch waits for before it passes on the rows it continued with.
+    let mut awaited_listing = branch.awaited_listing(&processor);
     let ownership_freeze = nervix_primitives::expect_lint!(
         nervix::lifecycle_call,
         "this task binds its exact ownership freeze publication before entering its recurring loop",
@@ -1591,7 +1523,8 @@ async fn run_processor_branch_task(
         // step of the same move can need the domain's next flush, which starts only once every
         // participant answered this one. A frozen branch that still holds output is about to thaw
         // and answers once it has.
-        let takes_force_flush = branch.processor_takes_force_flush(&processor, ownership_frozen);
+        let takes_force_flush =
+            branch.processor_takes_force_flush(&processor, ownership_frozen, ordering);
         nervix_primitives::select! {
             biased;
             command = commands.recv() => {
@@ -1631,6 +1564,24 @@ async fn run_processor_branch_task(
                     quiesce_gauges.observe(&branch, &processor);
                 }
             }
+            () = async {
+                awaited_listing
+                    .as_ref()
+                    .verified("this select branch only runs while the branch awaits its listing")
+                    .confirmed()
+                    .await
+            }, if awaited_listing.is_some() => {
+                awaited_listing = None;
+                branch.open_held_rows(&processor);
+                // Under a key that ended meanwhile, the rows leave now. A frozen branch leaves them
+                // to its handoff's finalizing flush, as for the end itself above.
+                if ordering == HeldRowOrdering::Ends && !ownership_frozen {
+                    beside_commands!(commands, branch, events, now, |node| {
+                        branch.release_processor_held_rows(node, &execution_snapshot)
+                    });
+                    quiesce_gauges.observe(&branch, &processor);
+                }
+            }
             snapshot_request = async {
                 snapshot.requests
                     .as_mut()
@@ -1640,6 +1591,9 @@ async fn run_processor_branch_task(
             }, if snapshot.requests.is_some() => {
                 match snapshot_request {
                     Some(response) => {
+                        if !ownership_frozen {
+                            branch.take_back_held_rows(&processor);
+                        }
                         let result = branch.snapshot_processor_live_state(&processor);
                         response
                             .send(result)
@@ -1832,7 +1786,7 @@ async fn run_processor_branch_task(
                     nervix::lifecycle_call,
                     "the evicted branch and its final writer have ended before exact route \
                      retirement",
-                    node.retire_evicted_inferencer_state(&branch.runtime)
+                    node.retire_evicted_state(&branch.runtime)
                 );
             }
         }

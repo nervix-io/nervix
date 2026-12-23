@@ -9,6 +9,10 @@ use nervix_models::i256;
 
 use super::*;
 
+pub(super) mod held_copy;
+
+pub(super) use self::held_copy::{HeldRowsCopy, ResumedRowTarget};
+
 /// One row's key, as a deduplicator's or reorderer's key program computed it.
 pub(super) enum RowKey<'a> {
     /// The value of every field, in the order the key schema declares them. A field that evaluated
