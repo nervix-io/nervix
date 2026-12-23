@@ -1112,6 +1112,16 @@ save cannot outrank a checkpoint from the owner that replaced it. The history or
 inputs; it does not give a returning node permission to run. That permission comes from the
 committed schedule and its admission checks.
 
+This includes what a former owner saves last. A node that was only out of reach learns of a unit's
+new owner while its own run of the unit still goes on, and that run saves the state of its branches
+and its list of branches once more as it stops. It saves them in the history in which it owned the
+unit. The node can then become the replica of the new owner. It takes the new owner's list and the
+branches that began there, whatever the numbers are, and confirms a copy only once it holds it. A
+node that already keeps the new owner's list goes on keeping it: the last save of the former owner
+is refused, and nothing that waits for a saved list goes on because of it. The same holds for the
+registry of a parametrizer partition and for a unit that a node puts back after a schedule change
+failed there.
+
 The scheduler acts on what application health and gossip report, so a forced recovery can also move
 work off a node that is still running. That node stops the moved runtime when it applies the
 published schedule. A batch a relay owner routed to it for a moved consumer, and that reaches its
@@ -2088,7 +2098,9 @@ and a local revision within that history. The former changes when the owner chan
 removed and recreated, or its owner starts a newly committed run. The latter may restart from a
 crash. Replication, acknowledgements, handoff and forced recovery compare the history first, then
 the local revision. Physical state keys remain the placement keys above, so older copies can be
-found and rejected without treating their local numbers as current.
+found and rejected without treating their local numbers as current. A checkpoint always names the
+history of the run that formed it. That history goes on into a later one only while the node of the
+run stays the unit's owner.
 
 Recovery also validates the current representation before decoding its counts. The dedicated
 consensus database identifies its fixed-width 64-bit count shape; unrecognized stored state fails

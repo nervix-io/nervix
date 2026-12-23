@@ -7,7 +7,8 @@
 //!   drops; the expiry of an inherited branch during its transition and after it; what keeps a
 //!   branch that was taken over in a full partition, and whom that makes wait; what a claim in
 //!   progress keeps from another partition's claim, a copy of its owner, another request and a
-//!   retirement; and what the followers of both partitions learn of a claim that ends early.
+//!   retirement; what the followers of both partitions learn of a claim that ends early; and what
+//!   the former partition keeps of a claim whose owner was already replaced.
 //! - **Depends on.** The production schedule application, partition owner services and a loopback
 //!   cluster of one node.
 //! - **Must not know.** How the leader finds a transition settled, or how a processor or relay unit
@@ -25,8 +26,8 @@ use nervix_interconnect::{
     BranchPublicationResponse, PartitionTransitionAnswer, PartitionTransitionRequest, Transport,
 };
 use nervix_models::{
-    AckMode, ClusterSchedule, CreateParametrizer, CreateRelay, CreateSchema, ExternalPartition,
-    InheritedPartitionOrigin, Model, NodeEndpoint, NodeSchedule, NodeUnitRef,
+    AckMode, CheckpointLineage, ClusterSchedule, CreateParametrizer, CreateRelay, CreateSchema,
+    ExternalPartition, InheritedPartitionOrigin, Model, NodeEndpoint, NodeSchedule, NodeUnitRef,
     ParametrizerPartitionEpoch, ParametrizerPartitions, ParseAsType, RelayParametrization,
     ResolvedParametrization, ResolvedParametrizerPartitions, ScheduledDomain, SchemaField,
     SchemaFingerprint,
@@ -49,8 +50,8 @@ use crate::{
     runtime::{
         branch_lru_state::decode_branch_lru_snapshot,
         test_fixtures::{
-            attach_loopback_cluster, domain, named, test_event_relays, test_junction,
-            unpaced_domain_state,
+            attach_loopback_cluster, branch_lifecycle_snapshot, domain, named, test_event_relays,
+            test_junction, unpaced_domain_state,
         },
     },
     runtime_schema::RuntimeValue,
@@ -457,6 +458,28 @@ impl TestNode {
         self.bring_followers_up_to_date(unit).await;
         follower.silent.store(true, Ordering::SeqCst);
         follower
+    }
+
+    /// Leaves this node the registry that a later owner of partition `unit` formed, as the replica
+    /// of that owner holds it. The partition's service here has yet to end.
+    fn keep_later_owners_registry(&self, unit: Unit) {
+        let placement = self
+            .runtime
+            .owner_state_placement_for_unit(
+                &domain("default"),
+                RuntimeStateKind::BranchLru,
+                ModelKind::Parametrizer,
+                ModelName::from(&by_tenant()),
+                unit,
+                None,
+            )
+            .assured("the applied schedule places the partition's registry");
+        self.runtime
+            .replicated_branch_lifecycle(&placement)
+            .publish(PersistedRuntimeStateEntry {
+                lineage: CheckpointLineage::new(11),
+                ..branch_lifecycle_snapshot(1, &[])
+            });
     }
 
     /// How many live branches of `by_tenant` this node reports.
@@ -1613,6 +1636,43 @@ async fn a_taken_over_branch_that_was_not_stored_stays_with_its_former_partition
 
     moving.stays_while_a_follower_may_not_know_it(&node).await;
     moving.moves_once_every_follower_knows_it(&node).await;
+}
+
+/// Another node can own a partition already while the service here still decides for the nodes that
+/// have yet to learn of it. No stored registry names a branch this service takes over then. So the
+/// former partition keeps the branch, however many followers know where it went, and gives it to
+/// the later owner.
+#[nervix_primitives::test]
+async fn a_branch_a_replaced_owner_took_over_stays_with_its_former_partition() {
+    let (node, moving) = KeyToMove::start().await;
+    node.keep_later_owners_registry(moving.claimant);
+
+    let refusal = node
+        .place(&moving.key, at(2))
+        .await
+        .expect_err("a replaced owner settles no claim");
+    assert!(
+        matches!(
+            refusal.current_context(),
+            BranchOwnershipError::Refused(RemoteOperationFailure::NotReady { .. })
+        ),
+        "{refusal:#}"
+    );
+    node.bring_followers_up_to_date(moving.claimant).await;
+    node.runtime
+        .claim_moved_keys(&node.service(moving.claimant))
+        .await;
+
+    let given = node.ask(moving.claim(PartitionClaimStep::Release)).await;
+    assert!(
+        matches!(
+            given,
+            Ok(PartitionTransitionAnswer::Claim(
+                PartitionClaimOutcome::Released(_)
+            ))
+        ),
+        "the former partition has the branch for the later owner, found {given:?}"
+    );
 }
 
 /// A claim can still wait for its answer when the change retires, and the partition it asked can end
