@@ -39,6 +39,10 @@ use crate::runtime::{materialized_snapshot::MaterializedGeneration, test_fixture
 const MODEL_TASK_JOINS: &str =
     "Shuttle fails the whole execution when a model task panics, so no join observes one";
 
+/// The rows one request has the holder forget beside a planned move. They are enough for the move
+/// to begin and to capture the unit between the first deletion and the last.
+const FORGOTTEN_TOGETHER: [&str; 4] = ["beta", "zeta", "eta", "theta"];
+
 /// The key of one tenant's row.
 fn tenant(name: &str) -> BranchKey {
     string_branch_key("tenant", name).assured("a tenant's key has a field")
@@ -170,9 +174,9 @@ struct RunningHolder {
 }
 
 impl RunningHolder {
-    /// Runs the holder of beta and zeta, which both move away, on a node that has stored their
-    /// rows.
-    async fn start(database: fjall::Database) -> Self {
+    /// Runs the holder of beta and of `others`, which all move away, on a node that has stored
+    /// their rows.
+    async fn start(database: fjall::Database, others: &[&str]) -> Self {
         let environment = RuntimeEnvironment {
             db: Some(database),
             ..RuntimeEnvironment::transient(Executor::default())
@@ -202,14 +206,16 @@ impl RunningHolder {
         change.current = partitioning(1);
         spec.partitioning = change.current;
         subject.claimant = Unit::SINGLE;
-        runtime
-            .apply_materialized_stream_records(
-                &mut spec.state,
-                &Some(tenant("zeta")),
-                [relay_row(42, 1)],
-            )
-            .await
-            .assured("the holder retains the other row that will move");
+        for name in others {
+            runtime
+                .apply_materialized_stream_records(
+                    &mut spec.state,
+                    &Some(tenant(name)),
+                    [relay_row(42, 1)],
+                )
+                .await
+                .assured("the holder retains the other rows that will move");
+        }
         persistence.record_persisted(read.current_revision());
         install_test_domain_revision(
             &runtime,
@@ -295,7 +301,7 @@ impl RunningHolder {
 /// save begins, while it runs or after it ended, and find its row gone already.
 fn forgets_racing_the_saves_of_their_rows(database: fjall::Database) {
     shuttle::future::block_on(async {
-        let holder = RunningHolder::start(database).await;
+        let holder = RunningHolder::start(database, &["zeta"]).await;
         let save_due = Arc::clone(&holder.save_due);
         spawn(async move { save_due.notify_one() });
         let once = spawn({
@@ -319,20 +325,22 @@ fn forgets_racing_the_saves_of_their_rows(database: fjall::Database) {
     });
 }
 
-/// A planned move captures the holder at any moment relative to a forget, and the unit's next owner
-/// starts from the captured rows. So the holder deletes the row before the capture or refuses the
-/// forget, and its rows stay as they were captured while the move holds it. A claimant that was
-/// refused asks again, and the holder takes the forget once the move is given up.
+/// A planned move captures the holder at any moment relative to a forget of several rows, and the
+/// unit's next owner starts from the captured rows. So the holder deletes them all before the
+/// capture or refuses the forget, and its rows stay as they were captured while the move holds it.
+/// A claimant that was refused asks again, and the holder takes the forget once the move is given
+/// up.
 fn a_forget_racing_the_capture_of_a_planned_move(database: fjall::Database) {
     shuttle::future::block_on(async {
-        let holder = RunningHolder::start(database).await;
+        let [_, others @ ..] = &FORGOTTEN_TOGETHER;
+        let holder = RunningHolder::start(database, others).await;
         let capturing = spawn({
             let node = Arc::clone(&holder.node);
             async move { node.capture_for_a_move() }
         });
         let asking = spawn({
             let node = Arc::clone(&holder.node);
-            async move { node.answer_forget(&["beta"]).await }
+            async move { node.answer_forget(&FORGOTTEN_TOGETHER).await }
         });
 
         let confirmed = match asking.await.assured(MODEL_TASK_JOINS) {
@@ -342,9 +350,15 @@ fn a_forget_racing_the_capture_of_a_planned_move(database: fjall::Database) {
         };
         let captured = capturing.await.assured(MODEL_TASK_JOINS);
         if let Some(CapturedUnit { planned_move, rows }) = captured {
-            let has_the_row = rows_of(rows.records()).contains(&tenant("beta").fingerprint());
+            let mut asked_for = BTreeSet::new();
+            if !confirmed {
+                for name in FORGOTTEN_TOGETHER {
+                    asked_for.insert(tenant(name).fingerprint());
+                }
+            }
             assert_eq!(
-                has_the_row, !confirmed,
+                rows_of(rows.records()),
+                asked_for,
                 "the next owner starts with a row whose forget was confirmed, or without one that \
                  its claimant still asks for"
             );
@@ -356,7 +370,7 @@ fn a_forget_racing_the_capture_of_a_planned_move(database: fjall::Database) {
             planned_move.give_up();
         }
         if !confirmed {
-            holder.node.forget(&["beta"]).await;
+            holder.node.forget(&FORGOTTEN_TOGETHER).await;
         }
         holder.end().await;
     });

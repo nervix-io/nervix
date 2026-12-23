@@ -371,6 +371,9 @@ struct HoldingUnit {
     save: ClaimedLifecycleSave,
     /// The lifecycle the running save stores.
     saving: Option<StoredLifecycle>,
+    /// The revision of the lifecycle the unit restored or its own snapshot stored last, which each
+    /// pass of its loop tells its moves.
+    snapshotted: u64,
     /// The stored lifecycle, which a unit that crashed now would restore.
     stored: Arc<Mutex<StoredLifecycle>>,
 }
@@ -420,7 +423,9 @@ impl HoldingUnit {
         }
         instances.set_version(2);
         let moves = moving.begin_moves(&instances, commands);
-        let stored = Arc::new(Mutex::new(lifecycle_of(&instances)));
+        let restored = lifecycle_of(&instances);
+        let snapshotted = restored.revision;
+        let stored = Arc::new(Mutex::new(restored));
         Self {
             moving,
             instances,
@@ -429,6 +434,7 @@ impl HoldingUnit {
             moves,
             save: ClaimedLifecycleSave::default(),
             saving: None,
+            snapshotted,
             stored,
         }
     }
@@ -501,6 +507,8 @@ impl HoldingUnit {
     /// What each pass of the unit's loop does before it waits.
     fn pass(&mut self) {
         self.moves.retain_held(&self.instances);
+        self.moves
+            .observe_stored_lifecycle(self.snapshotted, &self.instances);
         if self.save.runs() {
             return;
         }
@@ -530,10 +538,8 @@ impl HoldingUnit {
     /// Stores the unit's lifecycle as its own snapshot does.
     async fn snapshot(&mut self) {
         let lifecycle = lifecycle_of(&self.instances);
-        let revision = lifecycle.revision;
+        self.snapshotted = lifecycle.revision;
         self.store(lifecycle).await;
-        self.moves
-            .observe_stored_lifecycle(revision, &self.instances);
     }
 
     /// Takes what the unit's node was asked for.
