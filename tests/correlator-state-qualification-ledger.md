@@ -65,6 +65,9 @@ The evidence above proves these limits as the contract states them, not stronger
 
 - Loom: no model is added. One branch task owns the records, and a saved copy leaves it through
   the publication the other kinds use, so the state adds no memory-ordering claim of its own.
-- Fuzzing: the sanitizer runs were focused, bounded and local; no full campaign ran.
+- Fuzzing: both properties are registered fuzz targets. Their bounded random cases and seed files
+  run as ordinary tests; no sanitizer campaign ran for this change.
+- Deloxide: no diagnostic campaign ran for this change. The one blocking primitive it adds is the
+  one-time cell in a key that holds the key's memory charge.
 - The benchmark is descriptive. It compares cases and revisions on one shared host, not across
   hosts.
