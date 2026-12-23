@@ -447,7 +447,16 @@ pub enum RelayPayloadKind {
 pub enum RelayPayloadRoute {
     Routed(#[rkyv(with = rkyv::with::AsBox)] RelayMessagePosition),
     SubscriptionFanout,
-    Ingress,
+    /// The rows enter the relay at the owner of their unit, which the sender's route names.
+    ///
+    /// Every node installs a route change on its own, so the receiver can still be on the route the
+    /// change replaced. `installed_by` is the committed runtime revision that installed the
+    /// sender's route, by which a receiver that does not own the unit tells which of the two is
+    /// behind. It is absent for a route no committed revision installed.
+    Ingress {
+        #[rkyv(with = rkyv::with::AsBox)]
+        installed_by: Option<u64>,
+    },
 }
 
 impl RelayPayloadRoute {
@@ -456,7 +465,7 @@ impl RelayPayloadRoute {
         match self {
             Self::Routed(_) => RelayPayloadKind::Routed,
             Self::SubscriptionFanout => RelayPayloadKind::SubscriptionFanout,
-            Self::Ingress => RelayPayloadKind::Ingress,
+            Self::Ingress { .. } => RelayPayloadKind::Ingress,
         }
     }
 
@@ -464,7 +473,7 @@ impl RelayPayloadRoute {
     pub fn at_offset(self, rows: u64) -> Option<Self> {
         match self {
             Self::Routed(first) => Some(Self::Routed(first.offset(rows)?)),
-            Self::SubscriptionFanout | Self::Ingress => Some(self),
+            Self::SubscriptionFanout | Self::Ingress { .. } => Some(self),
         }
     }
 }

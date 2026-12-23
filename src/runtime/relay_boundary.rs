@@ -40,7 +40,7 @@ use channels::{RelayBranchChannels, RelayChannels};
 pub(super) use sizing_position::UnusedRelayPosition;
 #[path = "relay_owner_routes.rs"]
 mod owner_routes;
-pub(super) use owner_routes::RelayOwnerRoutes;
+pub(super) use owner_routes::{RelayOwnerRoutes, RelayUnitOwner};
 
 #[path = "relay_boundary_remote_consumers.rs"]
 mod remote_consumers;
@@ -1585,14 +1585,14 @@ impl RelayBoundaryServices {
         )
     )]
     pub(super) fn replace_owner_routes(&self, routes: RelayOwnerRoutes) {
-        let current = self.owners.load_full();
-        let changed = current.changed_units(&routes);
-        if changed.is_empty() {
-            return;
+        let changed = self.owners.load().changed_units(&routes);
+        if !changed.is_empty() {
+            // Only the branches of a unit whose owner moved retire their channels; every other
+            // unit's producers keep delivering to the owner they already reach.
+            self.channels.replace_owner_of(&changed);
         }
-        // Only the branches of a unit whose owner moved retire their channels; every other unit's
-        // producers keep delivering to the owner they already reach.
-        self.channels.replace_owner_of(&changed);
+        // Routes that keep every owner still take the revision that confirmed them, which the
+        // deliveries that follow them name.
         self.owners.store(StdArc::new(routes));
     }
 
@@ -1653,9 +1653,9 @@ impl RelayBoundaryServices {
         }
     }
 
-    /// The cluster node the owner of `unit` runs on, when a schedule places it.
-    pub(super) fn owner_of(&self, unit: Unit) -> Option<ClusterNodeName> {
-        self.owners.load().owner_of(unit).cloned()
+    /// The owner of `unit` on the installed route, when a schedule places it.
+    pub(super) fn owner_of(&self, unit: Unit) -> Option<RelayUnitOwner> {
+        self.owners.load().route_to(unit)
     }
 
     pub(super) fn activate_owner_buffer(
@@ -2338,7 +2338,7 @@ impl ConcreteRelayRuntime {
             }
         }
         // As Runtime::ingest_stream_boundary_message does, the rows a route change moved away from
-        // their former owner before they reached it follow the unit to its new owner.
+        // their former owner before it admitted them follow the unit to its new owner.
         let mut rerouted: Option<Box<RelayRecordBatch>> = None;
         loop {
             nervix_primitives::task::consume_budget().await;

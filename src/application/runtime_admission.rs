@@ -360,7 +360,7 @@ impl RuntimeAdmission {
         }
         let planned = applied
             .installed
-            .plan(&state.schedule)
+            .plan(&state.schedule, Some(state.revision))
             .change_context(RuntimeError::PlanScheduleRevision)?;
         let application = runtime
             .apply_planned_cluster_state(

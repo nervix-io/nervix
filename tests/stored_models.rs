@@ -55,7 +55,7 @@ fn replace_models(schedule: &mut DomainSchedule, models: Vec<Model>) {
         let Some(scheduled) = schedule.nodes.get_mut(&node) else {
             panic!("the stored Models of the domain define no {node:?} to replace");
         };
-        scheduled.config = Box::new(model);
+        *scheduled.config = model;
     }
 }
 

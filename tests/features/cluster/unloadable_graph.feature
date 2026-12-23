@@ -231,6 +231,118 @@ Feature: A server that cannot load the committed graphs
       {"sequence":4}
       """
 
+  Scenario: A record held by a server that loads no graph goes once to the server that takes its work over
+    Given runtime replication is configured with replica count 0 and snapshot interval "10m"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the active domain is saved as placeholder "base"
+    # node-3 is back well inside this time, so its work moves because of what node-3 reports.
+    And the leader node is configured with these Plexus commands
+      """
+      ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 2m;
+      CREATE UNPACED DOMAIN {{base}};
+      CREATE UNPACED DOMAIN {{base}}_logs;
+      """
+    When leadership is transferred to node "node-1"
+    Given the active domain is "{{base}}_logs"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE SCHEMA syslog_event (
+        facility U8,
+        severity U8,
+        timestamp DATETIME OPTIONAL,
+        hostname STRING OPTIONAL,
+        app_name STRING OPTIONAL,
+        proc_id STRING OPTIONAL,
+        msg_id STRING OPTIONAL,
+        structured_data STRING OPTIONAL,
+        message STRING
+      );
+      CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
+      CREATE RELAY syslog_events SCHEMA syslog_event UNPARAMETRIZED;
+      CREATE SYSLOG CLIENT forwarders
+        CONFIG { 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514' }
+        INGESTOR { 'max_connections' = '16' };
+      CREATE SYSLOG LISTENER INGESTOR forwarded_logs
+        FROM forwarders MODE NO ACK
+        ON QUIESCE SUSPEND
+        DECODE USING syslog_codec
+        TO syslog_events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      """
+    Given the active domain is "{{base}}"
+    # node-3 owns the relay, node-2 alone may take it over, and node-1 only forwards records to it.
+    When these Plexus commands are executed on the leader node
+      """
+      CORDON NODE node-1;
+      CORDON NODE node-2;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA order_event ( sequence U64 );
+      CREATE WIRE JSON SCHEMA order_wire MODE STRICT ( sequence integer );
+      CREATE WIRE JSON CODEC order_codec FROM WIRE SCHEMA order_wire TO SCHEMA order_event;
+      CREATE RELAY orders SCHEMA order_event UNPARAMETRIZED;
+      CREATE VHOST shop http-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT order_intake ON shop PATH '/orders';
+      CREATE HTTP ENDPOINT INGESTOR order_ingestor
+        FROM order_intake MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING order_codec
+        TO orders INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      UNCORDON NODE node-2;
+      START;
+      CREATE SUBSCRIPTION orders_seen TO orders;
+      """
+    Then within "30s" node "node-1" eventually reports scheduled "relay" "orders" owner "node-3"
+    And node "node-1" eventually accepts http traffic for host "http-{{test_id}}.example.com" path "/orders"
+      """
+      {"sequence":1}
+      """
+    And within "30s" the relay subscription receives a payload
+      """
+      "sequence":1
+      """
+    When node "node-3" is stopped
+    And the data of stopped node "node-3" defines these in domain "{{base}}_logs" instead
+      """
+      CREATE SYSLOG CLIENT forwarders
+        CONFIG { 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514' };
+      """
+    Given application progress reports from node "node-3" pause before sending
+    When node "node-3" is started
+    Then within "60s" the cluster status of node "node-3" names no loaded graph and refuses domain "{{base}}_logs" because
+      """
+      missing client config key 'max_connections' in INGESTOR, required by SYSLOG LISTENER ingestor
+      """
+    # Nobody else has heard of that yet, so node-1 still forwards to node-3. Nothing reads the record
+    # there, and its source awaits no acknowledgement, so nobody would send it again.
+    When http payload is accepted within "60s" by node "node-1" with host "http-{{test_id}}.example.com" path "/orders"
+      """
+      {"sequence":2}
+      """
+    Then within "60s" node "node-3" observability metric "nervix_interconnect_relay_attempts" with labels eventually equals 1
+      """
+      """
+    # node-1 learns the new route first. node-2 is given the record before it has taken the work over.
+    When runtime installation on node "node-2" is paused
+    And application progress reports from node "node-3" are released
+    Then node "node-2" reaches its runtime installation pause
+    And within "60s" node "node-2" observability metric "nervix_interconnect_relay_attempts" with labels eventually equals 1
+      """
+      """
+    When runtime installation on node "node-2" is released
+    And http payload is accepted within "60s" by node "node-1" with host "http-{{test_id}}.example.com" path "/orders"
+      """
+      {"sequence":3}
+      """
+    Then within "60s" the relay subscription receives payloads in order
+      """
+      "sequence":2
+      "sequence":3
+      """
+    And within "30s" node "node-1" eventually reports scheduled "relay" "orders" owner "node-2"
+
   Scenario: A server that loads no graph hands leadership to a server that runs graphs
     Given the production sticky scheduler is configured
     And a 3 node nervix cluster is started

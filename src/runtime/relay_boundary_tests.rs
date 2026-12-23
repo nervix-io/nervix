@@ -1099,7 +1099,7 @@ impl JoinedRelayOwner {
                 channel_incarnation: [5; 16],
                 sequence: 0,
             },
-            route: RelayPayloadRoute::Ingress,
+            route: RelayPayloadRoute::Ingress { installed_by: None },
             domain: self.domain.clone(),
             relay: self.relay.clone(),
             unit: Unit::SINGLE,

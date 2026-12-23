@@ -109,7 +109,7 @@ impl Runtime {
         let mut installed = self.inner.test_installed_schedule.lock().await;
         let _application = self.inner.schedule_application.lock().await;
         let revision_plan = installed
-            .plan(schedule)
+            .plan(schedule, None)
             .change_context(RuntimeError::PlanScheduleRevision)?;
         let application =
             Box::pin(self.apply_cluster_schedule_locked(local_node_id, &revision_plan, true, None))
@@ -131,7 +131,7 @@ impl Runtime {
     ) -> error_stack::Result<(), RuntimeError> {
         let mut installed = self.inner.test_installed_schedule.lock().await;
         let revision_plan = installed
-            .plan(schedule)
+            .plan(schedule, Some(revision))
             .change_context(RuntimeError::PlanScheduleRevision)?;
         let mqtt_session_retirements = BTreeMap::new();
         let checkpoint_lineages = BTreeMap::new();
@@ -1199,7 +1199,7 @@ impl Runtime {
                         Some(node) => RelayOwnerRoutes::new(node.unit_execution_nodes()),
                         None => RelayOwnerRoutes::default(),
                     };
-                    services.replace_owner_routes(owners);
+                    services.replace_owner_routes(owners.at_revision(revision.runtime_revision));
                     services.replace_remote_runtime_consumers(
                         remote_consumers.get(relay).cloned().unwrap_or_default(),
                     );

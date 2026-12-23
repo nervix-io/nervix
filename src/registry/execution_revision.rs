@@ -371,6 +371,10 @@ impl ExecutionNode {
 /// A complete, in-memory revision; every plan and assignment comes from the same schedule.
 pub(crate) struct ExecutionRevision {
     pub(crate) domain: DomainName,
+    /// The committed runtime revision this was planned from, which every node numbers alike. It is
+    /// absent for a schedule no committed revision carries, as one planned ahead of its commit, and
+    /// no part of the schedule's identity: a later revision can leave this domain as it is.
+    pub(crate) runtime_revision: Option<u64>,
     pub(crate) source_digest: [u8; 32],
     pub(crate) nodes: IndexMap<NodeRef, ExecutionNode>,
     pub(crate) activation: DomainActivationPlan,
@@ -436,6 +440,15 @@ impl ExecutionRevision {
     pub(crate) fn from_scheduled(
         scheduled: &ScheduledDomain,
     ) -> error_stack::Result<Arc<Self>, ExecutionRevisionError> {
+        Self::from_scheduled_at(scheduled, None)
+    }
+
+    /// Plans the domain as [`Self::from_scheduled`] does, from committed runtime revision
+    /// `runtime_revision` when one carries `scheduled`.
+    fn from_scheduled_at(
+        scheduled: &ScheduledDomain,
+        runtime_revision: Option<u64>,
+    ) -> error_stack::Result<Arc<Self>, ExecutionRevisionError> {
         let ScheduledDomain {
             schedule,
             placement,
@@ -497,6 +510,7 @@ impl ExecutionRevision {
             .collect();
         Ok(Arc::new(Self {
             domain: domain.clone(),
+            runtime_revision,
             source_digest,
             nodes,
             activation,
@@ -603,10 +617,20 @@ impl PlannedClusterRevision {
         existing: Option<&ClusterSchedule>,
         desired: &ClusterSchedule,
     ) -> error_stack::Result<Self, ExecutionRevisionError> {
+        Self::between_at(existing, desired, None)
+    }
+
+    /// Plans as [`Self::between`] does, with `desired` as committed runtime revision
+    /// `runtime_revision` carries it when one does.
+    fn between_at(
+        existing: Option<&ClusterSchedule>,
+        desired: &ClusterSchedule,
+        runtime_revision: Option<u64>,
+    ) -> error_stack::Result<Self, ExecutionRevisionError> {
         let mut domains = BTreeMap::new();
         for (domain, scheduled) in &desired.domains {
             let previous = existing.and_then(|schedule| schedule.domain(domain));
-            let revision = ExecutionRevision::from_scheduled(scheduled)?;
+            let revision = ExecutionRevision::from_scheduled_at(scheduled, runtime_revision)?;
             let predecessor_digest = previous.map(ExecutionRevision::source_digest).transpose()?;
             let delta = ExecutionDelta::between(previous, Some(scheduled));
             domains.insert(
@@ -647,12 +671,14 @@ pub(crate) struct InstalledAttempt {
 }
 
 impl InstalledSchedule {
-    /// Plans `desired` against the schedule each domain's execution runs.
+    /// Plans `desired` against the schedule each domain's execution runs. `runtime_revision` is the
+    /// committed runtime revision that carries `desired`, when one does.
     pub(crate) fn plan(
         &self,
         desired: &ClusterSchedule,
+        runtime_revision: Option<u64>,
     ) -> error_stack::Result<PlannedClusterRevision, ExecutionRevisionError> {
-        PlannedClusterRevision::between(Some(&self.domains), desired)
+        PlannedClusterRevision::between_at(Some(&self.domains), desired, runtime_revision)
     }
 
     /// Records the schedule each domain's execution runs once an attempt to apply `planned` has
@@ -1472,7 +1498,7 @@ mod tests {
             domain_schedule("moving_late", nonzero!(2usize)),
         ]);
         let first_plan = installed
-            .plan(&first)
+            .plan(&first, None)
             .assured("the first schedule has complete plans");
         assert!(
             first_plan
@@ -1488,7 +1514,7 @@ mod tests {
             domain_schedule("moving_late", nonzero!(4usize)),
         ]);
         let second_plan = installed
-            .plan(&second)
+            .plan(&second, None)
             .assured("the second schedule has complete plans");
         // The attempt applied the first domain and failed on the second, which kept running its
         // predecessor.
@@ -1516,7 +1542,7 @@ mod tests {
             domain_schedule("moving_late", nonzero!(4usize)),
         ]);
         let third_plan = installed
-            .plan(&third)
+            .plan(&third, None)
             .assured("the third schedule has complete plans");
         let moving = change_of(&third_plan, "moving");
         assert_eq!(
@@ -1547,7 +1573,7 @@ mod tests {
 
         // A retry of the same revision changes nothing in the domain that already runs it.
         let retry = installed
-            .plan(&second)
+            .plan(&second, None)
             .assured("the second schedule remains plannable");
         assert!(matches!(
             change_of(&retry, "moving").delta,
@@ -1567,7 +1593,7 @@ mod tests {
             domain_schedule("absent", nonzero!(2usize)),
         ]);
         let first_plan = installed
-            .plan(&first)
+            .plan(&first, None)
             .assured("the first schedule has complete plans");
         installed.record_attempt(&first_plan, &first, &every_revision_of(&first_plan));
 
@@ -1576,7 +1602,7 @@ mod tests {
             domain_schedule("absent", nonzero!(4usize)),
         ]);
         let second_plan = installed
-            .plan(&second)
+            .plan(&second, None)
             .assured("the second schedule has complete plans");
         let foreign_digest = [9; 32];
         let after = BTreeMap::from([
@@ -1596,7 +1622,7 @@ mod tests {
         );
 
         let next = installed
-            .plan(&first)
+            .plan(&first, None)
             .assured("the first schedule remains plannable");
         assert_eq!(
             change_of(&next, "dropped").predecessor_digest,

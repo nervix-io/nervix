@@ -780,7 +780,7 @@ impl Runtime {
                 Some(node) => RelayOwnerRoutes::new(node.unit_execution_nodes()),
                 None => RelayOwnerRoutes::default(),
             };
-            services.replace_owner_routes(routes);
+            services.replace_owner_routes(routes.at_revision(revision.runtime_revision));
         }
         let mut relay_owner_tasks = BTreeMap::new();
         for node in revision.nodes.values() {
