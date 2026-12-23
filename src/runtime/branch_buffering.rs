@@ -21,7 +21,7 @@ use meticulous::OptionExt as _;
 #[cfg(test)]
 use meticulous::ResultExt as _;
 use nervix_connector::physical_time::{PhysicalDeadline, PhysicalDeadlineCapability};
-use nervix_models::RelayName;
+use nervix_models::{RelayName, Timestamp};
 use nervix_primitives::sync::CancellationToken;
 use thiserror::Error;
 
@@ -56,6 +56,14 @@ pub(super) enum RuntimeFlushPolicy {
 }
 
 impl RuntimeFlushPolicy {
+    /// How long after its first batch a buffer flushes at the latest.
+    fn delay(self) -> Duration {
+        match self {
+            Self::Each { interval, .. } => interval,
+            Self::Immediate { minimum } => minimum,
+        }
+    }
+
     pub(super) fn size_boundary_reached(self, pending_bytes: u64) -> bool {
         match self {
             Self::Each { max_batch_size, .. } => pending_bytes >= max_batch_size,
@@ -278,6 +286,22 @@ impl BranchBufferTimer {
             }
         });
         Ok(())
+    }
+
+    /// Arm the flush a restored branch's buffer had armed before, due at `due_at` in the domain
+    /// clock's time, also when that has passed. The domain can have started again at an earlier
+    /// time since, so the flush is due no later than one `policy` arms at `snapshot`.
+    pub(super) fn resume(
+        &mut self,
+        policy: RuntimeFlushPolicy,
+        clock: &DomainClock,
+        snapshot: &DomainExecutionSnapshot,
+        due_at: Timestamp,
+    ) {
+        let latest = checked_add_duration_to_timestamp(snapshot.now(), policy.delay());
+        self.deadline = Some(BranchBufferDeadline::Logical(
+            clock.deadline_at(due_at.min(latest)),
+        ));
     }
 
     pub(super) fn is_due(
