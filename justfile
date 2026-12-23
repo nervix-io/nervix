@@ -6151,6 +6151,16 @@ test-chaos-database-failure:
 test-chaos-observed-handoff:
     exec bash scripts/chaos/tests/observed-handoff-self-test.sh
 
+# Run the traded-keys option checks, its record generator, its expected pairs, the end of a change it
+# reads and its strict verdict without the other external harness checks.
+test-chaos-traded-keys:
+    exec bash scripts/chaos/tests/traded-keys-self-test.sh
+
+# Run the new-keys option checks, the keys its late customers bring, how it reads what a drain moved,
+# the steps it records and its strict verdict without the other external harness checks.
+test-chaos-new-keys:
+    exec bash scripts/chaos/tests/new-keys-self-test.sh
+
 # Run the paused-endpoint option checks, its record generator, its client's posts mode and its verdict
 # without the other external harness checks.
 test-chaos-paused-endpoint:
