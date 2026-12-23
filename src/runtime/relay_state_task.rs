@@ -207,6 +207,37 @@ impl RelayStateRun {
         flow
     }
 
+    /// Handles one event of the unit's relay interaction, and breaks once the interaction has
+    /// stopped. `work` counts the event as work of the unit until it is handled; a batch that waits
+    /// for its key's claim keeps it.
+    async fn handle(
+        &mut self,
+        event: RelayInteractionEvent<RelayStateCommand>,
+        work: Option<NodeQuiesceWorkGuard>,
+    ) -> ControlFlow<()> {
+        match event {
+            RelayInteractionEvent::Batch { relay, batch } => {
+                debug_assert_eq!(relay, self.relay);
+                self.receive(batch, work).await
+            }
+            RelayInteractionEvent::Wake => ControlFlow::Continue(()),
+            RelayInteractionEvent::ForceFlush(completion) => {
+                completion.complete();
+                ControlFlow::Continue(())
+            }
+            RelayInteractionEvent::Command(command) => self.command(command).await,
+            RelayInteractionEvent::Stopped(reason) => {
+                debug!(
+                    domain = self.domain.as_str(),
+                    relay = self.relay.as_str(),
+                    ?reason,
+                    "materialized relay interaction stopped"
+                );
+                ControlFlow::Break(())
+            }
+        }
+    }
+
     /// Takes one batch of the relay: applies it, unless its key's row may lie in another unit and
     /// it waits for that row's claim.
     async fn receive(
@@ -641,31 +672,7 @@ impl Runtime {
                     }
                 };
                 let (event, work) = work.into_parts();
-                let flow = match event {
-                    RelayInteractionEvent::Batch {
-                        relay: input_relay,
-                        batch,
-                    } => {
-                        debug_assert_eq!(input_relay, relay);
-                        run.receive(batch, work).await
-                    }
-                    RelayInteractionEvent::Wake => ControlFlow::Continue(()),
-                    RelayInteractionEvent::ForceFlush(completion) => {
-                        completion.complete();
-                        ControlFlow::Continue(())
-                    }
-                    RelayInteractionEvent::Command(command) => run.command(command).await,
-                    RelayInteractionEvent::Stopped(reason) => {
-                        debug!(
-                            domain = domain.as_str(),
-                            relay = relay.as_str(),
-                            ?reason,
-                            "materialized relay interaction stopped"
-                        );
-                        ControlFlow::Break(())
-                    }
-                };
-                if flow.is_break() {
+                if run.handle(event, work).await.is_break() {
                     break 'state_task;
                 }
             }
