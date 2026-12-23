@@ -43,11 +43,7 @@ use nervix_dns::{DnsConfiguration, NameServers};
 use nervix_models::{DomainName, ResourceName, ResourceUploadIdentity};
 use nervix_primitives::{
     net::{TcpListener, TcpStream},
-    sync::{
-        CancellationToken,
-        atomic::{AtomicU32, Ordering},
-        watch,
-    },
+    sync::atomic::{AtomicU32, Ordering},
     task::AbortOnDropHandle,
     time::{sleep, timeout},
 };
@@ -68,6 +64,7 @@ use super::{
         TestSession, dev_tls_ca_path, open_raw_session, publish_http_uri_with_headers,
         run_command_via_client, test_basic_authorization,
     },
+    http_load::HttpLoad,
     node_liveness::{ReadinessHistory, ReadinessProbeOutcome},
     node_startup::{NODE_START_ATTEMPTS, StartupPorts},
     phase_deadline::PhaseDeadline,
@@ -113,7 +110,6 @@ const HELD_UPLOAD_IDENTITY: &str = "held-upload";
 /// would take far longer than any scenario to finish.
 const HELD_UPLOAD_DECLARED_BYTES: u64 = 1024 * 1024;
 const SLOW_UPLOAD_CHUNK_INTERVAL: Duration = Duration::from_millis(100);
-const HTTP_LOAD_INTERVAL: Duration = Duration::from_millis(10);
 /// gRPC prefixes every message on a stream with a compression flag byte and a four-byte big-endian
 /// message length.
 const GRPC_MESSAGE_PREFIX_BYTES: usize = 5;
@@ -1588,42 +1584,9 @@ impl ServerProcess {
         path: &str,
         first_id: u64,
         payload_templates: Vec<String>,
-    ) -> io::Result<ServerProcessHttpLoad> {
-        if payload_templates.is_empty() {
-            return Err(io::Error::other(
-                "server process HTTP load requires at least one payload template",
-            ));
-        }
-        if payload_templates
-            .iter()
-            .any(|payload| !payload.contains("{{load_id}}"))
-        {
-            return Err(io::Error::other(
-                "every server process HTTP load payload must contain {{load_id}}",
-            ));
-        }
-
+    ) -> io::Result<HttpLoad> {
         let uri = format!("http://{}{path}", loopback(self.configuration.ports.http));
-        let cancellation = CancellationToken::new();
-        let task_cancellation = cancellation.clone();
-        let (observation_tx, observation) = watch::channel(HttpLoadObservation::default());
-        let host = host.to_string();
-        let task = nervix_primitives::task::spawn(async move {
-            run_http_load(
-                task_cancellation,
-                observation_tx,
-                uri,
-                host,
-                first_id,
-                payload_templates,
-            )
-            .await;
-        });
-        Ok(ServerProcessHttpLoad {
-            cancellation,
-            observation,
-            _task: AbortOnDropHandle::new(task),
-        })
+        HttpLoad::start(uri, host, first_id, payload_templates)
     }
 
     /// Replaces the node's interconnect private key with a FIFO that nothing ever opens for
@@ -1988,143 +1951,6 @@ impl ServerProcess {
         self.child
             .id()
             .ok_or_else(|| io::Error::other("nervix-server process has already been reaped"))
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-struct HttpLoadObservation {
-    admitted: u64,
-    failure: Option<String>,
-}
-
-/// HTTP traffic that remains active until its process exits or the scenario drops it.
-pub(crate) struct ServerProcessHttpLoad {
-    cancellation: CancellationToken,
-    observation: watch::Receiver<HttpLoadObservation>,
-    _task: AbortOnDropHandle<()>,
-}
-
-impl std::fmt::Debug for ServerProcessHttpLoad {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ServerProcessHttpLoad")
-            .field("observation", &*self.observation.borrow())
-            .finish_non_exhaustive()
-    }
-}
-
-impl ServerProcessHttpLoad {
-    pub(crate) async fn wait_for_admissions(&mut self, expected: u64) -> io::Result<()> {
-        let observed = timeout(LOG_TIMEOUT, self.poll_for_admissions(expected)).await;
-        match observed {
-            Ok(result) => result,
-            Err(_) => Err(io::Error::other(format!(
-                "server process admitted {} of {expected} HTTP load payloads within {}",
-                self.observation.borrow().admitted,
-                humantime::format_duration(LOG_TIMEOUT),
-            ))),
-        }
-    }
-
-    async fn poll_for_admissions(&mut self, expected: u64) -> io::Result<()> {
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let current = self.observation.borrow().clone();
-            if current.admitted >= expected {
-                return Ok(());
-            }
-            if let Some(failure) = current.failure {
-                return Err(io::Error::other(format!(
-                    "server process HTTP load stopped after {} admissions: {failure}",
-                    current.admitted
-                )));
-            }
-            self.observation.changed().await.map_err(|_| {
-                io::Error::other("server process HTTP load ended without a terminal observation")
-            })?;
-        }
-    }
-}
-
-impl Drop for ServerProcessHttpLoad {
-    fn drop(&mut self) {
-        self.cancellation.cancel();
-    }
-}
-
-async fn run_http_load(
-    cancellation: CancellationToken,
-    observation: watch::Sender<HttpLoadObservation>,
-    uri: String,
-    host: String,
-    first_id: u64,
-    payload_templates: Vec<String>,
-) {
-    let mut admitted = 0_u64;
-    let mut load_id = first_id;
-    let mut template_index = 0_usize;
-    loop {
-        nervix_primitives::task::consume_budget().await;
-        let payload_template = payload_templates
-            .get(template_index)
-            .assured("the template index is kept below the non-empty template list length");
-        let payload = payload_template.replace("{{load_id}}", &load_id.to_string());
-        let published = nervix_primitives::select! {
-            () = cancellation.cancelled() => return,
-            result = publish_http_uri_with_headers(
-                uri.clone(),
-                &host,
-                payload.as_bytes(),
-                "application/json",
-                &[],
-            ) => result,
-        };
-        if let Err(error) = published {
-            observation.send_replace(HttpLoadObservation {
-                admitted,
-                failure: Some(error.to_string()),
-            });
-            return;
-        }
-
-        let Some(next_admitted) = admitted.checked_add(1) else {
-            observation.send_replace(HttpLoadObservation {
-                admitted,
-                failure: Some("HTTP load admission count overflowed u64".to_string()),
-            });
-            return;
-        };
-        admitted = next_admitted;
-        observation.send_replace(HttpLoadObservation {
-            admitted,
-            failure: None,
-        });
-
-        let Some(next_load_id) = load_id.checked_add(1) else {
-            observation.send_replace(HttpLoadObservation {
-                admitted,
-                failure: Some("HTTP load identity overflowed u64".to_string()),
-            });
-            return;
-        };
-        load_id = next_load_id;
-        let Some(next_template_index) = template_index.checked_add(1) else {
-            observation.send_replace(HttpLoadObservation {
-                admitted,
-                failure: Some("HTTP load template index overflowed usize".to_string()),
-            });
-            return;
-        };
-        template_index = if next_template_index == payload_templates.len() {
-            0
-        } else {
-            next_template_index
-        };
-
-        nervix_primitives::select! {
-            () = cancellation.cancelled() => return,
-            () = sleep(HTTP_LOAD_INTERVAL) => {}
-        }
     }
 }
 

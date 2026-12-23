@@ -166,6 +166,7 @@ use crate::common::{
         REDIS_TLS_ADDR, RUSTFS_ADDR, SQS_ENDPOINT, SQS_TLS_ENDPOINT, TestDependencies,
     },
     grpc_receiver::{CapturedCall, GrpcAnswer, GrpcReceiver},
+    http_load::HttpLoad,
     http_proxy::{HttpProxy, PROXY_STOP_BUDGET},
     http_receiver::{
         CapturedRequest, ClientCertificatePolicy, HttpReceiver, LengthPolicy, RECEIVER_STOP_BUDGET,
@@ -210,8 +211,8 @@ use crate::common::{
     scenario_shard::{ScenarioShard, ScenarioShardArgs},
     scenario_steps::StepPublisher,
     server_process::{
-        HeldResourceUpload, HeldUploadProgress, ServerProcess, ServerProcessHttpLoad,
-        ServerProcessLaunch, ServerProcessOption, describe_exit,
+        HeldResourceUpload, HeldUploadProgress, ServerProcess, ServerProcessLaunch,
+        ServerProcessOption, describe_exit,
     },
     server_process_cluster::ServerProcessCluster,
     sqs_answer_hold::SqsAnswerHold,
@@ -260,6 +261,7 @@ mod entity_label_descriptions;
 mod entity_swap_failure;
 mod generated_payloads;
 mod held_memory;
+mod http_load;
 mod http_transport;
 mod iceberg_delivery;
 mod inferencer_describe;
@@ -938,7 +940,7 @@ struct ScenarioWorld {
     server_process_held_ports: Option<StartupPorts>,
     deadlock_report: Option<deadlock_reports::ReportFixture>,
     node_trace_export: Option<NodeTraceExport>,
-    server_process_http_load: Option<ServerProcessHttpLoad>,
+    http_load: Option<HttpLoad>,
     held_resource_upload: Option<HeldResourceUpload>,
     /// When the last signal was sent to the server process, taken before the signal is delivered
     /// so an exit measured against it can only look later, never earlier.
@@ -1108,7 +1110,7 @@ impl fmt::Debug for ScenarioWorld {
                 &self.client_wire_transport_servers,
             )
             .field("server_process_held_ports", &self.server_process_held_ports)
-            .field("server_process_http_load", &self.server_process_http_load)
+            .field("http_load", &self.http_load)
             .field("held_resource_upload", &self.held_resource_upload.is_some())
             .field("last_server_signal_at", &self.last_server_signal_at)
             .field("client_probe", &self.client_probe)
@@ -5681,49 +5683,6 @@ async fn when_server_process_eventually_accepts_http_payload(
         .unwrap_or_else(|error| panic!("{error}"));
 }
 
-#[when(
-    expr = "HTTP load against the server process begins at id {int} with host {string} path \
-            {string}"
-)]
-fn when_http_load_against_server_process_begins(
-    world: &mut ScenarioWorld,
-    first_id: u64,
-    host: String,
-    path: String,
-    #[step] step: &Step,
-) {
-    assert!(
-        world.server_process_http_load.is_none(),
-        "a scenario starts at most one server process HTTP load"
-    );
-    let host = expand_placeholders(world, &host);
-    let path = expand_placeholders(world, &path);
-    let payload_templates = expand_placeholders(world, docstring(step))
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(ToOwned::to_owned)
-        .collect::<Vec<_>>();
-    let load = world
-        .server_process
-        .as_ref()
-        .expect("a nervix-server process must be started first")
-        .start_http_load(&host, &path, first_id, payload_templates)
-        .unwrap_or_else(|error| panic!("failed to start server process HTTP load: {error}"));
-    world.server_process_http_load = Some(load);
-}
-
-#[then(expr = "the server process load admits at least {int} payloads")]
-async fn then_server_process_load_admits_at_least(world: &mut ScenarioWorld, expected: u64) {
-    world
-        .server_process_http_load
-        .as_mut()
-        .expect("server process HTTP load must be started first")
-        .wait_for_admissions(expected)
-        .await
-        .unwrap_or_else(|error| panic!("{error}"));
-}
-
 #[given(
     regex = r#"^an authenticated upload of resource "([^"]+)" (waiting for its first message|waiting for its next chunk|sending chunks slowly) is held open on the server process$"#
 )]
@@ -5794,7 +5753,7 @@ async fn then_server_process_exits_because_of_signal(world: &mut ScenarioWorld, 
     let expected = expected
         .parse::<nix::sys::signal::Signal>()
         .assured("the scenario names a recognized signal such as SIGKILL");
-    world.server_process_http_load = None;
+    world.http_load = None;
     let process = world
         .server_process
         .as_mut()
@@ -5832,7 +5791,7 @@ async fn then_server_process_is_terminated_by_signal_within(
     let signalled_at = world
         .last_server_signal_at
         .verified("the preceding step delivered a signal to the server process");
-    world.server_process_http_load = None;
+    world.http_load = None;
     let process = world
         .server_process
         .as_mut()
@@ -5863,7 +5822,7 @@ async fn then_server_process_is_terminated_by_signal_within(
 #[when("the server process is restarted")]
 async fn when_server_process_is_restarted(world: &mut ScenarioWorld) {
     assert!(
-        world.server_process_http_load.is_none(),
+        world.http_load.is_none(),
         "server process HTTP load must stop before the process restarts"
     );
     world
@@ -5878,7 +5837,7 @@ async fn when_server_process_is_restarted(world: &mut ScenarioWorld) {
 #[when("the server process is restarted from its existing database")]
 async fn when_server_process_is_restarted_from_existing_database(world: &mut ScenarioWorld) {
     assert!(
-        world.server_process_http_load.is_none(),
+        world.http_load.is_none(),
         "server process HTTP load must stop before the process restarts"
     );
     world
@@ -45655,7 +45614,7 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                 world.cli_subscription_lines = None;
                 world.cli_clock_process = None;
                 world.cli_terminal = None;
-                world.server_process_http_load = None;
+                world.http_load = None;
                 world.held_resource_upload = None;
                 world.server_process = None;
                 world.server_process_cluster = None;
