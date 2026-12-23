@@ -719,6 +719,9 @@ impl MaterializedPartitionMoves {
                     .send(Ok(outcome))
                     .means_peer_left("partition claimant");
             }
+            RowHolderStep::Forget(response) if self.took_back(runtime, &request.key) => {
+                response.send(Ok(())).means_peer_left("partition claimant");
+            }
             RowHolderStep::Forget(response) => {
                 let outcome = match runtime.delete_materialized_stream_key(state, &request.key) {
                     Ok(()) => {
@@ -733,6 +736,16 @@ impl MaterializedPartitionMoves {
                 response.send(outcome).means_peer_left("partition claimant");
             }
         }
+    }
+
+    /// Whether the row of `key` here is another one than a claimant took over, so the claimant's
+    /// forget leaves it.
+    fn took_back(&self, runtime: &Runtime, key: &Option<BranchKey>) -> bool {
+        let Some(key) = key else {
+            return false;
+        };
+        self.holdings
+            .took_back(runtime, &self.domain, &self.transition, key, None)
     }
 
     fn capture_release(

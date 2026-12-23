@@ -3275,6 +3275,21 @@ A claimant repeats a forget whose answer it never received. By then an older rec
 new branch of the key there, so a partition forgets only a key it released or still holds outside its
 place.
 
+The forget of a processor's or a materialized relay's unit can come as late, and a quiesced backup
+[holds it back](#a-quiesced-backup-keeps-the-forgets-back) as well. An older record of an inherited
+key may have brought the key back to that unit by then, and no other unit has what the record says.
+So the unit answers the forget and keeps the key when both of these hold:
+
+- Input has confirmed the key in the unit.
+- The table of the unit's own partition names the key, and not as draining. For a processor it has to
+  name the very branch that runs in the unit.
+
+A timer's record can confirm a key as well, but it belongs to the branch that was taken over. The
+partition gave that branch away, so the unit still forgets it. A partition answers a release and a
+place request only once every running follower has its table. So the unit's node knows of either
+before the forget or the older record reaches the unit. A node that does not know the table cannot
+tell whose the key is, and its unit keeps it.
+
 Only the claimant's entry for the key remembers a forget it still owes. So a branch that was taken
 over stays in the claimant until its former partition has forgotten it. Until then:
 
@@ -3344,9 +3359,13 @@ begins a forget:
 A unit that ends during the hold leaves the keys with their holders, as after any failure between the
 steps, and whoever runs the unit next settles them.
 
+Once the domain runs again, an older record can reach the former unit of an inherited key before the
+held-back forget does. The forget then leaves the key there, like any forget that comes late.
+
 Only an outdated copy of an inherited key is still dropped at once. A claimant finds such copies when
-the key lies in several units, and it claims the newest. The newest was in its holder before the
-pause began, and it stays there like any other key.
+the key lies in several units, and it claims the newest. A lookup finds only keys that a unit has
+held since it began, and none that it took over later. So the newest copy was in its holder before
+the pause began, and it stays there like any other key.
 
 The mark begins with the copy and not with the pause. During the drain before the copies, a former
 partition may refuse an older record of an inherited key until it has forgotten the key, and that

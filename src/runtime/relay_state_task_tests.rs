@@ -3,8 +3,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Focused tests of one materialized relay unit's state task in a partition
-//!   transition: what it parks, what a retired transition does with it, and what it leaves undone
-//!   while its node copies the paused domain.
+//!   transition: what it parks, what a retired transition does with it, what it leaves undone while
+//!   its node copies the paused domain, and which rows a late forget still deletes.
 //! - **Depends on.** The relay state task, its partition moves and the runtime test fixtures.
 //! - **Must not know.** Production control-plane orchestration, how the leader retires a
 //!   transition, or how a claim crosses nodes.
@@ -30,11 +30,14 @@ use nervix_primitives::{
     time::{sleep, timeout},
 };
 
-use super::{materialized_state::MaterializedRelayStateRead, *};
+use super::{
+    materialized_partition_moves::RowClaimProgress, materialized_state::MaterializedRelayStateRead,
+    *,
+};
 #[cfg(feature = "shuttle")]
 use crate::runtime::test_fixtures::let_the_raced_work_go_on;
 use crate::{
-    runtime::single_worker_executor,
+    runtime::{single_worker_executor, test_fixtures::inherited_tenant_key},
     runtime_ack::AckSet,
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
@@ -853,6 +856,126 @@ fn shuttle_a_row_taken_over_around_a_pause_is_in_one_of_the_two_copies() {
             MovingRows::settle().await;
         });
     });
+}
+
+/// The external partition a key left can still hold older records of it. One of them brings the
+/// key's row back to the unit the key left, after another unit took the row over. The forget of that
+/// claim may arrive only then, as after a backup that held it back, and leaves the row, which has
+/// what only the older record says. It still deletes a row it means: one whose key the unit's
+/// partition gave away, even if a timer wrote it since, and one whose key no record has brought back
+/// yet.
+#[nervix_primitives::test]
+async fn a_late_forget_leaves_the_row_an_older_record_brought_back_since_the_claim() {
+    let budget = Duration::from_secs(30);
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    install_unpaced_test_domain(&runtime, &domain);
+    let inherited = |count: u16| {
+        RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Inherited(
+            std::num::NonZeroU16::new(count).assured("the fixture uses positive partition counts"),
+        ))
+    };
+    let transition = UnitPartitionTransition {
+        parametrizer: named("by_tenant"),
+        epoch: PartitionEpochNumber::FIRST.next(),
+        current: inherited(8),
+        previous: inherited(4),
+        unit: Unit::partition(1),
+    };
+    let [renewed, given_away, awaited] = ["renewed", "given_away", "awaited"]
+        .map(|name| inherited_tenant_key(name, 1, transition.epoch));
+    // The partition gave all three keys away. It has placed two of them anew for older records.
+    let partition = runtime.install_test_branch_partition_of_epoch(
+        &domain,
+        &transition.parametrizer,
+        transition.unit,
+        transition.epoch,
+        named("node-1"),
+    );
+    partition.replace(1, [(renewed.clone(), 2), (awaited.clone(), 2)]);
+    let mut held = Vec::new();
+    for key in [&renewed, &given_away, &awaited] {
+        held.push((Some(key.clone()), relay_row(1, 1)));
+    }
+    let unit = prepare_unit(&runtime, &domain, transition.clone(), held).await;
+    let subject = PartitionClaimSubject {
+        domain: domain.clone(),
+        entity: NodeRef::new(ModelKind::Relay, &unit.spec.relay),
+        epoch: transition.epoch,
+        holder: transition.unit,
+        claimant: Unit::partition(5),
+    };
+    let read = unit.read;
+    let value = |key: &BranchKey| -> Option<RuntimeValue> {
+        let record = read.record(&Some(key.clone()))?;
+        record.row.value("value").assured("the row has its schema")
+    };
+    let task = runtime.spawn_relay_state_task(&domain, unit.spec);
+    for key in [&renewed, &given_away] {
+        let batch = RelayRecordBatch::single(
+            unit.schema.clone(),
+            Some(key.clone()),
+            relay_row(2, 2),
+            AckSet::empty(),
+        )
+        .assured("the row builds");
+        unit.input
+            .broadcast(batch)
+            .await
+            .assured("the state task takes the row");
+        // No other unit answers in this runtime, so the test tells the unit where the key lies.
+        let located = RowClaimProgress::Located {
+            key: key.clone(),
+            result: Ok(Some(transition.unit)),
+        };
+        task.commands
+            .send(RelayStateCommand::PartitionClaim(located))
+            .await
+            .assured("the state task takes the key's location");
+        // A newer row of a branch that already holds one announces nothing, so the test reads it.
+        timeout(budget, async {
+            while value(key) != Some(RuntimeValue::I64(2)) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .assured("the unit applies the record to the row it holds");
+    }
+
+    for key in [&renewed, &given_away, &awaited] {
+        let forget = runtime.answer_materialized_holder_step(
+            &task.commands,
+            &subject,
+            Some(key.clone()),
+            PartitionClaimStep::Forget,
+        );
+        let forgotten = timeout(budget, forget)
+            .await
+            .assured("the unit answers a forget at once")
+            .assured("the unit has nothing left to do for the claimant");
+        assert_eq!(forgotten, PartitionClaimOutcome::Forgotten);
+    }
+
+    assert_eq!(
+        value(&renewed),
+        Some(RuntimeValue::I64(2)),
+        "the row an older record brought back stays"
+    );
+    assert_eq!(
+        value(&given_away),
+        None,
+        "the row of a key the partition gave away is forgotten, whatever wrote it last"
+    );
+    assert_eq!(
+        value(&awaited),
+        None,
+        "until the older record reaches the unit, the row here is the one that was taken over"
+    );
+    task.stop(crate::runtime::TaskStopWait::Finish {
+        report_after: Duration::from_secs(1),
+    })
+    .await
+    .assured("the state task stops");
 }
 
 /// A materialized relay unit deletes the row of a branch its parametrizer partition removes, and

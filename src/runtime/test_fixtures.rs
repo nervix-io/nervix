@@ -28,10 +28,11 @@ use nervix_models::{
     Assignment, AssignmentTarget, AssignmentTargetScope, ClusterNodeIdentity,
     ClusterNodeIncarnation, ClusterNodeName, CreateParametrizer, CreateSchema, DomainConfig,
     DomainName, DomainPace, DomainState, DomainStatus, DomainStop, DomainStopCause,
-    DomainStopEnding, ErrorArms, Expression, FieldName, FieldReference, FieldScope,
-    IngestQuiesceMode, IngestorName, ModelKind, ModelName, NodeParametrization, ParametrizerName,
-    ParseAsType, ProcessorOutput, ProcessorOutputs, RelayName, ResolvedParametrization,
-    RouteParametrization, SchemaField, SchemaFingerprint, SchemaName, StopEnding, Timestamp,
+    DomainStopEnding, ErrorArms, Expression, ExternalPartition, FieldName, FieldReference,
+    FieldScope, IngestQuiesceMode, IngestorName, InheritedPartitionOrigin, ModelKind, ModelName,
+    NodeParametrization, ParametrizerName, ParseAsType, PartitionEpochNumber, ProcessorOutput,
+    ProcessorOutputs, RelayName, ResolvedParametrization, RouteParametrization, SchemaField,
+    SchemaFingerprint, SchemaName, StopEnding, Timestamp,
 };
 use nervix_primitives::{
     sync::{Arc, watch},
@@ -341,6 +342,25 @@ pub(super) fn branch_key(
 
 pub(super) fn string_branch_key(field: &str, value: &str) -> Option<BranchKey> {
     branch_key([(named(field), RuntimeValue::String(value.to_string()))])
+}
+
+/// The branch of tenant `name` as a record names it in `epoch` that came from the external
+/// partition `partition`, which a parametrizer that inherits its partitions keeps in the unit of
+/// the same number.
+pub(super) fn inherited_tenant_key(
+    name: &str,
+    partition: u32,
+    epoch: PartitionEpochNumber,
+) -> BranchKey {
+    BranchKey::from_inherited_fields(
+        [(named("tenant"), RuntimeValue::String(name.to_string()))],
+        InheritedPartitionOrigin {
+            partition: ExternalPartition::new(partition),
+            epoch,
+            unit: Unit::partition(partition),
+        },
+    )
+    .expect("one field forms a branch key")
 }
 
 pub(super) fn u32_branch_key(field: &str, value: u32) -> Option<BranchKey> {

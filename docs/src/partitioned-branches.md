@@ -502,7 +502,8 @@ Keys then move one at a time, when they are needed:
   key in it. Then it runs the waiting records in arrival order and tells the holder to forget the
   key. Until that save the holder's copy is the one a crash goes back to, and after it the
   claimant's is, so a server of either side that crashes and starts again loses nothing. Release and
-  forget can be repeated.
+  forget can be repeated. A forget that comes late leaves a key that an older record has brought back
+  to its former unit since.
 - A backup that pauses the domain can be made at any moment of the change and does not wait for it.
   From the moment a node copies its state for the backup until the domain runs again, the node begins
   to take over only keys that a record needs, and leaves every key it takes over in its former unit
