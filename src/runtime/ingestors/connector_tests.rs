@@ -100,6 +100,8 @@ pub(super) struct FakeHost {
     active: bool,
     /// How many reads find the unit's allowance spent before it returns.
     pub(super) spent_reads: usize,
+    /// How many of the next polls taken in and payloads replayed fail.
+    pub(super) failed_intakes: usize,
     /// The node whose handle the loop hands its connector, which records what the connector did
     /// through it.
     connector: nervix_connector_fake::FakeIngestorHost,
@@ -127,10 +129,20 @@ impl FakeHost {
             wake_suspension: false,
             active: true,
             spent_reads: 0,
+            failed_intakes: 0,
             connector: nervix_connector_fake::FakeIngestorHost::default(),
             held_memory: None,
             held_at_intake: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Fails the intake the test scripted to fail, as one whose first rows reached the open group.
+    fn fail_scripted_intake(&mut self) -> IngestorIntakeResult<()> {
+        let Some(remaining) = self.failed_intakes.checked_sub(1) else {
+            return Ok(());
+        };
+        self.failed_intakes = remaining;
+        Err(Report::new(IngestorIntakeError::Dispatch))
     }
 
     /// Record what the node's line for ingest shows as a batch of `messages` is taken in.
@@ -242,6 +254,7 @@ impl IngestorLoopServices for FakeHost {
     }
 
     async fn replay_buffered(&mut self) -> IngestorIntakeResult<bool> {
+        self.fail_scripted_intake()?;
         let mut observations = self.observations.lock();
         let Some(remaining) = observations.pending_replays.checked_sub(1) else {
             return Ok(false);
@@ -362,6 +375,7 @@ impl PacedIngestorLoopServices for FakeHost {
         poll: IngestorPoll,
         _intake_batch: NonZeroUsize,
     ) -> IngestorIntakeResult<PollIntake> {
+        self.fail_scripted_intake()?;
         Ok(PollIntake {
             entered: !poll.answer.is_empty(),
             arriving: None,
