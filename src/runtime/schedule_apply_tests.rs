@@ -716,7 +716,14 @@ async fn an_ingestor_the_nodes_save_closed_moves_to_another_node() {
     let source = NodeRef::new(ModelKind::Ingestor, named::<IngestorName>("source"));
     let installed = Runtime::scheduled_node(&execution.revision, &source)
         .assured("the revision schedules the ingestor");
-    assert!(installed.unit_executes_on(Unit::SINGLE, &next_owner));
+    assert!(
+        installed.executes_on(&next_owner),
+        "the installed revision runs the ingestor on its next node"
+    );
+    assert!(
+        runtime.inner.ingestors.is_empty(),
+        "the ingestor runs here no more"
+    );
 }
 
 #[nervix_primitives::test]
