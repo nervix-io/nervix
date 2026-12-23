@@ -225,6 +225,7 @@ fn words_and_text_that_their_digits_do_not_hold_are_refused() {
         ("123456789.00", 10, 2, 16),
         ("nineteen", 10, 2, 16),
         ("", 10, 2, 16),
+        (".-5", 10, 2, 16),
         // A buffer of the other width, and digits no decimal declares.
         ("19.99", 10, 2, 32),
         ("19.99", 40, 2, 16),

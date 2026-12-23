@@ -7,6 +7,7 @@
 //! - **Must not know.** Runtime route tables or source binding internals.
 
 mod bounds;
+mod rebuilds;
 pub(crate) mod requests;
 mod route_sets;
 
@@ -89,10 +90,15 @@ async fn peer_closes(world: &mut ScenarioWorld, name: String) {
 /// and the endpoint sends nothing, not even a close, for the whole window.
 #[then(expr = "the endpoint websocket stays open and silent for {string}")]
 async fn stays_open_and_silent(world: &mut ScenarioWorld, window: String) {
+    peer_stays_open_and_silent(world, DEFAULT_PEER.to_string(), window).await;
+}
+
+#[then(expr = "endpoint websocket {string} stays open and silent for {string}")]
+async fn peer_stays_open_and_silent(world: &mut ScenarioWorld, name: String, window: String) {
     let window = nervix_models::parse_duration_text(&window).assured("the step names a duration");
     let websocket = world
         .endpoint_websockets
-        .get_mut(DEFAULT_PEER)
+        .get_mut(&name)
         .assured("the scenario opened its endpoint websocket");
     if let Ok(message) = timeout(window, websocket.next()).await {
         panic!(
@@ -100,6 +106,28 @@ async fn stays_open_and_silent(world: &mut ScenarioWorld, window: String) {
              {message:?}"
         );
     }
+}
+
+/// Proves the endpoint took every frame the connection sent before: it reads one frame after
+/// another, so it answers the ping only once it is done with them.
+#[then(expr = "endpoint websocket {string} answers a ping within {string}")]
+async fn answers_a_ping(world: &mut ScenarioWorld, name: String, window: String) {
+    let window = nervix_models::parse_duration_text(&window).assured("the step names a duration");
+    let websocket = world
+        .endpoint_websockets
+        .get_mut(&name)
+        .assured("the scenario opened its endpoint websocket");
+    let ping = b"taken".to_vec();
+    // An endpoint that closed the connection already can fail the send. What it sent before, such as
+    // the code it closed with, still arrives.
+    let sent = websocket.send(Message::Ping(ping.clone())).await;
+    let message = timeout(window, websocket.next())
+        .await
+        .unwrap_or_else(|_| panic!("the endpoint did not answer the ping within {window:?}"));
+    assert!(
+        matches!(&message, Some(Ok(Message::Pong(payload))) if *payload == ping),
+        "expected the endpoint to answer the ping, received {message:?} (sending it: {sent:?})"
+    );
 }
 
 #[then(expr = "the endpoint websocket acknowledges with {string} cause {string}")]

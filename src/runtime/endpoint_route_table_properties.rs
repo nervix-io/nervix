@@ -1,9 +1,9 @@
-//! Whole revisions, switches and intake lifetimes over the production endpoint table.
+//! Whole revisions, switches, seats and intake lifetimes over the production endpoint table.
 //!
 //! Layer: test harness.
 //! - **Owns.** The reference that derives from scratch, after every generated change, what a request
-//!   finds on each route, and what a hostname must keep while it waits for its next owners or for a
-//!   domain that does not run the revision.
+//!   finds on each route, what a connection that opened earlier still reaches, and what a hostname
+//!   must keep while it waits for its next owners or for a domain that does not run the revision.
 //! - **Depends on.** The production endpoint table and typed domain identities.
 //! - **Must not know.** HTTP transport, decoding, how a plan chooses the hostnames it holds, or why
 //!   a pass failed.
@@ -15,11 +15,16 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_models::{IngestorName, ModelKind};
+use meticulous::ResultExt as _;
+use nervix_connector_websockets::SignalingWire;
+use nervix_jaq::JaqNativeFormat;
+use nervix_models::{IngestorName, ModelKind, SignalingProtocolName, SignalingWireFormat};
 use nervix_primitives::sync::Arc;
 
 use super::*;
+use crate::{
+    registry::PlannedSignalingProtocol, runtime::signaling_protocols::InstalledSignalingProtocol,
+};
 
 const DOMAINS: u8 = 3;
 const HOSTS: u8 = 2;
@@ -33,13 +38,30 @@ const RETAINED_ROUTES: usize = 32;
 #[derive(Debug, bolero::TypeGenerator)]
 enum TableChange {
     Install(GeneratedRevision),
-    Bind { ingestor: u8, routes: u8 },
-    Unbind { lifetime: u8 },
-    HandOver { lifetime: u8 },
-    EndStandIns { ingestor: u8 },
-    EndSources { domain: u8 },
-    EndDomain { domain: u8 },
-    WithdrawDomain { domain: u8 },
+    /// A source starts, of an ingestor whose frames are answered or not.
+    Bind {
+        ingestor: u8,
+        routes: u8,
+        acknowledged: bool,
+    },
+    Unbind {
+        source: u8,
+    },
+    HandOver {
+        source: u8,
+    },
+    Retire {
+        ingestor: u8,
+    },
+    EndSources {
+        domain: u8,
+    },
+    EndDomain {
+        domain: u8,
+    },
+    WithdrawDomain {
+        domain: u8,
+    },
     Switch,
     Clear,
 }
@@ -69,8 +91,20 @@ enum GeneratedRoutes {
 #[derive(Debug, bolero::TypeGenerator)]
 struct GeneratedEndpoints {
     declared: u8,
-    /// Which of them are WebSocket endpoints.
-    websockets: u8,
+    /// What a client finds behind each of them, two bits for each route.
+    kinds: u8,
+}
+
+impl GeneratedEndpoints {
+    fn as_definitions(&self) -> HashMap<HttpRouteKey, RoutedEndpoint> {
+        let mut definitions = HashMap::new();
+        for (index, key) in (0..).zip(every_key()) {
+            if chosen(self.declared, index) {
+                definitions.insert(key, definition(self.kinds >> (2 * index)));
+            }
+        }
+        definitions
+    }
 }
 
 /// How a revision holds a hostname. Each set is one bit for each domain or ingestor.
@@ -175,24 +209,62 @@ fn chosen_keys(bits: u8) -> Vec<HttpRouteKey> {
     keys
 }
 
-fn definition(endpoint_type: EndpointType) -> RoutedEndpoint {
-    let kind = match endpoint_type {
-        EndpointType::Http => nervix_models::EndpointKind::Http,
-        EndpointType::Websockets => nervix_models::EndpointKind::Websockets {
+/// One of the endpoints a client can tell apart, by the lowest two bits of `selection`.
+fn definition(selection: u8) -> RoutedEndpoint {
+    let kind = match selection % 4 {
+        0 => nervix_models::EndpointKind::Http,
+        1 => nervix_models::EndpointKind::Websockets {
             signaling_protocol: None,
+        },
+        2 => nervix_models::EndpointKind::Websockets {
+            signaling_protocol: Some(signaling("first")),
+        },
+        _ => nervix_models::EndpointKind::Websockets {
+            signaling_protocol: Some(signaling("second")),
         },
     };
     RoutedEndpoint { kind }
 }
 
-/// The endpoints one domain has on one route's place, by domain.
-type Definitions = BTreeMap<DomainName, EndpointType>;
+/// A JSON signaling protocol without steps, compiled anew as every domain execution does.
+fn signaling(name: &str) -> InstalledSignalingProtocol {
+    let planned = PlannedSignalingProtocol {
+        name: SignalingProtocolName::parse(name).assured("the property uses valid protocol names"),
+        format: SignalingWireFormat::Json,
+        accept_data: true,
+        steps: Vec::new(),
+        fail_matchers: Vec::new(),
+        timeout: std::time::Duration::from_secs(5),
+    };
+    let compiled = planned
+        .compile(SignalingWire::Native(JaqNativeFormat::Json))
+        .assured("a native signaling protocol without steps compiles");
+    InstalledSignalingProtocol::new(Arc::new(planned), compiled)
+}
+
+/// The endpoints the domains have on one route's place, by domain.
+type Definitions = BTreeMap<DomainName, RoutedEndpoint>;
+
+/// The endpoint of `definitions` that decides a route's transport and signaling: WebSockets before
+/// HTTP, and then the first domain's.
+fn selected(definitions: &Definitions) -> Option<&RoutedEndpoint> {
+    let mut selected = None;
+    for definition in definitions.values() {
+        if definition.kind.endpoint_type() == EndpointType::Websockets {
+            return Some(definition);
+        }
+        if selected.is_none() {
+            selected = Some(definition);
+        }
+    }
+    selected
+}
 
 /// What the reference knows of one domain in the installed revision.
 #[derive(Clone)]
 struct ReferenceDomain {
     published: bool,
-    endpoints: HashMap<HttpRouteKey, EndpointType>,
+    endpoints: HashMap<HttpRouteKey, RoutedEndpoint>,
 }
 
 impl ReferenceDomain {
@@ -202,13 +274,9 @@ impl ReferenceDomain {
         } else {
             RouteVisibility::Withheld
         };
-        let mut definitions = HashMap::new();
-        for (key, endpoint_type) in &self.endpoints {
-            definitions.insert(key.clone(), definition(*endpoint_type));
-        }
         DomainRoutes {
             visibility,
-            definitions,
+            definitions: self.endpoints.clone(),
         }
     }
 }
@@ -225,39 +293,98 @@ enum ReferenceHold {
 struct ReferenceStay {
     /// The domains whose routes stay.
     domains: BTreeSet<DomainName>,
-    /// What these domains had on each route of the hostname.
+    /// What these domains have on each route of the hostname.
     definitions: HashMap<HttpRouteKey, Definitions>,
     /// Every ingestor that the routes of these domains do not reach.
     barred: BTreeSet<DomainNodeRef>,
 }
 
-struct ReferenceLifetime {
-    ingestor: DomainNodeRef,
-    keys: Vec<HttpRouteKey>,
+/// A source the check bound.
+struct ReferenceSource {
     handle: EndpointBinding<usize>,
-    /// Whether its own intake admits requests.
-    live: bool,
-    /// Whether the table knows it.
-    known: bool,
-    stands_in: bool,
-    /// The stand-in this source handed over to.
-    successor: Option<usize>,
+    /// Whether it admits nothing more.
+    ended: bool,
+}
+
+/// Who has a seat, by the value the intake holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReferenceOccupancy {
+    Source(usize),
+    StandIn(usize),
+    /// The ingestor goes on at another seat of the route.
+    Reseated(usize),
+    /// The ingestor goes on at other routes.
+    Departed(usize),
+    Vacated,
+}
+
+/// One seat the table created.
+struct ReferenceSeat {
+    ingestor: DomainNodeRef,
+    key: HttpRouteKey,
+    replies: EndpointReplies,
+    occupancy: ReferenceOccupancy,
+    /// What a connection to this seat opened with, once a route had it.
+    opened_with: Option<RoutedEndpoint>,
+}
+
+impl ReferenceSeat {
+    /// Whether the ingestor goes on with the seat.
+    fn is_kept(&self) -> bool {
+        match self.occupancy {
+            ReferenceOccupancy::Source(_) | ReferenceOccupancy::StandIn(_) => true,
+            ReferenceOccupancy::Reseated(_)
+            | ReferenceOccupancy::Departed(_)
+            | ReferenceOccupancy::Vacated => false,
+        }
+    }
+
+    fn has_source(&self) -> bool {
+        matches!(self.occupancy, ReferenceOccupancy::Source(_))
+    }
+
+    /// The intake that has the seat, if one does.
+    fn occupant(&self) -> Option<usize> {
+        match self.occupancy {
+            ReferenceOccupancy::Source(id) | ReferenceOccupancy::StandIn(id) => Some(id),
+            ReferenceOccupancy::Reseated(_)
+            | ReferenceOccupancy::Departed(_)
+            | ReferenceOccupancy::Vacated => None,
+        }
+    }
+}
+
+/// What a client finds at a seat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Found {
+    Intake(usize),
+    Reseated,
+    Ended,
+}
+
+/// What a request or a frame of `client` finds at `seat` when it borrows an intake there, which is
+/// also what a look at the seat finds.
+fn found(seat: &EndpointSeat<usize>, client: EndpointType) -> Found {
+    let looked = match seat.lease(client) {
+        SeatAdmission::Through(lease) => Found::Intake(*lease.intake()),
+        SeatAdmission::Reseated => Found::Reseated,
+        SeatAdmission::Ended => Found::Ended,
+    };
+    let borrowed = match seat.borrow_for_handoff(client) {
+        SeatAdmission::Through(handoff) => Found::Intake(*handoff.lease.intake()),
+        SeatAdmission::Reseated => Found::Reseated,
+        SeatAdmission::Ended => Found::Ended,
+    };
+    assert_eq!(looked, borrowed, "a look finds what a borrower does");
+    looked
 }
 
 /// What some of the domains answer on one route.
 #[derive(Debug, PartialEq, Eq)]
 struct Answered {
-    definitions: Definitions,
-    /// The lifetimes of these domains that a request reaches.
-    lifetimes: Vec<usize>,
-}
-
-/// What a request finds on one route.
-#[derive(Debug, PartialEq, Eq)]
-struct Found {
-    endpoint_type: EndpointType,
-    /// The intakes it reaches, in the order the table created them.
-    intakes: Vec<usize>,
+    transports: BTreeMap<DomainName, EndpointType>,
+    /// The intakes of these domains that a request reaches.
+    intakes: BTreeSet<usize>,
 }
 
 /// A table that keeps only facts, and derives every route from them each time it is asked.
@@ -269,8 +396,10 @@ struct Reference {
     held: BTreeMap<String, ReferenceHold>,
     /// What stayed on each hostname.
     stays: BTreeMap<String, ReferenceStay>,
-    /// Every lifetime ever created, by the value its intake holds.
-    lifetimes: BTreeMap<usize, ReferenceLifetime>,
+    /// Every seat ever created, in that order.
+    seats: Vec<ReferenceSeat>,
+    /// Every source ever bound, by the value its intake holds.
+    sources: BTreeMap<usize, ReferenceSource>,
 }
 
 impl Reference {
@@ -281,8 +410,8 @@ impl Reference {
             if !declared.published || stay.is_some_and(|stay| stay.domains.contains(domain)) {
                 continue;
             }
-            if let Some(endpoint_type) = declared.endpoints.get(key) {
-                definitions.insert(domain.clone(), *endpoint_type);
+            if let Some(definition) = declared.endpoints.get(key) {
+                definitions.insert(domain.clone(), definition.clone());
             }
         }
         if let Some(stayed) = stay.and_then(|stay| stay.definitions.get(key)) {
@@ -301,50 +430,50 @@ impl Reference {
         }
     }
 
+    /// The seats a new client finds on `key`, in the order the table created them.
     fn reached(&self, key: &HttpRouteKey) -> Vec<usize> {
         let definitions = self.definitions(key);
         let mut reached = Vec::new();
-        for (id, lifetime) in &self.lifetimes {
-            if lifetime.known
-                && lifetime.keys.contains(key)
-                && definitions.contains_key(&lifetime.ingestor.domain)
-                && self.admits(&key.host, &lifetime.ingestor)
+        for (index, seat) in self.seats.iter().enumerate() {
+            if seat.is_kept()
+                && &seat.key == key
+                && definitions.contains_key(&seat.ingestor.domain)
+                && self.admits(&key.host, &seat.ingestor)
             {
-                reached.push(*id);
+                reached.push(index);
             }
         }
         reached
     }
 
-    fn found(&self, key: &HttpRouteKey) -> Option<Found> {
-        let definitions = self.definitions(key);
-        if definitions.is_empty() {
-            return None;
-        }
-        let endpoint_type = if definitions
-            .values()
-            .any(|endpoint_type| *endpoint_type == EndpointType::Websockets)
-        {
-            EndpointType::Websockets
-        } else {
-            EndpointType::Http
-        };
-        Some(Found {
-            endpoint_type,
-            intakes: self.reached(key),
-        })
+    /// Whether the intake `id` still admits. A stand-in does for as long as anyone reaches it.
+    fn admits_through(&self, id: usize) -> bool {
+        self.sources.get(&id).is_none_or(|source| !source.ended)
     }
 
-    /// What `lifetime` admits through now: its own intake, or else the one of the stand-in it
-    /// handed over to.
-    fn admits_through(&self, id: usize) -> Option<usize> {
-        let lifetime = &self.lifetimes[&id];
-        if lifetime.live {
-            return Some(id);
+    /// What a request or a frame of `client` finds at the seat of this `index`.
+    fn found(&self, index: usize, client: EndpointType) -> Found {
+        match (self.seats[index].occupancy, client) {
+            (
+                ReferenceOccupancy::Source(id) | ReferenceOccupancy::StandIn(id),
+                EndpointType::Http | EndpointType::Websockets,
+            )
+            | (
+                ReferenceOccupancy::Reseated(id) | ReferenceOccupancy::Departed(id),
+                EndpointType::Http,
+            ) => {
+                if self.admits_through(id) {
+                    Found::Intake(id)
+                } else {
+                    Found::Ended
+                }
+            }
+            (ReferenceOccupancy::Reseated(_), EndpointType::Websockets) => Found::Reseated,
+            (ReferenceOccupancy::Departed(_), EndpointType::Websockets)
+            | (ReferenceOccupancy::Vacated, EndpointType::Http | EndpointType::Websockets) => {
+                Found::Ended
+            }
         }
-        lifetime
-            .successor
-            .filter(|successor| self.lifetimes[successor].live)
     }
 
     /// The domains with a route on each hostname that has one.
@@ -369,11 +498,8 @@ impl Reference {
                 continue;
             };
             let answered = next_owners.iter().all(|awaited| {
-                self.lifetimes.values().any(|lifetime| {
-                    lifetime.known
-                        && !lifetime.stands_in
-                        && &lifetime.ingestor == awaited
-                        && lifetime.keys.iter().any(|key| &key.host == host)
+                self.seats.iter().any(|seat| {
+                    seat.has_source() && &seat.ingestor == awaited && &seat.key.host == host
                 })
             });
             if answered {
@@ -383,13 +509,136 @@ impl Reference {
         ready
     }
 
-    fn end_each(&mut self, ending: impl Fn(&ReferenceLifetime) -> bool) {
-        for lifetime in self.lifetimes.values_mut() {
-            if lifetime.known && ending(lifetime) {
-                lifetime.live = false;
-                lifetime.known = false;
+    fn add_seat(&mut self, seat: ReferenceSeat) {
+        self.seats.push(seat);
+        self.place(self.seats.len() - 1);
+    }
+
+    /// Puts the seat of this `index` on its route, if the route reaches its ingestor. Where a client
+    /// finds something else there than the seat's connections did, the ingestor leaves them for a
+    /// new seat.
+    fn place(&mut self, index: usize) {
+        let seat = &self.seats[index];
+        if !seat.is_kept() || !self.admits(&seat.key.host, &seat.ingestor) {
+            return;
+        }
+        let Some(definition) = self.definitions(&seat.key).remove(&seat.ingestor.domain) else {
+            return;
+        };
+        let differs = seat
+            .opened_with
+            .as_ref()
+            .is_some_and(|opened| *opened != definition);
+        if !differs {
+            self.seats[index].opened_with = Some(definition);
+            return;
+        }
+        let next = ReferenceSeat {
+            ingestor: seat.ingestor.clone(),
+            key: seat.key.clone(),
+            replies: seat.replies,
+            occupancy: seat.occupancy,
+            opened_with: Some(definition),
+        };
+        let through = seat
+            .occupant()
+            .verified("the seat was just found to be kept, which an intake has");
+        self.seats[index].occupancy = ReferenceOccupancy::Reseated(through);
+        self.seats.push(next);
+    }
+
+    /// Puts every seat of the hostnames that `moved` selects on its route.
+    fn place_each(&mut self, moved: impl Fn(&str) -> bool) {
+        for index in 0..self.seats.len() {
+            if moved(&self.seats[index].key.host) {
+                self.place(index);
             }
         }
+    }
+
+    fn end_source(&mut self, id: usize) {
+        self.sources
+            .get_mut(&id)
+            .assured("every source the check bound stays in the reference")
+            .ended = true;
+    }
+
+    /// Ends each seat the ingestor of which goes on and that `ending` selects, with its source.
+    fn end_each(&mut self, ending: impl Fn(&ReferenceSeat) -> bool) {
+        for index in 0..self.seats.len() {
+            let seat = &self.seats[index];
+            if !seat.is_kept() || !ending(seat) {
+                continue;
+            }
+            if let ReferenceOccupancy::Source(id) = seat.occupancy {
+                self.end_source(id);
+            }
+            self.seats[index].occupancy = ReferenceOccupancy::Vacated;
+        }
+    }
+
+    fn bind(
+        &mut self,
+        id: usize,
+        ingestor: &DomainNodeRef,
+        replies: EndpointReplies,
+        keys: &[HttpRouteKey],
+    ) {
+        for key in keys {
+            let mut takes_over = false;
+            for seat in &mut self.seats {
+                let ReferenceOccupancy::StandIn(stand_in) = seat.occupancy else {
+                    continue;
+                };
+                if &seat.ingestor != ingestor || &seat.key != key {
+                    continue;
+                }
+                if seat.replies == replies {
+                    seat.occupancy = ReferenceOccupancy::Source(id);
+                    takes_over = true;
+                } else {
+                    seat.occupancy = ReferenceOccupancy::Reseated(stand_in);
+                }
+            }
+            if !takes_over {
+                self.add_seat(ReferenceSeat {
+                    ingestor: ingestor.clone(),
+                    key: key.clone(),
+                    replies,
+                    occupancy: ReferenceOccupancy::Source(id),
+                    opened_with: None,
+                });
+            }
+        }
+        for seat in &mut self.seats {
+            if &seat.ingestor == ingestor
+                && let ReferenceOccupancy::StandIn(stand_in) = seat.occupancy
+            {
+                seat.occupancy = ReferenceOccupancy::Departed(stand_in);
+            }
+        }
+    }
+
+    fn hand_over(&mut self, id: usize, stand_in: usize) {
+        for index in 0..self.seats.len() {
+            let seat = &self.seats[index];
+            if seat.occupancy != ReferenceOccupancy::Source(id) {
+                continue;
+            }
+            // Another source of the ingestor keeps the route to itself.
+            let another = self.seats.iter().any(|other| {
+                other.ingestor == seat.ingestor
+                    && other.key == seat.key
+                    && other.has_source()
+                    && other.occupancy != seat.occupancy
+            });
+            self.seats[index].occupancy = if another {
+                ReferenceOccupancy::Reseated(stand_in)
+            } else {
+                ReferenceOccupancy::StandIn(stand_in)
+            };
+        }
+        self.end_source(id);
     }
 }
 
@@ -398,60 +647,89 @@ impl Reference {
 struct TableCheck {
     table: EndpointIntakeRoutes<usize>,
     reference: Reference,
-    /// Routes that requests and connections still hold, with the lifetimes each lists.
+    /// Routes that requests and connections still hold.
     retained: VecDeque<Retained>,
 }
 
+/// A route as a request or a connection holds it, with what it opened with at each seat.
 struct Retained {
     route: Arc<EndpointIntakeRoute<usize>>,
-    lifetimes: Vec<usize>,
+    seats: Vec<RetainedSeat>,
+}
+
+struct RetainedSeat {
+    /// The seat's place in [`Reference::seats`].
+    index: usize,
+    replies: EndpointReplies,
+    definition: RoutedEndpoint,
 }
 
 impl TableCheck {
     fn apply(&mut self, step: usize, change: &TableChange) {
         match change {
             TableChange::Install(revision) => self.install(revision),
-            TableChange::Bind { ingestor, routes } => {
-                self.bind(step, self::ingestor(*ingestor), chosen_keys(*routes));
-            }
-            TableChange::Unbind { lifetime } => {
-                if let Some(id) = self.selected(*lifetime) {
-                    let lifetime = &mut self.reference.lifetimes.get_mut(&id).assured(
-                        "the identifier was just selected among the lifetimes the reference holds",
-                    );
-                    self.table.unbind(&lifetime.handle);
-                    lifetime.live = false;
-                    lifetime.known = false;
-                }
-            }
-            TableChange::HandOver { lifetime } => {
-                if let Some(id) = self.selected(*lifetime) {
-                    self.hand_over(step, id);
-                }
-            }
-            TableChange::EndStandIns { ingestor } => {
+            TableChange::Bind {
+                ingestor,
+                routes,
+                acknowledged,
+            } => {
                 let ingestor = self::ingestor(*ingestor);
-                self.table.end_stand_ins(&ingestor);
-                self.reference
-                    .end_each(|lifetime| lifetime.stands_in && lifetime.ingestor == ingestor);
+                let keys = chosen_keys(*routes);
+                let replies = if *acknowledged {
+                    EndpointReplies::Acknowledged
+                } else {
+                    EndpointReplies::Unanswered
+                };
+                let handle = self.table.bind(ingestor.clone(), step, replies, &keys);
+                self.reference.sources.insert(
+                    step,
+                    ReferenceSource {
+                        handle,
+                        ended: false,
+                    },
+                );
+                self.reference.bind(step, &ingestor, replies, &keys);
+            }
+            TableChange::Unbind { source } => {
+                if let Some(id) = self.chosen_source(*source) {
+                    self.table.unbind(&self.reference.sources[&id].handle);
+                    self.reference
+                        .end_each(|seat| seat.occupancy == ReferenceOccupancy::Source(id));
+                    self.reference.end_source(id);
+                }
+            }
+            TableChange::HandOver { source } => {
+                // Only a source that still runs hands its seats over.
+                if let Some(id) = self.chosen_source(*source)
+                    && self.reference.admits_through(id)
+                {
+                    self.table
+                        .hand_over(&self.reference.sources[&id].handle, step);
+                    self.reference.hand_over(id, step);
+                }
+            }
+            TableChange::Retire { ingestor } => {
+                let ingestor = self::ingestor(*ingestor);
+                self.table.retire(&ingestor);
+                self.reference.end_each(|seat| seat.ingestor == ingestor);
             }
             TableChange::EndSources { domain } => {
                 let domain = self::domain(*domain);
                 self.table.end_sources(&domain);
                 self.reference
-                    .end_each(|lifetime| !lifetime.stands_in && lifetime.ingestor.domain == domain);
+                    .end_each(|seat| seat.has_source() && seat.ingestor.domain == domain);
             }
             TableChange::EndDomain { domain } => {
                 let domain = self::domain(*domain);
                 self.table.end_domain(&domain);
                 self.reference
-                    .end_each(|lifetime| lifetime.ingestor.domain == domain);
+                    .end_each(|seat| seat.ingestor.domain == domain);
             }
             TableChange::WithdrawDomain { domain } => {
                 let domain = self::domain(*domain);
                 self.table.withdraw_domain(&domain);
                 self.reference
-                    .end_each(|lifetime| lifetime.ingestor.domain == domain);
+                    .end_each(|seat| seat.ingestor.domain == domain);
                 self.reference.domains.remove(&domain);
                 for stay in self.reference.stays.values_mut() {
                     for stayed in stay.definitions.values_mut() {
@@ -464,23 +742,24 @@ impl TableCheck {
                 self.table.clear();
                 self.reference.end_each(|_| true);
                 self.reference = Reference {
-                    lifetimes: std::mem::take(&mut self.reference.lifetimes),
+                    seats: std::mem::take(&mut self.reference.seats),
+                    sources: std::mem::take(&mut self.reference.sources),
                     ..Reference::default()
                 };
             }
         }
     }
 
-    /// One of the lifetimes created so far.
-    fn selected(&self, choice: u8) -> Option<usize> {
-        let lifetimes = self.reference.lifetimes.len();
-        if lifetimes == 0 {
+    /// One of the sources bound so far. It can have ended already.
+    fn chosen_source(&self, choice: u8) -> Option<usize> {
+        let sources = self.reference.sources.len();
+        if sources == 0 {
             return None;
         }
         self.reference
-            .lifetimes
+            .sources
             .keys()
-            .nth(usize::from(choice) % lifetimes)
+            .nth(usize::from(choice) % sources)
             .copied()
     }
 
@@ -492,21 +771,11 @@ impl TableCheck {
                 GeneratedRoutes::Published(endpoints) => (true, endpoints),
                 GeneratedRoutes::Withheld(endpoints) => (false, endpoints),
             };
-            let websockets = chosen_keys(endpoints.websockets);
-            let mut declared = HashMap::new();
-            for key in chosen_keys(endpoints.declared) {
-                let endpoint_type = if websockets.contains(&key) {
-                    EndpointType::Websockets
-                } else {
-                    EndpointType::Http
-                };
-                declared.insert(key, endpoint_type);
-            }
             domains.insert(
                 domain(index),
                 ReferenceDomain {
                     published,
-                    endpoints: declared,
+                    endpoints: endpoints.as_definitions(),
                 },
             );
         }
@@ -570,10 +839,10 @@ impl TableCheck {
             if let Some(hostname) = hostname {
                 staying.extend(hostname.parties.iter().cloned());
             }
-            stays.insert(host.clone(), self.stay(&host, staying, hostname));
+            stays.insert(host.clone(), self.stay(&host, staying, hostname, &domains));
         }
         // What each domain whose routes stay on a hostname answers there is what it answered
-        // before, route by route and source by source.
+        // before, route by route and intake by intake.
         let mut answered = HashMap::new();
         for key in every_key() {
             let staying = &stays[&key.host].domains;
@@ -587,35 +856,25 @@ impl TableCheck {
         self.reference.released = released;
         self.reference.held = holds;
         self.reference.stays = stays;
-        // A stand-in ends once its domain runs the revision and declares none of its routes, shown
-        // or not.
-        let mut ending = BTreeSet::new();
-        for (id, lifetime) in &self.reference.lifetimes {
-            if !lifetime.known || !lifetime.stands_in {
+        // A stand-in loses its seat on a route once its domain runs the revision and no longer
+        // declares the route, shown or not.
+        for index in 0..self.reference.seats.len() {
+            let seat = &self.reference.seats[index];
+            let domain = &seat.ingestor.domain;
+            if !matches!(seat.occupancy, ReferenceOccupancy::StandIn(_)) || behind.contains(domain)
+            {
                 continue;
             }
-            let domain = &lifetime.ingestor.domain;
-            if behind.contains(domain) {
-                continue;
-            }
-            let declared = lifetime.keys.iter().any(|key| {
-                self.reference.definitions(key).contains_key(domain)
-                    || self
-                        .reference
-                        .domains
-                        .get(domain)
-                        .is_some_and(|declared| declared.endpoints.contains_key(key))
-            });
-            if !declared {
-                ending.insert(*id);
+            let declared = self
+                .reference
+                .domains
+                .get(domain)
+                .is_some_and(|declared| declared.endpoints.contains_key(&seat.key));
+            if !declared && !self.reference.definitions(&seat.key).contains_key(domain) {
+                self.reference.seats[index].occupancy = ReferenceOccupancy::Vacated;
             }
         }
-        for id in ending {
-            if let Some(lifetime) = self.reference.lifetimes.get_mut(&id) {
-                lifetime.live = false;
-                lifetime.known = false;
-            }
-        }
+        self.reference.place_each(|_| true);
         for (key, before) in answered {
             let staying = &self.reference.stays[&key.host].domains;
             assert_eq!(
@@ -627,12 +886,13 @@ impl TableCheck {
     }
 
     /// What stays of `host` for the domains `staying`, before a revision that plans `hostname`
-    /// there, if it holds it.
+    /// there, if it holds it, and that declares `domains`.
     fn stay(
         &self,
         host: &str,
         staying: BTreeSet<DomainName>,
         hostname: Option<&HeldHostname>,
+        domains: &BTreeMap<DomainName, ReferenceDomain>,
     ) -> ReferenceStay {
         let mut definitions = HashMap::new();
         let mut answering = BTreeSet::new();
@@ -640,11 +900,22 @@ impl TableCheck {
             if key.host != host {
                 continue;
             }
-            for id in self.reference.reached(&key) {
-                answering.insert(self.reference.lifetimes[&id].ingestor.clone());
+            for index in self.reference.reached(&key) {
+                answering.insert(self.reference.seats[index].ingestor.clone());
             }
             let mut stayed = self.reference.definitions(&key);
             stayed.retain(|domain, _| staying.contains(domain));
+            for (domain, definition) in &mut stayed {
+                // A route the revision declares too is served as the revision does, unless that is
+                // over another transport.
+                if let Some(next) = domains.get(domain)
+                    && next.published
+                    && let Some(next) = next.endpoints.get(&key)
+                    && next.kind.endpoint_type() == definition.kind.endpoint_type()
+                {
+                    *definition = next.clone();
+                }
+            }
             definitions.insert(key, stayed);
         }
         // An ingestor that answered nothing there before is barred where the revision brings it to
@@ -673,77 +944,23 @@ impl TableCheck {
 
     /// What `domains` answer on `key` in the reference.
     fn answered_by(&self, key: &HttpRouteKey, domains: &BTreeSet<DomainName>) -> Answered {
-        let mut definitions = self.reference.definitions(key);
-        definitions.retain(|domain, _| domains.contains(domain));
-        let mut lifetimes = self.reference.reached(key);
-        lifetimes.retain(|id| domains.contains(&self.reference.lifetimes[id].ingestor.domain));
-        Answered {
-            definitions,
-            lifetimes,
-        }
-    }
-
-    fn bind(&mut self, step: usize, ingestor: DomainNodeRef, keys: Vec<HttpRouteKey>) {
-        let handle = self.table.bind(ingestor.clone(), step, &keys);
-        // The source replaces every stand-in of its ingestor without ending it.
-        for lifetime in self.reference.lifetimes.values_mut() {
-            if lifetime.stands_in && lifetime.ingestor == ingestor {
-                lifetime.known = false;
+        let mut transports = BTreeMap::new();
+        for (domain, definition) in self.reference.definitions(key) {
+            if domains.contains(&domain) {
+                transports.insert(domain, definition.kind.endpoint_type());
             }
         }
-        self.reference.lifetimes.insert(
-            step,
-            ReferenceLifetime {
-                ingestor,
-                keys,
-                handle,
-                live: true,
-                known: true,
-                stands_in: false,
-                successor: None,
-            },
-        );
-    }
-
-    /// A running source stops while its ingestor's quiesce is engaged.
-    fn hand_over(&mut self, step: usize, id: usize) {
-        let source = &self.reference.lifetimes[&id];
-        if !source.known || source.stands_in {
-            return;
+        let mut intakes = BTreeSet::new();
+        for index in self.reference.reached(key) {
+            let seat = &self.reference.seats[index];
+            if domains.contains(&seat.ingestor.domain) {
+                intakes.extend(seat.occupant());
+            }
         }
-        let handle = self.table.hand_over(&source.handle, step);
-        let ingestor = source.ingestor.clone();
-        let mut keys = source.keys.clone();
-        // Another source of the ingestor keeps the routes it reads to itself.
-        keys.retain(|key| {
-            !self.reference.lifetimes.iter().any(|(other, lifetime)| {
-                *other != id
-                    && lifetime.known
-                    && !lifetime.stands_in
-                    && lifetime.ingestor == ingestor
-                    && lifetime.keys.contains(key)
-            })
-        });
-        let source = self
-            .reference
-            .lifetimes
-            .get_mut(&id)
-            .assured("the source was just read");
-        source.live = false;
-        source.known = false;
-        source.successor = Some(step);
-        self.reference.lifetimes.insert(
-            step,
-            ReferenceLifetime {
-                ingestor,
-                known: !keys.is_empty(),
-                keys,
-                handle,
-                live: true,
-                stands_in: true,
-                successor: None,
-            },
-        );
+        Answered {
+            transports,
+            intakes,
+        }
     }
 
     fn switch(&mut self) {
@@ -756,6 +973,7 @@ impl TableCheck {
         for host in &ready {
             self.reference.held.remove(host);
             self.reference.stays.remove(host);
+            self.reference.place_each(|placed| placed == host);
         }
         // Every hostname that did not switch keeps the very routes it had.
         for (key, before) in waiting {
@@ -778,15 +996,13 @@ impl TableCheck {
     /// Everything a request, a held route and the installation can observe agrees with the
     /// reference.
     fn check(&mut self) {
-        for (id, lifetime) in &self.reference.lifetimes {
-            assert_eq!(
-                lifetime.handle.intake().as_deref().copied(),
-                self.reference.admits_through(*id)
-            );
+        for (id, source) in &self.reference.sources {
+            assert_eq!(source.handle.admits(), !source.ended, "source {id}");
         }
         let mut serving = BTreeMap::<String, BTreeSet<DomainNodeRef>>::new();
         for key in every_key() {
-            let expected = self.reference.found(&key);
+            let definitions = self.reference.definitions(&key);
+            let expected = selected(&definitions);
             let route = match self.table.resolve(&key.host, &key.path) {
                 EndpointResolution::Routed(route) => route,
                 EndpointResolution::Unrouted => {
@@ -800,44 +1016,47 @@ impl TableCheck {
                     continue;
                 }
             };
-            let mut listed = Vec::new();
-            for binding in route.bindings() {
-                listed.push(
-                    *binding
-                        .intake()
-                        .as_deref()
-                        .assured("a published route lists only lifetimes that still admit"),
-                );
+            let expected = expected.assured("a published route has a definition");
+            assert_eq!(route.endpoint_type(), expected.kind.endpoint_type());
+            match (
+                route.signaling_protocol(),
+                expected.kind.signaling_protocol(),
+            ) {
+                (Some(actual), Some(expected)) => {
+                    assert!(Arc::ptr_eq(actual, expected.compiled()), "{key:?}");
+                }
+                (actual, expected) => assert!(actual.is_none() && expected.is_none()),
             }
-            assert_eq!(
-                Some(Found {
-                    endpoint_type: route.endpoint_type(),
-                    intakes: listed.clone(),
-                }),
-                expected,
-                "{key:?}"
-            );
-            for id in &listed {
-                let lifetime = &self.reference.lifetimes[id];
-                if !lifetime.stands_in {
+            let mut seats = Vec::new();
+            for index in self.reference.reached(&key) {
+                let seat = &self.reference.seats[index];
+                if seat.has_source() {
                     serving
                         .entry(key.host.clone())
                         .or_default()
-                        .insert(lifetime.ingestor.clone());
+                        .insert(seat.ingestor.clone());
                 }
+                seats.push(RetainedSeat {
+                    index,
+                    replies: seat.replies,
+                    definition: definitions
+                        .get(&seat.ingestor.domain)
+                        .assured("a route reaches only ingestors whose domain declares it")
+                        .clone(),
+                });
             }
+            let retained = Retained { route, seats };
+            self.check_retained(&retained);
+            self.check_reaches_no_ingestor_twice(&retained);
             let held_already = self
                 .retained
                 .iter()
-                .any(|retained| Arc::ptr_eq(&retained.route, &route));
+                .any(|held| Arc::ptr_eq(&held.route, &retained.route));
             if !held_already {
                 if self.retained.len() == RETAINED_ROUTES {
                     self.retained.pop_front();
                 }
-                self.retained.push_back(Retained {
-                    route,
-                    lifetimes: listed,
-                });
+                self.retained.push_back(retained);
             }
         }
         assert_eq!(self.table.serving_ingestors(), serving);
@@ -856,27 +1075,91 @@ impl TableCheck {
         assert_eq!(self.table.awaited_ingestors(), awaited);
         assert_eq!(self.table.publishing_domains(), publishing);
         for retained in &self.retained {
-            // A route that a request still holds admits through each lifetime it lists as that
-            // lifetime does now, never through another owner's.
-            let mut admitted = Vec::new();
-            for binding in retained.route.bindings() {
-                admitted.push(binding.intake().as_deref().copied());
+            self.check_retained(retained);
+        }
+    }
+
+    /// Whoever holds a route goes through each seat to the ingestor's intake that has it now, never
+    /// to another ingestor. A connection does so only while the ingestor replies as it did, behind
+    /// what the connection opened with.
+    fn check_retained(&self, retained: &Retained) {
+        assert_eq!(retained.route.seats().len(), retained.seats.len());
+        for (actual, opened) in retained.route.seats().iter().zip(&retained.seats) {
+            let seat = &self.reference.seats[opened.index];
+            assert_eq!(actual.identity(), &seat.ingestor);
+            for client in [EndpointType::Http, EndpointType::Websockets] {
+                assert_eq!(
+                    found(actual, client),
+                    self.reference.found(opened.index, client)
+                );
             }
-            let mut expected = Vec::new();
-            for id in &retained.lifetimes {
-                expected.push(self.reference.admits_through(*id));
+            if let Found::Intake(_) = found(actual, EndpointType::Websockets) {
+                assert_eq!(seat.replies, opened.replies);
+                let on_route = self.reference.reached(&seat.key).contains(&opened.index);
+                let current = self.reference.definitions(&seat.key);
+                if on_route {
+                    assert_eq!(current.get(&seat.ingestor.domain), Some(&opened.definition));
+                }
             }
-            assert_eq!(admitted, expected);
+        }
+        let mut borrowed = Vec::new();
+        for handoff in retained.route.borrow_for_handoff() {
+            borrowed.push(*handoff.lease.intake());
+        }
+        assert_eq!(borrowed, self.borrowed(retained));
+    }
+
+    /// The intakes one request or frame that holds `retained` goes through together: those its
+    /// ingestors still have there, or none for a connection that lost what it opened with, which is
+    /// an ingestor that goes on elsewhere or the last answer to its frames.
+    fn borrowed(&self, retained: &Retained) -> Vec<usize> {
+        let client = retained.route.endpoint_type();
+        let mut intakes = Vec::new();
+        let mut answered_when_opened = false;
+        let mut answered = false;
+        for opened in &retained.seats {
+            let answers = opened.replies == EndpointReplies::Acknowledged;
+            answered_when_opened |= answers;
+            match self.reference.found(opened.index, client) {
+                Found::Intake(id) => {
+                    answered |= answers;
+                    intakes.push(id);
+                }
+                Found::Reseated => return Vec::new(),
+                Found::Ended => {}
+            }
+        }
+        if client == EndpointType::Websockets && answered_when_opened != answered {
+            return Vec::new();
+        }
+        intakes
+    }
+
+    /// A stand-in shares a route with no other seat of its ingestor, so no request is both kept for
+    /// the ingestor's next source and taken by one that runs.
+    fn check_reaches_no_ingestor_twice(&self, retained: &Retained) {
+        for (position, opened) in retained.seats.iter().enumerate() {
+            let seat = &self.reference.seats[opened.index];
+            if seat.has_source() {
+                continue;
+            }
+            for (other, seat) in retained.route.seats().iter().enumerate() {
+                assert!(
+                    other == position
+                        || seat.identity() != &self.reference.seats[opened.index].ingestor
+                );
+            }
         }
     }
 }
 
 /// Any sequence of whole revisions, passes that failed, switches, source starts and source ends
-/// leaves each route with exactly the endpoints and intakes the reference derives: the revision's,
-/// or what was there before, on a held hostname for the domains that pass it on and after a failed
-/// pass for each domain that does not run the revision. A held hostname switches only once every
-/// next owner has a source on it, never after a failed pass, and nothing changes on the others when
-/// it does.
+/// leaves each route with exactly the endpoints and seats the reference derives: the revision's, or
+/// what was there before, on a held hostname for the domains that pass it on and after a failed pass
+/// for each domain that does not run the revision. A held hostname switches only once every next
+/// owner has a source on it, never after a failed pass, and nothing changes on the others when it
+/// does. A connection follows its ingestor from source to source, and only while the address, the
+/// signaling and the replies it opened with stay.
 #[test]
 fn bolero_revisions_and_switches_publish_whole_route_sets_and_exact_intake_lifetimes() {
     bolero::check!()

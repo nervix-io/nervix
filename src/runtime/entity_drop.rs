@@ -541,12 +541,18 @@ impl Runtime {
             )
         };
         let tasks = tasks.unwrap_or_default();
+        let routes = routes.unwrap_or_default();
+        // A route that waits for the owner of a branch's partition holds up the task that feeds it,
+        // so each route learns of its stop first.
+        for route in &routes {
+            route.begin_stop(RouteStop::Finish);
+        }
         let released = self
             .discard_reingestor_tasks(domain, entity, tasks, self.graceful_task_stop())
             .await;
         // The reingestor's routes publish what they already built, as an entry point's routes do
         // when it ends, with no limit of their own.
-        for route in routes.into_iter().flatten() {
+        for route in routes {
             route.stop(RouteStop::Finish).await;
         }
         released
@@ -606,32 +612,36 @@ impl Runtime {
         released
     }
 
-    /// Stops every unit of the dropped `ingestor` that runs on this node, and returns what they
-    /// released as done.
+    /// Stops every unit of the dropped `ingestor` on this node, and returns what they released as
+    /// done.
     pub(super) async fn end_dropped_ingestor(
         &self,
         domain: &DomainName,
         ingestor: &IngestorName,
     ) -> DiscardedWorkCounts {
-        let mut released = DiscardedWorkCounts::default();
-        for unit in self.running_ingestor_units(domain, ingestor) {
-            nervix_primitives::task::consume_budget().await;
-            let key = DomainNodeUnitRef::new(
-                DomainNodeRef::node_in(domain.clone(), ModelKind::Ingestor, ingestor.clone()),
-                unit,
-            );
-            // What the unit retained without admitting it ends with it.
-            if let Some((_, control)) = self.inner.ingestor_quiescence.remove(&key) {
-                released.add(
-                    DiscardedWorkKind::RetainedPayloads,
-                    control.counters().buffered_records.arch_into(),
-                );
+        let dropped = DomainNodeRef::node_in(domain.clone(), ModelKind::Ingestor, ingestor.clone());
+        // An endpoint it read gives its requests to the endpoint's other ingestors from here on.
+        self.inner.endpoint_intake_routes.retire(&dropped);
+        // A unit can have a quiesce here, and payloads in it, while no copy of the unit runs.
+        let mut units = BTreeSet::from_iter(self.running_ingestor_units(domain, ingestor));
+        for quiesced in self.quiescent_ingestor_units(domain) {
+            if quiesced.entity == dropped {
+                units.insert(quiesced.unit);
             }
+        }
+        let mut released = DiscardedWorkCounts::default();
+        for unit in units {
+            nervix_primitives::task::consume_budget().await;
+            let key = DomainNodeUnitRef::new(dropped.clone(), unit);
+            // The quiesce leaves the registry first, so the end of the pause gives nothing back
+            // that the unit retained.
+            let quiesce = self.inner.ingestor_quiescence.remove(&key);
             // What the unit already admitted travels on: its routes finish with no limit of their
             // own.
-            if let Err(error) = self
-                .stop_ingestor_unit(domain, ingestor, unit, RouteStop::Finish)
-                .await
+            if self.inner.ingestors.contains_key(&key)
+                && let Err(error) = self
+                    .stop_ingestor_unit(domain, ingestor, unit, RouteStop::Finish)
+                    .await
             {
                 warn!(
                     domain = domain.as_str(),
@@ -639,6 +649,16 @@ impl Runtime {
                     unit = ?unit,
                     error = %format_args!("{error:#}"),
                     "a dropped ingestor unit did not stop"
+                );
+            }
+            // What the unit retained without admitting it ends with it, and each sender that still
+            // waits there for its answer is refused.
+            if let Some((_, control)) = quiesce {
+                released.add(
+                    DiscardedWorkKind::RetainedPayloads,
+                    control
+                        .terminate(IngestorQuiesceEnd::InputRetired)
+                        .arch_into(),
                 );
             }
         }
