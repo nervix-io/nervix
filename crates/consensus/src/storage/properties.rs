@@ -82,10 +82,13 @@ impl StateKeyspace {
 
     /// The state the stored records describe, read the way recovery reads them.
     fn recover(&self) -> io::Result<StateMachineData> {
-        let metadata = StateMetadata::read(&self.sm)?
+        let failures =
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Consensus);
+        let metadata = StateMetadata::read(&self.sm, &failures)?
             .ok_or_else(|| io::Error::other(StorageFailure::InvalidState))?;
         StateMachineData::load(
             &self.sm,
+            &failures,
             metadata,
             Arc::new(crate::LicensingEnvironment::default()),
         )
