@@ -136,12 +136,12 @@ The save before the moves has no limit of its own. It waits only for work alread
 ingestor still admitting or [finishing the read it was
 in](./data-plane-concurrency.md#when-an-ingestor-has-stopped-admitting), a generator still
 producing, work a node has in hand or queued, batches a relay still delivers, records an emitter's
-next flush publishes, and a publish on the wire. Such work ends on its own, except in the cases
-[Saving What The Node Holds](#saving-what-the-node-holds) names. The save never waits for held work,
-which only a timer or further input could move; it cuts that work and reports it, as the same
-section describes. During an ordinary stop, a save that never ends, such as one behind a disk that
-stops answering, is ended by the platform that supervises the node when its grace period ends. See
-[Deployment Grace Periods](#deployment-grace-periods).
+next flush publishes, a publish on the wire, and an acknowledgement on its way to its source. Such
+work ends on its own, except in the cases [Saving What The Node Holds](#saving-what-the-node-holds)
+names. The save never waits for held work, which only a timer or further input could move; it cuts
+that work and reports it, as the same section describes. During an ordinary stop, a save that never
+ends, such as one behind a disk that stops answering, is ended by the platform that supervises the
+node when its grace period ends. See [Deployment Grace Periods](#deployment-grace-periods).
 
 Every other wait of a shutdown has a bound of its own:
 
@@ -150,6 +150,8 @@ Every other wait of a shutdown has a bound of its own:
   cooperatively.
 - A publish on the wire ends when its destination answers or its client's own request deadline
   passes.
+- An acknowledgement on its way ends when the transport it is for answers or that confirmation's own
+  deadline passes, or when the node it is for took it or left the cluster.
 - Each emitter finishes what its client holds within the domain drain timeout, as a domain's stop
   gives it.
 - The release of the cordon the moves set waits for what remains of the shutdown timeout, and for
@@ -655,7 +657,8 @@ wait on logical deadlines, and reach its emitters.
 Nervix force-flushes ingestor route buffers, processor collections and route buffers,
 message-error routes, reingestors, and emitters, whatever their `FLUSH EACH` cadence, until nothing
 remains in motion: no relay batch a consumer takes, no runtime-node work item, no emitter buffer
-its next flush publishes, and no publish on the wire. A stopped or extremely slow domain clock
+its next flush publishes, no publish on the wire, and no acknowledgement on its way to its source. A
+stopped or extremely slow domain clock
 cannot hold rows out of the save, because the force flush does not wait for a logical cadence to
 come due. The save registers with every owner of its domains' work before it looks at them, and
 looks again only when one of them announces that work left (a count fell, a relay handed a batch
@@ -670,6 +673,16 @@ emitter task that comes or goes makes it, flushes again while a domain holds wor
 stays counted until the root relay holds it, so the save never reads a node as resting while such a
 batch is on its way. The rows an ingestor decoded in `MODE NO ACK` count the same way until a flush
 handed them to their routes.
+
+An acknowledgement counts from the moment the node settled a row's outcome until the row's source
+has it. For a payload an ingestor here read, that is once its transport answered for the positions
+the graph acknowledged. For a row another node forwarded, it is once that node took the outcome. So
+a domain rests on the node only when its ingestors confirmed whatever was delivered, and when no
+other node still has to hear from this one. A slow transport costs the save time, never a
+confirmation. The save registers with the count of those endings, so the last one wakes it. No
+flush moves an acknowledgement on, so one on its way starts no generation.
+[Acknowledgements On Their Way](./data-plane-concurrency.md#acknowledgements-on-their-way) describes
+the counts.
 
 An emitter force flush publishes a partial batch without waiting for either batching limit to be
 filled. Prepared attempts keep their original bytes and source members through the save. A
@@ -697,9 +710,10 @@ the key's next record, continues the window it saved; see [The lifetimes of a br
 key](./data-plane-concurrency.md#the-lifetimes-of-a-branch-key).
 
 The save ends with a confirmation pass. After a flush generation observes no work in motion, one
-more generation must also observe none, and no relay may have admitted or handed on a batch since
-it was requested, so work that an upstream node publishes after a downstream node finished its own
-flush is not left behind. A domain rests only when that confirming generation completes that way.
+more generation must also observe none, and no relay may have admitted or handed on a batch, and no
+acknowledgement may have set out, since it was requested, so work that an upstream node publishes
+after a downstream node finished its own flush is not left behind. A domain rests only when that
+confirming generation completes that way.
 Quiesced backup applies the same admitted-work view to its selected domain across all live nodes.
 Like the save, it asks a node for a draining generation only while that node holds admitted
 work, and it requests a separate cluster-wide confirming generation before capturing checkpoints.
@@ -770,24 +784,22 @@ never holds the save open:
 - **Outstanding force-flush obligations.** They are the mechanism of the save, not work waiting
   inside it.
 
-**Closing the sources.** Once every domain rests and no installation can begin, the save lets every
-ingestor finish confirming on its transport the positions its graph acknowledged, such as a Kafka
-offset commit. It registers with the count of those confirmations, so the last one ending wakes it.
-A confirmation ends when the transport answers or its own deadline passes, so a slow transport costs
-the save time, never a confirmation. The save then stops every ingestor. Other nodes go on sending
-records into this node's relays while it does, so it looks at every domain a second time, and gives
-the installation turn back and drains on when it finds work in motion. From the look that finds
-every domain at rest until every task of every domain is told to stop, the save waits for nothing,
-so no domain runs on, taking in what other nodes send it, while another one ends. A record that
-still arrives in between does not wait for the next owner of its partition, which this node no
-longer installs: what was told to stop asks no owner about a branch and goes by the branch table its
-node holds, as described below.
+**Closing the sources.** Once every domain rests and no installation can begin, the save stops every
+ingestor. No acknowledgement is on its way then, so no ingestor still has a position to confirm on
+its transport. Other nodes go on sending records into this node's relays while the ingestors stop,
+so the save looks at every domain a second time, and gives the installation turn back and drains on
+when it finds work in motion. From the look that finds every domain at rest until every task of
+every domain is told to stop, the save waits for nothing, so no domain runs on, taking in what other
+nodes send it, while another one ends. A record that still arrives in between does not wait for the
+next owner of its partition, which this node no longer installs: what was told to stop asks no owner
+about a branch and goes by the branch table its node holds, as described below.
 
-**What the save cuts.** The last look shows held work alone: a publish that a retry put on the wire
-since the domains rested is work in motion, so the save drains on until its destination answers or
-its client's own request deadline passes. The held work whose kind has no saved form yet is cut as
-the executions stop, and the save reports each cut at `warn` with its `domain`, `entity_kind`,
-`entity`, `kind` and `items`:
+**What the save cuts.** The last look shows held work alone. A publish that a retry put on the wire
+since the domains rested is work in motion, and so is the acknowledgement it sends on its way. The
+save therefore drains on until the destination answered or its client's own request deadline passed,
+and until that acknowledgement reached its source. The held work whose kind has no saved form yet is
+cut as the executions stop, and the save reports each cut at `warn` with its `domain`,
+`entity_kind`, `entity`, `kind` and `items`:
 
 | Log message | Kinds | What was cut |
 | --- | --- | --- |
@@ -1336,8 +1348,8 @@ one-second budget bounds. This protocol handshake does not acknowledge payload d
 
 An ingestor acknowledges or commits the work that reached its emitters before its session stops. A batch
 acknowledged through the graph stays outstanding until its ingestor has confirmed the batch's
-positions on its transport, so a node's save waits for that confirmation once its domain rests, and
-a planned handoff's drain waits for it as for any other acknowledgement root. What an ingestor's confirmation means is the
+positions on its transport, so a domain's `STOP` and a node's save count it as work in motion until
+then, and a planned handoff's drain waits for it as for any other acknowledgement root. What an ingestor's confirmation means is the
 acknowledgement confirmation its entity declares; see
 [Confirmed acknowledgements](./connector-contract.md#confirmed-acknowledgements). An SQS deletion,
 a Kafka offset commit, a Pulsar acknowledgement and a NATS STREAM acknowledgement in an `ACK` mode
@@ -1575,8 +1587,14 @@ the work in motion it holds with force-flush generations and announces each new 
 until every node's newest view shows none. Every node then starts the generation that confirms
 nothing is still moving, and answers the settling step once that generation completed on it, or as
 soon as it holds work in motion again. The round rests when every settled view is quiet with every
-obligation complete, and no relay of any node admitted a batch between its confirming view and its
-settled one; any other round starts again from the release step. A node holds each step registered
+obligation complete, and no relay of any node admitted a batch, and no acknowledgement set out from
+any node, between its confirming view and its settled one; any other round starts again from the
+release step. An acknowledgement that crosses nodes shows on the node that sent it until the other
+node queued it, and on the other node once that node applied it, so a node that is asked to settle
+first applies whatever had reached it and only then reads. The owner asks for that step only after
+every node confirmed that nothing moves. An acknowledgement that set out before its sender confirmed
+therefore shows where it went, and one that set out later changed what its sender counts. A node
+holds each step registered
 with every owner of the domain's work, so it looks at the domain again only when work left an owner
 or an owner came or went, never on a timer, and it starts a further generation only once work moved
 since it requested the previous one. A node that holds the release step before it applied the stop
@@ -1627,12 +1645,14 @@ being decoded or still waiting for its routes, and a payload a pause retained th
 delivered. The client of a request or a batch that was cut hears that its outcome is unknown, with
 cause `interrupted`, because some of its rows can be in the graph already. A broker's payload stays
 unconfirmed, so the broker delivers it again after the next `START`, and a transport that keeps no
-positions loses what was cut. Each node keeps what its teardown cut, by entity and kind, until the
-owner collects it into the stop's report. The owner asks every node for its report at once over the
-drain exchange, and a node answers as soon as its teardown ended, announced by its record of the
-cut. A node that left before it answered, or that restarted or never ran the domain and so holds no
-report for that stop, is unreported, and a node that becomes live while the owner collects is asked
-too. See [Stopping A
+positions loses what was cut. An acknowledgement the end overtakes on its way to its source is no
+cut, because the domain finished its record, but the source never confirms the position and presents
+the record again. Each node keeps what its teardown cut, by entity and kind, until the owner collects
+it into the stop's report. The owner asks every node for its report at once over the drain exchange,
+and a node answers as soon as its teardown ended, announced by its record of the cut. A node that
+left before it answered, or that restarted or never ran the domain and so holds no report for that
+stop, is unreported, and a node that becomes live while the owner collects is asked too. See
+[Stopping A
 Domain](./domains-and-time.md#stopping-a-domain) for the statement, its clauses and its answers.
 
 Generators and reingestors are waited for together. A generator reads its source relay from the

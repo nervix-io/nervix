@@ -9,8 +9,7 @@
 //!   execution.
 //! - **Depends on.** The stop's view and cut rules of a stopping domain, the local intake
 //!   boundary, the domain force-flush coordinator, the count of ended applications of a revision,
-//!   the acknowledgement roots its ingestors still confirm, and the teardown of a domain
-//!   execution.
+//!   and the teardown of a domain execution.
 //! - **Must not know.** Consensus, ownership moves, what keeps installations from beginning, the
 //!   shutdown timeout, or how the cut is presented.
 //!
@@ -37,13 +36,14 @@
 //! for an installation too, so under that hold the save never waits for work in motion: it looks,
 //! and gives the hold back when anything moved or was installed since the domains rested.
 //!
-//! The first look under the hold finds the node at rest, and the save closes its sources: it lets
-//! every ingestor finish confirming on its transport the positions its graph acknowledged, and
-//! stops it. That can take a while, and other nodes send records into this one meanwhile, so the
-//! save looks a second time. From that look until every task of every domain is told to stop it
-//! waits for nothing, so no domain runs on, taking in what other nodes send it, while another one
-//! ends. A record that still arrives in between waits for no partition's next owner: a task that
-//! was told to stop waits for no answer about a branch and goes by this node's own table.
+//! The first look under the hold finds the node at rest. Every acknowledgement that set out has
+//! reached its source as well, the transport that confirms an ingestor's position or the node that
+//! forwarded a row, so the save closes its sources: it stops every ingestor. That can take a while,
+//! and other nodes send records into this one meanwhile, so the save looks a second time. From that
+//! look until every task of every domain is told to stop it waits for nothing, so no domain runs
+//! on, taking in what other nodes send it, while another one ends. A record that still arrives in
+//! between waits for no partition's next owner: a task that was told to stop waits for no answer
+//! about a branch and goes by this node's own table.
 //!
 //! What the second look shows is held work alone. The part whose kind has no saved form yet is cut,
 //! as a completed stop's teardown cuts it, and reported. Every execution then ends: each emitter
@@ -273,14 +273,10 @@ impl LocalSave {
     /// they closed, or nothing as soon as a look finds that work moved or an application ended. A
     /// source that closed in an earlier pass costs this one nothing.
     async fn close_sources_at_rest(&mut self) -> Option<BTreeMap<DomainName, StopDrainStatus>> {
+        // An acknowledgement on its way to a source is work in motion, so an ingestor this look lets
+        // close has nothing left to confirm on its transport.
         self.resting_views()?;
         for domain in self.drains.keys() {
-            nervix_primitives::task::consume_budget().await;
-            debug!(
-                domain = %domain,
-                "the save lets the domain's ingestors confirm the positions its graph acknowledged"
-            );
-            Box::pin(self.runtime.finish_transport_confirmations(domain)).await;
             // A hold that ends once its ingestor stopped ends the ingestor's pause buffer with it,
             // so the buffers are read before that. No pause retains a payload any more by then: a
             // node that stops lets what its ingestors still received into its graphs.
@@ -456,30 +452,6 @@ impl Runtime {
         }
     }
 
-    /// Lets every ingestor of `domain` finish confirming on its transport the positions its graph
-    /// acknowledged, such as a Kafka offset commit. The work in motion rested, so every
-    /// acknowledgement that resolves has resolved, and each confirmation it started ends when its
-    /// transport answers or the confirmation's own deadline passes, so the ingestor's stop that
-    /// follows has nothing left to confirm. The wait registers with the tracker's count of
-    /// confirmations before it reads it, so the last one ending between the read and the wait still
-    /// ends the wait.
-    async fn finish_transport_confirmations(&self, domain: &DomainName) {
-        let tracker = match self.inner.in_flight_by_domain.get(domain) {
-            Some(tracker) => tracker.value().clone(),
-            None => return,
-        };
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let confirmations = tracker.confirming_count().observe();
-            let ended = confirmations.signal().notified();
-            confirmations.synchronize();
-            if tracker.confirming() == 0 {
-                return;
-            }
-            ended.await;
-        }
-    }
-
     /// The generation of `domain` this node installed, which its save tears down.
     fn domain_start_version(&self, domain: &DomainName) -> Option<u64> {
         let entry = self.inner.domains.get(domain)?;
@@ -561,6 +533,7 @@ mod tests {
                 StopWaitKind::AdmittingRelay,
                 StopWaitKind::EmitterBuffer,
                 StopWaitKind::PublishOnTheWire,
+                StopWaitKind::AcknowledgementOnTheWay,
             ] {
                 assert_eq!(
                     drain.step(&view(&[kind], 0, 7)),
@@ -961,29 +934,75 @@ mod tests {
         assert!(runtime.inner.executions.is_empty());
     }
 
+    /// Runs the ingestor `source` of `domain`, which read one record. The record's root resolves as
+    /// the graph acknowledges the record, and the completion drops once the ingestor's transport
+    /// confirmed the record's position.
+    fn run_source_with_a_record(runtime: &Runtime, domain: &DomainName) -> (AckSet, AckCompletion) {
+        quiesce_source_in(runtime, domain, IngestQuiesceMode::Suspend);
+        run_source_closing_with(runtime, domain, std::future::ready(()));
+        runtime
+            .ingestor_ack_root_trackers(domain, &named::<IngestorName>("source"), Unit::SINGLE)
+            .confirmed_root()
+    }
+
     #[nervix_primitives::test(start_paused = true)]
     async fn a_save_waits_for_an_ingestor_to_confirm_the_positions_its_graph_acknowledged() {
         let runtime = Runtime::default();
         let domain = domain("default");
         RecordInMotion::run(&runtime, &domain).apply(1);
-        quiesce_source_in(&runtime, &domain, IngestQuiesceMode::Suspend);
-        run_source_closing_with(&runtime, &domain, std::future::ready(()));
-        let trackers = runtime.ingestor_ack_root_trackers(
-            &domain,
-            &named::<IngestorName>("source"),
-            Unit::SINGLE,
-        );
-        let (root, completion) = trackers.confirmed_root();
+        let (root, completion) = run_source_with_a_record(&runtime, &domain);
         root.ack_success();
-        let saving = SaveUnderWay::begin(&runtime, || ());
+        let mut saving = SaveUnderWay::begin(&runtime, || ());
 
         settle().await;
         assert!(
             !runtime.inner.ingestors.is_empty(),
             "a save must wait while an ingestor confirms positions on its transport"
         );
+        assert!(
+            saving.holds.try_recv().is_err(),
+            "a slow transport holds no installation back"
+        );
 
         drop(completion);
+        saving.ended().await;
+        assert!(runtime.inner.executions.is_empty());
+    }
+
+    #[nervix_primitives::test(start_paused = true)]
+    async fn an_acknowledgement_that_sets_out_once_the_node_rested_reaches_its_source_as_well() {
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        RecordInMotion::run(&runtime, &domain).apply(1);
+        let (root, completion) = run_source_with_a_record(&runtime, &domain);
+        // An emitter's retry delivers the record it held after the domain came to rest here.
+        let mut held = Some(root);
+        let mut saving = SaveUnderWay::begin(&runtime, move || {
+            if let Some(root) = held.take() {
+                root.ack_success();
+            }
+        });
+
+        settle().await;
+        assert!(
+            saving.holds.try_recv().is_ok(),
+            "a record that a retry holds keeps no save waiting"
+        );
+        assert!(
+            !runtime.inner.ingestors.is_empty(),
+            "the ingestor closed before its transport confirmed the record's position"
+        );
+        assert!(
+            saving.holds.try_recv().is_err(),
+            "a slow transport holds no installation back"
+        );
+
+        drop(completion);
+        settle().await;
+        assert!(
+            saving.holds.try_recv().is_ok(),
+            "the save looks again once the position is confirmed"
+        );
         saving.ended().await;
         assert!(runtime.inner.executions.is_empty());
     }
