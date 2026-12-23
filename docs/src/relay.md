@@ -515,7 +515,9 @@ Expiration semantics:
 - after a crash, the rows a reorderer
   [continues with](processors.md#held-rows-when-a-node-is-lost) are in motion again and keep their
   branches. The partition removes no branch before its reorderers have those rows back, however long
-  the cluster was down
+  the cluster was down. If a reorderer [cannot restore
+  them](shutdown.md#restoring-processor-branches) where it runs, its partition keeps every branch
+  until the reorderer moves or that node restarts
 - the parametrizer partition makes one expiry and capacity decision for every part of its branch.
   Entry points, processors, generators, relay owners and materialized relays follow its table and
   release their parts when it removes the branch. A relay owner that releases a branch's part

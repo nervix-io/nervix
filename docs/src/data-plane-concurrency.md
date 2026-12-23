@@ -2443,9 +2443,11 @@ question, the partition's reorderer units that its schedule places on the node. 
 until it runs every one of them and each has restored its branches. The owner asks nobody before its
 own node has published the domain's schedule, or while one of these units runs nowhere, and holds
 its own reorderers to the same rule. Only reorderers bring back rows in motion: a window's rows are
-state, and what other processors hold is never copied. The owner's word is enough. A node that comes
-back with an older schedule than the owner's counts the rows of its own copy, which is at least as
-new as every replica's.
+state, and what other processors hold is never copied. A unit that [gave up restoring them on its
+node](shutdown.md#restoring-processor-branches) keeps every branch of its partition until it moves
+or the node restarts, so the rows of its copy are still wanted when it reopens. The owner's word is
+enough. A node that comes back with an older schedule than the owner's counts the rows of its own
+copy, which is at least as new as every replica's.
 
 Whether a branch drains is not persisted. An owner that is restored, promoted or installed again
 starts with living branches, and a branch that was draining under its predecessor takes input again

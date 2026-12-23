@@ -2032,6 +2032,8 @@ whether the restore waits for capacity, for what it reads, or for good:
 
 - Its relays keep their records and apply backpressure upstream. Each restored branch resumes
   the lifetime and retained state recorded in its checkpoint before it handles any input.
+- The parametrizer partition of a reorderer's unit removes no branch by its [`TTL`](relay.md#ttl),
+  because the rows the unit has yet to bring back keep their branches alive.
 - A lifecycle checkpoint or WASM guest-state reset request is refused promptly while the input
   stays queued. A state inspection answers `not_ready`.
 - A handover captures how many batches are already queued on each input. When there are waiting
