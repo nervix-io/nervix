@@ -5182,9 +5182,9 @@ A few soak entries need explanation:
 - **`hostname-handover`.** The chaos reproduction of [Publish a hostname's complete set of routes
   together when domains change](https://app.clickup.com/t/1k5v1m78qnw), so a node that shows two
   owners of a hostname, or neither, while it catches up cannot return unnoticed. It joins soak shard
-  12, one of the lightest, with 12 minutes. On a developer worker, runs against the image of the base revision
-  took under four minutes without the verifier self-check, which a suite runs once for every entry.
-  The first runs on the CI worker against the image of the fix measure it again.
+  12, one of the lightest, with 12 minutes. On a developer worker, runs against the image of the
+  base revision took under four minutes without the verifier self-check, which a suite runs once for
+  every entry. The first runs on the CI worker against the image of the fix measure it again.
 - **The repartition entries.** The [repartition](#repartition) runs join smoke shard 4 and soak
   shards 12, 13 and 15 to 18 with about two and a half times their duration.
   `repartition-holder-crash` first took 7 minutes 58 seconds on the CI worker, so it has 20
