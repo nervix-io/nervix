@@ -81,6 +81,9 @@ impl Runtime {
     /// branches, its states, and the copies received or prepared for it. The caller ends the routes
     /// of the same placements first, so nothing resolves a state that has ended.
     ///
+    /// Rows a branch prepared itself stay. Its task installs them in the same step, and without them
+    /// it would begin with nothing.
+    ///
     /// Every registry keyed by a placement ends here, so none outlives the others. An entry that
     /// stayed would be found again when its unit's identity returns, and it would publish no route:
     /// its owner would offer it to no replica, and a replica would take its list for the newest one.
@@ -109,7 +112,7 @@ impl Runtime {
         held.passive_runtime_state_snapshots
             .retain(|placement, _| !ended(placement));
         held.restored_materialized_stream_states
-            .retain(|placement, _| !ended(placement));
+            .retain(|placement, _| placement.branch_key.is_some() || !ended(placement));
     }
 
     /// Start the task that keeps this node's copies of `unit`'s branches current, as
