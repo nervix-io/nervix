@@ -1,0 +1,12 @@
+# Added to the deployment of the replaced-owner scenario. The owner of a parametrizer's partition
+# saves its registry at every branch expiration scan, or at every state snapshot when that comes
+# first. The scenario runs with a snapshot interval of an hour, and this overlay scans as rarely, so
+# within the run a registry is saved only when a branch appears.
+x-hourly-scan: &hourly-scan
+  environment:
+    NERVIX_RUNTIME_BRANCH_EXPIRATION_SCAN: 1h
+
+services:
+  nervix-1: *hourly-scan
+  nervix-2: *hourly-scan
+  nervix-3: *hourly-scan

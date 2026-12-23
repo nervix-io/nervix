@@ -23,7 +23,7 @@ impl Runtime {
                       followers see it"
         )
     )]
-    async fn publish_partition_removals(
+    pub(super) async fn publish_partition_removals(
         &self,
         service: &Arc<ParametrizerPartitionService>,
         owner: &mut ParametrizerPartition,
@@ -107,15 +107,16 @@ impl Runtime {
             let owner = nervix_primitives::expect_lint!(
                 nervix::sync_acquisition,
                 "one short owner lock per maintenance tick of a transition reads what this owner \
-                 took over and whether every follower has seen it",
+                 took over and whether that is stored and every follower has seen it",
                 service.owner.lock().await,
             );
             match owner.as_ref() {
-                // The old holder keeps a moved key until the new owner's complete table is visible
-                // to every running follower. No key is taken over beside this turn, so what is
-                // visible now stays so for the whole pass.
+                // The old holder keeps a moved key until the new owner has stored it and its
+                // complete table is visible to every running follower. No key is taken over beside
+                // this turn, so what is visible now stays so for the whole pass.
                 Some(owner)
-                    if owner.transition.is_some() && service.table_is_current(owner, self) =>
+                    if owner.transition.is_some()
+                        && service.claim_steps_are_settled(owner, self) =>
                 {
                     owner.table.clone()
                 }

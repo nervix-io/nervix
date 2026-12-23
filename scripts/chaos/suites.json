@@ -644,13 +644,6 @@
           "run": ["database-failure", "--fault", "node-volume"]
         },
         {
-          "id": "backup-moving-keys",
-          "shard": 11,
-          "budget_minutes": 12,
-          "note": "the chaos reproduction of Branch Ownership 20; budget estimated before the first CI measurement",
-          "run": ["backup-moving-keys"]
-        },
-        {
           "id": "backup-under-leader-crash",
           "shard": 11,
           "budget_minutes": 14,
@@ -679,6 +672,13 @@
           "shard": 11,
           "budget_minutes": 19,
           "run": ["restore-fault", "--fault", "reclamation-owner-crash"]
+        },
+        {
+          "id": "replaced-owner",
+          "shard": 11,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of a former owner that returns as the replica and takes its own outdated list of branches for the newest one",
+          "run": ["replaced-owner"]
         },
         {
           "id": "endpoints-1",
@@ -822,6 +822,13 @@
           "shard": 16,
           "budget_minutes": 20,
           "run": ["repartition", "--partitioning", "inherited", "--growth", "sequential", "--fault", "leader-crash"]
+        },
+        {
+          "id": "backup-moving-keys",
+          "shard": 16,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Branch Ownership 20; budget estimated before the first CI measurement",
+          "run": ["backup-moving-keys"]
         },
         {
           "id": "ingestor-metrics-owner-crash",

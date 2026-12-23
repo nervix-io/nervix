@@ -612,7 +612,7 @@ fn retained_state_placement(
         _ => return None,
     };
     // A partitioned processor keeps each branch under the unit that owns it.
-    let placement = context.runtime_handle.state_placement_for_unit(
+    let placement = context.runtime_handle.owner_state_placement_for_unit(
         &context.domain,
         state,
         owner.node.kind,
