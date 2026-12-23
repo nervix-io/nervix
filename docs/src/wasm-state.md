@@ -82,9 +82,9 @@ guests after its offsets, so a restored source can repeat an input a guest of th
 and skips none it had not. `WITHOUT STATE` omits them. Capture filters the current scheduled
 identity and the live branches: those the active lifecycle names, and those whose guest is in memory
 before a lifecycle names them. The saves of TTL or LRU evicted branches are omitted; they remain
-available for local branch reappearance without preventing a backup of the current lifecycle.
-The owner checks the committed generation before it selects a save, and stages one save at a time.
-It reads a stored one from the cut's database view under an admitted `restore_metadata` charge
+available for local branch reappearance without preventing a backup of the current lifecycle. The
+owner checks the committed generation before it selects a save, and stages one save at a time. It
+reads a stored one from the cut's database view under an admitted `restore_metadata` charge
 for the inline checkpoint and a bulk charge of two 64 KiB buffers beside the staged writer's output
 buffer of one resolved bulk chunk, so an accepted guest save can exceed the node's bulk budget. A
 save taken from memory needs no charge to read, because the node's state memory already counts it;

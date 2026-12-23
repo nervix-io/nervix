@@ -1283,10 +1283,12 @@ schema exactly. A selected branch must already be active; the command does not c
 The selected branch loses its previous guest computation state and starts from the guest's initial
 state. Sibling branches keep their state and continue processing.
 
-The normal client and CLI command path returns success only after the new generation is durable
-and its replacement execution is usable. Repeating the same command execution reference returns
-the retained outcome without creating another generation. A fresh command is a new reset. See
-[Command Completion](command-completion.md) for retry validity and expired references.
+The normal client and CLI command path returns success only after the new generation is committed
+and every fresh guest has started, with its first state saved in its owner's memory. It waits for no
+disk and no replica: a failover before the first copy starts the new lifetime empty too. Repeating
+the same command execution reference returns the retained outcome without creating another
+generation. A fresh command is a new reset. See [Command Completion](command-completion.md) for
+retry validity and expired references.
 
 ## Correlator
 

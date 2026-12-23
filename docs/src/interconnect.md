@@ -2750,8 +2750,8 @@ offers it ([Naming a new branch to its
 replicas](./data-plane-concurrency.md#naming-a-new-branch-to-its-replicas)).
 Every catch-up round of a replica synchronizes the
 owner's branch lifecycle before it installs any branch checkpoint, and the replica refuses a
-checkpoint of a branch that lifecycle does not name, as for a branch the owner has evicted. [WASM
-State And Recovery](./wasm-state.md#copies) describes how a guest's saves reach the replicas.
+checkpoint of a branch that lifecycle does not name, as for a branch the owner has evicted.
+[WASM State And Recovery](./wasm-state.md#copies) describes how a guest's saves reach the replicas.
 
 A replica catches the branch-keyed entities it replicates up in rounds, one replica task for each
 entity, through two replication-class request kinds and, when a checkpoint advanced, a bulk stream.

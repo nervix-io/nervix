@@ -4196,8 +4196,8 @@ explicit start, are the only node lifecycle events the run allows.
 20 more seconds, in which 20 records arrive, while the fill holds:
 
 - for the node volume, the stateful source's end, the stateful group's committed offset, the owner
-  of `chaos_counter` and the persisted revision of every branch, which
-  `SHOW WASM PROCESSOR chaos_counter STATE` reports through another node
+  of `chaos_counter` and the persisted revision of every branch, which `SHOW WASM PROCESSOR
+  chaos_counter STATE` reports through another node
 - for the consensus volume, `nervix-3`'s own Raft log and applied indexes and the other nodes' log
 
 It then ends the node with a planned Pumba SIGKILL, proven as a [crash](#process-faults) is, so the
@@ -4212,10 +4212,10 @@ node recovers from what reached its volume, and the graph keeps the stateful del
 **What the failed node answered.** The writes that fit the last page make the moment of the fill the
 wrong boundary, so the run judges the state that recovery restores. A WASM processor answers an
 input once its state is saved in memory, so the failed node can have answered records that no copy
-of the state holds. The counter verdict therefore asks what it asks after every [stateful](#stateful)
-fault: every guest count after recovery holds what the milestone made durable and every record since
-recovery. On an image that keeps the node alive, the stall window also tells whether the node went on
-answering input whose changes its disk did not take.
+of the state holds. The counter verdict therefore asks what it asks after every
+[stateful](#stateful) fault: every guest count after recovery holds what the milestone made durable
+and every record since recovery. On an image that keeps the node alive, the stall window also tells
+whether the node went on answering input whose changes its disk did not take.
 
 **The verdict.** `verify-database-failure.sh` names:
 

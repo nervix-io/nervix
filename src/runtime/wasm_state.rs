@@ -884,6 +884,41 @@ mod tests {
         assert!(!state.saves.generations.holds_unsaved_publication());
     }
 
+    /// An owner that starts again begins a checkpoint history of its own. The copy on its disk, and
+    /// the one a replica holds, still belong to the history before it. The replica is answered with a
+    /// copy of the present history, also when the guest has saved nothing since the start.
+    #[nervix_primitives::test]
+    async fn a_restarted_owner_answers_with_a_copy_of_its_own_history() {
+        let directory = tempfile::tempdir().assured("the state directory opens");
+        let runtime = runtime(&directory);
+        let before = fresh();
+        before.save(vec![1]);
+        before.save(vec![2]);
+        persist(&before, &runtime)
+            .await
+            .assured("the store is open");
+        let kept = on_disk(&runtime).assured("the owner stored its save before it ended");
+        assert_eq!(kept, stored_copy(2, vec![2]));
+
+        let restarted = ReplicatedWasmProcessorState::new(
+            placement_in(CheckpointLineage::new(1)),
+            Some(kept),
+            unassigned(),
+        );
+        assert_eq!(restarted.offered_revision(), Some(revision(1, 2)));
+        restarted
+            .store_offered(store(&runtime))
+            .await
+            .assured("the store is open");
+        assert_eq!(
+            on_disk(&runtime),
+            Some(PersistedRuntimeStateEntry {
+                lineage: CheckpointLineage::new(1),
+                ..stored_copy(2, vec![2])
+            })
+        );
+    }
+
     /// A branch that left its unit keeps its save in memory until the disk holds it. From then on
     /// its state names no save of its own, and no guest instance silently starts over from nothing.
     #[test]

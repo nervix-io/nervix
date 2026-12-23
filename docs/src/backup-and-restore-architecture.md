@@ -383,9 +383,9 @@ need not describe one quiesced moment. Capture then runs as one storage job:
 2. Every Kafka offset state and branch lifecycle checkpoint assigned to the node is sealed into the
    state store and synchronized to disk. A lifecycle that has not published its first checkpoint
    contributes none.
-3. One database snapshot lists the domain's checkpoints, except the WASM guests' own, by
-   placement and stored size without reading their payloads. Everything the capture later reads from
-   the store for them comes from this snapshot, however late it is read.
+3. One database snapshot lists the domain's checkpoints, except the WASM guests' own, by placement
+   and stored size without reading their payloads. Everything the capture later reads from the store
+   for them comes from this snapshot, however late it is read.
 4. Only then does the cut read the guests. It keeps the newest save of every WASM branch whose save
    the store does not hold yet, by sharing it with the branch, and lists the stored saves in a second
    database snapshot. An input's offset moves only after its guest has saved, so a save is never
