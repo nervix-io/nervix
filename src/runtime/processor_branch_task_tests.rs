@@ -448,6 +448,88 @@ mod accepted_work_shuttle {
     }
 }
 
+#[cfg(feature = "shuttle")]
+mod set_aside_input_shuttle {
+    use nervix_interconnect::{RemoteOperationFailure, RemoteOperationSubject};
+
+    use super::*;
+    use crate::runtime::parametrizer_partition::{BranchOwnershipError, PartitionMove};
+
+    #[derive(Clone, Copy)]
+    enum End {
+        StopWithTheDomain,
+        HandoverOrDrop,
+    }
+
+    /// A unit sets a batch aside while a planned move keeps the owner of its partition from
+    /// deciding, and it ends only once it is done with that batch. The operation that ends the unit
+    /// can be what keeps the move from ending on this node. So the unit takes the batch back once
+    /// it is told to stop, to hand over or to end with its processor, wherever that finds the wait,
+    /// and not before. No move ends in this model, so a wait that missed the signal would last for
+    /// good, which Shuttle reports as a deadlock.
+    #[test]
+    fn shuttle_a_units_end_takes_back_a_batch_that_waits_for_a_move() {
+        for end in [End::StopWithTheDomain, End::HandoverOrDrop] {
+            nervix_model_harness::shuttle::check_interleavings(move || {
+                shuttle::future::block_on(an_end_racing_a_wait_for_a_move(end));
+            });
+        }
+    }
+
+    async fn an_end_racing_a_wait_for_a_move(end: End) {
+        let runtime = Runtime::default();
+        let refused_by_a_resting_owner = || {
+            Report::new(BranchOwnershipError::Refused(
+                RemoteOperationFailure::not_ready(RemoteOperationSubject::moving_unit(
+                    &domain("default"),
+                    NodeUnitRef::new(
+                        NodeRef::new(ModelKind::Parametrizer, named::<ModelName>("by_tenant")),
+                        Unit::SINGLE,
+                    ),
+                    &named("node-1"),
+                )),
+            ))
+        };
+        let Ok(PartitionMove::Found(watched)) = runtime
+            .partition_move(None, refused_by_a_resting_owner())
+            .await
+        else {
+            panic!("the refusal of a resting owner names a move the unit can watch");
+        };
+        let Ok(PartitionMove::Underway(partition_move)) = runtime
+            .partition_move(watched, refused_by_a_resting_owner())
+            .await
+        else {
+            panic!("the second refusal is about the move the unit already watches");
+        };
+
+        let told_to_end = CancellationToken::new();
+        let (domain_ends, stop) = watch::channel(false);
+        let ending = nervix_primitives::task::spawn({
+            let told_to_end = told_to_end.clone();
+            async move {
+                match end {
+                    End::StopWithTheDomain => {
+                        domain_ends.send_replace(true);
+                    }
+                    End::HandoverOrDrop => told_to_end.cancel(),
+                }
+                // A domain keeps its signal until its units have ended.
+                domain_ends
+            }
+        });
+        until_input_asks_again(&mut Some(partition_move), &told_to_end, &stop).await;
+
+        assert!(
+            *stop.borrow() || told_to_end.is_cancelled(),
+            "a batch waits for its move until the unit is told to end"
+        );
+        let _domain_ends = ending
+            .await
+            .assured("a panicking check task fails its Shuttle execution");
+    }
+}
+
 /// The schema of the records the unparametrized deduplicator `dedup_users` reads from `orders`,
 /// and the template of that deduplicator, which writes what it forwards to `projected_orders`.
 fn dedup_users_fixture() -> (Arc<CompiledSchema>, Arc<BranchTemplate>) {

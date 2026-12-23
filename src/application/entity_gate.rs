@@ -888,6 +888,14 @@ impl SessionServiceImpl {
             })
     }
 
+    /// Waits for what this node still did for moves after its service work had ended: the drains
+    /// it asked its peers about, and the ends of holds. Drain support has ended, so each ends at
+    /// its next await.
+    pub(in crate::application) async fn finish_drain_support(&self) {
+        self.inner.drain_peers.finish().await;
+        self.inner.hold_endings.finish().await;
+    }
+
     fn schedule_cluster_entity_gate_release(&self, release: PendingClusterEntityGateRelease) {
         let service = self.clone();
         self.inner
