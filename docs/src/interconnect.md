@@ -1002,7 +1002,7 @@ the input was malformed. A full class answers nothing, because every opening wai
 
 Stream slots are isolated per connection, and therefore per peer. Memory budgets are isolated per
 class, and they and the data-path semaphore serve every peer of the node. A slow or stalled peer
-therefore holds at most the stream slots of its own connections. Once it holds the 32 shared
+therefore holds at most the stream slots of its own connections. Once it holds the 34 shared
 management streams of a connection, a further shared operation to that peer waits for a slot for
 as long as the peer lives, or until the deadline its caller named, while liveness, cancellation,
 and discovery still use the reserved streams of the same connection. Every connection to another

@@ -170,8 +170,7 @@ impl RelayBoundaryServices {
                     batch,
                     first_message,
                     &consumers,
-                    taken,
-                    ended,
+                    TakenChannels { taken, ended },
                 ),
             )
             .await
@@ -184,9 +183,9 @@ impl RelayBoundaryServices {
         batch: &RelayRecordBatch,
         first_message: RelayMessagePosition,
         remote_runtime_consumers: &[RemoteRuntimeConsumer],
-        taken: Vec<TakenDeliveryChannel>,
-        ended: bool,
+        channels: TakenChannels,
     ) -> RelayDispatchResult {
+        let TakenChannels { taken, ended } = channels;
         let Some(dispatcher) = &self.remote_dispatcher else {
             if remote_runtime_consumers
                 .iter()

@@ -36,7 +36,7 @@ const STALLED: &str = "stalled";
 const HEALTHY: &str = "healthy";
 
 /// Shared management streams one connection leases, from the documented management partition.
-const MANAGEMENT_SHARED_STREAMS: usize = 32;
+const MANAGEMENT_SHARED_STREAMS: usize = 34;
 /// Shared bulk requests one burst sends to a peer whose bulk connection has one shared stream.
 const BURST_REQUESTS: usize = 11;
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;

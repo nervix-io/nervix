@@ -1922,8 +1922,14 @@ async fn run_processor_branch_task(
         .fault_injection
         .delay_processor_branch_finish_if_armed(&domain, &branch.owner.node)
         .await;
-    let mut released =
-        finish_queued_input(&mut branch, &processor, inputs, &stop_mode, &mut quiesce_gauges).await;
+    let mut released = finish_queued_input(
+        &mut branch,
+        &processor,
+        inputs,
+        &stop_mode,
+        &mut quiesce_gauges,
+    )
+    .await;
     // A detached and a handed-off branch both finish with nothing accepted left inside them, so both
     // publish through the one finalizing flush below: collected input, guest buffers and route
     // output. Only eviction drops branch-local work, which is its contract.

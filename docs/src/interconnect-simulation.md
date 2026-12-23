@@ -768,7 +768,7 @@ host checks its pool connections per peer, leased streams per connection, admiss
 and subquota, and memory budgets against their configured bounds, and the jobs each CPU semaphore
 runs against its permits.
 
-Key transitions assert exact values. The stalled peer holds all 32 shared management streams of its
+Key transitions assert exact values. The stalled peer holds all 34 shared management streams of its
 connection while liveness, cancellation, and discovery still use the reserved streams, and one more
 shared operation waits for a stream until its caller's own deadline. A burst of eleven shared bulk
 requests encodes one at a time, because each leases the peer's one shared bulk stream before it
