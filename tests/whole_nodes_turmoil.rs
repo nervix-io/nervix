@@ -3168,9 +3168,8 @@ const FOLLOWING_TTL: Duration = Duration::from_secs(5);
 /// How long the observer watches for a removal that must not come, after the TTL and again after
 /// the partition's decision.
 const FOLLOWING_MARGIN: Duration = Duration::from_secs(3);
-/// The tenants that fill `FOLLOWING_GRAPH`'s limit of four branches beside an older one, which
-/// makes room for the last of them.
-const FOLLOWING_NEWER_TENANTS: [&str; 4] = ["beta", "gamma", "delta", "epsilon"];
+/// The tenants that fill `FOLLOWING_GRAPH`'s limit of four branches beside an older one.
+const FOLLOWING_NEWER_TENANTS: [&str; 3] = ["beta", "gamma", "delta"];
 
 /// A parametrizer partition prefers the node that owns most of the relay partitions carrying its
 /// keys. Two relays required on the partition's node draw it there, and the materialized relay is
@@ -3201,11 +3200,12 @@ const FOLLOWING_GRAPH: &str = "
         REQUIRE NODES WHERE node.name = '{owner}';
 ";
 
-/// Every message between a partition's node and the node of its materialized relay is held. The
-/// partition cannot hear what that node still has of an idle branch, so it keeps the branch past
-/// its TTL. Its limit it applies alone: newer branches push the idle one out. The relay's node
-/// keeps the branch and its row until that removal reaches it, because it decides nothing about a
-/// branch itself, and deletes the row once the held messages arrive.
+/// A partition has as many branches as its limit allows when every message between its node and the
+/// node of its materialized relay is held. It cannot hear what that node still has of an idle
+/// branch, so it keeps the branch past its TTL. Its limit it applies alone: one more branch pushes
+/// the oldest one out. The relay's node keeps that branch and its row until the removal reaches it,
+/// because it decides nothing about a branch itself, and deletes the row once the held messages
+/// arrive.
 async fn branch_following_plan(
     trace: SemanticTrace,
     sessions: [&Client; 3],
@@ -3242,12 +3242,17 @@ async fn branch_following_plan(
     command(leader_session, "COMMIT;").await?;
     command(leader_session, "START;").await?;
     publish_tenant(leader_session, "acme", 1).await?;
+    for tenant in FOLLOWING_NEWER_TENANTS {
+        consume_budget().await;
+        publish_tenant_into(owner_session, "anchor_in", tenant, 1).await?;
+    }
     request(faults, Fault::Hold(owner, follower)).await?;
     let held_at = Instant::now();
     trace.record(
         "observer",
         format!(
-            "acme's row was acknowledged; every message between {owner} and {follower} is held"
+            "acme's row and three newer branches' were acknowledged; every message between \
+             {owner} and {follower} is held"
         ),
     );
     wait_for_tenant_row(follower_session, follower, "acme", true).await?;
@@ -3267,9 +3272,12 @@ async fn branch_following_plan(
         "observer",
         format!("the partition on {owner}, which cannot hear {follower}, kept acme past its TTL"),
     );
-    for tenant in FOLLOWING_NEWER_TENANTS {
-        publish_tenant_into(owner_session, "anchor_in", tenant, 1).await?;
-    }
+    // The partition tells every follower of a new branch before it answers for it, so this
+    // producer hears of its row only after the release.
+    let producer = owner_session.clone();
+    let placing = AbortOnDropHandle::new(spawn(async move {
+        publish_tenant_into(&producer, "anchor_in", "epsilon", 1).await
+    }));
     wait_for_existence(owner_session, "owner_anchor", "acme", "not exists").await?;
     let removed_at = Instant::now();
     trace.record(
@@ -3304,6 +3312,10 @@ async fn branch_following_plan(
         "observer",
         format!("{follower} deleted acme's row once the held removal arrived"),
     );
+    timeout(READY, placing)
+        .await
+        .map_err(|_| io::Error::other("the branch that pushed acme out was never answered for"))?
+        .map_err(io::Error::other)??;
     Ok(())
 }
 
