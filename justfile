@@ -6217,16 +6217,18 @@ coverage-chaos-rate-probe:
     fi
     kcov --clean --include-path={{ quote(invocation_directory() / "scripts/chaos/link-degradation.sh") }},{{ quote(invocation_directory() / "scripts/chaos/tests/rate-probe-self-test.sh") }} {{ quote(cargo_target_dir / "chaos-rate-probe-coverage") }} scripts/chaos/tests/rate-probe-self-test.sh
 
-# Regenerate the prebuilt WASM guest the stateful chaos scenarios upload, after a guest ABI change.
-# The chaos runner itself never builds guest code; `cargo test --package nervix-wasm` checks that
-# the checked-in module still equals what this writes.
+# Regenerate the prebuilt WASM guests the chaos scenarios upload, after a guest ABI change: the
+# branch-counting guest and the row-holding guest. The chaos runner itself never builds guest code;
+# `cargo test --package nervix-wasm` checks that each checked-in module still equals what this writes.
 chaos-wasm-fixture:
     cargo test --package nervix-wasm --test chaos_branch_counter -- --ignored write_the_branch_counter_module
+    cargo test --package nervix-wasm --test chaos_row_holder -- --ignored write_the_row_holder_module
 
-# Check that the checked-in chaos guest equals what `chaos-wasm-fixture` writes, and drive it through
-# the host for its per-branch counts and its restore from saved state, as `just test` does.
+# Check that both checked-in chaos guests equal what `chaos-wasm-fixture` writes, and drive each
+# through the host for its per-branch counts, the rows it holds and its restore from saved state, as
+# `just test` does.
 test-chaos-wasm-fixture:
-    cargo test --package nervix-wasm --test chaos_branch_counter
+    cargo test --package nervix-wasm --test chaos_branch_counter --test chaos_row_holder
 
 server *args: build-deps generate-dev-tls
     NERVIX_NODE_ID="${NERVIX_NODE_ID:-node-1}" \
