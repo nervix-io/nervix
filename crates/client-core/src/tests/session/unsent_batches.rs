@@ -3,8 +3,9 @@
 //! Layer: test harness.
 //! - **Owns.** Assertions that such a batch reopens the session and its producer without another
 //!   call of the application, however long no server answers, that the recovery runs to its end
-//!   when the producer is closed meanwhile, and that the reopened session holds the application's
-//!   transaction again before it serves a statement of it.
+//!   when the producer is closed meanwhile, that a defect in the client, which no new session
+//!   follows, ends the batch and refuses the next one, and that the reopened session holds the
+//!   application's transaction again before it serves a statement of it.
 //! - **Depends on.** The in-process session server of the parent tests, the producer descriptions
 //!   of the loopback tests and the client's producer operations.
 //! - **Must not know.** How the client paces its attempts to reach a server, or which task makes
@@ -18,7 +19,8 @@ use super::{
     *,
 };
 use crate::{
-    CommandOutcome, Producer, ProducerBatch, ProducerOutcome, SubmissionId,
+    CommandOutcome, Producer, ProducerBatch, ProducerError, ProducerOutcome, SubmissionId,
+    SubmissionUncertainty,
     wire::{
         AttachDisposition, AttachOutcome, OpenIngestorDisposition, OpenIngestorOutcome,
         ProducerCreditDisposition, ProducerCreditOutcome, ProducerOpened, SubmissionOutcome,
@@ -95,6 +97,17 @@ impl Waiting {
     }
 }
 
+/// The task whose panic the tests inject.
+const INJECTED: &str = "an injected session task";
+
+/// A task of the client's session panics.
+fn panic_in_a_session_task(client: &Client) {
+    // Its handle is dropped, so nothing awaits its panic.
+    drop(client.inner.events.emitters.poison.spawn(INJECTED, async {
+        panic!("injected panic in a session task")
+    }));
+}
+
 /// Answers the next request of `exchange`, which opens the producer there. A session that holds a
 /// transaction refuses to open one, so a reopened session attaches none before.
 async fn reopen_producer(exchange: &mut ServerExchange) {
@@ -109,12 +122,8 @@ async fn reopen_producer(exchange: &mut ServerExchange) {
         .await;
 }
 
-/// Admits and completes the unsent batch, which asks for credit on `exchange` next.
-async fn complete_unsent(
-    exchange: &mut ServerExchange,
-    producer: &Producer,
-    submission: SubmissionId,
-) {
+/// Admits the unsent batch, which asks for credit on `exchange` next, and receives it.
+async fn receive_unsent(exchange: &mut ServerExchange, producer: &Producer) -> ClientMessage {
     let asked = exchange.next_request().await;
     let ClientRequest::ProducerCredit(credit) = asked.request else {
         panic!("the batch asks for credit again: {:?}", asked.request);
@@ -131,10 +140,20 @@ async fn complete_unsent(
         )
         .await;
     let sent = exchange.next_request().await;
-    let ClientRequest::SubmitBatch(batch) = sent.request else {
+    let ClientRequest::SubmitBatch(batch) = &sent.request else {
         panic!("the granted batch is sent: {:?}", sent.request);
     };
     assert_eq!(batch.batch, Bytes::from_static(UNSENT));
+    sent
+}
+
+/// Admits and completes the unsent batch, which asks for credit on `exchange` next.
+async fn complete_unsent(
+    exchange: &mut ServerExchange,
+    producer: &Producer,
+    submission: SubmissionId,
+) {
+    let sent = receive_unsent(exchange, producer).await;
     exchange
         .reply(
             sent.request_id,
@@ -316,6 +335,106 @@ async fn closing_a_producer_leaves_the_session_its_batch_reopens_to_the_applicat
     .await;
     complete_statement(&mut reopened, FIRST).await;
     succeeded(statement).await;
+}
+
+/// Asserts that the unsent batch ended because of the injected panic: the session is over for
+/// good, and the application learns that the batch entered no graph and why.
+async fn ended_by_the_panic(producer: &Producer, submission: SubmissionId) {
+    let ended = within_deadline(producer.rejoin(submission))
+        .await
+        .assured("the producer holds the submission");
+    let ProducerOutcome::NotAdmitted {
+        refusal: ClientSubmissionRefusal::ProducerEnded,
+        message,
+    } = ended
+    else {
+        panic!("a batch that was never sent entered no graph: {ended:?}");
+    };
+    assert!(
+        message.contains(INJECTED),
+        "the outcome names the defect that ended the session: {message}"
+    );
+}
+
+#[nervix_primitives::test]
+async fn a_panic_in_the_client_ends_the_batch_that_waits_for_credit_and_refuses_the_next() {
+    let mut server = TestServer::start().await;
+    let Waiting {
+        client,
+        producer,
+        submission,
+        exchange,
+    } = Waiting::start(&mut server).await;
+
+    panic_in_a_session_task(&client);
+    ended_by_the_panic(&producer, submission).await;
+    drop(exchange);
+
+    // The producer takes no further batch, and does not try to reach a server for one.
+    let next = producer.submit(ProducerBatch::from_arrow_ipc(Bytes::from_static(b"next")));
+    let Err(refused) = within_deadline(next).await else {
+        panic!("a session that is over for good takes no batch");
+    };
+    assert!(
+        matches!(refused.current_context(), ProducerError::Fatal),
+        "the refusal says that no session follows: {refused:?}"
+    );
+    assert!(
+        matches!(
+            refused.downcast_ref::<ClientError>(),
+            Some(ClientError::Fatal { work: INJECTED })
+        ),
+        "the failure beneath names the defect: {refused:?}"
+    );
+}
+
+#[nervix_primitives::test]
+async fn a_panic_in_the_client_ends_the_batch_that_waits_for_another_session() {
+    let mut server = TestServer::start().await;
+    let Waiting {
+        client,
+        producer,
+        submission,
+        exchange,
+    } = Waiting::start(&mut server).await;
+    let hold = server.hold_next_exchange().await;
+    drop(exchange);
+
+    // The client is opening the next session when the panic ends every one of its sessions.
+    let _opening = server.next_exchange().await;
+    panic_in_a_session_task(&client);
+    ended_by_the_panic(&producer, submission).await;
+    hold.release();
+}
+
+#[nervix_primitives::test]
+async fn a_panic_in_the_client_leaves_a_sent_batch_uncertain() {
+    let mut server = TestServer::start().await;
+    let Waiting {
+        client,
+        producer,
+        submission,
+        exchange,
+    } = Waiting::start(&mut server).await;
+    drop(exchange);
+    let mut reopened = server.next_exchange().await;
+    reopen_producer(&mut reopened).await;
+    receive_unsent(&mut reopened, &producer).await;
+
+    panic_in_a_session_task(&client);
+    let ended = within_deadline(producer.rejoin(submission))
+        .await
+        .assured("the producer holds the submission");
+    assert!(
+        matches!(
+            ended,
+            ProducerOutcome::OutcomeUnknown {
+                cause: SubmissionUncertainty::SessionLost,
+                ..
+            }
+        ),
+        "the server holds the batch, and nobody learns what became of it: {ended:?}"
+    );
 }
 
 #[nervix_primitives::test]

@@ -99,6 +99,8 @@ mod generator_cadence;
 mod generator_cadence_tests;
 #[path = "common/grpc_receiver.rs"]
 mod grpc_receiver;
+#[path = "common/harness_join.rs"]
+mod harness_join;
 #[path = "common/http_receiver.rs"]
 mod http_receiver;
 #[path = "common/iceberg_catalog_gate.rs"]
@@ -2360,7 +2362,7 @@ mod tests {
         assert!(matches!(
             inspect_terminal(&mut cancelled).await,
             NodeTaskState::Terminal(outcome)
-                if matches!(outcome.as_ref(), NodeTaskTerminalOutcome::Cancellation(_))
+                if matches!(outcome.as_ref(), NodeTaskTerminalOutcome::Cancellation)
         ));
     }
 

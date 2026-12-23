@@ -179,8 +179,8 @@ impl<T: Send + 'static> CapacityAttempt<T> {
 impl<T> DetachedAttempt<T> {
     /// The work's outcome once it ends, or nothing when the runtime ended its task as it shut down.
     ///
-    /// A panic in the work resumes here, as it would have in the owner had the owner run the work
-    /// itself.
+    /// A panic in the work never arrives here as an outcome: the join re-raises it, as it would
+    /// have in the owner had the owner run the work itself.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -189,12 +189,7 @@ impl<T> DetachedAttempt<T> {
         )
     )]
     pub(super) async fn ended(&mut self) -> Option<T> {
-        match (&mut self.work).await {
-            Ok(outcome) => Some(outcome),
-            Err(ended) => match ended.try_into_panic() {
-                Ok(panic) => std::panic::resume_unwind(panic),
-                Err(_cancelled) => None,
-            },
-        }
+        // A cancelled attempt has no outcome; a panic in it re-raises in this join.
+        (&mut self.work).await.ok()
     }
 }

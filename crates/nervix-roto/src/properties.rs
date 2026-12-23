@@ -11,6 +11,8 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use std::panic::AssertUnwindSafe;
+
 use nervix_arbitrary::Entropy;
 use nervix_models::FieldName;
 

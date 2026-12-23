@@ -21,8 +21,9 @@
 //! admission is suspended, the node is busy, or the attachment ends. Such a batch waits until the
 //! attachment admits it, or for the next attachment, and while it waits the client restores the
 //! session without another call. It ends not admitted only when the producer itself ends, or when
-//! the client knows no server to restore the session on. A batch that was sent and whose outcome
-//! is missing may have been admitted, so it is never sent again.
+//! no other session can follow: the client knows no server to open one on, or its own defect ended
+//! the session. A batch that was sent and whose outcome is missing may have been admitted, so it is
+//! never sent again.
 //!
 //! A submission keeps its share of the window until the application observes its outcome through
 //! [`Producer::send`] or [`Producer::rejoin`], or releases it. Cancelling a wait therefore never
@@ -123,8 +124,9 @@ pub enum ProducerOutcome {
     /// The refusal says why. [`ClientSubmissionRefusal::InvalidBatch`] and
     /// [`ClientSubmissionRefusal::CreditExceeded`] are the server's answer to the batch as it was
     /// sent. [`ClientSubmissionRefusal::ProducerEnded`] is a batch the producer still held when it
-    /// was closed, dropped or needed a new open, or when the client knew no server to restore its
-    /// session on. The producer reports no other refusal: it keeps the batch and sends it again.
+    /// was closed, dropped or needed a new open, or when no other session could follow the lost one,
+    /// because the client knew no server to open it on or a defect of its own had ended the session.
+    /// The producer reports no other refusal: it keeps the batch and sends it again.
     NotAdmitted {
         refusal: ClientSubmissionRefusal,
         message: String,
@@ -221,6 +223,11 @@ pub enum ProducerError {
     UnknownSubmission(SubmissionId),
     #[error("the producer's session could not be restored before the retry deadline")]
     SessionUnavailable,
+    /// A panic in the client's own code ended the producer's session: a defect in the Nervix
+    /// client, never an outcome of the call. The failure beneath names the work that panicked. Stop
+    /// the process.
+    #[error("the producer's session ended for good")]
+    Fatal,
     #[cfg(feature = "arrow")]
     #[error("the batch's schema differs from the producer's")]
     SchemaMismatch,
@@ -635,7 +642,8 @@ impl Client {
         let (answer, answered) = oneshot::channel();
         // The open runs in a task of its own, so a caller that stops waiting leaves behind a task
         // that closes a producer the server opens anyway.
-        nervix_primitives::task::spawn(async move {
+        let poison = self.inner.events.emitters.poison.clone();
+        poison.spawn("a producer's open", async move {
             let sent = request_on_exchange(
                 &exchange,
                 ClientRequest::OpenIngestor(request.clone()),
@@ -1082,8 +1090,8 @@ impl ProducerInner {
     }
 
     /// Restores the producer each time it is interrupted, without a limit of its own: whoever
-    /// needs the restoration stops waiting for it once the producer settled or ended. Returns only
-    /// when the client knows no server to restore the session on.
+    /// needs the restoration stops waiting for it once the producer settled or ended, or the
+    /// session is poisoned. Returns only when the client knows no server to restore the session on.
     async fn keep_restoring(&self) {
         loop {
             nervix_primitives::task::consume_budget().await;
@@ -1111,6 +1119,7 @@ impl ProducerInner {
     /// The attachment that follows one that ended, or the outcome of a batch no attachment will
     /// carry.
     async fn next_attachment(&self) -> Result<Arc<ProducerAttachment>, ProducerOutcome> {
+        let poison = &self.client.inner.events.emitters.poison;
         nervix_primitives::select! {
             biased;
             settled = self.settled() => match settled {
@@ -1119,6 +1128,8 @@ impl ProducerInner {
                     "the producer ended: {end:?}"
                 ))),
             },
+            // A poisoned session opens no other, so nothing would ever restore the producer.
+            fatal = poison.poisoned() => Err(ProducerOutcome::not_sent(format!("{fatal:#}"))),
             () = self.keep_restoring() => Err(ProducerOutcome::not_sent(
                 "the session ended, and the client knows no server to restore the producer on"
                     .to_string(),
@@ -1142,7 +1153,19 @@ impl ProducerInner {
         }
     }
 
+    /// The attachment a new batch is sent on, which restores a lost session within the client's
+    /// retry budget. A poisoned session opens no other, so it takes no new batch.
     async fn attachment(&self) -> error_stack::Result<Arc<ProducerAttachment>, ProducerError> {
+        let poison = &self.client.inner.events.emitters.poison;
+        nervix_primitives::select! {
+            biased;
+            fatal = poison.poisoned() => Err(fatal.change_context(ProducerError::Fatal)),
+            attached = self.attached() => attached,
+        }
+    }
+
+    /// Restores the producer until it is attached, ended or out of the client's retry budget.
+    async fn attached(&self) -> error_stack::Result<Arc<ProducerAttachment>, ProducerError> {
         loop {
             nervix_primitives::task::consume_budget().await;
             let mut changed = self.lifecycle.changed.subscribe();
@@ -1236,7 +1259,8 @@ impl ProducerAttachment {
     }
 
     fn discard(attachment: Arc<Self>, registry: ProducerRegistry, deadline: Duration) {
-        nervix_primitives::task::spawn(async move {
+        let poison = attachment.exchange.poison.clone();
+        poison.spawn("a refused producer's release", async move {
             close_attachment(attachment.clone(), deadline)
                 .await
                 .discarded("an invalid producer open still releases its attachment");
@@ -1540,9 +1564,11 @@ impl Producer {
             };
             let id = self.inner.slots.hold();
             let inner = self.inner.clone();
-            nervix_primitives::task::spawn(async move {
+            let poison = attachment.exchange.poison.clone();
+            poison.spawn("a producer's delivery", async move {
+                let submission = inner.slots.unresolved(id, credit);
                 let outcome = inner.deliver(attachment, ipc).await;
-                inner.slots.resolve(id, outcome, credit);
+                submission.resolve(outcome);
             });
             return Ok(id);
         }
@@ -1584,7 +1610,8 @@ impl Producer {
         };
         let deadline = self.inner.client.inner.connector.request_timeout();
         let (answer, answered) = oneshot::channel();
-        nervix_primitives::task::spawn(async move {
+        let poison = attachment.exchange.poison.clone();
+        poison.spawn("a producer's close", async move {
             let result = close_attachment(attachment, deadline).await;
             answer
                 .send(result)
@@ -1592,7 +1619,12 @@ impl Producer {
         });
         match answered.await {
             Ok(result) => result,
-            Err(_) => Err(Report::new(ClientError::SessionClosed)),
+            // The close's task ended without an answer: its panic poisoned the session, or the
+            // session closed.
+            Err(_) => {
+                poison.check()?;
+                Err(Report::new(ClientError::SessionClosed))
+            }
         }
     }
 }
@@ -1608,7 +1640,8 @@ impl Drop for Producer {
             return;
         };
         let deadline = self.inner.client.inner.connector.request_timeout();
-        runtime.spawn(async move {
+        let poison = attachment.exchange.poison.clone();
+        poison.spawn_detached_on(&runtime, "a dropped producer's release", async move {
             // A producer dropped by its application is released without anyone waiting for it.
             close_attachment(attachment, deadline)
                 .await

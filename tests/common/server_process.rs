@@ -186,6 +186,9 @@ pub(crate) enum ServerProcessOption {
     ShutdownTimeout(Duration),
     /// Arm both service-ending controls at separate paths in each child process's private directory.
     FatalShutdownTriggers,
+    /// Arm the native panic controls: each child process watches its private directory for the
+    /// owner a scenario asks to panic.
+    NativePanicTriggers,
     /// Let a scenario fail `operation`, a local database operation named
     /// `<database>:<store>:<operation>`, once in the process it chooses, and break a flush of that
     /// process's node database in the background. Both wait for their trigger in the process's
@@ -349,6 +352,9 @@ impl ServerProcessOption {
                         "NERVIX_TEST_NODE_FILE_FAULT_TRIGGER",
                         root.join(NODE_FILE_FAULT_TRIGGER),
                     );
+            }
+            Self::NativePanicTriggers => {
+                command.env("NERVIX_TEST_PANIC_TRIGGERS", root);
             }
             Self::LocalDatabaseFailures { operation } => {
                 if let Some(operation) = operation {
@@ -1687,6 +1693,23 @@ impl ServerProcess {
         std::fs::write(self.root.path().join(file), b"")
     }
 
+    /// Asks the process to make one of its owners panic: `detached task`, `executor job`,
+    /// `blocking job` or `main thread`.
+    pub(crate) fn trigger_native_panic(&self, owner: &str) -> io::Result<()> {
+        let file = match owner {
+            "detached task" => "detached-task",
+            "executor job" => "executor-job",
+            "blocking job" => "blocking-job",
+            "main thread" => "main-thread",
+            _ => {
+                return Err(io::Error::other(format!(
+                    "unknown native panic test owner {owner:?}"
+                )));
+            }
+        };
+        std::fs::write(self.root.path().join(file), b"")
+    }
+
     /// Fails the next local database operation [`ServerProcessOption::LocalDatabaseFailures`]
     /// armed in this process, or with `background`, a flush of its node database.
     pub(crate) fn trigger_local_database_failure(&self, background: bool) -> io::Result<()> {
@@ -1696,6 +1719,11 @@ impl ServerProcess {
             LOCAL_DATABASE_TRIGGER
         };
         std::fs::write(self.root.path().join(file), b"")
+    }
+
+    /// The process's exit status if it has exited, without waiting for it.
+    pub(crate) fn exit_status_now(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.observe_exit()
     }
 
     /// Arms one injected I/O error in the server's next `operation` on a node-owned `file`, as

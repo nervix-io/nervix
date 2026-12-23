@@ -21,6 +21,7 @@ mod host_stack;
 #[cfg(not(feature = "shuttle"))]
 mod leader_routing;
 mod outcomes;
+mod poison;
 #[cfg(not(feature = "shuttle"))]
 mod progress;
 #[cfg(not(feature = "shuttle"))]
@@ -36,6 +37,7 @@ mod session;
 mod subscription_retention;
 #[cfg(not(feature = "shuttle"))]
 mod transport_settings;
+mod unconnected;
 
 // The producer tests poll the client's own state against the wall clock, which a Shuttle build's
 // models do not keep outside a Shuttle test.
@@ -73,7 +75,7 @@ use nervix_models::{
     TransactionPreviewIdentity, TransactionStatus,
 };
 use nervix_primitives::sync::{Arc, blocking::Mutex, mpsc, watch};
-use tonic::{Status, transport::Channel};
+use tonic::Status;
 use url::Url;
 
 use self::requests::{command_request, listing, register, subscribe_request, unsubscribe_request};
@@ -297,16 +299,6 @@ fn ended_frame(handle: SubscriptionHandle) -> VerifiedFrame<ServerFrame> {
     )
 }
 
-/// Runs nothing: a channel built with it reaches no server and needs no runtime, which the models
-/// of a Shuttle build do not have.
-struct NoConnection;
-
-impl<F> hyper::rt::Executor<F> for NoConnection {
-    fn execute(&self, connection: F) {
-        drop(connection);
-    }
-}
-
 /// An exchange served by hand, whose production reader waits until the exchange ends.
 pub(crate) fn detached_exchange(
     frames: mpsc::Sender<EncodedFrame<ClientFrame>>,
@@ -327,22 +319,24 @@ pub(crate) fn detached_exchange(
         nervix_client_wire::SessionLimits::DEFAULT,
     );
     let leadership_announcements = reader.leadership_announcements.clone();
+    let poison = emitters.poison.clone();
+    let poison_watch = Exchange::end_when_poisoned(&poison, &pending);
     Exchange {
         requests: Arc::new(ExchangeRequests {
             limits: nervix_client_wire::SessionLimits::DEFAULT,
             frames,
             pending,
+            poison,
         }),
         reader: Some(nervix_primitives::task::spawn(
             reader.run(nervix_primitives::stream::pending()),
         )),
         emitters,
         generation,
-        channel: Channel::from_static("http://127.0.0.1:9")
-            .executor(NoConnection)
-            .connect_lazy(),
+        channel: unconnected::channel(),
         leadership_announcements,
         ending,
+        _poison_watch: poison_watch,
     }
 }
 
@@ -575,6 +569,7 @@ fn reader_fixture(capacity: usize) -> ReaderFixture {
         producers: crate::producer::ProducerRegistry::default(),
         consumers: crate::consumer::DesiredConsumers::default(),
         transaction: watch::channel(None).0,
+        poison: crate::poison::Poison::default(),
     };
     let generation = emitters
         .begin_generation(&nervix_client_wire::SessionLimits::DEFAULT)
@@ -1082,6 +1077,7 @@ async fn event_queue_counts_retained_bytes_as_well_as_records() {
         producers: crate::producer::ProducerRegistry::default(),
         consumers: crate::consumer::DesiredConsumers::default(),
         transaction: watch::channel(None).0,
+        poison: crate::poison::Poison::default(),
     };
     let generation = emitters
         .begin_generation(&nervix_client_wire::SessionLimits::DEFAULT)
@@ -1111,6 +1107,7 @@ async fn closing_a_failed_exchange_preserves_its_grpc_status_for_waiters() {
         limits: nervix_client_wire::SessionLimits::DEFAULT,
         frames,
         pending: fixture.pending.clone(),
+        poison: crate::poison::Poison::default(),
     };
     let mut request = exchange
         .register_for(&ClientRequest::ListDomains)

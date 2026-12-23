@@ -7,7 +7,7 @@ process. A Ruby program connects to Nervix, executes Plexus, reads subscriptions
 and server notices, publishes through client ingestors, and consumes client emitters with the
 Rust client's recovery. The
 [Client Implementation Manual](client-implementation-manual.md#using-the-ruby-gem) states the host
-rules R-1 to R-5.
+rules R-1 to R-6.
 
 Every example is included from `tests/client_conformance/ruby/suite`, a minitest suite over the
 gem. Cluster examples use the real graph in `tests/features/runtime/client_suites.feature`.
@@ -511,6 +511,11 @@ message. `execution_reference` identifies a command interrupted before its outco
 | `ClosedError` | Open a new session or endpoint. |
 | `ConsumerInterruptedError` | Continue reading the restored consumer; earlier references expired. |
 | `ReopenRequiredError` | Inspect `reopen` and open the endpoint under its current contract. |
+| `FatalError` | A defect in the Nervix client poisoned the session: every call on it, and on what was opened on it, raises `FatalError`. Release what you hold, and stop the process. |
+
+A fatal error is never expected. The gem never ends the interpreter for one: another session keeps
+working, and the program can clean up before it stops ([Fatal Client
+Errors](./client-host-bindings.md#fatal-client-errors)).
 
 Enum constants are ordinary integer values. Immutable grants and policies compare and hash by
 value and have an `inspect` that names their fields:

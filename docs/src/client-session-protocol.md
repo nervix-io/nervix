@@ -2147,36 +2147,37 @@ Interconnect](./interconnect.md#client-producer-links) owns the link. The client
 protocol either way. The executing node admits a forwarded batch only after the serving node cleared
 it, so when the link is lost, whether the executing node crashed or stopped answering, the serving
 node still knows which batches may have entered the graph. Every batch it never cleared is answered
-`NotAdmitted` with `ProducerEnded`, which the client may send again on the producer's next attachment
-without duplicating its effects; every batch it cleared has an `OutcomeUnknown` with cause `OwnerLost`; and
-the producer then ends as `OwnerLost`. When the serving node itself is lost, its sessions end with
-it, as [When The Session Ends](#when-the-session-ends) describes.
+`NotAdmitted` with `ProducerEnded`, which the client may send again on the producer's next
+attachment without duplicating its effects; every batch it cleared has an `OutcomeUnknown` with
+cause `OwnerLost`; and the producer then ends as `OwnerLost`. When the serving node itself is lost,
+its sessions end with it, as [When The Session Ends](#when-the-session-ends) describes.
 
 ### When The Session Ends
 
-When the session ends, including because the node that serves it crashed, its producers detach:
-the executing node stops accepting their batches, drops the ones it held queued or awaiting their
-clearance without admitting them, answers nobody, and lets admitted batches finish in the graph.
-No server attachment survives the session. The Rust client retains the application's desired
-producer and its submission ledger. It reports every batch sent without an outcome as
+When the session ends, including because the node that serves it crashed, its producers detach: the
+executing node stops accepting their batches, drops the ones it held queued or awaiting their
+clearance without admitting them, answers nobody, and lets admitted batches finish in the graph. No
+server attachment survives the session. The Rust client retains the application's desired producer
+and its submission ledger. It reports every batch sent without an outcome as
 `OutcomeUnknown(SessionLost)` and never resends it. A batch the server holds nothing of stays with
 the producer: one that waited for admission, credit or its backoff, or that an attachment refused
 because it was ending. The client restores the session for it by itself and sends it once the
 producer is attached again. It reports the batch as `NotAdmitted(ProducerEnded)` only when the
-producer handle ends, or when it knows no server to open a session on. On a new exchange it sends a fresh
-`OpenIngestorRequest`, compares the returned `START` generation, endpoint contract, schema, policy
-and grant with the first open, then publishes the new attachment to the same producer handle. A
-different generation or contract, a removed or stopped endpoint, or an incompatible schema makes
-the handle require an explicit new open. Temporary owner and capacity refusals are sent again once
-the serving node announces them, or after the declared retry for a refusal it does not announce,
-while the new exchange lives ([Refused Opens And Their
+producer handle ends, or when no other session can follow: the client knows no server to open one
+on, or a [fatal client error](./client-host-bindings.md#fatal-client-errors) ended the session. On a
+new exchange it sends a fresh `OpenIngestorRequest`, compares the returned `START` generation,
+endpoint contract, schema, policy and grant with the first open, then publishes the new attachment
+to the same producer handle. A different generation or contract, a removed or stopped endpoint, or
+an incompatible schema makes the handle require an explicit new open. Temporary owner and capacity
+refusals are sent again once the serving node announces them, or after the declared retry for a
+refusal it does not announce, while the new exchange lives ([Refused Opens And Their
 Announcements](#refused-opens-and-their-announcements)). A reopening the session rejects as
 `TooManyRequestsInFlight` is sent again once one of the client's own requests is answered, and one
 rejected as `ServerBusy` after a declared retry; neither ends the handle. Meanwhile the handle stays
-restoring, and the client reports no restoration failure event for a producer or a consumer. Closing or dropping the handle fences a
-late open and releases any attachment it created. The shared binding opens producers through these
-same Rust client handles, so its hosts restore them the same way; the web console does not open
-producers.
+restoring, and the client reports no restoration failure event for a producer or a consumer. Closing
+or dropping the handle fences a late open and releases any attachment it created. The shared binding
+opens producers through these same Rust client handles, so its hosts restore them the same way; the
+web console does not open producers.
 
 A serving node whose runtime has not yet passed its process-start linearizable catch-up barrier
 refuses producer and consumer opens as `EndpointUnavailable`. Its local domain snapshot may still

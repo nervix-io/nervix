@@ -794,7 +794,11 @@ impl Restoration {
                 clocks: self.emitters.clocks.clone(),
                 domain: clock.domain,
             };
-            nervix_primitives::task::spawn(follower.run(clock.start));
+            drop(
+                self.emitters
+                    .poison
+                    .spawn("a domain clock's restoration", follower.run(clock.start)),
+            );
         }
         for subscription in self.subscriptions {
             let follower = SubscriptionFollower {
@@ -802,7 +806,10 @@ impl Restoration {
                 desired: self.emitters.desired.clone(),
                 generation: self.generation.clone(),
             };
-            nervix_primitives::task::spawn(follower.run(subscription.attempt, subscription.sent));
+            drop(self.emitters.poison.spawn(
+                "a subscription's restoration",
+                follower.run(subscription.attempt, subscription.sent),
+            ));
         }
         for producer in self.producers {
             let follower = ProducerFollower {
@@ -810,7 +817,11 @@ impl Restoration {
                 generation: self.generation.clone(),
                 handle: producer.handle,
             };
-            nervix_primitives::task::spawn(follower.run(producer.sent));
+            drop(
+                self.emitters
+                    .poison
+                    .spawn("a producer's restoration", follower.run(producer.sent)),
+            );
         }
         for consumer in self.consumers {
             let follower = ConsumerFollower {
@@ -818,7 +829,11 @@ impl Restoration {
                 generation: self.generation.clone(),
                 handle: consumer.handle,
             };
-            nervix_primitives::task::spawn(follower.run(consumer.sent));
+            drop(
+                self.emitters
+                    .poison
+                    .spawn("a consumer's restoration", follower.run(consumer.sent)),
+            );
         }
     }
 }
