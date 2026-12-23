@@ -295,8 +295,16 @@ impl Runtime {
             }
             let desired_passive_only =
                 matches!(domain_status, nervix_models::DomainStatus::Stopped);
-            // The entities the change drops are destroyed before anything else of it runs on this
-            // node, whatever else it does, and nothing waits for what they hold.
+            let keeps_running = !desired_passive_only
+                && existing_passive_only.get(&domain.domain) == Some(&desired_passive_only)
+                && existing_start_versions.get(&domain.domain) == Some(&desired_start_version);
+            // Input waits for the partitions the change moves, and whatever else the change does can
+            // wait for that input, so their next services come first.
+            if keeps_running {
+                Box::pin(self.install_moved_partitions(domain, local_node_id)).await?;
+            }
+            // The entities the change drops are destroyed before the rest of it runs on this node,
+            // whatever that does, and nothing waits for what they hold.
             if !already_applied {
                 Box::pin(self.destroy_dropped_entities(&domain.domain, domain, revision)).await?;
             }
@@ -306,11 +314,7 @@ impl Runtime {
                 || existing_passive_only.get(&domain.domain) != Some(&desired_passive_only)
                 || existing_start_versions.get(&domain.domain) != Some(&desired_start_version)
             {
-                let delta_application = if !desired_passive_only
-                    && predecessor_matches
-                    && existing_passive_only.get(&domain.domain) == Some(&desired_passive_only)
-                    && existing_start_versions.get(&domain.domain) == Some(&desired_start_version)
-                {
+                let delta_application = if keeps_running && predecessor_matches {
                     Box::pin(self.apply_schedule_delta(domain, delta)).await?
                 } else {
                     ScheduleDeltaApplication::RebuildRequired
@@ -1111,6 +1115,9 @@ impl Runtime {
             .get(domain)
             .map(|execution| execution.revision.clone());
         let mut journal = EntitySwapJournal::new(installed.clone());
+        if let Some(installed) = installed.as_deref() {
+            journal.leave_moved_partitions(self.partitions_owned_otherwise_than_in(installed));
+        }
         // Every part the swap stops delivers what it holds before it ends, so the swap stops them
         // upstream first: the sources before any hold, then each reingestor once its input relays
         // are held, so no stopping part delivers into a relay the swap already holds.

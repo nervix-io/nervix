@@ -1121,6 +1121,16 @@ impl Runtime {
         self.announce_state_assignments();
     }
 
+    /// Puts back the assignment `unit` had before a change of its placement that failed.
+    pub(in crate::runtime) fn restore_unit_state_assignment(
+        &self,
+        unit: &DomainNodeUnitRef,
+        previous: Option<StdArc<ScheduledStateAssignment>>,
+    ) {
+        self.state_assignment_for_unit(unit).store(previous);
+        self.announce_state_assignments();
+    }
+
     /// Announce that a state assignment this node published changed, to every wait that follows
     /// a unit's replicas or owner. A waiter subscribes through
     /// [`Self::state_assignment_publications`] before it reads the assignment it waits on.
@@ -1247,7 +1257,17 @@ impl Runtime {
     }
 
     pub(in crate::runtime) fn install_state_identities(&self, revision: &ExecutionRevision) {
-        self.install_state_identities_from_nodes(&revision.domain, revision.nodes.values());
+        self.install_state_identities_except(revision, &BTreeSet::new());
+    }
+
+    /// Publishes the identity `revision` gives each unit of its domain, except the units in `kept`:
+    /// each of them keeps the identity it has.
+    pub(in crate::runtime) fn install_state_identities_except(
+        &self,
+        revision: &ExecutionRevision,
+        kept: &BTreeSet<DomainNodeUnitRef>,
+    ) {
+        self.install_state_identities_from_nodes(&revision.domain, revision.nodes.values(), kept);
     }
 
     /// Publishes the identity `revision` gives each unit of `node`, leaving the identity of every
@@ -1298,18 +1318,22 @@ impl Runtime {
         &self,
         domain: &DomainName,
         nodes: impl Iterator<Item = &'a ExecutionNode>,
+        kept: &BTreeSet<DomainNodeUnitRef>,
     ) {
         let start_version = self.identity_start_version(domain);
         let mut scheduled = HashSet::default();
         for node in nodes {
             for (unit, execution) in &node.units {
-                let key = self.publish_scheduled_unit_identity(
-                    domain,
-                    start_version,
-                    node,
-                    *unit,
-                    execution,
-                );
+                let key = DomainNodeUnitRef::new(node.identity.in_domain(domain), *unit);
+                if !kept.contains(&key) {
+                    self.publish_scheduled_unit_identity(
+                        domain,
+                        start_version,
+                        node,
+                        *unit,
+                        execution,
+                    );
+                }
                 scheduled.insert(key);
             }
         }
@@ -1328,8 +1352,7 @@ impl Runtime {
         }
     }
 
-    /// Publishes the identity and checkpoint owners the schedule gives `unit` of `node`, and
-    /// returns the unit.
+    /// Publishes the identity and checkpoint owners the schedule gives `unit` of `node`.
     fn publish_scheduled_unit_identity(
         &self,
         domain: &DomainName,
@@ -1337,7 +1360,7 @@ impl Runtime {
         node: &ExecutionNode,
         unit: Unit,
         execution: &ExecutionUnit,
-    ) -> DomainNodeUnitRef {
+    ) {
         let executors = execution
             .assigned_nodes
             .iter()
@@ -1360,7 +1383,7 @@ impl Runtime {
             None => CheckpointLineage::new(0),
         };
         self.publish_unit_state_assignment(
-            key.clone(),
+            key,
             ScheduledStateAssignment {
                 checkpoint_lineage,
                 identity: ScheduledStateIdentity {
@@ -1375,7 +1398,6 @@ impl Runtime {
                 }),
             },
         );
-        key
     }
 
     #[cfg(test)]
@@ -1387,7 +1409,11 @@ impl Runtime {
             .nodes()
             .map(|placed| ExecutionNode::from_scheduled(placed, scheduled))
             .collect::<Vec<_>>();
-        self.install_state_identities_from_nodes(scheduled.domain(), nodes.iter());
+        self.install_state_identities_from_nodes(
+            scheduled.domain(),
+            nodes.iter(),
+            &BTreeSet::new(),
+        );
     }
 
     /// Before cluster assignment, preserve an existing guest-state generation while installing

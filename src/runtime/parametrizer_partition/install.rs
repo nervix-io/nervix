@@ -15,7 +15,10 @@ use std::time::Duration;
 
 use error_stack::ResultExt as _;
 
-use super::*;
+use super::{
+    super::{ExecutionBuildError, RuntimeError},
+    *,
+};
 use crate::registry::ExecutionNode;
 
 /// One partition of a parametrizer as a revision schedules it.
@@ -85,6 +88,14 @@ impl<'revision> ScheduledPartition<'revision> {
     /// Whether `node` decides about the partition's branches.
     fn runs_on(&self, node: &ClusterNodeName) -> bool {
         self.node.unit_executes_on(self.subject.unit, node)
+    }
+
+    /// Whether `running` declares the keys of the partition's parametrizer as this revision does.
+    fn has_the_keys_of(&self, running: &ExecutionRevision) -> bool {
+        let Some(declared) = running.nodes.get(&self.node.identity) else {
+            return false;
+        };
+        declared.schema_fingerprint == self.node.schema_fingerprint
     }
 }
 
@@ -443,6 +454,7 @@ impl Runtime {
         Ok(())
     }
 
+    /// Installs this node's service of every partition that `revision` schedules.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -456,16 +468,226 @@ impl Runtime {
         revision: &ExecutionRevision,
         local_node_id: &ClusterNodeName,
     ) -> error_stack::Result<(), BranchOwnershipError> {
+        self.install_parametrizer_partitions_except(
+            domain,
+            revision,
+            local_node_id,
+            &BTreeSet::new(),
+        )
+        .await
+    }
+
+    /// Installs this node's service of every partition that `revision` schedules, except those in
+    /// `kept`: their services stay as they are.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a committed schedule installs its partition services once"
+        )
+    )]
+    pub(in crate::runtime) async fn install_parametrizer_partitions_except(
+        &self,
+        domain: &DomainName,
+        revision: &ExecutionRevision,
+        local_node_id: &ClusterNodeName,
+        kept: &BTreeSet<DomainNodeUnitRef>,
+    ) -> error_stack::Result<(), BranchOwnershipError> {
         let peers = scheduled_peers(revision, local_node_id);
         let mut expected = Vec::new();
         for partition in ScheduledPartition::all_of(revision)? {
             nervix_primitives::task::consume_budget().await;
-            expected.push(partition_key(&partition.subject));
-            self.install_scheduled_partition(&partition, &peers, local_node_id)
-                .await?;
+            let key = partition_key(&partition.subject);
+            if !kept.contains(&key) {
+                self.install_scheduled_partition(&partition, &peers, local_node_id)
+                    .await?;
+            }
+            expected.push(key);
         }
         self.move_stale_partition_services(domain, &expected);
         Ok(())
+    }
+
+    /// The partitions whose service on this node names another owner than `revision` does, in the
+    /// epoch that `revision` runs. Those are the partitions a revision moves before this node
+    /// applies it, and the ones a later revision moved already while this node still runs
+    /// `revision`.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "each application of a committed schedule compares its partition owners once"
+        )
+    )]
+    pub(in crate::runtime) fn partitions_owned_otherwise_than_in(
+        &self,
+        revision: &ExecutionRevision,
+    ) -> BTreeSet<DomainNodeUnitRef> {
+        let mut partitions = BTreeSet::new();
+        for node in revision.nodes.values() {
+            let Some(declaration) = &node.parametrizer else {
+                continue;
+            };
+            let epoch = match revision.partition_epochs.get(&declaration.name) {
+                Some(epoch) => epoch.number,
+                None => PartitionEpochNumber::FIRST,
+            };
+            for unit in node.units.keys().copied() {
+                let subject = BranchPartitionSubject {
+                    domain: revision.domain.clone(),
+                    parametrizer: declaration.name.clone(),
+                    unit,
+                    epoch,
+                };
+                if let Some(installed) = self.installed_partition_service(&subject)
+                    && let Some(owner) = node.unit_execution_node(unit)
+                    && installed.scheduled_owner != *owner
+                {
+                    partitions.insert(partition_key(&subject));
+                }
+            }
+        }
+        partitions
+    }
+
+    /// Installs the next service of every partition that `revision` moves, before this node
+    /// changes anything else for the revision.
+    ///
+    /// The owner of such a partition has decided nothing since the move copied it, so input that
+    /// asks for the partition waits for this installation. The rest of the revision can wait for
+    /// that very input: to end an ingestor or a processor, to fence a relay, or to stop a domain it
+    /// rebuilds.
+    ///
+    /// A partition whose keys the revision declares anew stays with the rest of it, because the
+    /// running execution still asks for keys of the previous declaration. Such a change drains the
+    /// domain before it commits, so no input waits for the partition.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "each application of a committed schedule installs the partitions it moves \
+                      once"
+        )
+    )]
+    pub(in crate::runtime) async fn install_moved_partitions(
+        &self,
+        revision: &ExecutionRevision,
+        local_node_id: &ClusterNodeName,
+    ) -> error_stack::Result<(), RuntimeError> {
+        let moved = self.partitions_owned_otherwise_than_in(revision);
+        if moved.is_empty() {
+            return Ok(());
+        }
+        let running = match self.inner.executions.get(&revision.domain) {
+            Some(execution) => execution.revision.clone(),
+            None => return Ok(()),
+        };
+        let partitions = ScheduledPartition::all_of(revision)
+            .change_context_lazy(|| RuntimeError::build_domain_execution(&revision.domain))?;
+        let peers = scheduled_peers(revision, local_node_id);
+        let mut outcome = Ok(());
+        for partition in &partitions {
+            nervix_primitives::task::consume_budget().await;
+            if !moved.contains(&partition_key(&partition.subject))
+                || !partition.has_the_keys_of(&running)
+            {
+                continue;
+            }
+            outcome = self
+                .install_moved_partition(partition, revision, &peers, local_node_id)
+                .await;
+            if outcome.is_err() {
+                break;
+            }
+        }
+        // A replica that declined the next owner's offers before it knew that owner can take them
+        // now.
+        self.say_ready_where_declined();
+        outcome
+    }
+
+    /// Gives one partition that `revision` moves its next service on this node, or leaves the
+    /// partition as it is when that fails.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "each application of a committed schedule installs the partitions it moves \
+                      once"
+        )
+    )]
+    async fn install_moved_partition(
+        &self,
+        partition: &ScheduledPartition<'_>,
+        revision: &ExecutionRevision,
+        peers: &[ClusterNodeName],
+        local_node_id: &ClusterNodeName,
+    ) -> error_stack::Result<(), RuntimeError> {
+        let key = partition_key(&partition.subject);
+        let identity = self.state_assignment_for_unit(&key).load_full();
+        self.install_state_identity_for_unit(
+            revision,
+            &partition.node.identity,
+            partition.subject.unit,
+        );
+        let installed = match self.activate_moved_partition(partition, revision, local_node_id) {
+            Ok(()) => self
+                .install_scheduled_partition(partition, peers, local_node_id)
+                .await
+                .change_context_lazy(|| RuntimeError::build_domain_execution(&revision.domain)),
+            Err(error) => Err(error),
+        };
+        if installed.is_err() {
+            self.restore_unit_state_assignment(&key, identity);
+        }
+        installed
+    }
+
+    /// Makes the registry that a move or a forced recovery left on this node the one its next
+    /// service of `partition` starts from. An owner that started without it would publish an empty
+    /// table, and its followers would drop branches that live.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "each application of a committed schedule installs the partitions it moves \
+                      once"
+        )
+    )]
+    fn activate_moved_partition(
+        &self,
+        partition: &ScheduledPartition<'_>,
+        revision: &ExecutionRevision,
+        local_node_id: &ClusterNodeName,
+    ) -> error_stack::Result<(), RuntimeError> {
+        let build = || RuntimeError::build_domain_execution(&revision.domain);
+        let node = partition.node;
+        let unit = partition.subject.unit;
+        let runs_here = partition.runs_on(local_node_id);
+        if runs_here {
+            self.activate_prepared_forced_ownership_recovery_unit(
+                revision,
+                node,
+                unit,
+                local_node_id,
+                true,
+            )
+            .change_context_lazy(|| ExecutionBuildError::ActivateForcedRecoveryState {
+                node: node.identity(),
+            })
+            .change_context_lazy(build)?;
+        }
+        self.activate_prepared_ownership_handoff_unit(
+            revision,
+            node,
+            unit,
+            local_node_id,
+            runs_here,
+        )
+        .change_context_lazy(|| ExecutionBuildError::ActivateHandoffState {
+            node: node.identity(),
+        })
+        .change_context_lazy(build)
     }
 }
 
