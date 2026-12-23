@@ -29,19 +29,20 @@ use nervix_client_wire::{
     encoded_wasm_branch_entry_bytes, max_encoded_wasm_branch_entry_bytes,
 };
 use nervix_consensus::ConsensusRuntimeState;
+use nervix_execution::Executor;
 use nervix_interconnect::{
     DescribeWasmProcessorUnits, DuplexResponses, ReadWasmStatePage, RemoteOperationFailure,
     RemoteOperationSubject, WasmProcessorDescriptionFrame, WasmStatePageFrame,
 };
 use nervix_models::{
-    BranchKeyFingerprint, ClusterNodeIdentity, ClusterNodeName, CreateWasmProcessor, DomainName,
-    DomainNodeRef, InspectionFormat, ModelKind, ModelName, NodeRef, NodeSchedule, PlacedNode,
-    ResolvedParametrization, ResolvedStateBranchSelection, ScheduledDomain, ScheduledUnit,
-    ShowWasmProcessorState, StateInspectionBranchSelection, StateInspectionCounts,
-    StateInspectionOrigin, StateInspectionRejection, StateInspectionStage, Unit,
-    WasmBranchStateInspection, WasmCheckpointInspection, WasmProcessorName, WasmStateBinding,
-    WasmStateEntryKey, WasmStateInspectionError, WasmStateInspectionFormat, WasmUnitDescription,
-    WasmUnitGuests, WasmUnitStateInspection, WasmUnitStateSelection,
+    ClusterNodeIdentity, ClusterNodeName, CreateWasmProcessor, DomainName, DomainNodeRef,
+    InspectionFormat, ModelKind, ModelName, NodeRef, NodeSchedule, PlacedNode,
+    ResolvedParametrization, ResolvedStateBranchSelection, ScheduledUnit, ShowWasmProcessorState,
+    StateInspectionBranchSelection, StateInspectionCounts, StateInspectionOrigin,
+    StateInspectionRejection, StateInspectionStage, Unit, WasmBranchStateInspection,
+    WasmCheckpointInspection, WasmProcessorName, WasmStateBinding, WasmStateEntryKey,
+    WasmStateInspectionError, WasmStateInspectionFormat, WasmUnitDescription, WasmUnitGuests,
+    WasmUnitStateInspection, WasmUnitStateSelection,
 };
 use nervix_primitives::time::{Instant, timeout_at};
 
@@ -289,72 +290,6 @@ fn wasm_origin(
     }
 }
 
-/// The units of a scheduled WASM processor, and which of them each of its branches belongs to.
-struct WasmUnits<'a> {
-    placed: PlacedNode<'a>,
-    /// Whether an external producer placed the processor's keys, now or before a transition of its
-    /// partitions that has not retired.
-    inherited: bool,
-}
-
-impl<'a> WasmUnits<'a> {
-    fn of(domain: &ScheduledDomain, placed: PlacedNode<'a>) -> Self {
-        let epoch = placed
-            .node
-            .partition_parametrizer()
-            .and_then(|parametrizer| domain.schedule.partition_epochs.get(parametrizer));
-        Self {
-            inherited: placed.node.has_inherited_partition_state(epoch),
-            placed,
-        }
-    }
-
-    /// The unit of `branch`, whose checkpoint its owner holds in the unit `held_in`. An inherited
-    /// key's lifetimes are the unit's whose placement holds them; otherwise a branch belongs to
-    /// the unit the schedule assigns its key to.
-    fn unit_of(&self, held_in: Unit, branch: Option<&BranchKeyFingerprint>) -> Option<Unit> {
-        if self.inherited {
-            Some(held_in)
-        } else {
-            self.placed.unit_of_branch(branch)
-        }
-    }
-
-    /// Each unit `owner` executes: its lifetimes, its counts over the branches whose `checkpoints`
-    /// the owner holds, and what its live guests hold. The owner counts, so what it reports of a
-    /// unit is as large for one branch as for all of them.
-    fn described_on(
-        &self,
-        owner: &ClusterNodeName,
-        checkpoints: BTreeMap<Unit, Vec<WasmCheckpointInspection>>,
-        mut guests: BTreeMap<Unit, WasmUnitGuests>,
-    ) -> Result<Vec<WasmUnitDescription>, WasmStateInspectionError> {
-        let mut by_unit = BTreeMap::<Unit, Vec<WasmCheckpointInspection>>::new();
-        for (held_in, held) in checkpoints {
-            for checkpoint in held {
-                let unit = self.unit_of(held_in, checkpoint.branch.as_ref());
-                if let Some(unit) = unit {
-                    by_unit.entry(unit).or_default().push(checkpoint);
-                }
-            }
-        }
-        let mut units = Vec::new();
-        for (unit, scheduled) in &self.placed.placement.units {
-            if !self.placed.unit_executes_on(*unit, owner) {
-                continue;
-            }
-            let state = unit_state(scheduled, by_unit.remove(unit).unwrap_or_default())?;
-            units.push(WasmUnitDescription {
-                unit: *unit,
-                state,
-                // A unit whose execution does not run holds no guest.
-                guests: guests.remove(unit).unwrap_or_default(),
-            });
-        }
-        Ok(units)
-    }
-}
-
 /// The lifetimes of one unit and its counts over all of the branches `checkpoints` name, without
 /// branch entries.
 fn unit_state(
@@ -374,6 +309,51 @@ fn unit_state(
 struct WasmOwnerReport {
     metrics: Vec<String>,
     units: Vec<WasmUnitDescription>,
+}
+
+impl WasmOwnerReport {
+    /// What `owner` reports of `placed`: the lines of its `metrics`, and for each unit it executes
+    /// the unit's lifetimes, its counts over the branches whose `checkpoints` the unit holds, and
+    /// what its live `guests` hold.
+    ///
+    /// A branch counts in the unit that holds its state, whichever unit its key belongs to. While
+    /// a partition count changes, a key's state stays in its former unit until its new one claims
+    /// it, and the owners of the two units can be different nodes: only the former one knows the
+    /// branch. The owner counts, so what it reports of a unit is as large for one branch as for all
+    /// of them.
+    fn of(
+        placed: PlacedNode<'_>,
+        owner: &ClusterNodeName,
+        metrics: Vec<String>,
+        mut checkpoints: BTreeMap<Unit, Vec<WasmCheckpointInspection>>,
+        mut guests: BTreeMap<Unit, WasmUnitGuests>,
+    ) -> Result<Self, WasmStateInspectionError> {
+        let mut units = Vec::new();
+        for (unit, scheduled) in &placed.placement.units {
+            if !placed.unit_executes_on(*unit, owner) {
+                continue;
+            }
+            // A unit whose execution does not run holds no branch and no guest.
+            let held = checkpoints.remove(unit).unwrap_or_default();
+            let guests = guests.remove(unit).unwrap_or_default();
+            units.push(WasmUnitDescription {
+                unit: *unit,
+                state: unit_state(scheduled, held)?,
+                guests,
+            });
+        }
+        Ok(Self { metrics, units })
+    }
+
+    /// The records that carry this report to the node that asked for it, each within `executor`'s
+    /// payload limit of the operation's class.
+    fn into_frames(self, executor: &Executor) -> Vec<WasmProcessorDescriptionFrame> {
+        let mut frames = WasmProcessorDescriptionFrame::metrics(self.metrics, executor);
+        for described in self.units {
+            frames.push(WasmProcessorDescriptionFrame::Unit(described));
+        }
+        frames
+    }
 }
 
 /// What the owners of a WASM processor's units reported for its description.
@@ -403,9 +383,9 @@ impl<'a> WasmReports<'a> {
         }
     }
 
-    /// The description of every scheduled unit, in unit order. A unit its owner did not report, as
-    /// one whose owner has not applied this schedule yet, has its scheduled lifetimes and counts
-    /// nothing.
+    /// The description of every scheduled unit, in unit order. A unit its owner left out, because
+    /// it runs other units of the processor and has not applied the schedule that gives it this one,
+    /// has its scheduled lifetimes and counts nothing.
     fn into_description(mut self) -> Result<WasmProcessorDescription, WasmStateInspectionError> {
         let scheduled_units = &self.placed.placement.units;
         let mut units = Vec::with_capacity(scheduled_units.len());
@@ -451,10 +431,10 @@ impl SessionServiceImpl {
         if let Some(scheduled_domain) = schedule.domain(domain)
             && let Some(placed) = scheduled_domain.scheduled::<CreateWasmProcessor>(processor)
         {
-            scheduled = Some((scheduled_domain, placed.placed));
+            scheduled = Some(placed.placed);
         }
         let name = ModelName::from(processor);
-        let Some((scheduled_domain, placed)) = scheduled else {
+        let Some(placed) = scheduled else {
             return Ok(WasmProcessorDescription {
                 scheduled: None,
                 units: Vec::new(),
@@ -474,7 +454,7 @@ impl SessionServiceImpl {
         for owner in owners {
             nervix_primitives::task::consume_budget().await;
             let report = if &owner == local {
-                self.own_wasm_report(scheduled_domain, placed)
+                self.own_wasm_report(domain, placed)
                     .change_context_lazy(summarizing)?
             } else {
                 self.remote_wasm_report(domain, processor, &owner).await?
@@ -484,24 +464,21 @@ impl SessionServiceImpl {
         reports.into_description().change_context_lazy(summarizing)
     }
 
-    /// What this node reports of the WASM processor `placed` for its description, by `domain`'s
-    /// schedule.
+    /// What this node reports of `domain`'s WASM processor `placed` for its description.
     fn own_wasm_report(
         &self,
-        domain: &ScheduledDomain,
+        domain: &DomainName,
         placed: PlacedNode<'_>,
     ) -> Result<WasmOwnerReport, WasmStateInspectionError> {
         let runtime = &self.inner.runtime;
         let processor = &placed.node.identifier;
-        let units = WasmUnits::of(domain, placed).described_on(
+        WasmOwnerReport::of(
+            placed,
             self.inner.consensus.local_node_id(),
-            runtime.wasm_checkpoints_by_unit(domain.domain(), processor),
-            runtime.wasm_unit_guests_for(domain.domain(), processor),
-        )?;
-        Ok(WasmOwnerReport {
-            metrics: self.local_metrics(domain.domain(), ModelKind::WasmProcessor, processor),
-            units,
-        })
+            self.local_metrics(domain, ModelKind::WasmProcessor, processor),
+            runtime.wasm_checkpoints_by_unit(domain, processor),
+            runtime.wasm_unit_guests_for(domain, processor),
+        )
     }
 
     /// What `owner` reports of `processor` for its description.
@@ -565,7 +542,7 @@ impl SessionServiceImpl {
         if !placed.executes_on(self.inner.consensus.local_node_id()) {
             return Err(RemoteOperationFailure::rejected(subject));
         }
-        self.own_wasm_report(domain, placed)
+        self.own_wasm_report(&request.domain, placed)
             .map_err(|error| RemoteOperationFailure::failed(subject, error.to_string()))
     }
 
@@ -934,7 +911,11 @@ impl SessionServiceImpl {
             .placement
             .unit(request.unit)
             .ok_or(StateInspectionRejection::StaleContinuation)?;
-        let units = WasmUnits::of(domain_schedule, placed);
+        let epoch = placed
+            .node
+            .partition_parametrizer()
+            .and_then(|parametrizer| domain_schedule.schedule.partition_epochs.get(parametrizer));
+        let inherited = placed.node.has_inherited_partition_state(epoch);
         let processor = ModelName::from(&request.processor);
         let mut checkpoints = Vec::new();
         let mut sources = Vec::new();
@@ -943,8 +924,14 @@ impl SessionServiceImpl {
             .runtime
             .sample_wasm_processor_checkpoints(&request.domain, &processor)
         {
-            let unit = units.unit_of(sample.unit, sample.checkpoint.branch.as_ref());
-            if unit == Some(request.unit) {
+            // An inherited key's lifetimes are the unit's whose placement holds them; otherwise
+            // a branch belongs to the unit the schedule assigns its key to.
+            let belongs = if inherited {
+                sample.unit == request.unit
+            } else {
+                placed.unit_of_branch(sample.checkpoint.branch.as_ref()) == Some(request.unit)
+            };
+            if belongs {
                 checkpoints.push(sample.checkpoint);
                 sources.push(sample.source);
             }
@@ -1087,18 +1074,12 @@ impl SessionServiceImpl {
                 move |_context, request, _items| {
                     let service = description_service.clone();
                     async move {
-                        let mut frames = Vec::new();
-                        match service.requested_wasm_report(request).await {
+                        let frames = match service.requested_wasm_report(request).await {
                             Ok(report) => {
-                                frames.push(WasmProcessorDescriptionFrame::Metrics(report.metrics));
-                                for described in report.units {
-                                    frames.push(WasmProcessorDescriptionFrame::Unit(described));
-                                }
+                                report.into_frames(service.inner.runtime.inspection_executor())
                             }
-                            Err(failure) => {
-                                frames.push(WasmProcessorDescriptionFrame::Refused(failure));
-                            }
-                        }
+                            Err(failure) => vec![WasmProcessorDescriptionFrame::Refused(failure)],
+                        };
                         Ok(DuplexResponses::new(stream::iter(frames).map(Ok)))
                     }
                 },

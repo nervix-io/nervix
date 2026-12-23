@@ -479,24 +479,25 @@ reports the same typed refusal in place of each of them, as in
 lines with its partition, as in `partition 1 rows: 1`, and the materialized relay summary with the
 label of its placement line, as in `partition 1: rows: 1`. `DESCRIBE WASM PROCESSOR` reports the
 default generation, the latest reset, the counts of branches whose copies or saves lag or failed and
-of recoveries, and the published revision, the persisted revision and each replica's. It asks each
-node that executes units of the processor once for all of them, and the node counts, so the
-description holds for any number of branches. A node that is gone fails that command, because its
-metrics are missing too. These summaries read no row, tensor, key or guest value. The materialized
-relay summary uses the owner's stored state when the domain is stopped.
+of recoveries, and the published revision, the persisted revision and each replica's. It asks the
+nodes that execute units of the processor one after another, each once for all of its units, and the
+node counts, so the description holds for any number of branches. A node that is gone fails that
+command, because its metrics are missing too, and the reply carries the complete description alone.
+These summaries read no row, tensor, key or guest value. The materialized relay summary uses the
+owner's stored state when the domain is stopped.
 
 A summary has no time limit, neither per unit nor for the whole command, and never reports
-`deadline`. The serving node asks every unit's owner at the same time and waits for each one for as
-long as it lives: a slow or busy owner costs time, never its counts, and a unit whose owner is gone
-reports `owner_unavailable` at once when the owner is already known to be gone, or once the
-interconnect's liveness or membership ends it. The reply streams typed `DescribeRecord` parts before
-its terminal outcome: first the description that needs no owner, then each unit's summary as soon as
-its owner answers, in the order the answers arrive, and the metrics the owners report. A
-materialized relay whose read had to start over reports a unit again, and its last report stands.
-The terminal outcome carries the complete description, units in unit order, so a reader that takes
-only the final reply sees all of it. A summary changes nothing, so it never admits itself: an
-operator's interrupt, a `CancelRequest`, stops it at once and frees its session, and the command is
-reported as cancelled with no effect. [Client Session
+`deadline`. For every kind but a WASM processor, the serving node asks every unit's owner at the
+same time and waits for each one for as long as it lives: a slow or busy owner costs time, never its
+counts, and a unit whose owner is gone reports `owner_unavailable` at once when the owner is already
+known to be gone, or once the interconnect's liveness or membership ends it. For those kinds the
+reply streams typed `DescribeRecord` parts before its terminal outcome: first the description that
+needs no owner, then each unit's summary as soon as its owner answers, in the order the answers
+arrive, and the metrics the owners report. A materialized relay whose read had to start over reports
+a unit again, and its last report stands. The terminal outcome carries the complete description,
+units in unit order, so a reader that takes only the final reply sees all of it. A summary changes
+nothing, so it never admits itself: an operator's interrupt, a `CancelRequest`, stops it at once and
+frees its session, and the command is reported as cancelled with no effect. [Client Session
 Protocol](./client-session-protocol.md#state-inspection-envelope) owns the records' wire form.
 
 During a repartition, `DESCRIBE PARAMETRIZER` uses the same streaming and cancellation rules.

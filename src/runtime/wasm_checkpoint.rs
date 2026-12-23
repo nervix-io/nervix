@@ -299,12 +299,18 @@ impl WasmCallbackCompletion<'_> {
 /// The guest is not asked to save once this node no longer holds the lifetime or the ownership of
 /// the state. A failure leaves the newest save where it was, and the branch's inspection shows it
 /// until the next save.
+///
+/// The rows of the callback the save follows are on their way already. A quiesced backup's cut
+/// that closed between the two would archive those rows where they arrived beside the guest from
+/// before it emitted them, and the restored guest would emit them again. So the save takes part in
+/// the cut before the guest is asked for it, and a cut that closes meanwhile waits for the guest.
 async fn save_wasm_instance(
     runtime: &Runtime,
     state: &ReplicatedWasmProcessorState,
     live: &mut WasmLiveInstance,
     execution_now: Timestamp,
 ) -> error_stack::Result<(), WasmInstanceError> {
+    let _publication = runtime.backup_publication(&state.placement().domain);
     if let Err(error) = runtime.check_wasm_state_authority(state) {
         state.record_failed_save();
         return Err(live.module.authority_failure(error));
@@ -320,9 +326,6 @@ async fn save_wasm_instance(
             return Err(live.module.guest_failure(error, None));
         }
     };
-    // Only the save itself takes part in a quiesced backup's cut, which waits for every publication
-    // under way: a guest that is slow to save never holds the cut up.
-    let _publication = runtime.backup_publication(&state.placement().domain);
     state.save(bytes);
     Ok(())
 }

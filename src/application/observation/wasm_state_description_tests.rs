@@ -15,9 +15,9 @@
 use std::num::NonZeroU64;
 
 use nervix_models::{
-    CreateSchema, Model, NodeParametrization, ParametrizerName, ParseAsType,
-    ResolvedParametrizerPartitions, SchemaField, WasmCheckpointCounts, WasmCheckpointState,
-    WasmReplicaProgress, WasmStateGeneration,
+    BranchKeyFingerprint, CreateSchema, Model, NodeParametrization, ParametrizerName, ParseAsType,
+    ResolvedParametrizerPartitions, ScheduledDomain, SchemaField, WasmCheckpointCounts,
+    WasmCheckpointState, WasmReplicaProgress, WasmStateGeneration,
 };
 use nonzero_ext::nonzero;
 
@@ -121,13 +121,14 @@ fn report_of(domain: &ScheduledDomain, owner: &ClusterNodeName, branches: u64) -
         let partition = u32::try_from(partition).assured("a partition of two fits 32 bits");
         checkpoints.insert(Unit::partition(partition), held);
     }
-    let units = WasmUnits::of(domain, placed(domain))
-        .described_on(owner, checkpoints, BTreeMap::new())
-        .assured("every scheduled unit of a WASM processor has lifetimes");
-    WasmOwnerReport {
-        metrics: vec![format!("reported by {owner}")],
-        units,
-    }
+    WasmOwnerReport::of(
+        placed(domain),
+        owner,
+        vec![format!("reported by {owner}")],
+        checkpoints,
+        BTreeMap::new(),
+    )
+    .assured("every scheduled unit of a WASM processor has lifetimes")
 }
 
 #[nervix_primitives::test]
@@ -155,13 +156,16 @@ async fn what_an_owner_reports_of_a_unit_is_as_large_for_one_branch_as_for_twent
     assert_eq!(sizes[0], sizes[1]);
 }
 
+/// While a partition count changes, a key's state stays in its former unit until its new one claims
+/// it, and the two units can run on different nodes.
 #[nervix_primitives::test]
-async fn a_branch_counts_in_the_unit_its_key_or_its_producer_places_it_in() {
-    let owner = node_named("owner");
-    for (partitions, expected) in [(PLACED_BY_KEY, [1, 1]), (PLACED_BY_PRODUCER, [2, 0])] {
-        let domain = domain_of(processor_on(partitions, [&owner, &owner]));
-        // The first unit holds both branches: one whose fingerprint gives it to that unit, and one
-        // whose fingerprint gives it to the second.
+async fn a_branch_counts_in_the_unit_that_holds_its_state() {
+    let first = node_named("first");
+    let second = node_named("second");
+    for partitions in [PLACED_BY_KEY, PLACED_BY_PRODUCER] {
+        let domain = domain_of(processor_on(partitions, [&first, &second]));
+        // The fingerprint of the second branch gives its key to the second unit, which has not
+        // claimed it.
         let held = BTreeMap::from([(Unit::partition(0), vec![first_save(0), first_save(1)])]);
         let guests = BTreeMap::from([(
             Unit::partition(0),
@@ -170,21 +174,23 @@ async fn a_branch_counts_in_the_unit_its_key_or_its_producer_places_it_in() {
                 bytes: 131_072,
             },
         )]);
-        let units = WasmUnits::of(&domain, placed(&domain))
-            .described_on(&owner, held, guests)
+        let holding = WasmOwnerReport::of(placed(&domain), &first, Vec::new(), held, guests)
             .assured("every scheduled unit of a WASM processor has lifetimes");
-        let mut counted = Vec::new();
-        let mut holding = Vec::new();
-        for described in units {
-            counted.push(described.state.checkpoints.awaiting_replicas);
-            holding.push(described.guests.guests);
+        let waiting = report_of(&domain, &second, 0);
+        let mut reports = WasmReports::of(placed(&domain));
+        reports.add(&first, holding);
+        reports.add(&second, waiting);
+        let description = reports
+            .into_description()
+            .assured("every scheduled unit of a WASM processor has lifetimes");
+        let mut branches = Vec::new();
+        let mut guests = Vec::new();
+        for described in &description.units {
+            branches.push(described.state.checkpoints.total);
+            guests.push(described.guests.guests);
         }
-        assert_eq!(counted, expected, "{partitions:?}");
-        assert_eq!(
-            holding,
-            [2, 0],
-            "guests count in the unit that runs them for {partitions:?}"
-        );
+        assert_eq!(branches, [2, 0], "{partitions:?}");
+        assert_eq!(guests, [2, 0], "{partitions:?}");
     }
 }
 
@@ -232,17 +238,19 @@ async fn the_asking_node_takes_each_unit_from_the_owner_its_schedule_names() {
 }
 
 #[nervix_primitives::test]
-async fn a_unit_nobody_reported_has_its_scheduled_lifetimes_and_counts_nothing() {
+async fn a_unit_its_owner_left_out_has_its_scheduled_lifetimes_and_counts_nothing() {
     let first = node_named("first");
     let second = node_named("second");
-    let mut node = processor_on(PLACED_BY_KEY, [&first, &second]);
-    node.placement
+    // The second unit has moved to the owner of the first one, which still answers from the
+    // schedule before the move.
+    let before = domain_of(processor_on(PLACED_BY_KEY, [&first, &second]));
+    let mut moved = processor_on(PLACED_BY_KEY, [&first, &first]);
+    moved
+        .placement
         .begin_wasm_unit_state_generation(Unit::partition(1));
-    let domain = domain_of(node);
-    let mut reports = WasmReports::of(placed(&domain));
-    reports.add(&first, report_of(&domain, &first, 4));
-    // The second owner has not applied the schedule that gives it the unit.
-    reports.add(&second, WasmOwnerReport::default());
+    let after = domain_of(moved);
+    let mut reports = WasmReports::of(placed(&after));
+    reports.add(&first, report_of(&before, &first, 4));
     let description = reports
         .into_description()
         .assured("every scheduled unit of a WASM processor has lifetimes");

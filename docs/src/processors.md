@@ -1285,9 +1285,9 @@ Every unit reports its owner and replicas, its default generation, its latest re
 request reference, scope, phase, reason, generation and readiness, complete counts of its selected
 entries, of the branches whose copies trail or whose latest save failed, and of recovery outcomes,
 and the newest published, persisted and replicated revisions among the selected branches. Each
-selected branch that has run in its current lifetime or has a recorded recovery has one entry, in
-branch order, named by a fixed-size opaque fingerprint rather than a branch value: its generation,
-its published revision, which is its newest save in the owner's memory, its persisted revision, the
+selected branch that runs in its unit or has a recorded recovery has one entry, in branch order,
+named by a fixed-size opaque fingerprint rather than a branch value: its generation, its published
+revision, which is its newest save in the owner's memory, its persisted revision, the
 replicated revision of each assigned replica and whether its latest save failed, and its recovery's
 refused generation, rejection, request and outcome. A revision that does not exist yet, such as that
 of a replica that has not reported to the current owner, is shown as absent. `LIMIT` bounds the

@@ -331,7 +331,10 @@ generation before they change what they have published. When a quiesced capture 
 it closes that generation and waits for every publisher registered before the close to leave; a
 publisher that arrives afterwards waits for the next generation. Every publication that registered
 before the cut therefore completes into the database view the cut opens, and none that registered
-after it can change that view. A live capture does not close the generation. [Data-Plane
+after it can change that view. A guest's save registers before the guest is asked for it, because
+the rows of the callback it follows are already on their way: a cut that closes while the guest
+saves waits for it, and archives the guest from after those rows. A live capture does not close the
+generation. [Data-Plane
 Concurrency](./data-plane-concurrency.md) defines the fence's orderings; its Loom models are listed
 under [Qualification Evidence](#qualification-evidence).
 

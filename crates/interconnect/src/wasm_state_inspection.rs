@@ -176,10 +176,51 @@ pub struct DescribeWasmProcessorUnits {
 /// that every unit the answering node executes was reported. A refusal is its stream's only answer.
 #[derive(Debug, Clone, PartialEq, Eq, Archive, Serialize, Deserialize)]
 pub enum WasmProcessorDescriptionFrame {
-    /// The lines of the metrics the answering node keeps of the processor.
+    /// Lines of the metrics the answering node keeps of the processor, which continue the lines of
+    /// the frame before.
     Metrics(Vec<String>),
     Unit(WasmUnitDescription),
     Refused(RemoteOperationFailure),
+}
+
+impl WasmProcessorDescriptionFrame {
+    /// The frames that carry `lines` in their order. A processor has metric lines for each of its
+    /// units, so half of the class's payload limit bounds the lines of one frame and the rest go
+    /// into further ones. The other half leaves room for the archive and the stream around the
+    /// lines, and a line that needs more than a frame's share has a frame to itself.
+    pub fn metrics(lines: Vec<String>, executor: &Executor) -> Vec<Self> {
+        let share = DescribeWasmProcessorUnits::CLASS.payload_limit(executor) / 2;
+        let mut frames = Vec::new();
+        let mut carried = Vec::new();
+        let mut carried_bytes = 0;
+        for line in lines {
+            let line_bytes = Self::archived_line_bytes(&line);
+            let with_line = line_bytes
+                .checked_add(carried_bytes)
+                .assured("the metric lines one node holds in memory fit u64");
+            if with_line > share && !carried.is_empty() {
+                frames.push(Self::Metrics(std::mem::take(&mut carried)));
+                carried_bytes = line_bytes;
+            } else {
+                carried_bytes = with_line;
+            }
+            carried.push(line);
+        }
+        if !carried.is_empty() {
+            frames.push(Self::Metrics(carried));
+        }
+        frames
+    }
+
+    /// The archived bytes `line` takes among the lines of a frame at most: its text and the
+    /// reference to it.
+    fn archived_line_bytes(line: &str) -> u64 {
+        let archived = line
+            .len()
+            .checked_add(std::mem::size_of::<rkyv::string::ArchivedString>())
+            .assured("a line in memory leaves room for its reference in the address space");
+        u64::try_from(archived).assured("a line in memory is no longer than u64 holds")
+    }
 }
 
 impl InterconnectDuplexRequest for DescribeWasmProcessorUnits {
@@ -882,6 +923,46 @@ mod tests {
             }),
             description: None,
         }
+    }
+
+    /// A processor has metric lines for each of its units, so together they can outgrow a frame.
+    #[nervix_primitives::test]
+    async fn metric_lines_of_any_number_of_units_cross_in_their_order() {
+        let executor = Executor::default();
+        let class = DescribeWasmProcessorUnits::CLASS;
+        let limit = class.payload_limit(&executor);
+        let share = usize::try_from(limit / 2).assured("half of a payload limit fits usize");
+        assert!(WasmProcessorDescriptionFrame::metrics(Vec::new(), &executor).is_empty());
+
+        let mut lines = vec!["metrics:".to_string(), "x".repeat(share)];
+        for unit in 0..5_000 {
+            lines.push(format!(
+                "messages_total partition={unit} {}",
+                "y".repeat(400)
+            ));
+        }
+        let frames = WasmProcessorDescriptionFrame::metrics(lines.clone(), &executor);
+        assert!(
+            frames.len() > 3,
+            "the lines fill several frames after the one line that has a frame to itself"
+        );
+        let mut crossed = Vec::new();
+        for frame in frames {
+            let (encoded, charge) = frame
+                .encode_rkyv(executor.clone(), class, limit)
+                .await
+                .expect("every frame of metric lines fits its class's payload limit");
+            drop(charge);
+            let (decoded, _charge) =
+                WasmProcessorDescriptionFrame::decode_rkyv(executor.clone(), class, encoded)
+                    .await
+                    .expect("a frame of metric lines decodes");
+            let WasmProcessorDescriptionFrame::Metrics(carried) = decoded else {
+                panic!("a frame of metric lines carries nothing else");
+            };
+            crossed.extend(carried);
+        }
+        assert_eq!(crossed, lines);
     }
 
     #[test]

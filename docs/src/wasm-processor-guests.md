@@ -849,12 +849,12 @@ materialized branches cannot establish that every selected branch started. Rejec
 entries retain the refused generation, the original guest rejection class, the request and the
 attempt's outcome, including a failed fresh initialization.
 
-For each selected branch that has run in its current lifetime, the state read gives its generation,
-its published and persisted revision, the replicated revision of each assigned replica, and whether
-its latest save failed. The published revision is the newest save in the owner's memory, and is
-absent while the branch has saved nothing. The persisted revision is the newest save on the owner's
-disk. A replicated revision is the newest save that replica reported holding, and is absent until it
-has reported one to this owner. Copies that trail the published revision hold nothing up. A failed
+For each selected branch that runs in its unit, the state read gives its generation, its published
+and persisted revision, the replicated revision of each assigned replica, and whether its latest
+save failed. The published revision is the newest save in the owner's memory, and is absent while
+the branch has saved nothing. The persisted revision is the newest save on the owner's disk. A
+replicated revision is the newest save that replica reported holding, and is absent until it has
+reported one to this owner. Copies that trail the published revision hold nothing up. A failed
 latest save leaves the published revision at the save before it until the guest saves again. Branch
 identities are fixed-size opaque fingerprints; guest bytes and branch field values never enter the
 inspection. Counts cover every selected branch, and the branch entries are paged with `LIMIT` and

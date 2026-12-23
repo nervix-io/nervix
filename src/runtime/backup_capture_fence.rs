@@ -101,6 +101,12 @@ impl BackupCaptureFence {
             fence: fence.clone(),
         }
     }
+
+    /// The publications a cut that closed now would wait for.
+    #[cfg(test)]
+    pub(super) fn publications(&self) -> u64 {
+        self.state.load(Ordering::Acquire) & ACTIVE
+    }
 }
 
 impl Drop for BackupPublication {

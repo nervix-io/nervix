@@ -1,7 +1,7 @@
 //! Which save of each guest a backup cut archives, and when it reads it.
 
 use super::*;
-use crate::runtime::string_branch_key;
+use crate::runtime::{string_branch_key, test_fixtures::CountingGuest};
 
 /// One guest's save as the archive takes it from a cut.
 struct ArchivedSave {
@@ -174,6 +174,83 @@ async fn a_cut_takes_each_guests_newest_save_from_memory_or_the_store() {
         assert_eq!(save.payload, expected.payload);
         assert_eq!(save.revision, expected.revision);
     }
+    runtime.shutdown().await;
+}
+
+/// The rows of a callback are on their way before its guest saves what the callback changed. A
+/// quiesced cut that closes in between waits for the guest and archives its new save: beside the
+/// rows, the save from before the callback would have the restored guest emit them again.
+#[nervix_primitives::test]
+async fn a_quiesced_cut_waits_for_a_guest_that_is_saving() {
+    let dir = tempfile::tempdir().assured("state directory opens");
+    let runtime = persisted_runtime(dir.path());
+    let domain = DomainName::parse("orders").assured("domain is valid");
+    let processor = ModelName::parse("accumulator").assured("processor is valid");
+    let entities = [NodeRef::new(ModelKind::WasmProcessor, processor.clone())];
+    schedule_onto_this_node(&runtime, &domain, entities.clone()).await;
+    let scheduled = primaries(entities);
+    let lifecycle = lifecycle_of(&domain, ModelKind::WasmProcessor, &processor);
+    store_of(&runtime)
+        .publish_sealed_snapshot(
+            &lifecycle,
+            9,
+            &encode_branch_lru_snapshot(&[branch("saving", 1)]).assured("lifecycle encodes"),
+        )
+        .assured("lifecycle persists");
+    let state = runtime
+        .replicated_wasm_processor_state(guest_of(&lifecycle, "saving"))
+        .assured("a new guest state starts empty");
+    state.save(b"before the callback".to_vec());
+    // The guest takes one more page of memory in each save. It waits in there, with its callback
+    // over, for as long as the class that holds guests is full.
+    let executor = runtime.executor();
+    let guest = CountingGuest::compile(
+        executor,
+        "i32.const 0",
+        "i32.const 1 memory.grow drop i32.const 1024 i32.const 7 i32.store8 i32.const 1",
+    )
+    .await;
+    let waits = nervix_execution::CapacityWaits::new();
+    let mut live = guest.instance(&executor.reporting_waits_to(&waits)).await;
+    let free = executor.memory(MemoryClass::StateRead).available_bytes();
+    let full = executor
+        .try_reserve(MemoryClass::StateRead, free)
+        .assured("nothing else takes the room the guest left");
+    let mut saving = std::pin::pin!(crate::runtime::save_wasm_guest_for_handoff(
+        &runtime,
+        &processor,
+        &state,
+        &mut live,
+        Timestamp::from_unix_nanos(0),
+    ));
+    nervix_primitives::select! {
+        biased;
+        _ = &mut saving => panic!("a guest without room to grow must wait"),
+        () = waits.began() => {}
+    }
+    assert_eq!(
+        runtime.backup_capture_fence(&domain).publications(),
+        1,
+        "a cut that closes now waits for the guest"
+    );
+
+    let closing = nervix_primitives::task::spawn({
+        let runtime = runtime.clone();
+        let domain = domain.clone();
+        async move { capture(&runtime, &domain, scheduled).await }
+    });
+    drop(full);
+    let (saved, captured) = futures_util::future::join(saving, closing).await;
+    saved.assured("the guest saves once it has room");
+    let mut captured = captured
+        .assured("the cut's task runs to its end")
+        .assured("the cut takes the guest's save");
+    let save = archived_save(&runtime, &mut captured, "saving").await;
+    assert_eq!(
+        save.revision, 2,
+        "the archive holds the save the cut waited for"
+    );
+    assert_eq!(save.payload, [7]);
     runtime.shutdown().await;
 }
 

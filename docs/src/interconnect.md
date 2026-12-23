@@ -4170,18 +4170,21 @@ lines of the metrics it keeps of the processor, then one record for each unit it
 order. A unit's record carries its default lifetime and its latest reset, its counts over all of
 its branches and recoveries, the newest revision any of its branches has published, written to disk
 and copied to each replica, and what its live guests hold. A replica that has reported nothing to
-the owner has no revision. A branch counts in the unit the schedule gives its key to. While an
-external producer places the processor's keys, or placed them before a transition of its partitions
-that has not retired, it counts in the unit that holds its state.
+the owner has no revision. A branch counts in the unit that holds its state. While a partition count
+changes, that is the key's former unit until its new unit has claimed it, and both units from there
+until the former one has forgotten it.
 
 The owner counts, so a unit's record is as large for one branch as for all of them, and each unit's
-record is a frame of its own. A processor with any number of branches and units has a description.
+record is a frame of its own. The metric lines grow with the units, so they take as many records as
+they need: each holds at most half of the class's payload limit, or a single line that is longer. A
+processor with any number of branches and units has a description.
 
-A node refuses a processor that its schedule does not have, or that it does not execute, with the
-typed refusal of every remote control operation, as the only record of its stream. The asking node
-takes a unit from the owner its own schedule names, because a unit's former owner can still report
-it while the unit moves. A unit nobody reported, as one whose new owner has not applied the schedule
-yet, keeps its scheduled lifetimes and counts nothing. An owner that is gone, or whose stream breaks
+A node refuses a processor that its schedule does not have, or of which it executes no unit, with
+the typed refusal of every remote control operation, as the only record of its stream, and the
+command fails. The asking node takes a unit from the owner its own schedule names, because a unit's
+former owner can still report it while the unit moves. A node that executes other units of the
+processor, and has not applied the schedule that gives it one more, leaves that unit out. The unit
+then keeps its scheduled lifetimes and counts nothing. An owner that is gone, or whose stream breaks
 off, fails the command, as an owner of any other kind's metrics does. The operation has no deadline
 of its own, so a busy owner costs time. It makes no save, has none offered or written, and takes no
 ownership.

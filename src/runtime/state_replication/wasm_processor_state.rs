@@ -433,79 +433,17 @@ impl Runtime {
 mod tests {
     use nervix_execution::{CapacityWaits, Executor, MemoryClass};
     use nervix_primitives::sync::atomic::{AtomicU64, Ordering};
-    use nervix_wasm::{WasmProcessorSchema, WasmRuntime, WasmRuntimeConfig};
-    use nonzero_ext::nonzero;
 
     use super::*;
+    use crate::runtime::test_fixtures::CountingGuest;
 
-    /// A guest whose `nervix_load_state` runs `load`, and whose every other export succeeds without
-    /// emitting anything.
-    fn guest(load: &str) -> String {
-        format!(
-            r#"
-            (module
-                (memory (export "memory") 1)
-                (func (export "nervix_buffer_ptr") (result i32) i32.const 1024)
-                (func (export "nervix_alloc") (param i32) (result i32) i32.const 1024)
-                (func (export "nervix_init") (param i32 i32) (result i32) i32.const 0)
-                (func (export "nervix_current_domain_time_nanos") (result i64) i64.const 0)
-                (func (export "nervix_process_batch") (param i32 i32) (result i32) i32.const 0)
-                (func (export "nervix_on_timeout") (param i64) (result i32) i32.const 0)
-                (func (export "nervix_flush") (result i32) i32.const 0)
-                (func (export "nervix_read_emit") (result i32) i32.const 0)
-                (func (export "nervix_dump_state") (result i32) i32.const 0)
-                (func (export "nervix_load_state") (param i32 i32) (result i32) {load})
-                (func (export "nervix_reset_state") (result i32) i32.const 0)
-                (func (export "nervix_describe_state") (result i32) i32.const 0)
-                (func (export "nervix_global_error_ptr") (result i32) i32.const 2048)
-                (func (export "nervix_global_error_len") (result i32) i32.const 0)
-                (func (export "nervix_clear_global_error") (result i32) i32.const 0)
-            )
-            "#
-        )
-    }
-
-    async fn compiled(executor: &Executor, wat: String) -> WasmCompiledBranchProcessor {
-        let runtime = WasmRuntime::new(WasmRuntimeConfig::default())
-            .assured("the default WASM runtime configures");
-        let compiled = runtime
-            .compile_processor(executor, wat)
-            .await
-            .assured("the fixture module compiles");
-        WasmCompiledBranchProcessor {
-            compiled: Arc::new(compiled),
-        }
-    }
-
-    /// The proof of one unparametrized branch of `compiled`.
-    fn proof(compiled: &WasmCompiledBranchProcessor) -> WasmRestoreProof<'_> {
+    /// The proof of one unparametrized branch of `guest`.
+    fn proof(guest: &CountingGuest) -> WasmRestoreProof<'_> {
         WasmRestoreProof {
-            compiled,
-            module: WasmBranchModule {
-                processor: ModelName::parse("counting_guest").assured("a literal name"),
-                branch: None,
-                resource: ResourceId::new(
-                    DomainName::parse("events").assured("a literal domain"),
-                    ResourceName::parse("counting_guest").assured("a literal name"),
-                    1,
-                ),
-                file: "guest.wasm".to_string(),
-            },
-            limits: nervix_models::WasmProcessorLimits {
-                max_fuel: nonzero!(1_000_000u64),
-                max_memory_bytes: nonzero!(16_777_216u64),
-                max_table_elements: 0,
-            },
-            init: WasmBranchInit {
-                domain_name: "events".to_string(),
-                domain_type: "runtime".to_string(),
-                branch_key: None,
-                input_schema: WasmProcessorSchema {
-                    name: "counts".to_string(),
-                    fields: Vec::new(),
-                },
-                output_schemas: Vec::new(),
-            },
+            compiled: &guest.compiled,
+            module: guest.module.clone(),
+            limits: guest.limits,
+            init: guest.init.clone(),
             execution_now: Timestamp::from_unix_nanos(0),
         }
     }
@@ -543,7 +481,7 @@ mod tests {
         let executor = Executor::default();
         let waits = CapacityWaits::new();
         let reporting = executor.reporting_waits_to(&waits);
-        let compiled = compiled(&executor, guest("i32.const 0")).await;
+        let guest = CountingGuest::compile(&executor, "i32.const 0", "i32.const 0").await;
         let copy = saved_copy();
         let length = u64::try_from(copy.payload.len()).assured("a fixture copy's length fits u64");
         let capacity = executor.memory(MemoryClass::StateRead).capacity_bytes;
@@ -552,7 +490,7 @@ mod tests {
             .assured("an idle class holds its whole capacity");
         let reads = AtomicU64::new(0);
 
-        let mut proved = std::pin::pin!(proof(&compiled).run(&reporting, length, || {
+        let mut proved = std::pin::pin!(proof(&guest).run(&reporting, length, || {
             read_copy(&reporting, &copy, &reads)
         }));
         nervix_primitives::select! {
@@ -584,12 +522,13 @@ mod tests {
     #[nervix_primitives::test]
     async fn a_restore_proof_whose_guest_outgrows_its_share_runs_again_within_a_larger_one() {
         let executor = Executor::default();
-        let compiled = compiled(&executor, guest("i32.const 4 memory.grow drop i32.const 0")).await;
+        let growing_load = "i32.const 4 memory.grow drop i32.const 0";
+        let guest = CountingGuest::compile(&executor, growing_load, "i32.const 0").await;
         let copy = saved_copy();
         let length = u64::try_from(copy.payload.len()).assured("a fixture copy's length fits u64");
         let reads = AtomicU64::new(0);
 
-        proof(&compiled)
+        proof(&guest)
             .run(&executor, length, || read_copy(&executor, &copy, &reads))
             .await
             .expect("the saved state restores within the larger share");
