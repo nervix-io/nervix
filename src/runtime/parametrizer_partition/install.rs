@@ -157,7 +157,10 @@ impl Runtime {
                 }
             }
         }
-        self.persist_partition_registry(owner)?;
+        // The nodes that follow this owner need its decisions even when a later owner's registry
+        // stays stored.
+        let (RegistrySave::Stored | RegistrySave::Superseded) =
+            self.persist_partition_registry(owner)?;
         if let Some(service) = service {
             service.publish(&publication);
         }
@@ -257,7 +260,7 @@ impl Runtime {
         retained: Option<(Vec<BranchSnapshotEntry<BranchKey>>, u64)>,
     ) -> error_stack::Result<ParametrizerPartition, BranchOwnershipError> {
         let placement = self
-            .state_placement_for_unit(
+            .run_state_placement_for_unit(
                 &subject.domain,
                 RuntimeStateKind::BranchLru,
                 ModelKind::Parametrizer,
@@ -272,6 +275,7 @@ impl Runtime {
             ttl,
             peers.to_vec(),
             BranchRegistry::new(),
+            placement.checkpoint_lineage.clone(),
         );
         let restored = self
             .restorable_branch_lru_snapshot(&placement)

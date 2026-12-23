@@ -675,7 +675,7 @@ impl PlannedMove {
             .expect("the owner copies its registry for the move");
         let placement = self
             .runtime
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 &domain("default"),
                 RuntimeStateKind::BranchLru,
                 ModelKind::Parametrizer,

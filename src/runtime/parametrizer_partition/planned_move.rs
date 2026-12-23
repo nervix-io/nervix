@@ -288,7 +288,7 @@ impl Runtime {
         if !service.freeze.mark_copied(coordination) {
             return Err(Report::new(BranchOwnershipError::MoveEnded));
         }
-        self.checkpoint_partition_registry(&key, &owner)
+        owner.registry_checkpoint()
     }
 
     /// Says how an asker stands to the move that kept the owner of a partition from deciding, or

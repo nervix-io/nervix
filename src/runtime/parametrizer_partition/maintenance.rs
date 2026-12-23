@@ -22,7 +22,7 @@ impl Runtime {
                       followers see it"
         )
     )]
-    async fn publish_partition_removals(
+    pub(super) async fn publish_partition_removals(
         &self,
         service: &Arc<ParametrizerPartitionService>,
         owner: &mut ParametrizerPartition,
@@ -84,10 +84,11 @@ impl Runtime {
             service.claims.lock().await,
         );
         let table = match self.partition_owner_readiness(service).await {
-            // The old holder keeps a moved key until the new owner's complete table is visible to
-            // every running follower. No key is taken over beside this turn, so what is visible now
-            // stays so for the whole pass, and no move copies the owner before the pass ends.
-            OwnerReadiness::Decides(owner) if service.table_is_current(&owner, self) => {
+            // The old holder keeps a moved key until the new owner has stored it and its complete
+            // table is visible to every running follower. No key is taken over beside this turn, so
+            // what is visible now stays so for the whole pass, and no move copies the owner before
+            // the pass ends.
+            OwnerReadiness::Decides(owner) if service.claim_steps_are_settled(&owner, self) => {
                 owner.table.clone()
             }
             OwnerReadiness::Decides(_) | OwnerReadiness::Rests | OwnerReadiness::NotOwner => return,

@@ -112,6 +112,7 @@ impl MovingPartition {
             std::time::Duration::from_secs(60),
             Vec::new(),
             registry,
+            nervix_models::CheckpointLineage::new(1).into(),
         )
     }
 
