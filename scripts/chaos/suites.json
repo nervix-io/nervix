@@ -919,6 +919,13 @@
           "run": ["crowded-relays"]
         },
         {
+          "id": "crowded-sender",
+          "shard": 11,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Node Memory 37; budget estimated before the first CI measurement",
+          "run": ["crowded-sender"]
+        },
+        {
           "id": "inferencer-errors",
           "shard": 18,
           "budget_minutes": 8,
