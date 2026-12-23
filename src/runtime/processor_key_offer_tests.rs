@@ -418,6 +418,7 @@ async fn a_unit_of_a_paused_domain_takes_no_offered_key() {
     let beta = tenant("beta");
     // Without an installed execution the unit binds the clock its domain's status reaches.
     let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    drop(unit.runtime.inner.executions.remove(&unit.domain));
     let input = RelayBroadcast::with_capacity(nonzero_ext::nonzero!(4usize));
     let processor = unit.start(&input).await;
     let set_status = |status| {
