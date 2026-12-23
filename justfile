@@ -6129,6 +6129,11 @@ test-chaos-returning-branch:
 test-chaos-moved-branch:
     exec bash scripts/chaos/tests/moved-branch-self-test.sh
 
+# Run the held-rows option checks, its burst generator and its strict verdict over the output of both
+# sources without the other external harness checks.
+test-chaos-held-rows:
+    exec bash scripts/chaos/tests/held-rows-self-test.sh
+
 # Run the relocated-chain option checks, its burst generator, its expected results, the readings it
 # names as lost and its strict verdict without the other external harness checks.
 test-chaos-relocated-chain:
@@ -6149,6 +6154,16 @@ test-chaos-database-failure:
 # external harness checks.
 test-chaos-observed-handoff:
     exec bash scripts/chaos/tests/observed-handoff-self-test.sh
+
+# Run the traded-keys option checks, its record generator, its expected pairs, the end of a change it
+# reads and its strict verdict without the other external harness checks.
+test-chaos-traded-keys:
+    exec bash scripts/chaos/tests/traded-keys-self-test.sh
+
+# Run the new-keys option checks, the keys its late customers bring, how it reads what a drain moved,
+# the steps it records and its strict verdict without the other external harness checks.
+test-chaos-new-keys:
+    exec bash scripts/chaos/tests/new-keys-self-test.sh
 
 # Run the paused-endpoint option checks, its record generator, its client's posts mode and its verdict
 # without the other external harness checks.

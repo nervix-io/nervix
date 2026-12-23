@@ -697,6 +697,10 @@ carries both the schema fingerprint and an `InferencerModelFingerprint`; checkpo
 catalog pages, fetches and acknowledgements retain that exact identity. The native frame records
 the revision, branch incarnation, tensor shapes and float bits. The interconnect moves the opaque
 bounded frame through the existing snapshot bulk quota; the inferencer codec validates its shape.
+The rows a reorderer branch holds use branch-local runtime-state kind tag `9`. Their placement
+carries the fingerprint of the reorderer's input schema and order key, so a reorderer that orders by
+another key never opens them, and their bulk snapshot codec validates the `NVXREO64` frame signature
+before it reads the route table, the rows and their order.
 A deduplicator checkpoint records the incarnation of the branch its keys belong to, which the
 deduplicator codec reads, so nodes that exchange one also agree on that shape.
 Checkpoint descriptions, branch catalogs and announcements, fetch requests, replication
@@ -886,7 +890,7 @@ every kind of command that others wait for:
 | What a partition's owner tells its followers | 32 | The pages of the owner's complete table |
 | Branch-table pages | 1 | Nothing |
 
-Apart from the three commands named below, a command waits only for commands further down this table,
+Apart from the two commands named below, a command waits only for commands further down this table,
 never for one of its own kind or above it. Their waits therefore cannot form a circle, however many
 placements are in motion. The order is what rules a circle out, not the number of slots. If
 placements shared their slots with what an owner tells its followers, two nodes that place many
@@ -894,15 +898,11 @@ branches at once could stop each other for good: every slot in both directions w
 that waits for an owner, and every owner would wait for a slot to tell its followers. A new command
 that sends another command before it answers joins this table above everything it waits for.
 
-Three commands wait for more than that:
+Two commands wait for more than that:
 
 - A stopping node asks its leader to drain it. The answer comes once the drain has ended, and the
   drain can use every kind of command above. The node sends one such request at a time, so it holds
   one shared slot and leaves the others to the drain.
-- A claim of one partition's owner on another partition waits for that partition's owner, which may
-  itself be waiting for a claim. This happens only when a new partition count makes partitions trade
-  keys, as from 3 partitions to 8. Their owners can then wait for each other, whatever slots are free.
-  [Branch Ownership 14](https://app.clickup.com/t/1k5v1m793x5) closes this gap.
 - A claim on a processor's state waits until the branch's last output has room in the next relay. The
   processor that reads this relay takes no input while it waits for claims of its own, so the claims
   of two processors in a row can wait for each other's slots. [Partition moves: Let two processors in
@@ -2671,7 +2671,7 @@ Unicode paths, and capture, drain and inventory success and refusal answers. The
 remains an opaque byte stream. `backup-capture-wire-malformed` separately
 checks typed refusal or complete stable re-encoding of damaged and arbitrary message bytes, and
 release of management and bulk reservations. `restore-installation-wire` covers every installation
-action and response, with all eight runtime state kinds parametrized and unparametrized. The server's
+action and response, with all ten runtime state kinds parametrized and unparametrized. The server's
 `backup-section-mapping` property checks the total, injective content mapping and distinct validated
 archive paths. These properties supply wire and mapping evidence; the transport simulations and
 public scenarios retain the authentication, fencing and recovery evidence described above. See

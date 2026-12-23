@@ -595,6 +595,13 @@
           "run": ["restore-volume"]
         },
         {
+          "id": "traded-keys",
+          "shard": 10,
+          "budget_minutes": 12,
+          "note": "a chaos reproduction of Branch Ownership 14; budget estimated before the first CI measurement",
+          "run": ["traded-keys", "--nodes", "3"]
+        },
+        {
           "id": "database-failure-node-volume",
           "shard": 5,
           "budget_minutes": 20,
@@ -904,11 +911,25 @@
           "run": ["moved-branch", "--nodes", "3"]
         },
         {
+          "id": "held-rows",
+          "shard": 15,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of State Replication 03",
+          "run": ["held-rows", "--nodes", "3"]
+        },
+        {
           "id": "repartition-holder-loss",
           "shard": 18,
           "budget_minutes": 24,
           "note": "the holding units lose their state without a replica; budget estimated before the first CI measurement",
           "run": ["repartition", "--fault", "holder-crash", "--state-replicas", "0"]
+        },
+        {
+          "id": "new-keys",
+          "shard": 18,
+          "budget_minutes": 12,
+          "note": "a chaos reproduction of Branch Ownership 14; budget estimated before the first CI measurement",
+          "run": ["new-keys", "--nodes", "3"]
         },
         {
           "id": "database-failure-consensus-volume",

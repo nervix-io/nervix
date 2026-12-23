@@ -3,14 +3,20 @@
 //! Layer: test harness.
 //! - **Owns.** Coverage of what a copy and a read of one share take, of how many reads go on at the
 //!   same time, of how often a copy and a unit taken over wait for stable storage, of what they leave
-//!   in the store, and of units that have nothing to copy.
-//! - **Depends on.** The running reader of the suspended ingestor tests, and its state store.
+//!   in the store, of units that have nothing to copy, and of the rows a reorderer branch saved.
+//! - **Depends on.** The running reader of the suspended ingestor tests, the reorderer branch of the
+//!   held-rows handoff tests, and their state stores.
 //! - **Must not know.** The leader that asks for a copy, or the interconnect.
 
 use nervix_execution::Cancellation;
 use nervix_models::Unit;
 
-use super::{super::suspended_ingestor_tests::SuspendedReaderDomain, *};
+use super::{
+    super::{
+        held_rows_handoff_tests::KeepingNode, suspended_ingestor_tests::SuspendedReaderDomain,
+    },
+    *,
+};
 
 /// What each checkpoint holds besides the branch lifecycle: more than three chunks.
 const SAVED_BYTES: usize = 200_000;
@@ -128,7 +134,7 @@ impl SavedUnit {
             let copy = self
                 .fixture
                 .runtime
-                .read_stored_copy(placement)
+                .read_selected_copy(placement)
                 .await
                 .assured("the test store reads what it saved")
                 .assured("the checkpoint is saved");
@@ -362,4 +368,78 @@ async fn a_unit_this_node_does_not_keep_has_nothing_to_copy() {
             .is_empty(),
         "nothing was written"
     );
+}
+
+/// Has the store of `node` hold `SAVED_BYTES` for its branch. Nothing here decodes them.
+fn save_rows(node: &KeepingNode) {
+    let store = node.runtime.inner.state_store.as_ref();
+    store
+        .assured("the node was opened with a store")
+        .persist_latest_snapshot(&node.placement, 5, &vec![7; SAVED_BYTES])
+        .assured("the test store takes the checkpoint");
+    // Saving may have released and replaced chunks of its own.
+    node.runtime.take_restore_staging_work();
+}
+
+/// Copies what `node` saved of its branch, as a rehearsal copies it for the node that takes over.
+async fn copy_branch(node: &KeepingNode) {
+    let store = node.runtime.inner.state_store.as_ref();
+    let placements = HashSet::from_iter([node.placement.clone()]);
+    node.runtime
+        .copy_checkpoints(
+            store.assured("the node was opened with a store"),
+            &placements,
+            RehearsedShare::Whole,
+        )
+        .await
+        .assured("the test store takes the copy");
+}
+
+/// A reorderer branch gives its rows back to their sources before it is handed over, and hands over
+/// that it holds none, whether or not it ever saved any. A rehearsal that copied the saved rows
+/// would find a handoff long that is short. This test leaves enough memory free for an empty copy
+/// and too little for a chunk of the rows. The paused clock reaches the limit as soon as nothing can
+/// go on.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_copy_leaves_the_rows_of_a_running_reorderer_branch_alone() {
+    let never_saved = KeepingNode::running();
+    let saved = KeepingNode::running();
+    save_rows(&saved);
+
+    for node in [never_saved, saved] {
+        let before = synchronizations(&node.runtime);
+        let copy = async {
+            let executor = &node.runtime.inner.executor;
+            let all = executor.snapshot().bulk_memory.capacity_bytes;
+            let _most = executor
+                .reserve(MemoryClass::Bulk, all - 10_000)
+                .await
+                .assured("the class can hold nearly all of itself");
+            copy_branch(&node).await;
+        };
+
+        nervix_primitives::time::timeout(Duration::from_secs(60), copy)
+            .await
+            .assured("the copy waits for more memory than an empty one takes");
+
+        assert_eq!(synchronizations(&node.runtime) - before, 1);
+    }
+}
+
+/// A handoff carries what was saved of a reorderer branch that this node never built. So a copy of
+/// it is the chunks the store has already, and removing what the copy let go removes nothing.
+#[nervix_primitives::test]
+async fn a_copy_takes_the_rows_of_a_reorderer_branch_this_node_does_not_run() {
+    let node = KeepingNode::new();
+    save_rows(&node);
+
+    copy_branch(&node).await;
+
+    let released = node.runtime.take_restore_staging_work().released;
+    assert_eq!(released.len(), 1);
+    let removed = node
+        .runtime
+        .reclaim_released_copies(&released, &Cancellation::cooperative())
+        .assured("the test store removes what nothing selects");
+    assert_eq!(removed, 0);
 }
