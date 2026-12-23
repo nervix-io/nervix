@@ -847,12 +847,16 @@ struct ForwardingGates {
 
 /// Forward one accepted connection in both directions through the stall gate until it ends, a
 /// reset is requested or its client writes past the armed cut.
-async fn forward_through_stall_gate(
-    downstream: &mut TcpStream,
-    upstream: &mut TcpStream,
+async fn forward_through_stall_gate<Downstream, Upstream>(
+    downstream: &mut Downstream,
+    upstream: &mut Upstream,
     gates: ForwardingGates,
     context: ForwardingContext<'_>,
-) -> ForwardingEnd {
+) -> ForwardingEnd
+where
+    Downstream: AsyncRead + AsyncWrite + Unpin,
+    Upstream: AsyncRead + AsyncWrite + Unpin,
+{
     let ForwardingGates {
         gate,
         mut resets,
@@ -863,8 +867,8 @@ async fn forward_through_stall_gate(
     // Told once the client writes past the armed cut, which ends both directions at once.
     let (cut_reached, cut_observed) = oneshot::channel();
     let stopped = cancellation.clone();
-    let (downstream_read, downstream_write) = downstream.split();
-    let (upstream_read, upstream_write) = upstream.split();
+    let (downstream_read, downstream_write) = tokio::io::split(downstream);
+    let (upstream_read, upstream_write) = tokio::io::split(upstream);
     let upstream_gate = gate.clone();
     let upstream_cancellation = cancellation.clone();
     let upstream_copy = async {
