@@ -19249,23 +19249,15 @@ async fn then_remote_acknowledgement_send_failed(
     });
 }
 
-/// Arms a node to take all of its free relay memory just before it charges the acknowledgement
-/// watches of the next delivery another node sends it, so that delivery finds the relay budget
-/// full exactly when it needs room for its watches.
-#[when(
-    expr = "node {string} fills its relay memory before it charges its next acknowledgement \
-            watches"
-)]
-async fn when_node_fills_relay_memory_before_acknowledgement_watches(
-    world: &mut ScenarioWorld,
-    node_id: String,
-) {
+/// Arms a node to take all of its free relay memory just before it decodes the next delivery
+/// another node sends it, so that delivery finds nothing of the relay budget beyond what its grant
+/// took. The fill waits for a delivery whose rows the node reports the acknowledgements of.
+#[when(expr = "node {string} fills its relay memory before it decodes its next delivery")]
+async fn when_node_fills_relay_memory_before_decoding(world: &mut ScenarioWorld, node_id: String) {
     let node_id = expand_placeholders(world, &node_id);
     world
         .fault_injection
-        .fill_relay_memory_before_next_acknowledgement_watches_on(
-            crate::common::cluster::node_name(&node_id),
-        );
+        .fill_relay_memory_before_next_decoding_on(crate::common::cluster::node_name(&node_id));
 }
 
 #[then(expr = "within {string} node {string} has filled its relay memory")]

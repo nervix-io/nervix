@@ -1626,7 +1626,7 @@ stops the node with a local database failure that names the close.
 The interconnect rejects new admission, cancels pool and operation waiters, and retires the pool
 and peer protocol owners. An ending peer owner cancels unadmitted records and releases item and
 terminal-outcome permits even if the runtime retains an intake already admitted; that intake's
-verdict remains admitted. A batch the runtime holds back for room for its acknowledgement watches
+verdict remains admitted. A batch the runtime holds back until its relay is instantiated on the node
 is unadmitted, so that cancellation ends its hold, and so does the end of the relay intake lane
 when the node stops; it is never admitted afterwards. The relay intake ends with the background
 tasks, before the interconnect. Until the interconnect stops, the node refuses every new relay grant

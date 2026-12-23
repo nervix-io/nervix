@@ -112,11 +112,11 @@ mod syslog;
 #[cfg(test)]
 mod transforming_codec_properties;
 
-#[cfg(test)]
-pub(crate) use arrow_body::write_ipc_stream;
 pub(crate) use arrow_body::{
     ArrowBodyError, SNAPSHOT_SECTION_KEPT_BYTES_PER_ENCODED_BYTE, SectionDecoding, SectionEncoding,
 };
+#[cfg(test)]
+pub(crate) use arrow_body::{granted_relay_body, write_ipc_stream};
 pub(crate) use batch_container::{
     BatchContainerError, BatchMember, BatchMemberEncoding, BoundedBatchEncoding,
 };
