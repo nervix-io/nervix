@@ -231,6 +231,17 @@ derives either report from the display message. The registered host property reb
 reports from the views, the JVM and Python properties read them back through JNI and pyo3, and the
 Ruby and C owner tests read every variant.
 
+`Outcome::sync_report()` supplies the same kind of view of the typed report a `SYNC` returns,
+whether its outcome completed or failed. Every native binding exposes the same facts: the domain,
+the level with its number of replicas, the ending with the statement's own limit when that ended it,
+each partition with its entity, unit, owner, both counts and outcome, what a cancelled partition
+waited for with the states, servers or nodes its kind names, the reason of a failed one, and the
+states without a saved form of each graph node. The shared view flattens the level and what called
+the statement off into one enumeration value each, with the number of replicas and the limit beside
+it, absent where the value has none. A partition's unit is spelled as a unit of an inspection is. A
+partition no server ran has an absent owner, never an empty name. The same properties and owner
+tests that cover the drop and stop reports cover it.
+
 `Outcome::state_inspection()` supplies the existing owned `Inspection`. Its state is the
 verified `StateInspection`, and its cached JSON is that envelope's lossless serialization.
 Bindings retain this owner for flat `Table` (`StateTablePage`: table name, returned row count,
@@ -458,7 +469,7 @@ Installation stays in the recipes: no test runs Cargo, a compiler or a package m
 | --- | --- | --- |
 | Host suite | One library behaves as its guide documents, in its host's idiom: values and typed failures, refused subscription and clock restorations with cause/message/wait and subsequent recovery, context managers, try-with-resources and blocks, `__repr__`, `toString` and `inspect`, equality and hashing, optional values, threads and cancellation from another thread, lifetimes under collection, packaging, and a reference to every public member | How another runtime reads the protocol, conversions of generated values, and whether a referenced member's whole behaviour is asserted |
 | Conformance probe | Every runtime prints one expected report on one and three nodes: typed rows and operation outcomes for every runtime, the independent Go and TypeScript clients included, and attached clocks, generations and producer and consumer exchange for every binding host | The library surface and host idioms beyond that report |
-| Bolero property | A conversion its owner performs keeps every bounded generated value: the shared host's Arrow interface, the C, JNI and Ruby column and field boundaries, the typed inspection views, and the drop and stop report views with their Python and Java projections | Behaviour against a cluster |
+| Bolero property | A conversion its owner performs keeps every bounded generated value: the shared host's Arrow interface, the C, JNI and Ruby column and field boundaries, the typed inspection views, and the drop, stop and sync report views with their Python and Java projections | Behaviour against a cluster |
 | Binding owner test | What a live cluster cannot provoke on demand, such as a domain-removed clock end or a settlement whose answer was lost | That an application reaches it through the published API in a separate process |
 
 ### Limits Of The Suites

@@ -1133,7 +1133,8 @@ Once it waits, the loop answers its commands beside it:
 
 The save of the unit's lifecycle that an installed claim waits for ([Settling an installed
 claim](#settling-an-installed-claim)) runs on a task of its own from its start, and the loop takes
-its end as one more event. The unit's periodic lifecycle snapshot still runs in the loop.
+its end as one more event. The unit's periodic lifecycle snapshot still runs in the loop, and so
+does the save of its branch list that a [sync asks for](#saves-on-request).
 
 A build that waits leaves the loop because of how the executor grants capacity. It hands a freed
 place, or freed room, to the waiter first in line, and only that waiter's own progress uses it. So a
@@ -1159,7 +1160,7 @@ waits, as the unit's loop does beside an attempt; the event runs alone while it 
   waits for the event's wait for a worker or for memory, and never sees part of the event.
 - A checkpoint that publishes nothing from the live state is answered at once: a reorderer's, a
   correlator's and a junction's, and the backup cut of an inferencer, whose carried state the branch
-  published at the end of the last batch that advanced it, and of a WASM guest, whose last
+  published with the last batch that advanced it, and of a WASM guest, whose last
   callback's checkpoint already holds its state. A deduplicator's and a window's checkpoint, and a
   handoff's checkpoint of an inferencer or a WASM guest, publish the live state, which holds part of
   an event while one runs, so they wait for the event's end. A backup cut and a handoff send them
@@ -1415,6 +1416,10 @@ The production-owner Shuttle checks
 read, a release between the read and the wait, a row that arrives around a flush, the revision wait,
 withdrawal and coalescing. `shuttle_a_request_for_a_unit_is_covered_by_a_flush_that_begins_after_it`
 explores a request that falls into a flush under way.
+
+The two questions of a `SYNC` stand the same way, but name one unit and read none of these owners.
+[How a sync follows a unit](#how-a-sync-follows-a-unit) and [Copies a sync
+follows](#copies-a-sync-follows) say what they register with.
 
 A node's save waits for every domain it runs with one registration of this kind for each domain,
 made afresh before each look at them, so work that leaves any of them wakes the save's next look.
@@ -1778,23 +1783,26 @@ the wake's own synchronization orders the mark before the writer reads it. The w
 dirty branch's publication no sooner than `--runtime-state-publication-interval` (1 second by
 default) after the previous request, persists a publication it has not saved at the snapshot
 cadence, and persists its last publication when the branch stops, even when its task is already
-gone. A clean branch whose publication is saved holds no timer. A window codec keeps
-its resident or quota-owned segmented write; the deduplicator keeps its resident key checkpoint.
+gone. A [save on request](#saves-on-request) publishes and persists at once. A clean branch whose
+publication is saved holds no timer. A window codec keeps its resident or quota-owned segmented
+write; the deduplicator keeps its resident key checkpoint.
 Neither a snapshot nor a replica takes the live branch state from its task.
 
-A stateful inferencer publishes the native tensor generation after each admitted batch that
-advanced its state. The publication retains the immutable native tensors; encoding extracts their shapes and exact float
-bits behind the data-path semaphore. It neither copies tensors per output route nor routes them
-through Arrow. Capturing a generation retains that exact value while later model invocations
-advance the branch. The final write uses the same carrier, and eviction publishes an empty
-generation before its exact replication route retires. Restoration validates the snapshot frame,
-model identity and branch incarnation before installing native tensors into a new session. See
-[Inferencer State And Recovery](./inferencer-state.md) for the carried state's contract.
+A stateful inferencer publishes the native tensor generation of each admitted batch that
+advanced its state, before the batch's outputs leave the branch. The publication retains the
+immutable native tensors; encoding extracts their shapes and exact float bits behind the data-path
+semaphore. It neither copies tensors per output route nor routes them through Arrow. Capturing a
+generation retains that exact value while later model invocations advance the branch. The final
+write uses the same carrier, and eviction publishes an empty generation before its exact replication
+route retires. Restoration validates the snapshot frame, model identity and branch incarnation
+before installing native tensors into a new session. See [Inferencer State And
+Recovery](./inferencer-state.md) for the carried state's contract.
 
 Every checkpoint writer sleeps until its next save, one snapshot interval after the previous one,
 and wakes when this node installs the cluster parameters, the announcement of which it subscribes
 to before it reads the interval, so a changed interval starts a fresh period and an unrelated
-change never postpones a save. No writer wakes in between only to look at the interval.
+change never postpones a save. A [save on request](#saves-on-request) wakes it too, and leaves its
+next scheduled save where it was. No writer wakes in between only to look at the interval.
 
 `StateSnapshotTasks`, `CheckpointWriter` and `SnapshotCadence` also provide the task lifetime,
 domain tracking, periodic cadence and final-write signal for Kafka domain offsets. Offsets keep
@@ -1883,8 +1891,8 @@ branch-keyed entity. Which of them a graph node keeps comes from the one declara
 state, which [What Each Graph Node Keeps](control-plane.md#what-each-graph-node-keeps) describes.
 A state that declaration holds without a replica, such as the rows a reorderer holds, has no
 replication, and no task polls or offers it. On the node that owns
-a placement, the replication records the highest revision each replica reported holding on its
-stable storage, and offers the placement's newest checkpoint to the replicas that do not hold it
+a placement, the replication records the highest revision each replica reported holding, and
+offers the placement's newest checkpoint to the replicas that do not hold it
 yet and take offers. On a replica, it carries the owner's offers to the task that keeps the
 replica's copy current. It lives and ends with the state it replicates, so a WASM checkpoint or a Kafka offset
 commit offers its revision through the state it already holds, and no checkpoint, commit,
@@ -2077,8 +2085,9 @@ carries the owner's whole lifecycle, which names every branch it holds, so its s
 write before it, grows with the owner's branches and not with how many appeared. That is why
 branches share an offer: while branches keep appearing, an owner writes its lifecycle at most once
 every publication interval. Each owner still saves its lifecycle on its own cadence as well, and an
-offer that finds its newest lifecycle already saved does not write it again. A branch whose state a
-claim brought from another partition appears in its new unit the same way.
+offer that finds its newest lifecycle already saved does not write it again. A [save on
+request](#saves-on-request) stores and offers the lifecycle at once, and counts as an offer. A
+branch whose state a claim brought from another partition appears in its new unit the same way.
 
 A processor unit that brings its branches back, after its node restarted, after it moved there or
 after a failover promoted its node, stores and publishes the lifecycle it restored as soon as the
@@ -2130,8 +2139,9 @@ new committed placement, it reannounces idle branches in the new history so repl
 without waiting for another input. A former owner's stored copy retains its earlier history when
 it rejoins as a replica; catch-up replaces it with the current owner's copy.
 
-A round runs when the task starts and when the owner offers a checkpoint or what changed among the
-entity's branches. It synchronizes the lifecycle, reads the catalog's changes, and looks only at the
+A round runs when the task starts, when the owner offers a checkpoint or what changed among the
+entity's branches, and when a sync finds this node's [copy](#copies-a-sync-follows) behind. It
+synchronizes the lifecycle, reads the catalog's changes, and looks only at the
 branches that changed, that the lifecycle names for the first time, that the owner announced, or
 whose earlier step failed.
 
@@ -2151,6 +2161,97 @@ entity's lifecycle handle on the replica, the newest one of each, under a short 
 that one entity and is never held across an await, and each wakes the task. The task takes them all
 at the start of its next round, so an announcement that lands while a round runs is taken by the
 next one, and one of a revision the replica already holds is acknowledged again.
+
+### Saves on request
+
+A [`SYNC`](domains-and-time.md#saving-a-domain-on-request) has the owner of a unit save what the
+unit holds now, rather than at its next snapshot. No other writer takes part: whoever saves a part
+of the unit's state on a schedule saves it on request too, as the next snapshot would have:
+
+- the checkpoint writer of a state the unit keeps once, such as a relay's materialized rows;
+- the snapshot task of each branch, which has the branch publish what it changed and saves that;
+- the keeper of the unit's branch list, which is the loop of a processor's unit, the supervisor of
+  an unparametrized entry point or the task that offers a partition's registry.
+
+A WASM branch has nothing to add, because the checkpoint of each callback is on stable storage
+already. A suspended ingestor runs no supervisor, so the sync itself saves its branch list as it was
+left.
+
+`SaveRequests` in `nervix-checkpoint-replication` carries a request to its writers. The writers that
+share one form a group: the one writer of a state or of a list, or the snapshot tasks of every
+branch that a processor's unit runs.
+
+- A writer joins its group for as long as it runs and owes no save that was asked for before it
+  joined. A branch's writer joins before the branch takes input.
+- An ask counts the writers that are in the group at that moment and never names them, so a unit
+  that runs a million branches keeps one number for them. Everything that changed before the ask is
+  in what these writers save.
+- The writers wake once somebody waits for the answer. Each saves once and answers every save asked
+  for before it began, so statements that ask at the same time share one write.
+- A writer that ends after a last write which holds all it had changed answers with that write. One
+  that ends otherwise leaves the save interrupted, and whoever asked looks the unit up again,
+  because the writer's successor holds what was not saved.
+- Dropping an asked save withdraws it, and a writer that has not begun to save for it does not.
+
+The loop of a processor's unit takes the request as a command. It saves the branch list and asks the
+writers of its branches in one step, so it asks the writers of exactly the branches that the saved
+list names, and of those that are ending. It does so once it has restored its branches and while no
+WASM reset changes them, as it takes its snapshots.
+
+The group's lock belongs to that one placement or unit, covers one change of its open saves and
+never crosses an await. While nobody asks, a request costs a writer one more event in the wait it
+holds anyway. No batch and no publication reads the group.
+
+### How a sync follows a unit
+
+The owner answers for a unit only while both the state assignment it published and the execution it
+installed say that it runs the unit under the history the sync names. While a schedule is applied,
+one of the two is ahead of the other, and the unit's tasks belong to neither. Whoever follows a
+unit, on its owner or on a replica, therefore subscribes to everything that can change this before
+it looks the unit up: the installed revisions of the domain, or every revision the node applies
+while it does not know the domain yet, the state assignments the node publishes, and the starts of
+ingestors, which come after the installation of their plans. A change between the look and the wait
+ends the wait at once.
+
+What the owner saved stands for the unit for as long as the unit goes on from it: while the unit
+keeps its history, the identity of its stored state, the kinds of state it keeps and, for the states
+of branches, the catalog that numbers them. A schedule change that replaces the unit's tasks or its
+replicas alone asks for no new save, and the owner asks the replicas the schedule names from then
+on. After any other change the owner saves again. A save that fails counts only while the unit still
+stands as it did when it was asked. Otherwise the failure belongs to a unit that is gone, and the
+owner looks again.
+
+### Copies a sync follows
+
+A replica that is asked for its copy of a unit compares what it stores with the marks of the owner's
+save. Of each state the unit keeps once, it reads the revision it stores. A copy it holds only in
+memory, as it does Kafka offsets and materialized rows until its next snapshot, it has stored first,
+by a save on request. For the states of the branches it reads what the last round of the entity's
+[replica task](#replica-catch-up) recorded: which branch list the round followed, how far it read
+the owner's catalog, and how many branches of that list the replica does not hold at their newest
+state. The copy is complete when none is lacking and both the list and the catalog's cursor are at
+least as new as the marks. The list matters because an older one does not name the branches the
+owner created since.
+
+A round records this only while a sync follows the unit. Counting the branches that are lacking
+visits every branch the task knows, and a round in which no branch changed must do no work per
+branch. While nobody follows, a round only reads that there is no follower. Nothing is lost by that:
+the follower subscribes to the rounds first, compares, and then wakes the tasks, so a full round
+always comes after its subscription.
+
+While the copy is behind, the follower wakes the unit's replica tasks, as an offer of the owner
+does, and looks again after each round one of them finishes. While rounds bring something, the next
+follows at once. A round that brought nothing failed, and nothing announces when it would succeed,
+so it is repeated after `--runtime-state-publication-interval`, the pace at which an owner offers
+new states. The follower holds that timer only while it owes such a retry. It wakes no task whose
+offers the replica [declines](#checkpoint-replication), because the owner offers its newest state
+again once the replica takes offers.
+
+Once the copy is complete, the follower ends its subscription to the rounds and, for a durable
+level, forces the store to disk once. The copy stays complete for as long as the node keeps it,
+since a replica never exchanges a state for an older one. When a schedule replaces the unit's
+replica tasks or moves the copy elsewhere, the follower looks the unit up again and announces what
+it finds.
 
 ### Relay branch parts
 
@@ -3025,9 +3126,9 @@ saved this way, so the unit's own snapshot, which takes no charge, falls due at 
 The save puts the lifecycle in the node's memory before it writes the store. A unit started again in
 the same process goes on from the lifecycle in memory, so that one must never be older than the
 stored one. The save announces nothing: the unit's periodic snapshot and its paced offers publish
-the lifecycle to the replicas on their own cadence. A snapshot, an offer or a WASM reset's commit
-that stores a lifecycle naming the key settles its claim just as well. A running reset holds the
-save back, as it does the snapshots.
+the lifecycle to the replicas on their own cadence. A snapshot, an offer, a [save on
+request](#saves-on-request) or a WASM reset's commit that stores a lifecycle naming the key settles
+its claim just as well. A running reset holds the save back, as it does the snapshots.
 
 A later history of the same owner can begin while the save waits for its place. The lifecycle the
 node holds goes on into that history, and the one the save brings follows it there. Left in the
@@ -3377,6 +3478,9 @@ it:
   handover between its announcers under a lock scoped to that placement, taken by its originator,
   its one announcer and its replicas' acknowledgements, and never held across an await; see
   [Checkpoint replication](#checkpoint-replication)
+- the saves asked of one group of checkpoint writers, those of one placement or of the branches of
+  one processor unit, change under a lock scoped to that group, taken by whoever asks and by each
+  writer that answers, and never held across an await; see [Saves on request](#saves-on-request)
 - the owner's announcements pending for one branch-keyed entity on a replica are added to under a
   lock scoped to that entity, one newest announcement per branch, and taken all at once by the
   entity's one replica task, never across an await; see [Replica catch-up](#replica-catch-up)
@@ -5025,6 +5129,7 @@ A family of names means each member runs independently through the recipe.
 | Branch publication wake (`src/runtime/published_generation_shuttle_tests.rs`) | `shuttle_a_branch_change_racing_the_snapshot_task_wait_is_never_missed` races a branch task that changes its live state twice, marking it dirty, and publishes when asked, against the snapshot task that registers for the wake, reads the mark and asks for a publication while it is dirty: the snapshot task ends having had the last change published, and the last publication leaves the state clean. A missed wake would leave it waiting while the state is dirty, which Shuttle reports as a deadlock. |
 | Removed deduplicator branch (`src/runtime/deduplicator_branch_removal_tests.rs`) | `shuttle_a_branch_keys_next_lifetime_never_sees_the_removed_branchs_keys` drives the production unit steps, dispatch and deduplicator branch task: the partition removes a branch while its key's next record arrives and a reader keeps resolving the state the node holds for the key. Whenever the removed branch ends, the next record waits for that end, the node holds neither an entry nor a route of the removed branch once the unit applied the removal, the next branch remembers its own record alone, and no publication shows one lifetime's keys as another's. |
 | Replica catch-up announcements and the held lifecycle (`src/runtime/branch_lifecycle_state_shuttle_tests.rs`) | `shuttle_an_announced_branch_racing_the_replica_round_is_never_missed` races an owner's announcement of a branch checkpoint against the replica task taking the pending announcements and waiting for the next: the task takes it whether it lands before the take, between the take and the wait, or during the wait. `shuttle_announcements_of_one_branch_keep_the_newest_pending` delivers two announcements of one branch in either order while the task takes them: an older one never replaces a newer one still pending. `shuttle_a_saved_lifecycle_is_held_as_a_later_owner_history_begins` races a unit's save, which holds the lifecycle it formed, against the installation of a later history of the same owner, which carries the lifecycle held so far into it: the node ends up holding the saved lifecycle in the later history, never the one before it. |
+| Offers and saves of a partition's registry (`src/runtime/parametrizer_partition/lifecycle_offers.rs`, `lifecycle_offers_shuttle_tests.rs`) | `shuttle_a_creation_racing_the_partition_offers_is_never_left_unoffered` has a partition create two branches while its offers follow from their start: however the creations land against the follow's read, offer and wait, an offer names both, and a missed creation would leave the check waiting, which Shuttle reports as a deadlock. `shuttle_a_sync_racing_the_partition_offers_gets_every_branch_created_before_it` asks for a save of the registry through the production `SaveRequests` while the partition creates another branch and makes the offers both ask for: the request is always answered, and by then a stored registry names the branch created before it. |
 | Backup capture, restore publication and reclamation (`src/runtime/backup_capture_fence.rs`, `src/runtime/branch_state_capture_shuttle_tests.rs`, `crates/consensus/src/restore.rs`, `materialized_state.rs`) | `shuttle_backup_cut_includes_pre_cut_branch_publication` includes every registered publication before a cut. `shuttle_a_forced_deduplicator_publication_holds_every_key_acknowledged_before_the_cut` and `shuttle_a_forced_window_publication_holds_every_step_acknowledged_before_the_cut` race a branch task's admissions or window steps against the cut's checkpoint request over the branch task's own command and input channels: once the task answers, the keyspace or window the capture reads holds every change acknowledged before the cut asked. `shuttle_a_forced_window_publication_holds_every_row_confirmed_before_the_cut` races a source that sends each row under a fresh acknowledgement root, and waits for the window to confirm it, against the same checkpoint request: the window the capture reads holds every row the window confirmed before the cut asked. The cut waits for the first acknowledged change and then races the second, because an unwaited cut reads before any acknowledgement in almost every schedule and bounds nothing. `shuttle_backup_cut_includes_pre_cut_branch_publication` explores random and PCT schedules only, since its publisher and its cut each spin while waiting for the other. Restored deduplicator and window checkpoints install through the same staged publisher and domain handle clear as the other kinds, so the restore checks below hold their installation order too; the unit test `a_restored_domain_drops_its_deduplicator_and_window_handles` requires that clear to drop both kinds' handles of the restored domain and only its own. `shuttle_restore_publication_and_handle_clear_precede_resume_and_fence_delayed_publishers` drives the applied-state authority guard against a successor generation and RESUME, requiring complete publication and cleared handles before activation. `shuttle_materialized_capture_names_exactly_its_branch_generation` races capture with an update and eviction. `shuttle_replica_synchronization_preserves_the_restored_materialized_revision` races delayed and current owner snapshots. `shuttle_restore_reclamation_holds_the_revision_through_queued_installation` races the reclamation guard with a successor generation and queued installer, requiring the borrowed revision to stay fixed through deletion and preserving the current installation. They register in the shared Shuttle inventory and use its exploration, nondeterminism and replay contract. |
 | Domain clock (`src/runtime/domain_clock.rs`) | `shuttle_lifecycle_tests::concurrent_reads_of_one_installed_generation_never_decrease` checks the nondecreasing watermark; `a_clock_bound_to_a_replaced_generation_is_refused_by_revalidation` rejects a superseded generation; `readers_never_observe_an_installation_older_than_one_they_observed` prevents publication regression. `shuttle_delivery_sends_state_before_ticks_without_regressing_progress` explores the production observer and attachment delivery order across accepted ticks, same-generation unassignment and reassignment, and a generation change. `shuttle_an_attach_waiting_for_the_first_installation_observes_its_domains` races an attach's wait and lookup against the node's first installation of the committed domains and requires the lookup to find the domain and its clock. `a_logical_waiter_wakes_when_its_generation_stops`, `a_logical_waiter_wakes_when_its_generation_is_replaced`, `a_logical_waiter_wakes_when_its_domain_is_removed`, and `a_logical_waiter_wakes_when_a_replacement_mapping_reaches_its_deadline` cover each lifecycle wakeup. |
 | Copies a node loads once for every user (`src/runtime/shared_loads.rs` and `src/runtime/shared_loads/tests.rs`) | `shuttle_concurrent_first_uses_of_a_key_share_one_load` races first uses of one key: exactly one of them loads it, and every other waits for that load without holding anything and then takes the copy it left. `shuttle_a_withdrawn_load_hands_its_key_to_a_waiting_use` withdraws a load while another use waits for it: the waiting use wakes and loads the key itself, and no use is left waiting. `shuttle_a_release_racing_a_new_use_never_leaves_a_released_copy_named` races the release of a copy's last holder against a new use of its key: the new use takes the live copy or loads a fresh one, and the map never names a copy that is gone. The checks drive the production map, with plain values standing for a model's session or a unit's guest figures; reference counts are real in every mode, so the checks claim nothing about their ordering. |

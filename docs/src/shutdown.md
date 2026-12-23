@@ -1714,7 +1714,7 @@ strongly consistent, selected runtime state is checkpointed, and the hot path is
 | Committed control-plane state: models, schedules, domain lifecycle, cordons, users, resources | Reopens from the committed generation | Reopens from the last committed generation; nothing acknowledged is lost |
 | Published consensus snapshots | Reopen from the current manifest; a marked installation is finished before state is exposed | Reopen from the current manifest; a marked installation is redone before state is exposed |
 | Durable handoff and forced-recovery preparations | Preserved, then reconciled or activated | Preserved, then reconciled or activated |
-| Runtime-state checkpoints: Kafka domain offsets, deduplicator and window state, materialized relay records | Written once more before their domain's stop completes: Kafka domain offsets and materialized relay records once the tasks that change them have ended, and a deduplicator or window branch what it published last, including a branch an enforced stop ended; a materialized relay, and a window whose retained rows exceed one 8 MiB snapshot section, are sealed to quota-owned files and written as segments synchronized before their header | Reopen at the last completed periodic checkpoint; a window continues without the rows it confirmed after that checkpoint, which no source sends again |
+| Runtime-state checkpoints: Kafka domain offsets, deduplicator and window state, materialized relay records | Written once more before their domain's stop completes: Kafka domain offsets and materialized relay records once the tasks that change them have ended, and a deduplicator or window branch what it published last, including a branch an enforced stop ended; a materialized relay, and a window whose retained rows exceed one 8 MiB snapshot section, are sealed to quota-owned files and written as segments synchronized before their header | Reopen at the last completed checkpoint, the last periodic one or a later one that a [`SYNC`](domains-and-time.md#saving-a-domain-on-request) had taken; a window continues without the rows it confirmed after that checkpoint, which no source sends again |
 | Stateful inferencer tensors | The branch's final published tensor generation is persisted before its stop completes, including a branch an enforced stop ended; `STOP` and `START` retain it | Reopen at the newest surviving snapshot for the same model identity and branch incarnation; admitted inputs after that snapshot are not replayed |
 | WASM guest-state checkpoints | Every checkpoint that released an acknowledgement is already synchronized | Reopen at the newest checkpoint on the node's storage, which covers every acknowledged input |
 | Restored backup state: materialized relay rows, WASM guest saves, Kafka domain offsets, branch lifecycle, deduplicator keys and window state | A restore synchronizes a complete chunked namespace and its atomic active-generation pointer before releasing the stopped domain's START gate or resuming its archived lifecycle | Reopens pointer and checkpoints from one complete database view on each assigned owner and replica; a durable pointer alone does not release an incomplete replicated installation gate. A resumed domain retains every restored kind. A normal START continues saved guest state, ingestor positions, branch incarnations, deduplicator keys and windows, and resets materialized rows |
@@ -1766,6 +1766,14 @@ Durability is not uniform across those rows, and the difference is operationally
   exact counts are guaranteed only for checkpoints known durable before the kill. Segmented
   checkpoints, those of materialized relays and of windows beyond one snapshot section, synchronize
   their segments and then their header, so a power loss keeps the previous complete checkpoint.
+- A [`SYNC`](domains-and-time.md#saving-a-domain-on-request) takes the same checkpoints at once, the
+  list of each unit's branches included. `SYNC DURABLE` then forces them to disk, on the owner of
+  each unit and on every replica it counts, so what it reports as reached survives a host power loss
+  on each of them. `SYNC IN MEMORY` forces nothing: like a periodic checkpoint, what it took
+  survives the death of the process and can be lost with the host's power. A disk that fails during
+  a `SYNC` stops its node at once, as [Local Database Failures](#local-database-failures) describes.
+  The `SYNC` then reports a lost owner, or waits for another replica in place of the one that
+  stopped.
 - A WASM guest-state checkpoint is synchronized, on the branch's owner and on every replica the
   schedule assigns, before the ingestor acknowledgements it covers are released, so every checkpoint
   that released an acknowledgement survives a host power loss. Checkpoints that branches take at the
@@ -1776,9 +1784,9 @@ Durability is not uniform across those rows, and the difference is operationally
 
 Branch-local processor state survives only to its latest publication. A branch task that an enforced
 stop or a forced exit ends keeps what it had published and loses the changes it made afterwards.
-Stateful inference publishes after every admitted batch. Eviction publishes an empty final
-generation, so a returning branch begins with `INITIALIZE`; dropping the inferencer removes its
-snapshots.
+Stateful inference publishes the state of every admitted batch before it sends the batch's outputs.
+Eviction publishes an empty final generation, so a returning branch begins with `INITIALIZE`;
+dropping the inferencer removes its snapshots.
 
 A window confirms each row as it admits it. After a crash, a forced ending, a forced recovery or a
 host power loss, a window branch therefore continues from the newest surviving copy of its window,

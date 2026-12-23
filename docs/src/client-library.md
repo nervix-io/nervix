@@ -84,23 +84,25 @@ redirect from such a reply. A late reply, whose call stopped waiting, completes 
 followed as before.
 
 `ExecutionHandle::with_wait_observer` takes a callback that hears the `WaitingOperation` of a command
-that waits with no time limit, such as a `STOP`, as soon as the wait begins. Its id names the
+that waits with no time limit, a `STOP` or a `SYNC`, as soon as the wait begins. Its id names the
 operation for `CANCEL '<id>'` and `ENFORCE '<id>'`, which `execute` sends beside the commands the
-client waits for, so the same client can end the wait of its own command. Cancelling the call's
-token ends only the wait; `CANCEL` ends the operation.
+client waits for, so the same client can end the wait of its own command. The operation's
+`kind.can_be_enforced()` is false for a `SYNC`. Cancelling the call's token ends only the wait;
+`CANCEL` ends the operation. A `SYNC` ends either way.
 
 `execute_prepared_with_cancellation` takes a `CancellationToken` its caller may cancel. While a
 command, `BACKUP` included, waits for its reply, cancelling the token sends `CancelRequest` for it,
 and the call keeps waiting for the reply that ends the command. A command the server cancelled
 before admitting it fails with `ClientError::RequestCancelled` at `BeforeAdmission` and had no
 effect; one it had admitted keeps running, and the call fails with `UncertainCommand` above the
-cancellation; one that finished first returns its outcome. A call cancelled while no request of it
-waits for a reply, between attempts or while it reopens a session or follows a redirect, sends
-nothing more and fails with `ClientError::CallCancelled`, beneath `UncertainCommand` when it may
-already have sent the command. A statement the client serves itself, or streams on a call of its
-own, stops where it waits, as when its caller drops the future: an upload then fails with
-`UncertainUpload`, and a restore with `UncertainCommand`. The archive download of a `BACKUP` that
-completed is not stopped.
+cancellation; one that finished first returns its outcome. A `SYNC` it had admitted ends instead,
+and the call returns its failed outcome with the [report](#read-sync-reports). A call cancelled
+while no request of it waits for a reply, between attempts or while it reopens a session or follows
+a redirect, sends nothing more and fails with `ClientError::CallCancelled`, beneath
+`UncertainCommand` when it may already have sent the command. A statement the client serves itself,
+or streams on a call of its own, stops where it waits, as when its caller drops the future: an
+upload then fails with `UncertainUpload`, and a restore with `UncertainCommand`. The archive
+download of a `BACKUP` that completed is not stopped.
 
 The client classifies a command's statements before it sends them, with the Plexus statement
 grammar. It builds the grammar once on each thread that prepares a command and keeps it for the
@@ -114,10 +116,10 @@ instead for its command wait and reply (ten minutes), shared across every domain
 reconnect. Every request asks the server for progress reports while it serves the request, and
 each report starts the request's and its call's deadlines again, so these deadlines bound how long a
 wait goes without its answer or a report rather than how long the command may run: a `STOP` that
-waits for the domain's work in motion is answered however long it takes. All deadline, retry
-backoff and restoration backoff durations must be between one millisecond and 24 hours. A call
-whose deadline passes before a command's outcome is known fails with
-`ClientError::UncertainCommand`, which names the execution reference. An `https://` server is
+waits for the domain's work in motion or a `SYNC` that waits for a replica is answered however long
+it takes. All deadline, retry backoff and restoration backoff durations must be between one
+millisecond and 24 hours. A call whose deadline passes before a command's outcome is known fails
+with `ClientError::UncertainCommand`, which names the execution reference. An `https://` server is
 verified only against `ca_certificate_pem`: the client loads no system roots, so a TLS connection
 needs the certificate authority that signed the server's certificate.
 
@@ -759,6 +761,35 @@ every other command, and for a `STOP` that was refused or cancelled.
 
 The outcome's message renders the same values, so a program reads the fields and shows the message.
 An outcome recovered under its execution reference keeps both.
+
+## Read Sync Reports
+
+`CommandOutcome::sync_report` says how far each partition of a domain came with its `SYNC`. It is
+present whenever the statement began, so read it from a failed outcome too:
+`CommandOutcome::succeeded` alone says whether every partition reached the level. The field is
+`None` for every other command, and for a `SYNC` that was refused before it began.
+
+Its `level` is the `SyncLevel` the statement asked for: `Durable` with a `SyncTarget`, or `InMemory`
+with `SyncReplicas`. Its `SyncEnding` is `Reached`, `Failed`, or `Cancelled` with a
+`SyncCancellation`: a request, the statement's own limit as a `Duration`, a stop of the domain, or a
+leader that lost the leadership. `SyncEnding::is_reached` tests for the first.
+
+`partitions` maps each `SyncedPartition`, a `NodeUnitRef` and the server that ran it, to a
+`PartitionSync`: how many replicas `confirmed` its whole state at the level, how many the level
+`asked` for, and a `PartitionSyncOutcome`. A partition that was `Cancelled` keeps the `SyncWait`
+that says what it still waited for, such as the states its server had yet to save or the servers
+that had not confirmed their copies, and one that `Failed` keeps its `SyncFailure`. An ingestor that
+runs on every server has one entry for each of them under one unit. `SyncReport::counts` says how
+many partitions reached the level, were cancelled and failed.
+
+`unsaved` maps each graph node that keeps a state with no saved form, such as a reorderer's held
+rows, to those states. No `SYNC` covers them, and they do not keep one from succeeding.
+
+The message renders the same values. The server stores none of them, so a report comes only with the
+outcome of the call that waited for the statement. A call whose session ends while the statement
+runs sends it again as it does any command, which starts it anew, its `CANCEL AFTER` included. [Sync
+Reports](client-session-protocol.md#sync-reports) describes every ending and every wait, and [Saving
+A Domain On Request](domains-and-time.md#saving-a-domain-on-request) the statement.
 
 ## Transaction Handles And Attach
 

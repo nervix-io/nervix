@@ -1255,7 +1255,7 @@ environment variable, formed by uppercasing the option and replacing hyphens wit
 | `--runtime-branch-expiration-scan` | 30s | Cadence of branch lifetime expiration scans |
 | `--runtime-replication-poll` | 1s | Cadence of the `REQUIRED WAIT` rechecks of held batches |
 | `--runtime-relay-memory-recheck` | 10ms | Delay before a held relay delivery checks for room again |
-| `--runtime-state-publication-interval` | 1s | How often a changed runtime state's newest version reaches its replicas: the most often a branch publishes its state, a processor or parametrizer partition offers the lifecycle that names its new branches and a node's metric totals are offered |
+| `--runtime-state-publication-interval` | 1s | How often a changed runtime state's newest version reaches its replicas: the most often a branch publishes its state, a processor or parametrizer partition offers the lifecycle that names its new branches and a node's metric totals are offered. A replica a [`SYNC`](domains-and-time.md#saving-a-domain-on-request) waits for asks its owner again for a copy it lacks after the same time |
 | `--runtime-stop-report-after` | 2s | How long a stop waits for a part of the graph before it reports, once, that the part is still finishing its work; it never ends the stop |
 | `--state-replica-catch-up-concurrency` | 16 | Checkpoint fetches admitted in one catch-up round |
 | `--state-replica-catch-up-pages-per-pass` | 64 | Catalog pages visited in one catch-up round |
@@ -1276,8 +1276,9 @@ a waiting WASM checkpoint or reset. The publication interval is a declared pacin
 a branch's next publication, an entity's next offer of its changed branches, a processor's or
 parametrizer partition's next offer of the lifecycle that names its new branches and the next offer
 of a node's changed metric totals follow no sooner than one interval after the previous one, and a
-state that is not changing holds no timer. The replication poll paces only the `REQUIRED WAIT` rechecks
-of held batches, until their own event-driven waits replace them.
+state that is not changing holds no timer. What a `SYNC` asks for is published and offered at once,
+whatever the interval. The replication poll paces only the `REQUIRED WAIT` rechecks of held
+batches, until their own event-driven waits replace them.
 
 Counts are positive and fit the unsigned 32-bit collection bound. Byte capacities are positive
 and fit signed 64-bit accounting. Reconnect initial delay cannot exceed its maximum. A snapshot

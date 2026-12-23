@@ -12,7 +12,8 @@ A command can therefore remain pending while Nervix validates configuration, rep
 state, distributes resources, prepares runtimes, starts ingestors, drains old ownership, releases
 entity gates, and makes the final outcome visible. Transport loss only detaches the waiter after
 admission. The cluster continues the work and retains its terminal result for the command retry
-validity, 15 minutes by default.
+validity, 15 minutes by default. A `SYNC` alone ends with the request that waits for it, because the
+cluster records nothing of it.
 
 ## Lifecycle and ownership
 
@@ -478,6 +479,14 @@ and what it cut, as text and as a typed stop report; the durable command record 
 retry under the same execution reference recovers them. A `STOP` whose `ENFORCE AFTER` acts ends the
 tasks at once; one whose `CANCEL AFTER` acts fails with the cancelled answer. See [Stopping A
 Domain](./domains-and-time.md#stopping-a-domain).
+`SYNC` waits, with no limit of its own, until every partition of the domain is as safe as the
+statement asks, then until a majority of the cluster confirms that the node that ran it still leads.
+It is no durable command. The leader runs it in memory and under no lease, and records neither the
+request nor the outcome, so repeating its execution reference runs it again. It fails when it is
+called off, when its request is cancelled or its session ends, when the domain begins to stop, when
+leadership moves, and when a partition can no longer reach the level. Its answer says how far each
+partition came, as text and as a typed sync report. See [Saving A Domain On
+Request](./domains-and-time.md#saving-a-domain-on-request).
 A `DROP` of an entity that runs on nodes, alone or in a committed transaction, waits for the
 revision that drops it to be applied on the live nodes, then collects what each live node
 discarded as it destroyed the entity. The answer names a node as not reporting if it missed the
@@ -548,10 +557,12 @@ outcomes. An expired reference produces an explicit result and never causes auto
 under a new identity.
 
 Ending a caller's wait and ending an operation are two different things. A caller deadline, a closed
-session and the protocol's `CancelRequest` end only the wait for an admitted command. `CANCEL '<id>'`
-ends the waiting operation itself, and `ENFORCE '<id>'` forces it through; both name the operation by
-the execution reference its command was sent under, and act from any session. [Ending A Waiting
-Operation By Hand](./domains-and-time.md#ending-a-waiting-operation-by-hand) owns the two commands.
+session and the protocol's `CancelRequest` end only the wait for an admitted durable command.
+`CANCEL '<id>'` ends the waiting operation itself, and `ENFORCE '<id>'` forces it through; both name
+the operation by the execution reference its command was sent under, and act from any session. A
+`SYNC` is not durable, so a closed session or a `CancelRequest` ends it as `CANCEL '<id>'` does, and
+`ENFORCE '<id>'` refuses it. [Ending A Waiting Operation By
+Hand](./domains-and-time.md#ending-a-waiting-operation-by-hand) owns the two commands.
 
 The public behavior is specified in
 [Plexus command completion](https://github.com/nervix-io/nervix/blob/main/docs/specifications/plexus-command-completion.md).

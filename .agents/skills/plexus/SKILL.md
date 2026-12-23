@@ -1174,11 +1174,19 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   when a stop must end by a time, or `CANCEL AFTER <duration>` to call the request off; never both.
   A `STOP` on a stopping domain joins its stop. `Domains And Time` → `Stopping A Domain` has the
   contract.
-- End a wait by hand with its id: `CANCEL '<id>';` calls the request off and cuts nothing,
-  `ENFORCE '<id>';` forces it through and cuts unfinished work. Both work from any session and never
-  inside a transaction. The id is the statement's execution reference: it is printed when the
-  statement begins to wait, and `SHOW OPERATIONS;` lists every waiting one with what it waits for.
-  Closing a client or a protocol `CancelRequest` ends only that client's wait, never the operation.
+- `SYNC <level>` has everything a running domain keeps saved now and answers when it is that safe:
+  `DURABLE TO OWNER`, `DURABLE TO <n> REPLICAS`, `DURABLE TO ALL REPLICAS`, or `IN MEMORY TO` one of
+  the replica counts. Write both parts of the level; neither has a default. A level with replicas
+  needs `RUNTIME_STATE_REPLICA_COUNT` of at least that many, and the default is 0. It pauses
+  nothing, has no time limit unless you add `CANCEL AFTER <duration>`, and never runs inside a
+  transaction. It is no backup, and its answer names the states that have no saved form. `Domains
+  And Time` → `Saving A Domain On Request` has the contract.
+- End a wait by hand with its id: `CANCEL '<id>';` calls a `STOP` or a `SYNC` off and cuts nothing,
+  `ENFORCE '<id>';` forces a `STOP` through and cuts unfinished work; it refuses a `SYNC`. Both work
+  from any session and never inside a transaction. The id is the statement's execution reference: it
+  is printed when the statement begins to wait, and `SHOW OPERATIONS;` lists every waiting one with
+  what it waits for. Closing a client or a protocol `CancelRequest` ends only that client's wait for
+  a `STOP`, never the operation, but a `SYNC` ends with it.
 - Do not promise that an emitter's `NO ACK` survives a stop on every emitter. A `STOP`, a replacement
   or a node shutdown sends what a Kafka producer still queues, awaits the receipts of what a Pulsar
   producer accepted and waits for an MQTT QoS 0 client to send what it holds, all within its

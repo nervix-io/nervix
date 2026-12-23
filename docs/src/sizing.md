@@ -299,6 +299,11 @@ Raising `RUNTIME_STATE_REPLICA_COUNT` also gives the graphs that already run the
 as soon as there are nodes for them. Lowering it takes none away from a graph node that stays where
 it is; see [Placement](placement.md#runtime-behavior).
 
+What most graph nodes changed since their last snapshot is in their owner's memory alone, so a
+longer `RUNTIME_STATE_SNAPSHOT_INTERVAL` leaves more to a crash.
+[`SYNC`](domains-and-time.md#saving-a-domain-on-request) saves and copies what a domain holds at
+once, whatever the interval.
+
 ### Domain Lifecycle And Coordination
 
 | Parameter | Default | Bounds | What the cluster promises |

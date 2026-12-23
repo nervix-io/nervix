@@ -23,6 +23,7 @@ connects the native endpoint grammar to a complete graph and its execution contr
 The current top-level surface includes:
 
 - domain lifecycle statements
+- saving a running domain on request, with `SYNC`
 - user statements
 - create/alter/drop model statements
 - reingestor lifecycle statements
@@ -36,6 +37,10 @@ The current top-level surface includes:
 restart. It runs outside domain transactions and needs no selected domain. See
 [Node Settings](node-settings.md#committed-parameter-changes) for the parameter names, value types,
 transition checks and bootstrap seed rules.
+
+`SYNC` has the state of the active domain saved, and copied to its replicas, while the domain runs
+on, and answers once all of it is as safe as the statement asks, such as `SYNC DURABLE TO OWNER;`.
+See [Saving A Domain On Request](domains-and-time.md#saving-a-domain-on-request).
 
 Creation selects the kind in one composed head, such as `HTTP ENDPOINT`, `WIRE JSON CODEC` or
 `KAFKA TOPIC INGESTOR`, followed by its name and that kind's body. Supported kinded alterations
@@ -415,16 +420,16 @@ active transaction is an error. `COMMIT` and `REVERT` also require an active
 transaction. Queueable content is limited to that domain's model mutations,
 including `REBIND RESOURCE`, domain configuration, and `CREATE RESOURCE`. A `SET LABELS` on a
 Model or a logical resource queues with them. `CREATE DOMAIN`,
-`CREATE USER`, a `SET LABELS` on a domain or a user, `START`, `STOP`, `CANCEL`, `ENFORCE`, most
-read-only statements,
+`CREATE USER`, a `SET LABELS` on a domain or a user, `START`, `STOP`, `SYNC`, `CANCEL`, `ENFORCE`,
+most read-only statements,
 subscriptions, resource uploads, and
 node administration are not valid inside a transaction and must be sent separately. `START` and
 `STOP` switch the domain's processing on and off rather than change its configuration; queuing one
 is refused at once and the transaction keeps what it holds, so run them after `COMMIT`.
-A statement that waits with no time limit, such as `STOP`, is ended by its id from any session:
-`CANCEL '<id>';` calls it off and `ENFORCE '<id>';` forces it through. `SHOW OPERATIONS;` lists every
-operation that waits, with its id and what it waits for. See [Ending A Waiting Operation By
-Hand](domains-and-time.md#ending-a-waiting-operation-by-hand).
+A `STOP` or a `SYNC` waits with no time limit and is ended by its id from any session:
+`CANCEL '<id>';` calls it off, and `ENFORCE '<id>';` forces a `STOP` through. `SHOW OPERATIONS;`
+lists every operation that waits, with its id and what it waits for. See [Ending A Waiting
+Operation By Hand](domains-and-time.md#ending-a-waiting-operation-by-hand).
 `SHOW TRANSACTIONS;` and `DESCRIBE TRANSACTION` run separately beside an attached
 transaction without entering its queue or changing its binding. Use `SHOW TRANSACTIONS;`
 to inspect live transactions and retained outcomes. See

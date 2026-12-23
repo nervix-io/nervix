@@ -164,7 +164,7 @@ Use separate execution phases so transaction and active-domain rules stay clear.
    mixed `CREATE`, supported model `ALTER`, and `DROP`. Each statement is preflighted against the
    queued prefix without applying its effect; a rejection can be corrected before commit. Queued
    model mutations report their own preflighted quiesce levels, and `COMMIT` reports only the
-   maximum level actually executed. `CREATE DOMAIN`, `CREATE USER`, `START`, `STOP`, other
+   maximum level actually executed. `CREATE DOMAIN`, `CREATE USER`, `START`, `STOP`, `SYNC`, other
    read-only statements, subscriptions, domain clock attachment, uploads, backups, restores, and
    node administration remain outside the transaction.
    `DESCRIBE TRANSACTION;` and `SHOW TRANSACTIONS;` run on their own beside an open transaction;
@@ -983,8 +983,9 @@ Choose checks relevant to the configured graph:
   joins, or by its startup checks, names the setting and both values; read
   [Node Settings](https://docs.nervix.io/node-settings.html) directly for the rules, which is
   outside the curated Plexus index.
-- `SHOW OPERATIONS;` lists every operation that waits with no time limit, such as a `STOP`, with the
-  id `CANCEL '<id>';` and `ENFORCE '<id>';` end it by.
+- `SHOW OPERATIONS;` lists every operation that waits with no time limit, a `STOP` or a `SYNC`, with
+  the id that ends it: `CANCEL '<id>';` calls either off, and `ENFORCE '<id>';` forces a `STOP`
+  through.
 - `SHOW TRANSACTIONS;` checks open/committing progress and retained commit, revert, failure, or
   expiry outcomes.
 - Recover an interrupted command under its original execution reference. A transaction's state

@@ -75,7 +75,8 @@ session's active domain and fails without one. Any node serves it: the node a se
 to coordinates the read and asks the owners, so a state read is never forwarded to the leader.
 `DESCRIBE LICENSE` returns `StateInspectionPage` on the same envelope for the cluster's licensing
 state, and `SHOW OPERATIONS` for its waiting operations, both with no domain and no clauses.
-`SHOW OPERATIONS` is served by the leader.
+The leader serves `SHOW OPERATIONS`, because it alone knows what a `STOP` waits for and runs every
+`SYNC`.
 
 | Statement | State it reads | Tables / sections |
 | --- | --- | --- |
@@ -94,6 +95,8 @@ state, and `SHOW OPERATIONS` for its waiting operations, both with no domain and
 [Cluster Licensing](./node-settings.md#cluster-licensing) those of `DESCRIBE LICENSE`, one typed
 column per fact. [Ending A Waiting Operation By
 Hand](./domains-and-time.md#ending-a-waiting-operation-by-hand) defines those of `SHOW OPERATIONS`.
+In its `waits` section, `id` and `node` are optional columns: a row without an `id` counts for every
+request of its domain's stop, and a row without a `node` names an entity that no server runs.
 
 ### Filtering with WHERE and direct lookups
 

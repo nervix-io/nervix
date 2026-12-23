@@ -125,8 +125,8 @@ pub enum PartitionSyncLevel {
     /// The owner's save, and the copies of at least this many replicas, are on their servers'
     /// disks.
     Durable { replicas: u32 },
-    /// At least this many replicas hold their copies, on disk or in memory. The owner's own save
-    /// is not waited for.
+    /// At least this many replicas hold their copies of what the owner saved. Nobody waits until
+    /// the save or the copies are on a disk.
     InMemory { replicas: NonZeroU32 },
 }
 
