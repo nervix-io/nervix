@@ -4,7 +4,7 @@
 //!
 //! - **Owns.** Reading one process's state, CPU time, page faults, resident memory and storage
 //!   reads, every thread's state, kernel wait channel and run-queue wait, and the host's load and
-//!   pressure, and describing them within a fixed size.
+//!   pressure, describing them within a fixed size, and counting the threads a pipe holds.
 //! - **Depends on.** Linux procfs, read off the runner task.
 //! - **Must not know.** What the process runs, why it is observed, or what a test decides from it.
 //!
@@ -156,6 +156,29 @@ impl fmt::Display for WaitChannel {
     }
 }
 
+/// How a pipe holds a thread that uses it, until something happens at the pipe's other end.
+#[derive(Clone, Copy, Debug, strum::Display)]
+pub(crate) enum PipeWait {
+    /// The thread opens a FIFO that no process opens at its other end.
+    #[strum(to_string = "to open a FIFO")]
+    Open,
+    /// The thread reads a pipe that is open at both ends and holds nothing.
+    #[strum(to_string = "to read from an empty pipe")]
+    Read,
+}
+
+impl PipeWait {
+    /// Every name the kernels a test runs on give the function such a thread waits in.
+    fn kernel_functions(self) -> &'static [&'static str] {
+        match self {
+            Self::Open => &["wait_for_partner"],
+            // The kernels that tell FIFOs from anonymous pipes read both in `anon_pipe_read`, and
+            // the ones before them in `pipe_read`.
+            Self::Read => &["pipe_read", "anon_pipe_read"],
+        }
+    }
+}
+
 /// What one group of threads has in common.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct ThreadWait {
@@ -212,11 +235,14 @@ impl ThreadWaits {
             .assured("a process has far fewer than u64::MAX threads");
     }
 
-    /// How many of the counted threads wait in the kernel function `channel`.
-    fn waiting_in(&self, channel: &str) -> u64 {
+    /// How many of the counted threads a pipe holds as `pipe_wait` says.
+    fn waiting_in(&self, pipe_wait: PipeWait) -> u64 {
         let mut waiting: u64 = 0;
         for (wait, names) in &self.groups {
-            if wait.channel == WaitChannel::Named(channel.to_string()) {
+            let WaitChannel::Named(function) = &wait.channel else {
+                continue;
+            };
+            if pipe_wait.kernel_functions().contains(&function.as_str()) {
                 waiting = waiting
                     .checked_add(names.threads)
                     .assured("a process has far fewer than u64::MAX threads");
@@ -531,13 +557,13 @@ impl ProcessObservation {
         off_the_runner(move || Self::read(pid)).await
     }
 
-    /// How many of the process's threads wait in the kernel function `channel`, as `wchan` names
-    /// it; none when the process could not be read.
-    pub(crate) fn threads_waiting_in(&self, channel: &str) -> u64 {
+    /// How many of the process's threads a pipe holds as `pipe_wait` says; none when the process
+    /// could not be read.
+    pub(crate) fn threads_waiting_in(&self, pipe_wait: PipeWait) -> u64 {
         let ProcessReading::Read { threads, .. } = &self.process else {
             return 0;
         };
-        threads.waiting_in(channel)
+        threads.waiting_in(pipe_wait)
     }
 
     fn read(pid: u32) -> Self {

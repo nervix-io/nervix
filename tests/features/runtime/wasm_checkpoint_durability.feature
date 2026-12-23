@@ -315,6 +315,92 @@ Feature: WASM guest-state checkpoint durability
       | 1            | 0             | after_local_durability |
       | 3            | 1             | after_local_durability |
 
+  # The guest keeps the first batch it receives and decides it only in its next callback, so the held
+  # checkpoint covers a row nothing has decided yet, and the guest cannot decide it before the
+  # checkpoint ended. An ingestor on the guest's own node hears of that row from the branch alone. One
+  # on another node also hears of it from the delivery between them. A row sent again would reach the
+  # relay twice and shift the number the guest gives every later row of its branch.
+  Scenario Outline: A checkpoint that outlasts its source's ACK TIMEOUT keeps a row its guest still holds alive on <cluster_size> nodes under <placement>
+    Given Kafka is running
+    And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And node "node-1" has WASM processor fixture resource directory "wasm_processor"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "wasm_checkpoint_undecided_in_{{test_id}}" exists with 1 partitions
+    When these Plexus commands are executed through the client on the leader node
+      """
+      CREATE RESOURCE wasm_checkpointed_filter;
+      UPLOAD RESOURCE wasm_checkpointed_filter VERSION '{{wasm_processor}}';
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA metric ( value I32, tenant STRING );
+      CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer, tenant string );
+      CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
+      CREATE SCHEMA tenant_branch ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
+      CREATE RELAY filtered_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT kafka_ingress CONFIG {
+        'bootstrap.servers' = '{{kafka_addr}}'
+      };
+      CREATE KAFKA TOPIC INGESTOR metric_ingestor
+        FROM kafka_ingress TOPIC 'wasm_checkpoint_undecided_in_{{test_id}}'
+          OFFSET BY CONSUMER GROUP 'wasm_checkpoint_undecided_group_{{test_id}}' START AT EARLIEST
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s
+            RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING metric_codec
+        TO raw_metrics
+          INHERIT ALL
+          PARAMETRIZED BY by_tenant
+          SET tenant = message.tenant
+          FLUSH IMMEDIATE;
+      CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
+        USING RESOURCE wasm_checkpointed_filter VERSION 1
+        FILE 'processors/filter_even.wasm'
+        MAX FUEL 1000000000
+        MAX MEMORY 64MiB
+        MAX TABLE ELEMENTS 4096
+        PARAMETRIZED BY by_tenant
+        TO filtered_metrics
+        SET value = value, tenant = tenant;
+      CREATE PLACEMENT whole_path DOMAIN WIDE <placement> RANK 1;
+      CREATE SUBSCRIPTION filtered_metrics_subscription TO filtered_metrics;
+      START;
+      """
+    Then Kafka consumer group "wasm_checkpoint_undecided_group_{{test_id}}" eventually has 1 consumers
+    When the next guest-state checkpoint of WASM processor "filter_even_rows" pauses after_local_durability
+    And Kafka message is published to topic "wasm_checkpoint_undecided_in_{{test_id}}"
+      """
+      {"value":1,"tenant":"alpha"}
+      """
+    Then a guest-state checkpoint of WASM processor "filter_even_rows" is held after_local_durability
+    When physical time passes for "40s"
+    And every held WASM guest-state checkpoint is released
+    And these Kafka messages are rapidly published to topic "wasm_checkpoint_undecided_in_{{test_id}}"
+      """
+      {"value":11,"tenant":"beta"}
+      {"value":2,"tenant":"alpha"}
+      {"value":12,"tenant":"beta"}
+      """
+    Then within "90s" Kafka consumer group "wasm_checkpoint_undecided_group_{{test_id}}" next offset for topic "wasm_checkpoint_undecided_in_{{test_id}}" partition 0 is "at least 4"
+    And within "10s" the relay subscription receives payloads containing all fragments
+      """
+      key={"tenant":"alpha"} | "tenant":"alpha" | "value":2
+      key={"tenant":"beta"} | "tenant":"beta" | "value":12
+      """
+    And within "30s" DESCRIBE DOMAIN section "input_output" metric "messages_total" "sent" relay "raw_metrics" across physical nodes totals 4
+
+    Examples:
+      | cluster_size | replica_count | placement          |
+      | 1            | 0             | REQUIRE COLOCATION |
+      | 3            | 1             | REQUIRE COLOCATION |
+      | 3            | 1             | SUGGEST SEPARATION |
+
   @long_running
   Scenario: A WASM processor withholds source acknowledgement until its replica durably holds the checkpoint
     Given Kafka is running

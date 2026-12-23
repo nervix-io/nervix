@@ -2860,6 +2860,7 @@ mod checkpoint_listing;
 mod lifecycle;
 mod lifecycle_saves;
 mod owner_requests;
+mod rehearsal;
 mod replica_branch_checkpoints;
 mod replica_catch_up;
 mod replica_readiness;
