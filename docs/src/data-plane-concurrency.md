@@ -1147,9 +1147,9 @@ nothing in the loop and run there.
 A batch can also wait for a planned move. Before a branch takes a batch, the unit reports the
 batch's activity to the owner of its parametrizer partition, and an owner that [rests for a
 move](#moving-a-parametrizer-partition) answers only once the move ended. The loop parks that batch
-the way it parks one whose branch a step is changing. Until the move ends it answers the unit's
-reads, applies the steps that end, follows the partition's branch table and does its maintenance,
-and it takes nothing further from its relays or its commands.
+the way it parks one whose branch a step is changing. Until the move ends, or the unit is told to
+end, it answers the unit's reads, applies the steps that end, follows the partition's branch table
+and does its maintenance, and it takes nothing further from its relays or its commands.
 
 Data work still waits in the loop in one place: a batch handed to a branch whose input is full waits
 for room as backpressure, and the loop answers nothing meanwhile. [Primitives: Keep a processor unit
@@ -1673,8 +1673,8 @@ of each key in source order, so records for A, B and A cannot become an A batch 
 batch before this wait. Relays may deliver different branches in another order after their entry
 points admit them. A processor unit waits for the owner in the same way before it hands a batch to
 its branch. A stop ends both waits, as [Branch-Owned Runtime](branch-owned-runtime.md) describes:
-the stop's signal is an input of every wait for an owner, beside the owner's answer and the retry
-after a failure.
+the stop's signal is an input of every wait for an owner, beside the owner's answer, the retry
+after a failure and the end of a [planned move](#moving-a-parametrizer-partition).
 A processor follows the published incarnation and never
 chooses its own capacity victim or expires a branch. Its retained
 template names that exact unit for state, quiesce accounting and ownership freezes. Domain routing
@@ -2127,14 +2127,18 @@ runs it. Whoever asked keeps what it holds and asks again once the move ended:
   its acknowledgement, and the records behind it wait with it. That is the backpressure of a planned
   move. No record is refused, dropped or sent again. Records of keys the partition knows wait as
   well: the next owner counts a branch's idle time from the activity in the copy, and would end a
-  branch in use if the old owner had gone on taking its activity.
+  branch in use if the old owner had gone on taking its activity. A route that ends with a change of
+  its running domain waits the move out too, because such a change refuses nothing. A route that
+  leaves with its domain asks once more, and if the owner still rests, the node's own branch table
+  decides about the record.
 - **A processor unit** parks the batch whose activity it reports, as [Control Commands Beside Data
   Work](#control-commands-beside-data-work) describes. The unit holds keys of the moving partition
-  alone, so no other partition waits with it. A unit that is told to end meanwhile, by the stop of
-  its domain, its handover or its drop, asks once more and then hands the batch to its branch
-  without a recorded activity. Its end must not wait for the move, because its node can be waiting
-  for that very end before it installs the next owner. The branch's idle time then runs from the
-  activity its owner recorded last.
+  alone, so no other partition waits with it. A unit that is told to end meanwhile waits for the
+  move no longer, because its node can be waiting for that very end before it installs the next
+  owner. When it hands over, or its processor is dropped, it asks once more and then gives the batch
+  to its branch without a recorded activity, so the branch's idle time runs on from the activity its
+  owner recorded last. When it stops with its domain, the node's own branch table decides, as for a
+  route.
 - **A partition that claims a key** from a resting one lets go of its own owner before it answers,
   so it never holds that lock while another partition moves. Two partitions that claim from each
   other can therefore both be copied. The claim is retried like any claim step that was not ready.
@@ -2149,27 +2153,25 @@ for a batch or a record that waits for this very owner. When the rest of the cha
 node goes back to what it ran, the service stays: the committed schedule names that owner whatever
 becomes of this attempt, and other nodes may have been told already what it decided.
 
-A move that is given up changes no schedule, and only the
-nodes that take part in it hear that its hold ended. The asker therefore also follows the node whose
-owner rests, which counts the holds it releases ([Following Released
-Holds](./interconnect.md#following-released-holds)). It asks once more after it began to watch both,
-because the move can have ended before that, and from then on only after one of them changed. An
-asker that cannot follow the node takes the refusal like any other: it reports it and asks again at
-its retry cadence.
+A move that is given up changes no schedule, and only the nodes that take part in it hear that its
+hold ended. The asker therefore also follows the node whose owner rests, which counts the holds it
+releases ([Following Released Holds](./interconnect.md#following-released-holds)). It asks once more
+after it began to watch both, because the move can have ended before that, and from then on only
+after one of them changed. An asker that cannot follow the node takes the refusal like any other: it
+reports it and asks again at its retry cadence.
 
 A node that stops goes on installing the committed schedule and ending the holds of planned moves
 until everything it runs rests, so what waits for a move on it goes on as it does on any node
-([Saving What The Node Holds](shutdown.md#saving-what-the-node-holds)). A domain's stop removes its
-execution before its parts have ended, and those parts can still hold records to ask about. They ask
-through the partition services the node keeps installed until the last part has ended. A node cut
-off from the cluster's majority learns of neither end of a move, so what waits there goes on once
-the node reaches the majority again.
+([Saving What The Node Holds](shutdown.md#saving-what-the-node-holds)). A node cut off from the
+cluster's majority learns of neither end of a move, so what waits there goes on once the node
+reaches the majority again.
 
 The Shuttle checks
 `shuttle_a_branch_placed_during_a_committed_move_is_known_to_the_next_owner` and
 `shuttle_a_branch_placed_while_a_move_is_given_up_is_known_to_the_owner_that_stays` race two places,
-one beside the copy and one after it, against the end of the move. The owner tests beside them hold
-the registry to the copy for each decision named above, and
+one beside the copy and one after it, against the end of the move, and
+`shuttle_a_stop_ends_a_routes_wait_for_a_planned_move` races the stop of a route that waits for a
+move. The owner tests beside them hold the registry to the copy for each decision named above, and
 `tests/features/cluster/parametrizer_partition_move.feature` drains a node while new and known keys
 arrive.
 
@@ -5163,7 +5165,7 @@ A family of names means each member runs independently through the recipe.
 | Snapshot task and checkpoint writer ownership (`src/runtime/state_replication/tasks_shuttle_tests.rs`) | `shuttle_a_closed_snapshot_task_owner_is_waited_for_until_every_task_has_written` races a runtime closing the production task owner against three branches: one that stops in time, one ended at its stop grace that drops what it held, and one that never tells its snapshot task anything. The wait returns only once every task has made its last write, and a task that waited for its branch alone would hang it, which Shuttle reports as a deadlock. `shuttle_a_stopping_domain_waits_for_its_own_snapshot_tasks_and_keeps_late_ones` races a domain's stop against one branch of it that stops in time, one ended at its grace, a branch of another domain that keeps running until the stop returns, and a branch of the stopping domain that appears and stops while the stop waits and removes the domain's tracker. The stop returns only once both ended branches have written and never waits for the other domain's task, which would hang it; the late task is waited for by that stop or by the next one, which fails if a stop removes a tracker a starting task joined. `shuttle_a_stopping_domain_waits_for_the_checkpoint_writers_it_tells_and_the_ones_dropped` races a domain's stop, which tells one of its placements' checkpoint writers to write, against a placement dropped without its stop, a placement a reassignment aborts, and another domain's writer that keeps running until the runtime closes. The stop returns only once the told and the dropped writers have made their last write, never waits for the other domain's writer, which would hang it, and the aborted writer never writes although its guard goes away after the abort; the closing runtime then has the other domain's writer write. The task body stands in for the write; the trackers, the token and the map's shard locks are all Shuttle's, so registration, removal and cancellation interleave under the exploration. |
 | Resolved state replication (`src/runtime/state_replication/routing_shuttle_tests.rs`) | `shuttle_state_replacement_and_retirement_fence_frames_in_flight` exercises the production routing owner: a frame can complete only on its selected lifetime, never change a successor, and cannot enter a route after retirement. ArcSwap internals remain opaque; this check covers owner use and scheduling, with no new Nervix-owned memory-ordering claim. |
 | Branch publication wake (`src/runtime/published_generation_shuttle_tests.rs`) | `shuttle_a_branch_change_racing_the_snapshot_task_wait_is_never_missed` races a branch task that changes its live state twice, marking it dirty, and publishes when asked, against the snapshot task that registers for the wake, reads the mark and asks for a publication while it is dirty: the snapshot task ends having had the last change published, and the last publication leaves the state clean. A missed wake would leave it waiting while the state is dirty, which Shuttle reports as a deadlock. |
-| Stops that find an open branch question (`src/runtime/processor_unit_steps_tests.rs`, `src/runtime/route_teardown_tests.rs`, `src/runtime/branch_runtime/owner_question/shuttle_tests.rs`) | `shuttle_a_stop_ends_a_units_question_about_a_branch_wherever_it_waits` and `shuttle_a_stop_ends_a_routes_question_about_a_branch_wherever_it_waits` race a domain's teardown, which takes the domain's plan from the node and then tells the unit or the route to stop, with a batch whose branch the unit or the route still asks the partition's owner about. The model has no owner to ask, so every question fails and is asked again at once, and one that missed the stop would run into the check's step limit. Wherever the stop finds the question, it ends: a batch whose branch the node's table names runs, any other goes back to its source, and a route that ends no longer holds up the task that feeds it. `shuttle_a_stop_ends_a_question_the_owner_never_answers` races the same teardown, and an enforced stop, with a route's question that stays open: only the stop can end that one, so a missed stop is a deadlock. |
+| Stops that find an open branch question (`src/runtime/processor_unit_steps_tests.rs`, `src/runtime/route_teardown_tests.rs`, `src/runtime/branch_runtime/owner_question/shuttle_tests.rs`) | `shuttle_a_stop_ends_a_units_question_about_a_branch_wherever_it_waits` and `shuttle_a_stop_ends_a_routes_question_about_a_branch_wherever_it_waits` race a domain's teardown, which takes the domain's plan from the node and then tells the unit or the route to stop, with a batch whose branch the unit or the route still asks the partition's owner about. The model has no owner to ask, so every question fails and is asked again at once, and one that missed the stop would run into the check's step limit. Wherever the stop finds the question, it ends: a batch whose branch the node's table names runs, any other goes back to its source, and a route that ends no longer holds up the task that feeds it. `shuttle_a_stop_ends_a_question_the_owner_never_answers` races the same teardown, and an enforced stop, with a route's question that stays open: only the stop can end that one, so a missed stop is a deadlock. `shuttle_a_stop_ends_a_routes_wait_for_a_planned_move` races the stop of a domain whose plan is still on the node, and an enforced stop, with a route whose question every answer refuses because the partition's owner rests for a planned move. No move ends in the model, so here too only the stop can end the wait. |
 | Removed deduplicator branch (`src/runtime/deduplicator_branch_removal_tests.rs`) | `shuttle_a_branch_keys_next_lifetime_never_sees_the_removed_branchs_keys` drives the production unit steps, dispatch and deduplicator branch task: the partition removes a branch while its key's next record arrives and a reader keeps resolving the state the node holds for the key. Whenever the removed branch ends, the next record waits for that end, the node holds neither an entry nor a route of the removed branch once the unit applied the removal, the next branch remembers its own record alone, and no publication shows one lifetime's keys as another's. |
 | Replica catch-up announcements and the held lifecycle (`src/runtime/branch_lifecycle_state_shuttle_tests.rs`) | `shuttle_an_announced_branch_racing_the_replica_round_is_never_missed` races an owner's announcement of a branch checkpoint against the replica task taking the pending announcements and waiting for the next: the task takes it whether it lands before the take, between the take and the wait, or during the wait. `shuttle_announcements_of_one_branch_keep_the_newest_pending` delivers two announcements of one branch in either order while the task takes them: an older one never replaces a newer one still pending. `shuttle_a_saved_lifecycle_is_held_as_a_later_owner_history_begins` races a unit's save, which holds the lifecycle it formed, against the installation of a later history of the same owner, which carries the lifecycle held so far into it: the node ends up holding the saved lifecycle in the later history, never the one before it. |
 | Backup capture, restore publication and reclamation (`src/runtime/backup_capture_fence.rs`, `src/runtime/branch_state_capture_shuttle_tests.rs`, `crates/consensus/src/restore.rs`, `materialized_state.rs`) | `shuttle_backup_cut_includes_pre_cut_branch_publication` includes every registered publication before a cut. `shuttle_a_forced_deduplicator_publication_holds_every_key_acknowledged_before_the_cut` and `shuttle_a_forced_window_publication_holds_every_step_acknowledged_before_the_cut` race a branch task's admissions or window steps against the cut's checkpoint request over the branch task's own command and input channels: once the task answers, the keyspace or window the capture reads holds every change acknowledged before the cut asked. `shuttle_a_forced_window_publication_holds_every_row_confirmed_before_the_cut` races a source that sends each row under a fresh acknowledgement root, and waits for the window to confirm it, against the same checkpoint request: the window the capture reads holds every row the window confirmed before the cut asked. The cut waits for the first acknowledged change and then races the second, because an unwaited cut reads before any acknowledgement in almost every schedule and bounds nothing. `shuttle_backup_cut_includes_pre_cut_branch_publication` explores random and PCT schedules only, since its publisher and its cut each spin while waiting for the other. Restored deduplicator and window checkpoints install through the same staged publisher and domain handle clear as the other kinds, so the restore checks below hold their installation order too; the unit test `a_restored_domain_drops_its_deduplicator_and_window_handles` requires that clear to drop both kinds' handles of the restored domain and only its own. `shuttle_restore_publication_and_handle_clear_precede_resume_and_fence_delayed_publishers` drives the applied-state authority guard against a successor generation and RESUME, requiring complete publication and cleared handles before activation. `shuttle_materialized_capture_names_exactly_its_branch_generation` races capture with an update and eviction. `shuttle_replica_synchronization_preserves_the_restored_materialized_revision` races delayed and current owner snapshots. `shuttle_restore_reclamation_holds_the_revision_through_queued_installation` races the reclamation guard with a successor generation and queued installer, requiring the borrowed revision to stay fixed through deletion and preserving the current installation. They register in the shared Shuttle inventory and use its exploration, nondeterminism and replay contract. |

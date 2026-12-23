@@ -64,12 +64,20 @@ teardown. [Saving What The Node Holds](shutdown.md#saving-what-the-node-holds) t
 such a record.
 
 The routes of an ingestor end while the plan is still there. Such a route still asks the owner, but
-no more than once for each record: when that question fails, the table decides as well.
+it does not go on asking: when its question fails, or the owner rests for a planned move, the table
+decides as well.
 
-A route that ends in a change of a running domain keeps asking, since such a change refuses nothing
-the domain accepted. It turns to the table only when the owner's node has left the cluster or its
-own node's transport has stopped: no answer can come then, and the change that waits for the route
-is what installs the owner's successor.
+A route that ends in a change of a running domain keeps asking, and waits for a planned move of the
+partition to end, since such a change refuses nothing the domain accepted. It turns to the table
+only when the owner's node has left the cluster or its own node's transport has stopped: no answer
+can come then, and the change that waits for the route is what installs the owner's successor.
+
+A processor unit that hands its work over to another node, or whose processor is dropped, keeps
+asking as well. But it waits for no planned move, because its node may install the partition's next
+owner only once the unit has ended. If the owner refuses the unit's report, because it rests or
+another owner took its place, or if the owner's node has left the cluster, the record runs in the
+branch the table names, and the branch's idle time runs on from the activity the owner recorded
+last.
 
 The
 [repository rule](https://github.com/nervix-io/nervix/blob/main/AGENTS.md#a-branch-owns-its-runtime)

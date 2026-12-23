@@ -741,9 +741,11 @@ A confirmation ends when the transport answers or its own deadline passes, so a 
 the save time, never a confirmation. The save then stops every ingestor. Other nodes go on sending
 records into this node's relays while it does, so it looks at every domain a second time, and gives
 the installation turn back and drains on when anything moved. From the look that finds every domain
-at rest until every task of every domain is told to stop, the save waits for nothing. No record can
-arrive in between and be left waiting for an installation that no longer comes, and no domain runs
-on, taking in what other nodes send it, while another one ends.
+at rest until every task of every domain is told to stop, the save waits for nothing, so no domain
+runs on, taking in what other nodes send it, while another one ends. A record that still arrives in
+between does not wait for the next owner of its partition, which this node no longer installs: what
+was told to stop asks no owner about a branch and goes by the branch table its node holds, as
+described below.
 
 **What the save cuts.** The last look shows held work alone: a publish that a retry put on the wire
 since the domains rested is work in motion, so the save drains on until its destination answers or
@@ -797,10 +799,10 @@ tables until every processor and route of the domain has ended. [Branch-Owned
 Runtime](branch-owned-runtime.md) describes the rule.
 
 A processor finds input in that state only when its domain is taken down without a completed drain,
-as after a save the shutdown timeout ended. The relay behind the processor ends in the same
-teardown, so it can refuse what the processor still delivers. The source sends such a record again,
-as it does one whose acknowledgement no longer reached it, so a record can arrive twice. A
-deduplicator that already [remembers the
+as after a save the shutdown timeout ended, or when a record another node sent arrives just as the
+drain ended. The relay behind the processor ends in the same teardown, so it can refuse what the
+processor still delivers. The source sends such a record again, as it does one whose acknowledgement
+no longer reached it, so a record can arrive twice. A deduplicator that already [remembers the
 record](data-plane-concurrency.md#pass-through-and-terminal-nodes) drops the repeated copy, and the
 record is then lost.
 
