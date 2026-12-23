@@ -1587,6 +1587,46 @@ pub(super) fn install_test_domain_revision(
     );
 }
 
+/// A planned move that has frozen the unit it moves, as a move does before it captures the unit's
+/// state for the next owner.
+pub(super) struct FreezingMove {
+    coordination: CoordinationIdentity,
+    freeze: Arc<OwnershipHandoffFreezeState>,
+}
+
+impl FreezingMove {
+    /// Freezes `unit` on `runtime`'s node once the unit has no work left. A unit that still has
+    /// some stays as it is, and its move would look again once that work ended.
+    pub(super) fn begin(runtime: &Runtime, unit: &DomainNodeUnitRef) -> Option<Self> {
+        let coordination = CoordinationIdentity::new(named("coordinator"), 1, 1);
+        let member = NodeUnitRef::new(unit.entity.node.clone(), unit.unit);
+        let drained = runtime.freeze_drained_ownership_handoff(
+            &coordination,
+            &unit.entity.domain,
+            &[],
+            &EntityGateTargets::Units(vec![member]),
+        );
+        if !drained.is_drained() {
+            return None;
+        }
+        let freeze = runtime
+            .inner
+            .frozen_ownership_handoff_entities
+            .get(unit)
+            .assured("a drained unit was frozen just above")
+            .clone();
+        Some(Self {
+            coordination,
+            freeze,
+        })
+    }
+
+    /// Gives the move up, so the unit goes on where it is.
+    pub(super) fn give_up(self) {
+        self.freeze.remove(&self.coordination);
+    }
+}
+
 /// What a handoff of the single unit of `node` is planned against while `scheduled` is committed.
 pub(super) fn single_unit_base(scheduled: &ScheduledDomain, node: &NodeRef) -> [u8; 32] {
     crate::registry::OwnershipFingerprints::of(scheduled)

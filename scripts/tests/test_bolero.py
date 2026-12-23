@@ -759,7 +759,7 @@ class InventoryTests(unittest.TestCase):
             "consensus-raft-records-malformed": 142,
             "interconnect-processor-state-inspection": 34,
             "interconnect-state-inspection": 34,
-            "partition-transition-wire": 4,
+            "partition-transition-wire": 5,
             "branch-ownership-wire": 3,
             "relay-wire-messages": 46,
             "relay-wire-messages-malformed": 46,

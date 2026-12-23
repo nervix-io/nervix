@@ -746,7 +746,8 @@ retry policy's optional `GIVE UP AFTER`, the client emitter description a forwar
 receives with that limit, and the dataflow node status that says whether an emitter's retried
 failure is a misconfiguration and how long remains before it gives up its oldest retried unit,
 the partition-transition holdings question and its answer with each unit's held, claiming, waiting
-and claimed key counts, the two claim requests of a partition transition, the
+and claimed key counts, the two claim requests of a partition transition with the release of one key
+and the forget of several, the
 `branch_publication` request with the revision a change follows and its answer with the revision a
 follower holds, and the [drain exchange](#drain-exchange)'s questions of every kind, each step of an
 entity gate's drain with the hold it asks about, a paused domain's with the revision that paused it,
@@ -884,7 +885,7 @@ every kind of command that others wait for:
 
 | Use | Reserved slots | What its answer may wait for |
 | --- | ---: | --- |
-| Claims on a processor's or a relay's state | 32 | The branch's last work: its activity reports, and room in the next relay for its output |
+| Claims on a processor's or a relay's state | 32 | The branch's last work: its activity reports, and room in the next relay for its output. For a forget also a save on the node that answers |
 | Shared commands, among them branch placements and activity reports | 32 | A claim of the partition's owner on another partition, and what the owner tells its followers |
 | Claims of one partition's owner on another partition | 32 | What the other partition's owner tells its followers |
 | What a partition's owner tells its followers | 32 | The pages of the owner's complete table |
@@ -892,11 +893,13 @@ every kind of command that others wait for:
 
 Apart from the two commands named below, a command waits only for commands further down this table,
 never for one of its own kind or above it. Their waits therefore cannot form a circle, however many
-placements are in motion. The order is what rules a circle out, not the number of slots. If
-placements shared their slots with what an owner tells its followers, two nodes that place many
-branches at once could stop each other for good: every slot in both directions would hold a placement
-that waits for an owner, and every owner would wait for a slot to tell its followers. A new command
-that sends another command before it answers joins this table above everything it waits for.
+placements are in motion. The save a forget waits for takes part in no circle either: it waits for
+its node's own memory and store, never for a command. The order is what rules a circle out, not the
+number of slots. If placements shared their slots with what an owner tells its followers, two nodes
+that place many branches at once could stop each other for good: every slot in both directions would
+hold a placement that waits for an owner, and every owner would wait for a slot to tell its
+followers. A new command that sends another command before it answers joins this table above
+everything it waits for.
 
 Two commands wait for more than that:
 

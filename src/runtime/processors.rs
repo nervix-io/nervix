@@ -244,8 +244,9 @@ impl BranchTemplate {
     /// Whether `key` left this processor unit for good, so that a stored lifecycle which still
     /// names it is outdated.
     ///
-    /// The unit forgets a moved key in memory, and the next lifecycle it stores records that, so a
-    /// crash in between leaves a lifecycle that names the key. A partition transition ends only
+    /// The unit stored a lifecycle without a moved key before it confirmed that it forgot the key,
+    /// but it can start from an older one: the copy of a replica that was promoted before it had
+    /// fetched the newest, or the one a host kept that lost power. A partition transition ends only
     /// once no unit holds a key its partition count places in another one. Outside a transition
     /// such a key therefore goes on in that unit, or has ended there. An inherited parametrizer's
     /// keys are placed by their external producer, so its partition count tells nothing about them.

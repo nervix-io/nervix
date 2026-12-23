@@ -499,9 +499,8 @@ Feature: Real process crash recovery
   # window saves the row there. Lambda stays silent, so the change is still under way when every node
   # is killed. Each processor partition saves the list of its branches one
   # RUNTIME_STATE_SNAPSHOT_INTERVAL after its last save, as that interval stood then, so no regular
-  # save of a list falls between beta's move and the kill. Partition 1 therefore returns with beta's
-  # window as it handed it over. Partition 5 has to return knowing that it took beta over: asking
-  # partition 1 again would put that earlier window in place of its own and lose beta's row 2.
+  # save of a list falls between beta's move and the kill. Partition 5 has to return knowing that it
+  # took beta over all the same: without its window, beta would lose row 2.
   @claimed_key_restore
   Scenario Outline: A key that moved to a new partition keeps the window row it saved there when every node is killed on <cluster_size> nodes
     Given Postgres is running
@@ -623,7 +622,7 @@ Feature: Real process crash recovery
       {"postgres_user_id":6,"postgres_action":"beta"}
       """
     And the Postgres table eventually contains exactly 3 rows
-    # Partition 1 returned with beta's window too, and has to be told once more to let go of it.
+    # Every branch that moved is in its new partition, and none is left in the former one.
     And within "90s" DESCRIBE PARAMETRIZER "by_reading_tenant" on the server process cluster reports no partition transition
 
     Examples:
@@ -632,12 +631,12 @@ Feature: Real process crash recovery
       | 3            |
 
   # Four partitions become eight, so beta moves from partition 1 to 5, while gamma stays in 1. The
-  # change is over once beta has moved. Partition 1 let go of beta in memory, and saves the list of its
-  # branches one RUNTIME_STATE_SNAPSHOT_INTERVAL after its last save, as that interval stood then. When
-  # every node is killed, its saved list therefore still names beta, and its store still has beta's
-  # window as it was before the move. Partition 1 must not return with that window. Four partitions
-  # place beta in it again later, and beta has to go on there from the window partition 5 kept, which
-  # has beta's row 2.
+  # change is over once beta has moved. Each partition saves the list of its branches one
+  # RUNTIME_STATE_SNAPSHOT_INTERVAL after its last save, as that interval stood then, so no regular
+  # save of partition 1's list falls between beta's move and the moment every node is killed, and the
+  # partition's store still has beta's window as it was before the move. Partition 1 must not return
+  # with that window. Four partitions place beta in it again later, and beta has to go on there from
+  # the window partition 5 kept, which has beta's row 2.
   @claimed_key_restore
   Scenario Outline: A key that moves away and back keeps its newest window row when every node is killed in between on <cluster_size> nodes
     Given Postgres is running

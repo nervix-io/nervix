@@ -3,7 +3,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Focused tests of one materialized relay unit's state task in a partition
-//!   transition: what it parks and what a retired transition does with it.
+//!   transition: what it parks and what a retired transition does with it; the holding unit that
+//!   the tests of its forgets share.
 //! - **Depends on.** The relay state task, its partition moves and the runtime test fixtures.
 //! - **Must not know.** Production control-plane orchestration, how the leader retires a
 //!   transition, or how a claim crosses nodes.
@@ -17,8 +18,7 @@ use std::time::Duration;
 
 use nervix_execution::{CapacityWaits, MemoryClass};
 use nervix_interconnect::{
-    PartitionClaimOutcome, PartitionClaimStep, PartitionClaimSubject, ReleasedKey,
-    RemoteOperationFailure, RuntimeState,
+    PartitionClaimOutcome, PartitionClaimSubject, ReleasedKey, RemoteOperationFailure, RuntimeState,
 };
 use nervix_models::{
     ModelKind, ModelName, NodeRef, NodeUnitRef, ParseAsType, SchemaFingerprint, Timestamp,
@@ -34,6 +34,21 @@ use crate::{
     runtime_ack::AckSet,
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
+
+#[cfg(feature = "testing")]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "relay_forget_confirmation_tests.rs"]
+mod forget_confirmation;
+#[cfg(feature = "shuttle")]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "relay_forget_shuttle_tests.rs"]
+mod forget_shuttle_tests;
 
 fn partitioning(count: u16) -> RelayPartitioning {
     RelayPartitioning::of_partitions(nervix_models::ResolvedParametrizerPartitions::Direct(
@@ -185,7 +200,7 @@ fn request_beta_release(
     let beta = string_branch_key("tenant", "beta");
     spawn(async move {
         runtime
-            .answer_materialized_holder_step(&commands, &subject, beta, PartitionClaimStep::Release)
+            .release_materialized_row(&commands, &subject, &beta)
             .await
     })
 }
@@ -214,6 +229,7 @@ struct PreparedHolder {
     spec: RelayStateTaskSpec,
     input: RelayBroadcast<RelayRecordBatch>,
     read: MaterializedRelayStateRead,
+    persistence: MaterializedRelayStatePersistence,
     subject: PartitionClaimSubject,
     schema: Arc<CompiledSchema>,
 }
@@ -291,6 +307,7 @@ async fn prepare_holder(runtime: &Runtime, sibling_value: Option<i64>) -> Prepar
         spec,
         input,
         read,
+        persistence: assignment.persistence,
         subject,
         schema,
     }
@@ -302,9 +319,12 @@ async fn start_holder(runtime: &Runtime, sibling_value: Option<i64>) -> HolderFi
         spec,
         input,
         read,
+        persistence,
         subject,
         schema,
     } = prepare_holder(runtime, sibling_value).await;
+    // The unit's node has no state store, so nothing saves its rows.
+    drop(persistence);
     HolderFixture {
         task: runtime.spawn_relay_state_task(&domain, spec),
         input,
@@ -339,12 +359,7 @@ async fn a_materialized_row_release_waits_for_bulk_room_beside_other_input_and_c
     let missing = string_branch_key("tenant", "lambda");
     let other = timeout(
         budget,
-        runtime.answer_materialized_holder_step(
-            &holder.task.commands,
-            &holder.subject,
-            missing,
-            PartitionClaimStep::Release,
-        ),
+        runtime.release_materialized_row(&holder.task.commands, &holder.subject, &missing),
     )
     .await
     .assured("the holder still answers another request while encoding waits")

@@ -492,17 +492,20 @@ Keys then move one at a time, when they are needed:
   a **transition**. A unit the previous count scheduled and the new one does not stays scheduled as
   a **holding unit**, which takes no input.
 - Every unit that keeps state per key publishes its **key catalog**: the keys it holds that the
-  current count places in another unit, the keys it claimed in the epoch, the claims it has in
-  flight and the keys whose input waits in it. Claimants read catalogs page by page;
-  `DESCRIBE PARAMETRIZER` and the leader read only their counts.
-- A **claim** moves one key's state from the unit that holds it to the unit the current count
-  places it in, the first time that unit receives one of the key's records. The record waits, and
-  so do the key's later records, while the holder drains the key's pending work, checkpoints its
-  state and releases it. The claimant installs the state and saves its own list of branches with the
-  key in it. Then it runs the waiting records in arrival order and tells the holder to forget the
-  key. Until that save the holder's copy is the one a crash goes back to, and after it the
-  claimant's is, so a server of either side that crashes and starts again loses nothing. Release and
-  forget can be repeated.
+  current count places in another unit, a key it gave away included until it has saved that, the
+  keys it claimed in the epoch, the claims it has in flight and the keys whose input waits in it.
+  Claimants read catalogs page by page; `DESCRIBE PARAMETRIZER` and the leader read only their
+  counts.
+- A **claim** moves one key's state from the unit that holds it to the unit the current count places
+  it in, the first time that unit receives one of the key's records. The record waits, and so do the
+  key's later records, while the holder drains the key's pending work, checkpoints its state and
+  releases it. The claimant installs the state and saves its own list of branches with the key in
+  it. Then it runs the waiting records in arrival order and tells the holder to forget the key.
+  Until that save the holder's copy is the one a crash goes back to, and after it the claimant's is,
+  so a server of either side that crashes and starts again loses nothing. The holder confirms that
+  it forgot the key only once it has saved that as well, so its server never comes back with an
+  outdated copy that nobody asks for any more. A holder that is itself being moved to another node
+  forgets no key until that move is over. Release and forget can be repeated.
 - A materialized relay's unit claims every row its catalog names as soon as it starts, since a row
   is read far more often than it is written.
 - A record that `REQUIRED WAIT` held in the old partition when its key moved is refused, and its
@@ -539,6 +542,9 @@ gives the protocol and its bounds.
   Records of different partitions have no order between them.
 - **Planned moves.** A drain, a colocation consolidation, `RELOCATE`, a count change and a topology
   change drain admitted work before an owner changes, and lose nothing.
+- **Restarts while keys move.** A server that crashes and starts again on its node brings back every
+  key its partitions have taken over, and none whose deletion they have confirmed. So the change
+  still finishes once the remaining keys have moved.
 - **Owner loss.** Failover moves only the lost node's units, each with its hard group. Every other
   unit keeps its owner, state and tasks. A unit's replicated state, such as materialized rows,
   processor state and domain-owned Kafka offsets, continues from its replicas. A relay owner's

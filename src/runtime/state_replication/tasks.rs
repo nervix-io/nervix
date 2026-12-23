@@ -533,10 +533,13 @@ impl Runtime {
     }
 
     /// Start the checkpoint writer of a materialized relay's records on this node, its owner or one
-    /// of its replicas, which writes them on every snapshot interval and once more when its
-    /// [`CheckpointWriter`] tells it to: once its domain's stop has ended the relay's state task,
-    /// which applies what the relay still delivers as it stops, and every other task that changes
-    /// the records.
+    /// of its replicas, which writes them on every snapshot interval, at once when the relay's unit
+    /// waits to see a revision persisted, and once more when its [`CheckpointWriter`] tells it to:
+    /// once its domain's stop has ended the relay's state task, which applies what the relay still
+    /// delivers as it stops, and every other task that changes the records.
+    ///
+    /// A save the unit waits for starts the next interval, like any other. When it fails it is not
+    /// repeated before that interval ends.
     pub(in crate::runtime) fn spawn_materialized_stream_snapshot_task(
         &self,
         state: MaterializedRelayStatePersistence,
@@ -547,6 +550,8 @@ impl Runtime {
         let runtime = self.clone();
         let executor = self.inner.executor.clone();
         let domain = state.read().placement().domain.clone();
+        // The writer listens before the unit that asks for saves starts, so it misses none of them.
+        let mut requested = state.requested_saves();
         Some(self.inner.state_snapshot_tasks.spawn_checkpoint_writer(
             &domain,
             move |last_write| async move {
@@ -600,20 +605,25 @@ impl Runtime {
                     cadence.follow(runtime.state_snapshot_interval(), Instant::now());
                     nervix_primitives::select! {
                         _ = last_write.arrived() => break,
-                        _ = parameters.changed() => {}
-                        () = nervix_primitives::declare_timer!(cadence, "the materialized relay checkpoint writer saves the records once every state snapshot interval", sleep_until(cadence.due())) => {
-                            cadence.saved(Instant::now());
-                            match flush_latest_snapshot(&state, &store).await {
-                                Ok(Some(lsm)) => {
-                                    let materialized = state.read();
-                                    runtime.announce_checkpoint(
-                                        materialized.placement(), materialized.replication(), lsm,
-                                    );
-                                }
-                                Ok(None) => {}
-                                Err(error) => warn!(error = format!("{error:#}"), "failed to persist materialized relay snapshot"),
-                            }
+                        _ = parameters.changed() => continue,
+                        () = requested.next() => {}
+                        () = nervix_primitives::declare_timer!(cadence, "the materialized relay checkpoint writer saves the records once every state snapshot interval", sleep_until(cadence.due())) => {}
+                    }
+                    cadence.saved(Instant::now());
+                    match flush_latest_snapshot(&state, &store).await {
+                        Ok(Some(lsm)) => {
+                            let materialized = state.read();
+                            runtime.announce_checkpoint(
+                                materialized.placement(),
+                                materialized.replication(),
+                                lsm,
+                            );
                         }
+                        Ok(None) => {}
+                        Err(error) => warn!(
+                            error = format!("{error:#}"),
+                            "failed to persist materialized relay snapshot"
+                        ),
                     }
                 }
                 let placement = state.read().placement().clone();

@@ -1,14 +1,15 @@
-//! The stored lifecycle an installed claim waits for before its key's input runs and its holder
-//! forgets the key.
+//! The stored lifecycle both sides of a claim wait for: the unit that installed a key, before the
+//! key's input runs and its holder is asked to forget it, and the holder, before it confirms that
+//! it forgot the key.
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Which revision of a claimant unit's lifecycle is known to be stored, the newest one
-//!   its installed claims wait for, whether the unit owes them a save, and the one save of the
-//!   lifecycle that runs beside the unit's loop for them.
-//! - **Depends on.** A unit's branch keys and lifetimes, its owner history, the lifecycle's measured
-//!   encoding, the lifecycle this node holds in memory, the bounded executor and the state store.
-//! - **Must not know.** How a key's state moves between units, what an installed claim does once
+//! - **Owns.** The waits of a unit's claims and forgets for a stored lifecycle, whether the unit
+//!   owes them a save, and the one save of the lifecycle that runs beside the unit's loop for them.
+//! - **Depends on.** The wait for a stored revision, a unit's branch keys and lifetimes, its owner
+//!   history, the lifecycle's measured encoding, the lifecycle this node holds in memory, the
+//!   bounded executor and the state store.
+//! - **Must not know.** How a key's state moves between units, what a claim or a forget does once
 //!   its lifecycle is stored, when the unit's own lifecycle snapshots and offers fall due, or
 //!   Plexus text.
 
@@ -20,8 +21,8 @@
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "claims that installed their keys' branches since the last save share one save \
-                  of their unit's lifecycle"
+        reason = "the claims that installed a key's branch and the forgets that dropped one since \
+                  the last save share one save of their unit's lifecycle"
     )
 )]
 
@@ -31,7 +32,7 @@ use nervix_execution::{
     AdmissionError, CooperativeUnits, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation,
 };
 use nervix_primitives::{
-    sync::{CancellationToken, StdArc, watch},
+    sync::{CancellationToken, StdArc},
     task::AbortOnDropHandle,
 };
 
@@ -40,117 +41,79 @@ use super::{
     RuntimeStatePlacement, RuntimeStateStore,
     branch_lifecycle_state::BranchLifecycleCheckpoint,
     branch_lru_state::{BranchLruSnapshotError, LifecycleFootprint},
+    stored_revision::{StoredRevision, StoredRevisions},
 };
 
 #[cfg(test)]
 #[path = "claimed_lifecycle_tests.rs"]
 mod tests;
 
-/// Which revision of a claimant unit's lifecycle is known to be stored, and the newest one its
-/// installed claims wait for.
+/// The lifecycle that the claims and forgets of one unit wait to see stored.
 ///
-/// Installing a claimed key's branch changes the unit's lifecycle. The claim settles only once a
-/// stored revision names the key: until then a crash of the unit brings it back without the key,
-/// and the key is claimed again from the holder that still keeps its state. Any save of the
-/// lifecycle settles it, whether made for the claim, by the unit's periodic snapshot, by an offer
-/// to its replicas or by a reset's commit.
+/// A key that moves changes the lifecycle of both its units. The claimant's names it once its branch
+/// is installed: until a stored one does, a crash brings the unit back without the key, and the key
+/// is claimed again from the holder that still keeps its state. The holder's no longer names it once
+/// it is forgotten: until a stored one leaves it out, a crash brings the unit back with the key, and
+/// the claimant has to ask again. So a claim settles, and a forget is confirmed, only once the
+/// lifecycle that holds the change is stored. Any save of the lifecycle does that, whether made for
+/// them, by the unit's periodic snapshot, by an offer to its replicas or by a reset's commit.
 ///
-/// The unit starts one save for each claim, shared with the claims that installed before it. A save
-/// that fails is not repeated: its claims wait for whichever of the other saves comes next.
+/// The unit starts one save for each of them, shared with every one that came before it started. A
+/// save that fails is not repeated: they wait for whichever of the other saves comes next.
 pub(super) struct ClaimedLifecycle {
-    /// The newest stored revision these claims were told of, which each of them waits on.
-    stored: watch::Sender<u64>,
-    /// What the installed claims wait for, until a stored revision covers it.
-    owed: Option<OwedLifecycle>,
-}
-
-/// The lifecycle the installed claims of a unit wait for.
-struct OwedLifecycle {
-    /// The newest revision one of the claims waits for.
-    revision: u64,
-    /// Whether a claim installed since the last save for these claims started, so the unit starts
-    /// another.
+    stored: StoredRevisions,
+    /// Whether a claim or a forget began to wait since the last save for them started, so the unit
+    /// starts another.
     save_due: bool,
 }
 
 impl ClaimedLifecycle {
-    /// The accounting of a unit that installed no claim yet.
+    /// The accounting of a unit whose claims and forgets wait for nothing yet.
     pub(super) fn new() -> Self {
-        let (stored, _) = watch::channel(0);
-        Self { stored, owed: None }
+        Self {
+            stored: StoredRevisions::new(),
+            save_due: false,
+        }
     }
 
-    /// Makes a claim, whose key's branch the unit's lifecycle names since `revision`, wait until a
-    /// lifecycle of that revision or a newer one is stored.
+    /// Makes a claim or a forget, whose change the unit's lifecycle holds since `revision`, wait
+    /// until a lifecycle of that revision or a newer one is stored.
     pub(super) fn await_stored(&mut self, revision: u64) -> StoredRevision {
-        let newest = match &self.owed {
-            Some(owed) => owed.revision.max(revision),
-            None => revision,
-        };
-        self.owed = Some(OwedLifecycle {
-            revision: newest,
-            save_due: true,
-        });
-        StoredRevision {
-            stored: self.stored.subscribe(),
-            revision,
-        }
+        self.save_due = true;
+        self.stored.wait_for(revision)
     }
 
-    /// Notes that the unit's lifecycle of `revision` is stored, which ends the wait of every claim
-    /// it covers.
+    /// Whether a claim or a forget has yet to see its lifecycle stored.
+    pub(super) fn is_awaited(&self) -> bool {
+        self.stored.is_awaited()
+    }
+
+    /// Whether nothing waits any more once the lifecycle of `revision` is stored.
+    pub(super) fn is_covered_by(&self, revision: u64) -> bool {
+        self.stored.are_covered_by(revision)
+    }
+
+    /// Notes that the unit's lifecycle of `revision` is stored, which ends every wait it covers.
     pub(super) fn observe_stored(&mut self, revision: u64) {
-        // The unit asks on every pass of its loop, and almost always no claim waits.
-        let Some(owed) = &self.owed else {
-            return;
-        };
-        let covers_every_claim = owed.revision <= revision;
-        self.stored.send_if_modified(|stored| {
-            if revision <= *stored {
-                return false;
-            }
-            *stored = revision;
-            true
-        });
-        if covers_every_claim {
-            self.owed = None;
+        self.stored.observe(revision);
+        if !self.stored.is_awaited() {
+            self.save_due = false;
         }
     }
 
-    /// Whether the unit starts a save for its claims now, because one of them installed since the
-    /// last such save started. The caller starts it, for every claim that waits.
+    /// Whether the unit starts a save now, because a claim or a forget began to wait since the last
+    /// one started. The caller starts it, for all of them.
     pub(super) fn take_due_save(&mut self) -> bool {
-        match &mut self.owed {
-            Some(owed) => std::mem::take(&mut owed.save_due),
-            None => false,
-        }
+        std::mem::take(&mut self.save_due)
     }
 }
 
-/// One installed claim's wait for a stored lifecycle that names its key.
-pub(super) struct StoredRevision {
-    stored: watch::Receiver<u64>,
-    revision: u64,
-}
-
-impl StoredRevision {
-    /// Waits until a lifecycle that names the key is stored. Returns whether one is: the unit's
-    /// moves can end first, and with them the claim.
-    pub(super) async fn reached(self) -> bool {
-        let Self {
-            mut stored,
-            revision,
-        } = self;
-        stored.wait_for(|stored| *stored >= revision).await.is_ok()
-    }
-}
-
-/// The save of a claimant unit's lifecycle that runs beside its loop, at most one at a time, so
-/// that a large lifecycle never holds back the unit's input, reads and commands.
+/// The save of a unit's lifecycle that runs beside its loop for its claims and forgets, at most one
+/// at a time, so that a large lifecycle never holds back the unit's input, reads and commands.
 ///
-/// It stores the lifecycle, which is what the claims wait for, and first makes it the lifecycle
-/// this node holds in memory: a unit restarted in the same process continues from that one, and one
-/// older than the store's would keep the store from taking the unit's next lifecycles. It announces
+/// It stores the lifecycle, which is what they wait for, and first makes it the lifecycle this node
+/// holds in memory: a unit restarted in the same process continues from that one, and one older
+/// than the store's would keep the store from taking the unit's next lifecycles. It announces
 /// nothing to the unit's replicas: the unit's periodic snapshot and its paced offers do, on their
 /// own cadence.
 #[derive(Default)]
@@ -248,8 +211,10 @@ impl ClaimedLifecycleSave {
 /// lifecycle the node holds.
 ///
 /// The write takes no part in a backup's publication fence. The cut of a quiesced domain waits for
-/// the input this save holds back, and every cut reads all lifecycles and checkpoints from one view
-/// of the store, where a claimed key's checkpoint is stored before a lifecycle names the key.
+/// the input a claim holds back until this save ends, and every cut reads all lifecycles and
+/// checkpoints from one view of the store. In that view a claimed key's checkpoint is stored before
+/// a lifecycle names the key, and the claimant's lifecycle names a key before the holder is asked to
+/// leave it out of its own.
 ///
 /// The save can wait for its place while its unit's owner history goes on, so the lifecycle takes
 /// the history the unit is in once it is encoded, and not the one the save began in.
@@ -261,8 +226,8 @@ async fn store_lifecycle(
     waits: CancellationToken,
 ) -> LifecycleSaveEnd {
     let Some(store) = runtime.inner.state_store.as_ref() else {
-        // A node without a state store keeps no branch past its process, so no crash can bring the
-        // unit back without the key.
+        // A node without a state store keeps no branch past its process, so a crash brings no unit
+        // back with the keys of an earlier lifecycle.
         return LifecycleSaveEnd::Stored { revision };
     };
     let encoded = waits
@@ -284,8 +249,8 @@ async fn store_lifecycle(
     };
     let lifecycle = nervix_primitives::expect_lint!(
         nervix::lifecycle_call,
-        "a claimed key's installation stores its unit's lifecycle once; the record path does not \
-         invoke it",
+        "a key's claim and its forget store their unit's lifecycle once each; the record path \
+         does not invoke it",
         runtime.replicated_branch_lifecycle(&placement)
     );
     lifecycle.install_own(&held, &placement.checkpoint_lineage);
@@ -305,9 +270,9 @@ async fn store_lifecycle(
 }
 
 /// Checks that the lifecycle the store kept instead of the one of `revision` settles the same
-/// claims, which only a later one of the same unit does. A lifecycle of a later owner history than
-/// the unit's own is another owner's, which never learned of the claims that wait here, so their
-/// holders keep their keys.
+/// claims and forgets, which only a later one of the same unit does. A lifecycle of a later owner
+/// history than the unit's own is another owner's, which never learned of what waits here: the
+/// holders of the claimed keys keep them, and no forget is confirmed.
 fn require_later_own_lifecycle(
     store: &RuntimeStateStore,
     placement: &RuntimeStatePlacement,

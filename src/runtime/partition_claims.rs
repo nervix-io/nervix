@@ -6,7 +6,8 @@
 //! - **Owns.** A claimant unit's catalog of the keys other units hold for it, the input it parks
 //!   for a key while that key is unresolved or claimed, the bound on that parked input, which
 //!   claims are in flight and when a failed step is tried again; the requests a claimant sends to
-//!   the owner of a holding unit (a claim step, a catalog page) and how each fails.
+//!   the owner of a holding unit (a release, a forget, a catalog page), which keys one forget
+//!   names, and how each request fails.
 //! - **Depends on.** Branch keys, execution-unit identity, the partition epoch an execution plan
 //!   carries, the installed revision's unit owners and the interconnect claim exchange.
 //! - **Must not know.** Plexus text, consensus, transaction planning, how a key's state is stored
@@ -20,8 +21,8 @@
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "a claimant reads its catalog once per transition and asks a holder for each \
-                  claim step of a key once, again only after a failed attempt"
+        reason = "a claimant reads its catalog once per transition and asks a holder to release \
+                  and to forget a key once each, again only after a failed attempt"
     )
 )]
 
@@ -30,8 +31,9 @@ use std::collections::{BTreeMap, VecDeque};
 use error_stack::{Report, ResultExt as _};
 use indexmap::IndexMap;
 use meticulous::OptionExt as _;
+use nervix_execution::Executor;
 use nervix_interconnect::{
-    BranchClaimRequest, PartitionClaimOutcome, PartitionClaimStep, PartitionClaimSubject,
+    BranchClaimRequest, PartitionCatalogKey, PartitionClaimOutcome, PartitionClaimSubject,
     PartitionTransitionAnswer, PartitionTransitionRequest, RemoteOperationFailure,
     StateClaimRequest,
 };
@@ -41,7 +43,10 @@ use nervix_models::{
 };
 use nervix_primitives::time::Instant;
 
-use super::{BranchKey, BranchScope, RelayPartitioning, Runtime, RuntimeReconnectBackoff};
+use super::{
+    BranchKey, BranchScope, RelayPartitioning, Runtime, RuntimeReconnectBackoff,
+    branch_key::BranchKeyPageBudget,
+};
 use crate::registry::ExecutionNode;
 
 #[cfg(all(test, feature = "shuttle"))]
@@ -572,8 +577,99 @@ impl<I> PartitionClaimant<I> {
     }
 }
 
+impl From<&BranchKey> for PartitionCatalogKey {
+    /// `key` as a catalog page or a forget names it.
+    fn from(key: &BranchKey) -> Self {
+        Self {
+            fingerprint: key.fingerprint(),
+            key: BranchKey::to_remote_key(&Some(key.clone())),
+        }
+    }
+}
+
+/// The keys one request asks a holding unit to forget. The holder confirms them all together, so a
+/// request that fails is sent again whole.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ForgetPage {
+    pub(super) holder: Unit,
+    keys: Vec<PartitionCatalogKey>,
+}
+
+impl ForgetPage {
+    /// The request that asks `holder` to forget `key` alone.
+    pub(super) fn of(key: &BranchKey, holder: Unit) -> Self {
+        Self {
+            holder,
+            keys: vec![PartitionCatalogKey::from(key)],
+        }
+    }
+}
+
+/// The requests that ask the holders of many keys to forget them: as few as their size allows, so
+/// that one save of a holder can serve all the keys of a request.
+pub(super) struct ForgetPages {
+    /// The most bytes one request may take.
+    frame_bytes: u64,
+    /// The request each holder's next key joins while it has room.
+    open: BTreeMap<Unit, OpenForgetPage>,
+    full: Vec<ForgetPage>,
+}
+
+struct OpenForgetPage {
+    keys: Vec<PartitionCatalogKey>,
+    budget: BranchKeyPageBudget,
+}
+
+impl ForgetPages {
+    /// No request yet, for requests as large as `executor` lets one be.
+    pub(super) fn new(executor: &Executor) -> Self {
+        Self {
+            frame_bytes: PartitionTransitionRequest::CLASS.payload_limit(executor),
+            open: BTreeMap::new(),
+            full: Vec::new(),
+        }
+    }
+
+    /// Adds `key`, which `holder` is asked to forget.
+    pub(super) fn add(&mut self, key: &BranchKey, holder: Unit) {
+        let named = PartitionCatalogKey::from(key);
+        if let Some(open) = self.open.get_mut(&holder)
+            && open.budget.include(Some(key), open.keys.len())
+        {
+            open.keys.push(named);
+            return;
+        }
+        let mut budget =
+            BranchKeyPageBudget::new(self.frame_bytes, size_of::<PartitionCatalogKey>());
+        // A request takes its first key whatever its size.
+        budget.include(Some(key), 0);
+        let opened = OpenForgetPage {
+            keys: vec![named],
+            budget,
+        };
+        if let Some(full) = self.open.insert(holder, opened) {
+            self.full.push(ForgetPage {
+                holder,
+                keys: full.keys,
+            });
+        }
+    }
+
+    /// Every request, each of which names a key at least.
+    pub(super) fn into_pages(self) -> Vec<ForgetPage> {
+        let mut pages = self.full;
+        for (holder, open) in self.open {
+            pages.push(ForgetPage {
+                holder,
+                keys: open.keys,
+            });
+        }
+        pages
+    }
+}
+
 /// A claim step that failed and is tried again once its time comes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) enum RetryStep {
     Locate {
         key: BranchKey,
@@ -585,10 +681,9 @@ pub(super) enum RetryStep {
         key: BranchKey,
         holder: Unit,
     },
-    /// Ask `holder` again to forget `key`, which this unit installed.
+    /// Ask the holder of `page` again to forget its keys, which this unit installed.
     Forget {
-        key: BranchKey,
-        holder: Unit,
+        page: ForgetPage,
     },
 }
 
@@ -756,35 +851,70 @@ impl Runtime {
         })
     }
 
-    /// Asks the holder `subject` names to take `step` for `key`.
+    /// Asks the holder `subject` names to release `key`.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "a claimant asks for each claim step of a key once, again only after a \
-                      failed attempt"
+            reason = "a claimant asks for the release of a key once, again only after a failed \
+                      attempt"
         )
     )]
-    pub(super) async fn request_partition_step(
+    pub(super) async fn request_partition_release(
         &self,
         subject: &PartitionClaimSubject,
         key: &BranchKey,
-        step: PartitionClaimStep,
     ) -> error_stack::Result<PartitionClaimOutcome, PartitionClaimError> {
-        let request = PartitionTransitionRequest::Claim {
+        let request = PartitionTransitionRequest::Release {
             subject: subject.clone(),
             key: BranchKey::to_remote_key(&Some(key.clone())),
-            step,
         };
         let answer = self
             .send_partition_request(&subject.domain, &subject.entity, subject.holder, request)
             .await?;
         match answer {
             PartitionTransitionAnswer::Claim(outcome) => Ok(outcome),
-            PartitionTransitionAnswer::Located(_) | PartitionTransitionAnswer::CatalogShard(_) => {
+            PartitionTransitionAnswer::Located(_)
+            | PartitionTransitionAnswer::Forgotten
+            | PartitionTransitionAnswer::CatalogShard(_) => {
                 Err(Report::new(PartitionClaimError::UnexpectedAnswer {
                     entity: subject.entity.clone(),
                     unit: subject.holder,
+                }))
+            }
+        }
+    }
+
+    /// Asks the holder `subject` names to forget the keys of `page`, and returns once the holder's
+    /// node has stored that the unit gave all of them away.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a claimant asks a holder to forget a key once, again only after a failed \
+                      attempt"
+        )
+    )]
+    pub(super) async fn request_partition_forget(
+        &self,
+        subject: &PartitionClaimSubject,
+        page: &ForgetPage,
+    ) -> error_stack::Result<(), PartitionClaimError> {
+        let request = PartitionTransitionRequest::Forget {
+            subject: subject.clone(),
+            keys: page.keys.clone(),
+        };
+        let answer = self
+            .send_partition_request(&subject.domain, &subject.entity, page.holder, request)
+            .await?;
+        match answer {
+            PartitionTransitionAnswer::Forgotten => Ok(()),
+            PartitionTransitionAnswer::Located(_)
+            | PartitionTransitionAnswer::Claim(_)
+            | PartitionTransitionAnswer::CatalogShard(_) => {
+                Err(Report::new(PartitionClaimError::UnexpectedAnswer {
+                    entity: subject.entity.clone(),
+                    unit: page.holder,
                 }))
             }
         }
@@ -844,7 +974,7 @@ impl Runtime {
             .checked_mul(std::mem::size_of::<Candidate>())
             .ok_or_else(|| Report::new(admission()))?;
         let bytes = u64::try_from(bytes).change_context_lazy(admission)?;
-        let _memory = self
+        let memory = self
             .inner
             .executor
             .reserve(nervix_execution::MemoryClass::Bulk, bytes.max(1))
@@ -906,6 +1036,9 @@ impl Runtime {
         let Some(winner) = located else {
             return Ok(None);
         };
+        // A holder confirms a forget only after a save, which takes its room from this memory class.
+        // A lookup that kept its own meanwhile could hold up the very save it waits for.
+        drop(memory);
         // The newer admitted origin has already installed this state. Lower-epoch retained copies
         // cannot be authoritative again; dropping them leaves that complete winner in place.
         for copy in copies {
@@ -920,7 +1053,7 @@ impl Runtime {
                 holder: copy.unit,
                 claimant: transition.unit,
             };
-            self.request_partition_step(&subject, key, PartitionClaimStep::Forget)
+            self.request_partition_forget(&subject, &ForgetPage::of(key, copy.unit))
                 .await?;
         }
         Ok(Some(winner.unit))
@@ -1058,11 +1191,56 @@ mod tests {
         ] {
             let outcome = claimant
                 .runtime
-                .request_partition_step(&subject, &tenant("acme"), PartitionClaimStep::Release)
+                .request_partition_release(&subject, &tenant("acme"))
                 .await
                 .expect("the node that owns the unit answers this kind of claim");
             assert_eq!(outcome, PartitionClaimOutcome::NotHeld);
         }
+    }
+
+    /// A holder stores once for all the keys of a request, so the keys it is asked to forget fill
+    /// as few requests as their size allows. A key too large to share a request still gets one, and
+    /// no request names keys of two holders.
+    #[test]
+    fn the_keys_a_holder_is_asked_to_forget_fill_as_few_requests_as_their_size_allows() {
+        const HOLDER: Unit = Unit::partition(1);
+        const OTHER_HOLDER: Unit = Unit::partition(2);
+        let page = |holder: Unit, keys: &[&BranchKey]| {
+            let mut named = Vec::with_capacity(keys.len());
+            for key in keys {
+                named.push(PartitionCatalogKey::from(*key));
+            }
+            ForgetPage {
+                holder,
+                keys: named,
+            }
+        };
+        // A request of one mebibyte has room for three keys of this length.
+        let [first, second, third, fourth] =
+            ["a", "b", "c", "d"].map(|letter| tenant(&letter.repeat(10_000)));
+        let oversized = tenant(&"o".repeat(40_000));
+        let elsewhere = tenant("elsewhere");
+
+        let mut pages = ForgetPages::new(&Executor::default());
+        for key in [&first, &second, &third, &oversized, &fourth] {
+            pages.add(key, HOLDER);
+        }
+        pages.add(&elsewhere, OTHER_HOLDER);
+        assert_eq!(
+            pages.into_pages(),
+            vec![
+                page(HOLDER, &[&first, &second, &third]),
+                page(HOLDER, &[&oversized]),
+                page(HOLDER, &[&fourth]),
+                page(OTHER_HOLDER, &[&elsewhere]),
+            ]
+        );
+        assert!(
+            ForgetPages::new(&Executor::default())
+                .into_pages()
+                .is_empty(),
+            "a unit that owes nothing sends nothing"
+        );
     }
 
     #[test]

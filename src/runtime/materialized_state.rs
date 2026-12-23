@@ -22,7 +22,7 @@
 use ahash::RandomState;
 use error_stack::{Report, ResultExt as _};
 use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
-use meticulous::OptionExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_checkpoint_replication::CheckpointReplication;
 use nervix_execution::{Executor, MemoryClass, Reservation};
 use nervix_models::ClusterNodeName;
@@ -168,9 +168,13 @@ pub(super) struct ReplicatedMaterializedRelayState {
     current_lsm: LsmSequence,
     last_persisted_lineage: AtomicU64,
     last_persisted_lsm: AtomicU64,
-    /// Announces each raise of the persisted revision to the claims of rows this unit took from
-    /// other units, whose holders forget a row once its revision is persisted here.
+    /// Announces each raise of the persisted revision to the unit's moves: a claimed row's holder
+    /// is asked to forget the row once this node has persisted it, and a row given away counts as
+    /// forgotten once this node has persisted a revision without it.
     persisted: watch::Sender<u64>,
+    /// The newest revision something waits to see persisted, which this state's checkpoint writer
+    /// saves at once instead of at its next interval.
+    requested_save: watch::Sender<nervix_models::CheckpointRevision>,
     /// The most recent generation sealed here, retained so that a requester already holding this
     /// revision, or a second requester arriving for it, is answered without scanning or encoding
     /// the state again. Exactly one generation is retained, so no build pins unbounded history;
@@ -376,6 +380,10 @@ impl ReplicatedMaterializedRelayState {
             last_persisted_lineage: AtomicU64::new(0),
             last_persisted_lsm: AtomicU64::new(0),
             persisted: watch::Sender::new(0),
+            requested_save: watch::Sender::new(nervix_models::CheckpointRevision::new(
+                nervix_models::CheckpointLineage::new(0),
+                0,
+            )),
             sealed: nervix_primitives::sync::blocking::Mutex::new(None),
             build: nervix_primitives::sync::Mutex::new(()),
             replication: CheckpointReplication::new(),
@@ -513,9 +521,25 @@ impl MaterializedRelayStateRead {
         )
     }
 
-    /// The newest revision of this state persisted on this node.
-    pub(super) fn persisted_lsm(&self) -> u64 {
-        self.state.last_persisted_lsm.load(Ordering::SeqCst)
+    /// The newest revision persisted on this node, with the owner history it was saved in.
+    pub(super) fn last_persisted_revision(&self) -> nervix_models::CheckpointRevision {
+        nervix_models::CheckpointRevision::new(
+            nervix_models::CheckpointLineage::new(
+                self.state.last_persisted_lineage.load(Ordering::SeqCst),
+            ),
+            self.state.last_persisted_lsm.load(Ordering::SeqCst),
+        )
+    }
+
+    /// The newest revision persisted on this node in the owner history the state is in now, or
+    /// `None` while this node has only saved it in an earlier history, whose revisions say nothing
+    /// about the ones that followed.
+    pub(super) fn persisted_lsm(&self) -> Option<u64> {
+        let persisted = self.last_persisted_revision();
+        if persisted.lineage < self.state.placement.checkpoint_lineage.current() {
+            return None;
+        }
+        Some(persisted.lsm)
     }
 
     /// The announcements of every raise of the revision persisted on this node. A waiter
@@ -924,6 +948,23 @@ struct UsableSealedSnapshot {
 }
 
 impl MaterializedRelayStateOriginator {
+    /// Asks this state's checkpoint writer to save `revision` now, because something waits to see
+    /// it persisted. Everything asked for before a save starts shares that save.
+    pub(super) fn request_save(&self, revision: u64) {
+        let state = &self.read.state;
+        let awaited = nervix_models::CheckpointRevision::new(
+            state.placement.checkpoint_lineage.current(),
+            revision,
+        );
+        state.requested_save.send_if_modified(|requested| {
+            if awaited <= *requested {
+                return false;
+            }
+            *requested = awaited;
+            true
+        });
+    }
+
     /// Replaces only the immutable origin of an established key. Captured generations keep their
     /// original key handle, while the current membership publication advances as one generation.
     pub(super) fn rebind_key(
@@ -1187,15 +1228,15 @@ impl MaterializedRelayStatePersistence {
     }
 
     pub(super) fn last_persisted_revision(&self) -> nervix_models::CheckpointRevision {
-        nervix_models::CheckpointRevision::new(
-            nervix_models::CheckpointLineage::new(
-                self.read
-                    .state
-                    .last_persisted_lineage
-                    .load(Ordering::SeqCst),
-            ),
-            self.read.state.last_persisted_lsm.load(Ordering::SeqCst),
-        )
+        self.read.last_persisted_revision()
+    }
+
+    /// The saves something asks for ahead of the writer's interval.
+    pub(super) fn requested_saves(&self) -> RequestedSaves {
+        RequestedSaves {
+            read: self.read.clone(),
+            requested: self.read.state.requested_save.subscribe(),
+        }
     }
 
     pub(super) fn record_persisted(&self, revision: nervix_models::CheckpointRevision) {
@@ -1210,6 +1251,31 @@ impl MaterializedRelayStatePersistence {
             .store(revision.lineage.raft_index(), Ordering::SeqCst);
         if revision > previous_revision {
             self.read.state.persisted.send_replace(revision.lsm);
+        }
+    }
+}
+
+/// The saves of one materialized state that something waits for, as its checkpoint writer takes
+/// them.
+pub(super) struct RequestedSaves {
+    read: MaterializedRelayStateRead,
+    requested: watch::Receiver<nervix_models::CheckpointRevision>,
+}
+
+impl RequestedSaves {
+    /// Waits until a save is asked for that no save has served yet. A request the writer's last
+    /// save already covered asks for nothing more.
+    pub(super) async fn next(&mut self) {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            self.requested
+                .changed()
+                .await
+                .assured("the state this handle reads keeps the sender of its requests");
+            let requested = *self.requested.borrow_and_update();
+            if requested > self.read.last_persisted_revision() {
+                return;
+            }
         }
     }
 }
@@ -1239,7 +1305,7 @@ impl MaterializedPublications {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use meticulous::ResultExt as _;
+    use futures_util::FutureExt as _;
     use nervix_models::{DomainName, ModelKind, ModelName, RelayName};
 
     use super::{
@@ -1738,6 +1804,87 @@ mod tests {
             .assured("a captured generation should seal");
         assert_eq!(sealed.descriptor.revision, captured.revision());
         assert!(sealed.descriptor.revision < originator.read().current_lsm());
+    }
+
+    /// A unit that took a row over, or gave one away, reads from this whether its node has stored
+    /// that. A revision saved before the unit's owner history moved on says nothing about the ones
+    /// that followed, however high its number.
+    #[test]
+    fn a_revision_saved_in_an_earlier_owner_history_no_longer_counts_as_persisted() {
+        let placement = test_placement("tenant_state");
+        let state = Arc::new(ReplicatedMaterializedRelayState::new(
+            1,
+            placement.clone(),
+            timestamped_row(1).arrow_schema(),
+        ));
+        let persistence = ReplicatedMaterializedRelayState::bind(
+            &state,
+            StateReplicationRoles::owned_by(None),
+            None,
+            2,
+        )
+        .persistence;
+        let former = placement.checkpoint_lineage.current();
+        persistence.record_persisted(nervix_models::CheckpointRevision::new(former, 3));
+        assert_eq!(persistence.read().persisted_lsm(), Some(3));
+
+        let later = nervix_models::CheckpointLineage::new(9);
+        placement.checkpoint_lineage.store(later);
+        assert_eq!(persistence.read().persisted_lsm(), None);
+
+        persistence.record_persisted(nervix_models::CheckpointRevision::new(later, 1));
+        assert_eq!(persistence.read().persisted_lsm(), Some(1));
+    }
+
+    /// The writer saves ahead of its interval only for a revision that nothing has saved, and one
+    /// such save serves everything asked for before it.
+    #[nervix_primitives::test]
+    async fn a_save_is_asked_for_once_and_only_until_one_served_it() {
+        let placement = test_placement("tenant_state");
+        let state = Arc::new(ReplicatedMaterializedRelayState::new(
+            1,
+            placement.clone(),
+            timestamped_row(1).arrow_schema(),
+        ));
+        let assignment = ReplicatedMaterializedRelayState::bind(
+            &state,
+            StateReplicationRoles::owned_by(None),
+            None,
+            2,
+        );
+        let originator = assignment
+            .originator
+            .assured("branch-local state is authoritative in this process");
+        let persistence = assignment.persistence;
+        let mut requested = persistence.requested_saves();
+        let lineage = placement.checkpoint_lineage.current();
+        let mut is_asked_for = || requested.next().now_or_never().is_some();
+
+        for revision in [1, 2, 1] {
+            originator.request_save(revision);
+        }
+        assert!(is_asked_for(), "a revision nothing saved is asked for");
+        assert!(!is_asked_for(), "one save serves all three requests");
+
+        persistence.record_persisted(nervix_models::CheckpointRevision::new(lineage, 2));
+        originator.request_save(2);
+        assert!(!is_asked_for(), "a saved revision asks for nothing");
+
+        originator.request_save(3);
+        persistence.record_persisted(nervix_models::CheckpointRevision::new(lineage, 3));
+        assert!(
+            !is_asked_for(),
+            "a save that came first has served the request"
+        );
+
+        placement
+            .checkpoint_lineage
+            .store(nervix_models::CheckpointLineage::new(9));
+        originator.request_save(1);
+        assert!(
+            is_asked_for(),
+            "no save of an earlier owner history serves a request of a later one"
+        );
     }
 
     #[nervix_primitives::test]

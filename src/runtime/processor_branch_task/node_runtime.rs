@@ -226,7 +226,8 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
     // The offers of the unit's lifecycle that its new branches ask for. A WASM branch is offered as
     // it is installed instead, because it acknowledges nothing before its replicas know it.
     let mut lifecycle_offers = LifecycleOffers::new();
-    // The save of the unit's lifecycle that its installed claims wait for, beside this loop.
+    // The save of the unit's lifecycle that its installed claims and its forgets wait for, beside
+    // this loop.
     let mut claimed_lifecycle_save = ClaimedLifecycleSave::default();
     loop {
         nervix_primitives::task::consume_budget().await;
@@ -547,11 +548,11 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         {
             did_scheduled_work = true;
         }
-        // Whatever stored the lifecycle settles the installed claims it names. Claims that installed
-        // since the last save for them ask for another, which a reset holds back as it does the
-        // snapshots.
+        // Whatever stored the lifecycle settles the installed claims it names and confirms the
+        // forgets of keys it no longer names. Those that came since the last save for them ask for
+        // another, which a reset holds back as it does the snapshots.
         if let Some(moves) = moves.as_mut() {
-            moves.observe_stored_lifecycle(last_persisted_lru_lsm);
+            moves.observe_stored_lifecycle(last_persisted_lru_lsm, &instances);
             if snapshots_lifecycle && ending.is_none() {
                 moves.store_owed_lifecycle(
                     &mut claimed_lifecycle_save,
@@ -761,7 +762,13 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                             nervix::lifecycle_call,
                             "a holder forgets each key it holds outside its partition once per \
                              claim",
-                            finish_forget(&restore_context, &template, &mut instances, forgotten)
+                            finish_forget(
+                                &restore_context,
+                                &template,
+                                &mut instances,
+                                moves.as_mut(),
+                                forgotten
+                            )
                         );
                     }
                     StepDone::Stopped(stopped) => {
@@ -779,9 +786,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 continue;
             }
             UnitEvent::LifecycleSaved(saved) => {
-                // A save that outlived the unit's moves has no claim left to settle.
+                // A save that outlived the unit's moves has no claim or forget left to settle.
                 if let Some(moves) = moves.as_mut()
-                    && moves.lifecycle_saved(&domain, saved)
+                    && moves.lifecycle_saved(&domain, saved, &instances)
                 {
                     next_lru_snapshot = Instant::now();
                 }
@@ -1046,18 +1053,15 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                             &template,
                             &mut instances,
                             &mut steps,
-                            pending_restore.is_some(),
+                            moves.as_mut(),
                             &domain_clock,
                             request
                         )
                     );
                     match started {
-                        HolderStepStart::Answered => {
-                            if let Some(moves) = moves.as_mut() {
-                                moves.retain_held(&instances);
-                            }
-                        }
-                        HolderStepStart::Started => {}
+                        // A key that was forgotten stays published as held here until that is
+                        // stored.
+                        HolderStepStart::Answered | HolderStepStart::Started => {}
                         HolderStepStart::Waits(request) => {
                             waiting = Some(ParkedEvent {
                                 at: progress,
@@ -1354,7 +1358,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
     // Nothing of the unit is stored once it has ended, so its end waits for a save that writes.
     let saved = claimed_lifecycle_save.finish().await;
     if let Some(moves) = moves.as_mut() {
-        moves.lifecycle_saved(&domain, saved);
+        moves.lifecycle_saved(&domain, saved, &instances);
     }
 
     // A drop destroys the unit at once: nothing it took in is processed or published, and every
