@@ -29,8 +29,8 @@ use nervix_models::{
     IngestorEntity, IngestorInput, IngestorMetadataType, LiteralHeaderWrite, Model, ModelIndex,
     ModelKind, ModelName, NodeRef, OtelEmitter, OtelMappings, OtelMetricKind, OtelMetricsEmitter,
     ParseAsType, ProcessorOutput, PropertyType, RelayName, RouteConstruction, SQS_DELAY_MAXIMUM,
-    SchemaField, SchemaName, SignalingWireFormat, SqsEmitter, SqsQueueEmitter, SqsQueueName,
-    VhostName, parse_duration_text,
+    SchemaField, SchemaName, ServedHostnames, SignalingWireFormat, SqsEmitter, SqsQueueEmitter,
+    SqsQueueName, VhostName, parse_duration_text,
 };
 use nervix_primitives::sync::StdArc;
 use nervix_vm::{
@@ -2234,6 +2234,32 @@ pub(in crate::registry) fn validate_vhost_hostnames(
     }
 
     Ok(())
+}
+
+/// Refuses a vhost of `domain` that claims a hostname a vhost of another domain serves, in any
+/// letter case. A hostname the domain served in `before` is no claim, so a change that leaves a
+/// hostname where it was keeps it. The first claim is reported: the vhosts in name order, and each
+/// one's hostnames as it writes them.
+pub(in crate::registry) fn validate_vhost_hostname_claims(
+    domain: &DomainName,
+    before: &ModelIndex,
+    after: &ModelIndex,
+    served: &ServedHostnames,
+) -> Result<(), Report<RegistryError>> {
+    let claim = served.first_claim(
+        nervix_models::vhosts_among(before.models()),
+        nervix_models::vhosts_among(after.models()),
+    );
+    let Some(claim) = claim else {
+        return Ok(());
+    };
+    Err(Report::new(RegistryError::HostnameServedByAnotherDomain {
+        domain: domain.clone(),
+        vhost: claim.vhost,
+        hostname: claim.hostname,
+        owner_domain: claim.server.domain,
+        owner_vhost: claim.server.vhost,
+    }))
 }
 
 pub(in crate::registry) fn validate_endpoint_paths(

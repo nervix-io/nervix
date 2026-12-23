@@ -1103,6 +1103,7 @@ impl SessionServiceImpl {
                             &domain,
                             models,
                             &parameters.values,
+                            &control.served_hostnames,
                             &pinned_mutations,
                         ) {
                             Ok(planned) => planned,

@@ -29,7 +29,7 @@ use nervix_models::{
     QuiesceLevel, QuiesceSubgraph, RebuildImpact, RebuildReason, RequestedResourceVersion,
     ResetWasmState, ResolvedParametrizerPartitions, ResourceBindingImpact, ResourceCatalogAction,
     ResourceCatalogImpact, ResourceName, ResourceUploads, ResourceVersionResolutionError,
-    ScheduledDomain, StateBranchSelectionError, StateResetImpact, Statement,
+    ScheduledDomain, ServedHostnames, StateBranchSelectionError, StateResetImpact, Statement,
     TransactionCommitPlanStep, TransactionCommitStepKind, TransactionImpactReport,
     TransactionOperation, TransactionOperationNumber, TransactionOperationRange,
     TransactionPosition,
@@ -63,6 +63,9 @@ pub(crate) struct TransactionPlanningSnapshot {
     pub(crate) schedule: Option<ScheduledDomain>,
     pub(crate) basis: ImpactPlanningBasis,
     pub(crate) operation_references: Vec<CommandExecutionReference>,
+    /// The hostnames the vhosts of every other domain serve, read with the domain's Models, which a
+    /// vhost of the transaction may not claim.
+    pub(crate) served_hostnames: ServedHostnames,
 }
 
 /// The schedule decision supplied to the ordered planner from the same captured topology inputs.
@@ -327,6 +330,7 @@ struct ModelRunPlan {
 
 struct ModelRunPlanningInput<'a> {
     parameters: &'a nervix_models::ClusterParameterValues,
+    served_hostnames: &'a ServedHostnames,
     domain: &'a DomainName,
     domain_state: &'a ControlDomainState,
     resources: &'a BTreeMap<ResourceName, EntityLabels>,
@@ -526,6 +530,7 @@ impl Registry {
         let resource_uploads = snapshot.resource_uploads;
         let mut current_schedule = snapshot.schedule;
         let operation_references = snapshot.operation_references;
+        let served_hostnames = snapshot.served_hostnames;
         let mut operations = Vec::with_capacity(statements.len());
         let mut steps = Vec::new();
         let mut operation_offset = 0usize;
@@ -554,6 +559,7 @@ impl Registry {
                     .verified("the model run bounds were found in this statement slice");
                 let input = ModelRunPlanningInput {
                     parameters: &parameters,
+                    served_hostnames: &served_hostnames,
                     domain: &domain,
                     domain_state: &domain_state,
                     resources: &resources,
@@ -772,6 +778,7 @@ impl Registry {
     {
         let ModelRunPlanningInput {
             parameters,
+            served_hostnames,
             domain,
             domain_state,
             resources,
@@ -902,6 +909,7 @@ impl Registry {
             domain,
             base_models.clone(),
             parameters,
+            served_hostnames,
             &mutations,
             allow_incomplete,
         )

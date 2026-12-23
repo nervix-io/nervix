@@ -35,7 +35,7 @@ use nervix_models::{
     ClusterParameterValues, ClusterSchedule, CreateCodec, CreateEmitter, CreateRelay, CreateSchema,
     CreateWindowProcessor, DomainName, EmitterPayloadPresentation, FieldName, Model, ModelIndex,
     ModelKind, ModelName, NodeRef, RelayName, RequestedResourceVersion, SchemaField,
-    TransactionModelTransition, UniquelyKindedModel,
+    ServedHostnames, TransactionModelTransition, UniquelyKindedModel,
 };
 use nervix_primitives::{
     publication::ArcSwapOption,
@@ -58,6 +58,7 @@ use crate::registry::{
         classify_quiesce,
     },
     placement::PlacementPlan,
+    validation::connector::validate_vhost_hostname_claims,
 };
 
 /// Why applying one alteration of a batch discards its outcome.
@@ -244,6 +245,7 @@ impl Registry {
         domain: &DomainName,
         base_models: ModelIndex,
         parameters: &ClusterParameterValues,
+        served: &ServedHostnames,
         mutations: &[RegistryMutation],
     ) -> Result<PlannedMutations, Report<RegistryError>> {
         Ok(Self::plan_mutations_against(
@@ -251,6 +253,7 @@ impl Registry {
             mutations,
             "mixed mutation batch",
             parameters,
+            served,
             false,
             base_models,
         )?
@@ -269,6 +272,7 @@ impl Registry {
         domain: &DomainName,
         base_models: ModelIndex,
         parameters: &ClusterParameterValues,
+        served: &ServedHostnames,
         mutations: &[RegistryMutation],
         allow_incomplete_candidate: bool,
     ) -> Result<TransactionMutationPreflight, Report<RegistryError>> {
@@ -277,16 +281,22 @@ impl Registry {
             mutations,
             "ordered transaction planning",
             parameters,
+            served,
             allow_incomplete_candidate,
             base_models,
         )
     }
 
+    /// Plans `mutations` of `domain` against `current_models`. A vhost the batch gives the domain may
+    /// not claim a hostname that `served`, the vhosts of the other domains read with those Models,
+    /// serve; that holds for a candidate that does not build yet too, since no later step of a
+    /// transaction changes another domain.
     fn plan_mutations_against(
         domain: &DomainName,
         mutations: &[RegistryMutation],
         operation_name: &str,
         parameters: &ClusterParameterValues,
+        served: &ServedHostnames,
         allow_incomplete_candidate: bool,
         current_models: ModelIndex,
     ) -> Result<TransactionMutationPreflight, Report<RegistryError>> {
@@ -300,6 +310,7 @@ impl Registry {
 
         let current_state = DomainState::build(domain, &current_models)?;
         let run = AppliedModelRun::apply(domain, current_models, mutations)?;
+        validate_vhost_hostname_claims(domain, run.base(), run.result(), served)?;
         let ordered = in_node_order(run.result());
         super::validate_model_parameters(
             domain,
@@ -576,6 +587,19 @@ impl RegistryView {
     }
 
     /// The complete Models of `domain`, empty for a domain without any.
+    /// The hostnames the vhosts of every domain but `domain` serve in this view, which the test
+    /// registry plans a change against as consensus captures them for a session.
+    #[cfg(test)]
+    fn hostnames_served_beside(&self, domain: &DomainName) -> ServedHostnames {
+        let mut served = ServedHostnames::default();
+        for (other, state) in &self.domains {
+            if other != domain {
+                served.serve(other, nervix_models::vhosts_among(state.models.models()));
+            }
+        }
+        served
+    }
+
     pub(crate) fn domain_models(&self, domain: &DomainName) -> ModelIndex {
         match self.domains.get(domain) {
             Some(state) => state.models.clone(),
@@ -874,15 +898,24 @@ impl Registry {
         operation_name: &str,
         allow_incomplete_candidate: bool,
     ) -> Result<TransactionMutationPreflight, Report<RegistryError>> {
-        let (current_models, parameters) = match self.view() {
-            Some(view) => (view.domain_models(domain), view.parameters),
-            None => (ModelIndex::new(), ClusterParameterValues::default()),
+        let (current_models, parameters, served) = match self.view() {
+            Some(view) => (
+                view.domain_models(domain),
+                view.parameters,
+                view.hostnames_served_beside(domain),
+            ),
+            None => (
+                ModelIndex::new(),
+                ClusterParameterValues::default(),
+                ServedHostnames::default(),
+            ),
         };
         Self::plan_mutations_against(
             domain,
             mutations,
             operation_name,
             &parameters,
+            &served,
             allow_incomplete_candidate,
             current_models,
         )

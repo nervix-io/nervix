@@ -4483,8 +4483,8 @@ starts, an HTTP request waits in the buffer for it and is answered once it is de
 WebSocket upgrade is answered 503, and an established connection closes with 1013 on its next frame,
 so its client reaches the next run on a new connection. An ingestor whose input the statement
 replaces ends its quiesce instead, which refuses with 503 what it would have kept.
-Stopping a domain withdraws only its routes and intakes; other domains on the same host and path
-continue receiving requests. A withdrawn route returns HTTP 404.
+Stopping a domain withdraws only its routes and intakes; the hostnames of its VHOSTs belong to no
+other domain. A withdrawn route returns HTTP 404.
 
 A node answers 404 only once it has installed a revision since it started. Before that, it cannot
 tell a route the cluster binds from one no domain declares. This happens, for example, when the
@@ -4494,6 +4494,20 @@ same way. A route that is already published is served at once. Stopping the node
 and returns it to that state.
 
 Server-side endpoints are hosted under a `VHOST`. A plain VHOST serves HTTP and WS on the HTTP listener. A TLS-enabled VHOST serves HTTPS and WSS on the separate HTTPS listener.
+
+A hostname belongs to the one domain whose VHOST serves it. A statement that gives a VHOST a
+hostname a VHOST of another domain serves, compared in ASCII lowercase, is refused and changes
+nothing:
+
+```text
+vhost 'edge' in domain 'billing' claims hostname 'shop.example.com', which vhost 'web' in domain 'orders' already serves
+```
+
+Dropping the VHOST that serves a hostname releases it, and another domain can claim it from then
+on. A transaction step that dropped the VHOST keeps the hostname for its domain until the step
+finishes, because undoing the step gives the VHOST back. When two domains claim one hostname at the
+same moment, only the claim that commits first takes effect. The other is refused as it commits,
+naming the domain that now serves the hostname, and running it again reports the refusal above.
 
 TLS is configured on the VHOST itself:
 

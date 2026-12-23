@@ -181,6 +181,11 @@ impl TransactionRecords {
         self.committing.iter().cloned().collect()
     }
 
+    /// The transactions whose commit is in progress, in id order.
+    pub(crate) fn committing_transactions(&self) -> impl Iterator<Item = &ReplicatedTransaction> {
+        self.committing.iter().filter_map(|id| self.entries.get(id))
+    }
+
     pub(crate) fn has_uncommitted_step_in(&self, domain: &DomainName) -> bool {
         self.committing
             .iter()
