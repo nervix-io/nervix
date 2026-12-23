@@ -3,7 +3,10 @@
 use nervix_primitives::sync::Arc;
 
 use super::*;
-use crate::{runtime::test_fixtures::counted_branch, runtime_ack::AckRootTracker};
+use crate::{
+    runtime::test_fixtures::counted_branch,
+    runtime_ack::{AckOutcome, AckRootTracker},
+};
 
 fn start(branch: &BranchWork, origin: WorkOrigin) -> BranchHold {
     branch
@@ -16,6 +19,37 @@ fn row(hold: BranchHold) -> AckSet {
     let mut acks = AckSet::empty();
     acks.hold(hold);
     acks
+}
+
+/// What a set holds decides how it is laid out, so every step from one layout to the next has to
+/// keep the rest of the set.
+#[nervix_primitives::test]
+async fn a_set_keeps_its_shares_while_branches_start_and_stop_counting_it() {
+    let (acme, beta) = (counted_branch("acme"), counted_branch("beta"));
+    for messages in 0..3 {
+        let (sets, completions): (Vec<_>, Vec<_>) = (0..messages).map(|_| AckSet::root()).unzip();
+        let mut set = AckSet::merged(sets);
+        set.hold(start(&acme, WorkOrigin::Generated));
+        set.hold(start(&beta, WorkOrigin::Accepted));
+        let copy = set.attached();
+        assert_eq!(set.take_work().iter().count(), 2);
+        assert!(matches!(set.work(), BranchHolds::None));
+        assert_eq!(copy.origin(), WorkOrigin::Accepted);
+        assert!(is_busy(&acme) && is_busy(&beta), "the copy is counted too");
+        let without_an_answer = copy.detached();
+        assert!(without_an_answer.is_empty());
+        copy.ack_success();
+        drop(copy);
+        assert!(is_busy(&acme) && is_busy(&beta));
+        drop(without_an_answer);
+        assert!(!is_busy(&acme) && !is_busy(&beta));
+
+        assert_eq!(set.is_empty(), messages == 0);
+        set.ack_success();
+        for completion in completions {
+            assert_eq!(completion.wait().await, AckOutcome::Ack);
+        }
+    }
 }
 
 /// Two rows of one batch that `branch` accepted.

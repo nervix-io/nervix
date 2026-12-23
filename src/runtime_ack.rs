@@ -142,10 +142,27 @@ pub struct AckHandle {
 /// counts its rows together, so a row's set in a batch keeps no count of its own.
 ///
 /// Every row of every batch has a set, and each consumer of a batch gets a copy of all of them. So
-/// a set takes three words, and one without a share is copied and dropped without the heap.
+/// a set takes three words, one look tells what it holds, and a row in a batch whose source waits
+/// for at most one answer needs nothing on the heap.
 #[derive(Debug, Clone, Default)]
-pub struct AckSet {
-    shares: Option<Box<AckShares>>,
+pub struct AckSet(AckSetParts);
+
+/// The shares of a set and the branches that count its message, by which of them there are.
+#[derive(Debug, Clone, Default)]
+enum AckSetParts {
+    #[default]
+    Neither,
+    /// One share, and no branch counts the message through this set.
+    Share(AckHandle),
+    /// The message is counted, and nobody waits for its answer.
+    Work(BranchHolds),
+    /// A share of a counted message, or the shares of several messages.
+    Both(Box<SharesAndWork>),
+}
+
+#[derive(Debug, Clone)]
+struct SharesAndWork {
+    shares: AckShares,
     work: BranchHolds,
 }
 
@@ -974,33 +991,58 @@ impl AckSet {
     }
 
     fn of_handle(handle: AckHandle) -> Self {
-        Self {
-            shares: Some(Box::new(AckShares::One(handle))),
-            work: BranchHolds::None,
+        Self(AckSetParts::Share(handle))
+    }
+
+    fn of_parts(shares: Option<AckShares>, work: BranchHolds) -> Self {
+        Self(match (shares, work) {
+            (None, BranchHolds::None) => AckSetParts::Neither,
+            (None, work) => AckSetParts::Work(work),
+            (Some(AckShares::One(handle)), BranchHolds::None) => AckSetParts::Share(handle),
+            (Some(shares), work) => AckSetParts::Both(Box::new(SharesAndWork { shares, work })),
+        })
+    }
+
+    fn into_parts(self) -> (Option<AckShares>, BranchHolds) {
+        match self.0 {
+            AckSetParts::Neither => (None, BranchHolds::None),
+            AckSetParts::Share(handle) => (Some(AckShares::One(handle)), BranchHolds::None),
+            AckSetParts::Work(work) => (None, work),
+            AckSetParts::Both(both) => {
+                let SharesAndWork { shares, work } = *both;
+                (Some(shares), work)
+            }
         }
     }
 
     fn handles(&self) -> &[AckHandle] {
-        match &self.shares {
-            Some(shares) => shares.handles(),
-            None => &[],
+        match &self.0 {
+            AckSetParts::Neither | AckSetParts::Work(_) => &[],
+            AckSetParts::Share(handle) => std::slice::from_ref(handle),
+            AckSetParts::Both(both) => both.shares.handles(),
         }
     }
 
-    fn attached_shares(&self, receivers: usize) -> Option<Box<AckShares>> {
-        self.shares
-            .as_ref()
-            .map(|shares| Box::new(shares.attached_for_receivers(receivers)))
+    fn handles_mut(&mut self) -> &mut [AckHandle] {
+        match &mut self.0 {
+            AckSetParts::Neither | AckSetParts::Work(_) => &mut [],
+            AckSetParts::Share(handle) => std::slice::from_mut(handle),
+            AckSetParts::Both(both) => both.shares.handles_mut(),
+        }
     }
 
     /// The branches that count the message this set stands for, while it is outside a batch.
     pub(crate) fn work(&self) -> &BranchHolds {
-        &self.work
+        match &self.0 {
+            AckSetParts::Neither | AckSetParts::Share(_) => &BranchHolds::None,
+            AckSetParts::Work(work) => work,
+            AckSetParts::Both(both) => &both.work,
+        }
     }
 
     /// Whether the message came of what its branch accepted. One that no branch counts did too.
     pub(crate) fn origin(&self) -> WorkOrigin {
-        match self.work.origin() {
+        match self.work().origin() {
             Some(origin) => origin,
             None => WorkOrigin::Accepted,
         }
@@ -1008,11 +1050,15 @@ impl AckSet {
 
     /// Keep the message counted in the branch `hold` counts it in.
     pub(crate) fn hold(&mut self, hold: BranchHold) {
-        self.work.add(hold);
+        let (shares, mut work) = std::mem::take(self).into_parts();
+        work.add(hold);
+        *self = Self::of_parts(shares, work);
     }
 
     pub(crate) fn take_work(&mut self) -> BranchHolds {
-        std::mem::take(&mut self.work)
+        let (shares, work) = std::mem::take(self).into_parts();
+        *self = Self::of_parts(shares, BranchHolds::None);
+        work
     }
 
     /// Keep the branch of `hold` counted until each of this set's shares has its answer. Messages
@@ -1022,10 +1068,7 @@ impl AckSet {
         hold: &BranchHold,
         latest: &mut Option<AwaitingBranches>,
     ) {
-        let Some(shares) = &mut self.shares else {
-            return;
-        };
-        for handle in shares.handles_mut() {
+        for handle in self.handles_mut() {
             let before = handle.awaited_by.take();
             let shared = latest
                 .as_ref()
@@ -1043,10 +1086,7 @@ impl AckSet {
     /// The message without its acknowledgement, for a consumer that answers none. It stays counted
     /// in its branch.
     pub(crate) fn detached(&self) -> Self {
-        Self {
-            shares: None,
-            work: self.work.clone(),
-        }
+        Self::of_parts(None, self.work().clone())
     }
 
     pub fn root() -> (Self, AckCompletion) {
@@ -1097,7 +1137,7 @@ impl AckSet {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.shares.is_none()
+        self.handles().is_empty()
     }
 
     pub fn attached(&self) -> Self {
@@ -1107,16 +1147,12 @@ impl AckSet {
     /// Another share of the message for readers that keep no branch alive: the message's source
     /// waits for this share's answer, but no branch does.
     pub(crate) fn attached_for_readers(&self) -> Self {
-        let mut shares = self.attached_shares(1);
-        if let Some(shares) = &mut shares {
-            for handle in shares.handles_mut() {
-                handle.awaited_by = None;
-            }
+        let mut attached = self.attached();
+        attached.take_work();
+        for handle in attached.handles_mut() {
+            handle.awaited_by = None;
         }
-        Self {
-            shares,
-            work: BranchHolds::None,
-        }
+        attached
     }
 
     /// Splits this set into `shares` sets that each resolve one share of its acknowledgement, and
@@ -1146,10 +1182,17 @@ impl AckSet {
     /// One shared attached clone delivered to `receivers` consumers, each of
     /// which resolves its own share exactly once.
     pub fn attached_for_receivers(&self, receivers: usize) -> Self {
-        Self {
-            shares: self.attached_shares(receivers),
-            work: self.work.clone(),
-        }
+        Self(match &self.0 {
+            AckSetParts::Neither => AckSetParts::Neither,
+            AckSetParts::Share(handle) => {
+                AckSetParts::Share(handle.clone_attached_for_receivers(receivers))
+            }
+            AckSetParts::Work(work) => AckSetParts::Work(work.clone()),
+            AckSetParts::Both(both) => AckSetParts::Both(Box::new(SharesAndWork {
+                shares: both.shares.attached_for_receivers(receivers),
+                work: both.work.clone(),
+            })),
+        })
     }
 
     #[cfg(test)]
@@ -1166,17 +1209,19 @@ impl AckSet {
     where
         I: IntoIterator<Item = Self>,
     {
-        let mut merged = Self::empty();
+        let mut shares: Option<AckShares> = None;
+        let mut work = BranchHolds::None;
         for set in sets {
-            if let Some(further) = set.shares {
-                match &mut merged.shares {
-                    Some(shares) => shares.join(*further),
-                    None => merged.shares = Some(further),
+            let (further, counted) = set.into_parts();
+            if let Some(further) = further {
+                match &mut shares {
+                    Some(shares) => shares.join(further),
+                    None => shares = Some(further),
                 }
             }
-            merged.work.extend(set.work);
+            work.extend(counted);
         }
-        merged
+        Self::of_parts(shares, work)
     }
 
     pub fn ack_success(&self) {
