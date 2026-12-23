@@ -771,7 +771,7 @@ class InventoryTests(unittest.TestCase):
             "runtime-checkpoint-description-wire": 4,
             "runtime-checkpoint-listing-malformed": 8,
             "runtime-checkpoint-listing-owner": 8,
-            "runtime-state-store-checkpoints": 40,
+            "runtime-state-store-checkpoints": 41,
             "scheduled-units": 43,
             "wasm-stored-checkpoints": 34,
             "wasm-stored-checkpoints-malformed": 7,
