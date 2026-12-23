@@ -38839,7 +38839,9 @@ async fn when_http_payload_is_posted_to_node(
 
 /// Posts each line of the step's text as one payload to `node_id`, the next one once the endpoint has
 /// answered the last.
-#[when(expr = "http payloads are posted in order to node {string} with host {string} path {string}")]
+#[when(
+    expr = "http payloads are posted in order to node {string} with host {string} path {string}"
+)]
 async fn when_http_payloads_are_posted_in_order_to_node(
     world: &mut ScenarioWorld,
     node_id: String,
