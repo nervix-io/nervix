@@ -50,6 +50,7 @@ Usage:
   just chaos run stopped-requests --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run iceberg-commit-drop --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run paused-subscriber --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run crowded-relays --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run mixed-instability --image IMAGE [--seed N] [--duration 30m] [--policy POLICY]
       [--coverage LIST] [--plan FILE] [--max-memory-bytes N] [--max-recovery-backlog N] [--max-pending N]
   just chaos replay RUN_DIRECTORY [--artifacts DIR] [--run-id ID] [--timeout SECONDS]
@@ -262,6 +263,9 @@ paused-subscriber  A freeze of the node a client subscribes through, longer than
                    a silent node up and shorter than the cluster's node-unavailability timeout,
                    while the relay it follows runs on another node, judged by an exact ledger of the
                    rows the client received (three-node)
+crowded-relays  A small server that owns sixteen relays takes a burst for all of them at once from an
+                acknowledged and an unacknowledged Kafka source on two other nodes, judged strictly:
+                every record exactly once and no negative acknowledgement (three-node)
 EOF
 }
 
@@ -310,7 +314,7 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors)
+            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | crowded-relays)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal)
