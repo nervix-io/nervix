@@ -13,7 +13,6 @@
 )]
 
 use futures_util::FutureExt as _;
-use meticulous::{OptionExt as _, ResultExt as _};
 use openraft::type_config::{
     TypeConfigExt as _, alias::WatchSenderOf, async_runtime::watch::WatchSender as _,
 };
