@@ -16,8 +16,8 @@ use nervix_interconnect::PartitionKeyOfferEnd;
 
 use super::*;
 use crate::runtime::{
-    parametrizer_partition::TestBranchPartition, processor_partition_moves::OfferedKey,
-    test_fixtures::unpaced_domain_state,
+    parametrizer_partition::TestBranchPartition, partition_claims::PartitionClaimError,
+    processor_partition_moves::OfferedKey, test_fixtures::unpaced_domain_state,
 };
 
 /// The lifetime every offered key's branch goes on as.
