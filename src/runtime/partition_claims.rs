@@ -1070,15 +1070,18 @@ impl Runtime {
             }
             PartitionClaimError::Request { .. } => match RetryEnd::of(error) {
                 Some(RetryEnd::RunEnded) => ClaimStepWait::Now,
-                // The member left, or this node has no interconnect yet: a revision names the
-                // unit's next owner.
-                Some(RetryEnd::MemberLeft) | None => ClaimStepWait::Revision,
+                // A revision names the unit's next owner.
+                Some(RetryEnd::MemberLeft) => ClaimStepWait::Revision,
+                // A request with no end of its retries was never sent: this node has no
+                // interconnect, and nothing announces one, since a node attaches its interconnect
+                // as it joins, before any graph runs.
                 Some(
                     RetryEnd::TransportStopped
                     | RetryEnd::CallerStopped
                     | RetryEnd::DeadlinePassed
                     | RetryEnd::Unavoidable,
-                ) => ClaimStepWait::Never,
+                )
+                | None => ClaimStepWait::Never,
             },
             PartitionClaimError::Refused { unit, failure, .. } => match failure {
                 RemoteOperationFailure::NotReady { .. }
@@ -1517,11 +1520,12 @@ mod tests {
         );
     }
 
-    /// A step that fails because this node has no way to the owner yet, such as a restored unit's
-    /// catalog read before its node joined the interconnect, waits for the domain's next installed
-    /// revision with no timer, and is taken again once that revision arrives.
+    /// A step whose holder's owner left the cluster waits for the domain's next installed
+    /// revision, which names the unit's next owner, with no timer, and is taken again once it
+    /// arrives. A step this node could not send at all, having no interconnect, fails at once:
+    /// nothing announces an interconnect, which a node attaches as it joins.
     #[nervix_primitives::test]
-    async fn a_step_with_no_way_to_its_owner_is_taken_again_with_the_next_revision() {
+    async fn a_step_whose_owner_left_is_taken_again_with_the_next_revision() {
         use futures_util::FutureExt as _;
         use nervix_models::{DomainName, ModelKind, ModelName};
         use nervix_primitives::sync::atomic::{AtomicU64, Ordering};
@@ -1543,7 +1547,8 @@ mod tests {
                     Err(Report::new(PartitionClaimError::Request {
                         entity,
                         unit: Unit::partition(1),
-                    }))
+                    })
+                    .attach_printable(nervix_interconnect::RetryEnd::MemberLeft))
                 } else {
                     Ok(attempt)
                 }
@@ -1562,6 +1567,22 @@ mod tests {
             "the next installed revision takes the step again, found {taken:?}"
         );
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        let unsent = runtime
+            .until_partition_step(&domain, &entity, &ended, || {
+                let entity = entity.clone();
+                async move {
+                    Err::<(), _>(Report::new(PartitionClaimError::Request {
+                        entity,
+                        unit: Unit::partition(1),
+                    }))
+                }
+            })
+            .now_or_never();
+        assert!(
+            matches!(unsent, Some(Some(Err(_)))),
+            "a step this node cannot send fails at once, found {unsent:?}"
+        );
     }
 
     #[test]

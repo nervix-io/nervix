@@ -649,6 +649,20 @@ impl<'unit> DrivenClaims<'unit> {
         );
     }
 
+    /// The report that a read of the unit's catalog failed, as each one does on a node no holder
+    /// answers on.
+    async fn failed_catalog_read(&mut self) -> ClaimProgress {
+        let report = timeout(WAIT, self.reports.recv())
+            .await
+            .expect("a unit that may owe a holder a forget reads its catalog without input");
+        let Some(ProcessorNodeCommand::PartitionClaim(failed @ ClaimProgress::CatalogRead(Err(_)))) =
+            report
+        else {
+            panic!("the read of a catalog no holder answers reports its failure");
+        };
+        failed
+    }
+
     /// The next report that a stored lifecycle names a key, or that a holder was asked to forget
     /// one. The catalog reads and claims of the test's node fail, and it skips their reports.
     async fn next_settlement(&mut self) -> ClaimProgress {
@@ -873,9 +887,10 @@ async fn a_restored_unit_tells_the_holders_that_still_name_its_keys_to_forget_th
     let partition = unit.follow_partition();
     partition.replace(1, [(beta.clone(), 4)]);
     let instances = unit.restored_branches(&[(&beta, 4)]).await;
-    // No holder answers on this node, so the read the unit started itself waits for what can end
-    // its failure, and the test answers for its holders.
     let mut claims = DrivenClaims::begin(&unit, instances);
+    // This node has no interconnect, so the read the unit started itself fails at once and reports
+    // it.
+    claims.failed_catalog_read().await;
 
     let outcome = claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta, &zeta]))));
     assert!(outcome.released.is_empty());

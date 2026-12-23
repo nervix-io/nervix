@@ -2873,13 +2873,14 @@ ready or unknown, or holders that hold indistinguishable copies of the key, are 
 what they publish about the transition changes: on this node's own holdings registry when this node
 owns the holder, and through the node's held question to the holder's owner otherwise ([Awaited
 Partition Holdings](interconnect.md#awaited-partition-holdings)). Every other failure fails the same
-way however often it is taken: a refusal the holder failed, an answer of another kind, a key or a
-placement this node cannot read, a fetched checkpoint or row that does not decode or install, a
-lookup larger than its whole memory class. The step reports it once, at `error`, and is not taken
-again; the key's parked input stays parked, holding the unit's input back once its bound is full. A
-processor claimant's save of the lifecycle that names its installed claims is not taken again either
-when it fails: it is reported once, and those claims wait for the unit's next snapshot. The end of
-the unit's moves ends every step that waits.
+way however often it is taken: a request this node cannot send because it has no interconnect, which
+a node attaches as it joins, before any graph runs, a refusal the holder failed, an answer of
+another kind, a key or a placement this node cannot read, a fetched checkpoint or row that does not
+decode or install, a lookup larger than its whole memory class. The step reports it once, at
+`error`, and is not taken again; the key's parked input stays parked, holding the unit's input back
+once its bound is full. A processor claimant's save of the lifecycle that names its installed claims
+is not taken again either when it fails: it is reported once, and those claims wait for the unit's
+next snapshot. The end of the unit's moves ends every step that waits.
 
 A materialized read of a key whose row may still lie in its holder reads the key's unit under the
 current count, then the holder, then the current unit again. The holder's row is the value that was
