@@ -941,8 +941,8 @@ const LONG_BATCH: usize = 128;
 
 /// An emitter whose error arm only logs hands the records of a batch it gave up to that arm one by
 /// one, and every so often lets the node's other tasks run between two of them. A drop that arrives
-/// then reaches no record behind it: none of them is logged, and each is released as done and
-/// counted.
+/// then reaches no record behind it: none of them is logged, the emitter reports no failure, and
+/// each is released as done and counted.
 ///
 /// The batch waits in the buffer for a flush cadence the test never reaches, until a flush command
 /// publishes it. The publish finds no such host, and `GIVE UP AFTER 0s` gives the batch up at once.
@@ -1000,24 +1000,23 @@ fn a_drop_between_two_given_up_records_logs_none_behind_it() {
     });
 }
 
-/// Waits for the next event that reports the error of a record, as an error arm's `LOG` raises it,
-/// passing over the node's other events.
+/// Waits for the first event the node raises, which reports the error of a record, as an error
+/// arm's `LOG` raises it.
 async fn next_logged_record(events: &mut broadcast::Receiver<RuntimeEvent>) {
-    loop {
-        nervix_primitives::task::consume_budget().await;
-        let event = events
-            .recv()
-            .await
-            .assured("the test reads every event the node raises");
-        if is_logged_record(&event) {
-            return;
-        }
-    }
+    let event = events
+        .recv()
+        .await
+        .assured("the test reads every event the node raises");
+    assert!(
+        is_logged_record(&event),
+        "the node raises nothing before the arm logs its first record: {event:?}"
+    );
 }
 
-/// Counts the events that report the error of a record which arrived since `events` was last
-/// read, without waiting for more. The cooperative budget would read the channel as empty once
-/// the test spent it, so each read is made outside it.
+/// Counts the events the node raised since `events` was last read, without waiting for more. Each
+/// reports the error of a record, as an error arm's `LOG` raises it: the emitter reports no failure
+/// of its own. The cooperative budget would read the channel as empty once the test spent it, so
+/// each read is made outside it.
 async fn logged_records(events: &mut broadcast::Receiver<RuntimeEvent>) -> usize {
     let mut logged = 0_usize;
     loop {
@@ -1027,11 +1026,13 @@ async fn logged_records(events: &mut broadcast::Receiver<RuntimeEvent>) -> usize
             std::task::Poll::Pending => return logged,
             std::task::Poll::Ready(event) => {
                 let event = event.assured("the test reads every event the node raises");
-                if is_logged_record(&event) {
-                    logged = logged
-                        .checked_add(1)
-                        .assured("one batch logs fewer records than usize::MAX");
-                }
+                assert!(
+                    is_logged_record(&event),
+                    "the node raises only the records the arm logs: {event:?}"
+                );
+                logged = logged
+                    .checked_add(1)
+                    .assured("one batch logs fewer records than usize::MAX");
             }
         }
     }
