@@ -54,16 +54,13 @@ CREATE KAFKA CLIENT chaos_kept_kafka
 
 CREATE VHOST chaos_kept_edge chaos-kept.example;
 
-CREATE SIGNALING PROTOCOL chaos_kept_signals FORMAT JSON
-  ON CONNECT ACCEPT DATA SEND JAQ '{"ready":true}' WAIT JAQ '.ready == true' TIMEOUT 2m;
+CREATE SIGNALING PROTOCOL chaos_kept_signals FORMAT JSON ON CONNECT ACCEPT DATA SEND JAQ '{"ready":true}' WAIT JAQ '.ready == true' TIMEOUT 2m;
 
-CREATE WEBSOCKETS ENDPOINT chaos_kept_answered ON chaos_kept_edge PATH '/answered'
-  WITH SIGNALING PROTOCOL chaos_kept_signals;
+CREATE WEBSOCKETS ENDPOINT chaos_kept_answered ON chaos_kept_edge PATH '/answered' WITH SIGNALING PROTOCOL chaos_kept_signals;
 
 CREATE WEBSOCKETS ENDPOINT chaos_kept_streamed ON chaos_kept_edge PATH '/streamed';
 
-CREATE WEBSOCKETS ENDPOINT chaos_kept_ahead ON chaos_kept_edge PATH '/ahead'
-  WITH SIGNALING PROTOCOL chaos_kept_signals;
+CREATE WEBSOCKETS ENDPOINT chaos_kept_ahead ON chaos_kept_edge PATH '/ahead' WITH SIGNALING PROTOCOL chaos_kept_signals;
 
 CREATE HTTP ENDPOINT chaos_kept_posted ON chaos_kept_edge PATH '/posted';
 
@@ -71,8 +68,7 @@ CREATE HTTP ENDPOINT chaos_kept_posted ON chaos_kept_edge PATH '/posted';
 // every frame the client sends during a pause. This ingestor answers a frame once its record has
 // reached the output.
 CREATE WEBSOCKETS ENDPOINT INGESTOR chaos_kept_answered_source
-  FROM chaos_kept_answered MODE ACK MAX 64 ACK TIMEOUT 2m
-  ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME
+  FROM chaos_kept_answered MODE ACK MAX 64 ACK TIMEOUT 2m ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME
   DECODE USING chaos_kept_json
   TO chaos_kept_answered_records
     INHERIT ALL
@@ -80,8 +76,7 @@ CREATE WEBSOCKETS ENDPOINT INGESTOR chaos_kept_answered_source
     FLUSH IMMEDIATE;
 
 CREATE WEBSOCKETS ENDPOINT INGESTOR chaos_kept_streamed_source
-  FROM chaos_kept_streamed MODE NO ACK
-  ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE
+  FROM chaos_kept_streamed MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE
   DECODE USING chaos_kept_json
   TO chaos_kept_streamed_records
     INHERIT ALL
@@ -92,8 +87,7 @@ CREATE WEBSOCKETS ENDPOINT INGESTOR chaos_kept_streamed_source
 // pause at once. The second answers, and lets a frame wait until the pause is over. So a frame can be
 // taken while its client still waits for the answer.
 CREATE WEBSOCKETS ENDPOINT INGESTOR chaos_kept_ahead_source
-  FROM chaos_kept_ahead MODE NO ACK
-  ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE
+  FROM chaos_kept_ahead MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE
   DECODE USING chaos_kept_json
   TO chaos_kept_ahead_records
     INHERIT ALL
@@ -101,8 +95,7 @@ CREATE WEBSOCKETS ENDPOINT INGESTOR chaos_kept_ahead_source
     FLUSH IMMEDIATE;
 
 CREATE WEBSOCKETS ENDPOINT INGESTOR chaos_kept_ahead_answers
-  FROM chaos_kept_ahead MODE ACK MAX 64 ACK TIMEOUT 2m
-  ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME
+  FROM chaos_kept_ahead MODE ACK MAX 64 ACK TIMEOUT 2m ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME
   DECODE USING chaos_kept_json
   TO chaos_kept_copies
     INHERIT ALL
@@ -111,8 +104,7 @@ CREATE WEBSOCKETS ENDPOINT INGESTOR chaos_kept_ahead_answers
 
 // A post that arrives while this ingestor is paused is kept and answered 202 at once.
 CREATE HTTP ENDPOINT INGESTOR chaos_kept_posted_source
-  FROM chaos_kept_posted MODE NO ACK
-  ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE
+  FROM chaos_kept_posted MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE
   DECODE USING chaos_kept_json
   TO chaos_kept_posted_records
     INHERIT ALL
@@ -122,8 +114,7 @@ CREATE HTTP ENDPOINT INGESTOR chaos_kept_posted_source
 // Six more ingestors take every frame of the answering endpoint and answer it too. The scenario drops
 // them one after another, and the client must hear nothing of it.
 CREATE WEBSOCKETS ENDPOINT INGESTOR chaos_kept_extra_1
-  FROM chaos_kept_answered MODE ACK MAX 64 ACK TIMEOUT 2m
-  ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME
+  FROM chaos_kept_answered MODE ACK MAX 64 ACK TIMEOUT 2m ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME
   DECODE USING chaos_kept_json
   TO chaos_kept_copies
     INHERIT ALL
@@ -131,8 +122,7 @@ CREATE WEBSOCKETS ENDPOINT INGESTOR chaos_kept_extra_1
     FLUSH IMMEDIATE;
 
 CREATE WEBSOCKETS ENDPOINT INGESTOR chaos_kept_extra_2
-  FROM chaos_kept_answered MODE ACK MAX 64 ACK TIMEOUT 2m
-  ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME
+  FROM chaos_kept_answered MODE ACK MAX 64 ACK TIMEOUT 2m ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME
   DECODE USING chaos_kept_json
   TO chaos_kept_copies
     INHERIT ALL
@@ -140,8 +130,7 @@ CREATE WEBSOCKETS ENDPOINT INGESTOR chaos_kept_extra_2
     FLUSH IMMEDIATE;
 
 CREATE WEBSOCKETS ENDPOINT INGESTOR chaos_kept_extra_3
-  FROM chaos_kept_answered MODE ACK MAX 64 ACK TIMEOUT 2m
-  ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME
+  FROM chaos_kept_answered MODE ACK MAX 64 ACK TIMEOUT 2m ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME
   DECODE USING chaos_kept_json
   TO chaos_kept_copies
     INHERIT ALL
@@ -149,8 +138,7 @@ CREATE WEBSOCKETS ENDPOINT INGESTOR chaos_kept_extra_3
     FLUSH IMMEDIATE;
 
 CREATE WEBSOCKETS ENDPOINT INGESTOR chaos_kept_extra_4
-  FROM chaos_kept_answered MODE ACK MAX 64 ACK TIMEOUT 2m
-  ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME
+  FROM chaos_kept_answered MODE ACK MAX 64 ACK TIMEOUT 2m ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME
   DECODE USING chaos_kept_json
   TO chaos_kept_copies
     INHERIT ALL
@@ -158,8 +146,7 @@ CREATE WEBSOCKETS ENDPOINT INGESTOR chaos_kept_extra_4
     FLUSH IMMEDIATE;
 
 CREATE WEBSOCKETS ENDPOINT INGESTOR chaos_kept_extra_5
-  FROM chaos_kept_answered MODE ACK MAX 64 ACK TIMEOUT 2m
-  ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME
+  FROM chaos_kept_answered MODE ACK MAX 64 ACK TIMEOUT 2m ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME
   DECODE USING chaos_kept_json
   TO chaos_kept_copies
     INHERIT ALL
@@ -167,8 +154,7 @@ CREATE WEBSOCKETS ENDPOINT INGESTOR chaos_kept_extra_5
     FLUSH IMMEDIATE;
 
 CREATE WEBSOCKETS ENDPOINT INGESTOR chaos_kept_extra_6
-  FROM chaos_kept_answered MODE ACK MAX 64 ACK TIMEOUT 2m
-  ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME
+  FROM chaos_kept_answered MODE ACK MAX 64 ACK TIMEOUT 2m ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME
   DECODE USING chaos_kept_json
   TO chaos_kept_copies
     INHERIT ALL
