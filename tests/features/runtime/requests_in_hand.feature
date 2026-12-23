@@ -374,7 +374,8 @@ Feature: Planned operations and the requests Nervix has in hand
   # The node has no place to decode the batch, or to compute what it costs its ingestor's allowance, so
   # Nervix has not admitted it, and no stop waits for it. The ingestor leaves it to its producer and
   # ends without waiting for a place. The lowered limit makes the cost of a single batch wait for a
-  # place too, as a larger computation does.
+  # place too, as a larger computation does. A raw session reads the refusal itself. The Rust client
+  # keeps a batch refused for now, and reports it once the stop has ended its producer.
   @requests_in_hand_undecoded_client_batch @client_ingestor
   Scenario Outline: A STOP leaves a client batch that still waits to be <step> to its producer and finishes on <cluster_size> nodes
     Given node-1 starts with vm-inline-row-limit = 0
@@ -412,14 +413,14 @@ Feature: Planned operations and the requests Nervix has in hand
       STOP;
       """
     Then within "60s" the background Plexus execution reaches a successful outcome
-    And batch "undecoded" is not admitted because "suspended"
+    And batch "undecoded" is not admitted because "<cause>"
 
     Examples:
-      | step    | rate_limit                                                   | session                 | cluster_size |
-      | decoded |                                                              | client "app"            | 1            |
-      | decoded |                                                              | WebSocket session "app" | 3            |
-      | costed  | RATE LIMIT 8 OF payload.rows + CAST::<U64>(1) PER 1s BURST 8 | client "app"            | 1            |
-      | costed  | RATE LIMIT 8 OF payload.rows + CAST::<U64>(1) PER 1s BURST 8 | WebSocket session "app" | 3            |
+      | step    | rate_limit                                                   | session                 | cause          | cluster_size |
+      | decoded |                                                              | client "app"            | producer ended | 1            |
+      | decoded |                                                              | WebSocket session "app" | suspended      | 3            |
+      | costed  | RATE LIMIT 8 OF payload.rows + CAST::<U64>(1) PER 1s BURST 8 | client "app"            | producer ended | 1            |
+      | costed  | RATE LIMIT 8 OF payload.rows + CAST::<U64>(1) PER 1s BURST 8 | WebSocket session "app" | suspended      | 3            |
 
   # The batch costs more than its ingestor's allowance ever holds, so Nervix takes it in only to reject
   # it, and the ingestor's own arm sends its error into the graph. The node has no place to compute what

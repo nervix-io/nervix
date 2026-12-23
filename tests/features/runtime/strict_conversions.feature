@@ -668,6 +668,8 @@ Feature: Strict conversions
         number I64,
         small U8
       );
+      CREATE SCHEMA public_peak ( highest I64 );
+      CREATE SCHEMA secret_peak ( highest I64 SENSITIVE );
       CREATE SCHEMA conversion_error (
         input_id STRING,
         route STRING,
@@ -680,6 +682,8 @@ Feature: Strict conversions
       CREATE RELAY public_values SCHEMA public_value UNPARAMETRIZED;
       CREATE RELAY secret_values SCHEMA secret_value UNPARAMETRIZED;
       CREATE RELAY leaked_values SCHEMA leaked_value UNPARAMETRIZED;
+      CREATE RELAY public_peaks SCHEMA public_peak UNPARAMETRIZED;
+      CREATE RELAY secret_peaks SCHEMA secret_peak UNPARAMETRIZED;
       CREATE RELAY conversion_errors SCHEMA conversion_error UNPARAMETRIZED;
       CREATE VHOST edge guarded-conversions-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT guarded_ingress ON edge PATH '/guarded';
@@ -720,6 +724,26 @@ Feature: Strict conversions
           SET input_id = input.id,
               route = 'leaked',
               error_message = error.message;
+      CREATE WINDOW PROCESSOR public_window
+        FROM guarded_sources
+        WIDTH 1 MESSAGES STEP 1 MESSAGES
+        UNPARAMETRIZED
+        ON EVALUATION ERROR SEND TO conversion_errors
+          SET input_id = input.id,
+              route = 'public window',
+              error_message = error.message
+        TO public_peaks
+          SET highest = MAX(PARSE::< I64 >(input.public_text));
+      CREATE WINDOW PROCESSOR secret_window
+        FROM guarded_sources
+        WIDTH 1 MESSAGES STEP 1 MESSAGES
+        UNPARAMETRIZED
+        ON EVALUATION ERROR SEND TO conversion_errors
+          SET input_id = input.id,
+              route = 'secret window',
+              error_message = error.message
+        TO secret_peaks
+          SET highest = MAX(PARSE::< I64 >(input.secret_text));
       CREATE SUBSCRIPTION conversion_errors_subscription TO conversion_errors;
       START;
       """
@@ -732,6 +756,8 @@ Feature: Strict conversions
       "input_id":"malformed" | "route":"public" | cast_failed: PARSE text 'public-4x2' is not an integer at
       "input_id":"malformed" | "route":"secret" | cast_failed: PARSE text is not an integer at
       "input_id":"malformed" | "route":"leaked" | cast_failed: PARSE text 'secret-4x2' is not an integer at
+      "input_id":"malformed" | "route":"public window" | cast_failed: PARSE text 'public-4x2' is not an integer
+      "input_id":"malformed" | "route":"secret window" | cast_failed: PARSE text is not an integer
       "input_id":"too-large" | "route":"public" | cast_failed: CAST number 256 does not fit U8 at
       "input_id":"too-large" | "route":"secret" | cast_failed: CAST number does not fit U8 at
       "input_id":"too-large" | "route":"leaked" | cast_failed: CAST number 257 does not fit U8 at
