@@ -676,7 +676,7 @@ async fn a_frame_one_ingestor_took_is_not_called_off_while_another_starts() {
             "the frame's answer waits for both ingestors"
         );
         assert!(
-            !pause.abandon_waiting(),
+            !pause.call_off(),
             "the running ingestor has the frame already"
         );
         websocket.start_next_copy().await;
@@ -712,7 +712,7 @@ async fn a_frame_an_ingestor_kept_without_an_answer_is_not_called_off() {
             "the frame's answer waits for the pause to end"
         );
         assert!(
-            !pause.abandon_waiting(),
+            !pause.call_off(),
             "the ingestor that does not answer has the frame already"
         );
         websocket.end_pause();
@@ -745,7 +745,7 @@ async fn a_frame_called_off_while_every_ingestor_holds_it_reaches_none() {
             Poll::Pending,
             "the frame waits for the pause to end"
         );
-        assert!(pause.abandon_waiting(), "no ingestor has the frame yet");
+        assert!(pause.call_off(), "no ingestor has the frame yet");
     }
     websocket.end_pause();
     let reopened = websocket.upgrade();
@@ -816,6 +816,29 @@ async fn a_connection_keeps_an_ingestor_that_restarts_outside_a_pause() {
         assert!(told.is_accepted(), "the frame's client is told {told:?}");
     }
     websocket.deliver(&connection, 3, 2).await;
+    websocket.finish().await;
+}
+
+/// A copy can stop outside any pause after it took a frame and before the graph acknowledged that
+/// frame. The ingestor goes on, so the frame's client is told that it completed once it was
+/// delivered.
+#[nervix_primitives::test]
+async fn a_frame_a_stopped_copy_took_is_answered_once_it_was_delivered() {
+    let mut websocket = WebsocketDomain::running(&[answering(&event_ingestor())]).await;
+    let connection = websocket.upgrade();
+    let mut waiting = std::pin::pin!(connection.send(1));
+    assert_eq!(
+        futures_util::poll!(waiting.as_mut()),
+        Poll::Pending,
+        "the frame's answer waits until the relay handed on its row"
+    );
+    let (told, rows) = futures_util::future::join(waiting, async {
+        websocket.stop_copy().await;
+        next_user_ids(&mut websocket.delivered, 1, "the frame's row").await
+    })
+    .await;
+    assert!(told.is_accepted(), "the frame's client is told {told:?}");
+    assert_eq!(rows, vec![1]);
     websocket.finish().await;
 }
 

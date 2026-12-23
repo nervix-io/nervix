@@ -65,20 +65,36 @@ impl<IO: AsyncRead + Unpin> RefusedTransport<IO> {
 
 /// The answers the node owes the client of one connection.
 ///
-/// The idle deadline ends a connection whose client stopped talking. A client whose request the
-/// node is still answering is waiting on the node instead, so while an answer is owed the
-/// connection is not idle: its idle deadline holds, and it starts again once the answer is ready.
-/// The answer's own bounds end that wait, such as an endpoint's `ACK TIMEOUT`, the client leaving,
-/// which Hyper's read for the client's end still notices, or the node's shutdown.
+/// The idle deadline ends a connection whose client stopped talking. A client whose request or
+/// WebSocket frame the node is still answering is waiting on the node instead, so while an answer is
+/// owed the connection is not idle: its idle deadline holds, and it starts again once the answer is
+/// ready. The answer's own bounds end that wait, such as an endpoint's `ACK TIMEOUT`, the client
+/// leaving, which Hyper's read for the client's end still notices, or the node's shutdown.
 #[derive(Clone)]
 pub(in crate::application) struct OwedAnswers(watch::Sender<usize>);
 impl OwedAnswers {
+    /// Runs `answer`, the node's work on one answer, to its end, and owes the client that answer
+    /// while the client has to wait for it. An answer that is ready at once keeps no one waiting.
+    pub(in crate::application) async fn owe_until_ready<T>(
+        &self,
+        mut answer: Pin<&mut impl Future<Output = T>>,
+    ) -> T {
+        let mut owed = None;
+        std::future::poll_fn(|cx| {
+            let polled = answer.as_mut().poll(cx);
+            if polled.is_pending() && owed.is_none() {
+                owed = Some(self.owe());
+            }
+            polled
+        })
+        .await
+    }
     /// Owe the client one answer until the returned answer drops.
-    pub(in crate::application) fn owe(&self) -> OwedAnswer {
+    fn owe(&self) -> OwedAnswer {
         self.0.send_modify(|owed| {
             *owed = owed.checked_add(1).assured(
-                "a connection owes one answer for each request it is answering, and HTTP/1 \
-                 answers one request at a time",
+                "a connection owes one answer for each request or frame it is answering, and both \
+                 HTTP/1 and an endpoint's WebSocket session answer one at a time",
             );
         });
         OwedAnswer(self.0.clone())
@@ -86,7 +102,7 @@ impl OwedAnswers {
 }
 
 /// One answer the node owes on its connection, which is no longer owed once this drops.
-pub(in crate::application) struct OwedAnswer(watch::Sender<usize>);
+struct OwedAnswer(watch::Sender<usize>);
 impl Drop for OwedAnswer {
     fn drop(&mut self) {
         self.0.send_modify(|owed| {
@@ -525,7 +541,7 @@ mod grpc_http2_tests;
     not(any(feature = "shuttle", feature = "loom", feature = "deloxide"))
 ))]
 mod tests {
-    use nervix_primitives::sync::{Semaphore, StdArc};
+    use nervix_primitives::sync::{Semaphore, StdArc, oneshot};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use ubyte::ByteUnit;
 
@@ -680,6 +696,32 @@ mod tests {
         );
     }
 
+    /// The client is owed an answer only while it has to wait for it, so an answer that is ready at
+    /// once owes nothing.
+    #[nervix_primitives::test]
+    async fn an_answer_is_owed_only_while_its_client_waits_for_it() {
+        let (_peer, mut stream) = connection(Duration::from_secs(1));
+        let answers = stream.owed_answers();
+        let watched = stream
+            .answers
+            .as_mut()
+            .assured("the stream watches the answers it handed out");
+        let ready = std::pin::pin!(std::future::ready("answer"));
+        assert_eq!(answers.owe_until_ready(ready).await, "answer");
+        assert!(!watched.changed());
+
+        let (finish, finished) = oneshot::channel();
+        let finished = std::pin::pin!(finished);
+        let mut waiting = std::pin::pin!(answers.owe_until_ready(finished));
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        assert!(watched.changed() && watched.owed);
+        finish
+            .send("answer")
+            .assured("the client still waits for its answer");
+        assert_eq!(waiting.await, Ok("answer"));
+        assert!(watched.changed() && !watched.owed);
+    }
+
     /// A connection no answer is owed on keeps its idle deadline, even once its server asked for
     /// the answers it could owe.
     #[nervix_primitives::test(start_paused = true)]
@@ -721,12 +763,13 @@ mod tests {
         let served = nervix_primitives::task::spawn(http_builder(settings).serve_connection(
             TokioIo::new(stream),
             service_fn(move |_request| {
-                let owed = answers.owe();
+                let answers = answers.clone();
                 service_called.notify_one();
                 let ready = Arc::clone(&service_ready);
                 async move {
-                    ready.notified().await;
-                    drop(owed);
+                    answers
+                        .owe_until_ready(std::pin::pin!(ready.notified()))
+                        .await;
                     Ok::<_, std::convert::Infallible>(Response::new(Empty::<Bytes>::new()))
                 }
             }),

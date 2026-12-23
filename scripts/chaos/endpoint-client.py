@@ -18,13 +18,15 @@ posts        Posts every record of the input file once to an HTTP endpoint route
              turn. Nothing is attempted again: the one answer a post gets is the endpoint's verdict
              on its record. Every post is one ledger line, with its status and retry delay or the
              error that ended it.
-connections  Sends every record of the input file once as a WebSocket text frame, from three workers
-             per node, each due one record per interval on the monotonic clock. The first keeps one
-             connection to the endpoint that answers every frame and waits for each answer. The
-             second keeps one to the endpoint that answers none and only sends. The third opens a
-             connection for every record. A worker opens a connection again only when the endpoint
-             ended the one it had, and never sends a frame twice. Every opening, frame and end of a
-             connection is one ledger line.
+connections  Sends every record of the input file once, from five workers per node, each due one
+             record per interval on the monotonic clock. Four send WebSocket text frames. One keeps
+             a connection to the endpoint that answers every frame and waits for each answer. One
+             keeps a connection to the endpoint that answers none and only sends. One opens a
+             connection for every record. One sends two frames every second interval, the second
+             before the answer to the first, to an endpoint whose ingestors do not all answer. The
+             fifth posts its records to an HTTP endpoint. A worker opens a connection again only
+             when the endpoint ended the one it had, and none sends a record twice. Every opening,
+             frame and end of a connection and every post is one ledger line.
 
 Hold and stop files follow the continuous load's contract: while the hold file exists and names a
 count of records the client has already sent, it waits, and the runner releases it by removing the
@@ -36,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import collections.abc
 import hashlib
 import http.client
 import json
@@ -203,6 +206,41 @@ def run_http(arguments: argparse.Namespace) -> int:
     return 0
 
 
+def paced(items: list, interval_ms: int, control: Control) -> collections.abc.Iterator:
+    """Yields the items, one due per interval on the monotonic clock, until the stop file appears. An
+    item up to half an interval late is caught up, and a later one moves every item after it."""
+    due_ms = monotonic_ms()
+    for item in items:
+        now = monotonic_ms()
+        if now < due_ms:
+            time.sleep((due_ms - now) / 1000)
+        if control.stopped():
+            return
+        yield item
+        now = monotonic_ms()
+        if now - due_ms <= interval_ms // 2:
+            due_ms += interval_ms
+        else:
+            due_ms = now + interval_ms
+
+
+def post_each(records: list[str], targets: list[str], path: str, arguments: argparse.Namespace, ledger: Ledger,
+              control: Control, **labels: object) -> int:
+    """Posts each record once, to the target its sequence selects, until the stop file appears. Every
+    post is one ledger line, which also carries the labels. Returns how many records it posted."""
+    posted = 0
+    for record in paced(records, arguments.interval_ms, control):
+        sequence = json.loads(record)["sequence"]
+        target = targets[sequence % len(targets)]
+        started_ms = wall_ms()
+        attempt = post_once(target, arguments.host, path, record.encode("utf-8"),
+                            arguments.attempt_timeout_seconds)
+        ledger.write({"kind": "post", "sequence": sequence, "target": target, "started_ms": started_ms,
+                      **labels, **attempt})
+        posted += 1
+    return posted
+
+
 def run_posts(arguments: argparse.Namespace) -> int:
     """Posts each record once. Worker w takes every workers-th record from record w on, so every
     record has exactly one post, and a record the endpoint did not take is never sent again: the
@@ -211,31 +249,10 @@ def run_posts(arguments: argparse.Namespace) -> int:
     records = read_records(pathlib.Path(arguments.input))
     ledger = Ledger()
     control = Control(pathlib.Path(arguments.control), arguments.hold_file, arguments.stop_file)
-    interval_ms = arguments.interval_ms
-    catch_up_ms = interval_ms // 2
 
     def work(worker: int) -> None:
-        posted = 0
-        due_ms = monotonic_ms()
-        for record in records[worker::arguments.workers]:
-            now = monotonic_ms()
-            if now < due_ms:
-                time.sleep((due_ms - now) / 1000)
-            if control.stopped():
-                break
-            sequence = json.loads(record)["sequence"]
-            target = targets[sequence % len(targets)]
-            started_ms = wall_ms()
-            attempt = post_once(target, arguments.host, arguments.path, record.encode("utf-8"),
-                                arguments.attempt_timeout_seconds)
-            ledger.write({"kind": "post", "sequence": sequence, "worker": worker, "target": target,
-                          "started_ms": started_ms, **attempt})
-            posted += 1
-            now = monotonic_ms()
-            if now - due_ms <= catch_up_ms:
-                due_ms += interval_ms
-            else:
-                due_ms = now + interval_ms
+        posted = post_each(records[worker::arguments.workers], targets, arguments.path, arguments, ledger, control,
+                           worker=worker)
         ledger.write({"kind": "posts_finished", "worker": worker, "posted": posted})
 
     workers = [threading.Thread(target=work, args=(worker,)) for worker in range(arguments.workers)]
@@ -252,6 +269,9 @@ class WebSocket:
     def __init__(self, target: str, host_header: str, path: str, timeout: float) -> None:
         address, port = parse_target(target)
         self.socket = socket.create_connection((address, port), timeout=timeout)
+        # Every frame leaves at once. Otherwise the second of two frames in a row would wait on this side
+        # until the endpoint's host confirms the first one, which is often no sooner than its answer.
+        self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.buffer = b""
         # True once the endpoint ended the connection in order, after everything it sent.
         self.ended = False
@@ -416,10 +436,11 @@ def run_websocket(arguments: argparse.Namespace) -> int:
 
 
 class Keeper:
-    """One worker of the connections mode. It keeps at most one connection open, sends each of its
-    records once, and writes what became of every opening, frame and connection. An `answered`
-    worker waits for the answer to each frame, a `streamed` worker gets none, and a `reopened`
-    worker opens a connection for every record and waits for its answer."""
+    """One worker of the connections mode that sends WebSocket frames. It keeps at most one connection
+    open, sends each of its records once, and writes what became of every opening, frame and
+    connection. An `answered` worker waits for the answer to each frame, a `streamed` worker gets
+    none, a `reopened` worker opens a connection for every record and waits for its answer, and an
+    `ahead` worker sends two frames one right after the other before it waits for their answers."""
 
     # How long the endpoint has to answer a client that closes its connection, and how long a worker
     # waits before it opens a connection again after a refusal.
@@ -486,28 +507,35 @@ class Keeper:
         self.connection.socket.close()
         self.connection = None
 
-    def send(self, record: str) -> None:
-        """Sends one record as one frame, and waits for its answer where the endpoint gives one."""
-        sequence = json.loads(record)["sequence"]
+    def send(self, records: list[str]) -> None:
+        """Sends each record as one frame, one right after another, and then waits for their answers
+        where the endpoint gives any. The answers come in the order of the frames."""
         started_ms = wall_ms()
-        end = None
-        answer = {"outcome": None, "cause": None}
+        broken = False
         try:
-            self.connection.send_text(record)
+            for record in records:
+                self.connection.send_text(record)
         except OSError:
+            # The endpoint ended the connection. What it sent before that is still to be read.
+            broken = True
+        end = None
+        for record in records:
+            answer = {"outcome": None, "cause": None}
+            if self.answered and end is None:
+                message = self.connection.read_message(
+                    self.CLOSING_SECONDS if broken else self.arguments.answer_timeout_seconds)
+                if "closed" in message:
+                    end = message
+                else:
+                    answer = json.loads(message["text"])
+            self.write("frame", sequence=json.loads(record)["sequence"], started_ms=started_ms,
+                       outcome=answer.get("outcome"), cause=answer.get("cause"))
+            self.sent += 1
+        if not self.answered and broken:
             end = self.connection.read_close(self.CLOSING_SECONDS)
-        if end is None and self.answered:
-            message = self.connection.read_message(self.arguments.answer_timeout_seconds)
-            if "closed" in message:
-                end = message
-            else:
-                answer = json.loads(message["text"])
-        elif end is None:
+        elif not self.answered:
             # This endpoint answers no frame, so a message can only be the end of the connection.
             end = self.connection.read_arrived(self.CLOSING_SECONDS)
-        self.write("frame", sequence=sequence, started_ms=started_ms, outcome=answer.get("outcome"),
-                   cause=answer.get("cause"))
-        self.sent += 1
         if end is not None:
             self.ended_by_endpoint(end)
 
@@ -528,46 +556,60 @@ class Keeper:
             self.ended_by_endpoint(end)
 
     def run(self, records: list[str]) -> None:
-        interval_ms = self.arguments.interval_ms
-        due_ms = monotonic_ms()
-        for record in records:
-            now = monotonic_ms()
-            if now < due_ms:
-                time.sleep((due_ms - now) / 1000)
-            if self.control.stopped() or (self.connection is None and not self.open()):
+        together = 2 if self.mode == "ahead" else 1
+        batches = [records[index:index + together] for index in range(0, len(records), together)]
+        for batch in paced(batches, together * self.arguments.interval_ms, self.control):
+            if self.connection is None and not self.open():
                 break
-            self.send(record)
+            self.send(batch)
             if self.mode == "reopened" and self.connection is not None:
                 self.close()
-            now = monotonic_ms()
-            if now - due_ms <= interval_ms // 2:
-                due_ms += interval_ms
-            else:
-                due_ms = now + interval_ms
         if self.connection is not None:
             self.close()
         self.write("connections_finished", sent=self.sent)
 
 
+class Poster:
+    """The worker of the connections mode that posts each of its records once to an HTTP endpoint and
+    writes how the endpoint answered it."""
+
+    def __init__(self, worker: int, mode: str, target: str, path: str, arguments: argparse.Namespace,
+                 ledger: Ledger, control: Control) -> None:
+        self.worker = worker
+        self.mode = mode
+        self.target = target
+        self.path = path
+        self.arguments = arguments
+        self.ledger = ledger
+        self.control = control
+
+    def run(self, records: list[str]) -> None:
+        posted = post_each(records, [self.target], self.path, self.arguments, self.ledger, self.control,
+                           worker=self.worker, mode=self.mode)
+        self.ledger.write({"kind": "connections_finished", "worker": self.worker, "mode": self.mode,
+                           "target": self.target, "sent": posted})
+
+
 def run_connections(arguments: argparse.Namespace) -> int:
-    """Runs three workers for every node. Worker w takes every workers-th record from record w on, so
-    every record is sent at most once, and a frame whose connection ended is never sent again: the
-    runner judges what became of every one."""
+    """Runs five workers for every node. Worker w takes every workers-th record from record w on, so
+    every record is sent at most once, and one whose connection ended or whose post was refused is
+    never sent again: the runner judges what became of every one."""
     records = read_records(pathlib.Path(arguments.input))
     ledger = Ledger()
     control = Control(pathlib.Path(arguments.control), arguments.hold_file, arguments.stop_file)
-    paths = {"answered": arguments.answered_path, "streamed": arguments.streamed_path,
-             "reopened": arguments.answered_path}
-    keepers = [Keeper(worker, mode, target, paths[mode], arguments, ledger, control)
-               for worker, (target, mode) in enumerate((target, mode)
-                                                       for target in arguments.targets.split(",")
-                                                       for mode in paths)]
-    workers = [threading.Thread(target=keeper.run, args=(records[keeper.worker::len(keepers)],))
-               for keeper in keepers]
-    for worker in workers:
-        worker.start()
-    for worker in workers:
-        worker.join()
+    kinds = {"answered": (Keeper, arguments.answered_path), "streamed": (Keeper, arguments.streamed_path),
+             "reopened": (Keeper, arguments.answered_path), "ahead": (Keeper, arguments.ahead_path),
+             "posted": (Poster, arguments.posted_path)}
+    workers = []
+    for target in arguments.targets.split(","):
+        for mode, (kind, path) in kinds.items():
+            workers.append(kind(len(workers), mode, target, path, arguments, ledger, control))
+    threads = [threading.Thread(target=worker.run, args=(records[worker.worker::len(workers)],))
+               for worker in workers]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
     return 0
 
 
@@ -595,6 +637,9 @@ def main() -> int:
     connections_mode.add_argument("--targets", required=True, help="comma-separated HOST:PORT node listeners")
     connections_mode.add_argument("--answered-path", required=True, help="the endpoint that answers every frame")
     connections_mode.add_argument("--streamed-path", required=True, help="the endpoint that answers no frame")
+    connections_mode.add_argument("--ahead-path", required=True,
+                                  help="the endpoint of the worker that sends its next frame before the last answer")
+    connections_mode.add_argument("--posted-path", required=True, help="the HTTP endpoint")
     connections_mode.add_argument("--ready", default='{"ready":true}',
                                   help="the frame that finishes the answering endpoint's signaling")
     connections_mode.add_argument("--answer-timeout-seconds", type=float, default=150.0)

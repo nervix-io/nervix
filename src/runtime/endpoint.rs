@@ -58,12 +58,12 @@ pub(super) struct RoutedEndpoint {
 }
 
 /// The intake one ingestor admits an endpoint's requests through, bound to every route the
-/// endpoint publishes while that endpoint ingestor runs. A copy of the ingestor that stops while
-/// the ingestor's quiesce is engaged leaves a stand-in in its place: the same intake without a
-/// graph, which admits requests only into that quiesce.
+/// endpoint publishes. While no copy of the ingestor runs, a stand-in has its place: the same
+/// intake without a graph, which admits requests only into the ingestor's quiesce, for its next
+/// copy.
 pub(crate) struct EndpointIngestBinding {
     pub(super) request: EndpointRequestPolicy,
-    /// The ingestor's quiesce, which outlives a copy that stops while it is engaged.
+    /// The ingestor's quiesce, which outlives its copies.
     pub(super) quiesce: Arc<IngestorQuiesceControl>,
     /// Counts the header values of the requests and WebSocket upgrades routed to the ingestor that
     /// are not UTF-8, which it does not read.
@@ -89,20 +89,16 @@ pub(crate) struct EndpointGraphIntake {
 }
 
 impl EndpointIngestBinding {
-    /// The stand-in this running copy leaves on its routes when it stops while its ingestor's
-    /// quiesce is engaged, or `None` when the quiesce is not engaged: the copy's request policy,
-    /// counters and quiesce, without its graph.
-    fn stand_in(&self) -> Option<Self> {
-        if self.graph.is_none() || !self.quiesce.is_quiesced() {
-            return None;
-        }
-        Some(Self {
+    /// The stand-in this running copy leaves on its routes when it closes: the copy's request
+    /// policy, counters and quiesce, without its graph.
+    fn stand_in(&self) -> Self {
+        Self {
             request: self.request.clone(),
             quiesce: self.quiesce.clone(),
             header_values_dropped: self.header_values_dropped.clone(),
             requests: self.requests.clone(),
             graph: None,
-        })
+        }
     }
 
     /// Why this ingestor cannot take a request now, before the request's body is read, or `None`
@@ -432,28 +428,21 @@ pub(super) fn normalize_http_host(host: &str) -> Cow<'_, str> {
 }
 
 impl Runtime {
-    /// Ends `binding`, the intake of one copy of an endpoint ingestor bound to `keys`. A copy that
-    /// stops while its ingestor's quiesce is engaged hands over to a stand-in, so the endpoint keeps
-    /// its routes and a request follows the ingestor's quiesce until its next copy binds; any other
-    /// copy unbinds.
-    pub(super) fn end_endpoint_intake(
+    /// Ends `binding`, the intake of one copy of an endpoint ingestor bound to `keys`, as the copy
+    /// closes. The ingestor keeps its seats: a stand-in takes them, so the endpoint's requests and
+    /// connections follow the ingestor's quiesce until its next copy binds. The seats end with the
+    /// ingestor. One that ended before its copy closed, or whose copy an enforced stop interrupted,
+    /// has nothing to hand over.
+    pub(super) fn close_endpoint_intake(
         &self,
         binding: &endpoint_route_table::EndpointBinding<EndpointIngestBinding>,
         keys: &[HttpRouteKey],
     ) {
-        // An enforced stop interrupted the copy already, so nothing goes on in its place.
-        let stand_in = if binding.admits() {
-            binding.intake().stand_in()
+        let routes = &self.inner.endpoint_intake_routes;
+        if binding.admits() {
+            routes.hand_over(binding, binding.intake().stand_in(), keys);
         } else {
-            None
-        };
-        match stand_in {
-            Some(stand_in) => {
-                self.inner
-                    .endpoint_intake_routes
-                    .hand_over(binding, stand_in, keys);
-            }
-            None => self.inner.endpoint_intake_routes.unbind(binding, keys),
+            routes.unbind(binding, keys);
         }
     }
 
@@ -727,8 +716,14 @@ impl Runtime {
                 )
             } else if let Some(_slot) = window.try_admit() {
                 let observed_at = actual_utc_now();
-                match endpoint_pause_intake(binding, payload, metadata, observed_at, Some(deadline))
-                {
+                match endpoint_pause_intake(
+                    binding,
+                    payload,
+                    metadata,
+                    observed_at,
+                    Some(deadline),
+                    pause,
+                ) {
                     EndpointPauseIntake::Live => (
                         EndpointRequestWindow::run_admitted_until(
                             async {
@@ -783,7 +778,14 @@ impl Runtime {
             });
         }
         let observed_at = actual_utc_now();
-        let intake = match endpoint_pause_intake(binding, payload, metadata, observed_at, None) {
+        let intake = match endpoint_pause_intake(
+            binding,
+            payload,
+            metadata,
+            observed_at,
+            None,
+            pause,
+        ) {
             EndpointPauseIntake::Live => {
                 let _handoff = handoff;
                 let graph = binding.graph.as_ref().assured(LIVE_INTAKE_HAS_A_GRAPH);
@@ -1093,23 +1095,31 @@ const LIVE_INTAKE_HAS_A_GRAPH: &str =
 
 /// How the ingestor's quiesce takes a complete request that reached `binding`. A running copy can
 /// let it in live. A stand-in never does: while the quiesce holds, the mode decides as it does for
-/// any request, and once the quiesce has ended the request waits in the pause buffer for the
-/// ingestor's next copy, which delivers it.
+/// any request, and while it is open the request waits in the pause buffer for the ingestor's next
+/// copy, which delivers it.
+///
+/// Once one ingestor of a route lets a frame in live, or keeps it without an answer its client
+/// waits for, the frame's connection can no longer call it off at the others.
 fn endpoint_pause_intake<'a>(
     binding: &'a EndpointIngestBinding,
     payload: &[u8],
     metadata: IngestMetadataRow<'_>,
     observed_at: Timestamp,
     deadline: Option<Instant>,
+    frame: Option<&EndpointFramePause>,
 ) -> EndpointPauseIntake<'a> {
-    match binding.graph {
-        Some(_) => binding
-            .quiesce
-            .pause_endpoint(payload, metadata, observed_at, deadline),
-        None => binding
-            .quiesce
-            .hold_endpoint(payload, metadata, observed_at, deadline),
+    let quiesce = &binding.quiesce;
+    let intake = match binding.graph {
+        Some(_) => quiesce.pause_endpoint(payload, metadata, observed_at, deadline, frame),
+        None => quiesce.hold_endpoint(payload, metadata, observed_at, deadline, frame),
+    };
+    if let Some(frame) = frame {
+        match &intake {
+            EndpointPauseIntake::Live | EndpointPauseIntake::Buffered => frame.record_taken(),
+            EndpointPauseIntake::Waiting(_) | EndpointPauseIntake::Refused { .. } => {}
+        }
     }
+    intake
 }
 
 fn handoff_was_interrupted(error: &IngestGroupError) -> bool {

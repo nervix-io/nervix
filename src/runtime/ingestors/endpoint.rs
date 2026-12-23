@@ -40,9 +40,9 @@ pub(in crate::runtime) struct EndpointIntakePlan {
 ///
 /// A request is admitted and dispatched by the host on the request path, so the ingestor reads
 /// nothing itself. Starting it binds its routes; closing it, or dropping it when its task ends any
-/// other way, ends its intake, so a stopped ingestor's routes never keep receiving requests through
-/// it. The host decides how: an intake that ends while the ingestor's quiesce is engaged leaves a
-/// stand-in that admits only into that quiesce.
+/// other way, ends its intake, so a stopped copy's routes never keep receiving requests through it.
+/// The routes stay the ingestor's while it is installed on this node: a stand-in a closed copy
+/// leaves admits only into the ingestor's quiesce, until the next copy starts.
 pub(in crate::runtime) struct EndpointIntake {
     runtime: Runtime,
     routes: Vec<HttpRouteKey>,
@@ -74,7 +74,7 @@ macro_rules! endpoint_entity {
                 }
             }
             async fn close(&mut self) -> IngestorResult<()> {
-                drop(self.0.unbind());
+                self.0.close();
                 Ok(())
             }
         }
@@ -139,16 +139,24 @@ impl EndpointIntake {
         binding
     }
 
-    fn unbind(&mut self) -> Option<EndpointBinding<EndpointIngestBinding>> {
-        let binding = self.bound.take()?;
-        self.runtime.end_endpoint_intake(&binding, &self.routes);
-        Some(binding)
+    /// Ends the intake as this copy of the ingestor closes, for the next copy to go on with.
+    fn close(&mut self) {
+        if let Some(binding) = self.bound.take() {
+            self.runtime.close_endpoint_intake(&binding, &self.routes);
+        }
     }
 }
 
+/// A copy that goes without closing was cut off by the node's termination or by a panic of its
+/// task. No next copy follows it here, so its seats end with it, and so does whatever still depends
+/// on its intake.
 impl Drop for EndpointIntake {
     fn drop(&mut self) {
-        if let Some(binding) = self.unbind() {
+        if let Some(binding) = self.bound.take() {
+            self.runtime
+                .inner
+                .endpoint_intake_routes
+                .unbind(&binding, &self.routes);
             binding.interrupt();
         }
     }
@@ -288,6 +296,11 @@ pub(super) mod tests {
             SeatAdmission::Through(lease) => Some(lease),
             SeatAdmission::Reseated | SeatAdmission::Ended => None,
         }
+    }
+
+    /// Whether a running copy of the first ingestor on `route` takes the requests at its seat.
+    fn a_copy_takes_requests(route: &ResolvedEndpointRoute) -> bool {
+        bound_intake(route).is_some_and(|lease| lease.intake().graph.is_some())
     }
 
     /// The request children the fixture's node registered for its endpoint ingestor `ingestor`.
@@ -873,7 +886,7 @@ pub(super) mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn endpoint_ingestor_binds_its_routes_while_it_runs() {
+    async fn an_endpoint_ingestor_has_its_routes_until_it_is_dropped() {
         let domain = domain("default");
         let ingestor = named::<IngestorName>("event_ingestor");
         let runtime = runtime_with_endpoint_ingestor(&domain, &ingestor).await;
@@ -916,16 +929,29 @@ pub(super) mod tests {
             )
             .await;
         assert!(outcome.is_accepted());
+        assert!(a_copy_takes_requests(&route));
 
+        // A stopped copy leaves the routes to its ingestor, whose quiesce takes a request for the
+        // next copy.
         runtime
             .stop_ingestor(&domain, &ingestor)
             .await
             .expect("the running endpoint ingestor stops");
+        assert!(!a_copy_takes_requests(&route));
+        assert_eq!(route.refusal(), None);
 
+        apply_endpoint_ingestors(
+            &runtime,
+            &domain,
+            EndpointType::Http,
+            &[],
+            event_wire_format(),
+        )
+        .await;
         let current = runtime
             .resolve_endpoint("edge.example.com", "/events")
             .into_route()
-            .assured("ingestor stop retains the configured endpoint");
+            .assured("the endpoint keeps its route without the dropped ingestor");
         assert!(current.seats().is_empty());
         assert!(bound_intake(&route).is_none());
         assert_eq!(
@@ -1030,12 +1056,12 @@ pub(super) mod tests {
             })
         };
         nervix_primitives::time::timeout(Duration::from_secs(10), async {
-            while bound_intake(&route).is_some() {
+            while a_copy_takes_requests(&route) {
                 nervix_primitives::task::yield_now().await;
             }
         })
         .await
-        .expect("the stop closes the intake to new requests");
+        .expect("the stopping copy takes no further request");
         let premature_reply = request.as_mut().now_or_never();
         filled.release().await;
         assert!(

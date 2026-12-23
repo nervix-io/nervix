@@ -579,25 +579,28 @@ impl Runtime {
         let retirement = self
             .retiring_ingestor_inputs(domain, Some(desired), local_node_id)
             .remove(&ingestor);
-        let mut units = Vec::new();
-        for running in self.inner.ingestors.iter() {
-            let key = running.key();
-            if &key.entity.domain == domain && key.entity.node == *entity {
-                units.push(key.unit);
+        // An endpoint it read gives its requests to the endpoint's other ingestors from here on.
+        let dropped = DomainNodeRef::new(domain.clone(), entity.clone());
+        self.inner.endpoint_intake_routes.retire(&dropped);
+        // A unit can have a quiesce here, and payloads in it, while no copy of the unit runs.
+        let mut units = BTreeSet::from_iter(self.running_ingestor_units(domain, &ingestor));
+        for quiesced in self.quiescent_ingestor_units(domain) {
+            if quiesced.entity == dropped {
+                units.insert(quiesced.unit);
             }
         }
         for unit in units {
             nervix_primitives::task::consume_budget().await;
-            let key =
-                DomainNodeUnitRef::new(DomainNodeRef::new(domain.clone(), entity.clone()), unit);
+            let key = DomainNodeUnitRef::new(dropped.clone(), unit);
             // The quiesce leaves the registry first, so the end of the pause gives nothing back
             // that the unit retained.
             let quiesce = self.inner.ingestor_quiescence.remove(&key);
             // What the unit already admitted travels on: its routes finish with no limit of their
             // own.
-            if let Err(error) = self
-                .stop_ingestor_unit(domain, &ingestor, unit, RouteStop::Finish)
-                .await
+            if self.inner.ingestors.contains_key(&key)
+                && let Err(error) = self
+                    .stop_ingestor_unit(domain, &ingestor, unit, RouteStop::Finish)
+                    .await
             {
                 warn!(
                     domain = domain.as_str(),

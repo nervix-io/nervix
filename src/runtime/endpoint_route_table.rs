@@ -41,9 +41,9 @@ struct EndpointBindingLifetime<T> {
     )]
     identity: DomainNodeRef,
     intake: T,
-    /// Whether this lifetime stands in for an ingestor whose source stopped while the ingestor's
-    /// quiesce was engaged. It admits requests only into that quiesce, and the ingestor's next
-    /// source takes its seats when it binds.
+    /// Whether this lifetime stands in for an ingestor between two of its sources. It admits
+    /// requests only into the ingestor's quiesce, and the next source takes its seats when it
+    /// binds.
     stands_in: bool,
     handoffs: TaskTracker,
     interrupted: CancellationToken,
@@ -255,6 +255,24 @@ impl<T> EndpointSeat<T> {
         &self.inner.identity
     }
 
+    /// Whether `identity` has one of `seats`.
+    fn any_of(seats: &[Self], identity: &DomainNodeRef) -> bool {
+        seats.iter().any(|seat| seat.identity() == identity)
+    }
+
+    /// Takes every seat `identity` has out of `seats`.
+    fn take_all_of(seats: &mut SortedVec<Self>, identity: &DomainNodeRef) -> Vec<Self> {
+        let mut taken = Vec::new();
+        seats.retain(|seat| {
+            if seat.identity() != identity {
+                return true;
+            }
+            taken.push(seat.clone());
+            false
+        });
+        taken
+    }
+
     /// Looks at the intake a `client` goes through here now, without counting as one of its
     /// handoffs. A source gives its seats up before it closes, so one found closed is read again
     /// until the seat names who followed it.
@@ -334,11 +352,16 @@ impl<T> EndpointSeat<T> {
     /// Ends this seat, and interrupts the source that has it with every request that still depends
     /// on it. A stand-in only loses this seat, since it may keep its ingestor's others.
     fn end(&self) {
-        let source = self.source();
-        self.occupy(SeatOccupancy::Vacated);
-        if let Some(source) = source {
+        if let Some(source) = self.vacate() {
             source.interrupt();
         }
+    }
+
+    /// Ends this seat, and returns the source that had it, if one did.
+    fn vacate(&self) -> Option<EndpointBinding<T>> {
+        let source = self.source();
+        self.occupy(SeatOccupancy::Vacated);
+        source
     }
 }
 
@@ -638,24 +661,43 @@ impl<T> EndpointRouteTable<T> {
         Some(&mut Arc::make_mut(route).seats)
     }
 
-    /// Whether a stand-in of `identity` has a seat on a route or on a withdrawn one. The scan visits
-    /// every route once, as the cold writers that derive a replacement table do.
-    fn has_stand_in(&self, identity: &DomainNodeRef) -> bool {
+    /// Whether `identity` has a seat on a route or on a withdrawn one. The scan visits every route
+    /// once, as the cold writers that derive a replacement table do.
+    fn has_seat_of(&self, identity: &DomainNodeRef) -> bool {
         for paths in self.hosts.values() {
             for route in paths.values() {
-                if StandInSeat::of(&route.seats, identity).is_some() {
+                if EndpointSeat::any_of(&route.seats, identity) {
                     return true;
                 }
             }
         }
         if let Some(withdrawn) = self.withdrawn.get(&identity.domain) {
             for route in withdrawn.values() {
-                if StandInSeat::of(&route.seats, identity).is_some() {
+                if EndpointSeat::any_of(&route.seats, identity) {
                     return true;
                 }
             }
         }
         false
+    }
+
+    /// Takes every seat of `identity` out of the table, withdrawn ones included.
+    fn take_seats_of(&mut self, identity: &DomainNodeRef) -> Vec<EndpointSeat<T>> {
+        let mut taken = Vec::new();
+        for paths in self.hosts.values_mut() {
+            for route in paths.values_mut() {
+                if EndpointSeat::any_of(&route.seats, identity) {
+                    let route = Arc::make_mut(route);
+                    taken.extend(EndpointSeat::take_all_of(&mut route.seats, identity));
+                }
+            }
+        }
+        if let Some(withdrawn) = self.withdrawn.get_mut(&identity.domain) {
+            for route in withdrawn.values_mut() {
+                taken.extend(EndpointSeat::take_all_of(&mut route.seats, identity));
+            }
+        }
+        taken
     }
 
     /// Takes every seat a stand-in of `identity` has out of the table.
@@ -908,10 +950,9 @@ impl<T> EndpointIntakeRoutes<T> {
         source
     }
 
-    /// Ends `source`, which stops while its ingestor's quiesce is engaged, and leaves a stand-in
-    /// that admits through `stand_in` in every seat it has on the routes of `keys`, withdrawn ones
-    /// included. The stand-in has the seats before `source` closes, so whoever `source` refuses
-    /// finds it there.
+    /// Ends `source`, whose ingestor goes on, and leaves a stand-in that admits through `stand_in`
+    /// in every seat it has on the routes of `keys`, withdrawn ones included. The stand-in has the
+    /// seats before `source` closes, so whoever `source` refuses finds it there.
     pub(super) fn hand_over(
         &self,
         source: &EndpointBinding<T>,
@@ -952,18 +993,25 @@ impl<T> EndpointIntakeRoutes<T> {
         source.close_admission();
     }
 
-    /// Ends every seat a stand-in of `identity` has, once the ingestor's quiesce it admits into is
-    /// gone.
-    pub(super) fn end_stand_ins(&self, identity: &DomainNodeRef) {
+    /// Ends every seat of `identity`, withdrawn ones included: its ingestor takes no more input on
+    /// this node. A source that still has one admits nothing further, and finishes what it
+    /// admitted.
+    pub(super) fn retire(&self, identity: &DomainNodeRef) {
         let _turn = self.turn.lock();
-        if !self.current.load().has_stand_in(identity) {
+        if !self.current.load().has_seat_of(identity) {
             return;
         }
         let mut next = self.derive();
-        let ended = next.take_stand_ins(identity);
+        let ended = next.take_seats_of(identity);
         self.publish(next);
-        for standing in ended {
-            standing.seat.end();
+        // A source gives up every seat before it closes, so whoever finds it closed finds the seat
+        // empty.
+        let mut sources = Vec::new();
+        for seat in ended {
+            sources.extend(seat.vacate());
+        }
+        for source in sources {
+            source.close_admission();
         }
     }
 

@@ -737,11 +737,9 @@ impl Reference {
         self.end_source(id);
     }
 
-    fn end_stand_ins(&mut self, owner: &DomainName) {
+    fn retire(&mut self, owner: &DomainName) {
         for index in self.listed_seats(owner) {
-            if let ReferenceOccupancy::StandIn(_) = self.seats[index].occupancy {
-                self.end_seat(index);
-            }
+            self.end_seat(index);
         }
     }
 
@@ -1015,7 +1013,7 @@ fn bolero_endpoint_sequences_preserve_visible_routes_and_intake_lifetimes() {
                         reference.installed = true;
                     }
                     8 => {
-                        // Only a source that still runs stops inside its ingestor's quiesce.
+                        // Only a source that still runs hands its seats over.
                         if let Some(id) = source
                             && !reference.sources[&id].ended
                         {
@@ -1025,9 +1023,9 @@ fn bolero_endpoint_sequences_preserve_visible_routes_and_intake_lifetimes() {
                         }
                     }
                     _ => {
-                        // The quiesce the domain's stand-ins admit into is gone.
-                        routes.end_stand_ins(&identity(&owner));
-                        reference.end_stand_ins(&owner);
+                        // The domain's ingestor ends here, whether or not a source of it runs.
+                        routes.retire(&identity(&owner));
+                        reference.retire(&owner);
                     }
                 }
                 for route in &retained {
@@ -1045,12 +1043,12 @@ fn bolero_endpoint_sequences_preserve_visible_routes_and_intake_lifetimes() {
         });
 }
 
-/// A source that stops while its ingestor's quiesce is engaged leaves a stand-in on its routes. A
-/// request that still holds the stopped source's route reaches the stand-in, the domain's next
-/// installation keeps it, and the ingestor's next source takes its seat, with whoever holds it. A
-/// request that already went through the stand-in keeps it.
+/// A source whose ingestor goes on leaves a stand-in on its routes. A request that still holds the
+/// stopped source's route reaches the stand-in, the domain's next installation keeps it, and the
+/// ingestor's next source takes its seat, with whoever holds it. A request that already went
+/// through the stand-in keeps it.
 #[test]
-fn a_source_stopping_inside_its_quiesce_leaves_a_stand_in_until_its_next_source_binds() {
+fn a_source_leaves_a_stand_in_until_its_ingestors_next_source_binds() {
     for client in [EndpointType::Http, EndpointType::Websockets] {
         let routes = EndpointIntakeRoutes::default();
         let owner = domain(0);
@@ -1098,28 +1096,76 @@ fn a_source_stopping_inside_its_quiesce_leaves_a_stand_in_until_its_next_source_
     }
 }
 
-/// Ending an ingestor's stand-ins, once the quiesce they admit into is gone, withdraws them and ends
-/// what whoever still holds the stopped source's route would reach.
+/// An ingestor that retires while a stand-in has its seats takes nothing more, neither from a client
+/// that resolves the route now nor from one that already holds it. The endpoint's definition stays
+/// published, and the ingestor's next source, once it is installed again, has a seat of its own.
 #[test]
-fn ending_an_ingestors_stand_ins_withdraws_them() {
+fn a_retired_ingestors_stand_in_ends_on_every_route() {
     let routes = EndpointIntakeRoutes::default();
     let owner = domain(0);
-    let keys = [key(0, 0)];
+    let keys = [key(0, 0), key(1, 0)];
     publish(&routes, &owner, &keys, &endpoint(EndpointType::Http));
     let source = routes.bind(identity(&owner), 1, EndpointReplies::Unanswered, &keys);
     let retained = resolved(&routes, &keys[0]);
     routes.hand_over(&source, 2, &keys);
 
-    routes.end_stand_ins(&identity(&owner));
-    let current = resolved(&routes, &keys[0]);
-    assert!(
-        current.seats().is_empty(),
-        "the endpoint definition stays published without the ingestor"
-    );
+    routes.retire(&identity(&owner));
+    for key in &keys {
+        assert!(resolved(&routes, key).seats().is_empty());
+    }
     assert_eq!(
         found(&retained.seats()[0], EndpointType::Http),
         Found::Ended
     );
+
+    routes.bind(identity(&owner), 3, EndpointReplies::Unanswered, &keys);
+    assert_eq!(intakes(&resolved(&routes, &keys[0])), vec![3]);
+    assert_eq!(
+        found(&retained.seats()[0], EndpointType::Http),
+        Found::Ended
+    );
+}
+
+/// An ingestor that retires while a source of it runs admits nothing more on any route, and
+/// finishes what it admitted: the source is not interrupted, and its stop waits for the request.
+#[nervix_primitives::test]
+async fn a_retired_ingestors_source_finishes_what_it_admitted() {
+    let routes = EndpointIntakeRoutes::default();
+    let owner = domain(0);
+    let keys = [key(0, 0), key(1, 0)];
+    publish(&routes, &owner, &keys, &endpoint(EndpointType::Http));
+    let source = routes.bind(identity(&owner), 1, EndpointReplies::Unanswered, &keys);
+    let retained = keys.each_ref().map(|key| resolved(&routes, key));
+    let SeatAdmission::Through(EndpointHandoff { lease, token }) =
+        retained[0].seats()[0].borrow_for_handoff(EndpointType::Http)
+    else {
+        panic!("a running source takes the request");
+    };
+
+    routes.retire(&identity(&owner));
+    assert!(!source.admits());
+    for (key, retained) in keys.iter().zip(&retained) {
+        assert!(resolved(&routes, key).seats().is_empty());
+        assert_eq!(
+            found(&retained.seats()[0], EndpointType::Http),
+            Found::Ended
+        );
+    }
+    let mut interrupted = std::pin::pin!(lease.interrupted());
+    assert!(
+        futures_util::poll!(interrupted.as_mut()).is_pending(),
+        "the admitted request goes on through the retired ingestor"
+    );
+
+    // The source closes after its ingestor retired, and has no seat left to give up.
+    routes.unbind(&source, &keys);
+    let mut finished = std::pin::pin!(source.wait_for_handoffs());
+    assert!(
+        futures_util::poll!(finished.as_mut()).is_pending(),
+        "the source's stop waits for the request it admitted"
+    );
+    drop(token);
+    finished.await;
 }
 
 /// A source that hands over after the next source of its ingestor already bound leaves the route to

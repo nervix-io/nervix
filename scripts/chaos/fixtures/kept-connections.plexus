@@ -18,6 +18,12 @@ CREATE WIRE JSON CODEC chaos_kept_json
   FROM WIRE SCHEMA chaos_kept_wire
   TO SCHEMA chaos_kept_record;
 
+// The same codec under another name. The scenario alters its ingestors to decode with the one and then
+// with the other, which replaces every copy of them and changes nothing they do.
+CREATE WIRE JSON CODEC chaos_kept_json_again
+  FROM WIRE SCHEMA chaos_kept_wire
+  TO SCHEMA chaos_kept_record;
+
 CREATE SCHEMA chaos_kept_branch_key (
   branch_name STRING
 );
@@ -27,9 +33,17 @@ CREATE SCHEMA chaos_kept_branch_key (
 // when the domain resumes.
 CREATE PARAMETRIZER chaos_kept_branch SCHEMA chaos_kept_branch_key TTL 1h PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
 
-CREATE RELAY chaos_kept_records SCHEMA chaos_kept_record PARAMETRIZED BY chaos_kept_branch CAPACITY 1;
+// Every endpoint has a relay and an emitter of its own, so its records wait behind no other endpoint's
+// and altering its ingestor waits for no other ingestor's records. All of them end in one topic.
+CREATE RELAY chaos_kept_answered_records SCHEMA chaos_kept_record PARAMETRIZED BY chaos_kept_branch CAPACITY 1;
 
-// What the extra ingestors take. Nothing reads it.
+CREATE RELAY chaos_kept_streamed_records SCHEMA chaos_kept_record PARAMETRIZED BY chaos_kept_branch CAPACITY 1;
+
+CREATE RELAY chaos_kept_ahead_records SCHEMA chaos_kept_record PARAMETRIZED BY chaos_kept_branch CAPACITY 1;
+
+CREATE RELAY chaos_kept_posted_records SCHEMA chaos_kept_record PARAMETRIZED BY chaos_kept_branch CAPACITY 1;
+
+// What the ingestors take that are there to answer. Nothing reads it.
 CREATE RELAY chaos_kept_copies SCHEMA chaos_kept_record PARAMETRIZED BY chaos_kept_branch CAPACITY 1;
 
 CREATE KAFKA CLIENT chaos_kept_kafka
@@ -48,6 +62,11 @@ CREATE WEBSOCKETS ENDPOINT chaos_kept_answered ON chaos_kept_edge PATH '/answere
 
 CREATE WEBSOCKETS ENDPOINT chaos_kept_streamed ON chaos_kept_edge PATH '/streamed';
 
+CREATE WEBSOCKETS ENDPOINT chaos_kept_ahead ON chaos_kept_edge PATH '/ahead'
+  WITH SIGNALING PROTOCOL chaos_kept_signals;
+
+CREATE HTTP ENDPOINT chaos_kept_posted ON chaos_kept_edge PATH '/posted';
+
 // A frame that arrives while the domain is paused is kept in the pause buffer, which has room for
 // every frame the client sends during a pause. This ingestor answers a frame once its record has
 // reached the output.
@@ -55,7 +74,7 @@ CREATE WEBSOCKETS ENDPOINT INGESTOR chaos_kept_answered_source
   FROM chaos_kept_answered MODE ACK MAX 64 ACK TIMEOUT 2m
   ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME
   DECODE USING chaos_kept_json
-  TO chaos_kept_records
+  TO chaos_kept_answered_records
     INHERIT ALL
     PARAMETRIZED BY chaos_kept_branch SET branch_name = message.branch_name
     FLUSH IMMEDIATE;
@@ -64,7 +83,38 @@ CREATE WEBSOCKETS ENDPOINT INGESTOR chaos_kept_streamed_source
   FROM chaos_kept_streamed MODE NO ACK
   ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE
   DECODE USING chaos_kept_json
-  TO chaos_kept_records
+  TO chaos_kept_streamed_records
+    INHERIT ALL
+    PARAMETRIZED BY chaos_kept_branch SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+// Two ingestors read /ahead. The first delivers every frame, answers none and keeps the frames of a
+// pause at once. The second answers, and lets a frame wait until the pause is over. So a frame can be
+// taken while its client still waits for the answer.
+CREATE WEBSOCKETS ENDPOINT INGESTOR chaos_kept_ahead_source
+  FROM chaos_kept_ahead MODE NO ACK
+  ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE
+  DECODE USING chaos_kept_json
+  TO chaos_kept_ahead_records
+    INHERIT ALL
+    PARAMETRIZED BY chaos_kept_branch SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE WEBSOCKETS ENDPOINT INGESTOR chaos_kept_ahead_answers
+  FROM chaos_kept_ahead MODE ACK MAX 64 ACK TIMEOUT 2m
+  ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME
+  DECODE USING chaos_kept_json
+  TO chaos_kept_copies
+    INHERIT ALL
+    PARAMETRIZED BY chaos_kept_branch SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+// A post that arrives while this ingestor is paused is kept and answered 202 at once.
+CREATE HTTP ENDPOINT INGESTOR chaos_kept_posted_source
+  FROM chaos_kept_posted MODE NO ACK
+  ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE
+  DECODE USING chaos_kept_json
+  TO chaos_kept_posted_records
     INHERIT ALL
     PARAMETRIZED BY chaos_kept_branch SET branch_name = message.branch_name
     FLUSH IMMEDIATE;
@@ -125,8 +175,35 @@ CREATE WEBSOCKETS ENDPOINT INGESTOR chaos_kept_extra_6
     PARAMETRIZED BY chaos_kept_branch SET branch_name = message.branch_name
     FLUSH IMMEDIATE;
 
-CREATE KAFKA TOPIC EMITTER chaos_kept_output
-  FROM chaos_kept_records
+CREATE KAFKA TOPIC EMITTER chaos_kept_answered_output
+  FROM chaos_kept_answered_records
+  ATTACHED
+  TO chaos_kept_kafka TOPIC 'chaos_kept_output'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 200ms MAX 5s
+    ENCODE USING chaos_kept_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER chaos_kept_streamed_output
+  FROM chaos_kept_streamed_records
+  ATTACHED
+  TO chaos_kept_kafka TOPIC 'chaos_kept_output'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 200ms MAX 5s
+    ENCODE USING chaos_kept_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER chaos_kept_ahead_output
+  FROM chaos_kept_ahead_records
+  ATTACHED
+  TO chaos_kept_kafka TOPIC 'chaos_kept_output'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 200ms MAX 5s
+    ENCODE USING chaos_kept_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER chaos_kept_posted_output
+  FROM chaos_kept_posted_records
   ATTACHED
   TO chaos_kept_kafka TOPIC 'chaos_kept_output'
     MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 200ms MAX 5s

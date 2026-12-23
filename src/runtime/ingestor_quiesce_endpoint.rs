@@ -3,8 +3,8 @@
 //! Layer: data plane.
 //! - **Owns.** Whether a request goes in live, waits or is kept in the pause buffer, or is
 //!   refused with the delay the mode declares, for a running copy of the ingestor and for the
-//!   stand-in a copy leaves when it stops inside the quiesce; and the availability a route checks
-//!   before it reads a body.
+//!   stand-in that has its seat while none runs; and the availability a route checks before it
+//!   reads a body.
 //! - **Depends on.** The ingestor's quiesce control, its pause buffer and the endpoint's pause
 //!   replies.
 //! - **Must not know.** Transports, routes, decoding, or how a kept request is delivered.
@@ -58,13 +58,15 @@ impl IngestorQuiesceEnd {
 impl IngestorQuiesceControl {
     /// Decides admission for a complete request. The live path only reads the pause publication
     /// and the retained count. Retention rechecks its decision under the queue lock so a request
-    /// arriving during replay cannot jump over the queue.
+    /// arriving during replay cannot jump over the queue. A `frame` whose connection reads ahead
+    /// is delivered only while the connection has not called it off.
     pub(in crate::runtime) fn pause_endpoint(
         &self,
         payload: &[u8],
         metadata: IngestMetadataRow<'_>,
         observed_at: Timestamp,
         deadline: Option<nervix_primitives::time::Instant>,
+        frame: Option<&EndpointFramePause>,
     ) -> EndpointPauseIntake<'_> {
         match self.decision() {
             IngestorQuiesceDecision::Open if self.buffered_records.load(Ordering::SeqCst) == 0 => {
@@ -86,20 +88,21 @@ impl IngestorQuiesceControl {
             BufferedIngestMetadata::retain(&metadata),
             observed_at,
         );
-        self.retain_endpoint(payload, deadline, EndpointRetention::LiveWhenOpen)
+        self.retain_endpoint(payload, deadline, frame, EndpointRetention::LiveWhenOpen)
     }
 
-    /// Decides a complete request that reached this ingestor through the stand-in a copy of it left
-    /// when the copy stopped while this quiesce was engaged. Nothing is let in live, since no copy
-    /// runs behind a stand-in. While the quiesce holds, the mode decides as it does for any request.
-    /// Once it has ended, a request waits in the pause buffer until the ingestor's next copy
-    /// delivers it, under the declared `BUFFER` bound, or is refused as the mode declares.
+    /// Decides a complete request that reached this ingestor through the stand-in that has its seat
+    /// while no copy of it runs. Nothing is let in live. While the quiesce holds, the mode decides
+    /// as it does for any request. While it is open, a request waits in the pause buffer until the
+    /// ingestor's next copy delivers it, under the declared `BUFFER` bound, or is refused as the
+    /// mode declares.
     pub(in crate::runtime) fn hold_endpoint(
         &self,
         payload: &[u8],
         metadata: IngestMetadataRow<'_>,
         observed_at: Timestamp,
         deadline: Option<nervix_primitives::time::Instant>,
+        frame: Option<&EndpointFramePause>,
     ) -> EndpointPauseIntake<'_> {
         match self.decision() {
             IngestorQuiesceDecision::Quiesced { handling, .. }
@@ -118,7 +121,7 @@ impl IngestorQuiesceControl {
             BufferedIngestMetadata::retain(&metadata),
             observed_at,
         );
-        self.retain_endpoint(payload, deadline, EndpointRetention::ForNextCopy)
+        self.retain_endpoint(payload, deadline, frame, EndpointRetention::ForNextCopy)
     }
 
     /// The `MAX SIZE` of the `BUFFER` this ingestor declares, or `None` when it declares another
@@ -136,6 +139,7 @@ impl IngestorQuiesceControl {
         &self,
         payload: BufferedIngestPayload,
         deadline: Option<nervix_primitives::time::Instant>,
+        frame: Option<&EndpointFramePause>,
         retention: EndpointRetention,
     ) -> EndpointPauseIntake<'_> {
         let mut buffer = self.buffer.lock();
@@ -208,7 +212,7 @@ impl IngestorQuiesceControl {
                 buffer.account(bytes);
                 let queue = buffer.endpoint();
                 let id = queue.begin_waiting();
-                let (reply, wait) = EndpointPauseReply::channel(self, id, bytes, deadline);
+                let (reply, wait) = EndpointPauseReply::channel(self, id, bytes, deadline, frame);
                 queue.push_awaited(id, payload, Some(reply));
                 EndpointPauseIntake::Waiting(wait)
             }
@@ -249,10 +253,10 @@ impl IngestorQuiesceControl {
         }
     }
 
-    /// Whether the stand-in of this ingestor's stopped copy can keep a new endpoint request for the
-    /// next copy now, or the retry delay its refusal names. The declared mode answers for as long as
-    /// no copy runs, so also between the end of the quiesce and the start of the next copy. Nothing
-    /// is counted, as [`Self::endpoint_availability`] counts nothing.
+    /// Whether the stand-in of this ingestor can keep a new endpoint request for the next copy now,
+    /// or the retry delay its refusal names. The declared mode answers for as long as no copy runs,
+    /// so also while the quiesce is open. Nothing is counted, as [`Self::endpoint_availability`]
+    /// counts nothing.
     pub(in crate::runtime) fn stand_in_availability(&self) -> Result<(), Option<Duration>> {
         let published = self.published.load();
         let handling = match published.decision {

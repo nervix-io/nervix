@@ -99,7 +99,7 @@ fn a_replacement_can_still_hold_replies_under_the_pauses_original_policy() {
         &nervix_connector::NoIngestMetadata(4),
     );
     let EndpointPauseIntake::Waiting(wait) =
-        control.pause_endpoint(b"held", metadata, Timestamp::from_unix_nanos(1), None)
+        control.pause_endpoint(b"held", metadata, Timestamp::from_unix_nanos(1), None, None)
     else {
         panic!("the pause still holds the response");
     };
@@ -132,14 +132,14 @@ fn a_stand_in_keeps_requests_for_the_next_copy_once_the_quiesce_ends() {
     control.engage(IngestorQuiesceCause::DomainPause);
     assert_eq!(control.stand_in_availability(), Ok(()));
     assert!(matches!(
-        control.hold_endpoint(b"kept", metadata, Timestamp::from_unix_nanos(1), None),
+        control.hold_endpoint(b"kept", metadata, Timestamp::from_unix_nanos(1), None, None),
         EndpointPauseIntake::Buffered
     ));
 
     control.release(IngestorQuiesceCause::DomainPause);
     assert_eq!(control.stand_in_availability(), Ok(()));
     let EndpointPauseIntake::Waiting(_waiting) =
-        control.hold_endpoint(b"held", metadata, Timestamp::from_unix_nanos(2), None)
+        control.hold_endpoint(b"held", metadata, Timestamp::from_unix_nanos(2), None, None)
     else {
         panic!("a request the stand-in takes after the quiesce waits for the next copy");
     };
@@ -187,7 +187,7 @@ async fn a_terminated_quiesce_refuses_what_waited_and_what_arrives_later() {
         );
         control.engage(IngestorQuiesceCause::DomainPause);
         let EndpointPauseIntake::Waiting(waiting) =
-            control.pause_endpoint(b"held", metadata, Timestamp::from_unix_nanos(1), None)
+            control.pause_endpoint(b"held", metadata, Timestamp::from_unix_nanos(1), None, None)
         else {
             panic!("a request the pause buffer has room for waits in it");
         };
@@ -197,7 +197,7 @@ async fn a_terminated_quiesce_refuses_what_waited_and_what_arrives_later() {
             EndpointRequestOutcome::NotAdmitted(refusal)
         );
         assert!(matches!(
-            control.hold_endpoint(b"late", metadata, Timestamp::from_unix_nanos(2), None),
+            control.hold_endpoint(b"late", metadata, Timestamp::from_unix_nanos(2), None, None),
             EndpointPauseIntake::Refused {
                 cause,
                 retry_after: None,
@@ -232,7 +232,7 @@ fn a_stand_in_of_a_rejecting_ingestor_refuses_with_the_declared_delay() {
     assert_eq!(control.endpoint_availability(), Err(declared));
     assert_eq!(control.stand_in_availability(), Err(declared));
     assert!(matches!(
-        control.hold_endpoint(b"held", metadata, Timestamp::from_unix_nanos(1), None),
+        control.hold_endpoint(b"held", metadata, Timestamp::from_unix_nanos(1), None, None),
         EndpointPauseIntake::Refused {
             cause: EndpointAdmissionRefusal::Suspended,
             retry_after,
@@ -243,7 +243,7 @@ fn a_stand_in_of_a_rejecting_ingestor_refuses_with_the_declared_delay() {
     assert_eq!(control.endpoint_availability(), Ok(()));
     assert_eq!(control.stand_in_availability(), Err(declared));
     assert!(matches!(
-        control.hold_endpoint(b"late", metadata, Timestamp::from_unix_nanos(2), None),
+        control.hold_endpoint(b"late", metadata, Timestamp::from_unix_nanos(2), None, None),
         EndpointPauseIntake::Refused {
             cause: EndpointAdmissionRefusal::Suspended,
             retry_after,

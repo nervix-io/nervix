@@ -159,9 +159,9 @@ declare -A scenario_verdict_symptoms=(
         changed-records unexpected-records'
     [paused-endpoint]='statement-refused refused-not-found refused-unavailable unanswered-posts
         unexpected-answers duplicate-records missing-records changed-records unexpected-records'
-    [kept-connections]='statement-refused connection-closed upgrade-refused failed-but-delivered failed-frames
-        unanswered-frames reordered-records duplicate-records missing-records changed-records
-        unexpected-records'
+    [kept-connections]='statement-refused alteration-refused connection-closed upgrade-refused post-refused
+        failed-but-delivered failed-frames refused-but-delivered unanswered-frames unanswered-posts
+        reordered-records duplicate-records missing-records changed-records unexpected-records'
     [inferencer-errors]='inferencer-scores inferencer-audit inferencer-error-duplicates
         inferencer-error-records negative-acknowledgements emitter-failures'
     [credential-renewal]='reload-outcome-missing reload-outcome-repeated unchanged-reload-changed
@@ -292,7 +292,7 @@ while [[ "$#" -gt 0 ]]; do
                 overall_timeout=2700
             elif [[ "${scenario}" == graceful-stop || "${scenario}" == stopped-intake \
                 || "${scenario}" == alteration-handover || "${scenario}" == key-failures \
-                || "${scenario}" == correlator-comparison ]]; then
+                || "${scenario}" == correlator-comparison || "${scenario}" == kept-connections ]]; then
                 record_count=1000
                 overall_timeout=1800
             elif [[ "${scenario}" == window-result || "${scenario}" == inferencer-errors ]]; then
@@ -302,7 +302,7 @@ while [[ "$#" -gt 0 ]]; do
                 record_count=180
                 overall_timeout=1800
             elif [[ "${scenario}" == returning-branch || "${scenario}" == observed-handoff \
-                || "${scenario}" == paused-endpoint || "${scenario}" == kept-connections ]]; then
+                || "${scenario}" == paused-endpoint ]]; then
                 record_count=180
                 overall_timeout=1200
             elif [[ "${scenario}" == capability-roll || "${scenario}" == parameter-return \

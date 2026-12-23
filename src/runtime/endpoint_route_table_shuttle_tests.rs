@@ -513,7 +513,7 @@ fn a_frame_reaches_every_ingestor_or_none_while_its_answers_end(end: AnswersEnd)
         .assured("the connection opened on the initial route");
     let ending_routes = routes.clone();
     let ending = thread::spawn(move || match end {
-        AnswersEnd::Dropped => ending_routes.unbind(&answering, &keys),
+        AnswersEnd::Dropped => ending_routes.retire(answering.identity()),
         AnswersEnd::Altered => {
             // The stand-in has the same number: it takes frames in the source's name.
             ending_routes.hand_over(&answering, 2, &keys);

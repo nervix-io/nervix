@@ -623,6 +623,9 @@ pub(in crate::runtime) struct IngestorQuiesceControl {
     pub(super) rejected_total: AtomicU64,
     pub(super) metrics: RuntimeMetrics,
     pub(super) metric_labels: IngestorQuiesceMetrics,
+    /// Whether an endpoint's requests reach this quiesce, through the seat its ingestor has on the
+    /// endpoint's routes.
+    endpoint: bool,
 }
 
 /// The exact publication an ingestor host last observed before it awaited dispatch or a new batch.
@@ -694,7 +697,15 @@ impl IngestorQuiesceControl {
             rejected_total: AtomicU64::new(0),
             metrics,
             metric_labels,
+            endpoint,
         }
+    }
+
+    /// Whether this quiesce lasts until its ingestor ends on this node, rather than only until a
+    /// copy of it stops outside a pause. An endpoint's requests reach it also while no copy runs,
+    /// and what it keeps then is the next copy's to deliver.
+    pub(super) fn outlives_its_copies(&self) -> bool {
+        self.endpoint
     }
 
     pub(super) fn endpoint_request_policy(
@@ -1315,16 +1326,20 @@ impl Runtime {
         true
     }
 
-    /// Stops the intake of every ingestor of a stopping `domain`, whatever its `ON QUIESCE` mode.
-    pub(super) fn engage_domain_stop_intake(&self, domain: &DomainName) {
-        let ingestors = self
-            .inner
-            .ingestors
+    /// The units of `domain`'s ingestors that have a quiesce on this node, whether or not a copy of
+    /// them runs now.
+    pub(super) fn quiescent_ingestor_units(&self, domain: &DomainName) -> Vec<DomainNodeUnitRef> {
+        self.inner
+            .ingestor_quiescence
             .iter()
             .filter(|entry| &entry.key().entity.domain == domain)
             .map(|entry| entry.key().clone())
-            .collect::<Vec<_>>();
-        for ingestor in ingestors {
+            .collect::<Vec<_>>()
+    }
+
+    /// Stops the intake of every ingestor of a stopping `domain`, whatever its `ON QUIESCE` mode.
+    pub(super) fn engage_domain_stop_intake(&self, domain: &DomainName) {
+        for ingestor in self.quiescent_ingestor_units(domain) {
             self.engage_ingestor_quiesce(
                 domain,
                 &IngestorName::from(ingestor.entity.identifier()),
@@ -1336,14 +1351,7 @@ impl Runtime {
 
     /// Resumes the intake a called-off stop of `domain` stopped.
     pub(super) fn release_domain_stop_intake(&self, domain: &DomainName) {
-        let ingestors = self
-            .inner
-            .ingestor_quiescence
-            .iter()
-            .filter(|entry| &entry.key().entity.domain == domain)
-            .map(|entry| entry.key().clone())
-            .collect::<Vec<_>>();
-        for ingestor in ingestors {
+        for ingestor in self.quiescent_ingestor_units(domain) {
             self.release_ingestor_quiesce(
                 domain,
                 &IngestorName::from(ingestor.entity.identifier()),
@@ -1354,14 +1362,7 @@ impl Runtime {
     }
 
     pub(super) fn engage_domain_ingestor_quiesce(&self, domain: &DomainName) {
-        let ingestors = self
-            .inner
-            .ingestors
-            .iter()
-            .filter(|entry| &entry.key().entity.domain == domain)
-            .map(|entry| entry.key().clone())
-            .collect::<Vec<_>>();
-        for ingestor in ingestors {
+        for ingestor in self.quiescent_ingestor_units(domain) {
             self.engage_ingestor_quiesce(
                 domain,
                 &IngestorName::from(ingestor.entity.identifier()),
@@ -1372,14 +1373,7 @@ impl Runtime {
     }
 
     pub(super) fn release_domain_ingestor_quiesce(&self, domain: &DomainName) {
-        let ingestors = self
-            .inner
-            .ingestor_quiescence
-            .iter()
-            .filter(|entry| &entry.key().entity.domain == domain)
-            .map(|entry| entry.key().clone())
-            .collect::<Vec<_>>();
-        for ingestor in ingestors {
+        for ingestor in self.quiescent_ingestor_units(domain) {
             self.release_ingestor_quiesce(
                 domain,
                 &IngestorName::from(ingestor.entity.identifier()),
@@ -1389,6 +1383,8 @@ impl Runtime {
         }
     }
 
+    /// Ends the quiesce of one ingestor unit for good, as `end` says, with the seats an endpoint's
+    /// ingestor has on its routes: nothing keeps a request for a next copy any more.
     pub(super) fn remove_ingestor_quiescence(
         &self,
         domain: &DomainName,
@@ -1403,19 +1399,11 @@ impl Runtime {
         if let Some((_, control)) = self.inner.ingestor_quiescence.remove(&key) {
             control.terminate(end);
         }
-        // An endpoint ingestor's stand-ins admit only into the quiesce that ended here.
-        self.inner.endpoint_intake_routes.end_stand_ins(&key.entity);
+        self.inner.endpoint_intake_routes.retire(&key.entity);
     }
 
     pub(super) fn clear_domain_ingestor_quiescence(&self, domain: &DomainName) {
-        let ingestors = self
-            .inner
-            .ingestor_quiescence
-            .iter()
-            .filter(|entry| &entry.key().entity.domain == domain)
-            .map(|entry| entry.key().clone())
-            .collect::<Vec<_>>();
-        for ingestor in ingestors {
+        for ingestor in self.quiescent_ingestor_units(domain) {
             self.remove_ingestor_quiescence(
                 domain,
                 &IngestorName::from(ingestor.entity.identifier()),

@@ -235,11 +235,12 @@ paused-endpoint  Posts to an HTTP endpoint that keeps its records during a pause
                  while statements pause and rebuild its domain thirty times, judged strictly: every
                  post answered, none with 404 or 503, and every record answered 202 delivered
                  exactly once (one-node, three-node by default)
-kept-connections  WebSocket clients that send frames through every node while thirty statements pause
-                 and rebuild their domain or drop some of the ingestors that answer them, judged
-                 strictly: every connection open until its client closes it, every upgrade accepted,
-                 every frame answered as completed, and every record delivered exactly once and in
-                 order (one-node, three-node by default)
+kept-connections  WebSocket and HTTP clients that send through every node while alterations replace the
+                 ingestors they use and outlast their pause, on three nodes, and while thirty
+                 statements pause and rebuild their domain or drop some of the ingestors that answer
+                 them, judged strictly: every connection open until its client closes it, every
+                 upgrade and post accepted, every frame answered as completed, and every record
+                 delivered exactly once and in order (one-node, three-node by default)
 EOF
 }
 

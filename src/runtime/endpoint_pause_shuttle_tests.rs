@@ -3,8 +3,9 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** Evidence that expiry and disconnect cannot replay an unadmitted request, that a
-//!   connection's frames cross a statement that replaces its ingestor's copy once and in order, and
-//!   that the ingestors a drop leaves answer a frame that waited at the dropped one too.
+//!   connection's frames cross a statement that replaces its ingestor's copy once and in order, that
+//!   a frame is called off at every ingestor or at none, and that the ingestors a drop leaves answer
+//!   a frame that waited at the dropped one too.
 //! - **Depends on.** The production pause buffer, response owner, route table and Shuttle runner.
 //! - **Must not know.** Listener sockets, graphs or elapsed wall time.
 
@@ -84,6 +85,7 @@ fn ending_races_resume(ending: ClientEnding) {
                 b"held",
                 metadata,
                 Timestamp::from_unix_nanos(1),
+                None,
                 None,
             ) else {
                 panic!("a body within capacity must wait behind the engaged hold");
@@ -179,6 +181,7 @@ fn disconnect_races_returning_the_body() {
                 IngestMetadataRow::headers(&NoIngestHeaders, &NoIngestMetadata(4)),
                 Timestamp::from_unix_nanos(1),
                 None,
+                None,
             ) else {
                 panic!("the buffer has room for the request");
             };
@@ -265,7 +268,8 @@ fn admitted_request_races_a_pause() {
             })
         };
         let metadata = IngestMetadataRow::headers(&NoIngestHeaders, &NoIngestMetadata(8));
-        match control.pause_endpoint(b"admitted", metadata, Timestamp::from_unix_nanos(1), None) {
+        let arrived = Timestamp::from_unix_nanos(1);
+        match control.pause_endpoint(b"admitted", metadata, arrived, None, None) {
             EndpointPauseIntake::Live => {
                 lifecycle.ingestion_time(&domain, &ingestor).assured(
                     "a request let in before the quiesce takes its ingestion time wherever the \
@@ -308,7 +312,7 @@ fn a_request_a_stand_in_keeps_wakes_the_next_copys_replay() {
         });
         let metadata = IngestMetadataRow::headers(&NoIngestHeaders, &NoIngestMetadata(4));
         let EndpointPauseIntake::Waiting(_waiting) =
-            control.hold_endpoint(b"kept", metadata, Timestamp::from_unix_nanos(1), None)
+            control.hold_endpoint(b"kept", metadata, Timestamp::from_unix_nanos(1), None, None)
         else {
             panic!("a stand-in keeps a request for the next copy once the quiesce has ended");
         };
@@ -350,8 +354,8 @@ async fn send_frame(
     let metadata = IngestMetadataRow::headers(&NoIngestHeaders, &measured);
     let arrived = Timestamp::from_unix_nanos(1);
     let intake = match lease.intake() {
-        ConnectionIntake::Copy => control.pause_endpoint(frame, metadata, arrived, None),
-        ConnectionIntake::StandIn => control.hold_endpoint(frame, metadata, arrived, None),
+        ConnectionIntake::Copy => control.pause_endpoint(frame, metadata, arrived, None, None),
+        ConnectionIntake::StandIn => control.hold_endpoint(frame, metadata, arrived, None, None),
     };
     match intake {
         EndpointPauseIntake::Live => {
@@ -375,9 +379,10 @@ async fn send_frame(
 }
 
 /// Delivers what the quiesce kept, oldest first, as a copy of the ingestor does while it runs, until
-/// the connection sent its last frame and nothing is left.
+/// the connection sent its last frame and nothing is left. A frame its connection no longer waits
+/// for is discarded.
 async fn replay_kept_frames(
-    control: &IngestorQuiesceControl,
+    control: &Arc<IngestorQuiesceControl>,
     delivered: &DeliveredFrames,
     sent: &CancellationToken,
 ) {
@@ -387,12 +392,16 @@ async fn replay_kept_frames(
         if let Some(retained) = control.take_buffered() {
             let frame = retained.payload().payload().to_vec();
             yield_now().await;
-            delivered.lock().push(frame);
             let Some(reply) = retained.reply() else {
+                delivered.lock().push(frame);
                 retained.finish();
                 continue;
             };
-            assert!(reply.admit(), "the connection waits for its frame's reply");
+            if !reply.admit() {
+                retained.refuse_endpoint();
+                continue;
+            }
+            delivered.lock().push(frame);
             let mut delivery = retained.into_endpoint(control);
             delivery
                 .reply
@@ -413,11 +422,23 @@ async fn replay_kept_frames(
     }
 }
 
-/// Invariant: a statement that stops the copy of a connection's ingestor inside a pause, ends the
-/// pause and then starts the next copy turns no frame of the connection away, and the ingestor
-/// delivers each once, in the order the connection sent them. That holds wherever a frame lands: let
-/// in live by either copy, kept by the pause, or kept by the stand-in once the pause has ended.
-fn a_connections_frames_cross_a_rebuild_once_and_in_order(response: EndpointPauseResponse) {
+/// How a statement replaces the copy of the connection's ingestor below.
+#[derive(Clone, Copy)]
+enum Replacement {
+    /// The copy stops inside a pause that ends before the next copy starts.
+    InsideAPause,
+    /// No pause holds the ingestor, as when an alteration outlasts its hold.
+    OutsideAPause,
+}
+
+/// Invariant: a statement that stops the copy of a connection's ingestor and later starts the next
+/// one turns no frame of the connection away, and the ingestor delivers each once, in the order the
+/// connection sent them. That holds wherever a frame lands: let in live by either copy, kept by the
+/// pause, or kept by the stand-in while no pause holds the ingestor.
+fn a_connections_frames_cross_a_rebuild_once_and_in_order(
+    response: EndpointPauseResponse,
+    replacement: Replacement,
+) {
     shuttle::future::block_on(async move {
         let domain = DomainName::parse("endpoint_check").assured("a valid domain");
         let ingestor = IngestorName::parse("incoming").assured("a valid ingestor");
@@ -455,11 +476,15 @@ fn a_connections_frames_cross_a_rebuild_once_and_in_order(response: EndpointPaus
             let delivered = delivered.clone();
             let sent = sent.clone();
             spawn(async move {
-                control.engage(IngestorQuiesceCause::DomainPause);
+                if let Replacement::InsideAPause = replacement {
+                    control.engage(IngestorQuiesceCause::DomainPause);
+                }
                 routes.hand_over(&stopping, ConnectionIntake::StandIn, &keys);
                 stopping.wait_for_handoffs().await;
                 routes.replace_domain(&domain, definitions);
-                control.release(IngestorQuiesceCause::DomainPause);
+                if let Replacement::InsideAPause = replacement {
+                    control.release(IngestorQuiesceCause::DomainPause);
+                }
                 routes.bind(identity, ConnectionIntake::Copy, replies, &keys);
                 replay_kept_frames(&control, &delivered, &sent).await;
             })
@@ -485,33 +510,48 @@ fn a_connections_frames_cross_a_rebuild_once_and_in_order(response: EndpointPaus
 
 #[test]
 fn shuttle_endpoint_an_unacknowledged_connections_frames_cross_a_rebuild_once_and_in_order() {
-    check_interleavings(|| {
-        a_connections_frames_cross_a_rebuild_once_and_in_order(EndpointPauseResponse::Immediate);
-    });
+    for replacement in [Replacement::InsideAPause, Replacement::OutsideAPause] {
+        check_interleavings(move || {
+            a_connections_frames_cross_a_rebuild_once_and_in_order(
+                EndpointPauseResponse::Immediate,
+                replacement,
+            );
+        });
+    }
 }
 
 #[test]
 fn shuttle_endpoint_an_acknowledged_connections_frames_cross_a_rebuild_once_and_in_order() {
-    check_interleavings(|| {
-        a_connections_frames_cross_a_rebuild_once_and_in_order(EndpointPauseResponse::AfterResume);
-    });
+    for replacement in [Replacement::InsideAPause, Replacement::OutsideAPause] {
+        check_interleavings(move || {
+            a_connections_frames_cross_a_rebuild_once_and_in_order(
+                EndpointPauseResponse::AfterResume,
+                replacement,
+            );
+        });
+    }
 }
 
-/// What an ingestor that answers makes of a frame, as its endpoint's dispatch asks its quiesce.
+/// What an ingestor that answers makes of a frame, as its endpoint's dispatch asks its quiesce. The
+/// connection reads ahead through `pause`, if it does, while the frame waits.
 async fn answered_share(
     control: &IngestorQuiesceControl,
     delivered: &DeliveredFrames,
     frame: &[u8],
+    pause: Option<&EndpointFramePause>,
 ) -> EndpointShare {
     let measured = NoIngestMetadata(frame.len());
     let metadata = IngestMetadataRow::headers(&NoIngestHeaders, &measured);
     let arrived = Timestamp::from_unix_nanos(1);
-    let outcome = match control.pause_endpoint(frame, metadata, arrived, None) {
+    let outcome = match control.pause_endpoint(frame, metadata, arrived, None, pause) {
         EndpointPauseIntake::Live => {
             delivered.lock().push(frame.to_vec());
             EndpointRequestOutcome::Completed
         }
         EndpointPauseIntake::Waiting(wait) => {
+            if let Some(pause) = pause {
+                pause.observe(&wait);
+            }
             wait.finish_until(&CancellationToken::new(), pending())
                 .await
         }
@@ -552,7 +592,8 @@ fn a_frame_is_answered_by_the_ingestor_a_drop_leaves() {
         };
         let told = dispatch_endpoint_bindings(
             EndpointType::Websockets,
-            [&leaving, &staying].map(|control| answered_share(control, &delivered, FRAMES[0])),
+            [&leaving, &staying]
+                .map(|control| answered_share(control, &delivered, FRAMES[0], None)),
         )
         .await;
         sent.cancel();
@@ -575,4 +616,70 @@ fn a_frame_is_answered_by_the_ingestor_a_drop_leaves() {
 #[test]
 fn shuttle_endpoint_a_frame_is_answered_by_the_ingestor_a_drop_leaves() {
     check_interleavings(a_frame_is_answered_by_the_ingestor_a_drop_leaves);
+}
+
+/// Invariant: a frame that waits out a pause at both ingestors of its route is delivered by both or
+/// by neither, wherever its connection's next frame lands while both deliver what they kept. The
+/// client of a frame that was called off sends it again, so an ingestor that delivered it as well
+/// would deliver it twice. The client of one that was not called off learns that it completed.
+fn a_frame_is_called_off_at_every_ingestor_or_at_none() {
+    shuttle::future::block_on(async {
+        let controls = [pause_control(), pause_control()];
+        let delivered = [(); 2].map(|()| DeliveredFrames::new(Mutex::new(Vec::new())));
+        let pause = EndpointFramePause::default();
+        let mut shares = Vec::new();
+        for (control, delivered) in controls.iter().zip(&delivered) {
+            shares.push(answered_share(control, delivered, FRAMES[0], Some(&pause)));
+        }
+        let mut dispatch = Box::pin(dispatch_endpoint_bindings(EndpointType::Websockets, shares));
+        nervix_primitives::select! {
+            biased;
+            _ = &mut dispatch => panic!("a paused ingestor answers no frame"),
+            () = pause.wait_until_buffered() => {}
+        }
+        let sent = CancellationToken::new();
+        let mut replays = Vec::new();
+        for (control, delivered) in controls.iter().zip(&delivered) {
+            let control = control.clone();
+            let delivered = delivered.clone();
+            let sent = sent.clone();
+            replays.push(spawn(async move {
+                control.release(IngestorQuiesceCause::EntityHold);
+                replay_kept_frames(&control, &delivered, &sent).await;
+            }));
+        }
+        yield_now().await;
+        let told = if pause.call_off() {
+            drop(dispatch);
+            None
+        } else {
+            Some(dispatch.await)
+        };
+        sent.cancel();
+        for replay in replays {
+            replay.await.assured("a replay terminates");
+        }
+        let times_delivered = delivered.each_ref().map(|delivered| delivered.lock().len());
+        match told {
+            Some(told) => {
+                assert_eq!(
+                    told,
+                    EndpointDispatchOutcome::Ack(EndpointRequestReply {
+                        outcome: EndpointRequestOutcome::Completed,
+                        retry_after: None,
+                    })
+                );
+                assert_eq!(times_delivered, [1, 1]);
+            }
+            None => assert_eq!(times_delivered, [0, 0]),
+        }
+        for control in &controls {
+            assert_eq!(control.counters().buffered_records, 0);
+        }
+    });
+}
+
+#[test]
+fn shuttle_endpoint_a_frame_is_called_off_at_every_ingestor_or_at_none() {
+    check_interleavings(a_frame_is_called_off_at_every_ingestor_or_at_none);
 }

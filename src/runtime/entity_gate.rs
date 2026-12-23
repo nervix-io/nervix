@@ -2173,7 +2173,10 @@ impl Runtime {
                 ),
                 quiesced.unit,
             );
-            if !ingestors.contains_key(&key)
+            // The quiesce of an endpoint's ingestor ends with the ingestor. The hold can end first,
+            // at its deadline, and what the quiesce kept until then is the next copy's to deliver.
+            if !quiesced.control.outlives_its_copies()
+                && !ingestors.contains_key(&key)
                 && let Some((_, control)) = ingestor_quiescence
                     .remove_if(&key, |_, current| Arc::ptr_eq(current, &quiesced.control))
             {

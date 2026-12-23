@@ -562,8 +562,11 @@ const HTTP_ENDPOINT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             ),
         },
         DeclaredWait {
-            wait: "HTTP MODE NO ACK response under RESPOND AFTER RESUME",
-            bound: WaitBound::Clause("resume, client disconnect, or intake ending"),
+            wait: "HTTP MODE NO ACK response under RESPOND AFTER RESUME, or for a restarting \
+                   ingestor",
+            bound: WaitBound::Clause(
+                "resume, the ingestor's next run, client disconnect, or intake ending",
+            ),
         },
     ],
     driver_limits: &[],

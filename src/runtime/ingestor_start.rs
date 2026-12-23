@@ -197,6 +197,44 @@ impl Runtime {
         retiring
     }
 
+    /// Ends the quiesce and the seats of each of `domain`'s endpoint ingestors that its installed
+    /// revision runs on other nodes only. Such an ingestor's copy here has stopped and no next one
+    /// follows it, so a request would wait for nothing: its sender is refused and turns to a node
+    /// that runs the ingestor.
+    pub(super) fn retire_unassigned_endpoint_ingestors(
+        &self,
+        domain: &DomainName,
+        local_node_id: &ClusterNodeName,
+    ) {
+        let revision = match self.inner.executions.get(domain) {
+            Some(execution) => execution.revision.clone(),
+            None => return,
+        };
+        for unit in self.quiescent_ingestor_units(domain) {
+            if self.inner.ingestors.contains_key(&unit) {
+                continue;
+            }
+            let runs_here = revision.nodes.get(&unit.entity.node).is_some_and(|node| {
+                Self::scheduled_unit_executes_locally(node, unit.unit, Some(local_node_id))
+            });
+            if runs_here {
+                continue;
+            }
+            let ingestor = IngestorName::from(unit.entity.identifier());
+            if self
+                .ingestor_quiesce_control(domain, &ingestor, unit.unit)
+                .is_some_and(|control| control.outlives_its_copies())
+            {
+                self.remove_ingestor_quiescence(
+                    domain,
+                    &ingestor,
+                    unit.unit,
+                    IngestorQuiesceEnd::Stopped,
+                );
+            }
+        }
+    }
+
     pub(super) async fn start_missing_domain_ingestors(
         &self,
         domain: &DomainName,
@@ -445,9 +483,11 @@ impl Runtime {
         if unit == Unit::SINGLE {
             self.uninstall_client_execution(domain, ingestor);
         }
+        // What a pause kept is the next copy's to deliver, and so is all an endpoint's ingestor
+        // keeps, whose requests go on reaching its quiesce while no copy runs.
         if self
             .ingestor_quiesce_control(domain, ingestor, unit)
-            .is_some_and(|control| !control.is_quiesced())
+            .is_some_and(|control| !control.is_quiesced() && !control.outlives_its_copies())
         {
             self.remove_ingestor_quiescence(domain, ingestor, unit, IngestorQuiesceEnd::Stopped);
         }

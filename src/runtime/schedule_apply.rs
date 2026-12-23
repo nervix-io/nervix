@@ -333,6 +333,7 @@ impl Runtime {
                         }
                     }
                 }
+                self.retire_unassigned_endpoint_ingestors(&domain.domain, local_node_id);
             }
 
             // A stopping domain withdraws its endpoints once its intake holds, so a request that

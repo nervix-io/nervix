@@ -424,11 +424,12 @@ services:
     networks:
       - chaos
 
-  # The kept-connections client runs three workers for every node, which send every record once as a
-  # WebSocket frame until the controller's stop file appears: one keeps a connection to the endpoint
-  # that answers its frames, one to the endpoint that answers none, and one opens a connection for
-  # every record. Its ledger of connections and frames goes to its log, which keeps every line of a
-  # run.
+  # The kept-connections client runs five workers for every node, which send every record once until the
+  # controller's stop file appears. Four send WebSocket frames: one keeps a connection to the endpoint
+  # that answers its frames, one to the endpoint that answers none, one opens a connection for every
+  # record, and one sends two frames at a time to an endpoint with an ingestor of either kind. The fifth
+  # posts to an HTTP endpoint. The ledger of connections, frames and posts goes to the client's log,
+  # which keeps every line of a run.
   kept-connections-load:
     image: ${CHAOS_PYTHON_IMAGE:?CHAOS_PYTHON_IMAGE is required}
     profiles:
@@ -444,6 +445,10 @@ services:
       - /answered
       - --streamed-path
       - /streamed
+      - --ahead-path
+      - /ahead
+      - --posted-path
+      - /posted
       - --targets
       - ${CHAOS_ENDPOINT_TARGETS:-nervix-1:8080}
       - --interval-ms

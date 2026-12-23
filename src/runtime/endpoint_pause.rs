@@ -1,7 +1,9 @@
 //! A client's claim on a request in an endpoint pause buffer.
 //!
 //! Layer: data plane.
-//! - **Owns.** Exactly one admission or abandonment, the waiting client's reply and its deadline.
+//! - **Owns.** Exactly one admission or abandonment, the waiting client's reply and its deadline,
+//!   and the one decision whether a route's ingestors take a WebSocket frame or its connection
+//!   calls it off.
 //! - **Depends on.** The ingestor's pause buffer, response dispositions and execution primitives.
 //! - **Must not know.** Socket framing, statement Models, schedule installation or transactions.
 
@@ -119,15 +121,99 @@ impl EndpointPauseClaim {
     }
 }
 
-/// The buffered bindings of one WebSocket frame. A route can have several ingestors, but the
-/// connection only reads ahead while at least one binding still holds the frame.
+/// Whether the ingestors of a route take one WebSocket frame, or its connection calls it off.
+///
+/// Every ingestor takes the frame on its own: one at once, another out of its pause buffer much
+/// later. The first that takes it decides for all of them, so a frame one ingestor has is never
+/// called off at the others, and a frame that was called off reaches none. The atomic selects the
+/// outcome alone and publishes no other data.
+#[derive(Debug)]
+struct EndpointFrameDecision {
+    outcome: AtomicU8,
+}
+
+impl EndpointFrameDecision {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "zero encodes a frame no ingestor took and no one called off"
+        )
+    )]
+    const OPEN: u8 = 0;
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "the decided value tells a connection that an ingestor has its frame"
+        )
+    )]
+    const TAKEN: u8 = 1;
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "the decided value tells a racing replay that the frame was called off"
+        )
+    )]
+    const CALLED_OFF: u8 = 2;
+
+    /// Decides that the ingestors take the frame, and returns whether they do: not once its
+    /// connection called it off.
+    fn take(&self) -> bool {
+        match self.outcome.compare_exchange(
+            Self::OPEN,
+            Self::TAKEN,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => true,
+            Err(decided) => decided == Self::TAKEN,
+        }
+    }
+
+    /// Calls the frame off, and returns whether it is: not once an ingestor took it.
+    fn call_off(&self) -> bool {
+        self.outcome
+            .compare_exchange(
+                Self::OPEN,
+                Self::CALLED_OFF,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    }
+}
+
+impl Default for EndpointFrameDecision {
+    fn default() -> Self {
+        Self {
+            outcome: AtomicU8::new(Self::OPEN),
+        }
+    }
+}
+
+/// One WebSocket frame whose connection reads ahead while an ingestor of its route keeps the frame
+/// waiting.
 #[derive(Default)]
 pub(crate) struct EndpointFramePause {
+    decision: Arc<EndpointFrameDecision>,
     claims: Mutex<Vec<Arc<EndpointPauseClaim>>>,
     changed: Notify,
 }
 
 impl EndpointFramePause {
+    /// Records that an ingestor took the frame as it arrived, or keeps it without an answer its
+    /// client waits for. The dispatch that records it runs in the connection's own task, which
+    /// drops the dispatch once it called the frame off.
+    pub(super) fn record_taken(&self) {
+        let taken = self.decision.take();
+        debug_assert!(
+            taken,
+            "a connection that called its frame off dispatches it no further"
+        );
+    }
+
     pub(super) fn observe(&self, wait: &EndpointPauseWait<'_>) {
         nervix_primitives::expect_lint!(
             nervix::sync_acquisition,
@@ -157,21 +243,15 @@ impl EndpointFramePause {
         }
     }
 
-    /// Returns true when at least one part of the frame was cancelled before admission. This
-    /// distinguishes a second frame that arrived during a pause from one that raced its end.
-    pub(crate) fn abandon_waiting(&self) -> bool {
-        let mut abandoned = false;
-        let claims = nervix_primitives::expect_lint!(
-            nervix::sync_acquisition,
-            "a departing client cancels at most one claim per route binding of one frame",
-            self.claims.lock(),
-        );
-        for claim in claims.iter() {
-            abandoned |= claim.abandon();
-        }
-        abandoned
+    /// Calls the frame off at every ingestor of its route, and returns whether it did. It does not
+    /// once one of them took the frame: that ingestor delivers it, so its client has to learn the
+    /// frame's outcome rather than send it again. The connection that called its frame off drops
+    /// the dispatch, which takes the frame out of the pause buffers.
+    pub(crate) fn call_off(&self) -> bool {
+        self.decision.call_off()
     }
 }
+
 pub(super) enum EndpointPauseOutcome {
     Finished(EndpointRequestOutcome),
     /// The request's messages were dispatched, and its answer waits for their acknowledgement.
@@ -187,6 +267,9 @@ pub(super) enum EndpointPauseOutcome {
 
 pub(super) struct EndpointPauseReply {
     claim: Arc<EndpointPauseClaim>,
+    /// What the ingestors of the route and the connection decided about the frame, for a frame
+    /// whose connection reads ahead.
+    frame: Option<Arc<EndpointFrameDecision>>,
     deadline: Option<Instant>,
     sender: oneshot::Sender<EndpointPauseOutcome>,
 }
@@ -196,18 +279,20 @@ impl fmt::Debug for EndpointPauseReply {
         formatter
             .debug_struct("EndpointPauseReply")
             .field("claim", &self.claim)
+            .field("frame", &self.frame)
             .field("deadline", &self.deadline)
             .finish_non_exhaustive()
     }
 }
 
 impl EndpointPauseReply {
-    pub(super) fn channel(
-        control: &IngestorQuiesceControl,
+    pub(super) fn channel<'a>(
+        control: &'a IngestorQuiesceControl,
         id: EndpointPauseId,
         bytes: usize,
         deadline: Option<Instant>,
-    ) -> (Self, EndpointPauseWait<'_>) {
+        frame: Option<&EndpointFramePause>,
+    ) -> (Self, EndpointPauseWait<'a>) {
         let claim = Arc::new(EndpointPauseClaim::new(
             control.metric_labels.endpoint().cloned(),
             bytes,
@@ -215,6 +300,7 @@ impl EndpointPauseReply {
         let (sender, receiver) = oneshot::channel();
         let reply = Self {
             claim: claim.clone(),
+            frame: frame.map(|frame| frame.decision.clone()),
             deadline,
             sender,
         };
@@ -241,10 +327,18 @@ impl EndpointPauseReply {
     }
 
     /// Transitions to graph admission before the graph can see a row. A deadline already reached
-    /// refuses admission even when its receiver has not been polled yet.
+    /// refuses admission even when its receiver has not been polled yet, and so does a connection
+    /// that called its frame off. A frame another ingestor of its route took cannot be called off,
+    /// so this one is admitted too.
     pub(super) fn admit(&self) -> bool {
         if let Some(deadline) = self.deadline
             && Instant::now() >= deadline
+        {
+            self.claim.abandon();
+            return false;
+        }
+        if let Some(frame) = &self.frame
+            && !frame.take()
         {
             self.claim.abandon();
             return false;
