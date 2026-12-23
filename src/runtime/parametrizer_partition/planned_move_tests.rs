@@ -16,7 +16,7 @@
 )]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     num::{NonZeroU16, NonZeroU64},
     pin::pin,
     time::Duration,
@@ -24,7 +24,7 @@ use std::{
 
 use futures_util::{future::join, poll};
 use nervix_execution::Executor;
-use nervix_interconnect::{EntityGatePurpose, OwnershipHandoffSelection, Transport};
+use nervix_interconnect::{EntityGatePurpose, OwnershipHandoffSelection, RequestError, Transport};
 use nervix_models::{
     ClusterNodeIncarnation, ClusterSchedule, CoordinationIdentity, CreateParametrizer,
     CreateSchema, DataPlaneSettings, EntityGateTargets, Model, NodeUnitRef,
@@ -292,6 +292,7 @@ impl PlannedMove {
         };
         let runtime = Runtime::with_environment(environment, settings)
             .expect("the runtime opens its state store");
+        transport.replace_live_nodes(&BTreeSet::from([named("node-1")]));
         attach_loopback_cluster_over(&runtime, &named("node-1"), transport).await;
         runtime.sync_domains(&BTreeMap::from([(
             domain("default"),
@@ -519,9 +520,20 @@ impl PlannedMove {
     }
 }
 
+/// Whether `refused` came back because the question went to `node-2`. No test runs that node, and
+/// the membership of the others does not list it, so what it is asked fails at once.
+fn went_to_the_next_owner(refused: &Report<BranchOwnershipError>) -> bool {
+    matches!(
+        refused.downcast_ref::<RequestError>(),
+        Some(RequestError::TargetLeft { node, .. }) if node == &named::<ClusterNodeName>("node-2")
+    )
+}
+
 /// `node-3`, which takes no part in the move. Its entry points ask `node-1` about every key.
 struct AskingNode {
     runtime: Runtime,
+    /// How many of this node's questions about a key `node-1` refused.
+    refused: watch::Receiver<u64>,
     /// What `node-1` was asked about the holds it released.
     questions: watch::Receiver<ReleaseQuestions>,
 }
@@ -534,14 +546,18 @@ impl AskingNode {
         authority: &TestCertificateAuthority,
     ) -> Self {
         let deciding = planned.runtime.clone();
+        let (refusals, refused) = watch::channel(0);
         owner
             .register_handler::<BranchOwnershipRequest, _, _>(move |context, request| {
                 let deciding = deciding.clone();
+                let refusals = refusals.clone();
                 let peer = context.peer_node_id().clone();
                 async move {
-                    BranchOwnershipResponse {
-                        result: deciding.answer_branch_ownership(&peer, request).await,
+                    let result = deciding.answer_branch_ownership(&peer, request).await;
+                    if result.is_err() {
+                        refusals.send_modify(|refused| *refused += 1);
                     }
+                    BranchOwnershipResponse { result }
                 }
             })
             .expect("node-1 answers its partitions' askers once");
@@ -562,12 +578,19 @@ impl AskingNode {
         )
         .expect("a runtime without a state store starts");
         attach_loopback_cluster_over(&runtime, &named("node-3"), transport.clone()).await;
+        let members = BTreeSet::from([named("node-1"), named("node-3")]);
+        owner.replace_live_nodes(&members);
+        transport.replace_live_nodes(&members);
         connect_transports(owner, &transport);
         runtime.sync_domains(&BTreeMap::from([(
             domain("default"),
             unpaced_domain_state("default"),
         )]));
-        let asking = Self { runtime, questions };
+        let asking = Self {
+            runtime,
+            refused,
+            questions,
+        };
         asking.install(planned.declaration.schedule(None)).await;
         asking
     }
@@ -596,8 +619,15 @@ impl AskingNode {
             .await
     }
 
-    /// Resolves once `node-1` holds a question of this node until it releases another hold.
+    /// Resolves once `node-1` refused a key of this node twice and holds the node's question about
+    /// its releases. The key follows them since before its second question, so from now on only the
+    /// end of the move or another schedule can wake it.
     async fn until_waiting_for_a_release(&self) {
+        let mut refused = self.refused.clone();
+        refused
+            .wait_for(|refused| *refused == 2)
+            .await
+            .expect("node-1 answers its partitions' askers for as long as the test runs");
         let mut questions = self.questions.clone();
         questions
             .wait_for(|seen| seen.asked == 2 && seen.open == 1)
@@ -762,8 +792,8 @@ async fn a_new_key_waits_for_a_move_and_begins_at_the_owner_that_stays() {
     );
 }
 
-/// The owner a committed move replaced never decides about a key that first appeared after its copy:
-/// the key asks the partition's next owner instead, which no test here starts.
+/// The owner a committed move replaced never decides about a key that first appeared after its
+/// copy: the key asks the partition's next owner instead, which no test here starts.
 #[nervix_primitives::test]
 async fn a_new_key_asks_the_next_owner_once_a_move_is_committed() {
     let planned = PlannedMove::of(Declaration::of(Partitions::One), Unit::SINGLE).await;
@@ -788,9 +818,9 @@ async fn a_new_key_asks_the_next_owner_once_a_move_is_committed() {
     let refused = timeout(WAIT, placing)
         .await
         .expect("the installed schedule wakes the waiting key")
-        .expect_err("node-2 is no member of this one-node cluster");
+        .expect_err("node-2 does not run in this test");
     assert!(
-        matches!(refused.current_context(), BranchOwnershipError::Request),
+        went_to_the_next_owner(&refused),
         "the key asks node-2, which cannot answer: {refused:#}"
     );
     assert_eq!(Registry::of(&replaced).await, copied);
@@ -880,7 +910,7 @@ async fn a_new_key_asks_the_next_owner_once_its_own_node_knows_it() {
         .expect("the schedule installed on the key's node wakes it")
         .expect_err("node-2 does not run in this test");
     assert!(
-        matches!(refused.current_context(), BranchOwnershipError::Request),
+        went_to_the_next_owner(&refused),
         "the key asks node-2, which cannot answer: {refused:#}"
     );
     assert_eq!(
@@ -890,8 +920,8 @@ async fn a_new_key_asks_the_next_owner_once_its_own_node_knows_it() {
     );
 }
 
-/// The next owner counts a branch's idle time from the activity in the copy. A record of a known key
-/// waits with its report, so no owner forgets that activity.
+/// The next owner counts a branch's idle time from the activity in the copy. A record of a known
+/// key waits with its report, so no owner forgets that activity.
 #[nervix_primitives::test]
 async fn a_record_of_a_known_key_waits_with_its_report_while_its_partition_moves() {
     let planned = PlannedMove::of(Declaration::of(Partitions::One), Unit::SINGLE).await;
@@ -930,9 +960,9 @@ async fn a_record_of_a_known_key_waits_with_its_report_while_its_partition_moves
     );
 }
 
-/// A processor unit reports each batch to the partition of the batch's key before a branch takes it.
-/// The batch waits for as long as the partition's owner rests, and the unit goes on answering reads
-/// beside it. Nothing refuses the batch, and its branch takes it once the move is given up.
+/// A processor unit reports each batch to the partition of the batch's key before a branch takes
+/// it. The batch waits for as long as the partition's owner rests, and the unit goes on answering
+/// reads beside it. Nothing refuses the batch, and its branch takes it once the move is given up.
 #[nervix_primitives::test]
 async fn a_processor_unit_answers_reads_while_its_batch_waits_for_a_moving_partition() {
     let authority = TestCertificateAuthority::generate();
@@ -1141,8 +1171,8 @@ async fn a_partition_forgets_no_key_once_its_registry_was_copied_for_a_move() {
     assert!(!Registry::of(&holder).await.names(&moved.key));
 }
 
-/// A claim can wait for the owner's lock while the node installs a schedule that gives the partition
-/// away. The owner it then reaches no longer speaks for the partition.
+/// A claim can wait for the owner's lock while the node installs a schedule that gives the
+/// partition away. The owner it then reaches no longer speaks for the partition.
 #[nervix_primitives::test]
 async fn a_claim_changes_nothing_at_an_owner_that_was_replaced_while_it_waited() {
     let moved = MovedKey::of_the_growth();

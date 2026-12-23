@@ -41,8 +41,7 @@ pub(super) enum OwnerReadiness<'service> {
     NotOwner,
 }
 
-/// The owner that this node's service of a partition has. While this is held nobody else reaches
-/// it.
+/// The owner of a partition, held under the lock of the service this node installed for it.
 pub(super) struct InstalledOwner<'service> {
     owner: MutexGuard<'service, Option<ParametrizerPartition>>,
 }
