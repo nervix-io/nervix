@@ -1,5 +1,5 @@
 [package]
-description = "The replication of one runtime-state placement's checkpoints between the node that owns it and its replicas"
+description = "The replication of one runtime-state placement's checkpoints between the node that owns it and its replicas, and the saves asked of a node's checkpoint writers"
 edition.workspace = true
 license-file.workspace = true
 name = "nervix-checkpoint-replication"

@@ -31,6 +31,15 @@ pub struct SaveRequests {
 
 /// What the writers of one group share with whoever asks them to save.
 #[derive(Debug)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        bounded,
+        key = "one placement or processor unit",
+        bound = "one synchronous change of the open saves; the guard never crosses a wait",
+        reason = "the writers of the group and whoever asks them share its open saves"
+    )
+)]
 struct SaveShared {
     /// The writers in the group and the open saves change together, under a lock that belongs to
     /// this one group and is never held across an await.
@@ -129,6 +138,16 @@ impl SaveRequests {
     }
 
     /// Add a writer to the group. It owes no save that was asked for before it joined.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "a group of checkpoint writers shares its open saves with whoever asks for \
+                      them",
+            key = "one placement or processor unit",
+            bound = "one synchronous change of the open saves; the guard never crosses a wait"
+        )
+    )]
     #[must_use = "a writer that drops its share leaves the group"]
     pub fn join(&self) -> SaveShare {
         let asked = self.shared.asked.subscribe();
@@ -151,6 +170,16 @@ impl SaveRequests {
     /// The writers are woken once somebody waits for the answer, so a task that must not spend
     /// time on a large group can ask on behalf of the task that waits. Dropping the asked save
     /// withdraws it, and a writer that has not begun to save for it does not.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "a group of checkpoint writers shares its open saves with whoever asks for \
+                      them",
+            key = "one placement or processor unit",
+            bound = "one synchronous change of the open saves; the guard never crosses a wait"
+        )
+    )]
     #[must_use = "dropping an asked save withdraws it"]
     pub fn ask(&self) -> AskedSave {
         let mut state = self.shared.state();
@@ -208,6 +237,16 @@ impl SaveShare {
     /// and answers with [`SaveShare::saved`] or [`SaveShare::failed`].
     ///
     /// Dropping the wait loses nothing: a save that is not answered is returned again.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "a group of checkpoint writers shares its open saves with whoever asks for \
+                      them",
+            key = "one placement or processor unit",
+            bound = "one synchronous read of the open saves; the guard never crosses a wait"
+        )
+    )]
     pub async fn asked(&mut self) -> SaveDue {
         loop {
             nervix_primitives::task::consume_budget().await;
@@ -237,11 +276,31 @@ impl SaveShare {
     }
 
     /// Answer `due`: what this writer held when it took the saves is saved.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "a group of checkpoint writers shares its open saves with whoever asks for \
+                      them",
+            key = "one placement or processor unit",
+            bound = "one synchronous change of the open saves; the guard never crosses a wait"
+        )
+    )]
     pub fn saved(&mut self, due: SaveDue) {
         self.answer(due, None);
     }
 
     /// Answer `due`: this writer could not save what it holds.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "a group of checkpoint writers shares its open saves with whoever asks for \
+                      them",
+            key = "one placement or processor unit",
+            bound = "one synchronous change of the open saves; the guard never crosses a wait"
+        )
+    )]
     pub fn failed(&mut self, due: SaveDue) {
         self.answer(due, Some(BrokenSave::Failed));
     }
@@ -255,6 +314,16 @@ impl SaveShare {
 
     /// Leave the group after a last write that saved everything this writer held and will hold,
     /// which answers every save it owes.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "a group of checkpoint writers shares its open saves with whoever asks for \
+                      them",
+            key = "one placement or processor unit",
+            bound = "one synchronous change of the open saves; the guard never crosses a wait"
+        )
+    )]
     pub fn leave_saved(mut self) {
         let mut state = self.shared.state();
         let through = state.newest;
@@ -299,6 +368,16 @@ impl AskedSave {
     ///
     /// Each round registers for the next answer before it reads what is owed, so an answer that
     /// lands between the read and the wait wakes the wait instead of being missed.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "a group of checkpoint writers shares its open saves with whoever asks for \
+                      them",
+            key = "one placement or processor unit",
+            bound = "one synchronous read of the open saves; the guard never crosses a wait"
+        )
+    )]
     pub async fn answer(&self) -> SaveAnswer {
         self.shared.asked.send_if_modified(|newest| {
             if *newest >= self.number {
@@ -329,6 +408,16 @@ impl AskedSave {
     }
 
     /// How many of the writers this save asked have not answered it yet.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "a group of checkpoint writers shares its open saves with whoever asks for \
+                      them",
+            key = "one placement or processor unit",
+            bound = "one synchronous read of the open saves; the guard never crosses a wait"
+        )
+    )]
     pub fn owing(&self) -> usize {
         self.open().owing
     }

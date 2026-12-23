@@ -1,7 +1,7 @@
 //! The replication of one runtime-state placement's checkpoints, as one node takes part in it: as
 //! the placement's owner, what each replica reported holding and the offer of the newest checkpoint
 //! to the replicas that do not hold it yet; as a replica, the owner's announcements of newer
-//! checkpoints.
+//! checkpoints. Beside it, the saves a node asks of the writers of its checkpoints.
 //!
 //! Layer: data plane.
 //!
