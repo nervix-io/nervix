@@ -6173,6 +6173,10 @@ test-chaos-credential-renewal:
 test-chaos-database-failure:
     exec bash scripts/chaos/tests/database-failure-self-test.sh
 
+# Check the per-node volume mounts and the evidence required to prove a fatal file write.
+test-chaos-node-file-failure:
+    exec bash scripts/chaos/tests/node-file-failure-self-test.sh
+
 # Run the observed-handoff option checks, its record generator and its verdict without the other
 # external harness checks.
 test-chaos-observed-handoff:
