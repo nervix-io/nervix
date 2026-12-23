@@ -24,8 +24,9 @@ use nervix_arbitrary::{Arbitrary, Entropy};
 use nervix_execution::{ExecutionConfig, Executor, MemoryClass, OperationLimits};
 use nervix_models::{
     CheckpointLineage, CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy,
-    CorrelatorSide, ModelKind, ModelName, NodeRef, NodeUnitRef, ParseAsType, RelayName,
-    SchemaFingerprint, SettingDefinition as _, Timestamp, Unit,
+    CorrelatorSide, LocalDatabase, LocalDatabaseFailures, ModelKind, ModelName, NodeRef,
+    NodeUnitRef, ParseAsType, RelayName, SchemaFingerprint, SettingDefinition as _, Timestamp,
+    Unit,
 };
 use nervix_primitives::sync::{Arc, StdArc};
 use tempfile::TempDir;
@@ -736,6 +737,7 @@ impl Storage {
             database,
             executor.clone(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            LocalDatabaseFailures::unowned(LocalDatabase::Node),
         )
         .assured("the state store opens");
         Self {
