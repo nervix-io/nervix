@@ -93,7 +93,7 @@ Feature: RabbitMQ emitter properties follow the declared envelope
       """
     When these Plexus commands are executed on the leader node
       """
-      ALTER RABBITMQ <entity> EMITTER outgoing SET PERSISTENT, SET TIMESTAMP from_unix('second', 0), SET PROPERTIES { 'priority' = CAST::< U8 >(9) };
+      ALTER RABBITMQ <entity> EMITTER outgoing SET PERSISTENT, SET TIMESTAMP from_unix('second', 0), SET PROPERTIES { 'priority' = 9 };
       """
     And http payload is posted to host "envelope-{{test_id}}.example.com" path "/events"
       """

@@ -1,11 +1,20 @@
 //! A session that a panic in one of its tasks poisoned: the request waiting on it, the wait for its
-//! events and every later call end with the fatal failure.
+//! events and every later call end with the fatal failure, and so does the call that waits for a
+//! restoration which panicked.
+
+use std::{
+    future::Future as _,
+    pin::pin,
+    task::{Context, Poll, Wake, Waker},
+};
 
 use meticulous::ResultExt as _;
 use nervix_client_wire::ClientRequest;
+use nervix_primitives::sync::{StdArc, blocking::OnceLock};
+use nervix_recovery::Discarded as _;
 
 use super::{Loopback, domain};
-use crate::ClientError;
+use crate::{ClientError, poison::Poison};
 
 #[nervix_primitives::test]
 async fn a_panic_in_a_session_task_fails_its_waiting_and_later_calls_with_the_fatal_failure() {
@@ -56,5 +65,56 @@ async fn a_panic_in_a_session_task_fails_its_waiting_and_later_calls_with_the_fa
     assert_eq!(
         loopback.client.poisoned_by(),
         Some("an injected session task")
+    );
+}
+
+/// The waker of a wait that ends because a task of the session panicked. It keeps what the woken
+/// caller would find: a caller on another thread runs as soon as it is woken.
+struct FoundWhenWoken {
+    poison: Poison,
+    found: OnceLock<Option<&'static str>>,
+}
+
+impl Wake for FoundWhenWoken {
+    fn wake(self: StdArc<Self>) {
+        self.found
+            .set(self.poison.poisoned_by())
+            .discarded("only the first wake is judged");
+    }
+}
+
+#[nervix_primitives::test]
+async fn a_panic_in_a_restoration_fails_the_call_that_waits_for_it_with_the_fatal_failure() {
+    const WORK: &str = "an injected restoration";
+    let loopback = Loopback::new(Some(domain("tenant")));
+    let mut restored = pin!(
+        loopback
+            .client
+            .run_to_its_end(WORK, async { panic!("injected panic in a restoration") })
+    );
+    let woken = StdArc::new(FoundWhenWoken {
+        poison: loopback.client.inner.events.emitters.poison.clone(),
+        found: OnceLock::new(),
+    });
+    let waker = Waker::from(woken.clone());
+    let started: Poll<error_stack::Result<(), ClientError>> =
+        restored.as_mut().poll(&mut Context::from_waker(&waker));
+    assert!(started.is_pending(), "the restoration has not run yet");
+
+    // Lets the restoration's task run, which panics.
+    while woken.found.get().is_none() {
+        nervix_primitives::task::yield_now().await;
+    }
+    assert_eq!(
+        woken.found.get(),
+        Some(&Some(WORK)),
+        "the call is woken only once the session is poisoned"
+    );
+    let Err(failed) = restored.await else {
+        panic!("a restoration that panicked restored nothing");
+    };
+    assert!(
+        matches!(failed.current_context(), ClientError::Fatal { work: WORK }),
+        "the call ends with the fatal failure, not {failed:?}"
     );
 }
