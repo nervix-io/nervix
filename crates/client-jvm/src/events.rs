@@ -68,7 +68,12 @@ fn event_kind<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jint, crate::error::Error> {
-    Ok(marshal::event_kind(value!(handle).event()?.kind()))
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(marshal::event_kind(value!(handle).event()?.kind())),
+    )
 }
 native!(event_rows(handle: long) -> long);
 
@@ -77,7 +82,12 @@ fn event_rows<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jlong, crate::error::Error> {
-    Ok(value!(handle).event()?.row_count().cast_signed())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(value!(handle).event()?.row_count().cast_signed()),
+    )
 }
 native!(event_subscription(handle: long) -> JObject);
 
@@ -86,9 +96,16 @@ fn event_subscription<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jni::objects::JObject<'local>, crate::error::Error> {
-    subscription(
-        env,
-        value!(handle).event()?.subscription_event().subscription(),
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            subscription(
+                env,
+                value!(handle).event()?.subscription_event().subscription(),
+            )
+        },
     )
 }
 native!(event_schema(handle: long) -> long);
@@ -98,7 +115,12 @@ fn event_schema<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jlong, crate::error::Error> {
-    Ok(Value::Schema(value!(handle).event()?.schema()?).into_handle())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(Value::Schema(value!(handle).event()?.schema()?).into_handle()),
+    )
 }
 native!(event_batch(handle: long) -> long);
 
@@ -107,7 +129,12 @@ fn event_batch<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jlong, crate::error::Error> {
-    Ok(Value::Batch(Arc::new(value!(handle).event()?.rows_batch()?)).into_handle())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(Value::Batch(Arc::new(value!(handle).event()?.rows_batch()?)).into_handle()),
+    )
 }
 native!(event_restoration(handle: long) -> JObject);
 
@@ -116,16 +143,23 @@ fn event_restoration<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jni::objects::JObject<'local>, crate::error::Error> {
-    let event = value!(handle).event()?;
-    match event.subscription_event() {
-        SubscriptionEvent::RestorationFailed(failure) => restoration(
-            env,
-            event.restoration_cause()?,
-            &failure.message,
-            failure.wait,
-        ),
-        _ => Ok(JObject::null()),
-    }
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let event = value!(handle).event()?;
+            match event.subscription_event() {
+                SubscriptionEvent::RestorationFailed(failure) => restoration(
+                    env,
+                    event.restoration_cause()?,
+                    &failure.message,
+                    failure.wait,
+                ),
+                _ => Ok(JObject::null()),
+            }
+        },
+    )
 }
 native!(event_end(handle: long) -> int);
 
@@ -134,7 +168,12 @@ fn event_end<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jint, crate::error::Error> {
-    Ok(marshal::end_reason(value!(handle).event()?.end_reason()?))
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(marshal::end_reason(value!(handle).event()?.end_reason()?)),
+    )
 }
 
 native!(buffer(handle: long) -> JObject);
@@ -144,23 +183,31 @@ fn buffer<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jni::objects::JObject<'local>, crate::error::Error> {
-    let bytes = match value!(handle) {
-        Value::Event(event) => event.frame()?,
-        Value::InspectionFrame(frame) => frame.bytes(),
-        Value::Batch(batch) => batch.ipc()?,
-        Value::Delivery(delivery) => delivery.ipc(),
-        _ => {
-            return Err(Error::argument(
-                "buffer",
-                "the handle carries no frame or IPC stream",
-            ));
-        }
-    };
-    marshal::count(bytes.len())?;
-    // SAFETY: Java owns the independent lease passed here until the root buffer's Cleaner
-    // runs. The root never escapes writable; every returned view is read-only and keeps it.
-    let buffer = unsafe { env.new_direct_byte_buffer(bytes.as_ptr().cast_mut(), bytes.len()) }?;
-    Ok(buffer.into())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let bytes = match value!(handle) {
+                Value::Event(event) => event.frame()?,
+                Value::InspectionFrame(frame) => frame.bytes(),
+                Value::Batch(batch) => batch.ipc()?,
+                Value::Delivery(delivery) => delivery.ipc(),
+                _ => {
+                    return Err(Error::argument(
+                        "buffer",
+                        "the handle carries no frame or IPC stream",
+                    ));
+                }
+            };
+            marshal::count(bytes.len())?;
+            // SAFETY: Java owns the independent lease passed here until the root buffer's Cleaner
+            // runs. The root never escapes writable; every returned view is read-only and keeps it.
+            let buffer =
+                unsafe { env.new_direct_byte_buffer(bytes.as_ptr().cast_mut(), bytes.len()) }?;
+            Ok(buffer.into())
+        },
+    )
 }
 
 fn cells(event: &host::Event, part: host::Part, column: usize) -> Result<usize, Error> {
@@ -186,12 +233,19 @@ fn event_states<'local>(
     part: jint,
     column: jint,
 ) -> Result<jni::objects::JByteArray<'local>, crate::error::Error> {
-    let event = value!(handle).event()?;
-    let part = marshal::part(part)?;
-    let column = marshal::size(column, "column")?;
-    let mut states = vec![0; cells(event, part, column)?];
-    event.column_states(part, column, &mut states)?;
-    Ok(env.byte_array_from_slice(&states)?)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let event = value!(handle).event()?;
+            let part = marshal::part(part)?;
+            let column = marshal::size(column, "column")?;
+            let mut states = vec![0; cells(event, part, column)?];
+            event.column_states(part, column, &mut states)?;
+            Ok(env.byte_array_from_slice(&states)?)
+        },
+    )
 }
 
 native!(event_fixed(handle: long, part: int, column: int) -> [byte]);
@@ -203,14 +257,21 @@ fn event_fixed<'local>(
     part: jint,
     column: jint,
 ) -> Result<jni::objects::JByteArray<'local>, crate::error::Error> {
-    let event = value!(handle).event()?;
-    let part = marshal::part(part)?;
-    let column = marshal::size(column, "column")?;
-    let length = event.fixed_len(part, column)?;
-    marshal::count(length)?;
-    let mut data = vec![0; length];
-    event.column_fixed(part, column, &mut data)?;
-    Ok(env.byte_array_from_slice(&data)?)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let event = value!(handle).event()?;
+            let part = marshal::part(part)?;
+            let column = marshal::size(column, "column")?;
+            let length = event.fixed_len(part, column)?;
+            marshal::count(length)?;
+            let mut data = vec![0; length];
+            event.column_fixed(part, column, &mut data)?;
+            Ok(env.byte_array_from_slice(&data)?)
+        },
+    )
 }
 
 native!(event_varlen(handle: long, part: int, column: int) -> JObject);
@@ -222,19 +283,26 @@ fn event_varlen<'local>(
     part: jint,
     column: jint,
 ) -> Result<jni::objects::JObject<'local>, crate::error::Error> {
-    let event = value!(handle).event()?;
-    let part = marshal::part(part)?;
-    let column = marshal::size(column, "column")?;
-    let length = cells(event, part, column)?
-        .checked_add(1)
-        .ok_or_else(|| Error::argument("cells", "overflows"))?;
-    marshal::count(length)?;
-    let bytes = event.column_varlen_len(part, column)?;
-    marshal::count(bytes)?;
-    let mut offsets = vec![0; length];
-    let mut data = vec![0; bytes];
-    event.column_varlen(part, column, &mut offsets, &mut data)?;
-    crate::batches::varlen(env, &offsets, &data)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let event = value!(handle).event()?;
+            let part = marshal::part(part)?;
+            let column = marshal::size(column, "column")?;
+            let length = cells(event, part, column)?
+                .checked_add(1)
+                .ok_or_else(|| Error::argument("cells", "overflows"))?;
+            marshal::count(length)?;
+            let bytes = event.column_varlen_len(part, column)?;
+            marshal::count(bytes)?;
+            let mut offsets = vec![0; length];
+            let mut data = vec![0; bytes];
+            event.column_varlen(part, column, &mut offsets, &mut data)?;
+            crate::batches::varlen(env, &offsets, &data)
+        },
+    )
 }
 
 native!(event_cell(handle: long, part: int, row: int, column: int) -> [byte]);
@@ -247,12 +315,19 @@ fn event_cell<'local>(
     row: jint,
     column: jint,
 ) -> Result<jni::objects::JByteArray<'local>, crate::error::Error> {
-    let bytes = value!(handle).event()?.cell_varlen(
-        marshal::part(part)?,
-        marshal::size(row, "row")?,
-        marshal::size(column, "column")?,
-    )?;
-    Ok(env.byte_array_from_slice(bytes)?)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let bytes = value!(handle).event()?.cell_varlen(
+                marshal::part(part)?,
+                marshal::size(row, "row")?,
+                marshal::size(column, "column")?,
+            )?;
+            Ok(env.byte_array_from_slice(bytes)?)
+        },
+    )
 }
 
 #[cfg(all(test, feature = "jvm-tests"))]

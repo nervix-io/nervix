@@ -1454,30 +1454,21 @@ impl Runtime {
             TaskStopOutcome::Enforced | TaskStopOutcome::LimitPassed => {
                 task.abort();
                 match task.await {
-                    Err(error) if error.is_cancelled() => return,
+                    Err(nervix_primitives::task::Cancelled) => return,
                     joined => joined,
                 }
             }
         };
-        let Err(error) = joined else {
+        // A task's panic ends the process; its join only ever ends in a cancellation.
+        let Err(nervix_primitives::task::Cancelled) = joined else {
             return;
         };
-        if error.is_cancelled() {
-            warn!(
-                domain = domain.as_str(),
-                ingestor = ingestor.map(|name| name.as_str()),
-                task_kind,
-                "shutdown task was cancelled"
-            );
-        } else {
-            error!(
-                domain = domain.as_str(),
-                ingestor = ingestor.map(|name| name.as_str()),
-                task_kind,
-                error = %error,
-                "shutdown task join failed"
-            );
-        }
+        warn!(
+            domain = domain.as_str(),
+            ingestor = ingestor.map(|name| name.as_str()),
+            task_kind,
+            "shutdown task was cancelled"
+        );
     }
 
     /// Waits for tasks of one kind, to which their domain's stop has already been published, all

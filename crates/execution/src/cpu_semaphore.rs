@@ -10,7 +10,7 @@
 //!   executor's dispatch onto blocking threads, job cancellation and memory charges.
 //! - **Must not know.** What a job computes, or which graph, domain or peer submitted it.
 
-use std::{num::NonZeroUsize, panic::AssertUnwindSafe, time::Duration};
+use std::{num::NonZeroUsize, time::Duration};
 
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -21,7 +21,7 @@ use nervix_primitives::{
         blocking::Mutex,
         oneshot,
     },
-    task::AbortOnDropHandle,
+    task::{AbortOnDropHandle, Cancelled},
     time::Instant,
 };
 use nervix_recovery::NoReceiver as _;
@@ -198,7 +198,6 @@ impl CpuPermits {
         let held = self.acquire(waits).await;
         let ArmedCancellation { obligation, signal } = Cancellation::armed();
         let (outcome, outcome_received) = oneshot::channel();
-        let semaphore = self.semaphore;
         let dispatched = runtime.dispatch_admitted(move || {
             let handed_over = slot.lock().take();
             let Some(HandedOver {
@@ -212,30 +211,31 @@ impl CpuPermits {
                 return;
             };
             let started_at = Instant::now();
-            let ran =
-                std::panic::catch_unwind(AssertUnwindSafe(|| job(state, reservation, &signal)));
+            // A panic in the job ends the process through its executable's panic endpoint, before
+            // its caller hears of it.
+            let carried = job(state, reservation, &signal);
             // Give the permit back before the caller hears the outcome, so an observer of the
             // outcome sees the permit returned.
             held.finish(started_at);
-            let ran = match ran {
-                Ok(carried) => Ok(carried),
-                Err(_panic) => Err(Report::new(ExecutionError::JobPanicked {
-                    class: semaphore.as_str(),
-                })),
-            };
             outcome
-                .send(ran)
+                .send(carried)
                 .means_peer_left("the caller awaiting a CPU semaphore job's outcome");
         });
         // A dispatch its caller withdraws from before a thread starts it never runs.
         let dispatched = AbortOnDropHandle::new(dispatched);
-        let ran = outcome_received.await;
-        drop(dispatched);
-        let ran = match ran {
-            Ok(ran) => ran,
+        let ran = match outcome_received.await {
+            Ok(ran) => {
+                drop(dispatched);
+                ran
+            }
             Err(cause) => {
-                // The job never ran: the runtime dropped its dispatch. The withdrawal hands the
-                // state back and returns the charge.
+                // No outcome came. Where no panic endpoint ended the process, the job may have
+                // panicked, and joining its dispatch re-raises that panic here. Otherwise the job
+                // never ran: the runtime dropped its dispatch. The withdrawal hands the state back
+                // and returns the charge.
+                match dispatched.await {
+                    Ok(()) | Err(Cancelled) => {}
+                }
                 drop(withdrawal);
                 return Err(
                     Report::new(cause).change_context(ExecutionError::PoolClosed {
@@ -246,7 +246,7 @@ impl CpuPermits {
         };
         let home = withdrawal.disarm();
         obligation.disarm();
-        let (state, value) = ran?;
+        let (state, value) = ran;
         *home = Some(state);
         Ok(value)
     }

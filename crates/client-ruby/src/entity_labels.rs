@@ -27,55 +27,59 @@ impl EntityLabelsInspection {
     pub(crate) fn new(owner: host::EntityLabelsInspection) -> Self {
         Self { owner }
     }
-    fn domain(&self) -> Option<&str> {
-        self.owner.domain()
+    fn domain(&self) -> Result<Option<&str>, Error> {
+        crate::errors::guarded_value(None, || self.owner.domain())
     }
-    fn entity_kind(&self) -> &str {
-        self.owner.entity_kind()
+    fn entity_kind(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.owner.entity_kind())
     }
-    fn entity_name(&self) -> &str {
-        self.owner.entity_name()
+    fn entity_name(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.owner.entity_name())
     }
-    fn revision(&self) -> Option<u64> {
-        self.owner.revision()
+    fn revision(&self) -> Result<Option<u64>, Error> {
+        crate::errors::guarded_value(None, || self.owner.revision())
     }
-    fn transaction_id(&self) -> Option<&str> {
-        self.owner.transaction_id()
+    fn transaction_id(&self) -> Result<Option<&str>, Error> {
+        crate::errors::guarded_value(None, || self.owner.transaction_id())
     }
-    fn position(&self) -> Option<u64> {
-        self.owner.position()
+    fn position(&self) -> Result<Option<u64>, Error> {
+        crate::errors::guarded_value(None, || self.owner.position())
     }
-    fn policy_revision(&self) -> u64 {
-        self.owner.policy_revision()
+    fn policy_revision(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(None, || self.owner.policy_revision())
     }
-    fn max_count(&self) -> u64 {
-        self.owner.max_count()
+    fn max_count(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(None, || self.owner.max_count())
     }
-    fn max_key_bytes(&self) -> u64 {
-        self.owner.max_key_bytes()
+    fn max_key_bytes(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(None, || self.owner.max_key_bytes())
     }
-    fn max_value_bytes(&self) -> u64 {
-        self.owner.max_value_bytes()
+    fn max_value_bytes(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(None, || self.owner.max_value_bytes())
     }
-    fn max_bytes(&self) -> u64 {
-        self.owner.max_bytes()
+    fn max_bytes(&self) -> Result<u64, Error> {
+        crate::errors::guarded_value(None, || self.owner.max_bytes())
     }
     fn labels(&self) -> Result<RHash, Error> {
-        let ruby = Ruby::get().assured("a native Ruby getter holds the GVL");
-        let labels = ruby.hash_new();
-        for (key, value) in self.owner.labels().iter() {
-            labels.aset(key.as_str(), value)?;
-        }
-        Ok(labels)
+        crate::errors::guarded(None, || {
+            let ruby = Ruby::get().assured("a native Ruby getter holds the GVL");
+            let labels = ruby.hash_new();
+            for (key, value) in self.owner.labels().iter() {
+                labels.aset(key.as_str(), value)?;
+            }
+            Ok(labels)
+        })
     }
-    fn view(&self) -> i32 {
-        EntityLabelViewKind::code(self.owner.view())
+    fn view(&self) -> Result<i32, Error> {
+        crate::errors::guarded_value(None, || EntityLabelViewKind::code(self.owner.view()))
     }
-    fn planning_basis(&self) -> Option<RString> {
-        let ruby = Ruby::get().assured("a native Ruby getter holds the GVL");
-        self.owner
-            .planning_basis()
-            .map(|bytes| ruby.str_from_slice(bytes))
+    fn planning_basis(&self) -> Result<Option<RString>, Error> {
+        crate::errors::guarded_value(None, || {
+            let ruby = Ruby::get().assured("a native Ruby getter holds the GVL");
+            self.owner
+                .planning_basis()
+                .map(|bytes| ruby.str_from_slice(bytes))
+        })
     }
 }
 

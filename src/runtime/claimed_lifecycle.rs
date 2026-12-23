@@ -220,20 +220,14 @@ impl ClaimedLifecycleSave {
     }
 
     /// The end of the running save, or nothing once the runtime ended its task as it shut down.
-    /// Pending while none runs. A panic in the save resumes here.
+    /// Pending while none runs. A panic in the save re-raises in this join.
     pub(super) async fn until_ended(&mut self) -> Option<LifecycleSaveEnd> {
         let ended = match &mut self.running {
             Some(save) => (&mut save.task).await,
             None => std::future::pending().await,
         };
         self.running = None;
-        match ended {
-            Ok(end) => Some(end),
-            Err(ended) => match ended.try_into_panic() {
-                Ok(panic) => std::panic::resume_unwind(panic),
-                Err(_cancelled) => None,
-            },
-        }
+        ended.ok()
     }
 
     /// Ends the save as its unit ends: one that still waits for its place gives it up, and one that

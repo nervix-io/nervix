@@ -231,6 +231,7 @@ fn every_failure_kind_raises_its_exception() {
             "ReopenRequiredError",
             "REOPEN_REQUIRED",
         ),
+        (FailureKind::Fatal, "FatalError", "FATAL"),
     ];
     for (kind, class, member) in kinds {
         let reference = CommandExecutionReference::parse("cer-test-reference")
@@ -418,6 +419,63 @@ fn opened_producer() -> ReplyBody {
         })),
         message: "producer attached".to_owned(),
     })
+}
+
+#[test]
+fn a_panic_in_a_call_poisons_its_session_and_raises_fatal_error() {
+    let mut server = TestServer::start();
+    let script = Script::new();
+    let address = server.address.to_string();
+    script.set("address", |py| {
+        Ok(address.into_pyobject(py)?.into_any().unbind())
+    });
+    script.run(c"session = nx.Session(f'http://{address}', domain='sim')");
+    let mut exchange = server.next_exchange();
+
+    // A panic in a call on the session, as the binding's boundary meets it.
+    let raised_fatal = Python::attach(|py| -> PyResult<bool> {
+        let globals = script.globals.bind(py);
+        let session = globals
+            .get_item("session")?
+            .assured("the script bound the session");
+        let boundary = session
+            .cast::<crate::session::Session>()?
+            .borrow()
+            .boundary();
+        let called = crate::errors::guarded(boundary, || -> PyResult<()> {
+            panic!("injected panic in a call on the session")
+        });
+        match called {
+            Ok(()) => Ok(false),
+            Err(error) => Ok(error.is_instance_of::<crate::errors::FatalError>(py)),
+        }
+    })
+    .assured("the script's globals hold the session");
+    assert!(raised_fatal, "a panic in a call raises FatalError");
+
+    // Every later call on the poisoned session raises it too, and another session still opens.
+    script.run(
+        c"
+try:
+    session.prepare('SHOW DOMAINS')
+except nx.FatalError as error:
+    assert error.kind == nx.FailureKind.FATAL, error.kind
+    assert 'a call of the Python binding' in error.message, error.message
+else:
+    raise AssertionError('a call on a poisoned session raised nothing')
+other = nx.Session(f'http://{address}', domain='sim')
+",
+    );
+    let mut other = server.next_exchange();
+    script.run(
+        c"
+import gc
+del session, other
+gc.collect()
+",
+    );
+    server.ends(&mut exchange);
+    server.ends(&mut other);
 }
 
 #[test]
