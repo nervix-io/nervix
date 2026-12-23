@@ -13,9 +13,12 @@ Statement and consensus record domains include `SHOW RELAY ... MATERIALIZED STAT
 and `SHOW <DEDUPLICATOR|REORDERER|CORRELATOR|WINDOW PROCESSOR|INFERENCER> ... STATE <table> [WHERE ...]`
 with their required table name, optional structured `Expression` `WHERE` condition, page and format
 clauses (`SHOW WASM PROCESSOR ... STATE` keeps its `FOR` branch selector).
-`interconnect-materialized-state-inspection` and `interconnect-processor-state-inspection` preserve
-the optional `table`, `where_clause` (`Expression`), `examined_offsets`, partition catalog and
-indexed tensor sections, paired with malformed-input targets. `client-state-inspection` and
+`interconnect-state-table-page` preserves the request for one page of any of these tables (table,
+unit, state identity, partition epoch, `where_clause` (`Expression`), the positions the page begins
+after and ends at, bounds) with its descriptor and refusals, and `interconnect-state-counts` the
+counts and key catalogs behind a `DESCRIBE`, each paired with a malformed-input target.
+`state-inspection-cursor` preserves the position a continuation names by its values.
+`client-state-inspection` and
 `client-published-processor-sections` preserve `StateTablePage` (table name, `Partition`/`Branch`/`State`
 scoped columns, verified unparametrized frames, returned rows, optional continuation) alongside
 `StateInspectionPage` and `StateInspectionRefusal` (with optional detail) through the session codec,

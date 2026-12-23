@@ -503,21 +503,22 @@ nervix-cli --domain production --command \
 ```
 
 For a standalone `--command` inspection with `FORMAT JSON`, stdout contains exactly one JSON
-document serialized from the typed report, without terminal decoration or unrelated events.
-A state-read refusal prints its typed envelope with `rejection` and exits nonzero.
-Other failures print one JSON object with `error.code` and `error.message` on stdout and exit
-nonzero; a configuration, connection or request failure's message is the whole chain of causes,
-such as `invalid server URL: relative URL without a base`.
-Diagnostic details and unrelated events go to stderr. `FORMAT TEXT` uses normal readable terminal
-output. Transaction inspection is complete; materialized relay, stateful processor and WASM
-processor state inspections are bounded and carry an opaque continuation. See
-[Inspect Materialized State](./relay.md#inspect-materialized-state) for selector clauses, typed
-counts, row limits and stale-token handling,
-[Inspect Held Rows](./processors.md#inspect-held-rows) for reorderer and correlator rows, and
-[Inspect Carried Inference State](./processors.md#inspect-carried-inference-state) for tensor sections, and
-[WASM State And Recovery](./wasm-state.md#observability) for WASM checkpoint facts;
-[State Inspection](./state-inspection.md) describes how every state read is answered. Standalone JSON
-mode accepts `DESCRIBE TRANSACTION`, `SHOW NODES`, `SHOW RELAY ... MATERIALIZED STATE`,
+document serialized from the typed report, without terminal decoration or unrelated events. A
+state-read refusal prints its typed envelope with `rejection` and exits nonzero. Other failures
+print one JSON object with `error.code` and `error.message` on stdout and exit nonzero; a
+configuration, connection or request failure's message is the whole chain of causes, such as
+`invalid server URL: relative URL without a base`. Diagnostic details and unrelated events go to
+stderr. `FORMAT TEXT` uses normal readable terminal output. Transaction inspection is complete;
+materialized relay, stateful processor and WASM processor state inspections are bounded and carry an
+opaque continuation. A script that wants a whole table repeats the statement with `AFTER` until a
+reply carries no continuation, also after a reply with few rows or none. See [Inspect Materialized
+State](./relay.md#inspect-materialized-state) for selector clauses, typed counts, row limits and
+stale-token handling, [Inspect Held Rows](./processors.md#inspect-held-rows) for reorderer and
+correlator rows, and [Inspect Carried Inference
+State](./processors.md#inspect-carried-inference-state) for tensor sections, and [WASM State And
+Recovery](./wasm-state.md#observability) for WASM checkpoint facts; [State
+Inspection](./state-inspection.md) describes how every state read is answered. Standalone JSON mode
+accepts `DESCRIBE TRANSACTION`, `SHOW NODES`, `SHOW RELAY ... MATERIALIZED STATE`,
 `SHOW REORDERER ... STATE`, `SHOW CORRELATOR ... STATE`, `SHOW DEDUPLICATOR ... STATE`,
 `SHOW WINDOW PROCESSOR ... STATE` and `SHOW INFERENCER ... STATE` with `FORMAT JSON`.
 

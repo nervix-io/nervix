@@ -2323,9 +2323,10 @@ without running the model again.
 
 Inference inspection uses the shared typed state-inspection refusals. A stateless inferencer is
 `NOT_MATERIALIZED`; missing installed state or an unavailable owner is refused rather than replaced
-with zeros. Native tensor access retains `InferencerError::StateTensor { index }` beneath the
-page's typed column error. Invalid positions and changed publication cuts refuse continuation;
-row, byte, descriptor and executor admission bounds keep their existing typed outcomes.
+with zeros. Native tensor access retains `InferencerError::StateTensor { index }` beneath the page's
+typed column error. A continuation whose position does not belong to the table is refused as stale,
+and a later publication never refuses one. A page that uses up its rows, bytes, memory or time ends
+with what it has.
 
 ### Client Inspection Admission
 
@@ -3686,14 +3687,21 @@ names no branch field value. Materialized-state inspection refuses a missing sch
 schema or resolved branch metadata as `not_ready`; it never substitutes an empty sensitivity set.
 Local and remote report failures retain their complete cause chain in that `debug` record.
 
-Processor state inspection reports `not_ready` when installation or forget changes a branch catalog
-between its partition census and owner page, or when two holders identify no installed claimant. It
-returns no partial page or inflated counts. A census that exceeds the session byte budget is
-`reply_too_large`. A full memory class holds an inspection back until it has room, within the read
-deadline, and is never a refusal. A page that runs short of the share of a read that keeps a census
-is reported at `debug` as `not_ready` and never reaches the reader: the whole read runs again within
-a larger share. Unavailable owners and expired read deadlines retain their existing typed outcomes.
-These refusals contain no branch field values.
+While a partition count changes, a table read reports `not_ready` when two copies of a branch count
+the same, so it never lists a branch twice. The description of a relay reports it when installation
+or forget changes a unit's keys between their census and their count, so it never prints inflated
+counts. A census that exceeds the session byte budget is `reply_too_large`. A full memory class
+holds an inspection back until it has room and is never a refusal: a table page that has looked at
+nothing when its time is up says so, and its reply ends with a continuation. A count that runs short
+of the share of a description that keeps a census is reported at `debug` as `not_ready` and never
+reaches the reader, because the description asks again within a larger share.
+
+An owner that refuses a page names the later committed state that explains it, when it has applied
+one. The coordinator then plans the rest of its reply by that state, and only the refusal of an
+unchanged schedule reaches the reader ([When the schedule changes during a
+reply](./state-inspection.md#when-the-schedule-changes-during-a-reply)). A table read reports
+`deadline` only when it could not even be planned in its time. Unavailable owners keep their typed
+outcome. These refusals contain no branch field values.
 
 ### Domain Clock Attachment
 

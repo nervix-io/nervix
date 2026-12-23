@@ -3147,7 +3147,9 @@ ordered list of `StateTableColumn` values (each pairing `StateTableColumnScope` 
 `Branch`, `State` or `OrderingKey` — with its unmodified `RowField`, rendered as `partition`,
 `branch.<field>`, `state.<column>` or `ordering_key.<field>`), bounded unparametrized `NXRB`
 RowBatch `frames` conforming positionally to those columns, `rows` counting the rows returned in
-this page, and an optional `continuation`. Columns appear in scope order (`Partition` -> `Branch`
+this page, and an optional `continuation`. A page that has not come to the end of its read carries
+one, also when it holds fewer rows than the statement asked for, or none. Columns appear in scope
+order (`Partition` -> `Branch`
 -> `State` -> `OrderingKey`) with unique names within each scope, so a column of one scope may share
 its name with a column of another; unparametrized nodes carry no `Partition` or `Branch` columns.
 Only a reorderer's `pending` table carries `OrderingKey` columns: the fields of the key each held

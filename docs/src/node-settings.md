@@ -2385,10 +2385,14 @@ The runtime declares three local `NodeCapabilities` through `SettingDefinition`,
 
 Defaults and validation belong only to their definitions. CLI values resolve before runtime
 construction and round-trip through the runtime argument projection. Each serving node enforces
-its bounds; the coordinator also checks session collection and complete reply limits. The deadline
-bounds the complete operator read and governs remote admission/setup as well as owner work.
-The byte-stream request obtains its fallback read deadline through the same definition's
-`default_value`; no independent transport timeout duplicates that policy.
+its bounds; the coordinator also checks session collection and complete reply limits.
+
+`state-inspection-read-timeout` is the time one reply may take, counted from when its read began. A
+table read ends its reply there, with the rows it found and a continuation, so a longer time means
+fewer replies for a condition that selects few rows of a large state. A WASM read is refused at that
+time, after the entries it has already sent. The serving node's value counts: every page request
+carries the parts of that time its owner may use, and no transport timeout stands beside them
+([Deadlines And Liveness](state-inspection.md#deadlines-and-liveness)).
 These capabilities do not change materialized row delivery, replication or stored snapshot bounds.
 
 The committed parameter carrier stores duration settings as exact `u32` seconds and `u32`

@@ -11,14 +11,22 @@ parameter is refused where it is written.
 `just test-unit-binary <executable> <filters>` replays a compiled unit-test executable without
 rebuilding it; its evidence applies only to the source inputs that produced that executable.
 
-The materialized-state inspection feature observes exact typed owner rows before saving its
-first cut and before checking that a later publication invalidates its saved continuation.
-Subscription receipt remains independent delivery evidence. Readiness probes preserve the saved
-token and its unit origins; a separate assertion confirms the owner cut changed before the one
-resume attempt expects `stale_continuation`. Both one- and three-node examples keep their
-30-second observation bounds and exact paging, counts and redaction assertions. The native
-publication regression holds the materialized consumer unpolled while the real relay fan-out
-delivers a subscription row, then runs the real state task and checks both inspection identities.
+The materialized-state inspection feature observes exact typed owner rows before it saves its first
+page, and a separate assertion confirms that the relay's rows changed before the one resume attempt.
+That attempt returns the branch the first page had not reached. Subscription receipt remains
+independent delivery evidence, and readiness probes preserve the saved token. Both one- and
+three-node examples keep their 30-second observation bounds and exact paging, counts and redaction
+assertions. The owner test `a_record_is_listed_once_the_relays_task_applied_it` holds the
+materialized consumer unpolled while the real relay fan-out delivers a subscription row, then runs
+the real state task and checks that the table shows the row only then.
+
+`just test-state-reads` selects the nine features that read state through its public statements.
+`state_reads_in_key_order.feature` reads whole tables in small replies through every node in turn
+while records keep arriving, and checks the order of the rows and that each row that lasted arrived
+once. Its examples about a changing schedule hold one reply before it asks for the page of a named
+partition, so a relocation or the end of a partition count change falls inside that reply. The hold
+is one-shot, and ordinary fault cleanup releases it after a failure. Arguments pass to the ordinary
+scenario runner, for example `--tags @state_reads_in_key_order`.
 
 `just test-partition-state-inspection --concurrency 1 --retry 0` selects the eight one- and
 three-node deduplicator/window cases for growing and shrinking a running branch. The native server

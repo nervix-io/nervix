@@ -905,7 +905,8 @@ exposes the `table` name, scoped `columns` (`Partition`, `Branch`, `State`, and 
 `frames` matching `table.row_schema()`, returned `rows`, and optional `continuation`. Read a column
 by its scope: an `OrderingKey` column may share its name with a `State` column. Typed cells
 preserve sensitivity, integer widths, float bits, datetime and duration nanoseconds, every
-digit of a decimal, and bytes.
+digit of a decimal, and bytes. Go on with `AFTER` until a reply has no continuation: one can hold
+few rows, or none, and still carry it.
 `state.to_json()` and `state.display_text()` render the same value. Unfiltered totals and resident
 memory remain in `DESCRIBE`. See [Runtime Nodes](processors.md#inspect-remembered-keys) and
 [State Inspection](state-inspection.md).

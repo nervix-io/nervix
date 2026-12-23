@@ -580,9 +580,9 @@ gives the protocol and its bounds.
 - `SHOW CLUSTER STATUS` prints each unit with its owner and replicas. `DESCRIBE RELAY` lists a
   partitioned relay's partitions, and `DESCRIBE RELAY … WHERE` names a key's partition and its
   owner. `DESCRIBE INGESTOR` and `DESCRIBE EMITTER` list their instances.
-- A state read of a materialized relay, deduplicator, window processor or inferencer returns each
-  branch once, from the one partition that serves it, while keys move too. See
-  [Partition transitions](state-inspection.md#partition-transitions).
+- A read of a state table goes through the partitions by number and returns each branch once, from
+  the one partition that serves it, while keys move too. See [Partition
+  transitions](state-inspection.md#partition-transitions).
 - Graph metrics carry a `partition` label and an `instance` label, bounded by the declared or
   observed counts. Branch keys are never labels. Each node reports
   `nervix_parametrizer_partition_epoch`, `nervix_parametrizer_partition_keys_pending` and
