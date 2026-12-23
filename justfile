@@ -490,6 +490,14 @@ test-window-collection-recovery *args: build-deps build-plexus-format build-test
 # Measure the same focused recovery paths without building unrelated host bindings.
 coverage-window-collection-recovery output *args: build-deps build-plexus-format build-test-cli build-deadlock-report
     ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo llvm-cov --package nervix-scenarios --test scenarios --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }} -- --input {{ quote(justfile_directory() / "tests/features/cluster/window_collection_recovery{,}.feature") }} {{ quote(args) }}
+# Native panics in real server processes: a panic in a detached task, a CPU or blocking job, the
+# main thread or an ordinary stop ends the process with one record and a failure status.
+test-native-panic *args: build-deps build-test-cli
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- --input tests/features/cluster/native_panic.feature {{ quote(args) }}
+
 # Node record cases: tags, detected properties and the record's lifecycle on in-process nodes,
 # and the refused start of one server process.
 test-node-record *args: build-deps build-test-cli
@@ -4529,8 +4537,9 @@ client-wire-tls-cost output_dir="target/client-wire-tls-cost": build-web-console
         --retry 0
 
 # Measure runtime-state replication on the owner and on a replica: a Kafka offset commit its one
-# replica acknowledges, and the branch lifecycle check a replica makes before it installs each
-# branch checkpoint, for lifecycles of 16, 128 and 1,024 branches.
+# replica acknowledges, the branch lifecycle check a replica makes before it installs each branch
+# checkpoint, for lifecycles of 16, 128 and 1,024 branches, and a materialized relay unit's update
+# path, for a newer row of a branch it holds and for a branch's first row and its removal.
 bench-state-replication *args: build-web-console
     cargo bench --package nervix-server --bench state_replication --features benchmarks -- {{ args }}
 
@@ -4759,7 +4768,7 @@ clippy_language_packages_1 := ["nervix-plexus", "nervix-plexus-format", "nervix-
 
 clippy_language_packages_2 := ["nervix-benchmark", "nervix-cli", "nervix-client-ffi", "nervix-client-host", "nervix-client-jvm", "nervix-client-python", "nervix-client-ruby"]
 
-clippy_foundation_packages_1 := ["nervix-approx-into", "nervix-bounded-write", "nervix-crypto", "nervix-crypto-policy", "nervix-dataflow-graph", "nervix-decimal", "nervix-duration-interchange", "nervix-expiry-map", "nervix-primitives-macros", "nervix-recovery"]
+clippy_foundation_packages_1 := ["nervix-approx-into", "nervix-bounded-write", "nervix-crypto", "nervix-crypto-policy", "nervix-dataflow-graph", "nervix-decimal", "nervix-duration-interchange", "nervix-expiry-map", "nervix-primitives-macros", "nervix-recovery", "nervix-revision-installation"]
 
 clippy_foundation_packages_2 := [
     "nervix-arbitrary",
@@ -5253,7 +5262,7 @@ coverage-typed-ratchet-python: typed-ratchet-source-build install-cargo-crap tes
     set -euo pipefail
     coverage=(uvx --from coverage==7.11.0 coverage)
     export COVERAGE_FILE="{{ cargo_target_dir }}/typed-ratchet/python.coverage"
-    "${coverage[@]}" run --branch --source=scripts.rust_source,scripts.check_typed_errors,scripts.check_clock_boundaries,scripts.native_coverage,scripts.bolero,scripts.bolero_rustc,scripts.bolero_coverage,scripts.build_web_console,scripts.build_parallelism,scripts.tests.test_bolero,scripts.tests.test_bolero_coverage -m unittest scripts.tests.test_validation_entrypoint scripts.tests.test_build_parallelism scripts.tests.test_check_typed_errors scripts.tests.test_clock_boundaries scripts.tests.test_native_coverage scripts.tests.test_bolero scripts.tests.test_bolero_coverage
+    "${coverage[@]}" run --branch --source=scripts.rust_source,scripts.check_typed_errors,scripts.check_panic_boundaries,scripts.check_clock_boundaries,scripts.native_coverage,scripts.bolero,scripts.bolero_rustc,scripts.bolero_coverage,scripts.build_web_console,scripts.build_parallelism,scripts.tests.test_bolero,scripts.tests.test_bolero_coverage -m unittest scripts.tests.test_validation_entrypoint scripts.tests.test_build_parallelism scripts.tests.test_check_typed_errors scripts.tests.test_check_panic_boundaries scripts.tests.test_clock_boundaries scripts.tests.test_native_coverage scripts.tests.test_bolero scripts.tests.test_bolero_coverage
     "${coverage[@]}" lcov -o "{{ cargo_target_dir }}/typed-ratchet/python.lcov"
     "${coverage[@]}" report
 
@@ -5261,7 +5270,7 @@ coverage-typed-ratchet-python: typed-ratchet-source-build install-cargo-crap tes
 validate jobs=explicit_recipe_jobs: (run-with-jobs "validate-targets" jobs)
 
 [private]
-validate-targets: fmt lint-targets validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies validate-parallelism ratchet validate-deloxide-applicability test-go-ci-tool validate-fips-module validate-kani
+validate-targets: fmt lint-targets validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-panic-boundaries validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies validate-parallelism ratchet validate-deloxide-applicability test-go-ci-tool validate-fips-module validate-kani
 
 # Check each connector as a consumer root. Cargo tree limits feature unification to that root;
 # the full workspace build alone can hide a missing resolver feature in a leaf connector.
@@ -5390,7 +5399,7 @@ validate-ci-shard-1: validate-ci-shard-1-checks
 validate-ci-shard-2: validate-ci-shard-2-checks ratchet validate-deloxide-applicability
 
 [private, parallel]
-validate-ci-shard-1-checks: fmt-check validate-ci-shard-1-lints validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies validate-parallelism test-go-ci-tool validate-fips-module validate-kani
+validate-ci-shard-1-checks: fmt-check validate-ci-shard-1-lints validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-panic-boundaries validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies validate-parallelism test-go-ci-tool validate-fips-module validate-kani
 
 [private, parallel]
 validate-ci-shard-2-checks: validate-ci-shard-2-lints typed-ratchet-build typed-ratchet-source-build install-cargo-crap
@@ -5563,6 +5572,11 @@ coverage-parallelism-runner:
 # baseline to raise: any occurrence fails and names the rule.
 validate-typed-errors:
     {{ validation_step }} validate-typed-errors -- python3 -m scripts.check_typed_errors
+
+# A panic ends the process where it starts: no catch, rethrow or hook outside a declared panic
+# boundary, read from the source so inactive `cfg` code and macro bodies are checked as well.
+validate-panic-boundaries:
+    {{ validation_step }} validate-panic-boundaries -- python3 -m scripts.check_panic_boundaries
 
 # Install the product toolchain rust-toolchain.toml declares and the nightly with every component a
 # recipe uses: the analysis driver's compiler crates, the formatter, Clippy, Miri and the LLVM tools.
@@ -6090,6 +6104,11 @@ test-chaos-graceful-stop:
 test-chaos-stopped-intake:
     exec bash scripts/chaos/tests/stopped-intake-self-test.sh
 
+# Run the stopped-poll option checks, its answer generator, its Prometheus server and its verdict
+# without the other external harness checks.
+test-chaos-stopped-poll:
+    exec bash scripts/chaos/tests/stopped-poll-self-test.sh
+
 # Run the key-failures option checks, its fixture generator and its strict verdict with expected
 # failures without the other external harness checks.
 test-chaos-key-failures:
@@ -6111,6 +6130,11 @@ test-chaos-returning-branch:
 test-chaos-moved-branch:
     exec bash scripts/chaos/tests/moved-branch-self-test.sh
 
+# Run the held-rows option checks, its burst generator and its strict verdict over the output of both
+# sources without the other external harness checks.
+test-chaos-held-rows:
+    exec bash scripts/chaos/tests/held-rows-self-test.sh
+
 # Run the relocated-chain option checks, its burst generator, its expected results, the readings it
 # names as lost and its strict verdict without the other external harness checks.
 test-chaos-relocated-chain:
@@ -6122,10 +6146,25 @@ test-chaos-relocated-chain:
 test-chaos-credential-renewal:
     exec bash scripts/chaos/tests/credential-renewal-self-test.sh
 
+# Run the database-failure option checks, its deployment overlays and its verdict without the other
+# external harness checks; rendering the overlays needs the Compose plugin but no daemon.
+test-chaos-database-failure:
+    exec bash scripts/chaos/tests/database-failure-self-test.sh
+
 # Run the observed-handoff option checks, its record generator and its verdict without the other
 # external harness checks.
 test-chaos-observed-handoff:
     exec bash scripts/chaos/tests/observed-handoff-self-test.sh
+
+# Run the traded-keys option checks, its record generator, its expected pairs, the end of a change it
+# reads and its strict verdict without the other external harness checks.
+test-chaos-traded-keys:
+    exec bash scripts/chaos/tests/traded-keys-self-test.sh
+
+# Run the new-keys option checks, the keys its late customers bring, how it reads what a drain moved,
+# the steps it records and its strict verdict without the other external harness checks.
+test-chaos-new-keys:
+    exec bash scripts/chaos/tests/new-keys-self-test.sh
 
 # Run the paused-endpoint option checks, its record generator, its client's posts mode and its verdict
 # without the other external harness checks.
@@ -6136,6 +6175,33 @@ test-chaos-paused-endpoint:
 # verdict without the other external harness checks.
 test-chaos-stopped-requests:
     exec bash scripts/chaos/tests/stopped-requests-self-test.sh
+
+# Run the stopped-confirmations option checks, its record generator, when it takes a round's records to
+# rest in the emitter, its reading of statements and positions and its verdict without the other
+# external harness checks.
+test-chaos-stopped-confirmations:
+    exec bash scripts/chaos/tests/stopped-confirmations-self-test.sh
+
+# Run the iceberg-commit-drop option checks, its record generator, its summaries of the endpoint's
+# answers and the drop's answer, its verdict, its Iceberg catalog client against a stub catalog and
+# the argument rules of its storage stall, without the other external harness checks or Docker.
+test-chaos-iceberg-commit-drop:
+    exec bash scripts/chaos/tests/iceberg-commit-drop-self-test.sh
+
+# Run the kept-connections option checks, its record generator, its statements, its client's
+# connections mode and its verdict without the other external harness checks.
+test-chaos-kept-connections:
+    exec bash scripts/chaos/tests/kept-connections-self-test.sh
+
+# Run the crowded-relays option checks, its record generator, its graph and placement, its readings of
+# the small server and its verdict without the other external harness checks.
+test-chaos-crowded-relays:
+    exec bash scripts/chaos/tests/crowded-relays-self-test.sh
+
+# Run the hostname-handover option checks, its record generator, its client's routes mode and its
+# verdict without the other external harness checks.
+test-chaos-hostname-handover:
+    exec bash scripts/chaos/tests/hostname-handover-self-test.sh
 
 # Retain shell coverage of the lifetimes verifier controls.
 coverage-chaos-lifetimes-verifiers:

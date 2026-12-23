@@ -4,7 +4,8 @@
 //!
 //! - **Owns.** The zero-sized injector's answers: nothing is armed, nothing is paused, and every
 //!   configured value is used as configured.
-//! - **Depends on.** The marker the crate root stores in product structs.
+//! - **Depends on.** The marker the crate root stores in product structs, and the empty slot an
+//!   Iceberg emitter keeps for the harness's hold.
 //! - **Must not know.** The harness that replaces it in a test build.
 
 #![cfg_attr(
@@ -18,7 +19,7 @@ use std::{net::SocketAddr, time::Duration};
 #[cfg(not(feature = "testing"))]
 use nervix_models::{
     ClusterNodeIncarnation, ClusterNodeName, DomainName, DomainNodeRef, EmitterName, IngestorName,
-    ModelKind, ModelName, NodeRef, RelayName, Unit,
+    ModelKind, ModelName, NodeRef, RelayName, RemoteAckRegistration, Unit,
 };
 
 #[cfg(not(feature = "testing"))]
@@ -182,6 +183,13 @@ impl ConfiguredFaultInjection {
 
     pub(in crate::runtime) fn record_emitter_open(&self, _emitter: &EmitterName) {}
 
+    pub(in crate::runtime) fn iceberg_staging_removal_hold(
+        &self,
+        _emitter: &EmitterName,
+    ) -> nervix_connector_iceberg::ConfiguredStagingRemovalHold {
+        nervix_connector_iceberg::ConfiguredStagingRemovalHold::default()
+    }
+
     pub(in crate::runtime) fn take_emitter_connector_stall(
         &self,
         _emitter: &EmitterName,
@@ -279,6 +287,20 @@ impl ConfiguredFaultInjection {
         false
     }
 
+    pub(in crate::runtime) async fn hold_unsent_remote_acknowledgement_if_armed(
+        &self,
+        _resolver: &ClusterNodeName,
+        _record: &RemoteAckRegistration,
+    ) {
+    }
+
+    pub(in crate::runtime) async fn hold_unapplied_remote_acknowledgement_if_armed(
+        &self,
+        _resolver: &ClusterNodeName,
+        _resolved: &RemoteAckRegistration,
+    ) {
+    }
+
     pub(in crate::runtime) fn registrar_live_view_override(
         &self,
         _observer: &ClusterNodeName,
@@ -287,7 +309,7 @@ impl ConfiguredFaultInjection {
         None
     }
 
-    pub(in crate::runtime) fn fill_relay_memory_before_acknowledgement_watches_if_armed(
+    pub(in crate::runtime) fn fill_relay_memory_before_decoding_if_armed(
         &self,
         _node_id: &ClusterNodeName,
         _executor: &nervix_execution::Executor,
@@ -326,4 +348,11 @@ impl ConfiguredFaultInjection {
     }
 
     pub(in crate::runtime) async fn hold_payload_decoding_if_armed(&self, _codec: &ModelName) {}
+
+    pub(in crate::runtime) async fn pause_ingestor_intake_if_armed(
+        &self,
+        _domain: &DomainName,
+        _ingestor: &IngestorName,
+    ) {
+    }
 }

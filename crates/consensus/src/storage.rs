@@ -21,10 +21,16 @@ use std::{
 
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
-use fjall::{Database, Keyspace, KeyspaceCreateOptions, Readable as _, Snapshot as FjallSnapshot};
+use fjall::{
+    Database, Keyspace, KeyspaceCreateOptions, PersistMode, Readable as _,
+    Snapshot as FjallSnapshot,
+};
 use futures_util::{FutureExt as _, Stream, StreamExt as _, stream};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{Executor, MemoryClass, OrderedConsensusIo, Reservation};
+use nervix_models::{
+    LocalDatabaseFailures, LocalDatabaseFault, LocalDatabaseOperation, LocalDatabaseStore,
+};
 use nervix_primitives::sync::{
     Arc, OwnedSemaphorePermit, Semaphore, StdArc,
     atomic::{AtomicBool, Ordering},
@@ -57,6 +63,7 @@ use crate::{
     application_hold::ApplicationHold,
     apply_consensus_command_at,
     durable_batch::{DurableBatch, StorageFailure},
+    local_database::{self, LocalDatabaseResultExt as _},
     raft_record::{EntryRecord, LogIdRecord, StoredMembershipRecord, VoteRecord},
     read_key,
     records::{Records, ResourceRecords},
@@ -73,6 +80,26 @@ use crate::{
 
 mod log_size;
 pub(crate) use log_size::RetainedLogSize;
+
+/// Commits `batch` to `db`, mostly to `store`. A genuine failure of the database, its write or the
+/// sync the commit carries, stops the node as the commit reports it.
+fn commit_reported(
+    db: &Database,
+    failures: &LocalDatabaseFailures,
+    store: LocalDatabaseStore,
+    batch: DurableBatch<'_>,
+) -> io::Result<()> {
+    let committed = batch.commit(db);
+    #[cfg(any(test, feature = "testing"))]
+    let committed = match committed {
+        // The batch is stored before the test fails it, as a commit that fails its sync may be.
+        Ok(()) if failures.injects(store, LocalDatabaseOperation::Write) => Err(io::Error::other(
+            StorageFailure::Write(local_database::injected()),
+        )),
+        committed => committed,
+    };
+    committed.inspect_err(|error| local_database::stop_on_commit_failure(error, failures, store))
+}
 
 /// Consensus storage as opening it found the database, before anything it holds is published.
 struct OpenedStore {
@@ -117,9 +144,16 @@ const KEY_LAST_PURGED: &[u8] = b"last_purged";
 /// And Replication chapter states the convention.
 macro_rules! consensus_keyspace_name {
     ($role:literal) => {
-        concat!("raft_", "23f7911e7cfc5e69", "_", $role)
+        concat!("raft_", "523bf76f0004386d", "_", $role)
     };
 }
+
+/// The store a failure of the log keyspace or of the vote and log positions beside it names.
+const LOG: LocalDatabaseStore = LocalDatabaseStore::ConsensusLog;
+/// The store a failure of the state-machine keyspace names.
+const STATE_MACHINE: LocalDatabaseStore = LocalDatabaseStore::ConsensusStateMachine;
+/// The store a failure of the snapshot keyspace names.
+const SNAPSHOTS: LocalDatabaseStore = LocalDatabaseStore::ConsensusSnapshot;
 
 const KEYSPACE_LOGS: &str = consensus_keyspace_name!("logs");
 const KEYSPACE_META: &str = consensus_keyspace_name!("meta");
@@ -294,7 +328,7 @@ fn keyspace_options() -> KeyspaceCreateOptions {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[repr(u8)]
 enum StateEncoding {
-    ClusterState = 110,
+    ClusterState = 111,
 }
 
 #[derive(Debug)]
@@ -376,8 +410,12 @@ impl From<&StateMachineData> for StateMetadata {
 }
 
 impl StateMetadata {
-    fn read(sm: &Keyspace) -> io::Result<Option<Self>> {
-        let Some(bytes) = sm.get(KEY_METADATA).map_err(io::Error::other)? else {
+    fn read(sm: &Keyspace, failures: &LocalDatabaseFailures) -> io::Result<Option<Self>> {
+        let Some(bytes) = sm
+            .get(KEY_METADATA)
+            .stop_on_failure(failures, STATE_MACHINE, LocalDatabaseOperation::Read)
+            .map_err(io::Error::other)?
+        else {
             return Ok(None);
         };
         let record: StateMetadataRecord = storage_decode(bytes.as_ref())
@@ -385,8 +423,16 @@ impl StateMetadata {
         record.try_into().map(Some)
     }
 
-    fn read_from(snapshot: &FjallSnapshot, sm: &Keyspace) -> io::Result<Option<Self>> {
-        let Some(bytes) = snapshot.get(sm, KEY_METADATA).map_err(io::Error::other)? else {
+    fn read_from(
+        snapshot: &FjallSnapshot,
+        sm: &Keyspace,
+        failures: &LocalDatabaseFailures,
+    ) -> io::Result<Option<Self>> {
+        let Some(bytes) = snapshot
+            .get(sm, KEY_METADATA)
+            .stop_on_failure(failures, STATE_MACHINE, LocalDatabaseOperation::Read)
+            .map_err(io::Error::other)?
+        else {
             return Ok(None);
         };
         let record: StateMetadataRecord = storage_decode(bytes.as_ref())
@@ -397,13 +443,16 @@ impl StateMetadata {
 
 fn load_cluster_licensing(
     sm: &Keyspace,
+    failures: &LocalDatabaseFailures,
     expected_identity: Option<uuid::Uuid>,
 ) -> io::Result<(
     Option<crate::ClusterIdentityRecord>,
     Option<crate::LicensingRecord>,
 )> {
-    let identity: Option<crate::ClusterIdentityRecord> = read_key(sm, KEY_CLUSTER_IDENTITY)?;
-    let licensing: Option<crate::LicensingRecord> = read_key(sm, KEY_LICENSING)?;
+    let identity: Option<crate::ClusterIdentityRecord> =
+        read_key(sm, failures, STATE_MACHINE, KEY_CLUSTER_IDENTITY)?;
+    let licensing: Option<crate::LicensingRecord> =
+        read_key(sm, failures, STATE_MACHINE, KEY_LICENSING)?;
     if identity
         .as_ref()
         .map(crate::ClusterIdentityRecord::cluster_uid)
@@ -426,6 +475,7 @@ fn load_cluster_licensing(
 impl StateMachineData {
     fn load(
         sm: &Keyspace,
+        failures: &LocalDatabaseFailures,
         metadata: StateMetadata,
         licensing_environment: Arc<crate::LicensingEnvironment>,
     ) -> io::Result<Self> {
@@ -439,7 +489,7 @@ impl StateMachineData {
             password_work,
             command_retry_fence,
         } = metadata;
-        let (identity, licensing) = load_cluster_licensing(sm, expected_identity)?;
+        let (identity, licensing) = load_cluster_licensing(sm, failures, expected_identity)?;
         let licensing_verification = match (&identity, &licensing) {
             (Some(identity), Some(record)) => {
                 record.verify(&identity.public(), &licensing_environment)
@@ -447,7 +497,7 @@ impl StateMachineData {
             _ => None,
         };
         let continuation_secret: Option<crate::continuation_secret::ContinuationSecretRecord> =
-            read_key(sm, KEY_CONTINUATION_SECRET)?;
+            read_key(sm, failures, STATE_MACHINE, KEY_CONTINUATION_SECRET)?;
         let state = Self {
             cluster_identity: identity.map(Arc::new),
             continuation_secret: continuation_secret.map(Arc::new),
@@ -459,29 +509,32 @@ impl StateMachineData {
             runtime_revision,
             parameters,
             password_work,
-            schedule: ScheduleRecords::load(sm)?,
-            domains: Records::load(b'd', sm)?,
-            domain_clock_authorities: Records::load(b'a', sm)?,
-            users: Records::load(b'u', sm)?,
+            schedule: ScheduleRecords::load(sm, failures)?,
+            domains: Records::load(b'd', sm, failures)?,
+            domain_clock_authorities: Records::load(b'a', sm, failures)?,
+            users: Records::load(b'u', sm, failures)?,
             resources: ResourceRecords {
-                catalog: Records::load(b'c', sm)?,
-                versions: Records::load(b'v', sm)?,
-                replicas: Records::load(b'r', sm)?,
-                uploads: Records::load(b'o', sm)?,
+                catalog: Records::load(b'c', sm, failures)?,
+                versions: Records::load(b'v', sm, failures)?,
+                replicas: Records::load(b'r', sm, failures)?,
+                uploads: Records::load(b'o', sm, failures)?,
             },
-            cordoned_node_ids: Records::load(b'n', sm)?,
-            node_admission_fences: Records::load(b'f', sm)?,
-            node_records: Records::load(b'C', sm)?,
-            node_losses: Records::load(b'g', sm)?,
-            domain_mutations: Records::load(b'x', sm)?,
-            domain_restore_installations: Records::load(b'I', sm)?,
-            transactions: crate::transaction_records::TransactionRecords::load(sm)?,
+            cordoned_node_ids: Records::load(b'n', sm, failures)?,
+            node_admission_fences: Records::load(b'f', sm, failures)?,
+            node_records: Records::load(b'C', sm, failures)?,
+            node_losses: Records::load(b'g', sm, failures)?,
+            domain_mutations: Records::load(b'x', sm, failures)?,
+            domain_restore_installations: Records::load(b'I', sm, failures)?,
+            transactions: crate::transaction_records::TransactionRecords::load(sm, failures)?,
             transaction_commit_plans: crate::transaction_plan::TransactionCommitPlanRecords::load(
-                sm,
+                sm, failures,
             )?,
-            transaction_reports: crate::transaction_report::TransactionReportRecords::load(sm)?,
+            transaction_reports: crate::transaction_report::TransactionReportRecords::load(
+                sm, failures,
+            )?,
             command_executions: crate::command_execution::CommandExecutionRecords::load(
                 sm,
+                failures,
                 command_retry_fence,
             )?,
         };
@@ -492,7 +545,10 @@ impl StateMachineData {
         state.check_recovered_password_work()?;
         // Every family above read only the keys under its own tag, so a record under any other
         // key would otherwise be left in place unread. The metadata record is the one other key.
-        let stored = sm.len().map_err(io::Error::other)?;
+        let stored = sm
+            .len()
+            .stop_on_failure(failures, STATE_MACHINE, LocalDatabaseOperation::Iterate)
+            .map_err(io::Error::other)?;
         let Some(recovered) = state.stored_records() else {
             return Err(io::Error::other(StorageFailure::InvalidState));
         };
@@ -859,6 +915,9 @@ pub(super) struct StoreState {
     /// A test harness's hold on the application of one committed entry; inert outside test builds.
     application_hold: ApplicationHold,
     failed: AtomicBool,
+    /// Reports the database's genuine failures, which stop the node, as each storage call meets
+    /// one.
+    failures: LocalDatabaseFailures,
     logs: Keyspace,
     meta: Keyspace,
     sm: Keyspace,
@@ -933,7 +992,7 @@ struct DecodedLogRange {
 impl GenerationSeal {
     fn open(inner: &StoreInner) -> io::Result<Self> {
         let source = inner.db.snapshot();
-        let metadata = StateMetadata::read_from(&source, &inner.sm)?
+        let metadata = StateMetadata::read_from(&source, &inner.sm, &inner.failures)?
             .ok_or_else(|| io::Error::other(StorageFailure::InvalidState))?;
         Ok(Self {
             source,
@@ -1056,14 +1115,24 @@ impl StoreInner {
         self.admission.admit(&self.executor, charge).await
     }
 
-    fn commit(&self, operation: &str, batch: DurableBatch<'_>) -> io::Result<()> {
-        self.commit_operations([operation], batch)
+    fn commit(
+        &self,
+        store: LocalDatabaseStore,
+        operation: &str,
+        batch: DurableBatch<'_>,
+    ) -> io::Result<()> {
+        self.commit_operations(store, [operation], batch)
     }
 
-    /// Commit one batch that stores every operation in `operations`. A storage fault armed for any
-    /// of them fails the whole batch.
+    /// Commit one batch that stores every operation in `operations`, mostly to `store`. A storage
+    /// fault armed for any of them fails the whole batch.
+    ///
+    /// The first failed commit stops the store: it refuses every later write. A genuine failure,
+    /// or a fault a test armed at a boundary, which stands for the disk failing there, also stops
+    /// the node, which this reports before any caller sees the error.
     fn commit_operations<Operation: fmt::Display>(
         &self,
+        store: LocalDatabaseStore,
         operations: impl IntoIterator<Item = Operation> + Clone,
         batch: DurableBatch<'_>,
     ) -> io::Result<()> {
@@ -1072,9 +1141,26 @@ impl StoreInner {
         }
         let result = (|| {
             self.faults
-                .check(operations.clone(), StorageBoundary::BeforeCommit)?;
-            batch.commit(&self.db)?;
-            self.faults.check(operations, StorageBoundary::AfterSync)
+                .check(operations.clone(), StorageBoundary::BeforeCommit)
+                .inspect_err(|failure| {
+                    self.failures.stop(
+                        store,
+                        LocalDatabaseOperation::Write,
+                        LocalDatabaseFault::of(failure),
+                    );
+                })?;
+            commit_reported(&self.db, &self.failures, store, batch)?;
+            // Past this boundary the batch is durable, so a failure reported here leaves a write
+            // that reached the disk reported as failed.
+            self.faults
+                .check(operations, StorageBoundary::AfterSync)
+                .inspect_err(|failure| {
+                    self.failures.stop(
+                        store,
+                        LocalDatabaseOperation::Sync,
+                        LocalDatabaseFault::of(failure),
+                    );
+                })
         })();
         if result.is_err() {
             self.failed.store(true, Ordering::Release);
@@ -1121,7 +1207,7 @@ impl StoreInner {
             .bytes()
             .checked_add(encoded_bytes)
             .ok_or_else(|| io::Error::other(StorageFailure::Capacity))?;
-        self.commit("append", batch)?;
+        self.commit(LOG, "append", batch)?;
         self.retained_log.append_committed(retained_log_bytes);
         self.snapshot_threshold.appended(encoded_bytes);
         Ok(())
@@ -1135,7 +1221,10 @@ impl StoreInner {
     ) -> io::Result<u64> {
         let mut removed_bytes = 0_u64;
         for item in self.logs.range(bounds) {
-            let (key, value) = item.into_inner().map_err(io::Error::other)?;
+            let (key, value) = item
+                .into_inner()
+                .stop_on_failure(&self.failures, LOG, LocalDatabaseOperation::Iterate)
+                .map_err(io::Error::other)?;
             let entry_bytes = u64::try_from(value.len()).map_err(io::Error::other)?;
             removed_bytes = removed_bytes
                 .checked_add(entry_bytes)
@@ -1157,7 +1246,7 @@ impl StoreInner {
             .bytes()
             .checked_sub(removed_bytes)
             .ok_or_else(|| io::Error::other(StorageFailure::InvalidState))?;
-        self.commit(operation, batch)?;
+        self.commit(LOG, operation, batch)?;
         self.retained_log
             .removal_committed(retained_log_bytes, removed_bytes);
         Ok(())
@@ -1256,7 +1345,11 @@ impl StoreInner {
         range
             .state
             .write_changes(&range.base, &mut batch, &self.sm)?;
-        self.commit_operations(range.entries.iter().map(AppliedEntry::operation), batch)?;
+        self.commit_operations(
+            STATE_MACHINE,
+            range.entries.iter().map(AppliedEntry::operation),
+            batch,
+        )?;
         self.publish(range.state, &range.changes);
         for applied in range.entries {
             if let Some(responder) = applied.responder {
@@ -1309,7 +1402,14 @@ impl StoreInner {
         let mut continuation = None;
         let mut reached_end = true;
         for item in source.range(&self.sm, (start, Bound::Unbounded)) {
-            let (key, value) = item.into_inner().map_err(io::Error::other)?;
+            let (key, value) = item
+                .into_inner()
+                .stop_on_failure(
+                    &self.failures,
+                    STATE_MACHINE,
+                    LocalDatabaseOperation::Iterate,
+                )
+                .map_err(io::Error::other)?;
             if !writer.try_push(&key, &value)? {
                 reached_end = false;
                 break;
@@ -1326,7 +1426,7 @@ impl StoreInner {
         let mut batch = DurableBatch::new(reservation)?;
         batch.insert(&self.snapshot, &section_key(generation, index), &bytes)?;
         drop(bytes);
-        self.commit("snapshot_section", batch)?;
+        self.commit(SNAPSHOTS, "snapshot_section", batch)?;
         Ok(SectionWrite {
             continuation,
             encoded_bytes,
@@ -1343,7 +1443,7 @@ impl StoreInner {
         self.run(StorageCharge::Bulk, move |inner, reservation| {
             let mut batch = DurableBatch::new(reservation)?;
             batch.insert(&inner.snapshot, &section_key(generation, index), &bytes)?;
-            inner.commit("snapshot_section", batch)
+            inner.commit(SNAPSHOTS, "snapshot_section", batch)
         })
         .await
     }
@@ -1353,8 +1453,13 @@ impl StoreInner {
             return Err(io::Error::other(StorageFailure::SnapshotSuperseded));
         }
         self.run(StorageCharge::Bulk, move |inner, _| {
-            read_key::<Vec<u8>>(&inner.snapshot, &section_key(generation, index))?
-                .ok_or_else(|| io::Error::other(StorageFailure::InvalidState))
+            read_key::<Vec<u8>>(
+                &inner.snapshot,
+                &inner.failures,
+                SNAPSHOTS,
+                &section_key(generation, index),
+            )?
+            .ok_or_else(|| io::Error::other(StorageFailure::InvalidState))
         })
         .await
     }
@@ -1384,7 +1489,7 @@ impl StoreInner {
                     inner.delete_unreferenced_generations(&mut batch)?;
                 }
             }
-            inner.commit("snapshot_manifest", batch)
+            inner.commit(SNAPSHOTS, "snapshot_manifest", batch)
         })
         .await
     }
@@ -1401,9 +1506,17 @@ impl StoreInner {
         self.run(StorageCharge::Bulk, move |inner, reservation| {
             let mut batch = DurableBatch::new(reservation)?;
             for item in inner.sm.iter() {
-                batch.remove(&inner.sm, &item.key().map_err(io::Error::other)?)?;
+                let key = item
+                    .key()
+                    .stop_on_failure(
+                        &inner.failures,
+                        STATE_MACHINE,
+                        LocalDatabaseOperation::Iterate,
+                    )
+                    .map_err(io::Error::other)?;
+                batch.remove(&inner.sm, &key)?;
             }
-            inner.commit("snapshot_clear", batch)
+            inner.commit(STATE_MACHINE, "snapshot_clear", batch)
         })
         .await?;
         for index in 0..manifest.section_count {
@@ -1415,7 +1528,7 @@ impl StoreInner {
                 for record in section.records {
                     batch.insert_encoded(&inner.sm, &record.key, record.value)?;
                 }
-                inner.commit("snapshot_records", batch)
+                inner.commit(STATE_MACHINE, "snapshot_records", batch)
             })
             .await?;
         }
@@ -1425,10 +1538,15 @@ impl StoreInner {
             batch.remove(&inner.snapshot, KEY_INSTALLING)?;
             inner.snapshots.publish(manifest);
             inner.delete_unreferenced_generations(&mut batch)?;
-            inner.commit("snapshot_installed", batch)?;
-            let metadata = StateMetadata::read(&inner.sm)?
+            inner.commit(SNAPSHOTS, "snapshot_installed", batch)?;
+            let metadata = StateMetadata::read(&inner.sm, &inner.failures)?
                 .ok_or_else(|| io::Error::other(StorageFailure::InvalidState))?;
-            StateMachineData::load(&inner.sm, metadata, inner.licensing_environment.clone())
+            StateMachineData::load(
+                &inner.sm,
+                &inner.failures,
+                metadata,
+                inner.licensing_environment.clone(),
+            )
         })
         .await
     }
@@ -1442,7 +1560,11 @@ impl StoreInner {
     fn delete_unreferenced_generations(&self, batch: &mut DurableBatch<'_>) -> io::Result<()> {
         for generation in self.snapshots.take_unreferenced() {
             for item in self.snapshot.prefix(generation_prefix(generation)) {
-                batch.remove(&self.snapshot, &item.key().map_err(io::Error::other)?)?;
+                let key = item
+                    .key()
+                    .stop_on_failure(&self.failures, SNAPSHOTS, LocalDatabaseOperation::Iterate)
+                    .map_err(io::Error::other)?;
+                batch.remove(&self.snapshot, &key)?;
             }
         }
         Ok(())
@@ -1496,7 +1618,10 @@ impl StoreInner {
         let mut bytes = 0_u64;
         let mut continuation = None;
         for item in self.logs.range(bounds) {
-            let (key, value) = item.into_inner().map_err(io::Error::other)?;
+            let (key, value) = item
+                .into_inner()
+                .stop_on_failure(&self.failures, LOG, LocalDatabaseOperation::Iterate)
+                .map_err(io::Error::other)?;
             if let LogReadLimit::Bounded {
                 bytes: byte_limit,
                 entries: entry_limit,
@@ -1530,14 +1655,14 @@ impl StoreInner {
     }
 
     fn read_optional_log_id(&self, key: &[u8]) -> io::Result<Option<LogIdOf>> {
-        match read_key::<Option<LogIdRecord>>(&self.meta, key)? {
+        match read_key::<Option<LogIdRecord>>(&self.meta, &self.failures, LOG, key)? {
             Some(value) => Ok(value.map(Into::into)),
             None => Ok(None),
         }
     }
 
     fn read_vote(&self) -> io::Result<Option<VoteOf>> {
-        let vote = read_key::<VoteRecord>(&self.meta, KEY_VOTE)?;
+        let vote = read_key::<VoteRecord>(&self.meta, &self.failures, LOG, KEY_VOTE)?;
         Ok(vote.map(Into::into))
     }
 
@@ -1606,12 +1731,14 @@ pub(super) struct FjallStore {
 }
 
 impl FjallStore {
+    /// The store `db` holds, whose genuine failures `failures` reports.
     pub(super) async fn from_database(
         db: Database,
         executor: Executor,
         operations: crate::RaftOperationSettings,
         retention: crate::RaftRetentionSettings,
         licensing: crate::LicensingEnvironment,
+        failures: LocalDatabaseFailures,
     ) -> io::Result<Self> {
         Self::open(
             db,
@@ -1621,11 +1748,16 @@ impl FjallStore {
             operations,
             retention,
             licensing,
+            failures,
         )
         .await
     }
 
     #[cfg(any(test, feature = "testing"))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a test opens the store with each hook the store itself is opened with"
+    )]
     pub(super) async fn from_database_with_test_hooks(
         db: Database,
         executor: Executor,
@@ -1634,6 +1766,7 @@ impl FjallStore {
         operations: crate::RaftOperationSettings,
         retention: crate::RaftRetentionSettings,
         licensing: crate::LicensingEnvironment,
+        failures: LocalDatabaseFailures,
     ) -> io::Result<Self> {
         Self::open(
             db,
@@ -1643,10 +1776,16 @@ impl FjallStore {
             operations,
             retention,
             licensing,
+            failures,
         )
         .await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the store is opened from the database and every owner it reports to or is paced \
+                  by"
+    )]
     async fn open(
         db: Database,
         executor: Executor,
@@ -1655,6 +1794,7 @@ impl FjallStore {
         operations: crate::RaftOperationSettings,
         retention: crate::RaftRetentionSettings,
         licensing: crate::LicensingEnvironment,
+        failures: LocalDatabaseFailures,
     ) -> io::Result<Self> {
         let snapshot_byte_threshold = retention.snapshot_byte_threshold.value().as_u64();
         let licensing_environment = Arc::new(licensing);
@@ -1674,51 +1814,65 @@ impl FjallStore {
                         return Err(io::Error::other(StorageFailure::InvalidState));
                     }
                 }
-                let logs = db
-                    .keyspace(KEYSPACE_LOGS, keyspace_options)
-                    .map_err(io::Error::other)?;
-                let meta = db
-                    .keyspace(KEYSPACE_META, keyspace_options)
-                    .map_err(io::Error::other)?;
-                let sm = db
-                    .keyspace(KEYSPACE_STATE_MACHINE, keyspace_options)
-                    .map_err(io::Error::other)?;
-                let snapshot = db
-                    .keyspace(KEYSPACE_SNAPSHOT, keyspace_options)
-                    .map_err(io::Error::other)?;
-                let installing = read_key::<u64>(&snapshot, KEY_INSTALLING)?;
+                let open = |name: &str, store: LocalDatabaseStore| {
+                    db.keyspace(name, keyspace_options)
+                        .stop_on_failure(&failures, store, LocalDatabaseOperation::Open)
+                        .map_err(io::Error::other)
+                };
+                let logs = open(KEYSPACE_LOGS, LOG)?;
+                let meta = open(KEYSPACE_META, LOG)?;
+                let sm = open(KEYSPACE_STATE_MACHINE, STATE_MACHINE)?;
+                let snapshot = open(KEYSPACE_SNAPSHOT, SNAPSHOTS)?;
+                let is_empty = |keyspace: &Keyspace, store: LocalDatabaseStore| {
+                    keyspace
+                        .is_empty()
+                        .stop_on_failure(&failures, store, LocalDatabaseOperation::Read)
+                        .map_err(io::Error::other)
+                };
+                let installing = read_key::<u64>(&snapshot, &failures, SNAPSHOTS, KEY_INSTALLING)?;
                 // An install that was cut short has already cleared the state-machine
                 // records, so the metadata naming them is absent until the replacement
                 // finishes. Only a database with no install pending can be a fresh one.
-                if installing.is_none() && StateMetadata::read(&sm)?.is_none() {
-                    if !sm.is_empty().map_err(io::Error::other)?
-                        || !logs.is_empty().map_err(io::Error::other)?
-                        || !meta.is_empty().map_err(io::Error::other)?
-                        || !snapshot.is_empty().map_err(io::Error::other)?
+                if installing.is_none() && StateMetadata::read(&sm, &failures)?.is_none() {
+                    if !is_empty(&sm, STATE_MACHINE)?
+                        || !is_empty(&logs, LOG)?
+                        || !is_empty(&meta, LOG)?
+                        || !is_empty(&snapshot, SNAPSHOTS)?
                     {
                         return Err(io::Error::other(StorageFailure::InvalidState));
                     }
                     let mut batch = DurableBatch::new(&working_set.reservation)?;
                     let metadata = StateMetadata::from(&empty_state);
                     batch.insert(&sm, KEY_METADATA, &StateMetadataRecord::from(&metadata))?;
-                    batch.commit(&db)?;
+                    commit_reported(&db, &failures, STATE_MACHINE, batch)?;
                 }
                 let mut retained_log_bytes = 0_u64;
                 for item in logs.iter() {
-                    let (_, value) = item.into_inner().map_err(io::Error::other)?;
+                    let (_, value) = item
+                        .into_inner()
+                        .stop_on_failure(&failures, LOG, LocalDatabaseOperation::Iterate)
+                        .map_err(io::Error::other)?;
                     let entry_bytes = u64::try_from(value.len()).map_err(io::Error::other)?;
                     retained_log_bytes = retained_log_bytes
                         .checked_add(entry_bytes)
                         .ok_or_else(|| io::Error::other(StorageFailure::Capacity))?;
                 }
-                let manifest = match read_key::<SnapshotManifestRecord>(&snapshot, KEY_MANIFEST)? {
+                let manifest = match read_key::<SnapshotManifestRecord>(
+                    &snapshot,
+                    &failures,
+                    SNAPSHOTS,
+                    KEY_MANIFEST,
+                )? {
                     Some(record) => Some(record.try_into()?),
                     None => None,
                 };
                 let generations = SnapshotGenerations::new(manifest);
                 let mut stored_generations = BTreeSet::new();
                 for item in snapshot.iter() {
-                    let key = item.key().map_err(io::Error::other)?;
+                    let key = item
+                        .key()
+                        .stop_on_failure(&failures, SNAPSHOTS, LocalDatabaseOperation::Iterate)
+                        .map_err(io::Error::other)?;
                     if let Some(generation) = section_generation(&key) {
                         stored_generations.insert(generation);
                     }
@@ -1737,6 +1891,7 @@ impl FjallStore {
                                 faults: fault,
                                 application_hold,
                                 failed: AtomicBool::new(false),
+                                failures,
                                 logs,
                                 meta,
                                 sm,
@@ -1793,9 +1948,14 @@ impl FjallStore {
             return self
                 .inner
                 .run(StorageCharge::Bulk, |inner, _| {
-                    let metadata = StateMetadata::read(&inner.sm)?
+                    let metadata = StateMetadata::read(&inner.sm, &inner.failures)?
                         .ok_or_else(|| io::Error::other(StorageFailure::InvalidState))?;
-                    StateMachineData::load(&inner.sm, metadata, inner.licensing_environment.clone())
+                    StateMachineData::load(
+                        &inner.sm,
+                        &inner.failures,
+                        metadata,
+                        inner.licensing_environment.clone(),
+                    )
                 })
                 .await;
         };
@@ -1817,8 +1977,14 @@ impl FjallStore {
     pub(super) async fn has_raft_state(&self) -> io::Result<bool> {
         self.inner
             .run(StorageCharge::Management, |inner, _| {
-                Ok(read_key::<VoteRecord>(&inner.meta, KEY_VOTE)?.is_some()
-                    || !inner.logs.is_empty().map_err(io::Error::other)?)
+                Ok(
+                    read_key::<VoteRecord>(&inner.meta, &inner.failures, LOG, KEY_VOTE)?.is_some()
+                        || !inner
+                            .logs
+                            .is_empty()
+                            .stop_on_failure(&inner.failures, LOG, LocalDatabaseOperation::Read)
+                            .map_err(io::Error::other)?,
+                )
             })
             .await
     }
@@ -1832,6 +1998,31 @@ impl FjallStore {
     pub(super) async fn wait_for_idle(&self) -> io::Result<()> {
         self.inner
             .run(StorageCharge::Management, |_, _| Ok(()))
+            .await
+    }
+
+    /// Makes everything this store wrote durable before its database closes. The engine syncs its
+    /// journal as it closes but reports nothing when that fails, so the store syncs it first: a
+    /// genuine failure stops the node rather than vanishing into the close. A store that already
+    /// failed a write syncs nothing more, since that failure already stopped the node.
+    ///
+    /// Raft is stopped first, so nothing writes behind the sync.
+    pub(super) async fn sync_before_close(&self) -> io::Result<()> {
+        self.inner
+            .run(StorageCharge::Management, |inner, _| {
+                if inner.failed.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                inner
+                    .db
+                    .persist(PersistMode::SyncAll)
+                    .stop_on_failure(
+                        &inner.failures,
+                        LocalDatabaseStore::Engine,
+                        LocalDatabaseOperation::Close,
+                    )
+                    .map_err(io::Error::other)
+            })
             .await
     }
 
@@ -1877,7 +2068,10 @@ impl FjallStore {
                 let mut kept_bytes = 0_u64;
                 let mut boundary = None;
                 for item in inner.logs.range(bounds).rev() {
-                    let (key, value) = item.into_inner().map_err(io::Error::other)?;
+                    let (key, value) = item
+                        .into_inner()
+                        .stop_on_failure(&inner.failures, LOG, LocalDatabaseOperation::Iterate)
+                        .map_err(io::Error::other)?;
                     let index = StoreInner::log_index(&key)?;
                     let length = u64::try_from(value.len()).map_err(io::Error::other)?;
                     if kept_entries >= entries_retained || kept_bytes >= bytes_retained {
@@ -2189,7 +2383,10 @@ impl RaftLogStorage<TypeConfig> for FjallStore {
                 let last_purged_log_id = inner.read_optional_log_id(KEY_LAST_PURGED)?;
                 let last_log_id = match inner.logs.iter().next_back() {
                     Some(item) => {
-                        let (key, value) = item.into_inner().map_err(io::Error::other)?;
+                        let (key, value) = item
+                            .into_inner()
+                            .stop_on_failure(&inner.failures, LOG, LocalDatabaseOperation::Iterate)
+                            .map_err(io::Error::other)?;
                         let entry = StoreInner::decode_log_entry(&key, &value)?;
                         Some(entry.log_id)
                     }
@@ -2211,7 +2408,7 @@ impl RaftLogStorage<TypeConfig> for FjallStore {
             .run(StorageCharge::Management, move |inner, reservation| {
                 let mut batch = DurableBatch::new(reservation)?;
                 batch.insert(&inner.meta, KEY_VOTE, &vote)?;
-                inner.commit("vote", batch)
+                inner.commit(LOG, "vote", batch)
             })
             .await
     }
@@ -2221,7 +2418,7 @@ impl RaftLogStorage<TypeConfig> for FjallStore {
             .run(StorageCharge::Management, move |inner, reservation| {
                 let mut batch = DurableBatch::new(reservation)?;
                 batch.insert(&inner.meta, KEY_COMMITTED, &committed)?;
-                inner.commit("committed", batch)
+                inner.commit(LOG, "committed", batch)
             })
             .await
     }
@@ -2458,8 +2655,14 @@ impl crate::ConsensusTestProbe {
         let state = database
             .keyspace(KEYSPACE_STATE_MACHINE, KeyspaceCreateOptions::default)
             .map_err(io::Error::other)?;
-        let mut record = read_key::<crate::LicensingRecord>(&state, KEY_LICENSING)?
-            .ok_or_else(|| io::Error::other("current licensing singleton is absent"))?;
+        // The harness edits a stopped database no node serves from, so its failures stay its own.
+        let mut record = read_key::<crate::LicensingRecord>(
+            &state,
+            &LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Consensus),
+            STATE_MACHINE,
+            KEY_LICENSING,
+        )?
+        .ok_or_else(|| io::Error::other("current licensing singleton is absent"))?;
         edit(&mut record);
         let encoded = DurableBatch::encode(
             &record,

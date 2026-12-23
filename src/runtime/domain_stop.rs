@@ -8,18 +8,26 @@
 //!   owner; and the cut ledger each teardown of a stop keeps until the stop's owner collects it,
 //!   with its announcement of every change.
 //! - **Depends on.** The local drain sources (relay admissions, node quiesce counters, ingestor
-//!   quiesce controls, generator activity), emitter buffers, publishing and retry state, and the
-//!   committed domain record this node installed.
+//!   quiesce controls, generator activity), emitter buffers, publishing and retry state, the
+//!   domain's acknowledgement roots, and the committed domain record this node installed.
 //! - **Must not know.** Consensus, the stop's requests or deadlines, or how an answer presents
 //!   what was cut.
 //!
 //! A stop waits for work in motion: an ingestor still admitting, a generator still producing, work
 //! a node has in hand or queued, collected and route-buffered work a flush releases, batches a
-//! relay still delivers, records an emitter's next flush publishes, and a publish on the wire. It
-//! does not wait for held work, which only a timer or further input could move: messages a
-//! `REQUIRED WAIT` retains and records an emitter holds for a retry. Every observation reads the
-//! domain's relay admission sequences before and after everything else, as the local drain's does,
-//! so work that entered a relay while the view read shows as a relay admitting.
+//! relay still delivers, records an emitter's next flush publishes, a publish on the wire, and an
+//! acknowledgement on its way to its source. It does not wait for held work, which only a timer or
+//! further input could move: messages a `REQUIRED WAIT` retains and records an emitter holds for a
+//! retry. Every observation reads the domain's relay admission sequences before and after
+//! everything else, as the local drain's does, so work that entered a relay while the view read
+//! shows as a relay admitting.
+//!
+//! A record is finished only once its source knows it is. An acknowledgement stays in motion from
+//! the moment its root resolves on this node until the root's owner confirmed the outcome: the node
+//! that forwarded the row took it, or the transport of the ingestor that read the payload answered
+//! for its position. An ingestor whose acknowledgement a stop overtakes never confirms the
+//! position, and its transport presents a delivered record again once the domain starts. What an
+//! unresolved root waits for shows with whatever holds it, so it is not counted twice.
 //!
 //! A node holds each step of the stop's drain registered with every owner of the domain's work, as
 //! a held domain question is, so it reads its view again only when work left an owner or an owner
@@ -47,7 +55,7 @@ use nervix_models::{StopCut, StopCutKind, StopCuts};
 
 use super::{
     domain_clock::DomainTaskState,
-    domain_drain::{DomainQuestion, DrainReach, FlushDemand},
+    domain_drain::{DomainAcknowledgements, DomainQuestion, DrainReach, FlushDemand},
     *,
 };
 
@@ -156,17 +164,29 @@ impl StopTeardown {
         })
     }
 
+    /// Whether an enforced stop ended the domain `state` records, whether or not the stop's report
+    /// is committed.
+    pub(in crate::runtime) fn was_enforced(state: &DomainState) -> bool {
+        match state.stop_ending() {
+            Some(ended) => ended.ending.enforced(),
+            None => false,
+        }
+    }
+
     /// The cut a teardown of this ending reports for one entry of the view it took as it began.
     /// Each state of motion an enforced stop ends is cut under its own name. Work in motion appears
     /// in a completed stop's view only when it moved after its drain rested. It is then cut as the
     /// held work it has become, apart from a publish on the wire and a relay admitting a batch,
     /// which are still in motion as the teardown reads them and are cut under their own names
     /// either way. Held work keeps its own kind. A count of the whole domain names no entity and is
-    /// no cut.
+    /// no cut: the records an enforced stop overtakes the acknowledgement of left their node
+    /// finished, and their source presents them again.
     fn cut_of(self, entry: &StopWaitEntry) -> Option<StopCut> {
         let entity = entry.entity.as_ref()?;
         let kind = match entry.kind {
-            StopWaitKind::AdmittingIngestor | StopWaitKind::ActiveGenerator => return None,
+            StopWaitKind::AdmittingIngestor
+            | StopWaitKind::ActiveGenerator
+            | StopWaitKind::AcknowledgementOnTheWay => return None,
             StopWaitKind::PublishOnTheWire => StopCutKind::PublishOnTheWire,
             // The batch the relay took can already be counted in the relay or in its consumer, so
             // it is never added to either.
@@ -223,7 +243,7 @@ impl Runtime {
                     DomainQuestion {
                         domain,
                         reach: DrainReach::Domain,
-                        acknowledgements: None,
+                        acknowledgements: Some(DomainAcknowledgements::OnTheirWay),
                         flush: FlushDemand::WhileHolding,
                         read: |runtime: &Self| runtime.observe_stopping_domain(domain),
                         settled: |_: &StopDrainStatus| false,
@@ -236,7 +256,7 @@ impl Runtime {
                     DomainQuestion {
                         domain,
                         reach: DrainReach::Domain,
-                        acknowledgements: None,
+                        acknowledgements: Some(DomainAcknowledgements::OnTheirWay),
                         flush: FlushDemand::None,
                         read: |runtime: &Self| runtime.observe_stopping_domain(domain),
                         settled: |_: &StopDrainStatus| self.applied_stop(domain),
@@ -270,7 +290,7 @@ impl Runtime {
             DomainQuestion {
                 domain,
                 reach: DrainReach::Domain,
-                acknowledgements: None,
+                acknowledgements: Some(DomainAcknowledgements::OnTheirWay),
                 flush: FlushDemand::None,
                 read: |runtime: &Self| runtime.observe_stopping_domain(domain),
                 settled: |view: &StopDrainStatus| view.moving() || view.flush_obligations == 0,
@@ -299,9 +319,14 @@ impl Runtime {
     ///
     /// Force-flush obligations are read first, so an obligation seen complete makes everything its
     /// participant did for the flush visible to the reads that follow. The relays' admission
-    /// sequences are read next and once more at the end, as the local drain reads them. The intake
-    /// is read before the nodes' admitted work, so the view counts everything that an ingestor it
-    /// finds quiesced let in and still holds.
+    /// sequences are read next and once more after the rest, as the local drain reads them. The
+    /// intake is read before the nodes' admitted work, so the view counts everything that an
+    /// ingestor it finds quiesced let in and still holds. The relays are read before that work too,
+    /// because a node counts a batch before it takes the batch from its relay: a batch the relay no
+    /// longer holds is in the node's count, and one the node takes between the two reads counts at
+    /// both. The acknowledgement roots are read last, because whoever holds a row answers for it
+    /// before it lets go of its count: a root that resolved as the last work this view found gone
+    /// ended shows as confirming, or in the motion.
     pub(in crate::runtime) fn observe_stopping_domain(
         &self,
         domain: &DomainName,
@@ -317,6 +342,15 @@ impl Runtime {
         let admissions_before = self.domain_relay_admissions(domain);
         let mut view = StopViewEntries::default();
         self.observe_stopping_intake(domain, &mut view);
+        for fanout in self.inner.relay_boundary_fanouts.iter() {
+            if &fanout.key().domain == domain {
+                view.add(
+                    Some(entity_of(fanout.key())),
+                    StopWaitKind::RelayBatches,
+                    count(fanout.value().outstanding_work_len()),
+                );
+            }
+        }
         for counters in self.inner.node_quiesce_counters.iter() {
             if &counters.key().entity.domain != domain {
                 continue;
@@ -338,24 +372,36 @@ impl Runtime {
                 count(counters.value().held_rows()),
             );
         }
-        for fanout in self.inner.relay_boundary_fanouts.iter() {
-            if &fanout.key().domain == domain {
-                view.add(
-                    Some(entity_of(fanout.key())),
-                    StopWaitKind::RelayBatches,
-                    count(fanout.value().outstanding_work_len()),
-                );
-            }
-        }
         self.observe_stopping_emitters(domain, &mut view);
         let admissions_after = self.domain_relay_admissions(domain);
         for relay in admissions_after.relays_admitted_since(&admissions_before) {
             view.add(Some(entity_of(&relay)), StopWaitKind::AdmittingRelay, 1);
         }
+        let acknowledgements = self.domain_confirmations(domain);
+        view.add(
+            None,
+            StopWaitKind::AcknowledgementOnTheWay,
+            acknowledgements.confirming,
+        );
         StopDrainStatus {
             entries: view.into_entries(),
             flush_obligations: count(flush_obligations),
-            motion: admissions_after.total(),
+            motion: nervix_primitives::expect_lint!(
+                nervix::clamped_arithmetic,
+                "the motion is a movement witness compared only for equality, so it wraps",
+                admissions_after
+                    .total()
+                    .wrapping_add(acknowledgements.resolved)
+            ),
+        }
+    }
+
+    /// The acknowledgements of `domain` that set out from this node, and those of them still on
+    /// their way. A domain that never had a root here has none.
+    fn domain_confirmations(&self, domain: &DomainName) -> AckConfirmationReading {
+        match self.inner.in_flight_by_domain.get(domain) {
+            Some(roots) => roots.value().confirmations(),
+            None => AckConfirmationReading::default(),
         }
     }
 
@@ -375,11 +421,7 @@ impl Runtime {
             if &ingestor.key().entity.domain != domain {
                 continue;
             }
-            let stopped_admitting = match self.inner.ingestor_quiescence.get(ingestor.key()) {
-                Some(control) => control.is_quiesced(),
-                None => false,
-            };
-            if !stopped_admitting {
+            if !self.ingestor_has_stopped_admitting(ingestor.key()) {
                 view.add(
                     Some(entity_of(&ingestor.key().entity)),
                     StopWaitKind::AdmittingIngestor,
@@ -442,12 +484,28 @@ impl Runtime {
         self.inner.domains.get(domain)?.stop_teardown
     }
 
+    /// Whether an enforced stop ended `domain`, which stays stopped. Such a stop leaves the last
+    /// copy of every branch state as it was.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a branch reads how the stop of its domain ended once, as the branch ends"
+        )
+    )]
+    pub(in crate::runtime) fn stop_was_enforced(&self, domain: &DomainName) -> bool {
+        match self.inner.domains.get(domain) {
+            Some(state) => state.stop_enforced,
+            None => false,
+        }
+    }
+
     /// How the parametrized routes of `domain` end when its execution stops: at once when an enforced
     /// stop tears the domain down, and by finishing what they hold for every other teardown.
     pub(in crate::runtime) fn domain_route_stop(&self, domain: &DomainName) -> RouteStop {
         match self.stop_teardown(domain) {
             Some(teardown) if teardown.enforced => RouteStop::Now,
-            Some(_) | None => RouteStop::Finish,
+            Some(_) | None => RouteStop::FinishWithDomain,
         }
     }
 

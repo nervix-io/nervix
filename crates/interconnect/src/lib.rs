@@ -30,7 +30,7 @@ use nervix_models::{
     ReportedError, ResourceName, SHORTEST_POSITIVE_DURATION, SubscriptionBinding, Timestamp, Unit,
     WasmStateResetScope,
 };
-use nervix_primitives::sync::{mpsc, watch};
+use nervix_primitives::sync::watch;
 use rkyv::{Archive, Deserialize, Serialize};
 use strum::IntoStaticStr;
 use thiserror::Error;
@@ -40,7 +40,8 @@ mod branch_ownership;
 pub use branch_ownership::{
     BranchActivitySource, BranchDecisionChange, BranchDecisionKind, BranchOwnershipAnswer,
     BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject, BranchPlaceMode,
-    BranchTableEntryWire, BranchTablePageRequest, BranchTablePublication,
+    BranchPublicationRequest, BranchPublicationResponse, BranchTableEntryWire,
+    BranchTablePageRequest, BranchTablePublication, HeldBranchTable,
 };
 pub mod backup;
 mod capability_publication;
@@ -49,9 +50,11 @@ pub mod domain_stop;
 pub mod entity_drop;
 mod relay_message_span;
 mod relay_slicing;
+mod remote_ack_watch_charge;
 pub use relay_message_span::{RelayMessagePosition, RelayMessageSpan};
 #[doc(hidden)]
 pub use relay_slicing::RelaySliceCursor;
+pub use remote_ack_watch_charge::RemoteAckWatchCharge;
 mod connection;
 mod entropy;
 mod health;
@@ -85,10 +88,12 @@ pub use client_endpoints::{
     ClientEndpoint, ClientEndpointEntity, ClientEndpointsAwaitedRequest,
     ClientEndpointsAwaitedResponse,
 };
+#[cfg(feature = "shuttle")]
+pub use connection::IncomingQueue;
 pub use connection::{
     ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver, DuplexResponses, DuplexSendProgress,
-    DuplexSender, EncodedMessage, IncomingByteStream, MemberLink, RelayAdmission,
-    RelayCancellationGuard, RelaySendProgress,
+    DuplexSender, EncodedMessage, IncomingByteStream, IncomingEnvelopes, MemberLink,
+    RelayAdmission, RelayCancellationGuard, RelaySendProgress,
 };
 pub use entropy::TransportEntropy;
 pub use health::{
@@ -113,11 +118,13 @@ pub use observation::{
 };
 pub use operation::{RemoteOperationFailure, RemoteOperationFailureKind, RemoteOperationSubject};
 pub use partition_transition::{
-    PartitionCatalogKey, PartitionCatalogShard, PartitionClaimOutcome, PartitionClaimStep,
-    PartitionClaimSubject, PartitionKeyLocation, PartitionTransitionAnswer,
+    AwaitedUnitHoldings, BranchClaimRequest, ChangedUnitHoldings, PartitionCatalogKey,
+    PartitionCatalogShard, PartitionClaimOutcome, PartitionClaimStep, PartitionClaimSubject,
+    PartitionHoldingsAwaitedRequest, PartitionHoldingsAwaitedResponse, PartitionHoldingsRequest,
+    PartitionHoldingsResponse, PartitionKeyLocation, PartitionTransitionAnswer,
     PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PartitionTransitionRequest,
     PartitionTransitionResponse, ReleasedBranch, ReleasedCheckpoint, ReleasedKey, ReleasedRow,
-    UnitPartitionHoldings,
+    StateClaimRequest, UnitHoldingsRevision, UnitPartitionHoldings,
 };
 pub use peer_resolver::PeerResolver;
 pub use peer_target::PeerTarget;
@@ -138,13 +145,15 @@ pub use request::{
 use request::{RequestEnvelope, RequestState, ResponseEnvelope};
 pub use retry::{LinkState, PeerRetry, PeerRunChanges, RetryEnd, Undelivered};
 pub use runtime_state::{
-    BranchCheckpointCursor, BranchCheckpointListing, BranchCheckpointListingRequest,
-    BranchCheckpointListingResponse, BranchCheckpointPage, BranchCheckpointRevision,
-    BranchCheckpointsChanged, DescribeKafkaOffsets, FetchStateCheckpoint, KafkaOffsetRevision,
-    OfferedCheckpoint, OwnershipHandoffCheckpoint, ReplicaReadiness, RuntimeState,
-    RuntimeStateKind, StateCheckpointAvailable, StateCheckpointRead, StatePlacementEnvelope,
-    StateReplicaReadiness, StateReplicationAck, StateSchema, StateSnapshotEnvelope,
-    StateSyncRequest, StateSyncResponse, SyncKafkaOffsets,
+    AwaitedMaterializedUnit, BranchCheckpointCursor, BranchCheckpointListing,
+    BranchCheckpointListingRequest, BranchCheckpointListingResponse, BranchCheckpointPage,
+    BranchCheckpointRevision, BranchCheckpointsChanged, ChangedMaterializedUnit,
+    DescribeKafkaOffsets, FetchStateCheckpoint, KafkaOffsetRevision, MaterializedUnitBranches,
+    MaterializedUnitsAwaitedRequest, MaterializedUnitsAwaitedResponse, OfferedCheckpoint,
+    OwnershipHandoffCheckpoint, ReplicaReadiness, RuntimeState, RuntimeStateKind,
+    StateCheckpointAvailable, StateCheckpointRead, StatePlacementEnvelope, StateReplicaReadiness,
+    StateReplicationAck, StateSchema, StateSnapshotEnvelope, StateSyncRequest, StateSyncResponse,
+    SyncKafkaOffsets,
 };
 pub use settings::{
     BulkChunkBytes, BulkReceiveWindow, BulkReceiveWindowError, ConcurrentHandshakes,
@@ -368,8 +377,10 @@ impl RelayAdmissionStatus {
 #[strum(serialize_all = "snake_case")]
 pub enum RelayGrantRefusal {
     /// The receiver had no room for the grant within the wait its sender declared: relay memory for
-    /// the request, the body, the largest decoded batch and the decode scratch a grant reserves, or a
-    /// worker to decode the request. A grant larger than the whole budget is refused this way too.
+    /// the request, or for the body, the largest decoded batch, the decode scratch and the
+    /// acknowledgement watches a grant reserves together, or a worker to decode the request. A grant
+    /// the whole budget could never hold is refused this way only when its batch decodes into too
+    /// little to be asked for in parts.
     Memory,
     /// The application queue has no item left for another delivery, or the application that reads it
     /// has ended, as a stopping node's does before its transport.
@@ -380,7 +391,9 @@ pub enum RelayGrantRefusal {
     ChannelBusy,
     /// The grant names a sender process epoch other than its authenticated connection's.
     SenderEpoch,
-    /// The grant names a body longer than the relay body limit.
+    /// The grant names a body or a decoded batch beyond the receiver's bounds, or rows whose
+    /// acknowledgement watches the receiver's whole relay budget could never hold beside them. The
+    /// receiver answers with the bounds it asks for the batch's parts within.
     ReceiveBounds,
     /// The grant carries no admission registration.
     MissingAdmission,
@@ -1439,7 +1452,7 @@ impl Transport {
         options: TransportOptions,
         executor: Executor,
         resolver: PeerResolver,
-    ) -> Result<(Self, mpsc::Receiver<ReceivedEnvelope>), Report<TransportError>> {
+    ) -> Result<(Self, IncomingEnvelopes), Report<TransportError>> {
         let (inner, incoming) = connection::TransportState::bind(
             listen_addr,
             identity,
@@ -1615,6 +1628,17 @@ impl Transport {
         endpoint: NodeEndpoint,
     ) -> NodeEndpoint {
         self.inner.restore_outbound_target(node_id, endpoint)
+    }
+
+    /// Waits until this node's application applied everything its peers were told had arrived
+    /// before this call.
+    ///
+    /// A peer's envelope arrived once it has a place in the application's queue, so for a moment
+    /// neither its sender nor this node's application counts what it does. A caller that reads
+    /// what this node holds after this wait finds the effect of every such envelope. The wait ends
+    /// as well once the application takes no more envelopes, which happens only as the node stops.
+    pub async fn wait_until_incoming_applied(&self) {
+        self.inner.wait_until_incoming_applied().await;
     }
 
     /// Reports whether every outbound pool except bulk is ready for node traffic.

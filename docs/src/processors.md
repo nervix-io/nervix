@@ -24,15 +24,22 @@ Ordinary multi-source processors require every `FROM` relay to reference the sam
 Model. Merely having structurally equal schemas is not enough. The relays must also use the same
 exact parametrizer, or all be unparametrized.
 
-A domain's graph has no loops. Data never comes back to a relay it already passed: no chain of
-routes, `SEND TO` actions of error arms, a route's and the node's own alike, `ON CORRELATION TIMEOUT
-SEND TO` actions and reads of a relay's materialized state, a generator's `USING MATERIALIZED STATE`
-source included, leads from a relay back to itself. A node never writes into a relay it reads or
-whose state it reads, and two
-nodes never feed each other. Nervix refuses a statement, a transaction or a restore that would
-close a loop before any of it applies. The refusal names the loop in the order data would travel
-it, starting at the relay whose name sorts first, and names every hop that is not an ordinary
-route as `[error route]`, `[correlation timeout]` or `[state read]`:
+A domain's graph has no loops. Nervix refuses a graph in which data could return to a relay it
+already passed. If a junction reads `orders` and its own error arm sends to `orders`, a failed row
+would reach the same junction again. That write counts just as a normal route does.
+
+One place in the Model vocabulary, `Model::relay_access`, declares the relay connections for
+every kind of Model. It lists the relays a node reads rows from, the relays whose materialized
+state it reads (including a generator's `USING MATERIALIZED STATE` source), and each way the node
+writes rows. Writes include ordinary routes, `SEND TO` in a route's, node's or emitter's error
+arms, and `ON CORRELATION TIMEOUT SEND TO`. Graph validation and the
+[plans for changing a running graph](execution-plans.md#incremental-changes-and-rebuilds) read
+those same connections.
+
+A standalone change, each [transaction model run](transaction-quiescence.md#from-accepted-operations-to-execution-steps),
+and a restore must leave a loop-free graph. The refusal names the loop in the order data would
+travel it, starting at the relay whose name sorts first. It labels special hops as `[error route]`,
+`[correlation timeout]` or `[state read]`.
 
 ```text
 the graph of domain 'shop' would contain a loop: RELAY 'orders' → JUNCTION 'enrich' →[error route] RELAY 'orders'
@@ -197,6 +204,14 @@ constant record; `REQUIRED SKIP` suppresses the input successfully; and `REQUIRE
 message in memory, keeps its acknowledgement open, and applies backpressure. When state arrives,
 resolution restarts at the first declaration. Whole-branch eviction drops both state and suspended
 work.
+
+A retained message is released when the row it waits for arrives, whether the relay's unit runs on
+the processor's node or on another, with no polling interval. Its node learns of a row on another
+node from that node, which it asks once for all the units its retained messages wait on there.
+Until each branch keeps its own row, a key's first row in a relay unit also lets the messages
+retained for the unit's other keys read their own rows again; they stay retained while theirs are
+missing. A newer row of a key that already has one, or any row of another relay, wakes no retained
+message.
 
 `REQUIRED SKIP` and `REQUIRED WAIT` gate a node's input. Dependencies resolve once per batch, and
 every output route of that batch reads the same resolved values, including the constants bound by
@@ -561,10 +576,61 @@ rows: unavailable (owner_unavailable)
 state bytes: unavailable (owner_unavailable)
 ```
 
-`DESCRIBE REORDERER` also reports `persistent state: false` and `replicated state: false`: the rows
-a reorderer holds live only in its running branch tasks. No snapshot saves them and no replica
-copies them, so they are lost with their owner node, and a node's shutdown cuts them, as [Saving
-What The Node Holds](shutdown.md#saving-what-the-node-holds) describes.
+`DESCRIBE REORDERER` also reports `persistent state: true` and `replicated state: true`: the node
+saves the rows a reorderer holds, and its replicas keep a copy of them, as [Held Rows When A Node Is
+Lost](#held-rows-when-a-node-is-lost) describes.
+
+### Held Rows When A Node Is Lost
+
+Nervix keeps a copy of the rows a reorderer holds, on the disk of the node that runs it and on every
+replica. Suppose `ordered_notifications` holds 500 notifications of a `MODE NO ACK` source when its
+node is lost. With one replica, the node that takes over continues with the notifications of the
+last copy and releases them in the order of their keys. Without a replica, only the disk of the lost
+node has the copy: the node continues from it when it comes back before another node has taken over.
+
+A branch whose held rows changed publishes a new copy at most once per
+`--runtime-state-publication-interval`, one second by default. A replica receives it as soon as the
+node has saved it, and a node without replicas saves the newest one on the runtime state snapshot
+interval. The branch copies no row to publish and waits for no disk and no replica, so the copies
+hold up neither its input nor its output. They cost no write and no message for each row either: a
+reorderer that releases every row before the next publication writes nothing.
+
+After the loss of a node, a crash of the whole cluster, a power loss, or a stop that was enforced,
+every branch continues from its newest surviving copy:
+
+- **What it holds again.** Every row of the copy, with its key, its time of arrival and the route
+  that held it. A route releases its rows in key order at the deadline it had, in the domain's time,
+  and at once when that deadline has passed. A domain can start again at an earlier time than the
+  one it stopped at. A row that arrived later than that counts as arrived at the start, so neither
+  it nor a row behind it waits longer than `MAX TIME` and the route's `FLUSH` allow.
+- **What it lost.** The rows the branch took in after the copy. A source that waits for an
+  acknowledgement sends them again; a `MODE NO ACK` source does not.
+- **What can leave twice.** A row the copy holds that its source sends again too, because nobody had
+  acknowledged it, and a row its route released after the copy was taken.
+- **Who hears of it.** A restored row carries an acknowledgement of its own, as a generated row
+  does. Its source was answered already or sends the row again, so nothing about the restored one
+  reaches it. A pause, a stop and a backup treat the row like any other held row.
+
+A branch continues only while it still exists. Its parametrizer's partition keeps the list of
+branches, and that list reaches a replica apart from the copies, so either can be the older one. A
+restored branch therefore releases nothing until its node has found it in that list, or until a new
+row for it arrives, which only a branch in the list receives. A branch the list does not name has
+ended, and no row of its copy leaves, so the rows of an evicted branch never return.
+
+Each restore that continues any branch with rows is reported once at `info`:
+`reorderer branches continued with the rows of their last copies; a row a branch took in after its copy is lost unless its source sends it again`,
+with the `domain`, the `reorderer` and the number of `branches`. Branches that ended because the
+list does not name them are reported the same way:
+`reorderer branches ended because their parametrizer's list of branches does not name them; every row their copies held is lost`.
+No branch key appears.
+
+Planned operations carry no held row. A graceful `STOP`, a node's shutdown, `RELOCATE`,
+`DRAIN NODE`, a change of the partition count and an alteration that replaces the reorderer cut the
+rows it still holds and report them, and their sources hear that they were not processed. Before
+that, each branch publishes that it holds nothing, so no row is both sent again by its source and
+restored. After a stop that is enforced no branch publishes anything more: its answer lists the rows
+as cut, but their last copy stays, and the rows of that copy continue after `START`. A backup
+contains no row a reorderer holds.
 
 ## Window processor
 
@@ -1343,9 +1409,11 @@ alive, so the byte count is the logical Arrow bytes of the batches the held reco
 batch counted once however many of its records are pending.
 
 `DESCRIBE CORRELATOR` reports the same `branches:`, `rows:` and `state bytes:` lines as
-`DESCRIBE REORDERER`, counting the records of both sides, and the same `persistent state: false` and
-`replicated state: false` lines: the records a correlator holds live only in its running branch
-tasks too, and no snapshot or replica keeps them.
+`DESCRIBE REORDERER`, counting the records of both sides. It also reports `persistent state: false`
+and `replicated state: false`: the records a correlator holds live only in its running branch tasks.
+No snapshot saves them and no replica copies them, so they are lost with their owner node, and a
+node's shutdown cuts them, as [Saving What The Node
+Holds](shutdown.md#saving-what-the-node-holds) describes.
 
 ## Reingestor
 

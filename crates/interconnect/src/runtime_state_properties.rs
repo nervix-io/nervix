@@ -67,6 +67,8 @@ enum Message {
     ForcedDiscard(crate::DiscardForcedOwnershipRecoveryRequest),
     KafkaStart(crate::KafkaStartRequest),
     KafkaStartResponse(Result<crate::KafkaStartResponse, RemoteOperationFailure>),
+    UnitsAwaited(MaterializedUnitsAwaitedRequest),
+    UnitsChanged(MaterializedUnitsAwaitedResponse),
 }
 
 struct Messages<'a> {
@@ -113,12 +115,23 @@ impl<'a> Messages<'a> {
         self.arbitrary.entropy().any_u64()
     }
 
+    fn unit_branches(&mut self) -> MaterializedUnitBranches {
+        if self.arbitrary.entropy().flag() {
+            MaterializedUnitBranches::Held {
+                instance: self.number(),
+                branch_changes: self.number(),
+            }
+        } else {
+            MaterializedUnitBranches::Absent
+        }
+    }
+
     fn digest(&mut self) -> [u8; 32] {
         std::array::from_fn(|_| self.arbitrary.entropy().byte())
     }
 
     fn state(&mut self) -> RuntimeState {
-        let variant = self.arbitrary.entropy().byte() % 9;
+        let variant = self.arbitrary.entropy().byte() % 10;
         let schema = SchemaFingerprint::from_digest(self.digest());
         match variant {
             0 => RuntimeState::BranchAggregated,
@@ -139,6 +152,7 @@ impl<'a> Messages<'a> {
                 schema,
                 model: nervix_models::InferencerModelFingerprint::from_digest(self.digest()),
             },
+            8 => RuntimeState::Reorderer { schema },
             _ => RuntimeState::BranchLru { schema },
         }
     }
@@ -224,6 +238,13 @@ impl<'a> Messages<'a> {
                 sources,
             }
         }
+    }
+
+    fn entity(&mut self) -> nervix_models::NodeRef {
+        nervix_models::NodeRef::new(
+            self.arbitrary.model_kind(),
+            self.arbitrary.rule_name::<ModelName>(),
+        )
     }
 
     fn placement(&mut self) -> StatePlacementEnvelope {
@@ -610,6 +631,37 @@ impl<'a> Messages<'a> {
                 };
                 Message::ForcedPrepared(response)
             }
+            19 => {
+                let count = self.arbitrary.entropy().count(4);
+                let mut units = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let known = if self.arbitrary.entropy().flag() {
+                        Some(self.unit_branches())
+                    } else {
+                        None
+                    };
+                    units.push(AwaitedMaterializedUnit {
+                        domain: self.arbitrary.rule_name(),
+                        entity: self.entity(),
+                        unit: self.unit(),
+                        known,
+                    });
+                }
+                Message::UnitsAwaited(MaterializedUnitsAwaitedRequest { units })
+            }
+            20 => {
+                let count = self.arbitrary.entropy().count(4);
+                let mut changed = Vec::with_capacity(count);
+                for _ in 0..count {
+                    changed.push(ChangedMaterializedUnit {
+                        domain: self.arbitrary.rule_name(),
+                        entity: self.entity(),
+                        unit: self.unit(),
+                        branches: self.unit_branches(),
+                    });
+                }
+                Message::UnitsChanged(MaterializedUnitsAwaitedResponse { changed })
+            }
             _ => {
                 let nanos = self
                     .arbitrary
@@ -795,6 +847,14 @@ impl Message {
                     assert_checkpoint_keys(actual, expected);
                 }
             }
+            // The units are named by domain, relay and unit, which carry no branch key, so the
+            // round trip's complete equality is the whole oracle.
+            Self::UnitsAwaited(m) => {
+                round_trip(executor, MaterializedUnitsAwaitedRequest::CLASS, m).await;
+            }
+            Self::UnitsChanged(m) => {
+                round_trip(executor, MaterializedUnitsAwaitedRequest::CLASS, m).await;
+            }
         }
     }
 
@@ -832,6 +892,8 @@ impl Message {
             }
             Self::Confirm(m) => damaged!(m, ConfirmOwnershipHandoffStateRequest::CLASS),
             Self::CaptureResponse(m) => damaged!(m, CaptureOwnershipHandoffStateRequest::CLASS),
+            Self::UnitsAwaited(m) => damaged!(m, MaterializedUnitsAwaitedRequest::CLASS),
+            Self::UnitsChanged(m) => damaged!(m, MaterializedUnitsAwaitedRequest::CLASS),
         }
     }
 }
@@ -958,6 +1020,7 @@ fn runtime_state_wire_variant_boundaries() {
             model: nervix_models::InferencerModelFingerprint::from_digest([0xa5; 32]),
         },
         RuntimeState::BranchLru { schema },
+        RuntimeState::Reorderer { schema },
     ];
     let values = [
         Value::U8(u8::MAX),

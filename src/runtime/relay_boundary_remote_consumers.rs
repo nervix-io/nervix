@@ -22,6 +22,7 @@
 )]
 
 use super::*;
+use crate::runtime::relay_slicing::OutboundRelayBody;
 
 impl RelayBoundaryServices {
     #[cfg_attr(
@@ -203,7 +204,7 @@ impl RelayBoundaryServices {
         // of the hand-on. A destination's channel is what orders the batches published to it, and
         // an encode is long enough that hoisting it out lets a later batch finish serializing
         // first and reach the channel ahead of an earlier one, delivering the relay out of order.
-        let mut encoded_body: Option<(ChargedBytes, u64)> = None;
+        let mut outbound = OutboundRelayBody::new(&batch.batch);
         for channel in taken {
             nervix_primitives::task::consume_budget().await;
             let TakenDeliveryChannel {
@@ -255,40 +256,30 @@ impl RelayBoundaryServices {
             } else {
                 None
             };
-            let (batch_ipc, decoded_bytes) = match encoded_body.clone() {
-                Some(bytes) => bytes,
-                None => match batch.batch.encode_arrow_ipc(dispatcher.executor()).await {
-                    Ok(bytes) => {
-                        let bytes = (
-                            bytes.held_as(&dispatcher.held_deliveries),
-                            crate::runtime_schema::batch_payload_bytes(batch.batch.batch()),
-                        );
-                        encoded_body = Some(bytes.clone());
-                        bytes
-                    }
-                    Err(error) => {
-                        if let Some(owner) = &registration_owner {
-                            for registration in owner.registrations().iter().flatten() {
-                                dispatcher.clear_pending_ack(registration);
-                            }
+            let encoded = match outbound.encoded(dispatcher).await {
+                Ok(encoded) => encoded,
+                Err(error) => {
+                    if let Some(owner) = &registration_owner {
+                        for registration in owner.registrations().iter().flatten() {
+                            dispatcher.clear_pending_ack(registration);
                         }
-                        if remote_runtime_consumers
-                            .iter()
-                            .any(|consumer| consumer.mode_for(unit) == Some(AckMode::Attached))
-                        {
-                            for ack in batch.acks.iter() {
-                                ack.no_ack(format!("{error:#}"));
-                            }
-                            let cause = error.change_context(RelayRefusal::RemoteEncoding);
-                            return Err(RelayRejection::new(batch.clone(), cause));
-                        }
-                        warn!(
-                            error = %format_args!("{error:#}"),
-                            "failed to serialize detached remote relay batch"
-                        );
-                        return Ok(());
                     }
-                },
+                    if remote_runtime_consumers
+                        .iter()
+                        .any(|consumer| consumer.mode_for(unit) == Some(AckMode::Attached))
+                    {
+                        for ack in batch.acks.iter() {
+                            ack.no_ack(format!("{error:#}"));
+                        }
+                        let cause = error.change_context(RelayRefusal::RemoteEncoding);
+                        return Err(RelayRejection::new(batch.clone(), cause));
+                    }
+                    warn!(
+                        error = %format_args!("{error:#}"),
+                        "failed to serialize detached remote relay batch"
+                    );
+                    return Ok(());
+                }
             };
             let remote_acks = match &registration_owner {
                 Some(owner) => owner.registrations().to_vec(),
@@ -300,17 +291,17 @@ impl RelayBoundaryServices {
                     &consumer.node_id,
                     routed_payload(RoutedDelivery {
                         ack_timing: timing,
-                        decoded_bytes,
+                        decoded_bytes: encoded.decoded_bytes,
                         delivery,
                         first_message,
                         domain,
                         unit,
                         consumer,
                         batch: &remote_batch,
-                        batch_ipc: batch_ipc.clone(),
+                        batch_ipc: encoded.batch_ipc,
                         acks: remote_acks.clone(),
                     }),
-                    &remote_batch.batch,
+                    &mut outbound,
                     RelayDeliveryChannel::new(&outbound_slot, None),
                     deadline,
                     registration_owner.as_mut(),

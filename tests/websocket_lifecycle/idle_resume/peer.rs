@@ -119,9 +119,8 @@ impl HandoffPeer {
             .await
             .map_err(io::Error::other)?
         {
-            Err(error) if error.is_cancelled() => Ok(()),
+            Err(nervix_primitives::task::Cancelled) => Ok(()),
             Ok(outcome) => outcome,
-            Err(error) => Err(io::Error::other(error)),
         }
     }
 }

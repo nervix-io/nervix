@@ -38,6 +38,8 @@ pub(in crate::runtime) mod endpoint;
 #[cfg(all(test, feature = "shuttle"))]
 mod enforced_stop_shuttle_tests;
 pub(in crate::runtime) mod http;
+#[cfg(all(test, feature = "shuttle"))]
+mod intake_drain_shuttle_tests;
 pub(in crate::runtime) mod kafka;
 pub(in crate::runtime) mod mqtt;
 pub(in crate::runtime) mod nats;
@@ -324,7 +326,12 @@ impl Runtime {
     fn retire_endpoint_input(&self, retirement: &RetiringIngestorInput) {
         let ingestor = &retirement.previous.ingestor;
         for unit in &retirement.units {
-            self.remove_ingestor_quiescence(&ingestor.domain, &ingestor.name, *unit);
+            self.remove_ingestor_quiescence(
+                &ingestor.domain,
+                &ingestor.name,
+                *unit,
+                IngestorQuiesceEnd::InputRetired,
+            );
         }
     }
 
@@ -342,7 +349,6 @@ impl Runtime {
             input,
             suspended,
         } = plan;
-        let quiesce = self.prepare_ingestor_quiescence(&ingestor.domain, ingestor);
         if self.inner.ingestors.contains_key(&ingestor.runtime_key()) {
             return Err(Report::new(IngestorStartError::AlreadyRunning {
                 domain: ingestor.domain.clone(),
@@ -350,6 +356,7 @@ impl Runtime {
                 unit: ingestor.unit,
             }));
         }
+        let quiesce = self.prepare_ingestor_quiescence(&ingestor.domain, ingestor);
 
         if *suspended {
             self.prepare_ingestor_readiness(&ingestor.domain, &ingestor.name, ingestor.unit);

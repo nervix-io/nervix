@@ -23,7 +23,7 @@ use super::*;
 
 /// The acknowledgement numbers `incoming` takes until it has taken each of `owed`, in the order
 /// each first arrived.
-async fn first_arrivals(incoming: &mut mpsc::Receiver<ReceivedEnvelope>, owed: &[u64]) -> Vec<u64> {
+async fn first_arrivals(incoming: &mut IncomingEnvelopes, owed: &[u64]) -> Vec<u64> {
     let mut arrived = Vec::new();
     while !owed.iter().all(|ack_id| arrived.contains(ack_id)) {
         nervix_primitives::task::consume_budget().await;

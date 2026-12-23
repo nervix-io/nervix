@@ -157,7 +157,7 @@ impl RemoteRequestFailure {
         }
         match error.downcast_ref::<ExecutionError>() {
             Some(ExecutionError::PoolClosed { .. }) => return Self::ExecutionPoolClosed { class },
-            Some(ExecutionError::JobPanicked { .. }) | None => {}
+            None => {}
         }
         Self::InvalidPayload(format!("{error:#}"))
     }
@@ -351,6 +351,14 @@ pub enum RequestSubquota {
     Acknowledgements,
     /// A branch-table page needed to answer a placement that holds a command stream.
     BranchTable,
+    /// What a partition's owner tells its followers while placements and activity reports that
+    /// wait for it hold command streams.
+    BranchPublication,
+    /// What a partition's owner asks another partition's owner about a moved key while placements
+    /// that wait for that key hold command streams.
+    BranchClaim,
+    /// What a processor's or a materialized relay's unit asks another unit about a moved key.
+    StateClaim,
 }
 
 impl RequestSubquota {
@@ -368,6 +376,9 @@ impl RequestSubquota {
             Self::Cancellation => 8,
             Self::Acknowledgements => 9,
             Self::BranchTable => 10,
+            Self::BranchPublication => 11,
+            Self::BranchClaim => 12,
+            Self::StateClaim => 13,
         }
     }
 }
@@ -1181,7 +1192,10 @@ fn subquota_belongs_to_class(subquota: RequestSubquota, class: PoolClass) -> boo
         RequestSubquota::Shared => true,
         RequestSubquota::Append => class == PoolClass::Replication,
         RequestSubquota::Resource | RequestSubquota::Snapshot => class == PoolClass::Bulk,
-        RequestSubquota::BranchTable => class == PoolClass::Commands,
+        RequestSubquota::BranchTable
+        | RequestSubquota::BranchPublication
+        | RequestSubquota::BranchClaim
+        | RequestSubquota::StateClaim => class == PoolClass::Commands,
         RequestSubquota::Discovery
         | RequestSubquota::Liveness
         | RequestSubquota::Progress

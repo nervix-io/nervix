@@ -144,12 +144,12 @@ fn shuttle_a_save_waits_for_every_transport_confirmation_to_end() {
             let saving = runtime.clone();
             let saved = domain.clone();
             let save = nervix_primitives::task::spawn(async move {
-                saving.finish_transport_confirmations(&saved).await;
+                saving.finish_acknowledgements_on_their_way(&saved).await;
                 let confirming = saving
                     .inner
                     .in_flight_by_domain
                     .get(&saved)
-                    .map(|tracker| tracker.value().confirming())
+                    .map(|tracker| tracker.value().confirmations().confirming)
                     .assured("the domain's tracker stays registered on its node");
                 assert_eq!(
                     confirming, 0,

@@ -21,10 +21,11 @@ which are what its builds link. Selection depends only on features, never on `cf
 two modes fails to compile with a diagnostic that names both, including when two different
 dependencies each enable one.
 
-A closed channel returns its unaccepted value as an ordinary ownership refusal. The modeled
-watch adapter declares that classification on its `SendError` type, matching the selected native
-channel contract. Permit and queue refusals likewise carry admission or absence outcomes;
-infrastructure and decoding failures retain their contextual reports.
+A closed channel returns its unaccepted value as an ordinary ownership refusal. The modeled watch
+adapter declares that classification on its `SendError` type, and the modeled broadcast adapter on
+its operations, which return Tokio's own errors, matching the selected native channel contract.
+Permit and queue refusals likewise carry admission or absence outcomes; infrastructure and decoding
+failures retain their contextual reports.
 
 The primitive crate depends on the standard library and the backend libraries it selects. It
 names no Nervix vocabulary, graph, policy or scenario. `nervix-model-harness` owns the exploration
@@ -33,8 +34,13 @@ remains the composition root; enabling a mode changes how its dependencies execu
 a decision or a protocol into the primitive layer.
 
 Ordinary execution re-exports the governed library items directly, with no boundary wrapper,
-allocation, dispatch or scheduling point. Explicit mechanisms such as detached-thread creation
-perform their named operation through ordinary primitives. The atomic and shared-ownership
+allocation, dispatch or scheduling point. The task join is the one exception: `task::JoinHandle`,
+`JoinSet` and `AbortOnDropHandle` wrap the runtime's own handle in every build, so that a join
+never hands back a panic. Each is a newtype over the runtime's handle that adds one branch when a
+join completes, where it turns the runtime's cancellation into `Cancelled` and re-raises a caught
+panic in the awaiting task, and no allocation, lock, refcount or scheduling point ([Panics End The
+Process](./errors-and-diagnostics.md#panics-end-the-process)). Explicit mechanisms such as
+detached-thread creation perform their named operation through ordinary primitives. The atomic and shared-ownership
 families are portable and build for the
 browser console. Everything else is the explicit `native` capability, and asking for a capability or
 a mode the target cannot provide is a compile error rather than another implementation: a mode or
@@ -48,8 +54,8 @@ native targets and none of them is compiled there.
 | --- | --- | --- | --- | --- |
 | Atomic values, `Ordering`, `fence` | `sync::atomic` | The standard library's | Modeled: every operation is a scheduling point, and every ordering behaves as `SeqCst` | Modeled: explored under the C11 orderings Loom supports |
 | Shared ownership: Nervix-owned references, one-word reference alternatives, and the standard strong and weak references a weak reference or an external API such as Arrow or a Tokio semaphore requires | `sync::Arc`, `sync::ArcUnion`, `sync::ArcUnionBorrow`, `sync::StdArc`, `sync::StdWeak` | `triomphe`'s shared ownership types, and the standard library's `Arc` and `Weak` | Real, with no scheduling point: no reference count is modeled | Real, outside every model |
-| Async locks, semaphores and one-time cells; the `mpsc`, `oneshot` and `broadcast` channels | `sync` | Tokio's | Modeled: Shuttle's Tokio | Real: Tokio's, outside every model |
-| `Notify` and the `watch` channel | `sync` | Tokio's | Modeled: the boundary's own, with Tokio's semantics and a scheduling point before every registration, notification and deciding read | Real: Tokio's, outside every model |
+| Async locks, semaphores and one-time cells; the `mpsc` and `oneshot` channels | `sync` | Tokio's | Modeled: Shuttle's Tokio | Real: Tokio's, outside every model |
+| `Notify` and the `watch` and `broadcast` channels | `sync` | Tokio's | Modeled: the boundary's own, with Tokio's semantics and a scheduling point before every registration, notification and deciding read; `broadcast` offers the operations Nervix uses, and any other fails to compile | Real: Tokio's, outside every model |
 | The waker registration of one waiting task | `sync::AtomicWaker` | The `futures` crate's | Opaque, with a scheduling point before and after each registration, wake and take | Real: the `futures` crate's, outside every model |
 | Cancellation tokens and their guards | `sync` | Tokio Util's | Modeled: Shuttle's token, wrapped for Tokio Util's clone identity and owned operations | Real: Tokio Util's, outside every model |
 | Blocking locks and their condition variable | `sync::blocking` | `parking_lot`'s; under Deloxide, the boundary's tracked adapters over Deloxide's locks, described in [Diagnostic deadlock detection](./data-plane-concurrency.md#diagnostic-deadlock-detection) | Modeled: Shuttle's `parking_lot` locks, and the boundary's condition variable over them | Real: `parking_lot`'s, outside every model |
@@ -702,7 +708,8 @@ held for the job meanwhile. Every inferencer moves its branch's native session i
 runs its model behind the data-path semaphore this way; dropping the wait leaves the session
 installed and returns the charge. Shuttle checks a withdrawal racing the permit that frees to take
 the job: either the job runs, taking its state with it, or its state is the owner's again. Only a
-job that panicked, or one a stopping runtime abandoned, takes its state with it.
+job a stopping runtime abandoned takes its state with it, and a job's panic ends the process
+([Panics End The Process](./errors-and-diagnostics.md#panics-end-the-process)).
 
 The storage submission adapter and each job's invocation carry explicit dispatch contracts for
 the caller-owned synchronous callback. Its effects remain the caller's responsibility; the
@@ -712,9 +719,8 @@ callback.
 A caller withdrawing while its job still waits for the consensus lane removes that exact entry and
 immediately returns its memory charge. Once the worker takes the job, the job owns its charge until
 its callback exits and observes the caller's cancellation between bounded units. A detached storage
-submission returns only after the worker has taken its job. Each callback catches its own panic,
-returns `JobPanicked` to its caller, records its completed service and leaves successors runnable.
-The worker publishes its next selection or its idle transition before delivering the completed
+submission returns only after the worker has taken its job. A callback's panic ends the process
+before its caller hears of it, so no caller receives a panic as a job failure. The worker publishes its next selection or its idle transition before delivering the completed
 result. The lane's admission, completion, wait-time and work-time counters retain their meanings;
 work time measures callbacks, excluding dispatch and the wait for the worker. The lane also reports
 how many jobs wait for its worker: a job the free worker takes at once never counts, one that finds

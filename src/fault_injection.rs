@@ -83,8 +83,10 @@ mod handoff_gate_link;
 mod health_links;
 mod health_rounds;
 mod https_listener_confirmation;
+mod iceberg_staging_removal;
 mod ingestor_fault;
 pub(crate) use ingestor_fault::IngestorResumeFault;
+mod ingestor_intake_pause;
 mod ingestor_quiesce_hold;
 pub(crate) use ingestor_quiesce_hold::IngestorHoldTurn;
 mod interest_visibility;
@@ -119,6 +121,8 @@ mod relay_partition_fanout;
 mod relay_slicing;
 pub use relay_slicing::RelayCapabilityRefusal;
 mod relocation_commit;
+mod remote_acknowledgement_hold;
+pub use remote_acknowledgement_hold::RemoteAcknowledgementStep;
 mod request_progress;
 mod resource_discovery;
 mod resource_publication;
@@ -187,6 +191,7 @@ use payload_decoding_hold::PayloadDecodingHold;
 use processor_forward::{ProcessorForwardFaultKey, ProcessorForwardFaultState};
 use relay_memory::RelayMemoryFill;
 use relocation_commit::RelocationCommitRefusal;
+use remote_acknowledgement_hold::{RemoteAcknowledgementHold, RemoteAcknowledgementHop};
 use resource_publication::ResourcePublicationRefusal;
 use resource_upload_reply::ResourceUploadReplyLoss;
 use resource_upload_start::ResourceUploadStartRefusal;
@@ -282,6 +287,8 @@ struct FaultInjectionState {
     fake_emitter_topics: DashMap<EmitterName, nervix_connector_fake::ProvisionedTopic, RandomState>,
     /// Construction counts only for emitters explicitly observed by a scenario.
     observed_emitter_opens: DashMap<EmitterName, usize, RandomState>,
+    /// The holds on Iceberg emitters' removal of an applied commit's staging files.
+    iceberg_staging_removals: iceberg_staging_removal::IcebergStagingRemovalHolds,
     /// The failures a scenario holds at the ingestor's intake or resume boundary.
     failed_ingestors: DashMap<String, ingestor_fault::IngestorFault, RandomState>,
     unavailable_emitter_clients: DashMap<String, (), RandomState>,
@@ -456,6 +463,10 @@ struct FaultInjectionState {
     /// assuming it.
     lost_remote_acknowledgements:
         DashMap<RemoteAcknowledgementLink, watch::Sender<RemoteAcknowledgementLoss>, RandomState>,
+    /// The record acknowledgements a scenario holds at a step of their way back until it releases
+    /// them. Runtime and harness waiters clone a hold so it remains alive after its map guard drops.
+    remote_acknowledgement_holds:
+        DashMap<RemoteAcknowledgementHop, Arc<RemoteAcknowledgementHold>, RandomState>,
     /// Gaps a scenario opens in the live view one node's acknowledgement watchers read. Each keeps
     /// whether a watcher read it, so a scenario waits for the read instead of assuming it.
     live_view_gaps: DashMap<LiveViewGap, watch::Sender<LiveViewGapState>, RandomState>,
@@ -497,6 +508,9 @@ struct FaultInjectionState {
         DashMap<(DomainName, EmitterName), Arc<TestPause>, RandomState>,
     /// A source pauses once inside dispatch so a test can engage quiesce while its loop awaits.
     ingestor_dispatch_pauses: DashMap<DomainNodeRef, Arc<TestPause>, RandomState>,
+    /// A source pauses once between what its loop read and its intake, so a test can begin an
+    /// operation that holds the intake while only the loop knows of what it read.
+    ingestor_intake_pauses: DashMap<DomainNodeRef, Arc<TestPause>, RandomState>,
     /// Ingestors a scenario holds in an entity hold, and whether their hosts engaged it.
     ingestor_holds: DashMap<DomainNodeRef, ingestor_quiesce_hold::IngestorHoldState, RandomState>,
     /// The next payload decoding through a codec holds once before the value of the given
@@ -704,6 +718,7 @@ impl Default for FaultInjection {
                 processor_forward_faults: DashMap::default(),
                 fake_emitter_topics: DashMap::default(),
                 observed_emitter_opens: DashMap::default(),
+                iceberg_staging_removals: Default::default(),
                 failed_ingestors: DashMap::default(),
                 unavailable_emitter_clients: DashMap::default(),
                 stalled_emitter_connectors: DashMap::default(),
@@ -772,6 +787,7 @@ impl Default for FaultInjection {
                 relay_before_grant_pauses: DashMap::default(),
                 interrupted_relay_bodies: DashMap::default(),
                 lost_remote_acknowledgements: DashMap::default(),
+                remote_acknowledgement_holds: DashMap::default(),
                 live_view_gaps: DashMap::default(),
                 published_live_targets,
                 withheld_gossip_peers: DashMap::default(),
@@ -785,6 +801,7 @@ impl Default for FaultInjection {
                 stop_delays: DashMap::default(),
                 emitter_swap_after_detach_pauses: DashMap::default(),
                 ingestor_dispatch_pauses: DashMap::default(),
+                ingestor_intake_pauses: DashMap::default(),
                 ingestor_holds: DashMap::default(),
                 payload_decoding_holds: DashMap::default(),
                 ownership_handoff_preparation_pauses: DashMap::default(),

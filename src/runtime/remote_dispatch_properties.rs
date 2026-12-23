@@ -153,14 +153,18 @@ impl RoutedCase {
         }
     }
 
-    /// The payload the sending runtime routes this batch to its consumer in.
+    /// The payload the sending runtime routes this batch to its consumer in, with its body charged
+    /// as the receiver that granted it holds it.
     async fn payload(&self, runtime: &Runtime) -> RelayPayload {
-        let batch_ipc = self
+        let encoded = self
             .batch
             .batch
             .encode_arrow_ipc(runtime.executor())
             .await
             .assured("a bounded batch encodes");
+        let batch_ipc =
+            crate::runtime_schema::granted_relay_body(runtime.executor(), encoded.to_vec());
+        drop(encoded);
         routed_payload(RoutedDelivery {
             ack_timing: nervix_models::RemoteAckTiming::default(),
             decoded_bytes: crate::runtime_schema::batch_payload_bytes(self.batch.batch.batch()),

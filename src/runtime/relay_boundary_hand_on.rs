@@ -23,8 +23,6 @@
     )
 )]
 
-use nervix_primitives::task::JoinError;
-
 use super::*;
 
 /// What handing a batch on to this node's audiences left to do.
@@ -92,17 +90,6 @@ impl RelayOwnerDelivery {
              consumer for a rejected copy",
         );
         drop(completion);
-    }
-
-    /// Takes the end of one delivery: a delivery that panicked panics its owner, as it did when
-    /// the owner ran it itself.
-    pub(super) fn finished(delivered: Result<(), JoinError>) {
-        let Err(error) = delivered else {
-            return;
-        };
-        if error.is_panic() {
-            std::panic::resume_unwind(error.into_panic());
-        }
     }
 }
 

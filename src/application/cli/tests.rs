@@ -62,7 +62,6 @@ const SETTING_NAMES: &[&str] = &[
     "connector-reconnect-initial-delay",
     "connector-reconnect-max-delay",
     "runtime-branch-expiration-scan",
-    "runtime-replication-poll",
     "runtime-relay-memory-recheck",
     "runtime-state-publication-interval",
     "runtime-stop-report-after",

@@ -64,10 +64,19 @@ finish. Raft can keep its core responsive while storage works, but it cannot cou
 durable before that signal. A vote, truncation, purge, or later append queued behind it observes the
 same worker order.
 
-A storage failure marks that node's consensus store failed. Later writes return
+A genuine failure of the consensus database stops the node at once: an open or recovery, a read or
+an iteration, a commit, which writes and synchronizes together, the synchronization the node makes
+before it closes the database, and the storage engine's own background work. The owner reports the
+failure where the storage engine returns it, and the process exits with status `1` before it
+acknowledges anything more; see [Local Database Failures](./shutdown.md#local-database-failures).
+The store also marks itself failed, so a node without a process watchdog, such as one a test runs
+in its own process, refuses later writes with
 `consensus storage stopped after a failed write; restart the node to recover`. The error can arrive
 after the device completed the write, so a failed or disconnected request is an uncertain outcome,
-not proof that the command was absent. Recovery reads the durable state to decide.
+not proof that the command was absent, and the node never retries the write or reads it back to
+find out. Recovery reads the durable state to decide, and the other members see the node leave
+through their ordinary liveness, electing another leader if it led. The decision stays local: no
+decision of the replicated state machine depends on it.
 
 Consensus startup, proposal, and membership operations carry contextual error reports locally.
 Database open failures retain their I/O cause; Raft configuration, startup, and handler
@@ -713,9 +722,9 @@ expression-only SQS FIFO groups. A deduplicator Model carries its named key sche
 construction, an inferencer Model its state schema, `INITIALIZE` and `SAVE` records and the
 `INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` and a
 `JSON_VALUE` or `TRY_JSON_VALUE` read the result type it wrote, if any. The dedicated database
-owns exactly four current keyspaces: `raft_23f7911e7cfc5e69_logs`,
-`raft_23f7911e7cfc5e69_meta`, `raft_23f7911e7cfc5e69_state` and
-`raft_23f7911e7cfc5e69_snapshots`, named by the stored-shape marker `23f7911e7cfc5e69` ([Keyspace
+owns exactly four current keyspaces: `raft_523bf76f0004386d_logs`,
+`raft_523bf76f0004386d_meta`, `raft_523bf76f0004386d_state` and
+`raft_523bf76f0004386d_snapshots`, named by the stored-shape marker `523bf76f0004386d` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -761,7 +770,7 @@ the record of each of its units](#domain-schedule-records). Record-family tag `M
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
 that generation clears. Its state metadata
-requires the current `ClusterState` encoding, 110. It retains the ordered `ON RESPONSE` arms of HTTP
+requires the current `ClusterState` encoding, 111. It retains the ordered `ON RESPONSE` arms of HTTP
 poll ingestors and emitters, each with its `WHERE JAQ` condition and `CODE JAQ` program, the
 `RESPONSE FORMAT` and `MAX RESPONSE SIZE` they read a body in, and the required `ANY` action. Stored
 expressions carry the conversion function

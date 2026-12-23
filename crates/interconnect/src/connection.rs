@@ -51,7 +51,7 @@ use nervix_primitives::{
     sync::{
         Arc, CancellationToken, Notify, OnceCell, OwnedSemaphorePermit, Semaphore, StdArc, StdWeak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        mpsc, watch,
+        watch,
     },
     task::TaskTracker,
     time::{Instant, sleep, sleep_until, timeout},
@@ -70,7 +70,8 @@ use super::{
     BootstrapExpectation, ControlEnvelope, CoordinationIdentityAllocationError, Envelope,
     JoinProgress, JoinTerms, PeerTarget, PoolClass, ReceivedEnvelope, RelayAdmissionDecision,
     RelayAdmissionStatus, RelayChannelRetention, RelayDelivery, RelayGrantRefusal, RelayPayload,
-    RequestSubquota, TlsConfigBundle, TransportError, TransportIdentity, TransportOptions, wire,
+    RemoteAckWatchCharge, RequestSubquota, TlsConfigBundle, TransportError, TransportIdentity,
+    TransportOptions, wire,
 };
 use crate::{
     identity::CertificateIdentity,
@@ -96,12 +97,14 @@ mod dial;
 mod duplex;
 mod inbound_control;
 mod inbound_slots;
+mod incoming;
 mod join;
 mod links;
 mod published_tls;
 mod receive_window;
 mod relay;
 mod relay_admission_choice;
+mod relay_delivery_charge;
 mod relay_owner;
 mod relay_watermarks;
 use relay_admission_choice::{AdmissionChoice, ChosenAdmission};
@@ -122,6 +125,7 @@ pub use duplex::{
     ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver, DuplexResponses, DuplexSendProgress,
     DuplexSender, EncodedMessage,
 };
+pub use incoming::{IncomingEnvelopes, IncomingQueue};
 #[cfg(feature = "testing")]
 pub(crate) use links::ACKNOWLEDGEMENT_LINK_BREAK;
 pub use links::MemberLink;
@@ -235,15 +239,29 @@ const RESPONSE_LIMIT: u64 = 1024 * 1024;
     )
 )]
 const BODY_CHUNK_BYTES: usize = 16 * 1024;
+/// How many times over a peer may cancel every stream it has open before this node accepts any.
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
         fixed,
-        reason = "the current HTTP/2 peer contract permits at most 128 pending/local reset \
-                  streams to bound rapid-reset work"
+        reason = "the interconnect chapter's Declared Transport Policy lets a peer cancel \
+                  everything it has open twice over, which bounds rapid-reset work"
     )
 )]
-const RESET_LIMIT: usize = 128;
+const RESET_ROUNDS: usize = 2;
+/// The streams a peer may cancel before this node accepts them, and those this node may reset over
+/// its peer's errors, before the connection ends. h2 reads every frame that has arrived before it
+/// hands out a stream, so a live peer that cancels all its requests at once can reach as many
+/// cancelled streams as its connection carries.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "a peer that cancels everything it has open keeps its connection, as the \
+                  interconnect chapter's Declared Transport Policy states"
+    )
+)]
+const RESET_LIMIT: usize = RESET_ROUNDS * PoolClass::MOST_STREAM_SLOTS_PER_CONNECTION;
 #[derive(Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 struct ConnectionSlotKey {
     node_id: ClusterNodeName,
@@ -596,6 +614,8 @@ struct BoundInboundConnection {
 struct RelayGrant {
     expires_at: Instant,
     reservation: Reservation,
+    /// The charge of the acknowledgement watches of the rows the delivery registers, if any does.
+    ack_watches: Option<RemoteAckWatchCharge>,
     admission: StdArc<RelayAdmissionRecord>,
     _expiry: CancelOnDrop,
 }
@@ -797,7 +817,9 @@ impl Drop for RelayBodyCompletionGuard {
     }
 }
 
-#[derive(Clone)]
+/// What the transport hands the application beside the body of a granted relay delivery: the
+/// delivery's admission, which the application decides once, and what its grant charged for the
+/// acknowledgement watches of the rows it registers.
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -810,6 +832,7 @@ impl Drop for RelayBodyCompletionGuard {
 )]
 pub struct RelayAdmission {
     record: StdArc<RelayAdmissionRecord>,
+    ack_watches: Option<RemoteAckWatchCharge>,
 }
 
 #[cfg_attr(
@@ -895,6 +918,14 @@ impl RelayAdmission {
                 unreachable!("admission selected or observed an irreversible verdict")
             }
         }
+    }
+
+    /// Take the charge of the acknowledgement watches of the rows this delivery registers, which
+    /// its grant took together with everything else the delivery needs. `None` for a delivery that
+    /// registers no row, and once it was taken. A charge the application never takes returns to its
+    /// class with this admission.
+    pub fn take_ack_watches(&mut self) -> Option<RemoteAckWatchCharge> {
+        self.ack_watches.take()
     }
 }
 
@@ -1125,7 +1156,7 @@ pub(crate) struct TransportStateInner {
     next_connection: AtomicUsize,
     connection_changed: Notify,
     handshake_permits: StdArc<Semaphore>,
-    incoming_tx: mpsc::Sender<ReceivedEnvelope>,
+    incoming: IncomingQueue,
     requests: super::RequestState,
     /// Immutable routing only. Connections and attempts retain their peer owner before recurring
     /// protocol work, and only peer installation and withdrawal replace this publication.
@@ -1170,7 +1201,7 @@ impl TransportState {
         options: TransportOptions,
         executor: Executor,
         resolver: PeerResolver,
-    ) -> Result<(Self, mpsc::Receiver<ReceivedEnvelope>), Report<TransportError>> {
+    ) -> Result<(Self, IncomingEnvelopes), Report<TransportError>> {
         let TransportIdentity {
             cluster_id,
             node_id,
@@ -1201,7 +1232,8 @@ impl TransportState {
             .await
             .map_err(TransportError::from)?;
         let local_addr = listener.local_addr().map_err(TransportError::from)?;
-        let (incoming_tx, incoming_rx) = mpsc::channel(options.incoming_queue_capacity);
+        let (incoming, incoming_envelopes) =
+            IncomingQueue::with_capacity(options.incoming_queue_capacity);
         let process_epoch = options.entropy.next_u64();
         let observations = Arc::new(TransportObservations::default());
         let state = Self {
@@ -1248,7 +1280,7 @@ impl TransportState {
                 observations: Arc::clone(&observations),
                 liveness: watch::channel(crate::InterconnectLiveness::default()).0,
                 options,
-                incoming_tx,
+                incoming,
             }),
         };
         let accept_state = state.clone();
@@ -1263,7 +1295,7 @@ impl TransportState {
         state.tasks.spawn(async move {
             retirement_state.retire_idle_relay_channels().await;
         });
-        Ok((state, incoming_rx))
+        Ok((state, incoming_envelopes))
     }
 
     pub(crate) fn local_addr(&self) -> SocketAddr {
@@ -2164,10 +2196,13 @@ impl TransportState {
         let received = ReceivedEnvelope::new(peer_addr, peer_node_id, envelope, decoded);
         nervix_primitives::select! {
             _ = self.admission_closed.cancelled() => Err(Report::new(TransportError::ShuttingDown)),
-            result = self.incoming_tx.send(received) => {
-                result.map_err(|_| Report::new(TransportError::ShuttingDown))
-            }
+            queued = self.incoming.send(received) => queued,
         }
+    }
+
+    /// Waits until the application applied everything peers were told had arrived before this call.
+    pub(crate) async fn wait_until_incoming_applied(&self) {
+        self.incoming.wait_until_applied().await;
     }
 
     async fn accept_loop(self, listener: TcpListener) {

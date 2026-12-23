@@ -80,6 +80,32 @@ impl Value {
         .into()
     }
 
+    /// The session a call on this value is made on, when it is a session or something opened on
+    /// one.
+    fn boundary(&self) -> Option<host::SessionBoundary> {
+        match self {
+            Self::Session(session) => Some(session.boundary()),
+            Self::Producer(producer) => Some(producer.boundary()),
+            Self::Consumer(consumer) => Some(consumer.boundary()),
+            Self::Delivery(delivery) => Some(delivery.boundary()),
+            _ => None,
+        }
+    }
+
+    /// The session a native call on `handle` is made on. A closed handle belongs to none; the call
+    /// itself reports it.
+    ///
+    /// # Safety
+    /// The caller holds this allocation's Java State monitor or its independent native lease, and
+    /// takes no mutable borrow of it until this returns.
+    pub(crate) unsafe fn boundary_of(handle: jlong) -> Option<host::SessionBoundary> {
+        // SAFETY: the caller keeps the allocation alive, and the borrow ends before this returns.
+        match unsafe { Self::borrow(handle) } {
+            Ok(value) => value.boundary(),
+            Err(_closed) => None,
+        }
+    }
+
     pub(crate) fn session(&self) -> Result<&host::Session, Error> {
         match self {
             Self::Session(value) => Ok(value),

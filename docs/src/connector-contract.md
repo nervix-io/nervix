@@ -2590,7 +2590,7 @@ row outcomes and an exact generation identity. Admission refusal or cancellation
 returns the share negatively; admitted records remain pending through keepalives and required
 waits until their terminal outcome, or until the receiving node leaves the cluster or the run of it
 that admitted them ends. A delivery that finds no relay memory for
-it, on the receiving node for its grant or its acknowledgement watches, or on the sending node for
+it, on the receiving node for its grant, or on the sending node for
 its acknowledgement records, is held back rather than refused, within one five-minute bound;
 [Ingestor loops while a delivery is held](#ingestor-loops-while-a-delivery-is-held) describes what that
 means for the ingestor. Relay construction retains the domain's
@@ -2613,7 +2613,10 @@ Retirement is final, so late polling or teardown cannot mark a replacement ready
 Readiness, transient status, ACK roots and quiesce controls are registered under `DomainNodeUnitRef`.
 Every host retains one scalar readiness handle and one intake buffer. Whole-entity operations
 select every current unit; ownership handoffs select only the units they transfer. Retiring a
-handle or buffer cannot modify a successor's lifetime.
+handle or buffer cannot modify a successor's lifetime. A quiesce control belongs to the connector and
+entity it was made for, since the metadata a retained payload keeps is that entity's. An ingestor
+created as another entity under a dropped one's name therefore gets a control of its own, and what
+the former control still retained is dropped and counted.
 
 The host runs three ingestor loop families, with an external transport listener using the broker
 loop:
@@ -2648,13 +2651,14 @@ occupies a slot of its existing response window while it waits. A client departu
 the buffer delivers its oldest request first and keeps later live intake behind it.
 
 At the start of a graceful stop, the host closes intake on the stopping node before the control
-plane moves scheduled ingestors or emitters. The shutdown quiesce suspends broker polling and listener
-admission regardless of the ingestor's declared `ON QUIESCE` mode; already admitted payloads and
-ACK roots continue through the graph. The connector does not choose the move or finish its own
-acknowledgements early. A batch's work stays outstanding until its ingestor has confirmed the
-batch's positions on the transport, so both the move and the in-place drain wait for that
-confirmation; see [Confirmed acknowledgements](#confirmed-acknowledgements). An ingestor started on
-the destination node after handoff uses that node's open intake.
+plane moves scheduled ingestors or emitters. The shutdown quiesce suspends broker polling and
+listener admission regardless of the ingestor's declared `ON QUIESCE` mode; what a [read already
+underway](#interrupted-reads) returns, already admitted payloads and ACK roots continue through the
+graph. The connector does not choose the move or finish its own acknowledgements early. A batch's
+work stays outstanding until its ingestor has confirmed the batch's positions on the transport, so
+both the move and the in-place drain wait for that confirmation; see [Confirmed
+acknowledgements](#confirmed-acknowledgements). An ingestor started on the destination node after
+handoff uses that node's open intake.
 
 Every other payload an ingestor hands over waits for a permit too, whatever its delivery mode: a
 live batch read in `MODE NO ACK`, a paced poll, and an acknowledged batch, which is never rejected
@@ -2692,6 +2696,11 @@ to the control as input that arrived under that decision: `BUFFER` retains it, `
 counts it, and a suspension lets it dispatch, so it waits on. An ingestor whose input bypasses the
 control waits on whatever the decision. A wait ends in a refusal only once the node's executor
 admits no more work, which the host treats as the ingestor's stop.
+
+A payload the pause buffer kept races them only until its first messages are decoded, and the
+buffer has it back when it loses. Then it leaves the buffer and nothing else holds it, so neither the
+stop nor a new decision ends it: the stop waits until the host has delivered all of it, in however
+many pieces the codec decodes it.
 
 An enforced stop of the domain ends more than that wait, because the operator no longer lets the
 work finish. Right after the stop signal the host ends whatever its loop has under way for a
@@ -2790,7 +2799,8 @@ starts with the hold, so the hold's own end neither advances nor resets the loop
 
 A paced ingestor's polls keep their `EVERY` beats: a failed poll is followed by the next beat, or by
 the instant of a [back-off hint](#back-off-hints). A misconfigured poll follows the same growing
-wait from `BACKOFF` to `MAX`, and the beats missed meanwhile coalesce.
+wait from `BACKOFF` to `MAX`, and the beats missed meanwhile coalesce. So do the beats that fall due
+while a pause suspends the ingestor: it polls for the newest of them once the pause ends.
 `IngestorResume::Waiting` is no failure, and no timer ends it. The connector waits for something
 only its host can tell it, such as the partitions the cluster commits for a unit, so it answers
 with the `HostAnnouncement` it registered with its host before it read what it waits for. The host
@@ -2809,12 +2819,12 @@ ZeroMQ entities state how often the driver retries a refused connection.
 
 ### Ingestor loops while a delivery is held
 
-A remote delivery waits, instead of failing, while relay memory has no room for it. The receiving
-node holds an unadmitted delivery back while its relay memory has no room for the delivery's
-acknowledgement watches; the sending node holds a delivery back while the receiver refuses its
-grant for capacity; and the sending node waits for room in its own relay memory to store the
-delivery's acknowledgement records. The host's dispatch waits through each of these within the
-delivery's five-minute bound, as [Held Deliveries](./interconnect.md#held-deliveries) describes.
+A remote delivery waits, instead of failing, while relay memory has no room for it. The sending node
+holds a delivery back while the receiver refuses its grant for capacity, and it waits for room in
+its own relay memory to store the delivery's acknowledgement records. A delivery the receiver has
+granted holds all the relay memory it needs there. The host's dispatch waits through each of these
+within the delivery's five-minute bound, as [Held Deliveries](./interconnect.md#held-deliveries)
+describes.
 
 A held delivery is relay backpressure like any other. An ingestor in `MODE NO ACK` stops reading while
 its delivery is held, and its output is delivered once the room returns rather than lost; only a
@@ -2904,10 +2914,14 @@ payload that does not fit yet. Admission happens inside `intake_unacknowledged` 
 `intake_acknowledged`, so an acknowledged batch's `ACK TIMEOUT` starts only once its last payload
 was admitted. A payload no allowance can ever admit, or whose measure fails, is consumed as a
 `rate_limit` rejection, like a decode rejection. A quiesce that meets an intake hold flushes the
-open ingest group at once and leaves the payload held. A stop that meets an intake hold ends the intake
-with `IngestorIntakeError::Stopped`: nothing the host had not yet taken in was dispatched, and the
-loop leaves the batch's positions unconfirmed, records them as an unconfirmed stop and ends, so the
-transport presents them again by its own redelivery contract.
+open ingest group at once and leaves the payload held. No drain waits for the allowance: the read
+that returned the payload does not count as [underway](#interrupted-reads) while the hold lasts. A
+stop that meets an intake hold ends the intake with `IngestorIntakeError::Stopped`: nothing the host
+had not yet taken in was dispatched, and the loop leaves the batch's positions unconfirmed, records
+them as an unconfirmed stop and ends, so the transport presents them again by its own redelivery
+contract. RabbitMQ counts a payload of `MODE NO ACK` as delivered and presents it to nobody again,
+so a stop loses it. [Deliver a record that a rate limit holds back when a STOP, a move or an
+alteration begins](https://app.clickup.com/t/1k5v1m796xp) records that loss.
 
 ### Interrupted reads
 
@@ -2935,8 +2949,12 @@ takes in the messages it returned.
 
 A taken-in batch follows the same intake as any other: under a quiesce that passes intake through
 the quiesce control, the control decides on each of its messages, and under a shutdown or an
-ownership handoff a payload already received still dispatches. Each ingestor meets the cancellation
-in one of these ways:
+ownership handoff a payload already received still dispatches. Whatever suspends the ingestor waits
+for the interrupted read and for the intake of what it returned before it takes the [ingestor for
+stopped](./data-plane-concurrency.md#when-an-ingestor-has-stopped-admitting). A read that answers
+its cancellation late therefore holds up every stop, move and suspending pause of its ingestor by as
+much. The host drops the poll of a paced ingestor instead of waiting for it. Each ingestor meets the
+cancellation in one of these ways:
 
 | Entities | A cancelled read |
 | --- | --- |
@@ -3410,8 +3428,10 @@ transient status stays as it was, and the batch's work stays outstanding: the la
 acknowledgement roots to resolve keeps counting against its domain and ingestor until the ingestor
 loop drops the batch acknowledgement after `acknowledge` or `reject` returns. A drain or an
 ownership handoff that waits for admitted acknowledgement roots therefore also waits for the
-ingestor's confirmation, and a node's graceful stop completes outstanding acknowledgements before
-the ingestor closes, during its save, which has no limit of its own. A root that waits only on what
+ingestor's confirmation. A domain's graceful `STOP` and a node's save, neither of which has a limit
+of its own, wait for it as well before the ingestor closes: they count a batch the graph
+acknowledged, on whichever node it was delivered, as an [acknowledgement on its
+way](./data-plane-concurrency.md#acknowledgements-on-their-way). A root that waits only on what
 a drain does not wait for, such as a `REQUIRED WAIT` dependency or a window that retains its row,
 still does not hold the drain, and neither do the resolved roots of the batch it belongs to, because
 the batch cannot be acknowledged until it resolves.
@@ -5100,10 +5120,14 @@ scheduled, so a capped hint reads shorter there.
   twice. A failed commit keeps its staged rows, their acknowledgements, its catalog client and the
   data files it finished writing, so the host's retry on the emitter's backoff writes only the
   groups it had not. A commit that publishes reports the rows and staged bytes it published and
-  their latest domain time, with what an earlier attempt published before it failed, and removes
-  each staging file once no staged batch holds it. That removal goes through Tokio's file system,
-  on the runtime's blocking pool outside the executor, and the staging directory, with any staging
-  file still in it, is removed by whichever thread drops the emitter.
+  their latest domain time, with what an earlier attempt published before it failed or before the
+  host ended it, and removes each staging file once no staged batch holds it. Before it waits for
+  the first removal, it acknowledges the rows it published, forgets them as staged and keeps their
+  report, because the host can end the commit at that wait, as a drop or a stop deadline does. A
+  drop that ends it there finds none of those rows staged, so it neither releases nor counts them as
+  undelivered, and after a stop deadline the next commit reports them. That removal goes through
+  Tokio's file system, on the runtime's blocking pool outside the executor, and the staging
+  directory, with any staging file still in it, is removed by whichever thread drops the emitter.
 
   The entity declares `MODE ACK` with its `RETRY POLICY` as its only mode, a single instance,
   because one writer stages the rows and commits each snapshot of the table, an optional `BATCH`
@@ -5721,11 +5745,13 @@ scheduled, so a capped hint reads shorter there.
   endpoint listener. A number keeps its value between a frame and the programs that read and
   write it: a protobuf `double` to its bits.
   A domain's execution compiles each planned protocol once, when it is built, and every endpoint and
-  ingestor of the domain shares it. Declaring or dropping a protocol changes nothing a running
-  domain executes, so the execution may lack the protocol an ingestor's client names by now, or hold
-  what an earlier declaration of that name compiled to. An ingestor's start therefore takes the
-  shared protocol only when it was compiled from exactly the plan the start carries, and compiles
-  that plan otherwise.
+  ingestor of the domain shares it. Declaring a protocol by itself changes nothing a running domain
+  executes. A revision that the execution takes in place keeps each protocol it compiled from the
+  same plan, drops the others, and compiles one that only an endpoint declared since names. That
+  revision is committed, so an endpoint whose protocol a node cannot compile is reported there and
+  not published. The execution may still lack the protocol an ingestor's client names by now. An
+  ingestor's start therefore takes the shared protocol only when it was compiled from exactly the
+  plan the start carries, and compiles that plan otherwise.
   A registered property plans generated declarations in every wire format and requires their
   conversion to the connector's plan to preserve the complete handshake.
   Registered conversion properties exercise complete messages with explicit scalar presence:
@@ -5737,17 +5763,28 @@ scheduled, so a capped hint reads shorter there.
 - **Server endpoint intake.** `HTTP ENDPOINT` and `WEBSOCKETS ENDPOINT` ingestors share one
   server-owned intake; each head names the protocol its endpoint serves, and the registry refuses an
   endpoint of another `TYPE` before activation. The endpoint ingestor binds one prepared intake
-  lifetime to all of its configured routes before reporting readiness. Domain definitions and bound lifetimes share one
-  immutable publication. HTTP resolves it once per request; a WebSocket retains its route and
-  signaling protocol for the connection, including data accepted during signaling. Close or drop
-  ends that exact lifetime before withdrawing it, so a retained route cannot attach to a replacement
-  ingestor. A request already holding an intake may finish. Configured routes without a live intake
-  reject with HTTP 503, and after signaling an established WebSocket closes with 1013 on its next
-  refused payload. A lifetime that ends inside its ingestor's quiesce, as the rebuild of a paused
-  domain ends it, leaves a stand-in that admits only into that quiesce: a request on the route, or
-  one still holding the ended intake, follows `ON QUIESCE`, and the ingestor's next lifetime delivers
-  what the quiesce kept. Once the quiesce has ended, an HTTP request the stand-in takes waits there
-  for that next lifetime, and an established WebSocket closes with 1013 on its next payload.
+  lifetime to its seat on each of its configured routes before reporting readiness. Domain
+  definitions and seats share one immutable publication. An installed revision publishes the
+  definitions of every domain in one step. A hostname that the revision gives to another domain
+  keeps the definitions and seats of its previous owner until the next owner's ingestors are bound,
+  and then changes whole, as [Hostnames That Pass Between
+  Domains](./execution-plans.md#hostnames-that-pass-between-domains) describes. A lifetime bound for
+  the next owner is on no route of the hostname before that, and one of the previous owner is on none
+  after it. HTTP resolves the publication once per request; a WebSocket retains its route, the seats
+  on it and its signaling protocol for the connection, including data accepted during signaling. The
+  lifetimes of one ingestor take its seat in turn, so a connection goes on with the next one. A
+  lifetime that stops leaves a stand-in in its seat until the ingestor's next one starts. The
+  stand-in admits only into the ingestor's quiesce, which outlives both: a request on the route, a
+  connection's next frame, or whatever still holds the ended intake follows `ON QUIESCE`, during a
+  pause and outside one, and the next lifetime delivers what the quiesce kept. The seat ends with the
+  ingestor, when a statement drops it or replaces it with another entity, when its node no longer
+  runs it, or when its domain stops, so a retained route cannot attach to a replacement ingestor. A
+  request already holding an intake may finish. Configured routes without a live intake reject with
+  HTTP 503, and an established WebSocket closes with 1013 on its next payload that no ingestor takes
+  and no acknowledgement reports, during signaling too. Where other ingestors of the endpoint are
+  left, they alone decide what the client is told. An ingestor whose next lifetime replies to frames
+  otherwise, or whose route changed its signaling protocol, takes another seat, and the connections
+  of the first close the same way, as do those that lose their last ingestor in `MODE ACK`.
   Domain teardown removes only that domain's definitions and ends its bound lifetimes, preserving
   other domains publishing the same host and path. The host continues to own quiesce, buffering,
   decoding, routing, flush cadence, and error reporting.
@@ -5761,9 +5798,10 @@ scheduled, so a capped hint reads shorter there.
   `MODE ACK MAX <n> ACK TIMEOUT <duration>` gives each node's intake an explicit 1–65,535-response
   window. Immediate permit admission holds one response through the payload's existing ACK root;
   codec or local route refusal yields HTTP 400, successful graph completion 200, and downstream
-  NACK, timeout, full capacity or intake ending 503 with the declared `RETRY AFTER`. ACK requires
-  reject-only quiesce. Intake stop observes the quiesce owner's publication; exact ingestor ending
-  cancels the lifetime before publishing absence. A resumable quiesce preserves admitted work.
+  NACK, timeout, full capacity or intake ending 503 with the declared `RETRY AFTER`. ACK requires a
+  quiesce that rejects or that buffers and responds after resume. Intake stop observes the quiesce
+  owner's publication; exact ingestor ending cancels the lifetime before vacating its seat. A
+  resumable quiesce preserves admitted work.
   The host projects only the existing client outcome class and cause into the public object;
   diagnostics retain their ordinary error owner. WebSocket ACK requires an explicit signaling
   protocol whose outbound encoder can represent every fixed outcome. Its optional data-emitter reply

@@ -25,13 +25,13 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::Schema as ArrowSchema;
 use nervix_models::{
-    Assignment, AssignmentTarget, AssignmentTargetScope, ClusterNodeIncarnation, ClusterNodeName,
-    CreateParametrizer, CreateSchema, DomainConfig, DomainName, DomainPace, DomainState,
-    DomainStatus, DomainStop, DomainStopCause, DomainStopEnding, ErrorArms, Expression, FieldName,
-    FieldReference, FieldScope, IngestQuiesceMode, IngestorName, ModelKind, ModelName,
-    NodeParametrization, ParametrizerName, ParseAsType, ProcessorOutput, ProcessorOutputs,
-    RelayName, ResolvedParametrization, RouteParametrization, SchemaField, SchemaFingerprint,
-    SchemaName, StopEnding, Timestamp,
+    Assignment, AssignmentTarget, AssignmentTargetScope, ClusterNodeIdentity,
+    ClusterNodeIncarnation, ClusterNodeName, CreateParametrizer, CreateSchema, DomainConfig,
+    DomainName, DomainPace, DomainState, DomainStatus, DomainStop, DomainStopCause,
+    DomainStopEnding, ErrorArms, Expression, FieldName, FieldReference, FieldScope,
+    IngestQuiesceMode, IngestorName, ModelKind, ModelName, NodeParametrization, ParametrizerName,
+    ParseAsType, ProcessorOutput, ProcessorOutputs, RelayName, ResolvedParametrization,
+    RouteParametrization, SchemaField, SchemaFingerprint, SchemaName, StopEnding, Timestamp,
 };
 use nervix_primitives::{
     sync::{Arc, watch},
@@ -513,6 +513,63 @@ pub(super) async fn attach_loopback_cluster_over(
     let incarnation = cluster.local_incarnation();
     runtime.attach_remote_dispatcher(Arc::new(cluster), interconnect);
     incarnation
+}
+
+/// The owner of a partition on another node, which takes every question about its branches and
+/// answers none, as an owner does that is itself held up while its connection stays alive.
+pub(super) struct SilentOwner {
+    pub(super) node: ClusterNodeName,
+    /// The transport of the node beside the owner, which hears of the owner's departure.
+    local: Transport,
+    /// Kept so that the owner's listener stays up for as long as the test runs.
+    _transport: Transport,
+    asked: watch::Receiver<bool>,
+}
+
+impl SilentOwner {
+    /// Attaches `runtime` to a cluster as `node-1`, whose peer `node-2` is a silent owner.
+    pub(super) async fn beside(runtime: &Runtime) -> Self {
+        let authority = crate::application::test_fixtures::TestCertificateAuthority::generate();
+        let local_node = named::<ClusterNodeName>("node-1");
+        let node = named::<ClusterNodeName>("node-2");
+        let transport = authority.interconnect("test", &node).await;
+        let (asking, asked) = watch::channel(false);
+        transport
+            .register_handler::<nervix_interconnect::BranchOwnershipRequest, _, _>(
+                move |_context, _request| {
+                    asking.send_replace(true);
+                    std::future::pending()
+                },
+            )
+            .expect("the owner registers its handler once");
+        let local = authority.interconnect("test", &local_node).await;
+        local.register_outbound_target(node.clone(), transport.local_addr().into());
+        attach_loopback_cluster_over(runtime, &local_node, local.clone()).await;
+        Self {
+            node,
+            local,
+            _transport: transport,
+            asked,
+        }
+    }
+
+    /// Waits until this owner was asked about a branch.
+    pub(super) async fn until_asked(&mut self) {
+        timeout(Duration::from_secs(30), self.asked.wait_for(|asked| *asked))
+            .await
+            .expect("the partition's owner is asked about a branch")
+            .expect("the owner keeps its handler");
+    }
+
+    /// Takes the owner's node out of the membership of the node beside it, as a node that died or
+    /// left is taken out, so that no question to the owner is answered any more.
+    pub(super) fn leave(&self) {
+        self.local
+            .replace_live_nodes(&std::collections::BTreeSet::from([self
+                .local
+                .node_id()
+                .clone()]));
+    }
 }
 
 pub(super) fn test_ingestor_quiesce_control(
@@ -1587,6 +1644,35 @@ pub(super) fn install_test_domain_revision(
     );
 }
 
+/// Schedules the parametrizer `by_tenant` in `domain`, through which a node finds the partition
+/// that decides about a key's branch.
+pub(super) fn schedule_parametrizer(runtime: &Runtime, domain: &DomainName) {
+    let key_schema = nervix_models::Model::Schema(nervix_models::CreateSchema {
+        labels: Default::default(),
+        name: named("tenant_key"),
+        fields: vec![nervix_models::SchemaField {
+            name: named("tenant"),
+            ty: ParseAsType::String,
+            optional: false,
+            sensitive: false,
+        }],
+    });
+    let parametrizer = nervix_models::Model::Parametrizer(nervix_models::CreateParametrizer {
+        labels: Default::default(),
+        name: named("by_tenant"),
+        schema: named("tenant_key"),
+        ttl: "5m".to_string(),
+        partitions: nervix_models::ParametrizerPartitions::ONE,
+        max_branches: nonzero_ext::nonzero!(1024u64),
+    });
+    install_test_domain_execution(
+        runtime,
+        domain,
+        vec![scheduled_model(key_schema), scheduled_model(parametrizer)],
+        DomainRoutingSnapshot::default(),
+    );
+}
+
 /// What a handoff of the single unit of `node` is planned against while `scheduled` is committed.
 pub(super) fn single_unit_base(scheduled: &ScheduledDomain, node: &NodeRef) -> [u8; 32] {
     crate::registry::OwnershipFingerprints::of(scheduled)
@@ -1607,6 +1693,47 @@ pub(super) fn test_execution_revision(
 ) -> Arc<ExecutionRevision> {
     ExecutionRevision::from_scheduled(&ScheduledDomain::new(domain.clone(), nodes, Vec::new()))
         .assured("the test fixture schedules a complete domain revision")
+}
+
+/// Adds `entity` to `revision`, a revision built here and not yet installed, with each of `units`
+/// running on `node`. A partition claim step that asks one of those units then finds its owner.
+pub(super) fn place_test_units(
+    revision: &mut Arc<ExecutionRevision>,
+    entity: &NodeRef,
+    units: impl IntoIterator<Item = Unit>,
+    node: &ClusterNodeName,
+) {
+    let units = units
+        .into_iter()
+        .map(|unit| {
+            let placement = crate::registry::ExecutionUnit {
+                primary_node: Some(node.clone()),
+                assigned_nodes: vec![node.clone()],
+                ownership_transition: None,
+                wasm_state_generations: None,
+                wasm_state_reset: None,
+            };
+            (unit, placement)
+        })
+        .collect();
+    let placed = crate::registry::ExecutionNode {
+        identifier: entity.identifier.clone(),
+        identity: entity.clone(),
+        resolved_parametrization: None,
+        schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
+        inferencer_model: None,
+        units,
+        materialized_relay: false,
+        parametrizer: None,
+        ownership_state_components: Vec::new(),
+        gate_relays: Vec::new(),
+        executes_on_every_cluster_node: false,
+        partition_transition: None,
+    };
+    Arc::get_mut(revision)
+        .assured("the revision was built here and is not shared yet")
+        .nodes
+        .insert(entity.clone(), placed);
 }
 
 pub(super) fn junction_branch_template(
@@ -1658,6 +1785,146 @@ pub(super) fn quiesce_test_batch() -> super::RelayRecordBatch {
         AckSet::empty(),
     )
     .expect("quiesce test batch should build")
+}
+
+/// A relay of `domain` on `runtime` that takes in what other nodes forward to its consumers here.
+pub(super) fn receiving_relay(
+    runtime: &Runtime,
+    domain: &DomainName,
+    relay: &RelayName,
+) -> Arc<RelayBoundaryServices> {
+    let services = Arc::new(RelayBoundaryServices::new(
+        RelayBoundaryFanout::direct_with_capacity(NonZeroUsize::MIN),
+        0,
+        0,
+        Vec::new(),
+        None,
+        RelayPartitioning::Whole,
+        runtime.domain_ack_root_tracker(domain),
+    ));
+    runtime.inner.relay_boundary_fanouts.insert(
+        DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay.clone()),
+        services.fanout.clone(),
+    );
+    install_test_domain_execution(
+        runtime,
+        domain,
+        Vec::new(),
+        DomainRoutingSnapshot {
+            relay_schemas: HashMap::from_iter([(
+                relay.clone(),
+                test_schema(&[("value", ParseAsType::I64)]),
+            )]),
+            relay_services: HashMap::from_iter([(relay.clone(), services.clone())]),
+            ..DomainRoutingSnapshot::default()
+        },
+    );
+    services
+}
+
+/// One row that `node-a` forwarded to the consumers `relay` has here, and waits for.
+pub(super) async fn forwarded_row(
+    runtime: &Runtime,
+    domain: &DomainName,
+    relay: &RelayName,
+) -> RelayPayload {
+    let batch_ipc = quiesce_test_batch()
+        .batch
+        .encode_arrow_ipc(runtime.executor())
+        .await
+        .assured("the fixture's one row encodes");
+    RelayPayload {
+        ack_timing: nervix_models::RemoteAckTiming::default(),
+        decoded_bytes: 0,
+        delivery: RelayDelivery {
+            channel_incarnation: [1; 16],
+            sequence: 0,
+        },
+        route: RelayPayloadRoute::Routed(RelayMessagePosition::new([1; 16], 0)),
+        domain: domain.clone(),
+        relay: relay.clone(),
+        unit: Unit::SINGLE,
+        key: BranchKey::to_remote_key(&None),
+        batch_ipc,
+        metadata: vec![test_runtime_row([]).metadata().to_remote()],
+        acks: vec![Some(RemoteAckRegistration {
+            ack_id: 1,
+            registrar: ClusterNodeIdentity::new(
+                ClusterNodeName::parse("node-a").assured("the fixture's node name is valid"),
+                ClusterNodeIncarnation::new(1),
+            ),
+        })],
+        admission: None,
+    }
+}
+
+/// One graph node as a cluster node runs it: the acknowledgement roots of its domain there and the
+/// count of its own work.
+#[cfg(feature = "shuttle")]
+pub(crate) struct RowHolder {
+    roots: Arc<AckRootTracker>,
+    work: Arc<NodeQuiesceCounters>,
+}
+
+#[cfg(feature = "shuttle")]
+impl RowHolder {
+    /// `holder` as the node of `runtime` installs it with the graph of `domain`. That precedes every
+    /// row, so a held question about the domain registers with these counts before one falls.
+    pub(crate) fn install(runtime: &Runtime, domain: &DomainName, holder: NodeRef) -> Self {
+        Self {
+            roots: runtime.domain_ack_root_tracker(domain),
+            work: runtime.node_quiesce_counters(domain, holder),
+        }
+    }
+
+    /// Takes in a row that entered the domain on this node, beside what whoever has to confirm its
+    /// outcome waits on: the ingestor that read the row, or the watch that tells the node which
+    /// forwarded it.
+    pub(crate) fn take_row(&self) -> (RowInHand, AckCompletion) {
+        let (acknowledgement, completion) = AckSet::confirmed_roots(vec![self.roots.clone()]);
+        let row = RowInHand {
+            work: NodeQuiesceWorkGuard::begin(self.work.clone()),
+            acknowledgement,
+        };
+        (row, completion)
+    }
+
+    /// Takes up a row that a retry held here, whose `acknowledgement` is still open.
+    pub(crate) fn take_up(&self, acknowledgement: AckSet) -> RowInHand {
+        RowInHand {
+            work: NodeQuiesceWorkGuard::begin(self.work.clone()),
+            acknowledgement,
+        }
+    }
+}
+
+/// One row a graph node has in hand, counted among its work, and the acknowledgement it owes for
+/// the row.
+#[cfg(feature = "shuttle")]
+pub(crate) struct RowInHand {
+    work: NodeQuiesceWorkGuard,
+    acknowledgement: AckSet,
+}
+
+#[cfg(feature = "shuttle")]
+impl RowInHand {
+    /// The acknowledgement the holder keeps when it forwards the row, answered once the other node
+    /// reports the row's outcome.
+    pub(crate) fn acknowledgement(&self) -> AckSet {
+        self.acknowledgement.clone()
+    }
+
+    /// Answers for the row and then lets go of it, as every holder of a row does.
+    pub(crate) fn finish(self) {
+        self.acknowledgement.ack_success();
+        drop(self.work);
+    }
+
+    /// Lets go of the row and leaves its acknowledgement open: another node has the row now, or a
+    /// retry holds it, which is no work in motion.
+    pub(crate) fn let_go(self) {
+        drop(self.work);
+    }
 }
 
 pub(super) async fn wait_for_persisted_runtime_state_lsm(
@@ -2083,6 +2350,14 @@ impl FilledCpuPlace {
                 .assured("the fixture's jobs end once the fill is released");
         }
     }
+}
+
+/// One of `choices`. The schedule picks it, so a replayed schedule meets the same one.
+#[cfg(feature = "shuttle")]
+pub(crate) fn picked<T: Copy>(choices: &[T]) -> T {
+    use shuttle::rand::{Rng as _, thread_rng};
+
+    choices[thread_rng().gen_range(0..choices.len())]
 }
 
 /// Lets the work a modeled drop or stop races take some turns first, in half of the schedules. Either
