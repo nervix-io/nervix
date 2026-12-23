@@ -526,9 +526,9 @@ start. An ownership handoff rewires nothing, and neither does a WASM state reset
 hostname with its previous owner.
 
 `RevisionInstallation`, in the crate `nervix-revision-installation`, decides the order of these passes.
-The installed revision never falls. The installed revision is admitted again only while a hostname of
-it waits, and hostnames may be switched only for the revision that the latest pass prepared them for.
-A revision whose latest pass failed is never taken for one the node runs.
+The installed revision never falls, and it is admitted again only while a hostname of it waits.
+Hostnames may be switched only for the revision that the latest pass prepared them for. A revision
+whose latest pass failed is never taken for one the node runs.
 [Kani](./kani-proofs.md#the-registered-families) proves this for every sequence of up to four passes
 over full-width revisions.
 
