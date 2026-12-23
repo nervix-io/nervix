@@ -1126,7 +1126,7 @@ impl Runtime {
             Self::native_metadata_kinds(kind)
                 .into_iter()
                 .filter_map(move |state| {
-                    let Ok(placement) = self.state_placement_for_unit(
+                    let Ok(placement) = self.owner_state_placement_for_unit(
                         domain,
                         state,
                         kind,

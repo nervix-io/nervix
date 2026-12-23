@@ -2488,7 +2488,7 @@ impl OwnedEntrypoint {
     fn held_history(&self) -> Option<nervix_models::CheckpointLineage> {
         let placement = self
             .runtime
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 &self.domain,
                 RuntimeStateKind::BranchLru,
                 ModelKind::Ingestor,

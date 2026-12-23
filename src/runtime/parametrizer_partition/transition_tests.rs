@@ -465,7 +465,7 @@ impl TestNode {
     fn keep_later_owners_registry(&self, unit: Unit) {
         let placement = self
             .runtime
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 &domain("default"),
                 RuntimeStateKind::BranchLru,
                 ModelKind::Parametrizer,

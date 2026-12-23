@@ -683,7 +683,7 @@ impl BranchRuntime {
                 }
                 None => return,
             };
-            let placement = match self.runtime.state_placement_for_unit(
+            let placement = match self.runtime.owner_state_placement_for_unit(
                 &self.domain,
                 RuntimeStateKind::MaterializedRelay,
                 ModelKind::Relay,

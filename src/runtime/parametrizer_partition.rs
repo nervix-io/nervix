@@ -2173,7 +2173,7 @@ impl Runtime {
             return Ok(RegistrySave::Stored);
         }
         let mut placement = self
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 &owner.subject.domain,
                 RuntimeStateKind::BranchLru,
                 ModelKind::Parametrizer,

@@ -181,7 +181,7 @@ impl OwnedPartition {
 
     fn placement(&self) -> RuntimeStatePlacement {
         self.runtime
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 &self.domain,
                 RuntimeStateKind::BranchLru,
                 ModelKind::Parametrizer,

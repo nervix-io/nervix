@@ -829,7 +829,7 @@ impl Runtime {
         let Some(primary_node) = node.unit_execution_node(unit).cloned() else {
             return Ok(None);
         };
-        let branch_lru = self.state_placement_for_unit(
+        let branch_lru = self.owner_state_placement_for_unit(
             domain,
             RuntimeStateKind::BranchLru,
             node.kind(),
@@ -1501,7 +1501,7 @@ impl Runtime {
         identifier: impl Into<ModelName>,
         branch_key: Option<BranchKey>,
     ) -> error_stack::Result<RuntimeStatePlacement, StateIdentityError> {
-        self.state_placement_for_unit(
+        self.owner_state_placement_for_unit(
             domain,
             state,
             kind,
@@ -1540,6 +1540,9 @@ impl Runtime {
     /// Every other kind is placed under the schema fingerprint the schedule publishes for the node,
     /// and WASM guest state also in the generation it names for the branch, so neither can be
     /// placed for a node that no schedule has published them for.
+    ///
+    /// A replica, a transfer and a read find the owner's state here. What this node's own run of
+    /// the unit saves is placed by [`Self::run_state_placement_for_unit`].
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1552,7 +1555,7 @@ impl Runtime {
         nervix_lint,
         nervix::dispatch(reason = "the caller supplies the typed model-name conversion")
     )]
-    pub(in crate::runtime) fn state_placement_for_unit(
+    pub(in crate::runtime) fn owner_state_placement_for_unit(
         &self,
         domain: &DomainName,
         state: RuntimeStateKind,
@@ -1568,8 +1571,8 @@ impl Runtime {
         self.place_unit_state(unit, UnitHistory::CommittedOwner, state, branch_key)
     }
 
-    /// The placement [`Self::state_placement_for_unit`] names, in the history in which this node's
-    /// own run of `unit` forms its state.
+    /// The placement [`Self::owner_state_placement_for_unit`] names, in the history in which this
+    /// node's own run of `unit` forms its state.
     ///
     /// Whatever a run saves, a branch's state as well as the list of its branches, is placed here.
     /// The two histories differ from the moment this node learns that another node owns the unit

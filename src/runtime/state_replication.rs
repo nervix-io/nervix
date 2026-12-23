@@ -1016,7 +1016,7 @@ impl Runtime {
         let mut expected = HashSet::default();
         for (_, state) in Self::global_recovery_state_components(node) {
             let placement = self
-                .state_placement_for_unit(
+                .owner_state_placement_for_unit(
                     domain,
                     state,
                     node.kind(),
@@ -1031,7 +1031,7 @@ impl Runtime {
             return Ok(expected);
         }
         let branch_lru = self
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 domain,
                 RuntimeStateKind::BranchLru,
                 node.kind(),
@@ -1053,7 +1053,7 @@ impl Runtime {
                 .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?
             {
                 let placement = self
-                    .state_placement_for_unit(
+                    .owner_state_placement_for_unit(
                         domain,
                         state_kind,
                         node.kind(),
