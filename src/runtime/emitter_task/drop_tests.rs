@@ -442,7 +442,7 @@ impl RunningEmitter {
                 None
             }
             PublishStart::EndedRelay => {
-                self.orders.close_receivers();
+                self.orders.end_readers();
                 None
             }
         }

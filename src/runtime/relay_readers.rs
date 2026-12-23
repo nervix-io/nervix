@@ -548,14 +548,18 @@ impl ReadersOnlyRelay {
     pub(super) fn unread(&self) -> usize {
         self.unread.read()
     }
-}
 
-/// Readers take what they were handed and then see the end.
-#[cfg(any(test, feature = "benchmarks"))]
-impl Drop for ReadersOnlyRelay {
-    fn drop(&mut self) {
+    /// Ends the relay for its readers: each takes what it was handed and then sees the end.
+    pub(super) fn end_readers(&self) {
         for reader in self.readers.lock().iter() {
             reader.unread.end();
         }
+    }
+}
+
+#[cfg(any(test, feature = "benchmarks"))]
+impl Drop for ReadersOnlyRelay {
+    fn drop(&mut self) {
+        self.end_readers();
     }
 }
