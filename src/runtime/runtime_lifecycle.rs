@@ -216,6 +216,7 @@ impl Runtime {
                 listener_accept_retry_delay,
                 vm_settings: settings.vm,
                 udf_settings: settings.udf,
+                materialized_state_instances: AtomicU64::new(0),
                 inspection_settings: settings.inspection,
                 state_memory: super::state_memory::StateMemoryObservations::default(),
                 dns,

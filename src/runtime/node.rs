@@ -56,6 +56,9 @@ impl WeakRuntime {
 /// their own have a second owner that outlives the handle's borrow, and each names that owner.
 pub(in crate::runtime) struct RuntimeInner {
     pub(in crate::runtime) data_plane: nervix_models::DataPlaneSettings,
+    /// How many materialized states this run constructed. Each takes the next number as its
+    /// instance.
+    pub(in crate::runtime) materialized_state_instances: AtomicU64,
     pub(in crate::runtime) inspection_settings: StateInspectionSettings,
     pub(in crate::runtime) state_memory: state_memory::StateMemoryObservations,
     /// Installed at node startup and shared by each connector that opens an HTTP connection.

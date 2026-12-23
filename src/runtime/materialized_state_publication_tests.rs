@@ -125,6 +125,7 @@ fn assert_records(
 fn established_updates_retain_membership_and_arrow_payloads_and_keep_timestamp_ties() {
     let first = row(1, -2, 4);
     let state = Arc::new(ReplicatedMaterializedRelayState::new(
+        1,
         placement(),
         first.arrow_schema(),
     ));
@@ -208,6 +209,7 @@ async fn materialized_branch_eviction_withdraws_its_record_before_recreation() {
         .assured("the branch installs")
         .into_inner();
     let state = Arc::new(ReplicatedMaterializedRelayState::new(
+        1,
         placed.clone(),
         row(1, 1, 1).arrow_schema(),
     ));
@@ -233,6 +235,7 @@ async fn materialized_branch_eviction_withdraws_its_record_before_recreation() {
 fn eviction_ends_retained_publications_and_recreation_gets_a_fresh_lifetime() {
     let first = row(1, 1, 1);
     let state = Arc::new(ReplicatedMaterializedRelayState::new(
+        1,
         placement(),
         first.arrow_schema(),
     ));
@@ -368,6 +371,7 @@ async fn rebinding_reseals_the_current_revision_under_its_current_fence() {
     let runtime = super::super::Runtime::new();
     let first = row(1, 1, 1);
     let state = Arc::new(ReplicatedMaterializedRelayState::new(
+        1,
         placement(),
         first.arrow_schema(),
     ));
@@ -420,6 +424,7 @@ fn bolero_materialized_sequences_preserve_selection_lifetimes_and_complete_snaps
             let snapshot_runtime = super::super::Runtime::new();
             let first = row(0, 0, 0);
             let state = Arc::new(ReplicatedMaterializedRelayState::new(
+                1,
                 placement(),
                 first.arrow_schema(),
             ));
@@ -538,6 +543,7 @@ fn bolero_materialized_sequences_preserve_selection_lifetimes_and_complete_snaps
                     );
                 }
                 let recovered = Arc::new(ReplicatedMaterializedRelayState::restored(
+                    1,
                     placement(),
                     first.arrow_schema(),
                     restored,
@@ -574,6 +580,7 @@ mod shuttle_checks {
 
     fn capture_update_eviction() {
         let state = Arc::new(ReplicatedMaterializedRelayState::new(
+            1,
             placement(),
             row(1, 1, 1).arrow_schema(),
         ));
@@ -661,6 +668,7 @@ mod shuttle_checks {
 
     fn assignment_swap() {
         let state = Arc::new(ReplicatedMaterializedRelayState::new(
+            1,
             placement(),
             row(1, 1, 1).arrow_schema(),
         ));
@@ -805,6 +813,7 @@ fn an_inspection_and_a_backup_capture_share_carriers_within_the_metadata_budget(
     let executor = nervix_execution::Executor::default();
     let record = row(1, 1, 1);
     let state = Arc::new(ReplicatedMaterializedRelayState::new(
+        1,
         placement(),
         record.arrow_schema(),
     ));
@@ -878,6 +887,7 @@ fn materialized_memory_follows_replaced_and_removed_records_while_a_capture_hold
     };
     let first = make(1, 1);
     let state = Arc::new(ReplicatedMaterializedRelayState::counted(
+        1,
         placement(),
         first.arrow_schema(),
         &runtime,

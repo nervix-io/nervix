@@ -148,6 +148,9 @@ struct MaterializedPublications {
 
 #[derive(Debug)]
 pub(super) struct ReplicatedMaterializedRelayState {
+    /// Which of the states this node's run constructed this one is. Another node that waits for
+    /// a change of its branches names it, so a state that replaced it is never taken for it.
+    instance: u64,
     placement: RuntimeStatePlacement,
     schema: StdArc<arrow_schema::Schema>,
     assignment: StateAssignmentAuthority,
@@ -272,20 +275,22 @@ impl ReplicatedMaterializedRelayState {
     /// it continues that history instead of starting a new one beside it.
     #[cfg(test)]
     pub(super) fn restored(
+        instance: u64,
         placement: RuntimeStatePlacement,
         schema: StdArc<arrow_schema::Schema>,
         restored: RestoredMaterializedSnapshot,
     ) -> Self {
-        Self::new(placement, schema).install_restored(restored)
+        Self::new(instance, placement, schema).install_restored(restored)
     }
 
     pub(super) fn restored_counted(
+        instance: u64,
         placement: RuntimeStatePlacement,
         schema: StdArc<arrow_schema::Schema>,
         restored: RestoredMaterializedSnapshot,
         runtime: &super::Runtime,
     ) -> Self {
-        Self::new(placement, schema)
+        Self::new(instance, placement, schema)
             .account(runtime)
             .install_restored(restored)
     }
@@ -346,11 +351,12 @@ impl ReplicatedMaterializedRelayState {
     }
 
     pub(super) fn counted(
+        instance: u64,
         placement: RuntimeStatePlacement,
         schema: StdArc<arrow_schema::Schema>,
         runtime: &super::Runtime,
     ) -> Self {
-        Self::new(placement, schema).account(runtime)
+        Self::new(instance, placement, schema).account(runtime)
     }
 
     fn claim_restored_buffers(&self, restored: &RestoredMaterializedSnapshot) {
@@ -368,10 +374,12 @@ impl ReplicatedMaterializedRelayState {
     }
 
     pub(super) fn new(
+        instance: u64,
         placement: RuntimeStatePlacement,
         schema: StdArc<arrow_schema::Schema>,
     ) -> Self {
         Self {
+            instance,
             placement,
             schema,
             assignment: StateAssignmentAuthority::default(),
@@ -556,7 +564,7 @@ impl MaterializedRelayStateRead {
     /// its removal is published, or a snapshot of other branches is installed.
     pub(super) fn held_branches(&self) -> MaterializedHeldBranches {
         MaterializedHeldBranches {
-            instance: self.state.inspection_instance,
+            instance: self.state.instance,
             changes: self.held_branch_changes(),
         }
     }
@@ -1395,6 +1403,7 @@ mod tests {
         let row = timestamped_row(1);
         let schema = row.arrow_schema();
         let owner = Arc::new(ReplicatedMaterializedRelayState::new(
+            1,
             test_placement("state"),
             schema.clone(),
         ));
@@ -1420,6 +1429,7 @@ mod tests {
             .assured("alpha advances");
         let restored = captured_revision(&executor, &owner);
         let replica = Arc::new(ReplicatedMaterializedRelayState::restored(
+            1,
             test_placement("state"),
             schema,
             restored,
@@ -1495,6 +1505,7 @@ mod tests {
         let first = test_runtime_row([("value".to_string(), RuntimeValue::I64(1))]);
         let schema = first.arrow_schema();
         let state = Arc::new(ReplicatedMaterializedRelayState::new(
+            1,
             test_placement("tenant_state"),
             schema.clone(),
         ));
@@ -1631,6 +1642,7 @@ mod tests {
             restored
         };
         let state = Arc::new(ReplicatedMaterializedRelayState::restored(
+            1,
             placement,
             schema.clone(),
             generation(10, 50, old_row),
@@ -1712,6 +1724,7 @@ mod tests {
         };
         let state = Arc::new(ReplicatedMaterializedRelayState::restored(
             1,
+            1,
             placement,
             schema.clone(),
             generation(10, 50, 5, "acme"),
@@ -1781,6 +1794,7 @@ mod tests {
         )]);
         let schema = record.arrow_schema();
         let state = Arc::new(ReplicatedMaterializedRelayState::new(
+            1,
             placement.clone(),
             schema.clone(),
         ));
@@ -1816,7 +1830,7 @@ mod tests {
         .await
         .assured("the sealed generation should open");
         let restored = Arc::new(ReplicatedMaterializedRelayState::restored(
-            placement, schema, restored,
+            1, placement, schema, restored,
         ));
         let read = ReplicatedMaterializedRelayState::read(&restored);
 
@@ -1840,6 +1854,7 @@ mod tests {
             ("score".to_string(), RuntimeValue::I64(42)),
         ]);
         let state = Arc::new(ReplicatedMaterializedRelayState::new(
+            1,
             test_placement("profiles"),
             record.arrow_schema(),
         ));
@@ -1888,6 +1903,7 @@ mod tests {
         )]);
         let schema = first.arrow_schema();
         let state = Arc::new(ReplicatedMaterializedRelayState::new(
+            1,
             placement.clone(),
             schema.clone(),
         ));
@@ -1938,6 +1954,7 @@ mod tests {
             RuntimeValue::String("ready".to_string()),
         )]);
         let state = Arc::new(ReplicatedMaterializedRelayState::new(
+            1,
             placement,
             record.arrow_schema(),
         ));
@@ -1984,6 +2001,7 @@ mod tests {
         )]);
         let schema = record.arrow_schema();
         let state = Arc::new(ReplicatedMaterializedRelayState::new(
+            1,
             placement.clone(),
             schema.clone(),
         ));
@@ -2020,6 +2038,7 @@ mod tests {
 
         // A replica that already followed the eviction refuses the generation from before it.
         let replica_state = Arc::new(ReplicatedMaterializedRelayState::new(
+            1,
             placement.clone(),
             schema.clone(),
         ));
@@ -2071,6 +2090,7 @@ mod tests {
                 RuntimeValue::String("ready".to_string()),
             )]);
             let state = Arc::new(ReplicatedMaterializedRelayState::new(
+                1,
                 test_placement("tenant_state"),
                 record.arrow_schema(),
             ));
@@ -2145,6 +2165,7 @@ mod tests {
             check_interleavings(|| {
                 let row = timestamped_row(1);
                 let state = Arc::new(ReplicatedMaterializedRelayState::new(
+                    1,
                     test_placement("state"),
                     row.arrow_schema(),
                 ));
