@@ -38,9 +38,16 @@ pub(super) struct ActivatedDomainSurfaces {
     pub(super) endpoint_routes: HashMap<EndpointName, EndpointRoute>,
 }
 
-/// The endpoint routes a rebuild keeps published from the stop of the domain's execution until the
-/// installation of its next execution replaces them. A rebuild that ends without that installation
-/// withdraws them as the stop would have, ending every lifetime still bound to them.
+/// What an execution that takes a revision in place declares for its endpoints from then on, beside
+/// the signaling protocols that the domain's connections open with.
+pub(super) struct CurrentDomainEndpoints {
+    pub(super) routes: HashMap<EndpointName, EndpointRoute>,
+    pub(super) signaling_protocols: DomainSignalingProtocols,
+}
+
+/// The endpoint routes a rebuild keeps published from the stop of the domain's execution on, for the
+/// revision that installs its next execution to replace. A rebuild that ends without that
+/// installation withdraws them as the stop would have, ending every lifetime still bound to them.
 struct KeptDomainRoutes<'a> {
     runtime: &'a Runtime,
     domain: &'a DomainName,
@@ -48,7 +55,7 @@ struct KeptDomainRoutes<'a> {
 }
 
 impl KeptDomainRoutes<'_> {
-    /// The rebuild installs the domain's next execution, whose routes replace `kept`.
+    /// The rebuild installs the domain's next execution, whose revision replaces `kept`.
     fn replace(kept: Option<Self>) {
         if let Some(mut kept) = kept {
             kept.replaced = true;
@@ -119,29 +126,9 @@ impl Runtime {
 
         let mut endpoint_routes = HashMap::new();
         for endpoint in plan.endpoints.values() {
-            let kind = match &endpoint.kind {
-                nervix_models::EndpointKind::Http => nervix_models::EndpointKind::Http,
-                nervix_models::EndpointKind::Websockets { signaling_protocol } => {
-                    let signaling_protocol = match signaling_protocol {
-                        None => None,
-                        Some(name) => {
-                            let compiled = signaling_protocols.compiled(name).assured(
-                                "the domain plan resolved each endpoint signaling protocol",
-                            );
-                            Some(compiled.clone())
-                        }
-                    };
-                    nervix_models::EndpointKind::Websockets { signaling_protocol }
-                }
-            };
-            endpoint_routes.insert(
-                endpoint.name.clone(),
-                EndpointRoute {
-                    path: endpoint.path.clone(),
-                    hostnames: endpoint.hostnames.clone(),
-                    kind,
-                },
-            );
+            let route = EndpointRoute::declared(endpoint, &signaling_protocols)
+                .assured("the domain plan resolved each endpoint signaling protocol");
+            endpoint_routes.insert(endpoint.name.clone(), route);
         }
 
         Ok(ActivatedDomainSurfaces {
@@ -149,6 +136,57 @@ impl Runtime {
             signaling_protocols,
             endpoint_routes,
         })
+    }
+
+    /// What the endpoints of `revision` declare for the execution of `domain` that takes it in
+    /// place. An endpoint declared or dropped by itself changes no node that runs, so no rebuild
+    /// brings the execution's declarations up to date.
+    ///
+    /// The execution keeps each protocol it compiled from the same plan. One that only a newly
+    /// declared endpoint names is compiled here. That never fails the revision, which is committed:
+    /// an endpoint whose protocol this node cannot compile is reported and declares nothing until
+    /// the ingestor that reads it is installed.
+    pub(super) async fn current_domain_endpoints(
+        &self,
+        domain: &DomainName,
+        revision: &ExecutionRevision,
+    ) -> CurrentDomainEndpoints {
+        let plan = &revision.activation;
+        let mut signaling_protocols = DomainSignalingProtocols::default();
+        for planned in plan.signaling_protocols.values() {
+            if let Some(compiled) = self.installed_signaling_protocol(domain, planned) {
+                signaling_protocols.install(planned.clone(), compiled);
+            }
+        }
+        let mut routes = HashMap::new();
+        for endpoint in plan.endpoints.values() {
+            nervix_primitives::task::consume_budget().await;
+            if let Some(name) = endpoint.kind.signaling_protocol()
+                && signaling_protocols.compiled(name).is_none()
+                && let Some(planned) = plan.signaling_protocols.get(name)
+            {
+                match Box::pin(self.compile_signaling_protocol(domain, planned)).await {
+                    Ok(compiled) => signaling_protocols.install(planned.clone(), compiled),
+                    Err(error) => {
+                        warn!(
+                            domain = domain.as_str(),
+                            endpoint = endpoint.name.as_str(),
+                            signaling_protocol = name.as_str(),
+                            error = %format_args!("{error:#}"),
+                            "an endpoint is not published because its signaling protocol does not \
+                             compile on this node"
+                        );
+                    }
+                }
+            }
+            if let Some(route) = EndpointRoute::declared(endpoint, &signaling_protocols) {
+                routes.insert(endpoint.name.clone(), route);
+            }
+        }
+        CurrentDomainEndpoints {
+            routes,
+            signaling_protocols,
+        }
     }
 
     /// This node's side of `relay`, kept across rebuilds so that whoever holds its gates keeps them
@@ -248,8 +286,8 @@ impl Runtime {
         }
     }
 
-    /// Installs a built execution and publishes its endpoint routes in one step, so the routing
-    /// index can never drift from the executions it describes.
+    /// Installs a built execution. Requests find the endpoint routes it declares once the revision
+    /// that built it publishes the routes of every domain.
     pub(super) fn install_domain_execution(
         &self,
         domain: &DomainName,
@@ -258,7 +296,8 @@ impl Runtime {
         self.withdraw_undeclared_relay_subscriptions(domain, |relay| {
             execution.relay_services.contains_key(relay)
         });
-        self.publish_routed_endpoints(domain, &execution);
+        // A source that outlived the previous execution would admit into a graph that is gone.
+        self.inner.endpoint_intake_routes.end_sources(domain);
         execution.routing.activate(self, domain);
         execution.routing.publish();
         self.observe_partition_epochs(domain, &execution.revision);
@@ -267,23 +306,6 @@ impl Runtime {
             .insert(domain.clone(), execution.routing.shared());
         self.inner.executions.insert(domain.clone(), execution);
         self.announce_installed_revision(domain);
-    }
-
-    /// Publishes an execution's endpoint routes into the routing index. Called with the execution
-    /// that is about to become live so inbound requests resolve it by host and path.
-    pub(super) fn publish_routed_endpoints(
-        &self,
-        domain: &DomainName,
-        execution: &DomainExecution,
-    ) {
-        let definitions = if execution.passive_only {
-            Vec::new()
-        } else {
-            execution.routed_endpoints().collect()
-        };
-        self.inner
-            .endpoint_intake_routes
-            .replace_domain(domain, definitions);
     }
 
     pub(in crate::runtime) async fn rebuild_domain_from_revision(
@@ -336,14 +358,15 @@ impl Runtime {
                 .fault_injection
                 .pause_domain_teardown_if_armed(local_node_id, domain)
                 .await;
-            // A rebuild that installs the domain's next execution keeps the domain's endpoint routes
-            // published until that installation replaces them, so an endpoint never answers as
-            // missing meanwhile, and a stand-in an ingestor's quiesce left on a route keeps taking
-            // requests into that quiesce.
+            // The routes of every domain change in one step once the whole revision is installed, so
+            // the domain's stay published until then: an endpoint never answers as missing
+            // meanwhile, and a hostname that passes to another domain is never published by neither.
+            // Where the domain runs on, a stand-in an ingestor's quiesce left on a route keeps
+            // taking requests into that quiesce.
             let routes = if revision.is_some() {
                 ExecutionRoutes::KeepForReplacement
             } else {
-                ExecutionRoutes::Withdraw
+                ExecutionRoutes::LeaveToRevision
             };
             Box::pin(self.stop_domain_execution_with_routes(
                 domain,

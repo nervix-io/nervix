@@ -140,7 +140,7 @@ impl EndpointIntake {
 
     fn unbind(&mut self) -> Option<EndpointBinding<EndpointIngestBinding>> {
         let binding = self.bound.take()?;
-        self.runtime.end_endpoint_intake(&binding, &self.routes);
+        self.runtime.end_endpoint_intake(&binding);
         Some(binding)
     }
 }

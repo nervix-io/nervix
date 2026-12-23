@@ -30,6 +30,42 @@ pub(super) enum ScheduledIngestorStart {
     Complete,
 }
 
+/// Which of the ingestors this node executes a start looks at.
+#[derive(Clone, Copy)]
+pub(super) enum IngestorStartScope<'a> {
+    /// Those of every domain.
+    Node,
+    /// Those of one domain.
+    Domain(&'a DomainName),
+    /// These alone, of whichever domains they are.
+    Ingestors(&'a BTreeSet<DomainNodeRef>),
+}
+
+impl IngestorStartScope<'_> {
+    /// Whether the scope can hold an ingestor of `domain`.
+    fn reaches(self, domain: &DomainName) -> bool {
+        match self {
+            Self::Node => true,
+            Self::Domain(requested) => requested == domain,
+            Self::Ingestors(ingestors) => {
+                ingestors.iter().any(|ingestor| &ingestor.domain == domain)
+            }
+        }
+    }
+
+    fn holds(self, ingestor: &IngestorSpec) -> bool {
+        match self {
+            Self::Node => true,
+            Self::Domain(requested) => requested == &ingestor.domain,
+            Self::Ingestors(ingestors) => ingestors.contains(&DomainNodeRef::node_in(
+                ingestor.domain.clone(),
+                ModelKind::Ingestor,
+                &ingestor.name,
+            )),
+        }
+    }
+}
+
 /// One running ingestor: the tasks its source runs in and the branch runtimes its routes feed.
 pub(super) struct IngestorRuntime {
     pub(super) shutdown: StdArc<watch::Sender<bool>>,
@@ -207,7 +243,7 @@ impl Runtime {
     ) -> error_stack::Result<(), IngestorStartError> {
         loop {
             nervix_primitives::task::consume_budget().await;
-            match self.next_scheduled_ingestor_start_plan(Some(domain)) {
+            match self.next_scheduled_ingestor_start_plan(IngestorStartScope::Domain(domain)) {
                 ScheduledIngestorStart::Plan(plan) => self.start_ingestor(&plan).await?,
                 ScheduledIngestorStart::Complete => break,
             }
@@ -221,7 +257,7 @@ impl Runtime {
         let _application = self.inner.schedule_application.lock().await;
         loop {
             nervix_primitives::task::consume_budget().await;
-            match self.next_scheduled_ingestor_start_plan(None) {
+            match self.next_scheduled_ingestor_start_plan(IngestorStartScope::Node) {
                 ScheduledIngestorStart::Plan(plan) => self.start_ingestor(&plan).await?,
                 ScheduledIngestorStart::Complete => break,
             }
@@ -236,11 +272,11 @@ impl Runtime {
         Ok(())
     }
 
-    /// The plan of the next ingestor this node executes but does not run, from the plans its
-    /// running domains installed with their schedules.
+    /// The plan of the next ingestor of `scope` this node executes but does not run, from the plans
+    /// its running domains installed with their schedules.
     pub(super) fn next_scheduled_ingestor_start_plan(
         &self,
-        requested_domain: Option<&DomainName>,
+        scope: IngestorStartScope<'_>,
     ) -> ScheduledIngestorStart {
         let dispatcher = self.inner.remote_dispatcher.load();
         let local_node_id = dispatcher.as_deref().map(RemoteDispatcher::local_node_id);
@@ -249,7 +285,7 @@ impl Runtime {
             .executions
             .iter()
             .map(|entry| entry.key().clone())
-            .filter(|domain| requested_domain.is_none_or(|requested| requested == domain))
+            .filter(|domain| scope.reaches(domain))
             .collect::<Vec<_>>();
         domains.sort_by(|left, right| left.as_str().cmp(right.as_str()));
 
@@ -270,6 +306,14 @@ impl Runtime {
             }
             let mut local_plans = Vec::new();
             for plan in execution.revision.entrypoints.ingestors() {
+                if !scope.holds(&plan.ingestor) {
+                    continue;
+                }
+                // An ingestor the committed revision dropped only runs on until it ends.
+                let unit = plan.ingestor.runtime_key();
+                if execution.revision.released_ingestors.contains(&unit.entity) {
+                    continue;
+                }
                 let identity =
                     NodeRef::new(ModelKind::Ingestor, ModelName::from(&plan.ingestor.name));
                 let node = execution.revision.nodes.get(&identity).assured(
