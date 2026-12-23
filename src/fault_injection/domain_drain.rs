@@ -70,6 +70,8 @@ pub enum HeldDomainQuestion {
     PartitionTransition,
     /// The question that has a node deliver the records another node's hold waits for.
     RecordDelivery,
+    /// One step of the rehearsal of a failed partition topology publication.
+    PublicationRehearsal,
     /// The leader's question that has a unit's owner save the unit and see it copied.
     UnitSync,
     /// The owner's question that has a replica copy what the owner saved of a unit.
@@ -89,6 +91,7 @@ impl HeldDomainQuestion {
             DrainWatch::StopReport(_) => Some(Self::StopReport),
             DrainWatch::PartitionTransition(_) => Some(Self::PartitionTransition),
             DrainWatch::RecordDelivery(_) => Some(Self::RecordDelivery),
+            DrainWatch::PublicationRehearsal(_) => Some(Self::PublicationRehearsal),
             DrainWatch::UnitSync(_) => Some(Self::UnitSync),
             DrainWatch::UnitCopy(_) => Some(Self::UnitCopy),
         }

@@ -71,6 +71,7 @@ mod partition_transition;
 mod peer_resolver;
 mod peer_target;
 mod pool;
+mod publication_rehearsal;
 mod request;
 mod retry;
 mod runtime_state;
@@ -130,6 +131,10 @@ pub use partition_transition::{
 pub use peer_resolver::PeerResolver;
 pub use peer_target::PeerTarget;
 pub use pool::PoolClass;
+pub use publication_rehearsal::{
+    CHECKPOINT_FETCHES_PER_PEER, HANDOFF_CAPTURES_PER_PEER, PublicationRehearsalRequest,
+    PublicationRehearsalStep, RehearsedParkedRecords, RehearsedShare,
+};
 // This is already the public supertrait and response bound of the typed request contracts.
 // Keep that same bounded codec nameable by callers crossing the engine boundary.
 #[doc(hidden)]
@@ -1048,6 +1053,9 @@ pub enum DrainWatch {
     PartitionTransition(partition_transition::PartitionTransitionDrainRequest),
     /// Stands, with no reading: the node keeps delivering the rows of the graph nodes it names.
     RecordDelivery(RecordDeliveryRequest),
+    /// Settles once the node carried out one step of the rehearsal of a failed partition topology
+    /// publication, while its ingestors kept running.
+    PublicationRehearsal(publication_rehearsal::PublicationRehearsalRequest),
     /// Stands: how far the node is with saving a unit it owns and having the unit's replicas copy
     /// it. It settles only when the node can no longer answer for the unit.
     UnitSync(domain_sync::UnitSyncRequest),
@@ -1067,6 +1075,7 @@ impl DrainWatch {
             | Self::StopReport(_)
             | Self::PartitionTransition(_)
             | Self::RecordDelivery(_)
+            | Self::PublicationRehearsal(_)
             | Self::UnitSync(_)
             | Self::UnitCopy(_) => None,
         }
@@ -1082,6 +1091,7 @@ impl DrainWatch {
             Self::StopReport(request) => &request.coordination,
             Self::PartitionTransition(request) => &request.coordination,
             Self::RecordDelivery(request) => &request.coordination,
+            Self::PublicationRehearsal(request) => &request.coordination,
             Self::UnitSync(request) => &request.coordination,
             Self::UnitCopy(request) => &request.coordination,
         }
@@ -1097,6 +1107,7 @@ impl DrainWatch {
             Self::StopReport(request) => &request.domain,
             Self::PartitionTransition(request) => &request.domain,
             Self::RecordDelivery(request) => &request.domain,
+            Self::PublicationRehearsal(request) => &request.domain,
             Self::UnitSync(request) => &request.domain,
             Self::UnitCopy(request) => &request.domain,
         }
@@ -1120,6 +1131,8 @@ pub enum DrainStatus {
     StopDrain(domain_stop::StopDrainStatus),
     StopReport(domain_stop::StopReportAnswer),
     PartitionTransition(partition_transition::PartitionTransitionDrainStatus),
+    /// The node carried out the step it was asked for.
+    PublicationRehearsal,
     UnitSync(domain_sync::UnitSyncStatus),
     UnitCopy(domain_sync::UnitCopyStatus),
 }
@@ -1967,15 +1980,19 @@ impl TransportError {
     }
 
     /// Whether this is a stream opening the peer refused in a way a later send of the same opening
-    /// may avoid: it has not registered the stream's handler yet, or its memory budget or execution
-    /// pool closed as it stops. Such a refusal, and only such a refusal, answers 503 Service
-    /// Unavailable, as [`RemoteRequestFailure`] declares.
+    /// may avoid: it has not registered the stream's handler yet, its memory budget or execution
+    /// pool closed as it stops, or its connection carries as many streams as it has places for. The
+    /// first two, and no other refusal it answers, answer 503 Service Unavailable, as
+    /// [`RemoteRequestFailure`] declares. A full connection resets the stream with `REFUSED_STREAM`
+    /// before it takes anything of the opening.
     pub fn refused_until_later(&self) -> bool {
-        matches!(
-            self,
-            Self::RemoteRejected { status, .. }
-                if *status == http::StatusCode::SERVICE_UNAVAILABLE.as_u16()
-        )
+        match self {
+            Self::RemoteRejected { status, .. } => {
+                *status == http::StatusCode::SERVICE_UNAVAILABLE.as_u16()
+            }
+            Self::Http2(error) => error.reason() == Some(h2::Reason::REFUSED_STREAM),
+            _ => false,
+        }
     }
 
     /// Preserve a typed cause while retaining the transport's existing failure wording.

@@ -24,15 +24,15 @@ use super::*;
 /// A running domain on a loopback node whose Kafka reader `source` has three units, all on this
 /// node, and whose committed partition topology keeps the reader suspended. Each unit is registered
 /// without an entry point, as a count disagreement of an inherited parametrizer's sources leaves it.
-struct SuspendedReaderDomain {
+pub(super) struct SuspendedReaderDomain {
     _dir: TempDir,
-    runtime: Runtime,
-    domain: DomainName,
-    source: NodeRef,
+    pub(super) runtime: Runtime,
+    pub(super) domain: DomainName,
+    pub(super) source: NodeRef,
 }
 
 impl SuspendedReaderDomain {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         let dir = tempdir().assured("the test can create a state directory");
         let db = Database::builder(dir.path())
             .open()

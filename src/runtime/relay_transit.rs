@@ -99,6 +99,35 @@ impl RelayTransit {
     pub(super) fn drain_count(&self) -> &DrainCount {
         &self.handed_on
     }
+
+    /// Resolves once the relay handed on as many batches as it had taken in when this wait began,
+    /// although it keeps taking more in.
+    ///
+    /// The totals cover every partition of the relay, so a newer batch of one can stand in for an
+    /// older batch of another. A relay that is stuck gets no further than what it handed on.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a coordinator's question about what the relay holds registers with its \
+                      transit"
+        )
+    )]
+    pub(super) async fn hands_on_what_it_holds(&self) {
+        let handed_on = self.handed_on.observe();
+        let taken_in = self.admissions();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            // Registered before the total is read, so a batch handed on after the reading ends this
+            // wait.
+            let progressed = handed_on.signal().notified();
+            handed_on.synchronize();
+            if self.handed_on.load_sequence(Ordering::Acquire) >= taken_in {
+                return;
+            }
+            progressed.await;
+        }
+    }
 }
 
 /// A batch a publisher admitted to the relay's owner buffer. Unless the owner buffer accepted it,
