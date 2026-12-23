@@ -21690,11 +21690,17 @@ fn avro_declared_schema(ty: &nervix_models::AvroType) -> serde_json::Value {
         AvroType::Double => serde_json::json!("double"),
         AvroType::Bytes => serde_json::json!("bytes"),
         AvroType::String => serde_json::json!("string"),
+        AvroType::Decimal(digits) => serde_json::json!({
+            "type": "bytes",
+            "logicalType": "decimal",
+            "precision": digits.precision(),
+            "scale": digits.scale(),
+        }),
     }
 }
 
 /// A JSON fixture value written as the declared wire type: an integer as the `int` or `long` the
-/// declaration names, a float as its `float` or `double`, a `bytes` value from base64 text, and an
+/// declaration names, a float as its `float` or `double`, bytes and decimals from text, and an
 /// array element by element as its items.
 fn avro_declared_value(
     value: &serde_json::Value,
@@ -21761,6 +21767,14 @@ fn avro_declared_value(
                         panic!("an avro fixture bytes value must be base64: {value}")
                     }),
             )
+        }
+        AvroType::Decimal(digits) => {
+            let text = value
+                .as_str()
+                .expect("an Avro decimal fixture is exact decimal text");
+            let value = nervix_models::DecimalValue::read(text, digits.digits())
+                .expect("the fixture decimal fits the declared digits");
+            AvroValue::Decimal(apache_avro::Decimal::from(value.unscaled().to_be_bytes()))
         }
     }
 }
@@ -38377,6 +38391,30 @@ async fn when_encoded_http_payload_is_posted(
         )
         .await
         .expect("failed to post encoded http payload");
+}
+
+#[when(expr = "hex-encoded {string} bytes are posted to host {string} path {string}")]
+async fn when_wire_fixture_is_posted(
+    world: &mut ScenarioWorld,
+    wire_format: String,
+    host: String,
+    path: String,
+    #[step] step: &Step,
+) {
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let body = decode_hex_payload(docstring(step).trim());
+    world
+        .cluster()
+        .publish_http_bytes(
+            "node-1",
+            &host,
+            &path,
+            &body,
+            http_content_type_for_codec(&wire_format),
+        )
+        .await
+        .expect("failed to post the wire fixture");
 }
 
 #[when(
