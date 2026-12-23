@@ -360,10 +360,10 @@ impl RelayStateRun {
     ///
     /// A row is forgotten as work of the unit's own, so a move that captures the unit's rows either
     /// finds it gone or takes it to the unit's next owner. In the second case the claimant is
-    /// refused and asks again, until the freeze ended or that owner answers: it would otherwise
-    /// hold the row with nobody left to ask for its end. A release is answered all the same,
-    /// because batches that wait for the row at its claimant may be what the claimant's own move
-    /// waits for.
+    /// refused, and asks again once that owner, or this unit after its freeze, publishes what it
+    /// holds: the row would otherwise stay there with nobody left to ask for its end. A release is
+    /// answered all the same, because batches that wait for the row at its claimant may be what the
+    /// claimant's own move waits for.
     fn answer_claimant(&mut self, request: RowHolderRequest) {
         let not_ready = || {
             RemoteOperationFailure::not_ready(RemoteOperationSubject::entity(
@@ -378,6 +378,7 @@ impl RelayStateRun {
         };
         let forget = if request.ends_copy() {
             let Some(work) = self.freeze.begin_own_work(&self.counters) else {
+                moves.refuse_forget();
                 request.reject(not_ready());
                 return;
             };
@@ -660,6 +661,9 @@ impl Runtime {
                 run.find_records();
                 let freeze = freeze_watch.observe();
                 let frozen = freeze.is_frozen();
+                if let Some(moves) = run.moves.as_mut() {
+                    moves.observe_freeze(frozen);
+                }
                 let rechecks_holdings = run.moves.is_some() && followed_parametrizer.is_some();
                 if !frozen && rechecks_holdings && Instant::now() >= next_holdings_recheck {
                     if run.follow_partition().is_break() {
@@ -668,33 +672,18 @@ impl Runtime {
                     next_holdings_recheck = Instant::now() + holdings_recheck_interval;
                     continue;
                 }
-                if let Some(moves) = run.moves.as_mut()
-                    && moves
-                        .next_wake()
-                        .is_some_and(|wake_at| Instant::now() >= wake_at)
-                {
-                    moves.wake(&run.runtime);
-                    continue;
-                }
                 // A frozen unit rechecks nothing. Its freeze's change wakes it to look again.
-                let recheck = (!frozen && rechecks_holdings).then_some(next_holdings_recheck);
-                let sleep = run
-                    .moves
-                    .as_ref()
-                    .and_then(|moves| moves.next_wake())
-                    .into_iter()
-                    .chain(recheck)
-                    .min()
-                    .map(|wake_at| {
-                        wake_at
-                            .checked_duration_since(Instant::now())
-                            .unwrap_or(Duration::ZERO)
-                    });
+                let sleep = (!frozen && rechecks_holdings).then(|| {
+                    next_holdings_recheck
+                        .checked_duration_since(Instant::now())
+                        .unwrap_or(Duration::ZERO)
+                });
                 let mut wake = RuntimeWake::never();
                 if let Some(sleep) = sleep {
-                    match nervix_primitives::expect_lint!(
-                        nervix::undeclared_timer,
-                        "Rechecks partition claims and persisted revisions alongside the branch expiry scan. https://app.clickup.com/t/86bd9guq8",
+                    match nervix_primitives::declare_timer!(
+                        deadline,
+                        "Wakes the unit for its branch expiry scan while its parametrizer's keys \
+                         move between units",
                         RuntimeWake::after(sleep)
                     ) {
                         Ok(scheduled) => wake = scheduled,

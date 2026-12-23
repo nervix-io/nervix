@@ -641,6 +641,11 @@ ends a wait.
   node's units then, as a `DROP` in the domain does.
 - **A unit has no running owner**, because its node is gone. The statement waits until the unit runs
   again.
+- **A unit cannot restore its branches, or cannot take over a branch from its old partition**, for a
+  reason that does not pass by itself, such as saved state larger than all the memory its node has
+  for such copies. The node reports this once at `error`, and the messages concerned wait until the
+  unit starts anew, there or on another node. A statement that comes to such a unit or branch waits
+  as well.
 - **An owner is lost before its unit is done.** The unit runs again from its last saved state, on
   the same node or on another one that takes it over. That state may still hold rows the lost owner
   deleted. The statement therefore starts that unit over, counts included, even when the lost owner

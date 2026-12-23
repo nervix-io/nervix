@@ -29,7 +29,6 @@ use super::{
     MaterializedRelayStateRead, ProcessorRuntimeContext, RelayBroadcast, RelayPartitioning,
     RelayRecordBatch, RelayRuntimeFanIn, Runtime, RuntimeState, RuntimeStatePlacement,
     ScheduledNodeTask, TaskStopWait,
-    materialized_read::MaterializedStateWait,
     processor_branch_benchmark::{
         DrainedOutput, FixtureExecution, FixtureProcessor, PlannedProcessor, event_batch,
         event_schema, name, running_domain,
@@ -217,15 +216,11 @@ impl StateUnitBenchmark {
         }
     }
 
-    /// Waits until the relay keeps the newest row it was handed. Its state task wakes the readers of
-    /// its records after each batch.
+    /// Waits until the relay keeps the newest row it was handed. A newer record of a branch that
+    /// already has one is announced to nobody, so this looks again whenever other tasks had a turn.
     async fn until_newest_row_is_kept(&self) {
-        let mut changed =
-            MaterializedStateWait::new(&self.runtime.inner.materialized_state_changed);
         while !self.took_every_row() {
-            nervix_primitives::task::consume_budget().await;
-            changed.changed().await;
-            changed.register_again();
+            nervix_primitives::task::yield_now().await;
         }
     }
 

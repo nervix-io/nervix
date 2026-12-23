@@ -28,7 +28,9 @@ use nervix_primitives::{
     time::{sleep, timeout},
 };
 
-use super::{materialized_partition_moves::TakenRow, materialized_read::MaterializedStateWait, *};
+use super::{
+    materialized_partition_moves::TakenRow, materialized_state::MaterializedRelayStateRead, *,
+};
 use crate::{
     runtime::{
         single_worker_executor,
@@ -175,7 +177,7 @@ async fn a_frozen_materialized_unit_takes_in_a_claimed_row_only_once_its_freeze_
     assert_eq!(claimed(), 0, "the row still belongs to its holder");
 
     freeze.lift();
-    until_rows(&runtime, || claimant.read.record(&beta).is_some()).await;
+    until_rows(&claimant.read, || claimant.read.record(&beta).is_some()).await;
     // The holdings follow the row, before the holder is asked to forget it.
     timeout(Duration::from_secs(30), async {
         while claimed() == 0 {
@@ -474,7 +476,14 @@ async fn a_frozen_holder_gives_a_row_away_and_forgets_it_only_once_its_freeze_en
         "a frozen unit's rows stay as its move captures them"
     );
 
+    // The move is given up, which changes nothing the unit holds. The refused claimant asks again
+    // only once what the unit publishes changed.
+    let mut published = runtime.inner.partition_holdings.subscribe();
     freeze.lift();
+    timeout(budget, published.changed())
+        .await
+        .assured("the unit publishes its holdings again once its freeze ended")
+        .assured("the node keeps the registry of its units' holdings");
     let forgotten = ask(PartitionClaimStep::Forget)
         .await
         .assured("the unit answers a forget");
@@ -512,7 +521,6 @@ async fn a_materialized_row_release_waits_for_bulk_room_beside_other_input_and_c
         .await
         .assured("the holder's release waits for bulk room");
 
-    let mut changed = MaterializedStateWait::new(&runtime.inner.materialized_state_changed);
     holder.submit_gamma().await;
     let missing = string_branch_key("tenant", "lambda");
     let other = timeout(
@@ -529,6 +537,8 @@ async fn a_materialized_row_release_waits_for_bulk_room_beside_other_input_and_c
     .assured("the holder answers about an absent moved row");
     assert_eq!(other, PartitionClaimOutcome::NotHeld);
     let gamma = string_branch_key("tenant", "gamma");
+    // A newer row of a branch that already holds one announces nothing, so the test reads the row
+    // until it shows the update.
     timeout(budget, async {
         loop {
             nervix_primitives::task::consume_budget().await;
@@ -538,8 +548,7 @@ async fn a_materialized_row_release_waits_for_bulk_room_beside_other_input_and_c
             {
                 break;
             }
-            changed.changed().await;
-            changed.register_again();
+            nervix_primitives::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await
@@ -610,14 +619,17 @@ async fn a_retired_materialized_transition_ends_its_waiting_release() {
         .assured("the state task joins");
 }
 
-/// Waits until `done` holds, reading the unit's rows again on every change of materialized state.
-async fn until_rows(runtime: &Runtime, done: impl Fn() -> bool) {
-    let mut changed = MaterializedStateWait::new(&runtime.inner.materialized_state_changed);
+/// Waits until `done` holds, reading the unit's rows again whenever a branch's row appears in or
+/// leaves `read`.
+async fn until_rows(read: &MaterializedRelayStateRead, done: impl Fn() -> bool) {
     timeout(Duration::from_secs(30), async {
-        while !done() {
+        loop {
             nervix_primitives::task::consume_budget().await;
-            changed.changed().await;
-            changed.register_again();
+            let seen = read.held_branch_changes();
+            if done() {
+                break;
+            }
+            read.held_branches_changed_since(seen).await;
         }
     })
     .await
@@ -695,7 +707,7 @@ async fn a_materialized_unit_deletes_the_row_of_the_branch_its_partition_removes
             .await
             .assured("the state task takes the row");
     }
-    until_rows(&runtime, || {
+    until_rows(&read, || {
         read.record(&acme).is_some() && read.record(&beta).is_some()
     })
     .await;
@@ -709,7 +721,7 @@ async fn a_materialized_unit_deletes_the_row_of_the_branch_its_partition_removes
         )],
     );
 
-    until_rows(&runtime, || read.record(&acme).is_none()).await;
+    until_rows(&read, || read.record(&acme).is_none()).await;
     assert!(
         read.record(&beta).is_some(),
         "the partition's other branch keeps its row"

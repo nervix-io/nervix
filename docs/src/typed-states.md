@@ -401,8 +401,8 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_108e103f892f8041_` keyspaces and `ClusterState`
-metadata encoding 110 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units and the Raft revision that established each unit's current owner, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
+Consensus's `raft_8808567b63aa035b_` keyspaces and `ClusterState`
+metadata encoding 111 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units and the Raft revision that established each unit's current owner, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,
@@ -1252,25 +1252,34 @@ its immutable view and admission until it ends, independently of cache release. 
 install state or weaken the installation boundary's monotonic checks.
 
 Server endpoint configuration and ingestor availability are distinct states. The immutable route
-table contains configured definitions; a bound ingestor lifetime contains an optional prepared intake.
-Ingestor ending publishes absence through that lifetime before removing its route binding. A retained
-request or WebSocket cannot interpret absence as a replacement ingestor with the same node identity.
-An ending inside the ingestor's quiesce names a stand-in lifetime as its successor and replaces the
-binding with it in one publication; the stand-in's intake holds the quiesce and never the graph, so
-a request that follows the successor reaches the quiesce, not a replacement.
-A lease loaded before ending may complete; later admission sees absence. Domain replacement and
-teardown end the domain's lifetimes and replace all of its route definitions together, preserving
-other domains. Unbind names the exact binding allocation so a preceding ingestor's close cannot end
-its replacement.
+table contains configured definitions and, for each, the seats of its ingestors. A seat is in one of
+four states: taken by an intake lifetime, which is a source of the ingestor or the stand-in such a
+source leaves; reseated, when the ingestor goes on at another seat of the same route; departed, when
+it goes on at other routes; or vacated, when it ended there. A connection that finds its seat
+reseated closes so that its client opens one that reaches the ingestor, and the frame is refused for
+the whole route. A departed or vacated seat takes no part in a frame, which the route's other
+ingestors decide; without one that replies, a connection opened with replies loses its frame for the
+whole route too. A retained request or WebSocket therefore cannot take a vacated seat for a
+replacement ingestor with the same node identity. A stand-in's intake holds the quiesce and never
+the graph, so what reaches it follows the quiesce. A source that stops leaves its seat to a
+stand-in, since the ingestor's next source takes it. Only the ingestor's end on the node vacates it,
+or a cut that ends the source before it could stop. A reseated or departed seat keeps its stand-in
+for a request already on its way there. A lease loaded before an ending may complete; later
+admission finds what the seat holds then. Domain teardown ends the domain's seats, and a replacement
+of its definitions keeps those a stand-in has, preserving other domains. A close names the exact
+lifetime so a preceding ingestor's close cannot end its replacement. A frame that waits at several
+ingestors is open, taken or called off, one state for all of them that leaves open once, so no
+ingestor can deliver a frame that another gave back to its client.
 
 Endpoint request policy is either unacknowledged or a typed acknowledged plan carrying positive
-capacity, physical timeout and retry delay. The decision boundary validates these durations and
-the reject-only quiesce contract once. A WebSocket ACK declaration requires a signaling reference;
-composition verifies its prepared outbound encoder before binding intake. Request outcomes retain
-the distinction between local input refusal, temporary non-admission, downstream failure and an
-interrupted lifetime. Only the public response boundary projects those states onto the shared
-client outcome vocabulary. Exact lifetime ending is a cancellation event distinct from absent
-intake; held replies observe the event while later requests observe absence.
+capacity, physical timeout and retry delay. The decision boundary validates once that these
+durations hold and that the quiesce either rejects, or buffers and responds after resume. A
+WebSocket ACK declaration requires a signaling reference; composition verifies its prepared outbound
+encoder before binding intake. Request outcomes retain the distinction between local input refusal,
+temporary non-admission, downstream failure and an interrupted lifetime. Only the public response
+boundary projects those states onto the shared client outcome vocabulary. Exact lifetime ending is a
+cancellation event distinct from a vacated seat; held replies observe the event while later requests
+find the seat vacated.
 
 A second in-memory decision, the domain's entrypoint plans, resolves every ingestor's connector,
 client, codec and routes and every reingestor's inputs, node filter and routes. It records how a

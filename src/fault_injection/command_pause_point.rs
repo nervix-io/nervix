@@ -74,6 +74,12 @@ pub(super) enum CommandPausePoint {
     InitialClusterParameters(ClusterNodeName),
     ForcedRecoveryMissingSchedule(ClusterNodeName),
     RuntimePreparation(ClusterNodeName),
+    /// The start of a domain's ingestors on one node, once the revision that runs the domain is
+    /// prepared.
+    RuntimeActivation {
+        node: ClusterNodeName,
+        domain: DomainName,
+    },
     RuntimeReadiness {
         node: ClusterNodeName,
         domain: DomainName,

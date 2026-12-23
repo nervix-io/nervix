@@ -64,8 +64,8 @@ pub(in crate::runtime) enum RecordEnd {
 }
 
 impl Runtime {
-    /// Drop the records `selected` from materialized relay state and wake the readers waiting on
-    /// materialized state once for all of them. Answers for each what became of it.
+    /// Drops the records `selected` from materialized relay state, which wakes the readers that wait
+    /// on the branches the state holds. Answers for each what became of it.
     ///
     /// A branch that took in a newer record since `selected` was read keeps that record, as if it
     /// had arrived right after the drop. A branch that already lost its record loses nothing, and
@@ -85,7 +85,6 @@ impl Runtime {
     ) -> Result<Vec<RecordEnd>, error_stack::Report<StateAuthorityError>> {
         let mut ends = Vec::with_capacity(selected.len());
         let mut units = CooperativeUnits::new();
-        let mut changed = false;
         let mut outcome = Ok(());
         for selected in selected {
             units.item().await;
@@ -102,12 +101,8 @@ impl Runtime {
                     outcome = Err(error);
                     break;
                 }
-                changed = true;
             }
             ends.push(RecordEnd::Dropped);
-        }
-        if changed {
-            self.inner.materialized_state_changed.notify_waiters();
         }
         outcome.map(|()| ends)
     }

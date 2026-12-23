@@ -409,6 +409,7 @@ fn holdings(keys: impl IntoIterator<Item = BranchKey>) -> UnitHoldings {
         claimed: 0,
         claiming: 0,
         waiting: 0,
+        revision: 0,
     }
 }
 

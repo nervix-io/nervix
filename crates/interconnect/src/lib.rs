@@ -117,12 +117,13 @@ pub use observation::{
 };
 pub use operation::{RemoteOperationFailure, RemoteOperationFailureKind, RemoteOperationSubject};
 pub use partition_transition::{
-    BranchClaimRequest, PartitionCatalogKey, PartitionCatalogShard, PartitionClaimOutcome,
-    PartitionClaimStep, PartitionClaimSubject, PartitionHoldingsRequest, PartitionHoldingsResponse,
-    PartitionKeyLocation, PartitionTransitionAnswer, PartitionTransitionDrainRequest,
-    PartitionTransitionDrainStatus, PartitionTransitionRequest, PartitionTransitionResponse,
-    ReleasedBranch, ReleasedCheckpoint, ReleasedKey, ReleasedRow, StateClaimRequest,
-    UnitPartitionHoldings,
+    AwaitedUnitHoldings, BranchClaimRequest, ChangedUnitHoldings, PartitionCatalogKey,
+    PartitionCatalogShard, PartitionClaimOutcome, PartitionClaimStep, PartitionClaimSubject,
+    PartitionHoldingsAwaitedRequest, PartitionHoldingsAwaitedResponse, PartitionHoldingsRequest,
+    PartitionHoldingsResponse, PartitionKeyLocation, PartitionTransitionAnswer,
+    PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PartitionTransitionRequest,
+    PartitionTransitionResponse, ReleasedBranch, ReleasedCheckpoint, ReleasedKey, ReleasedRow,
+    StateClaimRequest, UnitHoldingsRevision, UnitPartitionHoldings,
 };
 pub use peer_resolver::PeerResolver;
 pub use peer_target::PeerTarget;
@@ -143,13 +144,15 @@ pub use request::{
 use request::{RequestEnvelope, RequestState, ResponseEnvelope};
 pub use retry::{LinkState, PeerRetry, PeerRunChanges, RetryEnd, Undelivered};
 pub use runtime_state::{
-    BranchCheckpointCursor, BranchCheckpointListing, BranchCheckpointListingRequest,
-    BranchCheckpointListingResponse, BranchCheckpointPage, BranchCheckpointRevision,
-    BranchCheckpointsChanged, DescribeKafkaOffsets, FetchStateCheckpoint, KafkaOffsetRevision,
-    OfferedCheckpoint, OwnershipHandoffCheckpoint, ReplicaReadiness, RuntimeState,
-    RuntimeStateKind, StateCheckpointAvailable, StateCheckpointRead, StatePlacementEnvelope,
-    StateReplicaReadiness, StateReplicationAck, StateSchema, StateSnapshotEnvelope,
-    StateSyncRequest, StateSyncResponse, SyncKafkaOffsets,
+    AwaitedMaterializedUnit, BranchCheckpointCursor, BranchCheckpointListing,
+    BranchCheckpointListingRequest, BranchCheckpointListingResponse, BranchCheckpointPage,
+    BranchCheckpointRevision, BranchCheckpointsChanged, ChangedMaterializedUnit,
+    DescribeKafkaOffsets, FetchStateCheckpoint, KafkaOffsetRevision, MaterializedUnitBranches,
+    MaterializedUnitsAwaitedRequest, MaterializedUnitsAwaitedResponse, OfferedCheckpoint,
+    OwnershipHandoffCheckpoint, ReplicaReadiness, RuntimeState, RuntimeStateKind,
+    StateCheckpointAvailable, StateCheckpointRead, StatePlacementEnvelope, StateReplicaReadiness,
+    StateReplicationAck, StateSchema, StateSnapshotEnvelope, StateSyncRequest, StateSyncResponse,
+    SyncKafkaOffsets,
 };
 pub use settings::{
     BulkChunkBytes, BulkReceiveWindow, BulkReceiveWindowError, ConcurrentHandshakes,
