@@ -291,6 +291,22 @@ fn whole_nodes_finish_an_ingestors_move_once_the_node_holding_its_row_is_reachab
 }
 
 #[test]
+fn whole_nodes_retry_a_topology_publication_once_a_node_answers_or_returns() {
+    let plan = "refuse the commits of a partition topology, partition a node while it is asked to \
+                rehearse the publication and repair it, then restart the node";
+    Scenario {
+        name: plan,
+        fault_plan: plan,
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::PublicationRehearsal)
+    });
+}
+
+#[test]
 fn whole_nodes_hold_stop_questions_across_partitions_restarts_and_leader_changes() {
     for (fault, plan) in [
         (
@@ -753,6 +769,7 @@ enum Check {
     Drain(DrainFault),
     DomainDrain(DomainDrainFault),
     RecordDelivery,
+    PublicationRehearsal,
     ClockWrite,
     Resources,
     ResourceJoin,
@@ -1058,6 +1075,7 @@ impl Fixture {
             | Check::Drain(_)
             | Check::DomainDrain(_)
             | Check::RecordDelivery
+            | Check::PublicationRehearsal
             | Check::ClockWrite
             | Check::Resources
             | Check::ResourceJoin
@@ -1292,6 +1310,9 @@ async fn exercise(
         }
         Check::RecordDelivery => {
             return record_delivery_plan(trace, faults, pauses, leader).await;
+        }
+        Check::PublicationRehearsal => {
+            return publication_rehearsal_plan(trace, faults, pauses, leader).await;
         }
         Check::Placement => return placement_fault_plan(trace, faults, pauses, leader).await,
         Check::ReplicaFreshness => {
@@ -5102,6 +5123,211 @@ async fn record_delivery_plan(
     trace.record(
         "observer",
         "the row was delivered, its batch completed and the move finished",
+    );
+    Ok(())
+}
+
+/// Two topics feed one inherited parametrizer. The simulated network has no broker, so the test
+/// reports each topic's partitions. The two counts differ, which keeps both readers suspended, and
+/// a suspended reader opens no client.
+const INHERITED_GRAPH: &str = "
+    CREATE SCHEMA event ( tenant STRING, seq I64 );
+    CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+    CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+    CREATE SCHEMA tenant_key ( tenant STRING );
+    CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED
+        MAX BRANCHES 1024 EVICT LRU;
+    CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+    CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = 'broker:9092' };
+    CREATE KAFKA TOPIC INGESTOR first_reader FROM broker TOPIC 'first'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+    CREATE KAFKA TOPIC INGESTOR second_reader FROM broker TOPIC 'second'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+";
+
+/// How long the leader is left alone after the domain started, so what the start commits is behind
+/// the first try, and how long a try is waited for that nothing allows. The leader looks at the
+/// topics once a second, so a publication tried again at each look would show many times over.
+const QUIET: Duration = Duration::from_secs(10);
+
+/// What the leader told a session about its tries to publish a topology.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PublicationNews {
+    Failed,
+    Published,
+}
+
+/// The next try to publish a topology that the leader reports to `client`.
+async fn next_publication_news(client: &Client) -> io::Result<PublicationNews> {
+    loop {
+        consume_budget().await;
+        let event = client
+            .next_server_event()
+            .await
+            .map_err(|report| io::Error::other(report.into_error()))?;
+        if event
+            .message
+            .contains("partition topology could not be published")
+        {
+            return Ok(PublicationNews::Failed);
+        }
+        // The leader reports the disagreement once the topology that records it is committed.
+        if event
+            .message
+            .contains("observes different external partition counts")
+        {
+            return Ok(PublicationNews::Published);
+        }
+    }
+}
+
+/// Requires that the leader makes no try to publish a topology for `window`.
+async fn expect_no_publication(client: &Client, window: Duration, during: &str) -> io::Result<()> {
+    if let Ok(news) = timeout(window, next_publication_news(client)).await {
+        return Err(io::Error::other(format!(
+            "the leader tried to publish the topology {during}: {:?}",
+            news?
+        )));
+    }
+    Ok(())
+}
+
+/// The leader's commits of a partition topology are refused, so its first try fails and it has
+/// every node rehearse the publication. One node is partitioned while it is asked, for less time
+/// than it takes to lose it, so the question ends with its link and no input of the publication
+/// changes. The leader makes no other try until the node, reachable again, has answered the question
+/// asked anew. That try fails too, and then nothing but a changed input allows another: the leader
+/// stays quiet although commits would succeed again, until the node restarts. The node's new run
+/// allows the try that publishes.
+async fn publication_rehearsal_plan(
+    trace: SemanticTrace,
+    faults: mpsc::Sender<FaultRequest>,
+    pauses: ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+) -> io::Result<()> {
+    let coordinator = host_name(&leader)?;
+    let held = NODES
+        .into_iter()
+        .find(|name| *name != coordinator)
+        .assured("two of the three simulated nodes follow");
+    let node: ClusterNodeName = held.parse().assured("the simulated follower is named");
+    let domain = domain();
+    for (reader, partitions) in [("first_reader", 12), ("second_reader", 16)] {
+        pauses.report_topic_partitions(
+            domain.clone(),
+            reader.parse().assured("the simulated reader is named"),
+            NonZeroU32::new(partitions).assured("both simulated topics have partitions"),
+        );
+    }
+    pauses.refuse_partition_topology_commits(domain.clone());
+    pauses.hold_partition_observation_pass(domain.clone());
+    let client = ready(coordinator).await?;
+    let session = ready(coordinator).await?;
+    command(&client, "CREATE UNPACED DOMAIN replay_domain;").await?;
+    client.set_domain(Some(domain.clone())).await;
+    command(&client, "BEGIN;").await?;
+    command(&client, INHERITED_GRAPH).await?;
+    command(&client, "COMMIT;").await?;
+    command(&client, "START;").await?;
+    timeout(
+        READY,
+        pauses.wait_for_partition_observation_pass_hold(&domain),
+    )
+    .await
+    .map_err(|_| io::Error::other("the leader never looked at the domain's topics"))?;
+    sleep(QUIET).await;
+
+    let question = HeldDomainQuestion::PublicationRehearsal;
+    pauses.pause_domain_question_on(node.clone(), domain.clone(), question);
+    pauses.release_partition_observation_pass(&domain);
+    let first = timeout(READY, next_publication_news(&session))
+        .await
+        .map_err(|_| io::Error::other("the leader never tried to publish the topology"))??;
+    assert_eq!(first, PublicationNews::Failed, "the commit is refused");
+    timeout(
+        READY,
+        pauses.wait_for_domain_question_pause(&node, &domain, question),
+    )
+    .await
+    .map_err(|_| io::Error::other("the leader never asked a follower to rehearse"))?;
+    trace.record(
+        "observer",
+        format!("the first try failed and {held} is asked to rehearse it"),
+    );
+
+    // A follower that hears nothing from its leader runs a pre-vote each time its election timeout
+    // passes. After the repair the leader grants the first such pre-vote that reaches it, unless its
+    // own append reached the follower before. The follower would then lead, start the tries afresh
+    // and report them on its own node, so the node that is cut off does not campaign.
+    let observer = pauses.consensus_observer(&leader);
+    let tenure = observer.current_leader_tenure();
+    pauses.withhold_consensus_elections(&node);
+    request(&faults, Fault::Partition(held)).await?;
+    pauses.release_domain_question_pause(&node, &domain, question);
+    expect_no_publication(
+        &session,
+        DRAIN_PARTITION,
+        "while a node that rehearses it was out of reach",
+    )
+    .await?;
+    request(&faults, Fault::Repair(held)).await?;
+    let second = timeout(READY, next_publication_news(&session))
+        .await
+        .map_err(|_| io::Error::other("a rehearsal that fits allowed no further try"))??;
+    assert_eq!(
+        second,
+        PublicationNews::Failed,
+        "the commit is refused again"
+    );
+    trace.record(
+        "observer",
+        format!("{held} answered once it was reachable again, and the second try failed"),
+    );
+
+    pauses.accept_partition_topology_commits(&domain);
+    expect_no_publication(
+        &session,
+        QUIET,
+        "a third time on the inputs that failed twice",
+    )
+    .await?;
+    assert_eq!(
+        observer.current_leader_tenure(),
+        tenure,
+        "one leader made both tries and then stayed quiet"
+    );
+    request(&faults, Fault::Crash(held)).await?;
+    request(&faults, Fault::Restart(held)).await?;
+    // The node's new run may win the next term as it joins, and a try can meet the node while it
+    // still joins. So this waits for the committed topology, whoever leads and however many tries
+    // that takes.
+    let mut schedules = observer.subscribe_schedule();
+    let published = async {
+        loop {
+            consume_budget().await;
+            let current = observer.current_schedule().await;
+            if let Some(scheduled) = current.domain(&domain)
+                && !scheduled.schedule.partition_topology.sources.is_empty()
+            {
+                return io::Result::Ok(());
+            }
+            schedules.changed().await.map_err(io::Error::other)?;
+        }
+    };
+    timeout(READY, published)
+        .await
+        .map_err(|_| io::Error::other("the node's new run never let the topology through"))??;
+    trace.record(
+        "observer",
+        format!("the restart of {held} let the topology be published"),
     );
     Ok(())
 }

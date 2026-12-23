@@ -2282,7 +2282,7 @@ test-loom-qualification-targets shard="1/1": build-web-console
 # ran ignored, when an invariant ran unregistered, and when an invocation executed no test. Each
 # invocation's output stays under target/turmoil-suite.
 # The thirty-minute suite bound covers all committed cases, including successful owner-transition
-# paths across the 26 whole-node cases; each case keeps its own shorter simulation and wall bounds.
+# paths across the whole-node cases; each case keeps its own shorter simulation and wall bounds.
 test-turmoil budget_seconds="1800":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -6156,6 +6156,10 @@ test-chaos-credential-renewal:
 # external harness checks; rendering the overlays needs the Compose plugin but no daemon.
 test-chaos-database-failure:
     exec bash scripts/chaos/tests/database-failure-self-test.sh
+
+# Check the per-node volume mounts and the evidence required to prove a fatal file write.
+test-chaos-node-file-failure:
+    exec bash scripts/chaos/tests/node-file-failure-self-test.sh
 
 # Run the observed-handoff option checks, its record generator and its verdict without the other
 # external harness checks.

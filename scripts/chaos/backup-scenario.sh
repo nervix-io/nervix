@@ -94,6 +94,19 @@ backup_state_projection='[.domains[0].runtime_state[] |
     {kind,owner_kind,entity,schema_fingerprint,revision,branches,positions}] |
     sort_by(.kind,.owner_kind,.entity,.schema_fingerprint)'
 
+# Streams the archive to the packaged server through the same path as the public restore command.
+backup_restore_domain() {
+    local archive_dir="$1"
+    local archive="$2"
+    local target="$3"
+    compose run --rm --no-deps --user "$(id -u):$(id -g)" \
+        -v "${archive_dir}:/chaos-backup:ro" admin \
+        nervix-cli --server "http://${cli_host}:47391" \
+        --domain chaos_baseline --password "${CHAOS_PASSWORD}" \
+        restore domain chaos_baseline --as "${target}" \
+        --input "/chaos-backup/${archive##*/}" --format json
+}
+
 # Restores ARCHIVE, described in DESCRIPTION, as the stopped domain TARGET, backs TARGET up again and
 # requires its public checkpoint identities, revisions, branch counts and exact source positions to
 # equal the archive's. The restore report, the re-export's archive, report and description, and
@@ -109,12 +122,7 @@ backup_verify_restore() {
     local restored_description="$8"
     local expected_state="$9"
     local restored_state="${10}"
-    compose run --rm --no-deps --user "$(id -u):$(id -g)" \
-        -v "${archive_dir}:/chaos-backup:ro" admin \
-        nervix-cli --server "http://${cli_host}:47391" \
-        --domain chaos_baseline --password "${CHAOS_PASSWORD}" \
-        restore domain chaos_baseline --as "${target}" \
-        --input "/chaos-backup/${archive##*/}" --format json \
+    backup_restore_domain "${archive_dir}" "${archive}" "${target}" \
         >"${restore_report}" \
         || backup_fail 'the packaged CLI could not publish the complete restored generation'
     jq -e '.domains | length == 1' "${restore_report}" >/dev/null \
