@@ -172,10 +172,11 @@ ingestor's is a parse error that completion never offers.
 For `ACK SEQUENTIAL` and `ACK PARALLEL`, `ACK TIMEOUT` bounds how long a payload may make no
 acknowledgement progress, not how long its processing takes. Work under way on its records reports
 them alive on the physical clock: a node that received a record from another node does for as long
-as it holds it, the node delivering a
-record to another node does until that node has admitted it, and an emitter whose publish waits for
-a retry does for the records it holds. A payload whose records report nothing for its `ACK TIMEOUT`
-is delivered again, and its earlier delivery is not cancelled and may still complete. The ingestor
+as it holds it, the node delivering a record to another node does until that node has admitted it, a
+WASM processor does for the records that wait for a [checkpoint](wasm-state.md#the-checkpoint) of
+its guest's state, and an emitter whose publish waits for a retry does for the records it holds. A
+payload whose records report nothing for its `ACK TIMEOUT` is delivered again, and its earlier
+delivery is not cancelled and may still complete. The ingestor
 reports that as a timeout, not as a failed acknowledgement: its error event names the expired
 `ACK TIMEOUT`, and `nervix_ingestor_ack_outcomes_total` counts it as `timed_out` beside the
 `acknowledged`, `failed` and `shutdown` waits, while a tree the graph failed keeps the reason its
