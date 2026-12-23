@@ -63,6 +63,7 @@ CREATE WINDOW PROCESSOR timer_window
   ATTACHED
   WIDTH 3s DURATION
   STEP 3s DURATION
+  MAX STATE SIZE 1048576B
   PARAMETRIZED BY by_timer_key
   TO timer_totals
     SET event_id = last(input.event_id),
