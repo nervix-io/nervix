@@ -1,9 +1,10 @@
-//! The cluster nodes on which an ingestor's records can wait to be finished.
+//! The cluster nodes on which an ingestor's records can wait to be finished, and those that hold
+//! anything a hold drains.
 //!
 //! Layer: decisions.
 //!
 //! - **Owns.** Which graph nodes can hold a record of given ingestors while its acknowledgement is
-//!   open, and on which cluster nodes they run.
+//!   open, which hold the rest of what a hold drains, and on which cluster nodes they run.
 //! - **Depends on.** The schedule a domain runs with where its units run, and how rows travel
 //!   through one.
 //! - **Must not know.** Which hold waits for the records, how a cluster node is asked to deliver
@@ -17,7 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use meticulous::OptionExt as _;
-use nervix_models::{ClusterNodeName, ModelKind, NodeRef, ScheduledDomain};
+use nervix_models::{ClusterNodeName, ModelKind, NodeRef, RelayName, ScheduledDomain};
 
 use super::swap_stop_order::RecordFlow;
 
@@ -61,6 +62,55 @@ impl RecordCarriers {
             }
         }
         Self { graph_nodes }
+    }
+
+    /// Where everything can be that a hold drains when it covers the graph nodes `held` and closes
+    /// the relays `closed` in the domain that runs `running`: what `held` themselves work on, the
+    /// batches of those relays with the graph nodes that read them, and the records of the held
+    /// ingestors.
+    pub(super) fn of_drained_work(
+        running: &ScheduledDomain,
+        held: &BTreeSet<NodeRef>,
+        closed: &BTreeSet<RelayName>,
+    ) -> Self {
+        let mut ingestors = BTreeSet::new();
+        for graph_node in held {
+            if graph_node.kind == ModelKind::Ingestor {
+                ingestors.insert(graph_node.clone());
+            }
+        }
+        let mut carriers = Self::of(running, &ingestors);
+        let flow = RecordFlow::of(&running.schedule);
+        for placed in running.nodes() {
+            let identity = placed.identity();
+            let mut working = BTreeSet::new();
+            for relay in flow.access(&identity).intake() {
+                if closed.contains(relay) {
+                    working.insert(NodeRef::new(ModelKind::Relay, relay));
+                }
+            }
+            let closes = identity.kind == ModelKind::Relay
+                && closed.contains(&RelayName::from(&identity.identifier));
+            if closes || held.contains(&identity) || !working.is_empty() {
+                working.insert(identity);
+            }
+            if working.is_empty() {
+                continue;
+            }
+            for cluster_node in placed.execution_nodes() {
+                carriers
+                    .graph_nodes
+                    .entry(cluster_node)
+                    .or_default()
+                    .extend(working.iter().cloned());
+            }
+        }
+        carriers
+    }
+
+    /// What `cluster_node` is asked about, when any of these graph nodes runs on it.
+    pub(crate) fn on(&self, cluster_node: &ClusterNodeName) -> Option<&BTreeSet<NodeRef>> {
+        self.graph_nodes.get(cluster_node)
     }
 
     /// Each cluster node to ask, with the graph nodes it is asked to deliver the rows of.
