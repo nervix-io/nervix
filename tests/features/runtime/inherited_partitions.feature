@@ -599,6 +599,101 @@ Feature: Parametrizers inherit their external producers' partitions
       | 1            | 0        | 1      | 4 INHERITED  | 4                 | 4                | OFFSET BY DOMAIN                                                 | PER TRANSPORT PARTITION | 4                    | 1             |
       | 3            | 1        | 3      | 4 INHERITED  | 4                 | 4                | OFFSET BY DOMAIN                                                 | PER TRANSPORT PARTITION | 4                    | 3             |
 
+  # Only a producer decides where a key lies, so after the topic grows nobody knows whether a key
+  # moved until its producer writes it again. "quiet" is not written again until the change is over:
+  # the partition that held it before the growth keeps it until its TTL passes. The change retires
+  # only once every unit let its state go, and the key then starts afresh. "acme" is written to a new
+  # partition, before and after the change retires. Both leave once they idle again.
+  Scenario Outline: Idle keys of a grown Kafka topology leave by TTL and let the change retire on <cluster_size> nodes
+    Given Kafka is running
+    And branch expiration scan interval is configured as "100ms"
+    And runtime replication is configured with replica count <replicas> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "idle_input_{{test_id}}" exists with 4 partitions
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 20s PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR inherited_reader
+        FROM broker TOPIC 'idle_input_{{test_id}}'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE SCHEMA distinct_events_key (seq I64);
+      CREATE DEDUPLICATOR distinct_events FROM events
+        DEDUPLICATE ON SCHEMA distinct_events_key INHERIT seq MAX TIME 10m PARAMETRIZED BY by_tenant
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION seen TO unique_events;
+      START;
+      """
+    Then within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
+    When Kafka message is published to topic "idle_input_{{test_id}}" partition 1
+      """
+      {"tenant":"acme","seq":1}
+      """
+    And Kafka message is published to topic "idle_input_{{test_id}}" partition 2
+      """
+      {"tenant":"quiet","seq":1}
+      """
+    Then within "30s" the relay subscription receives payloads keeping the order of each key
+      """
+      "tenant":"acme" | "seq":1
+      "tenant":"quiet" | "seq":1
+      """
+    When Kafka topic "idle_input_{{test_id}}" partition count is changed to 8
+    Then the current leader node is saved as placeholder "topology_reader"
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{topology_reader}}" contains
+      """
+      partitions: 8
+      external partitions: 8
+      partition epoch: 2
+      """
+    And within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
+    When Kafka message is published to topic "idle_input_{{test_id}}" partition 5
+      """
+      {"tenant":"acme","seq":2}
+      """
+    Then within "30s" the relay subscription receives payloads keeping the order of each key
+      """
+      "tenant":"acme" | "seq":2
+      """
+    And within "120s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{topology_reader}}" reports no partition transition
+    When Kafka message is published to topic "idle_input_{{test_id}}" partition 5
+      """
+      {"tenant":"acme","seq":3}
+      """
+    And Kafka message is published to topic "idle_input_{{test_id}}" partition 2
+      """
+      {"tenant":"quiet","seq":1}
+      """
+    Then within "30s" the relay subscription receives payloads keeping the order of each key
+      """
+      "tenant":"acme" | "seq":3
+      "tenant":"quiet" | "seq":1
+      """
+    And cluster observability metric "nervix_branches" with labels eventually totals 0
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      """
+
+    Examples:
+      | cluster_size | replicas |
+      | 1            | 0        |
+      | 3            | 1        |
+
   # Growing the topic from 12 to 16 partitions regroups a reader's 12 units into 16, which a
   # planned handoff moves before the new epoch is committed. Every checkpoint read of that handoff
   # is made slow here, as on a loaded cluster, and the handoff must still finish within one entity
