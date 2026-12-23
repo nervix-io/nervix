@@ -594,10 +594,10 @@ fn whole_nodes_keep_a_branch_on_another_node_until_its_delayed_removal_arrives()
 #[test]
 fn whole_nodes_name_the_state_no_replica_keeps_when_its_owner_is_lost() {
     Scenario {
-        name: "a failover names the rows and records no replica keeps",
+        name: "a failover names the records no replica keeps and continues the rows one keeps",
         fault_plan: "crash the node that owns a reorderer and a correlator holding rows of two \
-                     branches, and a junction beside them, while the leader and the third node \
-                     stay live",
+                     branches, and a junction beside them, once a replica holds a copy of what \
+                     replicas keep, while the leader and the third node stay live",
         seeds: &[41],
     }
     .check(configuration, |run| {
@@ -1135,6 +1135,11 @@ impl Fixture {
                 },
             )
             .map_err(|report| io::Error::other(report.into_error()))?;
+        }
+        if check == Check::UnreplicatedState {
+            // Each unit has one replica, so only a state no replica keeps is lost with its owner.
+            settings.scheduling = nervix_server::application::SchedulingSettings::resolve(Some(1))
+                .map_err(|report| io::Error::other(report.into_error()))?;
         }
         if check == Check::BranchFollowing {
             settings.runtime.data_plane = nervix_models::DataPlaneSettings::resolve(
@@ -3329,9 +3334,10 @@ const HOLDING_NODES: [(&str, &str, &str); 3] = [
 ];
 
 /// Loses the node that owns a reorderer, a correlator and a junction while the first two hold rows
-/// of two branches. The leader's status names the reorderer's rows and the correlator's records
-/// among the states the failover reset, because no replica keeps them, and names no such state for
-/// the junction, which keeps none.
+/// of two branches, once a replica holds a copy of every state replicas keep. The leader's status
+/// names the correlator's records, which no replica keeps, as the one state the failover reset, and
+/// names no reset for the reorderer and the junction. The nodes that took them over then hold every
+/// row of the reorderer and no record of the correlator.
 async fn unreplicated_state_plan(
     trace: SemanticTrace,
     sessions: [&Client; 3],
@@ -3380,47 +3386,42 @@ async fn unreplicated_state_plan(
         "observer",
         format!("the reorderer and the correlator on {owner} hold the rows of acme and beta"),
     );
+    // A changed state reaches its replica once a second, so each replica holds the last copy.
+    sleep(Duration::from_secs(5)).await;
     request(faults, Fault::Crash(owner)).await?;
     trace.record("observer", format!("crashed {owner}"));
     let transition = format!("transition_from={owner}");
-    for (kind, name, reset) in [
-        ("reorderer", "held", "reorderer_rows:no_replica"),
-        ("correlator", "pairs", "correlator_records:no_replica"),
-    ] {
-        wait_for_status_line(
+    let resets_by_node: [(&str, &str, &[&str]); 3] = [
+        ("reorderer", "held", &[]),
+        ("correlator", "pairs", &["correlator_records:no_replica"]),
+        ("junction", "route", &[]),
+    ];
+    for (kind, name, expected) in resets_by_node {
+        let line = wait_for_status_line(
             leader_session,
             kind,
             name,
-            &format!("taken over from {owner} resetting {reset}"),
-            |fields| {
-                fields.contains(&transition.as_str())
-                    && fields.contains(&"state_recovery=reset")
-                    && status_resets(fields).contains(&reset)
-            },
+            &format!("taken over from {owner}"),
+            |fields| fields.contains(&transition.as_str()),
         )
         .await?;
-    }
-    let junction = wait_for_status_line(
-        leader_session,
-        "junction",
-        "route",
-        &format!("taken over from {owner}"),
-        |fields| fields.contains(&transition.as_str()),
-    )
-    .await?;
-    let fields = junction.split_whitespace().collect::<Vec<_>>();
-    let unreplicated = status_resets(&fields)
-        .into_iter()
-        .filter(|reset| reset.ends_with(":no_replica"))
-        .collect::<Vec<_>>();
-    if !unreplicated.is_empty() {
-        return Err(io::Error::other(format!(
-            "the junction's failover names state no replica keeps: {unreplicated:?}"
-        )));
+        let fields = line.split_whitespace().collect::<Vec<_>>();
+        let resets = status_resets(&fields);
+        if resets != expected {
+            return Err(io::Error::other(format!(
+                "the failover of the {kind} {name} reset {resets:?} instead of {expected:?}"
+            )));
+        }
     }
     trace.record(
         "observer",
-        "the failover named the rows and records no replica kept, and nothing for the junction",
+        "the failover reset the correlator's records and nothing of the reorderer and the junction",
+    );
+    wait_for_held_rows(leader_session, "REORDERER held", "pending", 4).await?;
+    wait_for_held_rows(leader_session, "CORRELATOR pairs", "left", 0).await?;
+    trace.record(
+        "observer",
+        "the nodes that took over hold every row of the reorderer and no record of the correlator",
     );
     Ok(())
 }

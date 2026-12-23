@@ -1148,7 +1148,7 @@ what it keeps. A graph node keeps some states only under the configuration the t
 | Window processor | branch-aggregated metrics, branch lifecycle, its open windows | messages a `REQUIRED WAIT` retains |
 | WASM processor | branch-aggregated metrics, branch lifecycle, its guest's saves | messages a `REQUIRED WAIT` retains |
 | Inferencer | branch-aggregated metrics, branch lifecycle, its tensors with `STATE` | messages a `REQUIRED WAIT` retains |
-| Reorderer | branch-aggregated metrics, branch lifecycle | the rows it holds, messages a `REQUIRED WAIT` retains |
+| Reorderer | branch-aggregated metrics, branch lifecycle, the rows it holds | messages a `REQUIRED WAIT` retains |
 | Correlator | branch-aggregated metrics, branch lifecycle | the records it holds, messages a `REQUIRED WAIT` retains |
 | Emitter | branch-aggregated metrics | records it has not completed, rows staged for an Iceberg commit, messages a `REQUIRED WAIT` retains |
 
@@ -1157,6 +1157,13 @@ continue it. Each such state is known debt that only shrinks: the declaration na
 that gives it a replica, and a test fails when one is added. [When The Former Owner Is
 Gone](shutdown.md#when-the-former-owner-is-gone) describes how a recovery reports it. What passes
 through relays, route buffers and collect buffers is not state of any kind here.
+
+The copy of the rows a reorderer holds serves only an ending nobody planned so far: the loss of its
+server, or a stop that was enforced. A planned handoff, a graceful stop and a change of the
+partition count cut those rows, and a backup leaves them out, although replicas keep them. [Graceful
+Lifecycle 05](https://app.clickup.com/t/86bd1jrzn) makes the planned operations and the backup carry
+them, together with their acknowledgements. [Held Rows When A Node Is
+Lost](processors.md#held-rows-when-a-node-is-lost) describes what each of them does.
 
 `RELOCATE` differs from the others in one respect: it holds and commits its whole unit at once,
 because the unit is the plan the operator inspected and approved. A hold that cannot complete
