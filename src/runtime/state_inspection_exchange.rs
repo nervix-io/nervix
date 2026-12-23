@@ -11,7 +11,6 @@
 )]
 
 mod table;
-
 use arch_into::ArchInto as _;
 use arrow_array::RecordBatch;
 use error_stack::{Report, ResultExt as _};
@@ -29,6 +28,7 @@ use nervix_interconnect::{
 };
 use nervix_models::{ProcessorStateSection, SchemaField, StateInspectionRejection};
 use nervix_primitives::{sync::StdArc, time::Instant};
+pub(crate) use table::{receive_state_table_page, stream_state_table_page};
 
 use super::{
     MaterializedGenerationRecord, PageReply, ProcessorStatePageMemory, RelayContainerSource,

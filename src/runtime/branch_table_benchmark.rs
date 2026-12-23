@@ -295,7 +295,10 @@ impl BranchTableBenchmark {
                 .assured("the fixture's schema declares its keys");
             let placed = owner.place(key, Timestamp::from_unix_nanos(self.accepted));
             if let Some(publication) = placed.publication {
-                self.service.publish_own(owner, &publication);
+                assert!(
+                    self.service.publish_own(owner, &publication),
+                    "the owner's view misses no decision"
+                );
                 decisions.push(publication);
             }
         }
@@ -315,7 +318,10 @@ impl BranchTableBenchmark {
         let now = Timestamp::from_unix_nanos(self.accepted - kept + lifetime);
         let mut decisions = Vec::new();
         if let Some(publication) = owner.expire(now) {
-            self.service.publish_own(owner, &publication);
+            assert!(
+                self.service.publish_own(owner, &publication),
+                "the owner's view misses no decision"
+            );
             decisions.push(publication);
         }
         Decisions(decisions)
