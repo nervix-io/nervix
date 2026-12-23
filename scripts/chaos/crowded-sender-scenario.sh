@@ -7,21 +7,24 @@
 # Node-2 is the small sender and node-3 the small receiver: compose.crowded-sender.yaml gives each of
 # them 1 GiB of memory, of which each keeps a sixteenth, 64 MiB, for relay deliveries. A sender keeps
 # the encoded body of every delivery it has on its way until the receiver takes it, so node-2 can hold
-# about eleven of the batches at a time. A receiver reserves about 21 MiB for each of them before its
-# rows are sent, so node-3 takes two at a time and asks node-2 to hold every other one back.
+# six of the scenario's batches of about 9.2 MiB at a time. A receiver reserves about 25 MiB for each
+# of them before its rows are sent, and keeps what their rows decode into while its emitter holds
+# them, which it does for up to five seconds before it writes them. So node-3 takes five, then has no
+# room until its emitter writes, and turns away every delivery that waits for it longer than a
+# sender's longest wait between two asks, 2.5 seconds.
 #
 # The domain chaos_sender installs fixtures/crowded-sender.plexus. Node-3 owns its sixteen relays and
 # the emitter that reads them all. Node-2 runs both sources: an acknowledged Kafka source writes to
 # relays 1 to 8, and a source without acknowledgements to relays 9 to 16. Each holds a burst load, a
-# backlog produced before START, in which every relay has 350 records of 16,000 characters, so every
-# relay gets one batch of about 5.4 MiB and node-2 has sixteen deliveries to make at once, more than
-# its memory for them holds.
+# backlog produced before START, in which every relay has 600 records of 16,000 characters, which its
+# route holds for ten seconds. So every relay gets one batch, and node-2 has sixteen deliveries to
+# make at once, more than its memory for them and the receiver's together hold.
 #
 # Being held back costs time only. Once node-3 has room again, node-2 asks again, the deliveries take
 # turns, and every record arrives exactly once. REMOTE_RELAY_TOTAL_TIMEOUT, the longest a delivery may
-# stay undecided, is lowered from its five minutes to 20 seconds, many times what the burst needs, so
-# a sender that stops asking loses the records of the source without acknowledgements while the run
-# still watches.
+# stay undecided, is lowered from its five minutes to 60 seconds, about three times what the burst
+# needs, so a sender that stops asking loses the records of the source without acknowledgements while
+# the run still watches.
 #
 # The baseline relay and emitter run on node-1 with the baseline ingestor, so node-2 and node-3 carry
 # nothing but this scenario and a node-2 that stops sending leaves the baseline path alone.
@@ -44,12 +47,12 @@ crowded_sender_sources=(acked unacked)
 crowded_sender_relays=16
 # Every relay holds the records of one source, in Kafka messages of this many records each, and gets
 # this many of those messages.
-crowded_sender_payload_records=50
-crowded_sender_payloads=7
-# The characters of a record's content. With the records of a relay, they make its batch: 350 records
-# of 16,000 characters are 5.6 MB, below the 6 MiB at which a route sends what it holds, so every
-# relay gets one batch. A Kafka message of 50 such records is about 800 KB, below the 1 MB a broker
-# and its producers take by default.
+crowded_sender_payload_records=40
+crowded_sender_payloads=15
+# The characters of a record's content. With the records of a relay, they make its batch: 600 records
+# of 16,000 characters are 9.6 MB, below the 10 MiB at which a route sends what it holds before its
+# ten seconds, so every relay gets one batch. A Kafka message of 40 such records is about 650 KB,
+# below the 1 MB a broker and its producers take by default.
 crowded_sender_content_bytes=16000
 # Where each part runs: the small sender runs both sources, and the small receiver owns the relays and
 # the emitter that reads them.
@@ -61,9 +64,10 @@ crowded_sender_baseline_node='node-1'
 # What each small server may keep at most for relay deliveries. More would hold more of the burst at
 # once, and the run would not exercise what it is for.
 crowded_sender_most_memory=$((64 * 1024 * 1024))
-crowded_sender_delivery_timeout='20s'
-# The longest both bursts may take to arrive. A healthy pair of servers delivers them within seconds.
-crowded_sender_settle_bound=120
+crowded_sender_delivery_timeout='60s'
+# The longest both bursts may take to arrive. A healthy pair of servers delivers them in about half a
+# minute: the routes' ten seconds, then four waves of the receiver's emitter, five seconds apart.
+crowded_sender_settle_bound=180
 
 crowded_sender_fail() {
     recovery_fail "$@"

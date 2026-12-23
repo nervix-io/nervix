@@ -78,8 +78,8 @@ jq -c '.[]' "${artifact_dir}/fixtures/crowded-sender-acked.ndjson" "${artifact_d
     >"${tmp_dir}/full-accepted.ndjson"
 [[ "$(jq -r '.event_id' "${tmp_dir}/full-accepted.ndjson" | sort -u | wc -l)" == "$(crowded_sender_records)" ]] \
     || fail 'two records of the bursts share an event id'
-# Every relay gets one batch: its records stay below the 6 MiB at which a route sends what it holds.
-((relay_records * crowded_sender_content_bytes < 6 * 1024 * 1024)) \
+# Every relay gets one batch: its records stay below the 10 MiB at which a route sends what it holds.
+((relay_records * crowded_sender_content_bytes < 10 * 1024 * 1024)) \
     || fail 'the records of one relay reach the size at which a route sends what it holds'
 
 # --- The graph and its placement ------------------------------------------------------------------
@@ -93,7 +93,7 @@ for source in "${crowded_sender_sources[@]}"; do
     ingestor="$(sed -n "/^CREATE KAFKA TOPIC INGESTOR sender_${source}\$/,/;\$/p" "${graph}" | tr -s '[:space:]' ' ')"
     [[ -n "${ingestor}" ]] || fail "the graph has no ingestor for the ${source} source"
     for lane in $(jq -r '.[]' <<<"$(crowded_sender_lanes "${source}")"); do
-        grep -Fq " TO sender_relay_${lane} INHERIT ALL WHERE lane = ${lane} UNPARAMETRIZED FLUSH EACH 1s MAX BATCH SIZE 6MiB" \
+        grep -Fq " TO sender_relay_${lane} INHERIT ALL WHERE lane = ${lane} UNPARAMETRIZED FLUSH EACH 10s MAX BATCH SIZE 10MiB" \
             <<<"${ingestor}" || fail "the ${source} source does not write relay ${lane} in one batch"
     done
 done
@@ -103,6 +103,10 @@ for ((relay = 1; relay <= crowded_sender_relays; relay++)); do
     grep -Eq "sender_relay_${relay}(,|\$)" <(sed -n '/^CREATE KAFKA TOPIC EMITTER/,/ATTACHED/p' "${graph}") \
         || fail "the emitter does not read relay ${relay}"
 done
+# The receiver's emitter holds what it takes for up to five seconds, longer than a sender's longest
+# wait between two asks, so the receiver turns deliveries away while it waits.
+grep -Fq ' INHERIT ALL FLUSH EACH 5s MAX BATCH SIZE 64MiB; COMMIT;' <<<"${graph_words}" \
+    || fail "the receiver's emitter does not hold its rows long enough to turn deliveries away"
 grep -Fq "TOPIC 'chaos_sender_unacked_input' OFFSET BY CONSUMER GROUP 'chaos_sender_unacked' START AT EARLIEST MODE NO ACK " \
     <<<"${graph_words}" || fail 'the second source is not one without acknowledgements'
 # Every Kafka message holds a JSON array of records, which the sources' codec unfolds.

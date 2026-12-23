@@ -935,7 +935,7 @@
         {
           "id": "crowded-sender",
           "shard": 16,
-          "budget_minutes": 12,
+          "budget_minutes": 15,
           "note": "the chaos reproduction of Node Memory 37; budget estimated before the first CI measurement",
           "run": ["crowded-sender"]
         },

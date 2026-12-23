@@ -263,7 +263,7 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/state-defaults.plexus`, `state-defaults-expected.jq` | The [state-defaults](#state-defaults) domain's graph, whose two junctions take the defaults of a materialized state no record reaches, and the two results each accepted reading must make |
 | `fixtures/slow-replica.plexus`, `slow-replica-expected.jq` | The [slow-replica](#slow-replica) domain's graph with the rules that place it and its one replica, and the result each accepted record must make. The records are those of `fixtures/generate-stateful.jq` |
 | `fixtures/crowded-relays.plexus`, `fixtures/generate-crowded-relays.jq` | The [crowded-relays](#crowded-relays) domain's graph and its burst records: sixteen relays that two Kafka sources write to and one emitter reads, and eight records of each source for every relay |
-| `fixtures/crowded-sender.plexus`, `fixtures/generate-crowded-sender.jq` | The [crowded-sender](#crowded-sender) domain's graph and its burst records: sixteen relays, eight that an acknowledged Kafka source writes to and eight that a source without acknowledgements writes to, one emitter that reads them all, and 350 records of 16,000 characters for every relay, in Kafka messages of 50 records each |
+| `fixtures/crowded-sender.plexus`, `fixtures/generate-crowded-sender.jq` | The [crowded-sender](#crowded-sender) domain's graph and its burst records: sixteen relays, eight that an acknowledged Kafka source writes to and eight that a source without acknowledgements writes to, one emitter that reads them all, and 600 records of 16,000 characters for every relay, in Kafka messages of 40 records each |
 | `fixtures/hostname-handover.plexus`, `fixtures/generate-hostname-handover.jq` | The graph each [hostname-handover](#hostname-handover) domain installs with its own hostnames, path, node and output topic, and the records of one client, which take turns over its routes and each name the node, the hostname and the path they are posted to |
 | `fixtures/wasm/processors/branch-counter.wat` | The stateful scenario's prebuilt WASM guest, in WebAssembly text |
 | `fixtures/wasm/processors/row-holder.wat` | The [slow-replica](#slow-replica) scenario's prebuilt WASM guest, in WebAssembly text |
@@ -1176,7 +1176,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `slow-replica` | 3 | A [storage stall](#storage-stalls) of the node database of the node that keeps the one replica of a WASM processor's state, for 45 seconds, three times the `ACK TIMEOUT` of the source | 1 s, and three bursts of one source: before, during and after the stall | 1,000, 1,200 s |
 | `kept-connections` | 1 or 3 | None; on three nodes up to 200 alterations that replace the ingestors of three WebSocket endpoints and an HTTP endpoint and outlast their pause, then thirty statements, one at a time, that pause and rebuild the domain or drop one of the ingestors that answer | 1 s, and up to 80 WebSocket frames and 20 posts a second through each node, each sent once | 1,000, 1,800 s |
 | `crowded-relays` | 3 | None; a server with 1 GiB of memory owns sixteen relays, and two sources on the other nodes send to all of them at once, while it has room for three deliveries at a time | 1 s, and one burst load of an acknowledged and an unacknowledged source | 180, 1,200 s |
-| `crowded-sender` | 3 | None; a server with 1 GiB of memory sends a large batch to each of sixteen relays on another server with 1 GiB at once, more than its memory for deliveries holds, while the receiver has room for two deliveries at a time | 1 s, and one burst load of an acknowledged and an unacknowledged source | 180, 1,200 s |
+| `crowded-sender` | 3 | None; a server with 1 GiB of memory sends a large batch to each of sixteen relays on another server with 1 GiB at once, more than both servers' memory for deliveries holds, while the receiver's emitter keeps its rows for up to five seconds | 1 s, and one burst load of an acknowledged and an unacknowledged source | 180, 1,200 s |
 | `hostname-handover` | 3 | A follower isolated from the other nodes while two hostnames pass from one domain to another, one release and one claim each, and healed once both claims are answered | 1 s, and HTTP posts at up to 240 a second to the isolated node and 160 a second to the other two, each sent once | 1,000, 1,800 s |
 
 A fixture runs out when the load has produced its last record, so its size bounds how long faults
@@ -5422,32 +5422,35 @@ free, so the server never asked again, and every delivery it held failed once it
 
 **The two small servers.** `compose.crowded-sender.yaml` gives node-2 and node-3 1 GiB of memory
 each. Each keeps a sixteenth of that, 64 MiB, for relay deliveries. Node-2, the sender, keeps the
-encoded body of every delivery it has on its way until the receiver takes it, so it can hold about
-eleven of the scenario's batches at a time. Node-3, the receiver, reserves about 21 MiB of its own
-for each of them before their rows are sent, for the rows and the most that decoding them may take,
-so it takes two at a time and holds every other one back. The run reads both 64 MiB from the nodes'
-metrics, and more than that fails it as an injection failure, as does a burst that node-2's memory
-for deliveries could hold at once.
+encoded body of every delivery it has on its way until the receiver takes it, so it holds six of the
+scenario's batches of about 9.2 MiB at a time. Node-3, the receiver, reserves about 25 MiB of its
+own for each of them before their rows are sent, for the rows and the most that decoding them may
+take, and keeps what the rows decode into while its emitter holds them. The emitter writes what it
+holds every five seconds, so node-3 takes five batches and then has no room until the emitter
+writes. A delivery that waits for room longer than its sender waits between two asks at most, 2.5
+seconds, is turned away and held back. The run reads both 64 MiB from the nodes' metrics, and more
+than that fails it as an injection failure, as does a burst that node-2's memory for deliveries
+could hold at once.
 
 **The graph.** `fixtures/crowded-sender.plexus` runs in its own domain, `chaos_sender`. Node-3 owns
-its sixteen unparametrized relays and the emitter that reads them all. Node-2 runs both sources: an
-acknowledged Kafka source writes to relays 1 to 8, and a [source without
-acknowledgements](#sources-without-acknowledgements) to relays 9 to 16. A Kafka message holds 50
-records as a JSON array, which both sources' JAQ codec unfolds. Every route holds what it reads for
-a second, up to 6 MiB, so each relay gets its records in one batch. The run places every
-part with `RELOCATE` before `START`, and reads its owner from `DESCRIBE`.
+its sixteen unparametrized relays and the emitter that reads them all, which writes what it holds
+every five seconds. Node-2 runs both sources: an acknowledged Kafka source writes to relays 1 to 8,
+and a [source without acknowledgements](#sources-without-acknowledgements) to relays 9 to 16. A Kafka
+message holds 40 records as a JSON array, which both sources' JAQ codec unfolds. Every route holds
+what it reads for ten seconds, up to 10 MiB, so each relay gets its records in one batch. The run
+places every part with `RELOCATE` before `START`, and reads its owner from `DESCRIBE`.
 
 **The sequence.**
 
 1. The baseline relay and emitter move to node-1, where the baseline ingestor runs, so that node-2
    and node-3 carry nothing but this scenario. `REMOTE_RELAY_TOTAL_TIMEOUT`, the longest a delivery
-   may stay undecided, is lowered from five minutes to 20 seconds. The burst needs a small part of
+   may stay undecided, is lowered from five minutes to 60 seconds. The burst needs about a third of
    that, and a sender that stops asking loses records while the run still watches.
-2. While the domain is stopped, each source gets a [burst](#burst-loads) of 2,800 records, 350 of
-   16,000 characters for each of its relays, in Kafka messages of 50 records. `START` follows, and a
-   second later node-2 has sixteen batches of about 5.4 MiB to deliver at once, 90 MB, more than
-   its 64 MiB hold.
-3. Within 120 seconds the output must hold all 5,600 records and stand still for three observations
+2. While the domain is stopped, each source gets a [burst](#burst-loads) of 4,800 records, 600 of
+   16,000 characters for each of its relays, in Kafka messages of 40 records. `START` follows, and
+   ten seconds later node-2 has sixteen batches to deliver at once, 155 MB: more than its 64 MiB and
+   node-3's together hold.
+3. Within 180 seconds the output must hold all 9,600 records and stand still for three observations
    about five seconds apart. Each observation also keeps what both servers report: the memory their
    deliveries hold, how often node-3 turned a delivery away for want of room, and how often node-2
    was turned away.
@@ -6139,7 +6142,7 @@ shards:
 | 13 | `lifetimes-1` 20; `lifetimes-1-cluster-restart` 22; `lifetimes-3` 22; `repartition-inherited-holder-crash` (`--partitioning inherited --fault holder-crash`) 20; `returning-branch` 15 |
 | 14 | `lifetimes-3-owner-crash`, `lifetimes-3-owner-partition`, `lifetimes-3-cluster-restart` 25 each; `repartition-sequential-group-holder-crash` (`--partitioning inherited-group --growth sequential --fault holder-crash`) 23; `credential-renewal` 8 |
 | 15 | `stateful-partitions-3-owner-crash` 25; `inspection-partitions-3-owner-crash` 30; `alteration-handover` 12; `repartition-holder-crash` 20; `iceberg-commit-drop-1` 8; `held-rows` 12 |
-| 16 | `binding-endpoints-1` 10; `binding-endpoints-3-owner-stop`, `binding-endpoints-3-owner-crash`, `binding-endpoints-1-cluster-restart` 12 each; `key-failures` 10; `repartition-claimant-crash` 21; `repartition-sequential-leader-crash` (`--partitioning inherited --growth sequential --fault leader-crash`) 20; `crowded-sender` 12 |
+| 16 | `binding-endpoints-1` 10; `binding-endpoints-3-owner-stop`, `binding-endpoints-3-owner-crash`, `binding-endpoints-1-cluster-restart` 12 each; `key-failures` 10; `repartition-claimant-crash` 21; `repartition-sequential-leader-crash` (`--partitioning inherited --growth sequential --fault leader-crash`) 20; `crowded-sender` 15 |
 | 17 | `ingestor-metrics-owner-crash`, `emitter-metrics-owner-crash` 10 each; `graceful-stop` 12; `correlator-comparison` 12; `alteration-handover-error-arm` (`--replaces error-arm`) 12; `inspection-3-owner-crash` 30; `repartition-sequential-holder-crash` (`--partitioning inherited --growth sequential --fault holder-crash`) 22; `stateful-3-owner-restart-then-crash` 12 |
 | 18 | `capability-roll` 10; `parameter-return` 9; `parameter-live` 7; `prerequisite-refusal` 10; `acknowledgements` 15; `inferencer-errors` 8; `repartition-holder-loss` (`--fault holder-crash --state-replicas 0`) 24; `new-keys` 12; `stopped-requests-1` 12 |
 
@@ -6285,7 +6288,7 @@ A few soak entries need explanation:
   measure it again.
 - **`crowded-sender`.** The chaos reproduction of [Node Memory
   37](https://app.clickup.com/t/1k5v1m797ez), so a small server that stops asking for the deliveries
-  it holds back cannot return unnoticed. It joins shard 16, the lightest, with 12 minutes. Its budget
+  it holds back cannot return unnoticed. It joins shard 16, the lightest, with 15 minutes. Its budget
   is an estimate until the first runs on the CI worker against the image of the fix measure it.
 - **`stopped-confirmations`.** The chaos reproduction of [Graceful stop: Kafka consumer group had no
   committed offset 10s after STOP delivered every payload](https://app.clickup.com/t/1k5v1m797b5),
