@@ -782,6 +782,7 @@ CHAOS_AWS_CLI_IMAGE="${chaos_aws_cli_image}" \
 CHAOS_ICEBERG_CATALOG_IMAGE="${chaos_iceberg_catalog_image}" \
 CHAOS_STAGING_DIR="${tmp_dir}/storage" \
 CHAOS_ENDPOINT_DIR="${tmp_dir}" \
+CHAOS_ANSWERS_DIR="${tmp_dir}" \
 CHAOS_ENDPOINT_INTERVAL_MS="250" \
 CHAOS_STATE_LOAD_FILE="${expected}" \
 CHAOS_STATE_LOAD_INTERVAL_MS="1000" \
