@@ -80,8 +80,6 @@ pub(crate) struct OutboundByteStreamRequest {
     pub(crate) class: PoolClass,
     pub(crate) name: &'static str,
     pub(crate) body: ChargedBytes,
-    /// What may end the opening besides the liveness of the peer: only a deadline its caller named.
-    pub(crate) deadline: Option<crate::ExchangeDeadline>,
     pub(crate) admission: RequestAdmission,
     /// The stream the request leased before it encoded its payload.
     pub(crate) lease: StreamLease,
@@ -427,7 +425,6 @@ impl TransportState {
             class,
             name,
             body,
-            deadline,
             admission,
             lease,
             wait_for_inbound_slot,
@@ -445,7 +442,9 @@ impl TransportState {
                     body: Some(body),
                     response_class: class,
                     response_limit: class.control_body_limit(&self.executor),
-                    deadline,
+                    // Only the liveness of the peer and its connection ends an opening that has
+                    // been sent.
+                    deadline: None,
                     headers: &[],
                 },
             )

@@ -71,6 +71,14 @@ pub(crate) struct StateInspectionCursor {
     pub(crate) position: Option<StateTablePosition>,
 }
 
+impl StateInspectionCursor {
+    /// Whether both cursors stand among the same rows. The rows of another state identity are other
+    /// rows, and the positions of another partition count name other partitions.
+    pub(crate) fn shares_rows_with(&self, other: &Self) -> bool {
+        self.schema == other.schema && self.epoch == other.epoch
+    }
+}
+
 /// How far a read of a WASM processor's guest state has come: the last branch entry it returned.
 ///
 /// The read goes on from that entry whatever its guests have saved and whichever branches a reset

@@ -3,12 +3,12 @@
 //! Layer: control plane.
 //! - **Owns.** Projecting an observed failure to its fixed refusal, growing an inspection's charge
 //!   without waiting while it holds part of its class, the memory an owner page and a whole read
-//!   hold and the order they take it in, the node runs a read is bound to, the unit owner an
-//!   inspection asks, complete count accumulation, the distinct names of the columns a section
-//!   appends to its payload, and the command result that carries a read's envelope beside its
-//!   requested projection.
-//! - **Depends on.** Committed schedules, gossip's live runs, typed inspection identities and
-//!   bounded execution.
+//!   hold and the order they take it in, the node runs a read is bound to, the wait for a committed
+//!   state a read was planned by, the unit owner an inspection asks, complete count accumulation,
+//!   the distinct names of the columns a section appends to its payload, and the command result
+//!   that carries a read's envelope beside its requested projection.
+//! - **Depends on.** Committed schedules and the revisions a node has applied, gossip's live runs,
+//!   typed inspection identities and bounded execution.
 //! - **Must not know.** How any kind of state is held, captured, carried or encoded.
 
 #![cfg_attr(
@@ -25,8 +25,8 @@ use nervix_client_wire::{
 };
 use nervix_execution::{AdmissionError, Executor, MemoryClass, Reservation};
 use nervix_models::{
-    ClusterNodeIncarnation, ClusterNodeName, DomainSchedule, Expression, FieldName,
-    InspectionFormat, NodeSchedule, ParseAsType, SchemaField, StateInspectionCounts,
+    ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, DomainSchedule, Expression,
+    FieldName, InspectionFormat, NodeSchedule, ParseAsType, SchemaField, StateInspectionCounts,
     StateInspectionRejection, Unit,
 };
 
@@ -55,6 +55,27 @@ impl SessionServiceImpl {
             .into_iter()
             .map(|(node_id, node)| (node_id, node.incarnation))
             .collect()
+    }
+
+    /// The run of this node that a read planned now is bound to.
+    pub(super) fn local_run(&self) -> ClusterNodeIdentity {
+        ClusterNodeIdentity::new(
+            self.inner.consensus.local_node_id().clone(),
+            self.inner.cluster.local_incarnation(),
+        )
+    }
+
+    /// Waits until this node has applied the committed state at `revision`, and tells whether it
+    /// has. A node that stops applies no further state.
+    pub(super) async fn has_applied(&self, revision: u64) -> bool {
+        let Some(earlier) = revision.checked_sub(1) else {
+            return true;
+        };
+        self.inner
+            .consensus
+            .wait_for_runtime_revision_after(earlier)
+            .await
+            .is_some()
     }
 }
 

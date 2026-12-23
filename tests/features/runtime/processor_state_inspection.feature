@@ -542,10 +542,10 @@ Feature: Bounded typed reorderer and correlator state inspection
       """
     Then the background Plexus execution is still running after "2s"
     # Once the memory is released, the owner's page runs again within the share its first row
-    # needed: it returns that row, and its continuation carries the other.
+    # needed and carries that row. The reply then asks the owner for the next page, with the other.
     When bulk memory on every node is released
     Then within "30s" the background Plexus execution reaches a successful outcome
-    And the background read answered 1 row of 2 from a remote owner
+    And the background read answered 2 rows of 2 from a remote owner
 
   @processor_state_inspection
   Scenario Outline: A reorderer read the bulk memory cannot hold in one page pages through every held row
@@ -586,13 +586,13 @@ Feature: Bounded typed reorderer and correlator state inspection
     And http payload for tenant "west" with value 6 and a 1048576 byte message is posted to host "paged-reorderer-{{test_id}}.example.com" path "/events"
     Then within "30s" a client of every node sees reorderer "held" hold 6 rows
     # Each held row carries a 1 MiB message. Gathering takes that value's bytes, the remaining
-    # columns, the selection indices and the branch runs. A page
-    # read through another node also sets the row's bytes aside for the body that carries it. With
-    # 5 MiB left on the reorderer's owner, its reads of its own state return four rows a page and
-    # every other node's reads two, each page ending where the next row no longer fits, and the rest
-    # follow on the next pages. Every other node keeps the room it takes to receive those pages.
+    # columns, the selection indices and the branch runs. A page for another node also sets the
+    # row's bytes aside for the body that carries it. With 5 MiB left on the reorderer's owner, a page
+    # for a reader on its own node holds four rows and one for another node two. Each ends where the
+    # next row no longer fits, and the read goes on with the owner's next page. Every other node keeps
+    # the room it takes to receive those pages.
     When bulk memory on the owner of the last read processor keeps only "5242880" bytes free
-    Then a client of every node reads reorderer "held" state at the default limit in more than one page with unchanged complete counts
+    Then a client of every node reads reorderer "held" state at the default limit with every row once from more than one page of its owner
     When bulk memory on every node is released
     Then within "30s" every node reserves only the bulk memory the scenario holds
 

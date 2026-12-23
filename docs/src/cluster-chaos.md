@@ -535,7 +535,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-backup-state` | The [deduplicator and window verdict](#backup-cycles) over an exact set of outputs and one with replayed copies. It also checks the outputs that a restore which lost deduplicator keys, lost or doubled a window's retained rows, changed a record or dropped an output would produce, and malformed and missing inputs |
 | `just test-chaos-stateful-verifiers` | The state, clock and window verdicts, with a branch's reported reset accepted only where its output shows it and every other loss silent, and the per-key order of a per-partition emitter across a branch's previous and current partitions; the milestone's checkpoint wait over a typed WASM state page that is confirmed, unconfirmed, left entries unread or was refused; and the stateful placement read from every entity's `DESCRIBE` answer, `DESCRIBE INFERENCER`'s unit lines included, unprefixed for a single unit and under each partition's label, on the state owner and off a faulted one |
 | `just test-chaos-repartition-verifiers` | The option rules of [repartition](#repartition), its reader and window predicates, and its recovery and transition verdicts against synthetic transcripts: a replicated holder crash that reported every forced recovery, a moved unit with no recovery report or still on the killed node, a replicated deployment that reset a holding unit, a fault whose node owned nothing, a holder crash without replicas that reported every reset and one whose holder lost a key without naming its component or reported a promotion; a killed leader that owned no stateful unit, one whose units reported their recovery and one whose moved unit reported none; a transition open at the fault that retired, one whose holder had already given its key away, one that never retired or had retired before the fault, a node still in the previous epoch or counting a pending key, a retirement logged before the fault, a change to another count and a materialized row lost while the transition retired; and a [sequential growth](#sequential-growth) whose fault and restart landed while the sources disagreed and whose agreed layout was published once, one whose fault came after the sources agreed or while a reader still read, one whose reader resumed or waited for something else before the second source grew or listed fewer units, one whose parametrizer left its previous layout before the second source grew, and one that logged a failed topology publication after the sources agreed. The stateful self-test judges the processors' reported resets and the partitioned emitter's order |
-| `just test-chaos-inspection-verifiers` | The option rules of `--inspect-state`; its [reads](#state-inspection-during-failover) through the production CLI requests, which take the answer from stdout when the report of a refused read lands inside it or comes first, when a JSON Lines read is refused after its records and when other output on stderr lands inside its records or inside `DESCRIBE CLUSTER`; the observation normalizer; and the verdict on passing evidence and on each way a report can name the wrong owner, process or stage, lose durable state, hold rows its input never carried or accept a stale continuation |
+| `just test-chaos-inspection-verifiers` | The option rules of `--inspect-state`; its [reads](#state-inspection-during-failover) through the production CLI requests, which take the answer from stdout when the report of a refused read lands inside it or comes first, when a JSON Lines read is refused after its records and when other output on stderr lands inside its records or inside `DESCRIBE CLUSTER`; the observation normalizer; and the verdict on passing evidence and on each way a report can name the wrong owner, process or stage, lose durable state, hold rows its input never carried, or resume a continuation that is refused, leaves out a key or returns one again |
 | `just test-chaos-lifetimes-verifiers` | The option rules of `lifetimes`, and its [verdicts](#lifetimes) against synthetic ledgers: records enriched with their branch's profile, with an ignored lower or equal timestamp's version, or before a replacement applied; a lost parked record; repeats with and without a fault, before and past the milestone; generated rows of a state never held or going back; malformed and lost windows; a rotation that evicted nothing; an expiring branch that never expired or kept its first profile; a lost late record; and buffered records that were not held or waited for their flush interval |
 | `just test-chaos-endpoint-verifiers` | The option rules of `endpoints`, and its [route and WebSocket verdicts](#endpoints) against synthetic ledgers: accepted records that reach both domains, or a withdrawn domain's route; a lost, repeated, altered or unsent record; a record never accepted or abandoned; a client that stopped early; a bound route that answered 404; a retained connection that was refused with 1013, closed otherwise or not probed; a delivered probe; and a lost, repeated or altered frame |
 | `just test-chaos-correctness-harness` | The [correctness harness](#correctness-reproductions) against stand-ins and synthetic evidence: the rules of `--expect-failure`; a burst's record and accepted ledger, including a producer that delivered part of it; negative-outcome counters that stayed, rose through ended waits, failed trees or unsent records, went back, are missing, or cannot be read; message-error counters that rose, went back or cannot be read, and only of the named node; the strict verdict on an exact delivery, on replay duplicates, a lost, changed or unexpected record, rising counters, an error event inside the window, an expected error event counted apart from them, a quiet window an observer did not follow throughout, and sources that share an event ID; its expected failures reported once and never delivered, delivered, reported short or over, beside another error event or a lost record, not accepted, or without their counters; and every outcome of an expected failure |
@@ -2533,16 +2533,15 @@ way. The run reads in four phases:
 **The verdict.** `verify-inspection-evidence.sh` judges `stateful/inspection/` into
 `stateful/verdict-inspection.json`:
 
-- **Pages.** Every page lists each execution unit once, its counts are the sum of its units', every
-  branch is `alpha` or `beta`, and it leaves nothing it selected unread.
-- **Owners.** Every unit names the owner `DESCRIBE` names at that time, and was served by that node
-  in the incarnation `DESCRIBE CLUSTER` lists for it then. Its owner is never among its replicas.
-  At the milestone the owner is the state owner. During the outage and the failover it is never the
-  killed node.
-- **Stages.** Processor state reads as `live`. A materialized relay reads as `live` or `stored`: a
-  promoted owner whose relay execution has not started yet answers from the copy its own storage
-  holds, and labels the read `stored`. The run cannot force that answer, so the verdict records the
-  stages it saw.
+- **Answers.** A state table carries as many rows as it counts. The WASM page lists each execution
+  unit once, and its counts are the sum of its units'. In both, every branch is `alpha` or `beta`,
+  and no answer leaves anything it selected unread.
+- **Owners.** A state table names no execution unit and no node, so the WASM page stands for the
+  owners. Every unit of it names the owner `DESCRIBE` names at that time, and was served by that
+  node in the incarnation `DESCRIBE CLUSTER` lists for it then. Its owner is never among its
+  replicas. At the milestone the owner is the state owner. During the outage and the failover it is
+  never the killed node.
+- **Stages.** Every unit of the WASM page reads as `live`, and the verdict records the stages it saw.
 - **The outage.** An outage read, and each failover attempt before its page, is either refused as
   `owner_unavailable`, `not_ready` or `deadline`, or is a page a live owner served.
 - **Durable state.** At the milestone the state is known exactly: both branches hold profile
@@ -2557,12 +2556,14 @@ way. The run reads in four phases:
   owner the failover left. The correlator's records are not replicated, so its `held` batch may be
   lost with the killed owner. After the fault, neither holds a row its input never carried. After
   recovery, both hold the `recovered` batch.
-- **The continuation.** The milestone's continuation, resumed after recovery, is refused as
-  `stale_continuation`.
+- **The continuation.** The milestone's continuation points at the last key its page returned.
+  Resumed after recovery, the read goes on after that key and reaches the end, although another node
+  has owned the deduplicator since and more keys have arrived. It returns every other key of the
+  milestone, none of that page's keys again, and no key twice.
 
 No read is answered by a replica beside the owner: every read is answered by the unit's current
 owner. A failing verdict is a product finding. `results/stateful-progress.json` records the owners,
-stages, outage refusals and failover refusals the verdict saw, and the answer to the stale
+stages, outage refusals and failover refusals the verdict saw, and the answer to the resumed
 continuation.
 
 ### Repartition

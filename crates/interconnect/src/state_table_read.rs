@@ -48,6 +48,9 @@ pub struct ReadStateTablePage {
     pub domain: DomainName,
     pub table: StateTableRef,
     pub unit: Unit,
+    /// The committed state the reader planned the page by. The owner answers once it has applied
+    /// that state too.
+    pub control_revision: u64,
     /// The identity of the table's state, which the rows must be laid out by.
     pub schema: SchemaFingerprint,
     /// The partition epoch the reader chose the unit under.
@@ -68,6 +71,13 @@ pub struct ReadStateTablePage {
     /// The encoded bodies the reader's currently free bulk memory can hold with their decoding
     /// charge. This limits optional rows. The first row is still eligible for admission.
     pub preferred_body_bytes: u32,
+    pub time: StatePageTime,
+    pub target: ClusterNodeIdentity,
+}
+
+/// How long the owner of a unit may take for one page, from when the request arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, Serialize, Deserialize)]
+pub struct StatePageTime {
     /// How long the owner may go on examining rows. It then answers with what it found, so the
     /// reader waits for that answer for as long as the owner lives.
     pub examines_for: Duration,
@@ -75,7 +85,6 @@ pub struct ReadStateTablePage {
     /// memory. It is no shorter than `examines_for`: a reader that shares its time among several
     /// units still waits for each of them as long as it waits at all.
     pub begins_within: Duration,
-    pub target: ClusterNodeIdentity,
 }
 
 impl ReadStateTablePage {
@@ -135,7 +144,25 @@ pub struct StatePageBody {
     pub digest: [u8; 32],
 }
 
-pub type StateTablePageReply = Result<StateTablePageDescriptor, StateInspectionRejection>;
+/// Why the owner of a unit answers no page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, Serialize, Deserialize)]
+pub enum StateTablePageRefusal {
+    /// The reader's plan no longer holds. The owner has applied the later committed state at
+    /// `revision`, and the unit does not answer there as the plan expects. The reader plans again
+    /// once it has applied that state too.
+    Superseded {
+        revision: u64,
+    },
+    Rejected(StateInspectionRejection),
+}
+
+impl From<StateInspectionRejection> for StateTablePageRefusal {
+    fn from(reason: StateInspectionRejection) -> Self {
+        Self::Rejected(reason)
+    }
+}
+
+pub type StateTablePageReply = Result<StateTablePageDescriptor, StateTablePageRefusal>;
 
 /// What a page may still put into its descriptor, counted from above while the page grows.
 ///
@@ -356,6 +383,7 @@ mod tests {
             domain: arbitrary.name(),
             table: table(arbitrary),
             unit: arbitrary.unit(),
+            control_revision: arbitrary.entropy().any_u64(),
             schema: arbitrary.schema_fingerprint(),
             epoch: PartitionEpochNumber::new(arbitrary.positive_u64()),
             copies,
@@ -368,8 +396,10 @@ mod tests {
             preferred_body_bytes: u32::from_le_bytes(std::array::from_fn(|_| {
                 arbitrary.entropy().byte()
             })),
-            examines_for: Duration::from_nanos(arbitrary.entropy().any_u64()),
-            begins_within: Duration::from_nanos(arbitrary.entropy().any_u64()),
+            time: StatePageTime {
+                examines_for: Duration::from_nanos(arbitrary.entropy().any_u64()),
+                begins_within: Duration::from_nanos(arbitrary.entropy().any_u64()),
+            },
             target: ClusterNodeIdentity::new(
                 arbitrary.name(),
                 ClusterNodeIncarnation::new(arbitrary.positive_u64().get()),
@@ -412,6 +442,21 @@ mod tests {
         }
     }
 
+    fn refusal(arbitrary: &mut Arbitrary<'_>) -> StateTablePageRefusal {
+        if arbitrary.entropy().flag() {
+            return StateTablePageRefusal::Superseded {
+                revision: arbitrary.entropy().any_u64(),
+            };
+        }
+        let reason = arbitrary.entropy().pick([
+            StateInspectionRejection::OwnerUnavailable,
+            StateInspectionRejection::NotReady,
+            StateInspectionRejection::ReplyTooLarge,
+            StateInspectionRejection::InvalidCondition,
+        ]);
+        StateTablePageRefusal::Rejected(reason)
+    }
+
     #[test]
     fn bolero_state_table_page_messages_round_trip() {
         let runtime = runtime();
@@ -424,12 +469,7 @@ mod tests {
                 let reply: StateTablePageReply = if arbitrary.entropy().flag() {
                     Ok(descriptor(&mut arbitrary))
                 } else {
-                    Err(arbitrary.entropy().pick([
-                        StateInspectionRejection::OwnerUnavailable,
-                        StateInspectionRejection::NotReady,
-                        StateInspectionRejection::ReplyTooLarge,
-                        StateInspectionRejection::InvalidCondition,
-                    ]))
+                    Err(refusal(&mut arbitrary))
                 };
                 runtime.block_on(async {
                     let executor = Executor::default();

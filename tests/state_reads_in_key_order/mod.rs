@@ -29,6 +29,7 @@ use crate::{
 };
 
 mod examined;
+mod held_pages;
 
 /// Records a scenario has ready to arrive while it reads state.
 #[derive(Debug, Default)]

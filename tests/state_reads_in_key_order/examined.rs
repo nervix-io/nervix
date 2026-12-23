@@ -42,15 +42,13 @@ async fn examines_only_selected_branches(
             .domain_node()
             .assured("a state table belongs to a domain node")
             .clone();
-        world
-            .fault_injection
-            .count_examined_branches(entity.clone());
+        world.fault_injection.count_examined_state(entity.clone());
         let state = state_read(&client, statement.clone()).await;
         let page = state_table(&state);
         assert!(page.continuation.is_none(), "one reply ends: {statement}");
         assert_eq!(page.rows, expected_rows, "rows of {statement}");
         assert_eq!(
-            world.fault_injection.examined_branches(&entity),
+            world.fault_injection.examined_state(&entity).branches,
             expected_branches,
             "branches examined by {statement}"
         );

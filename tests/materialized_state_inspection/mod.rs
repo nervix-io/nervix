@@ -966,16 +966,21 @@ async fn relay_owner_keeps_only_bytes_free(world: &mut ScenarioWorld, room: Stri
     );
 }
 
-/// Reads every page of `relay`'s materialized state from a client of each node that does not own
-/// the relay's unit, at the node's default row bound. Each read must take more than one page with
-/// rows and return every row once, and only the page that ends the read may find no row left.
+/// Reads `relay`'s materialized state to its end from a client of each node that does not own the
+/// relay's unit, at the node's default row bound. Each read must return every row once although the
+/// owner answered it in more than one page, and only the reply that ends the read may find no row
+/// left.
 #[then(
     expr = "a client of every other node reads relay {string} materialized state at the default \
-            limit in more than one page with unchanged complete counts"
+            limit with every row once from more than one page of its owner"
 )]
-async fn other_nodes_read_relay_in_pages(world: &mut ScenarioWorld, relay: String) {
+async fn other_nodes_read_relay_in_owner_pages(world: &mut ScenarioWorld, relay: String) {
     let relay = expand_placeholders(world, &relay);
     let entity = last_state(world).entity.clone();
+    let read_entity = entity
+        .domain_node()
+        .assured("a relay inspection names a domain node")
+        .clone();
     let described = describe_entity(world, &entity).await;
     let owner = described.single_or_first_owner();
     let total = described.rows;
@@ -989,8 +994,10 @@ async fn other_nodes_read_relay_in_pages(world: &mut ScenarioWorld, relay: Strin
             continue;
         }
         let client = client(world, &node).await;
+        world
+            .fault_injection
+            .count_examined_state(read_entity.clone());
         let mut branches = Vec::new();
-        let mut pages = 0_usize;
         let mut after = None::<String>;
         loop {
             nervix_primitives::task::consume_budget().await;
@@ -1011,7 +1018,7 @@ async fn other_nodes_read_relay_in_pages(world: &mut ScenarioWorld, relay: Strin
                 .assured("the fixture client reaches its node");
             assert!(
                 outcome.succeeded(),
-                "every page of the read answers node {node}: {}",
+                "every reply of the read answers node {node}: {}",
                 outcome.message
             );
             let state = outcome
@@ -1024,11 +1031,8 @@ async fn other_nodes_read_relay_in_pages(world: &mut ScenarioWorld, relay: Strin
             let returned = observed_rows(state);
             assert!(
                 !returned.is_empty() || table.continuation.is_none(),
-                "every page that goes on returns at least one row"
+                "every reply that goes on returns at least one row"
             );
-            if !returned.is_empty() {
-                pages += 1;
-            }
             for row in returned {
                 branches.push(row["branch"].to_string());
             }
@@ -1037,11 +1041,15 @@ async fn other_nodes_read_relay_in_pages(world: &mut ScenarioWorld, relay: Strin
                 None => break,
             }
         }
-        assert!(pages > 1, "node {node} read every row in one page");
+        let examined = world.fault_injection.examined_state(&read_entity);
+        assert!(
+            examined.pages > 1,
+            "one page of the owner held every row for node {node}"
+        );
         assert_eq!(
             u64::try_from(branches.len()).assured("bounded rows"),
             total,
-            "the pages returned every row to node {node}"
+            "the read returned every row to node {node}"
         );
         let returned = branches.len();
         branches.sort();

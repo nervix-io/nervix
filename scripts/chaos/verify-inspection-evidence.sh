@@ -7,11 +7,11 @@ set -euo pipefail
 # milestone, failover and recovery also hold the DESCRIBE placement (placement.json) and the live
 # incarnations DESCRIBE CLUSTER named (cluster.json) at that time.
 #
-# Every page must agree with itself and name, for each execution unit, the owner DESCRIBE names, as
-# the node that served it in that node's live incarnation, with the owner outside its replicas.
-# Running processor state reads as live; a materialized relay reads live or stored. A read of the
-# outage is refused as owner_unavailable, not_ready or deadline, or is answered by a live owner,
-# never by the killed one. After the fault, a relay profile, a deduplicator key, a guest checkpoint
+# Every answer must agree with itself. A state table carries its rows alone; a WASM page also names,
+# for each execution unit, the owner DESCRIBE names, as the node that served it in that node's live
+# incarnation, with the owner outside its replicas, and reads as live. A read of the outage is
+# refused as owner_unavailable, not_ready or deadline, or is answered by a live owner, never by the
+# killed one. After the fault, a relay profile, a deduplicator key, a guest checkpoint
 # and the rows the reorderer held at the milestone are still reported, the reorderer and the
 # correlator hold nothing their input never carried, the rows produced after recovery are held, and
 # the milestone's continuation goes on after the last key its page returned: it leaves out none of

@@ -28,7 +28,8 @@ pub(crate) struct BackgroundDescribe {
     task: AbortOnDropHandle<Result<CommandOutcome, Report<ClientError>>>,
 }
 
-fn described_entity(world: &ScenarioWorld, kind: &str, name: &str) -> DomainNodeRef {
+/// The entity of the scenario's domain that a step names by the kind its `DESCRIBE` writes.
+pub(crate) fn described_entity(world: &ScenarioWorld, kind: &str, name: &str) -> DomainNodeRef {
     let kind = match kind {
         "DEDUPLICATOR" => ModelKind::Deduplicator,
         "REORDERER" => ModelKind::Reorderer,

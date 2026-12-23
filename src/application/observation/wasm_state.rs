@@ -694,25 +694,14 @@ impl SessionServiceImpl {
         &self,
         revision: u64,
     ) -> Result<ConsensusRuntimeState, StateInspectionRejection> {
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let state = self.inner.consensus.current_runtime_state().await;
-            match state.revision.cmp(&revision) {
-                Ordering::Equal => return Ok(state),
-                Ordering::Greater => return Err(StateInspectionRejection::NotReady),
-                Ordering::Less => {
-                    if self
-                        .inner
-                        .consensus
-                        .wait_for_runtime_revision_after(state.revision)
-                        .await
-                        .is_none()
-                    {
-                        return Err(StateInspectionRejection::OwnerUnavailable);
-                    }
-                }
-            }
+        if !self.has_applied(revision).await {
+            return Err(StateInspectionRejection::OwnerUnavailable);
         }
+        let state = self.inner.consensus.current_runtime_state().await;
+        if state.revision != revision {
+            return Err(StateInspectionRejection::NotReady);
+        }
+        Ok(state)
     }
 
     /// One unit's page read at its owner from the committed lifetimes at the request's revision
@@ -722,10 +711,7 @@ impl SessionServiceImpl {
         request: ReadWasmStatePage,
         deadline: Instant,
     ) -> Result<BoxStream<'static, WasmStatePageFrame>, StateInspectionRejection> {
-        let local = ClusterNodeIdentity::new(
-            self.inner.consensus.local_node_id().clone(),
-            self.inner.cluster.local_incarnation(),
-        );
+        let local = self.local_run();
         if request.target != local {
             return Err(StateInspectionRejection::OwnerUnavailable);
         }

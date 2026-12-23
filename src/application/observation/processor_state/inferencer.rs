@@ -211,9 +211,9 @@ fn section_allocation(
     schema: &SchemaAllocation,
     branch_fields: u64,
 ) -> Result<u64, StateInspectionRejection> {
-    // Keep the section layout, the copy passed to projection and the complete fields projection
-    // returns. Arrow owns its fields and names. Row presentation clones the projected fields and
-    // the branch schema into its RowSchema.
+    // A section keeps its fields twice. The read copies them once for the columns of a page and once
+    // for the Row frames of its reply, which name the branch key's fields too. Arrow owns its fields
+    // and names.
     layout_sum([
         schema.fields,
         schema.fields,

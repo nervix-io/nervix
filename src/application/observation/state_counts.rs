@@ -68,11 +68,7 @@ impl SessionServiceImpl {
                 unit,
             )
             .await;
-        let local = ClusterNodeIdentity::new(
-            self.inner.consensus.local_node_id().clone(),
-            self.inner.cluster.local_incarnation(),
-        );
-        if *target != local {
+        if *target != self.local_run() {
             return Err(StateInspectionRejection::OwnerUnavailable);
         }
         let state = self.inner.consensus.current_runtime_state().await;
@@ -84,7 +80,7 @@ impl SessionServiceImpl {
             .domain(domain)
             .and_then(|scheduled| scheduled.node(entity))
             .ok_or(StateInspectionRejection::UnknownEntity)?;
-        if !node.unit_executes_on(unit, local.node_id()) {
+        if !node.unit_executes_on(unit, self.inner.consensus.local_node_id()) {
             return Err(StateInspectionRejection::OwnerUnavailable);
         }
         Ok(())

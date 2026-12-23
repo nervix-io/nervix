@@ -69,3 +69,36 @@ The
 defines the ownership and partition contracts.
 [Architecture Rules And The Debt Ratchet](architecture-enforcement.md) describes their enforcement
 during the move to branch-owned runtime.
+
+## The Branch Table
+
+Each partition keeps its branches in one table, sorted by key. The partition's owner holds the table
+that decides, and every other node that runs parts of the partition holds one that follows it. A
+record finds its branch in this table, and a [state read](state-inspection.md#the-order-of-a-read)
+walks the same table from any key on. No index and no list of keys stands beside it for either of
+them.
+
+Keys sort by their real values, field by field in the order the key schema declares them. With a key
+of `(tenant STRING, user_id I64)`, all branches of tenant `acme` lie together, and among them user 9
+stands before user 10. So a read of one tenant, or of a range of its users, goes straight to the
+first of those branches and stops behind the last. Each field compares the way a
+[reorderer](processors.md#reorderer) compares it: numbers by their value, decimals included, texts
+by their UTF-8 bytes, times by their instant and lists element by element.
+
+Two different keys never share a place, even when all their values compare equal. One instant
+written with two offsets makes two keys, and so do `0.0` and `-0.0`. They stand next to each other.
+
+The order only says where a branch is found. Which branch a full partition evicts, and when an idle
+one expires, is still decided by the partition's registry, which keeps the branches in the order of
+their last use.
+
+A table is never changed in place. Each change makes a new version, which shares every other entry
+with the one before. So a page of a state read takes the version of that moment and walks it
+undisturbed while records arrive and branches come and go. The owner's own node reads the owner's
+table and keeps no second one. A node that follows the partition applies a change to the version the
+change was made from, and takes the complete table when it missed one.
+
+For a lookup, a key's values become bytes that sort the same way, so finding a branch compares plain
+bytes. The first 40 of them stand in the table's own slot, which is room for the text of a UUID, and
+a longer key keeps the rest beside it. `just bench-branch-table` measures how long it takes to find,
+add and expire a branch, and how much memory one takes.

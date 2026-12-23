@@ -183,8 +183,10 @@ A read of a state table passes through the same stages for every kind.
    page operation that names the domain, the table, the unit, the schema fingerprint and the
    partition epoch the read was planned under, the condition, the position to go on from, what the
    reply has left of its rows, bytes and time, and the owner's exact process.
-4. **Examine.** The owner checks that it is that process, that it runs the unit and that it has
-   applied that schema and epoch. It walks the unit's branches in key order, from the position or
+4. **Examine.** The owner checks that it is that process, that it has applied the committed state
+   the read was planned by, and that it runs the unit under that schema and epoch.
+   [When the schedule changes during a reply](#when-the-schedule-changes-during-a-reply) says what
+   follows when it does not. It walks the unit's branches in key order, from the position or
    from where [the condition](#filtering-with-where-and-seeks) lets it seek, looks each branch's
    state up when its turn comes, and takes the rows the condition selects until the page is full,
    its time is up or the unit has no further branch. It answers with the rows, where each of them
@@ -308,6 +310,28 @@ Each of the units asked about one stretch gets an equal part of the reply's byte
 reply holds fewer rows than usual while keys move. Two copies that count the same are a move seen
 half done. One of them is about to end, and the read is refused as `not_ready`. No list of keys
 crosses the network, and a read outside a transition asks one unit for each partition.
+
+### When the schedule changes during a reply
+
+A reply takes time, and meanwhile a unit can move to another node, or a change of the partition
+count can end and its former partitions leave. Say partition 1 moves from `node-1` to `node-2` while
+a reply through `node-3` reads partition 0. The reply then asks `node-1`, which no longer runs
+partition 1. `node-1` names the committed state that says so. `node-3` waits until it has applied
+that state too, plans the rest of the reply by it, and goes on from where it stands, on `node-2`.
+The reader notices nothing.
+
+The nodes of a cluster learn of a committed state one after another, so the owner can also be the
+one that is behind. It then waits until it has applied the state the read was planned by, within the
+time its page has to begin, and holds no memory meanwhile.
+
+A refusal is only explained this way by a committed state that is later than the plan. Without one
+it stands, so a unit whose owner is gone is reported at once. A new plan is always of a later state
+than the one before, and none is made once the reply's time is up.
+
+The table itself can change as well. A reply that has read nothing yet begins again under the new
+state, and a continuation it was given is judged by [the usual rules](#continuations). A reply that
+has read rows of another schema or partition count cannot go on: it is refused as `not_ready`. The
+continuation the client sent for it stays as good as it was.
 
 ### Stopped domains
 
@@ -438,8 +462,8 @@ complete chain where the refusal is constructed, and no refusal names a branch f
 | `invalid_selection` | The selector does not fit the entity's parametrization, or a branch key is incomplete or mistyped | Write a selector its key schema admits |
 | `invalid_limit` | `LIMIT` exceeds the serving node's row bound or the session's collection bound | Ask for fewer rows |
 | `stale_continuation` | The continuation does not open for this read (it was changed, shortened, sealed for another read or under a secret replaced since), or it belongs to [another state](#continuations). A change of the state it reads never refuses it | Start a new read |
-| `owner_unavailable` | A unit has no running owner, as a stopped domain's processor has none, the unit is stopping, or liveness ended its owner before it answered | Read again once the unit runs |
-| `not_ready` | The owner cannot answer yet: it has applied another committed schedule than the one the read was planned under, the unit still restores its branches, two copies of a moving branch count the same, a count's census of moving keys raced a branch's installation or removal, the entity's schema or parametrization is not resolved, or the owner admits no more work; or the reply needs a continuation before the new cluster's leader committed its continuation secret | Read again. A unit whose restore failed for good answers this until it moves to another node or its node restarts |
+| `owner_unavailable` | A unit has no running owner, as a stopped domain's processor has none, the unit is stopping, liveness ended its owner before it answered, or the serving node still had no connection to it when the reply's time was up | Read again once the unit runs |
+| `not_ready` | The owner cannot answer yet: the unit still restores its branches, two copies of a moving branch count the same, the table changed its schema or partition count after the reply had read rows, a count or a WASM read met an owner that has applied another committed state than its own, a count's census of moving keys raced a branch's installation or removal, the entity's schema or parametrization is not resolved, or the owner admits no more work; or the reply needs a continuation before the new cluster's leader committed its continuation secret | Read again. A unit whose restore failed for good answers this until it moves to another node or its node restarts |
 | `deadline` | The read could not be planned within `state-inspection-read-timeout`, or a WASM read reached that time. A table read whose time ends later replies with what it found, and a summary in `DESCRIBE`, which has no time limit, never reports it | Read again |
 | `reply_too_large` | A single row could never fit the memory class of its owner or of the reading node, the snapshot section bound or the reply; the continuation, or the message projecting the reply, exceeds the session's string bound; or the complete reply exceeds the session's reply bound | Ask for fewer rows; a single oversized row cannot be read |
 | `unknown_table` | The statement named a table that the inspected kind does not offer | Choose one of the offered table names listed in the refusal detail |
@@ -513,6 +537,11 @@ up the time of every reply, and all of the time to begin. The owner ends its pag
 answers with what it found and how far it came. It never bounds a page by its own
 `state-inspection-read-timeout`. No exchange has a timer: a page that is on its way is received to
 its end, and a summary's count request carries no time at all and waits as long as its owner lives.
+
+Only the wait before a page request is sent ends with the reply's time, because nothing has been
+looked at by then and giving up loses nothing. The serving node waits for a stream to the owner.
+When others keep every stream busy, the reply ends with what it has and a continuation. When there
+is no connection to the owner at all, the read is refused as `owner_unavailable`.
 
 Whether an owner or its connection is gone is decided once, by the interconnect's liveness and by
 membership, beneath every exchange; a page whose owner liveness ends is refused as
@@ -689,7 +718,7 @@ arrives. The web console displays those lines as they arrive too. See
 
 | Method | What it establishes |
 | --- | --- |
-| Cucumber | One- and three-node public scenarios, most of them with interleaved keys of two branches: `tests/features/runtime/state_reads_in_key_order.feature`, which reads the state of every kind to its end in small replies while records arrive and holds each table to its complete rows, checks the order, the branches a condition examines, what ends a continuation, and a read that takes many time limits; `state_table_inspection.feature`, `materialized_state_inspection.feature`, `processor_state_inspection.feature`, `published_processor_state_inspection.feature`, `inferencer_state_inspection.feature`, `wasm_state_inspection.feature`, `partition_state_inspection.feature`, `native_binding_inspection.feature` and `state_inspection_continuations.feature`, which hands a continuation back through another node and after its issuer restarts, changes each of its characters, shortens it, uses it with another read and rotates the secret, and looks for every spelling of the secret, before and after a rotation, in command output, every node's metrics and a backup archive |
+| Cucumber | One- and three-node public scenarios, most of them with interleaved keys of two branches: `tests/features/runtime/state_reads_in_key_order.feature`, which reads the state of every kind to its end in small replies while records arrive and holds each table to its complete rows, checks the order, the branches a condition examines, what ends a continuation, a read that takes many time limits, and a reply that finds a partition moved to another node or a partition count change ended; `state_table_inspection.feature`, `materialized_state_inspection.feature`, `processor_state_inspection.feature`, `published_processor_state_inspection.feature`, `inferencer_state_inspection.feature`, `wasm_state_inspection.feature`, `partition_state_inspection.feature`, `native_binding_inspection.feature` and `state_inspection_continuations.feature`, which hands a continuation back through another node and after its issuer restarts, changes each of its characters, shortens it, uses it with another read and rotates the secret, and looks for every spelling of the secret, before and after a rotation, in command output, every node's metrics and a backup archive |
 | Shuttle | Continuations sealed while a rotation replaces the secret: each is sealed under one generation, at least its read's, opens under it and no other, and the seal never returns to an earlier secret, so the rotated key is derived once and counts every continuation sealed under it (`shuttle_a_rotation_while_continuations_are_sealed_and_opened_seals_each_under_one_generation`); the branch task's answer to a read, whole batches in arrival order or a refusal after the end, also while a batch is under way, over the production owner and its driver of commands beside a batch (`shuttle_a_branch_inspection_answers_whole_batches_in_arrival_order_or_is_refused_after_the_end`); an answer while a batch waits for room only the answer releases, with a planned stop that waits for that batch and a drop that does not (`shuttle_a_branch_answers_an_inspection_and_takes_a_stop_while_its_batch_waits_for_room`); reads racing the end of a reorderer's key, before its handoff or before its rows arrive as during a domain pause's drain, while every held row leaves once in the order of the key that admitted it and a key that continues keeps them (`shuttle_a_branch_whose_key_ends_releases_every_held_row_once_in_the_order_that_admitted_it`) |
 | Turmoil | Materialized pages recovering after a partition and lost stream chunks (`materialized_inspection_pages_recover_after_partition_and_lost_stream_chunks`) |
 | Bolero | The order of branch keys against a reference model, their positions and the ranges a condition seeks (`branch-key-order`, `branch-key-order-conformance`, `branch-key-position`, `branch-key-range`, `branch-table-order`, `branch-table-key-conformance`); pages that together hold every row of a unit once (`state-table-pages`); and lossless round trips of the envelope, the published processor sections, both cursor kinds, the page and count messages, the guest's state description on both sides, the host views and the Python enums, with malformed input refused by type (`client-state-inspection`, `client-published-processor-sections`, `state-inspection-cursor`, `wasm-state-inspection-cursor`, `state-inspection-sealed-continuation`, `state-inspection-sealed-continuation-malformed`, `interconnect-state-table-page`, `interconnect-state-table-page-malformed`, `interconnect-state-table-descriptor-room`, `interconnect-state-counts`, `interconnect-state-counts-malformed`, `interconnect-wasm-state-inspection`, `wasm-state-descriptions`, `wasm-host-state-descriptions`, `client-host-inspection-views`, `client-python-inspection-enums`) |

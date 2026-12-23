@@ -2,9 +2,10 @@
 //!
 //! Layer: control plane.
 //! - **Owns.** How this node looks for the rows a read selects, the memory and the time a page may
-//!   take, and answering the pages other nodes ask for.
-//! - **Depends on.** The table's committed layout, the data plane's page read, the condition
-//!   compiler, the key seek and the page exchange.
+//!   take, answering the pages other nodes ask for, and telling a read whose plan a later committed
+//!   state has outdated.
+//! - **Depends on.** The table's committed layout and the state this node has applied, the data
+//!   plane's page read, the condition compiler, the key seek and the page exchange.
 //! - **Must not know.** What other units answer, how pages become a reply, Row frames or
 //!   continuations.
 
@@ -18,14 +19,16 @@ use std::pin::pin;
 use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
 use nervix_execution::{Executor, MemoryClass};
-use nervix_interconnect::{ReadStateTablePage, StreamHandlerError, StreamingResponse};
+use nervix_interconnect::{
+    ReadStateTablePage, StatePageTime, StateTablePageRefusal, StreamHandlerError, StreamingResponse,
+};
 use nervix_models::{
-    BranchKeyPosition, ClusterNodeIdentity, DomainName, StateInspectionRejection,
-    StateTableBranchPosition, StateTableRef, Unit,
+    BranchKeyPosition, DomainName, StateInspectionRejection, StateTableBranchPosition,
+    StateTableRef, Unit,
 };
 use nervix_primitives::time::{Instant, timeout_at};
 
-use super::{lanes::LaneSource, plan::TableQuery};
+use super::{lanes::LaneSource, plan::TableQuery, refusal::judged_refusal};
 use crate::{
     application::{
         AppError,
@@ -134,6 +137,17 @@ impl SessionServiceImpl {
         }
     }
 
+    /// What `reason`, for which a page is refused, means to a read planned by the committed state
+    /// at `planned`: it stands, or a state this node has applied since outdates the plan.
+    pub(super) async fn page_refusal(
+        &self,
+        reason: StateInspectionRejection,
+        planned: u64,
+    ) -> StateTablePageRefusal {
+        let applied = self.inner.consensus.current_runtime_revision().await;
+        judged_refusal(reason, planned, applied)
+    }
+
     /// Notes how many branches of `unit` a page came to. That tells a condition that goes straight
     /// to its branches from one that walks all of them.
     fn note_examined(
@@ -152,13 +166,10 @@ impl SessionServiceImpl {
             "answered a page of a state table"
         );
         #[cfg(feature = "testing")]
-        self.inner
-            .runtime
-            .fault_injection()
-            .record_examined_branches(
-                &nervix_models::DomainNodeRef::new(domain.clone(), table.entity()),
-                branches,
-            );
+        self.inner.runtime.fault_injection().record_examined_page(
+            &nervix_models::DomainNodeRef::new(domain.clone(), table.entity()),
+            branches,
+        );
     }
 
     /// Reads the page `ask` describes from a unit this node keeps, within the allowances of
@@ -252,39 +263,57 @@ impl SessionServiceImpl {
     ) -> Result<StreamingResponse, Report<StreamHandlerError>> {
         let executor = self.inner.runtime.inspection_executor();
         let max_bytes = u64::from(request.max_bytes);
-        let Some(time) = PageTime::of(&request) else {
-            let refusal = StateInspectionRejection::InvalidLimit;
+        if request.target != self.local_run() {
+            let reason = StateInspectionRejection::OwnerUnavailable;
+            let refusal = self.page_refusal(reason, request.control_revision).await;
+            return stream_state_table_page(executor, Err(refusal), max_bytes).await;
+        }
+        let Some(time) = PageTime::of(request.time) else {
+            let refusal = StateInspectionRejection::InvalidLimit.into();
             return stream_state_table_page(executor, Err(refusal), max_bytes).await;
         };
         let Some(reply) =
             RemoteStateTableReply::new(executor, request.preferred_body_bytes, request.max_bytes)
         else {
-            let refusal = StateInspectionRejection::ReplyTooLarge;
+            let refusal = StateInspectionRejection::ReplyTooLarge.into();
             return stream_state_table_page(executor, Err(refusal), max_bytes).await;
         };
         let reply = StateTableReply::Remote(reply);
         let share = reply.initial_share(executor, request.max_rows.get(), max_bytes);
         let request = &request;
         let progress = &ReadProgress::default();
-        let page = within_owner_page_shares(executor, share, |page_executor| async move {
-            progress.begin();
-            let answer = self
-                .requested_page(&page_executor, request, time, reply, progress)
-                .await;
-            stream_state_table_page(&page_executor, answer, max_bytes).await
-        });
+        let page = async {
+            // The reader may have applied the state its plan is of before this node has. The page
+            // waits for that state while it holds nothing.
+            if !self.has_applied(request.control_revision).await {
+                let refusal = StateInspectionRejection::OwnerUnavailable.into();
+                return Ok(stream_state_table_page(executor, Err(refusal), max_bytes).await);
+            }
+            within_owner_page_shares(executor, share, |page_executor| async move {
+                progress.begin();
+                let answer = self
+                    .requested_page(&page_executor, request, time, reply, progress)
+                    .await;
+                let answer = match answer {
+                    Ok(page) => Ok(page),
+                    Err(reason) => Err(self.page_refusal(reason, request.control_revision).await),
+                };
+                stream_state_table_page(&page_executor, answer, max_bytes).await
+            })
+            .await
+        };
         let page = begun_in_time(time, progress, page).await;
         self.note_examined(&request.domain, &request.table, request.unit, progress);
         let answer = match page {
             Some(Ok(streamed)) => return streamed,
-            Some(Err(refusal)) => Err(owner_page_refusal(refusal)),
+            Some(Err(refusal)) => Err(owner_page_refusal(refusal).into()),
             None => Ok(StateTablePage::unexamined()),
         };
         stream_state_table_page(executor, answer, max_bytes).await
     }
 
-    /// Reads the page `request` asks for, once this node has applied the state it was planned for
-    /// and is the one that keeps the unit.
+    /// Reads the page `request` asks for, when this node is the one that keeps the unit in the
+    /// state it has applied.
     async fn requested_page(
         &self,
         executor: &Executor,
@@ -293,13 +322,6 @@ impl SessionServiceImpl {
         reply: StateTableReply,
         progress: &ReadProgress,
     ) -> Result<StateTablePage, StateInspectionRejection> {
-        let local = ClusterNodeIdentity::new(
-            self.inner.consensus.local_node_id().clone(),
-            self.inner.cluster.local_incarnation(),
-        );
-        if request.target != local {
-            return Err(StateInspectionRejection::OwnerUnavailable);
-        }
         let state = self.inner.consensus.current_runtime_state().await;
         let entity = request.table.entity();
         let tables = self
@@ -315,7 +337,7 @@ impl SessionServiceImpl {
         if !tables
             .scheduled
             .placed()
-            .unit_executes_on(request.unit, local.node_id())
+            .unit_executes_on(request.unit, self.inner.consensus.local_node_id())
         {
             return Err(StateInspectionRejection::OwnerUnavailable);
         }
@@ -344,18 +366,28 @@ impl SessionServiceImpl {
 impl PageTime {
     /// The time of a page another node asks for as of now, or nothing when it is longer than this
     /// node's clock can tell.
-    fn of(request: &ReadStateTablePage) -> Option<Self> {
+    fn of(time: StatePageTime) -> Option<Self> {
         let now = Instant::now();
         Some(Self {
-            deadline: now.checked_add(request.examines_for)?,
-            begins_by: now.checked_add(request.begins_within)?,
+            deadline: now.checked_add(time.examines_for)?,
+            begins_by: now.checked_add(time.begins_within)?,
         })
+    }
+
+    /// What is left of the time as of now, for the owner of the unit on another node.
+    pub(super) fn left(self) -> StatePageTime {
+        let now = Instant::now();
+        StatePageTime {
+            examines_for: self.deadline.saturating_duration_since(now),
+            begins_within: self.begins_by.saturating_duration_since(now),
+        }
     }
 }
 
 /// Waits for `page`, or answers nothing when it has examined nothing by the time it had to begin:
-/// it still waits for memory, and holds none. A page that has examined something stops looking for
-/// rows by itself, and is waited for while it puts together what it found.
+/// it still waits for the committed state of its plan or for memory, and holds nothing. A page that
+/// has examined something stops looking for rows by itself, and is waited for while it puts together
+/// what it found.
 async fn begun_in_time<T>(
     time: PageTime,
     progress: &ReadProgress,
@@ -364,7 +396,7 @@ async fn begun_in_time<T>(
     let mut page = pin!(page);
     let answered = nervix_primitives::declare_timer!(
         deadline,
-        "Bounds how long a page that has examined nothing waits for memory",
+        "Bounds how long a page that has examined nothing waits to begin",
         timeout_at(time.begins_by, page.as_mut())
     )
     .await;

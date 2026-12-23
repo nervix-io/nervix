@@ -854,18 +854,16 @@ async fn pages(world: &mut ScenarioWorld, client: String, kind: String, name: St
     assert_eq!(sorted(observed), expected);
 }
 
-/// What reading every page of a processor's state at the node's default row bound returned.
+/// What reading a processor's state to its end at the node's default row bound returned.
 struct DefaultLimitRead {
-    /// The pages that returned rows.
-    pages: usize,
-    /// Every returned retained row, in page order.
+    /// Every returned retained row, in the order of the read.
     rows: Vec<String>,
     /// The complete row count reported by DESCRIBE.
     total: u64,
 }
 
 impl DefaultLimitRead {
-    /// Requires the pages to have returned every row the read holds, each once.
+    /// Requires the read to have returned every row the processor holds, each once.
     fn assert_every_row_once(&self, client: &str) {
         let mut distinct = sorted(self.rows.clone());
         distinct.dedup();
@@ -877,14 +875,13 @@ impl DefaultLimitRead {
         assert_eq!(
             u64::try_from(self.rows.len()).assured("bounded rows"),
             self.total,
-            "the pages returned every row to client {client:?}"
+            "the read returned every row to client {client:?}"
         );
     }
 }
 
-/// Reads every page of a processor's state at the node's default row bound. Every page that goes on
-/// must answer with at least one row, so a page that ends early still returns what fits and a
-/// continuation. The page that ends the read may find no row left.
+/// Reads a processor's state to its end at the node's default row bound. Every reply that goes on
+/// must carry at least one row. The reply that ends the read may find no row left.
 async fn read_at_default_limit(
     world: &ScenarioWorld,
     client: &str,
@@ -898,7 +895,6 @@ async fn read_at_default_limit(
     let stmt_kind = statement_kind(kind);
     let table_name = primary_table(kind);
     let mut rows = Vec::new();
-    let mut pages = 0_usize;
     let mut after = None::<String>;
     let entity = loop {
         nervix_primitives::task::consume_budget().await;
@@ -913,7 +909,7 @@ async fn read_at_default_limit(
         let outcome = execute(world, client, statement).await;
         assert!(
             outcome.succeeded(),
-            "every page of the read answers client {client:?}: {}",
+            "every reply of the read answers client {client:?}: {}",
             outcome.message
         );
         let state = outcome
@@ -926,11 +922,8 @@ async fn read_at_default_limit(
         let returned = complete_rows(state);
         assert!(
             !returned.is_empty() || table.continuation.is_none(),
-            "every page that goes on returns at least one row"
+            "every reply that goes on returns at least one row"
         );
-        if !returned.is_empty() {
-            pages += 1;
-        }
         rows.extend(returned);
         match &table.continuation {
             Some(token) => after = Some(token.clone()),
@@ -943,7 +936,7 @@ async fn read_at_default_limit(
     } else {
         described.rows
     };
-    DefaultLimitRead { pages, rows, total }
+    DefaultLimitRead { rows, total }
 }
 
 /// The client that reads from `node` for a step every node takes, connected on first use and named
@@ -988,29 +981,36 @@ async fn every_node_holds(
     }
 }
 
-/// Reads every page of a processor's state from a client of each cluster node at the node's
-/// default row bound, and requires each node's read to take more than one page, so a page whose
-/// rows the owner's bulk memory cannot hold whole still returns what fits and a continuation,
-/// whether the owner presents it or sends it to another node.
+/// Reads a processor's state from a client of each cluster node at the node's default row bound,
+/// and requires each read to return every row once although its owner answered it in several pages.
+/// A page whose rows the owner's bulk memory cannot hold whole carries what fits, and the read goes
+/// on with the next page, whether the owner presents the rows or sends them to another node.
 #[then(
-    expr = "a client of every node reads {word} {string} state at the default limit in more than \
-            one page with unchanged complete counts"
+    expr = "a client of every node reads {word} {string} state at the default limit with every \
+            row once from more than one page of its owner"
 )]
-async fn every_node_reads_in_pages(world: &mut ScenarioWorld, kind: String, name: String) {
+async fn every_node_reads_in_owner_pages(world: &mut ScenarioWorld, kind: String, name: String) {
     let name = expand_placeholders(world, &name);
+    let entity = last_state(world)
+        .entity
+        .domain_node()
+        .assured("a processor inspection names a domain node")
+        .clone();
     for node in world.cluster().node_ids() {
         let client = node_reader(world, &node).await;
+        world.fault_injection.count_examined_state(entity.clone());
         let read = read_at_default_limit(world, &client, &kind, &name).await;
+        let examined = world.fault_injection.examined_state(&entity);
         assert!(
-            read.pages > 1,
-            "client {client:?} read every row in one page"
+            examined.pages > 1,
+            "one page of the owner held every row for client {client:?}"
         );
         read.assert_every_row_once(&client);
     }
 }
 
-/// Reads every page of a processor's state from a client of each cluster node at the node's
-/// default row bound, and requires each node's pages to return every row once.
+/// Reads a processor's state to its end from a client of each cluster node at the node's default row
+/// bound, and requires each node's read to return every row once.
 #[then(
     expr = "a client of every node reads {word} {string} state at the default limit with every \
             row once"
@@ -1028,6 +1028,10 @@ async fn every_node_reads_every_row(world: &mut ScenarioWorld, kind: String, nam
 #[then(expr = "the owner reads {word} {string} state in one page with every row once")]
 async fn owner_reads_in_one_page(world: &mut ScenarioWorld, kind: String, name: String) {
     let entity = last_state(world).entity.clone();
+    let read_entity = entity
+        .domain_node()
+        .assured("a processor inspection names a domain node")
+        .clone();
     let owner = describe_entity(world, &entity)
         .await
         .single_or_first_owner()
@@ -1035,8 +1039,12 @@ async fn owner_reads_in_one_page(world: &mut ScenarioWorld, kind: String, name: 
         .to_owned();
     let name = expand_placeholders(world, &name);
     let client = node_reader(world, &owner).await;
+    world
+        .fault_injection
+        .count_examined_state(read_entity.clone());
     let read = read_at_default_limit(world, &client, &kind, &name).await;
-    assert_eq!(read.pages, 1, "the complete page fits on its owner");
+    let examined = world.fault_injection.examined_state(&read_entity);
+    assert_eq!(examined.pages, 1, "the complete page fits on its owner");
     read.assert_every_row_once(&client);
 }
 

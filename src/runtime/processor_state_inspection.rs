@@ -428,8 +428,8 @@ impl SelectedStateBranch {
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(reason = "the branch registry's iterator walks its own index map of \
-                                   live and released instances, once per inspection and bounded \
-                                   by the unit's branches, and acquires nothing")
+                                   live and released instances, once per count of the unit and \
+                                   bounded by its branches, and acquires nothing")
     )]
     fn all_running(instances: &ProcessorBranches) -> Vec<Self> {
         let mut branches = Vec::new();

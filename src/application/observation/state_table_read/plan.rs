@@ -2,9 +2,10 @@
 //!
 //! Layer: control plane.
 //! - **Owns.** Finding an entity's state tables, their columns and the units that keep them in the
-//!   committed schedule, checking a statement against them, and the lanes it still has to read.
-//! - **Depends on.** The committed schedule, the section layouts of processors, the condition
-//!   planner, the bounds of a session and the continuation codec.
+//!   committed schedule, who answers for each unit, checking a statement against them, and the lanes
+//!   it still has to read.
+//! - **Depends on.** The committed schedule, gossip's live runs, the section layouts of processors,
+//!   the condition planner, the bounds of a session and the continuation codec.
 //! - **Must not know.** How a page is fetched or examined, Row frames, or how pages become a reply.
 
 #![cfg_attr(
@@ -21,10 +22,10 @@ use nervix_client_wire::{
 use nervix_consensus::{ConsensusRuntimeState, ContinuationSecret};
 use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation};
 use nervix_models::{
-    ClusterNodeName, CreateRelay, CreateSchema, DomainName, DomainStatus, Expression, FieldName,
-    ModelKind, NodeRef, NodeSchedule, ResolvedParametrization, ScheduledDomain, SchemaField,
-    SchemaFingerprint, StateInspectionPageRequest, StateInspectionRejection, StateTableRef, Unit,
-    expression_to_plexus,
+    ClusterNodeIdentity, CreateRelay, CreateSchema, DomainName, DomainStatus, Expression,
+    FieldName, ModelKind, NodeRef, NodeSchedule, ResolvedParametrization, ScheduledDomain,
+    SchemaField, SchemaFingerprint, StateInspectionPageRequest, StateInspectionRejection,
+    StateTableRef, Unit, expression_to_plexus,
 };
 use nervix_primitives::sync::StdArc;
 
@@ -89,23 +90,48 @@ pub(super) struct TableStatement<'a> {
     pub(super) page: Option<&'a StateInspectionPageRequest>,
 }
 
+/// Where a plan has a reply begin.
+#[derive(Clone, Copy)]
+pub(super) enum ReplyStart<'a> {
+    /// Where the statement says: at its continuation, or at the first row of the table.
+    Statement,
+    /// Where the same reply has come to by the plan of an earlier committed state.
+    Reached(&'a StateInspectionCursor),
+}
+
 /// One reply of a state table read, planned at one committed revision.
 pub(super) struct TablePlan {
-    pub(super) query: TableQuery,
+    pub(super) units: TableUnits,
     /// The columns of the reply's rows.
     pub(super) columns: Vec<StateTableColumn>,
     pub(super) unread: UnreadLanes,
-    /// The node each of the table's units runs on. A unit that runs nowhere has none.
-    pub(super) owners: BTreeMap<Unit, ClusterNodeName>,
     /// The most rows of the reply.
     pub(super) rows: usize,
     pub(super) limits: SessionLimits,
     pub(super) continuation: ContinuationPlan,
 }
 
-/// The read's continuation: where the last reply ended, and what seals where this one does.
+/// What the units that keep a table are asked, and who answers for each of them.
+pub(super) struct TableUnits {
+    /// The committed state that has the units there.
+    pub(super) revision: u64,
+    pub(super) query: TableQuery,
+    /// Nobody answers for a unit that runs nowhere, or whose node was not live when the reply was
+    /// planned.
+    pub(super) owners: BTreeMap<Unit, UnitOwner>,
+}
+
+/// Who answers for a unit of a table.
+pub(super) enum UnitOwner {
+    /// The node that was asked for the read.
+    Local,
+    /// The live run of another node.
+    Remote(ClusterNodeIdentity),
+}
+
+/// The read's continuation: where this reply begins, and what seals where it ends.
 pub(super) struct ContinuationPlan {
-    /// The continuation secret this node had applied when the read was planned.
+    /// The continuation secret this node had applied when the reply was planned.
     pub(super) secret: Option<ContinuationSecret>,
     pub(super) scope: ContinuationScope,
     pub(super) cursor: StateInspectionCursor,
@@ -234,11 +260,26 @@ impl SessionServiceImpl {
         })
     }
 
-    /// Plans one reply of `statement`, which resolves everything a client can have wrong about it
-    /// before any unit is asked.
+    /// Plans a reply of `statement` as [`Self::table_plan`] does, once this node has applied the
+    /// committed state at `revision`.
+    pub(super) async fn later_table_plan(
+        &self,
+        revision: u64,
+        statement: TableStatement<'_>,
+        start: ReplyStart<'_>,
+    ) -> Result<TablePlan, StateInspectionRefusal> {
+        if !self.has_applied(revision).await {
+            return Err(StateInspectionRejection::OwnerUnavailable.into());
+        }
+        self.table_plan(statement, start).await
+    }
+
+    /// Plans a reply of `statement` from `start` on, which resolves everything a client can have
+    /// wrong about it before any unit is asked.
     pub(super) async fn table_plan(
         &self,
         statement: TableStatement<'_>,
+        start: ReplyStart<'_>,
     ) -> Result<TablePlan, StateInspectionRefusal> {
         let TableStatement {
             domain,
@@ -248,6 +289,7 @@ impl SessionServiceImpl {
             page,
         } = statement;
         let state = self.inner.consensus.current_runtime_state().await;
+        let revision = state.revision;
         let functions = match (condition, state.schedule.domain(domain)) {
             (Some(_), Some(scheduled)) => domain_udf_signatures(&scheduled.schedule),
             _ => Default::default(),
@@ -282,21 +324,29 @@ impl SessionServiceImpl {
             Some(page) => page.after.as_deref(),
             None => None,
         };
-        let mut cursor = StateInspectionCursor {
+        let first = StateInspectionCursor {
             schema: query.schema,
             epoch: query.partitions.epoch,
             position: None,
         };
-        if let Some(token) = token {
-            let resumed: StateInspectionCursor =
-                self.open_continuation(secret.as_ref(), &scope, token, limits.string_bytes())?;
-            // The rows of another state identity are other rows, and the positions of another
-            // partition count name other partitions.
-            if resumed.schema != cursor.schema || resumed.epoch != cursor.epoch {
-                return Err(StateInspectionRejection::StaleContinuation.into());
+        let cursor = match (start, token) {
+            (ReplyStart::Statement, None) => first,
+            (ReplyStart::Statement, Some(token)) => {
+                let resumed: StateInspectionCursor =
+                    self.open_continuation(secret.as_ref(), &scope, token, limits.string_bytes())?;
+                if !resumed.shares_rows_with(&first) {
+                    return Err(StateInspectionRejection::StaleContinuation.into());
+                }
+                resumed
             }
-            cursor = resumed;
-        }
+            (ReplyStart::Reached(reached), _) => {
+                // What the reply already holds are other rows than the table has now.
+                if !reached.shares_rows_with(&first) {
+                    return Err(StateInspectionRejection::NotReady.into());
+                }
+                reached.clone()
+            }
+        };
         let units: BTreeSet<Unit> = tables.scheduled.placement.units.keys().copied().collect();
         // A lane this node does not find is one of a schedule it has not applied yet, or no longer
         // has while the node that sealed the continuation still did.
@@ -304,13 +354,7 @@ impl SessionServiceImpl {
             .partitions
             .unread(&units, lookup, cursor.position.as_ref())
             .ok_or(StateInspectionRejection::NotReady)?;
-        let local = self.inner.consensus.local_node_id();
-        let mut owners = BTreeMap::new();
-        for unit in units {
-            if let Ok(owner) = inspection_owner(&tables.scheduled, unit, local) {
-                owners.insert(unit, owner);
-            }
-        }
+        let owners = self.unit_owners(&tables.scheduled, units).await;
         let columns = state_table_columns(
             query.parametrization.is_some(),
             query.branch_fields(),
@@ -318,10 +362,13 @@ impl SessionServiceImpl {
             &query.columns.ordering_key,
         );
         Ok(TablePlan {
-            query,
+            units: TableUnits {
+                revision,
+                query,
+                owners,
+            },
             columns,
             unread,
-            owners,
             rows,
             limits,
             continuation: ContinuationPlan {
@@ -330,6 +377,31 @@ impl SessionServiceImpl {
                 cursor,
             },
         })
+    }
+
+    /// Who answers for each of `units` as `scheduled` places them.
+    async fn unit_owners(
+        &self,
+        scheduled: &NodeSchedule,
+        units: BTreeSet<Unit>,
+    ) -> BTreeMap<Unit, UnitOwner> {
+        let local = self.inner.consensus.local_node_id();
+        let live = self.live_node_incarnations().await;
+        let mut owners = BTreeMap::new();
+        for unit in units {
+            let Ok(node) = inspection_owner(scheduled, unit, local) else {
+                continue;
+            };
+            if node == *local {
+                owners.insert(unit, UnitOwner::Local);
+                continue;
+            }
+            if let Some(&incarnation) = live.get(&node) {
+                let run = ClusterNodeIdentity::new(node, incarnation);
+                owners.insert(unit, UnitOwner::Remote(run));
+            }
+        }
+        owners
     }
 
     /// The most rows a reply to `page` holds: what the statement asks for, or the most this node

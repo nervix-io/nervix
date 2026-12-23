@@ -843,9 +843,10 @@ pub trait InterconnectStreamRequest: RkyvMessage {
     const NAME: &'static str;
     const CLASS: PoolClass = PoolClass::Bulk;
     const SUBQUOTA: RequestSubquota = RequestSubquota::Shared;
+    /// Whether the opening of the stream ends once its target leaves the live membership.
     const REQUIRES_LIVE_TARGET: bool = true;
-    /// A bulk request whose opening waits for a receiver slot before the producer is called.
-    /// An opening that requires a live target stops waiting if the target leaves.
+    /// Whether the opening of a bulk request waits for a receiver slot before the producer is
+    /// called.
     const WAIT_FOR_INBOUND_SLOT: bool = false;
 
     /// Bind a coordinated stream to the authenticated peer process before its handler runs.
@@ -1055,6 +1056,16 @@ impl RequestError {
     ) -> Report<Self> {
         if cause.downcast_ref::<StreamPreconditionRefusal>().is_some() {
             return cause.change_context(Self::StreamPreconditionChanged { node, request });
+        }
+        if let Some(super::TransportError::DeadlinePassed { deadline, .. }) =
+            cause.downcast_ref::<super::TransportError>()
+        {
+            let deadline = *deadline;
+            return cause.change_context(Self::DeadlinePassed {
+                node,
+                request,
+                deadline,
+            });
         }
         let reason = cause.to_string();
         cause.change_context(Self::Stream {
@@ -2140,29 +2151,34 @@ impl Transport {
     where
         M: InterconnectStreamRequest,
     {
-        self.open_request_stream(node, message, None).await
+        self.open_request_stream(node, None, || message).await
     }
 
-    /// Open the same admitted stream, ending the opening at `deadline`, the deadline its caller
-    /// names and says the kind of.
-    pub async fn request_stream_by<M>(
+    /// Open the response stream of a request whose caller waits for a free stream no longer than
+    /// `leased_by`, the deadline it names and says the kind of.
+    ///
+    /// Only the wait for the stream and its receive window ends at that deadline, before anything
+    /// is sent. `message` is built once the stream is leased, so it can name what is left of its
+    /// caller's time. From then on the opening lasts as long as its peer and connection live, like
+    /// that of [`Self::request_stream`].
+    pub async fn request_stream_leased_by<M>(
         &self,
         node: &ClusterNodeName,
-        message: M,
-        deadline: crate::ExchangeDeadline,
+        leased_by: crate::ExchangeDeadline,
+        message: impl FnOnce() -> M,
     ) -> Result<super::IncomingByteStream, Report<RequestError>>
     where
         M: InterconnectStreamRequest,
     {
-        self.open_request_stream(node, message, Some(deadline))
+        self.open_request_stream(node, Some(leased_by), message)
             .await
     }
 
     async fn open_request_stream<M>(
         &self,
         node: &ClusterNodeName,
-        message: M,
-        deadline: Option<crate::ExchangeDeadline>,
+        leased_by: Option<crate::ExchangeDeadline>,
+        message: impl FnOnce() -> M,
     ) -> Result<super::IncomingByteStream, Report<RequestError>>
     where
         M: InterconnectStreamRequest,
@@ -2179,34 +2195,35 @@ impl Transport {
                 request: M::NAME,
             }));
         }
-        let opening = self.open_admitted_byte_stream(node, message, deadline);
-        if M::WAIT_FOR_INBOUND_SLOT && M::REQUIRES_LIVE_TARGET {
-            nervix_primitives::select! {
-                biased;
-                result = opening => result,
-                () = self.target_left(node) => Err(Report::new(RequestError::TargetLeft {
-                    node: node.clone(),
-                    request: M::NAME,
-                })),
-            }
-        } else {
-            opening.await
+        let opening = self.open_admitted_byte_stream(node, leased_by, message);
+        if !M::REQUIRES_LIVE_TARGET {
+            return opening.await;
+        }
+        // A departed member keeps no connection a stream could be leased on, and none comes back
+        // for the opening to wait for.
+        nervix_primitives::select! {
+            biased;
+            result = opening => result,
+            () = self.target_left(node) => Err(Report::new(RequestError::TargetLeft {
+                node: node.clone(),
+                request: M::NAME,
+            })),
         }
     }
 
     async fn open_admitted_byte_stream<M: InterconnectStreamRequest>(
         &self,
         node: &ClusterNodeName,
-        message: M,
-        deadline: Option<crate::ExchangeDeadline>,
+        leased_by: Option<crate::ExchangeDeadline>,
+        message: impl FnOnce() -> M,
     ) -> Result<super::IncomingByteStream, Report<RequestError>> {
         let admission = self.inner.requests().admit_outbound(M::SUBQUOTA);
         // The payload's copy goes uncharged while the envelope's encoding waits for room, so the
         // request leases its stream before it encodes its payload: the streams of its class and
         // kind on the peer's connection bound that copy, and a request finding them all held waits
         // for one until its deadline.
-        let lease = self.lease_byte_stream::<M>(node, deadline).await?;
-        let (payload, payload_reservation) = message
+        let lease = self.lease_byte_stream::<M>(node, leased_by).await?;
+        let (payload, payload_reservation) = message()
             .encode_rkyv(
                 self.inner.executor().clone(),
                 M::CLASS,
@@ -2235,7 +2252,6 @@ impl Transport {
                     class: M::CLASS,
                     name: M::NAME,
                     body,
-                    deadline,
                     admission,
                     lease,
                     wait_for_inbound_slot: M::WAIT_FOR_INBOUND_SLOT,

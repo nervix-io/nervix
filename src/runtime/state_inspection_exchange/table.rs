@@ -15,7 +15,8 @@
 
 use arrow_schema::Schema;
 use nervix_interconnect::{
-    ReadStateTablePage, StateTablePageDescriptor, StateTablePageReply, StateTableRunTransfer,
+    ReadStateTablePage, StateTablePageDescriptor, StateTablePageRefusal, StateTablePageReply,
+    StateTableRunTransfer,
 };
 use nervix_models::{StateTableReach, StateTableRowPositions};
 
@@ -44,12 +45,14 @@ struct EncodedPage {
 /// large.
 pub(crate) async fn stream_state_table_page(
     executor: &Executor,
-    answer: Result<StateTablePage, StateInspectionRejection>,
+    answer: Result<StateTablePage, StateTablePageRefusal>,
     max_bytes: u64,
 ) -> Result<StreamingResponse, Report<StreamHandlerError>> {
     let encoded = match answer {
-        Ok(page) => encoded_page(executor, page, max_bytes).await?,
-        Err(reason) => Err(reason),
+        Ok(page) => encoded_page(executor, page, max_bytes)
+            .await?
+            .map_err(StateTablePageRefusal::from),
+        Err(refusal) => Err(refusal),
     };
     // A refused page has given all of its memory back by now, so its refusal may wait for room.
     let EncodedPage {
@@ -58,8 +61,8 @@ pub(crate) async fn stream_state_table_page(
         share,
     } = match encoded {
         Ok(encoded) => encoded,
-        Err(reason) => {
-            return stream_without_bodies::<StateTablePageReply>(executor, Err(reason)).await;
+        Err(refusal) => {
+            return stream_without_bodies::<StateTablePageReply>(executor, Err(refusal)).await;
         }
     };
     let reply: StateTablePageReply = Ok(descriptor);
@@ -178,7 +181,7 @@ pub(crate) async fn receive_state_table_page(
     request: &ReadStateTablePage,
     schema: &StdArc<Schema>,
     deadline: Instant,
-) -> Result<Result<StateTablePage, StateInspectionRejection>, Report<StatePageExchangeError>> {
+) -> Result<Result<StateTablePage, StateTablePageRefusal>, Report<StatePageExchangeError>> {
     let framing = || Report::new(StatePageExchangeError::Framing);
     let read = read_descriptor::<StateTablePageReply>(
         executor,
@@ -192,14 +195,20 @@ pub(crate) async fn receive_state_table_page(
         bodies: following,
     } = match read {
         Ok(read) => read,
-        Err(reason) => return Ok(Err(reason)),
+        Err(reason) => return Ok(Err(reason.into())),
     };
     let descriptor = match reply {
         Ok(descriptor) => descriptor,
-        Err(reason) => {
+        Err(refusal) => {
+            // Planning again by a state the read was planned by already would not end.
+            if let StateTablePageRefusal::Superseded { revision } = refusal
+                && revision <= request.control_revision
+            {
+                return Err(framing());
+            }
             // A refusal carries nothing after its descriptor.
             read_to_end(&mut stream).await?;
-            return Ok(Err(reason));
+            return Ok(Err(refusal));
         }
     };
     let rows = checked_rows(&descriptor, request)?;
@@ -233,7 +242,7 @@ pub(crate) async fn receive_state_table_page(
     }
     let charge = match admit_read(executor, need.total, deadline).await? {
         ReadAdmission::Admitted(charge) => charge,
-        ReadAdmission::Refused(reason) => return Ok(Err(reason)),
+        ReadAdmission::Refused(reason) => return Ok(Err(reason.into())),
     };
     let (receive_charge, decoding) = charge
         .split(need.bytes)

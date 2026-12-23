@@ -25,8 +25,8 @@ use arrow_array::{StringArray, UInt64Array};
 use arrow_schema::Schema;
 use nervix_execution::{ExecutionConfig, OperationLimits};
 use nervix_interconnect::{
-    ReadStateTablePage, StateTableCopies, StateTablePageDescriptor, StateTablePageReply,
-    StateTableRunTransfer, Transport,
+    ReadStateTablePage, StatePageTime, StateTableCopies, StateTablePageDescriptor,
+    StateTablePageRefusal, StateTablePageReply, StateTableRunTransfer, Transport,
 };
 use nervix_models::{
     BranchKeyPosition, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName,
@@ -72,6 +72,9 @@ fn narrow_sections() -> Executor {
     .assured("the default budgets hold narrower sections than the default ones")
 }
 
+/// The committed state the reads of these tests are planned by.
+const PLANNED_REVISION: u64 = 7;
+
 /// An instant no test waits for.
 fn far() -> Instant {
     Instant::now()
@@ -85,6 +88,7 @@ fn first_rows() -> ReadStateTablePage {
         domain: domain("inspected"),
         table: StateTableRef::Relay(named("events")),
         unit: Unit::SINGLE,
+        control_revision: PLANNED_REVISION,
         schema: SchemaFingerprint::from_digest([7; 32]),
         epoch: PartitionEpochNumber::FIRST,
         copies: StateTableCopies::Held,
@@ -95,21 +99,23 @@ fn first_rows() -> ReadStateTablePage {
         max_rows: NonZeroU64::new(10).assured("ten is not zero"),
         max_bytes: u32::MAX,
         preferred_body_bytes: u32::MAX,
-        examines_for: PATIENCE,
-        begins_within: PATIENCE,
+        time: StatePageTime {
+            examines_for: PATIENCE,
+            begins_within: PATIENCE,
+        },
         target: ClusterNodeIdentity::new(named("node-1"), ClusterNodeIncarnation::new(1)),
     }
 }
 
 /// What a reader makes of a page stream: a page, the owner's refusal, or a stream it cannot use.
 type Received =
-    Result<Result<StateTablePage, StateInspectionRejection>, Report<StatePageExchangeError>>;
+    Result<Result<StateTablePage, StateTablePageRefusal>, Report<StatePageExchangeError>>;
 
 /// What the owner of a unit answers one read with.
 struct OwnerAnswer {
     /// Where the memory of the answer comes from.
     executor: Executor,
-    page: Result<StateTablePage, StateInspectionRejection>,
+    page: Result<StateTablePage, StateTablePageRefusal>,
 }
 
 /// A node that asks itself for pages over the interconnect, as a reader asks the owner of a unit on
@@ -153,7 +159,7 @@ impl Connection {
         answer: OwnerAnswer,
         reader: &Executor,
         layout: &StdArc<Schema>,
-    ) -> Result<StateTablePage, StateInspectionRejection> {
+    ) -> Result<StateTablePage, StateTablePageRefusal> {
         *self.answer.lock() = Some(answer);
         let carried = async {
             let stream = self
@@ -219,8 +225,8 @@ impl CarriedRelay {
     async fn carry(
         &self,
         request: &ReadStateTablePage,
-        page: Result<StateTablePage, StateInspectionRejection>,
-    ) -> Result<StateTablePage, StateInspectionRejection> {
+        page: Result<StateTablePage, StateTablePageRefusal>,
+    ) -> Result<StateTablePage, StateTablePageRefusal> {
         let answer = OwnerAnswer {
             executor: self.owner().clone(),
             page,
@@ -334,15 +340,18 @@ async fn a_page_without_rows_arrives_without_a_body() {
     carried.close().await;
 }
 
-/// The reader learns why an owner answers no page.
+/// The reader learns why an owner answers no page, and which later state outdates its plan.
 #[nervix_primitives::test]
 async fn an_owners_refusal_arrives_as_that_refusal() {
     let carried =
         CarriedRelay::of_texts(Executor::default(), Executor::default(), ["acme"], 100).await;
     for refusal in [
-        StateInspectionRejection::NotReady,
-        StateInspectionRejection::OwnerUnavailable,
-        StateInspectionRejection::ReplyTooLarge,
+        StateInspectionRejection::NotReady.into(),
+        StateInspectionRejection::OwnerUnavailable.into(),
+        StateInspectionRejection::ReplyTooLarge.into(),
+        StateTablePageRefusal::Superseded {
+            revision: PLANNED_REVISION + 1,
+        },
     ] {
         let arrived = carried.carry(&first_rows(), Err(refusal)).await;
         assert_eq!(arrived.err(), Some(refusal));
@@ -385,7 +394,10 @@ async fn a_row_beyond_one_snapshot_section_is_refused_as_too_large() {
     let request = first_rows();
     let page = carried.page(&request, None).await;
     let arrived = carried.carry(&request, Ok(page)).await;
-    assert_eq!(arrived.err(), Some(StateInspectionRejection::ReplyTooLarge));
+    assert_eq!(
+        arrived.err(),
+        Some(StateInspectionRejection::ReplyTooLarge.into())
+    );
     carried.close().await;
 }
 
@@ -400,7 +412,10 @@ async fn rows_beyond_the_bytes_of_the_read_are_refused_as_too_large() {
     let _held = hold_all_but(&owner, MemoryClass::Bulk, 0);
     request.max_bytes = 10;
     let arrived = carried.carry(&request, Ok(page)).await;
-    assert_eq!(arrived.err(), Some(StateInspectionRejection::ReplyTooLarge));
+    assert_eq!(
+        arrived.err(),
+        Some(StateInspectionRejection::ReplyTooLarge.into())
+    );
     carried.close().await;
 }
 
@@ -915,8 +930,13 @@ async fn a_stream_that_is_no_page_is_refused() {
     request.max_bytes = 1024;
     let mut cut_short = SentPage::of(executor, 1).await.stream(executor).await.bytes;
     cut_short.truncate(16);
-    let refused = Err(StateInspectionRejection::NotReady);
+    let refused = Err(StateInspectionRejection::NotReady.into());
     let refusal_with_a_body = framed(executor, refused, &[vec![1]]).await.bytes;
+    // The read was planned by that very state, so it cannot be the one that outdates the plan.
+    let outdated_by_its_own_state = Err(StateTablePageRefusal::Superseded {
+        revision: request.control_revision,
+    });
+    let superseded_by_its_own_state = framed(executor, outdated_by_its_own_state, &[]).await.bytes;
 
     let bound = PoolClass::Bulk.payload_limit(executor);
     let past_bound = bound
@@ -941,6 +961,10 @@ async fn a_stream_that_is_no_page_is_refused() {
             vec![0; too_many],
         ),
         ("a refusal with a body", refusal_with_a_body),
+        (
+            "a plan outdated by the state it was made by",
+            superseded_by_its_own_state,
+        ),
     ] {
         let error = received_by(executor, SentBytes::of(bytes), &request, far())
             .await
@@ -1108,7 +1132,10 @@ async fn a_deadline_ends_only_the_wait_for_memory() {
         let refused = received_by(&reader, stream.clone(), &request, Instant::now())
             .await
             .assured("the page agrees with the read");
-        assert_eq!(refused.err(), Some(StateInspectionRejection::Deadline));
+        assert_eq!(
+            refused.err(),
+            Some(StateInspectionRejection::Deadline.into())
+        );
         let free = reader.memory(MemoryClass::Bulk).available_bytes();
         assert_eq!(
             free, room,
@@ -1136,5 +1163,8 @@ async fn a_page_the_reader_could_never_hold_is_refused_at_once() {
         .await
         .assured("the reader does not wait for room it never has")
         .assured("the page agrees with the read");
-    assert_eq!(refused.err(), Some(StateInspectionRejection::ReplyTooLarge));
+    assert_eq!(
+        refused.err(),
+        Some(StateInspectionRejection::ReplyTooLarge.into())
+    );
 }

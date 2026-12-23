@@ -648,7 +648,11 @@ scale, the `Decimal128` and `Decimal256` columns of relay payloads, and the deci
 keys, materialized records and other runtime values carry between nodes as their unscaled integer
 with its digits. A receiver refuses a value that holds more digits than its declared precision.
 
-The fingerprint also covers bounded entity labels on configuration Models and the typed label edits retained in transactions, with their committed acceptance limits. It identifies the combined label, inferencer-description, inferencer state page, listener-capability, licensing stop-gate, licensing transition (a quota reduction or a removed capability), node-record and inherited partition-topology contract; metadata-only edits preserve the execution and state identities those reports observe.
+The fingerprint also covers bounded entity labels on configuration Models and the typed label edits
+retained in transactions, with their committed acceptance limits. It identifies the combined label,
+inferencer-description, state table page, listener-capability, licensing stop-gate, licensing
+transition (a quota reduction or a removed capability), node-record and inherited partition-topology
+contract; metadata-only edits preserve the execution and state identities those reports observe.
 
 All nodes in a running cluster use one current wire contract. A fixed fingerprint covers the set of
 supported operations and their encoded shapes. It is one of the prerequisites every hello carries,
@@ -1338,16 +1342,17 @@ ping goes unanswered for a quarter of it, and each node probes every peer's appl
 the same committed policy, as [Application Health And
 Availability](#application-health-and-availability) describes. A connection that closes fails every
 stream it carried. Membership decides that a peer left: a typed request that requires a live target
-ends as `TargetLeft` when its target leaves the published live set, and a departed or replaced owner
-is replaced by failover, whose route change ends the deliveries and streams that named it, including
-a delivery still asking that owner what became of its batch once this node's own probes cannot reach
-the owner ([Cancellation And Branch Changes](#cancellation-and-branch-changes)). A
-stopping node goes on judging its peers until its runtime has stopped, so whatever its runtime's
-stop still waits for ends as it would while the node serves
-([Terminal Teardown](./shutdown.md#terminal-teardown)).
-Connection setup, the one exchange that runs before a connection exists to watch, keeps its
-five-second budget covering DNS, TCP, TLS, HTTP/2 and connection binding; refusing a connection
-during binding is part of setting it up and uses the same budget.
+ends as `TargetLeft` when its target leaves the published live set, and so does the opening of a
+byte stream, whether it still waits for a free stream or for its peer's answer. A departed or
+replaced owner is replaced by failover, whose route change ends the deliveries and streams that
+named it, including a delivery still asking that owner what became of its batch once this node's own
+probes cannot reach the owner ([Cancellation And Branch Changes](#cancellation-and-branch-changes)).
+A stopping node goes on judging its peers until its runtime has stopped, so whatever its runtime's
+stop still waits for ends as it would while the node serves ([Terminal
+Teardown](./shutdown.md#terminal-teardown)). Connection setup, the one exchange that runs before a
+connection exists to watch, keeps its five-second budget covering DNS, TCP, TLS, HTTP/2 and
+connection binding; refusing a connection during binding is part of setting it up and uses the same
+budget.
 
 Nothing above that decides it again. An exchange with a peer whose connection lives, a typed
 request, a streamed response, a duplex frame, a relay grant, body, status or cancellation, an
@@ -1371,10 +1376,14 @@ which of three kinds it is:
   node's Raft settings, and a liveness probe's.
 
 Such a deadline bounds the whole exchange, waiting for a slot or a window included, and an exchange
-that passes it fails as `DeadlinePassed`, naming the kind. A planned change of a connection, a
+that passes it fails as `DeadlinePassed`, naming the kind. A [state table
+read](#state-table-page-operation) names its deadline for less, through
+`Transport::request_stream_leased_by`: only the wait for a free stream and its receive window ends
+at it. Until then nothing has been sent, so giving up loses nothing. Once the request is sent, its
+owner answers within the time the request itself carries. A planned change of a connection, a
 certificate rotation or expiry, or a peer's departure, drains the streams the connection carries
-until they end and cuts none of them. Only a node's terminal teardown bounds that drain, by its
-task grace period: the transport closes whatever remains once it passes.
+until they end and cuts none of them. Only a node's terminal teardown bounds that drain, by its task
+grace period: the transport closes whatever remains once it passes.
 
 ### The Link To Each Member
 
@@ -3990,8 +3999,8 @@ the table. The request names
 
 - the domain, the table (a materialized relay's records, or a processor and one of its tables) and
   the unit;
-- the fingerprint of the entity's schema and the partition epoch the read was planned under, and the
-  exact owner process;
+- the committed control revision the read was planned by, the fingerprint of the entity's schema and
+  the partition epoch of that plan, and the exact owner process;
 - which copies to read while keys move between partitions, and whether to name every branch the page
   comes to, so that the reader can compare the copies of several units;
 - the optional `WHERE` condition, as a structured `Expression`;
@@ -3999,11 +4008,17 @@ the table. The request names
 - the most rows and encoded bytes, and the encoded bytes the reader has free memory for;
 - how long the owner may look for rows, and how long it may wait to begin.
 
-The owner checks the process, the table, the schema and the epoch, and that it runs the unit. It
-compares no revision of the control plane: a read asks for the same state under any committed
-schedule that keeps the schema and the epoch. An owner that has applied another schema or epoch than
-the reader answers `not_ready`, never a stale continuation, because only the reader judges its
-token. Then it reads the page as [Data-Plane
+The owner checks that it is the process the request names, and waits until it has applied the
+revision the read was planned by. It waits before it takes any memory, and within the time its page
+has to begin. Then it checks the table, the schema, the epoch and that it runs the unit. A later
+revision alone refuses nothing, since a read asks for the same state under any committed schedule
+that leaves these as they were. When one of them changed and the owner has applied a later revision
+than the read's, it answers `Superseded` with that revision. The reader waits until it has applied
+it too and [plans the read again](./state-inspection.md#when-the-schedule-changes-during-a-reply). A
+`Superseded` that names no later revision than the request's is malformed, because the reader would
+plan the same read again without end. Without a later revision the owner's refusal stands, as
+`owner_unavailable` or `not_ready`, and never as a stale continuation, because only the reader
+judges its token. An owner that finds everything as the read has it reads the page as [Data-Plane
 Concurrency](data-plane-concurrency.md#state-table-reads) describes and encodes its stream, both as
 one attempt within allowances of the state-read, restore metadata and bulk classes. The bulk share
 starts from the room the class has free, up to the most the page can take. A charge the page cannot
@@ -4047,11 +4062,15 @@ verified before its section is decoded, each section is decoded with exactly the
 own committed schedule gives the table, and the decoded rows keep the memory until they are
 presented.
 
-The request's stream opens without a deadline, and the page is received without one. The owner ends
-its page by the time the request gives it, so only the owner's end, which liveness and membership
-report, leaves a request unanswered. The read is then refused as `owner_unavailable`. A read that
-fails or is cancelled leaves nothing behind: neither side keeps a cursor or a page between two
-requests.
+The reader waits for a free stream to the owner until its reply's time is up. It builds the request
+only once it has the stream, so the request carries the time that is left by then. After that
+neither side has a timer: the stream opens without a deadline, and the page is received without one.
+The owner ends its page by the time the request gives it, so only the owner's end, which liveness
+and membership report, leaves a request unanswered. The read is then refused as `owner_unavailable`.
+A reader that got no stream in time asks its [link](#the-link-to-each-member) to the owner. With a
+connection, other exchanges held every stream, and the page counts as one that has looked at
+nothing. Without one, the read is refused as `owner_unavailable`. A read that fails or is cancelled
+leaves nothing behind: neither side keeps a cursor or a page between two requests.
 
 ## State Count Operations
 
