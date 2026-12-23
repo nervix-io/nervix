@@ -4,9 +4,10 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** The in-memory catalog and the table the fixture emitter commits to, a catalog that
-//!   refuses the first append without applying it, the acknowledgements each test counts, an
-//!   executor whose bulk class holds a chosen capacity, and the commits, encryption keys and
-//!   give-ups each test drives.
+//!   refuses the first append without applying it, a catalog that suspends the emitter at its first
+//!   wait after each append it applied, the acknowledgements each test counts, an executor whose
+//!   bulk class holds a chosen capacity, and the commits, encryption keys, give-ups and ended
+//!   commits each test drives.
 //! - **Depends on.** The emitter beside it, Iceberg's in-memory catalog, its table commits and
 //!   schema types, Arrow, the executor's configuration and reservations, `error-stack`'s frames,
 //!   `futures-util`'s streams and the primitives boundary's atomics.
@@ -66,17 +67,111 @@ impl EmitterRecordAcknowledgementServices for RecordedHandover {
     }
 }
 
-/// The in-memory catalog, refusing the first append it is asked to commit without applying it, as
-/// a catalog outage does.
+/// How the fixture catalog answers each append it is asked to commit.
+#[async_trait::async_trait]
+trait AppendScript: std::fmt::Debug + Send + Sync {
+    /// Answers `commit`, which `catalog` applies wherever the script lets it.
+    async fn append(&self, catalog: &MemoryCatalog, commit: TableCommit) -> IcebergResult<Table>;
+}
+
+/// Refuses the first append without applying it, with `failure`, as a catalog outage does, and
+/// applies every later one.
 #[derive(Debug)]
-struct RefusingFirstAppend {
-    inner: MemoryCatalog,
+struct RefuseFirstAppend {
     refused: AtomicBool,
     failure: IcebergErrorKind,
 }
 
 #[async_trait::async_trait]
-impl Catalog for RefusingFirstAppend {
+impl AppendScript for RefuseFirstAppend {
+    async fn append(&self, catalog: &MemoryCatalog, commit: TableCommit) -> IcebergResult<Table> {
+        if !self.refused.swap(true, Ordering::AcqRel) {
+            return Err(IcebergError::new(
+                self.failure,
+                "the fixture catalog refuses its first append",
+            ));
+        }
+        catalog.update_table(commit).await
+    }
+}
+
+/// Applies every append, then spends what is left of the committing task's cooperative budget. The
+/// emitter's first wait after it learns that the catalog applied the append therefore suspends it
+/// there, which is where a drop or a stop deadline ends a commit that already has its outcome.
+#[cfg(not(feature = "shuttle"))]
+#[derive(Debug)]
+struct SuspendAfterAppend {
+    applied: AtomicBool,
+}
+
+#[cfg(not(feature = "shuttle"))]
+#[async_trait::async_trait]
+impl AppendScript for SuspendAfterAppend {
+    async fn append(&self, catalog: &MemoryCatalog, commit: TableCommit) -> IcebergResult<Table> {
+        let table = catalog.update_table(commit).await?;
+        self.applied.store(true, Ordering::Release);
+        spend_cooperative_budget().await;
+        Ok(table)
+    }
+}
+
+/// Spends what is left of the running task's cooperative budget, so the task's next cooperative
+/// wait suspends it, however quickly the file system or a catalog answers.
+#[cfg(not(feature = "shuttle"))]
+async fn spend_cooperative_budget() {
+    std::future::poll_fn(|context| {
+        // 300 polls exceed a native task's budget.
+        let spent = (0..300).any(|_| {
+            let mut unit = std::pin::pin!(nervix_primitives::task::consume_budget());
+            unit.as_mut().poll(context).is_pending()
+        });
+        assert!(spent, "300 cooperative waits spend a task's whole budget");
+        std::task::Poll::Ready(())
+    })
+    .await;
+}
+
+/// Iceberg's in-memory catalog, answering each append as its script says.
+#[derive(Debug)]
+struct ScriptedCatalog<A> {
+    inner: MemoryCatalog,
+    appends: A,
+}
+
+impl ScriptedCatalog<RefuseFirstAppend> {
+    /// The in-memory catalog, refusing its first append with `failure`.
+    async fn refusing_first_append(failure: IcebergErrorKind) -> Self {
+        Self {
+            inner: memory_catalog().await,
+            appends: RefuseFirstAppend {
+                refused: AtomicBool::new(false),
+                failure,
+            },
+        }
+    }
+}
+
+#[cfg(not(feature = "shuttle"))]
+impl ScriptedCatalog<SuspendAfterAppend> {
+    /// The in-memory catalog, suspending the emitter at its first wait after each append it
+    /// applied.
+    async fn suspending_after_appends() -> Self {
+        Self {
+            inner: memory_catalog().await,
+            appends: SuspendAfterAppend {
+                applied: AtomicBool::new(false),
+            },
+        }
+    }
+
+    /// Whether the catalog has applied an append.
+    fn applied_an_append(&self) -> bool {
+        self.appends.applied.load(Ordering::Acquire)
+    }
+}
+
+#[async_trait::async_trait]
+impl<A: AppendScript> Catalog for ScriptedCatalog<A> {
     async fn list_namespaces(
         &self,
         parent: Option<&NamespaceIdent>,
@@ -161,13 +256,7 @@ impl Catalog for RefusingFirstAppend {
     }
 
     async fn update_table(&self, commit: TableCommit) -> IcebergResult<Table> {
-        if !self.refused.swap(true, Ordering::AcqRel) {
-            return Err(IcebergError::new(
-                self.failure,
-                "the fixture catalog refuses its first append",
-            ));
-        }
-        self.inner.update_table(commit).await
+        self.appends.append(&self.inner, commit).await
     }
 }
 
@@ -261,6 +350,7 @@ async fn fixture_emitter(catalog: StdArc<dyn Catalog>, executor: Executor) -> Ic
         staged_batches: Vec::new(),
         staged_rows: 0,
         staged_bytes: 0,
+        staging_removal_hold: ConfiguredStagingRemovalHold::default(),
     }
 }
 
@@ -718,11 +808,8 @@ async fn verification_names_the_configured_and_registered_locations() {
 
 #[nervix_primitives::test]
 async fn a_missing_table_answer_requires_verification_before_retrying_the_staged_commit() {
-    let catalog: StdArc<dyn Catalog> = StdArc::new(RefusingFirstAppend {
-        inner: memory_catalog().await,
-        refused: AtomicBool::new(false),
-        failure: IcebergErrorKind::TableNotFound,
-    });
+    let catalog: StdArc<dyn Catalog> =
+        StdArc::new(ScriptedCatalog::refusing_first_append(IcebergErrorKind::TableNotFound).await);
     let mut connector = fixture_emitter(StdArc::clone(&catalog), Executor::default()).await;
     let acknowledgements = StdArc::new(RecordedAcknowledgements::default());
     stage(&mut connector, &[41], &acknowledgements).await;
@@ -796,11 +883,8 @@ async fn verifying_a_table_at_another_location_reports_the_setup_mismatch() {
 
 #[nervix_primitives::test]
 async fn verification_after_table_replacement_writes_new_files_from_the_staged_rows() {
-    let catalog: StdArc<dyn Catalog> = StdArc::new(RefusingFirstAppend {
-        inner: memory_catalog().await,
-        refused: AtomicBool::new(false),
-        failure: IcebergErrorKind::TableNotFound,
-    });
+    let catalog: StdArc<dyn Catalog> =
+        StdArc::new(ScriptedCatalog::refusing_first_append(IcebergErrorKind::TableNotFound).await);
     let mut connector = fixture_emitter(StdArc::clone(&catalog), Executor::default()).await;
     let acknowledgements = StdArc::new(RecordedAcknowledgements::default());
     stage(&mut connector, &[42], &acknowledgements).await;
@@ -857,11 +941,9 @@ async fn verification_after_table_replacement_writes_new_files_from_the_staged_r
 
 #[nervix_primitives::test]
 async fn rows_staged_after_a_refused_append_are_written_before_they_are_acknowledged() {
-    let catalog: StdArc<dyn Catalog> = StdArc::new(RefusingFirstAppend {
-        inner: memory_catalog().await,
-        refused: AtomicBool::new(false),
-        failure: IcebergErrorKind::CatalogCommitConflicts,
-    });
+    let catalog: StdArc<dyn Catalog> = StdArc::new(
+        ScriptedCatalog::refusing_first_append(IcebergErrorKind::CatalogCommitConflicts).await,
+    );
     let mut connector = fixture_emitter(StdArc::clone(&catalog), Executor::default()).await;
     let observations = nervix_connector_fake::FakeEmitterHost::on(connector.executor.clone());
     connector.host = observations.host();
@@ -956,11 +1038,8 @@ async fn every_batch_staged_before_a_commit_begins_shares_one_staging_file() {
 
 #[nervix_primitives::test]
 async fn a_commit_that_began_seals_its_staging_file_and_later_rows_start_another() {
-    let catalog: StdArc<dyn Catalog> = StdArc::new(RefusingFirstAppend {
-        inner: memory_catalog().await,
-        refused: AtomicBool::new(false),
-        failure: IcebergErrorKind::Unexpected,
-    });
+    let catalog: StdArc<dyn Catalog> =
+        StdArc::new(ScriptedCatalog::refusing_first_append(IcebergErrorKind::Unexpected).await);
     let mut connector = fixture_emitter(StdArc::clone(&catalog), Executor::default()).await;
     let first = StdArc::new(RecordedAcknowledgements::default());
     stage_carriers(&mut connector, &[&[1], &[2]], &first).await;
@@ -1093,6 +1172,232 @@ async fn giving_up_the_staged_rows_drops_their_staging_file_and_returns_their_ac
     assert_eq!(
         committed_user_ids(catalog.as_ref()).await,
         Vec::<i64>::new()
+    );
+}
+
+/// Polls the emitter's commit until the catalog has applied its append and the emitter waits after
+/// learning so, and ends the commit at that wait, as a drop or a stop deadline ends it.
+#[cfg(not(feature = "shuttle"))]
+async fn end_commit_after_its_append(
+    connector: &mut IcebergTableEmitter,
+    catalog: &ScriptedCatalog<SuspendAfterAppend>,
+) {
+    {
+        let mut commit = std::pin::pin!(connector.commit());
+        std::future::poll_fn(|context| {
+            let polled = commit.as_mut().poll(context);
+            assert!(
+                polled.is_pending(),
+                "the emitter waits again after the catalog applied its append"
+            );
+            if catalog.applied_an_append() {
+                return std::task::Poll::Ready(());
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+    }
+    assert!(
+        connector.commit_state.preparation.is_none(),
+        "the commit ended after the emitter took the catalog's answer"
+    );
+}
+
+/// A drop can end a commit that the catalog applied while the emitter removes the staging files of
+/// what it published. By then every acknowledgement that commit published is resolved as done,
+/// once, and the drop finds none of its rows still staged to count as undelivered.
+#[cfg(not(feature = "shuttle"))]
+#[nervix_primitives::test]
+async fn a_drop_while_a_commit_removes_its_staging_files_finds_its_rows_acknowledged() {
+    let catalog = StdArc::new(ScriptedCatalog::suspending_after_appends().await);
+    let committing: StdArc<dyn Catalog> =
+        StdArc::<ScriptedCatalog<SuspendAfterAppend>>::clone(&catalog);
+    let mut connector = fixture_emitter(committing, Executor::default()).await;
+    let acknowledgements = StdArc::new(RecordedAcknowledgements::default());
+    stage_carriers(&mut connector, &[&[1, 2], &[3]], &acknowledgements).await;
+
+    end_commit_after_its_append(&mut connector, &catalog).await;
+
+    assert_eq!(
+        committed_user_ids(catalog.as_ref()).await,
+        vec![1, 2, 3],
+        "the catalog applied the commit"
+    );
+    assert_eq!(
+        acknowledgements.acknowledged(),
+        2,
+        "the commit resolved every carrier it published before it waited for a staging file"
+    );
+    assert_eq!(acknowledgements.rejected(), 0);
+    assert_eq!(
+        connector.release_staged_as_done(),
+        0,
+        "the drop finds no published row staged, so it counts none undelivered"
+    );
+    drop(connector);
+    assert_eq!(
+        acknowledgements.acknowledged(),
+        2,
+        "the emitter's end resolves no published row again"
+    );
+    assert_eq!(acknowledgements.rejected(), 0);
+}
+
+/// A stop deadline can end a commit that the catalog applied while the emitter removes the staging
+/// files of what it published, and the emitter keeps running. By then every acknowledgement that
+/// commit published is resolved as done, and the emitter's next commit reports the rows it
+/// published beside its own.
+#[cfg(not(feature = "shuttle"))]
+#[nervix_primitives::test]
+async fn a_commit_ended_while_it_removes_its_staging_files_is_reported_by_the_next_commit() {
+    let catalog = StdArc::new(ScriptedCatalog::suspending_after_appends().await);
+    let committing: StdArc<dyn Catalog> =
+        StdArc::<ScriptedCatalog<SuspendAfterAppend>>::clone(&catalog);
+    let mut connector = fixture_emitter(committing, Executor::default()).await;
+    let first = StdArc::new(RecordedAcknowledgements::default());
+    stage_carriers(&mut connector, &[&[1, 2], &[3]], &first).await;
+    end_commit_after_its_append(&mut connector, &catalog).await;
+    assert_eq!(
+        first.acknowledged(),
+        2,
+        "the ended commit resolved every carrier it published"
+    );
+
+    let second = StdArc::new(RecordedAcknowledgements::default());
+    stage(&mut connector, &[4], &second).await;
+    let report = connector
+        .commit()
+        .await
+        .assured("the in-memory catalog accepts the append")
+        .assured("the commit publishes the staged row");
+
+    assert_eq!(
+        report.messages, 4,
+        "the next commit reports the three rows the ended commit published beside its own"
+    );
+    assert_eq!(committed_user_ids(catalog.as_ref()).await, vec![1, 2, 3, 4]);
+    assert_eq!(
+        first.acknowledged(),
+        2,
+        "no carrier the ended commit published is resolved again"
+    );
+    assert_eq!(second.acknowledged(), 1);
+    assert_eq!(first.rejected(), 0);
+    assert_eq!(second.rejected(), 0);
+}
+
+/// The test harness's hold on the removal of an applied commit's staging files comes after the
+/// commit settled what it published: while the hold keeps the commit waiting, the table holds the
+/// rows, each carrier is acknowledged once and the staging file is still there. Once the harness
+/// releases it, the commit removes the file and reports the rows.
+#[cfg(all(feature = "testing", not(feature = "shuttle")))]
+#[nervix_primitives::test]
+async fn a_held_staging_file_removal_comes_after_the_commit_acknowledged_its_rows() {
+    let catalog: StdArc<dyn Catalog> = StdArc::new(memory_catalog().await);
+    let mut connector = fixture_emitter(StdArc::clone(&catalog), Executor::default()).await;
+    let hold = IcebergStagingRemovalHold::default();
+    connector.staging_removal_hold = ConfiguredStagingRemovalHold::holding(hold.clone());
+    let acknowledgements = StdArc::new(RecordedAcknowledgements::default());
+    stage_carriers(&mut connector, &[&[1, 2], &[3]], &acknowledgements).await;
+    let staging_dir = connector.staging_dir.path().to_path_buf();
+
+    let report = {
+        let mut commit = std::pin::pin!(connector.commit());
+        nervix_primitives::select! {
+            _committed = commit.as_mut() => {
+                panic!("the commit ended while the harness held its staging file removal")
+            }
+            () = hold.wait_until_reached() => {}
+        }
+        assert_eq!(
+            committed_user_ids(catalog.as_ref()).await,
+            vec![1, 2, 3],
+            "the catalog applied the commit before the emitter removes its staging file"
+        );
+        assert_eq!(
+            acknowledgements.acknowledged(),
+            2,
+            "the held commit resolved every carrier it published"
+        );
+        assert_eq!(acknowledgements.rejected(), 0);
+        let staged_files = std::fs::read_dir(&staging_dir)
+            .assured("the fixture's staging directory exists while its emitter does")
+            .count();
+        assert_eq!(
+            staged_files, 1,
+            "the held commit has not removed its staging file"
+        );
+        hold.release();
+        commit
+            .await
+            .assured("the in-memory catalog accepts the append")
+            .assured("the commit publishes the staged rows")
+    };
+
+    assert_eq!(report.messages, 3);
+    assert_eq!(
+        acknowledgements.acknowledged(),
+        2,
+        "no carrier is resolved again once the harness releases the removal"
+    );
+    assert_eq!(acknowledgements.rejected(), 0);
+    assert_eq!(
+        staging_files(&connector),
+        0,
+        "the released commit removed its staging file"
+    );
+}
+
+/// Only the first removal that reaches the test harness's hold waits there. Once a commit ended at
+/// the hold, as a stop deadline ends it while the emitter keeps running, the emitter's next commit
+/// removes its own staging file without waiting, though the harness never released the hold, and
+/// reports the row the ended commit published beside its own.
+#[cfg(all(feature = "testing", not(feature = "shuttle")))]
+#[nervix_primitives::test]
+async fn only_the_first_staging_file_removal_waits_at_the_harness_hold() {
+    let catalog: StdArc<dyn Catalog> = StdArc::new(memory_catalog().await);
+    let mut connector = fixture_emitter(StdArc::clone(&catalog), Executor::default()).await;
+    let hold = IcebergStagingRemovalHold::default();
+    connector.staging_removal_hold = ConfiguredStagingRemovalHold::holding(hold.clone());
+    let first = StdArc::new(RecordedAcknowledgements::default());
+    stage(&mut connector, &[1], &first).await;
+    {
+        let mut commit = std::pin::pin!(connector.commit());
+        nervix_primitives::select! {
+            _committed = commit.as_mut() => {
+                panic!("the commit ended while the harness held its staging file removal")
+            }
+            () = hold.wait_until_reached() => {}
+        }
+    }
+    assert_eq!(
+        first.acknowledged(),
+        1,
+        "the commit ended at the hold resolved the carrier it published"
+    );
+
+    let second = StdArc::new(RecordedAcknowledgements::default());
+    stage(&mut connector, &[2], &second).await;
+    let report = connector
+        .commit()
+        .await
+        .assured("the in-memory catalog accepts the append")
+        .assured("the commit publishes the staged row");
+
+    assert_eq!(
+        report.messages, 2,
+        "the next commit reports the row the ended commit published beside its own"
+    );
+    assert_eq!(committed_user_ids(catalog.as_ref()).await, vec![1, 2]);
+    assert_eq!(first.acknowledged(), 1);
+    assert_eq!(second.acknowledged(), 1);
+    assert_eq!(first.rejected(), 0);
+    assert_eq!(second.rejected(), 0);
+    assert_eq!(
+        staging_files(&connector),
+        1,
+        "the next commit removed its own staging file; the one the ended commit left stays until \
+         the staging directory goes with the emitter"
     );
 }
 
