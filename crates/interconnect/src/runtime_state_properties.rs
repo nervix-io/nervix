@@ -131,7 +131,7 @@ impl<'a> Messages<'a> {
     }
 
     fn state(&mut self) -> RuntimeState {
-        let variant = self.arbitrary.entropy().byte() % 9;
+        let variant = self.arbitrary.entropy().byte() % 10;
         let schema = SchemaFingerprint::from_digest(self.digest());
         match variant {
             0 => RuntimeState::BranchAggregated,
@@ -152,6 +152,7 @@ impl<'a> Messages<'a> {
                 schema,
                 model: nervix_models::InferencerModelFingerprint::from_digest(self.digest()),
             },
+            8 => RuntimeState::Reorderer { schema },
             _ => RuntimeState::BranchLru { schema },
         }
     }
@@ -1019,6 +1020,7 @@ fn runtime_state_wire_variant_boundaries() {
             model: nervix_models::InferencerModelFingerprint::from_digest([0xa5; 32]),
         },
         RuntimeState::BranchLru { schema },
+        RuntimeState::Reorderer { schema },
     ];
     let values = [
         Value::U8(u8::MAX),

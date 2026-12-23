@@ -146,10 +146,9 @@ pub(super) struct ProcessorBranchTask {
     /// enforced stop ends one, ends every branch with it rather than leaving them running without
     /// an owner.
     pub(super) task: nervix_primitives::sync::blocking::Mutex<Option<AbortOnDropHandle<()>>>,
-    /// Whether a restore continued the branch's window from a running copy, one the branch had
-    /// published while it kept running. When the partition's list of branches then does not name
-    /// the branch, the rows of that copy are lost with it.
-    pub(super) continued_window: bool,
+    /// The copy a restore continued the branch from, when the partition's list of branches decides
+    /// whether the branch keeps the rows of that copy.
+    pub(super) continued_copy: Option<ContinuedCopy>,
 }
 
 pub(super) struct ProcessorBranchInput {
@@ -173,8 +172,9 @@ pub(super) struct ProcessorSnapshotTask {
     pub(super) requests: Option<mpsc::Receiver<ProcessorSnapshotRequest>>,
 }
 
-/// What spawning a processor's snapshot task produced. Stateful inferencers, deduplicators and
-/// window processors answer snapshot requests; other processors still report their spawned task.
+/// What spawning a processor's snapshot task produced. Stateful inferencers, deduplicators, window
+/// processors and reorderers answer snapshot requests; other processors still report their spawned
+/// task.
 pub(super) struct SpawnedSnapshotTask {
     pub(super) task: Option<JoinHandle<()>>,
     pub(super) requests: Option<mpsc::Receiver<ProcessorSnapshotRequest>>,
@@ -1465,6 +1465,7 @@ impl PreparedProcessorBranch {
         let quiesce_counters = context
             .runtime_handle
             .unit_quiesce_counters(&context.domain, branch.owner.clone());
+        let awaited_listing = branch.awaited_listing(&processor);
         let task = nervix_primitives::task::spawn(run_processor_branch_task(
             context,
             ProcessorBranchRunIdentity {
@@ -1482,7 +1483,7 @@ impl PreparedProcessorBranch {
             commands: command_tx,
             delivery_lifetime,
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
-            continued_window: false,
+            continued_copy: awaited_listing.map(ContinuedCopy::HeldRows),
         }
     }
 }
@@ -1571,6 +1572,8 @@ async fn run_processor_branch_task(
         runtime_handle.force_flush_participant(&domain, quiesce_counters.clone())
     );
     let mut quiesce_gauges = BranchQuiesceGauges::new(quiesce_counters.clone());
+    // What a restored branch waits for before it passes on the rows it continued with.
+    let mut awaited_listing = branch.awaited_listing(&processor);
     let ownership_freeze = nervix_primitives::expect_lint!(
         nervix::lifecycle_call,
         "this task binds its exact ownership freeze publication before entering its recurring loop",
@@ -1678,7 +1681,8 @@ async fn run_processor_branch_task(
         // step of the same move can need the domain's next flush, which starts only once every
         // participant answered this one. A frozen branch that still holds output is about to thaw
         // and answers once it has.
-        let takes_force_flush = branch.processor_takes_force_flush(&processor, ownership_frozen);
+        let takes_force_flush =
+            branch.processor_takes_force_flush(&processor, ownership_frozen, ordering);
         nervix_primitives::select! {
             biased;
             command = commands.recv() => {
@@ -1718,6 +1722,24 @@ async fn run_processor_branch_task(
                     quiesce_gauges.observe(&branch, &processor);
                 }
             }
+            () = async {
+                awaited_listing
+                    .as_ref()
+                    .verified("this select branch only runs while the branch awaits its listing")
+                    .confirmed()
+                    .await
+            }, if awaited_listing.is_some() => {
+                awaited_listing = None;
+                branch.open_held_rows(&processor);
+                // Under a key that ended meanwhile, the rows leave now. A frozen branch leaves them
+                // to its handoff's finalizing flush, as for the end itself above.
+                if ordering == HeldRowOrdering::Ends && !ownership_frozen {
+                    beside_commands!(commands, branch, events, now, |node| {
+                        branch.release_processor_held_rows(node, &execution_snapshot)
+                    });
+                    quiesce_gauges.observe(&branch, &processor);
+                }
+            }
             snapshot_request = async {
                 snapshot.requests
                     .as_mut()
@@ -1727,6 +1749,9 @@ async fn run_processor_branch_task(
             }, if snapshot.requests.is_some() => {
                 match snapshot_request {
                     Some(response) => {
+                        if !ownership_frozen {
+                            branch.take_back_held_rows(&processor);
+                        }
                         let result = branch.snapshot_processor_live_state(&processor);
                         response
                             .send(result)
@@ -1914,7 +1939,7 @@ async fn run_processor_branch_task(
                     nervix::lifecycle_call,
                     "the evicted branch and its final writer have ended before exact route \
                      retirement",
-                    node.retire_evicted_inferencer_state(&branch.runtime)
+                    node.retire_evicted_state(&branch.runtime)
                 );
             }
         }

@@ -702,6 +702,10 @@ carries both the schema fingerprint and an `InferencerModelFingerprint`; checkpo
 catalog pages, fetches and acknowledgements retain that exact identity. The native frame records
 the revision, branch incarnation, tensor shapes and float bits. The interconnect moves the opaque
 bounded frame through the existing snapshot bulk quota; the inferencer codec validates its shape.
+The rows a reorderer branch holds use branch-local runtime-state kind tag `9`. Their placement
+carries the fingerprint of the reorderer's input schema and order key, so a reorderer that orders by
+another key never opens them, and their bulk snapshot codec validates the `NVXREO64` frame signature
+before it reads the route table, the rows and their order.
 A deduplicator checkpoint records the incarnation of the branch its keys belong to, which the
 deduplicator codec reads, so nodes that exchange one also agree on that shape.
 Checkpoint descriptions, branch catalogs and announcements, fetch requests, replication
@@ -2650,7 +2654,7 @@ Unicode paths, and capture, drain and inventory success and refusal answers. The
 remains an opaque byte stream. `backup-capture-wire-malformed` separately
 checks typed refusal or complete stable re-encoding of damaged and arbitrary message bytes, and
 release of management and bulk reservations. `restore-installation-wire` covers every installation
-action and response, with all eight runtime state kinds parametrized and unparametrized. The server's
+action and response, with all ten runtime state kinds parametrized and unparametrized. The server's
 `backup-section-mapping` property checks the total, injective content mapping and distinct validated
 archive paths. These properties supply wire and mapping evidence; the transport simulations and
 public scenarios retain the authentication, fencing and recovery evidence described above. See

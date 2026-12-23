@@ -317,6 +317,7 @@ pub(in crate::runtime) enum ReplicatedState {
     Inferencer(Arc<ReplicatedInferencerState>),
     KafkaOffset(Arc<ReplicatedKafkaOffsetState>),
     MaterializedRelay(Arc<ReplicatedMaterializedRelayState>),
+    Reorderer(Arc<ReplicatedReordererState>),
     WasmProcessor(Arc<ReplicatedWasmProcessorState>),
     WindowProcessor(Arc<ReplicatedWindowProcessorState>),
 }
@@ -330,6 +331,7 @@ impl ReplicatedState {
             Self::Inferencer(state) => state.replication(),
             Self::KafkaOffset(state) => state.replication(),
             Self::MaterializedRelay(state) => state.replication(),
+            Self::Reorderer(state) => state.replication(),
             Self::WasmProcessor(state) => state.replication(),
             Self::WindowProcessor(state) => state.replication(),
         }
@@ -554,6 +556,19 @@ impl StateReplicationRouting {
         let current = route.current_state()?;
         match current.as_ref() {
             ReplicatedState::Inferencer(state) => Some(Arc::clone(state)),
+            _ => None,
+        }
+    }
+
+    /// The held rows `placement` names while its route currently holds them.
+    pub(in crate::runtime) fn reorderer(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> Option<Arc<ReplicatedReordererState>> {
+        let route = self.resolve(placement)?;
+        let current = route.current_state()?;
+        match current.as_ref() {
+            ReplicatedState::Reorderer(state) => Some(Arc::clone(state)),
             _ => None,
         }
     }
@@ -829,6 +844,7 @@ impl StateReplicationRouting {
                         RuntimeState::Deduplicator { .. }
                             | RuntimeState::Inferencer { .. }
                             | RuntimeState::MaterializedRelay { .. }
+                            | RuntimeState::Reorderer { .. }
                             | RuntimeState::WindowProcessor { .. }
                     )
                     && local.is_none_or(|local| {
@@ -881,12 +897,55 @@ impl StateReplicationRouting {
         )
     )]
     pub(in crate::runtime) fn retire_inferencer(&self, expected: &Arc<ReplicatedInferencerState>) {
+        self.retire_exact(&expected.placement, |state| {
+            matches!(state, ReplicatedState::Inferencer(current) if Arc::ptr_eq(current, expected))
+        });
+    }
+
+    /// As [`Self::retire_inferencer`], for a reorderer branch's held rows.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "exact branch eviction ends only its retained held rows"
+        )
+    )]
+    pub(in crate::runtime) fn retire_reorderer(&self, expected: &Arc<ReplicatedReordererState>) {
+        self.retire_exact(&expected.placement, |state| {
+            matches!(state, ReplicatedState::Reorderer(current) if Arc::ptr_eq(current, expected))
+        });
+    }
+
+    /// End and remove the route of `placement` only while it leads to the state `is_expected`
+    /// recognizes.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "exact branch eviction ends only its retained state"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller compares one retained state handle by identity")
+    )]
+    fn retire_exact(
+        &self,
+        placement: &RuntimeStatePlacement,
+        is_expected: impl Fn(&ReplicatedState) -> bool,
+    ) {
         self.current.rcu(|current| {
             let mut next = current.as_ref().clone();
-            let matches = next.routes.get(&expected.placement).and_then(|route| route.state()).is_some_and(|state| {
-                matches!(state.as_ref(), ReplicatedState::Inferencer(current) if Arc::ptr_eq(current, expected))
-            });
-            if matches && let Some(route) = next.routes.remove(&expected.placement) { route.end(); }
+            let mut held = None;
+            if let Some(route) = next.routes.get(placement) {
+                held = route.state();
+            }
+            if let Some(state) = held
+                && is_expected(state.as_ref())
+                && let Some(route) = next.routes.remove(placement)
+            {
+                route.end();
+            }
             next
         });
     }

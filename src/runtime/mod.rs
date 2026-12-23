@@ -216,6 +216,7 @@ mod branch_buffering;
 mod branch_checkpoint_catalog;
 mod branch_key;
 mod branch_lifecycle_state;
+mod branch_listing;
 mod branch_lru_state;
 mod branch_runtime;
 mod capacity_attempt;
@@ -386,6 +387,7 @@ mod remote_ack_registrar;
 mod remote_dispatch;
 mod remote_unit_watch;
 mod reorderer;
+mod reorderer_state;
 mod replicated_branch_state;
 mod resources;
 #[cfg(feature = "testing")]
@@ -450,6 +452,7 @@ use branch_buffering::{
 };
 pub(crate) use branch_key::BranchScope;
 use branch_lifecycle_state::{BranchLifecycleCheckpoint, ReplicatedBranchLifecycle};
+use branch_listing::{ContinuedCopy, ListedLifetime, UnitBranchLists};
 use branch_lru_state::{
     BranchLruSnapshotError, decode_branch_lru_snapshot, encode_branch_lru_snapshot,
 };
@@ -646,7 +649,9 @@ use planning::{
     ProcessorPlanBindingContext, bind_published_processor_plans,
     materialize_ingestor_route_template, parse_branch_flush_policy, parse_input_collect_policy,
 };
-use processor_branch_restore::{PendingProcessorBranchRestore, ProcessorBranchRestoreAttempt};
+use processor_branch_restore::{
+    PendingProcessorBranchRestore, ProcessorBranchRestoreAttempt, report_lost_copies,
+};
 pub(in crate::runtime) use processor_branch_task::{
     HeldRowOrdering, ProcessorRuntimeContext, spawn_processor_node_runtime,
     spawn_processor_node_runtime_with_handoffs,
@@ -671,7 +676,7 @@ pub(crate) use processor_state_inspection::{
 };
 use processor_state_inspection::{
     BranchStateView, HandledEvents, HeldCorrelatorRecord, HeldReordererBatch, HeldRowsView,
-    SelectedStateBranches, answer_branch_state,
+    RouteFlush, SelectedStateBranches, answer_branch_state,
 };
 use processor_template::{
     MaterializedDependencyResolution, ProcessorInputFilterKind, ProcessorTemplateError,
@@ -719,7 +724,10 @@ use relay_transit::{
 };
 use remote_ack_owner::RemoteDispatchRegistry;
 use remote_dispatch::{RemoteAckStorage, RemoteDispatcher, SharedRemoteAckTiming};
-use reorderer::{ReordererFlushContext, RowKey, flush_branch_reorderer_output};
+use reorderer::{
+    HeldRowsCopy, ReordererFlushContext, ResumedRowTarget, RowKey, flush_branch_reorderer_output,
+};
+use reorderer_state::{HeldRowSchemas, ReplicatedReordererState};
 pub(crate) use schedule_apply::CommittedRuntimeFacts;
 use schedule_apply::ScheduleApplication;
 use scheduled_node::{
