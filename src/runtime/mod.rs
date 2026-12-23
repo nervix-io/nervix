@@ -695,9 +695,9 @@ use reingestor::{
 use relay_batch::build_stream_record_batch_preserving_acks;
 use relay_boundary::{
     BranchRelayDispatchGateLease, ConcreteRelayRuntime, ConcreteRelayRuntimeBuild, OwnerDelivery,
-    RelayBoundaryBuilder, RelayBoundaryFanout, RelayBoundaryFanoutMap, RelayBoundaryServices,
-    RelayOutboundSlot, RelayOwnerRoutes, RelayOwnerTask, RelayRuntimeFanIn, RemoteRuntimeConsumer,
-    addressable_count,
+    OwnerEntry, RelayBoundaryBuilder, RelayBoundaryFanout, RelayBoundaryFanoutMap,
+    RelayBoundaryServices, RelayOutboundSlot, RelayOwnerRoutes, RelayOwnerTask, RelayRuntimeFanIn,
+    RemoteRuntimeConsumer, addressable_count,
 };
 pub(in crate::runtime) use relay_channel::{
     OwnedRelayDispatchPermit, RelayDispatchGate, RelayDispatchGateHold, RelayDispatchGateLease,
@@ -710,7 +710,7 @@ use relay_processor_node::RelayProcessorError;
 pub(in crate::runtime) use relay_refusal::{RelayDispatchResult, RelayRefusal, RelayRejection};
 use relay_state_task::{RelayStateTask, RelayStateTaskSpec};
 use relay_transit::{
-    RelayAdmissions, RelayOwnerAdmission, RelayOwnerBatchCompletion, RelayRoutedAdmission,
+    RelayAdmissions, RelayOwnerAdmission, RelayOwnerBatchCompletion, RelayReceivedAdmission,
     RelayTransit,
 };
 use remote_ack_owner::RemoteDispatchRegistry;
@@ -756,9 +756,10 @@ use test_fixtures::{
     planned_entrypoints_for_test, processor_parametrized_by, publish_state_identity,
     publish_test_relay_routing, quiesce_test_batch, row_value, runtime_with_dns, scheduled_model,
     scheduled_unit_without_reads, single_unit_base, single_unit_target, string_branch_key,
-    test_domain_clock, test_domain_clock_authority, test_event_relays, test_execution_revision,
-    test_ingestor_quiesce_control, test_inherited_key_plan, test_junction, test_key_declaration,
-    test_key_plan, test_named_parametrization, test_optional_schema, test_parametrization,
+    tenant_parametrizer_schedule, test_domain_clock, test_domain_clock_authority,
+    test_event_relays, test_execution_revision, test_ingestor_quiesce_control,
+    test_inherited_key_plan, test_junction, test_key_declaration, test_key_plan,
+    test_named_parametrization, test_optional_schema, test_parametrization,
     test_relay_boundary_services, test_schema, test_topology_revision, u32_branch_key,
     unpaced_domain_state, unparametrized_subscription_definition, validate_wasm_test_output_groups,
     validate_wasm_test_outputs, vm_input_from_schema_rows, vm_input_from_test_rows,

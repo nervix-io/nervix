@@ -64,6 +64,8 @@ mod offline_config;
 mod outcomes;
 mod parquet_bounds;
 mod staging;
+#[cfg(feature = "testing")]
+mod staging_removal_hold;
 mod storage;
 mod table_projection;
 
@@ -127,11 +129,28 @@ use nervix_primitives::{
 pub use offline_config::{validate_catalog_configuration, validate_client_configuration};
 use parquet::file::properties::WriterProperties;
 use parquet_bounds::measured_file_size;
+#[cfg(feature = "testing")]
+pub use staging_removal_hold::{ConfiguredStagingRemovalHold, IcebergStagingRemovalHold};
 use storage::{DnsStorageFactory, ObjectStoreOperation};
 use table_projection::{IcebergColumnError, IcebergTableProjection};
 use tempfile::TempDir;
 use tracing::{debug, trace, warn};
 use url::Url;
+
+/// The test harness's hold on the removal of an applied commit's staging files has a stable slot in
+/// the plan and the emitter. Ordinary builds keep only this zero-sized marker, which holds nothing;
+/// testing builds own the hold in the testing module.
+#[cfg(not(feature = "testing"))]
+#[derive(Clone, Debug, Default)]
+pub struct ConfiguredStagingRemovalHold {
+    _marker: (),
+}
+
+#[cfg(not(feature = "testing"))]
+impl ConfiguredStagingRemovalHold {
+    /// Lets the removal go on at once.
+    async fn hold_if_armed(&self) {}
+}
 
 /// The snapshot property that names the append one prepared commit stands for, so a retry after an
 /// ambiguous catalog result recognizes its own work instead of appending it twice.
@@ -177,6 +196,9 @@ pub struct IcebergTableEmitterConfig {
     pub commit: IcebergCommitPolicy,
     /// How generated staging and data files name the writer that produced them.
     pub writer: String,
+    /// The test harness's hold on the removal of the staging files of a commit the catalog
+    /// applied, which ordinary builds keep as a zero-sized marker that holds nothing.
+    pub staging_removal_hold: ConfiguredStagingRemovalHold,
 }
 
 /// The Iceberg emitter, which appends each mapped batch to a local Arrow IPC staging file and
@@ -210,6 +232,9 @@ pub struct IcebergTableEmitter {
     staged_rows: u64,
     /// The Arrow IPC bytes of every staged batch, which the maximum commit size counts.
     staged_bytes: u64,
+    /// The test harness's hold on the removal of the staging files of a commit the catalog
+    /// applied, which ordinary builds keep as a zero-sized marker that holds nothing.
+    staging_removal_hold: ConfiguredStagingRemovalHold,
 }
 
 /// One staged batch — a carrier's mapped rows, or one `BATCH` segment of them — at its byte range
@@ -398,8 +423,9 @@ impl IcebergCommitPreparation {
 struct IcebergCommitState {
     /// The commit in progress, absent between commits.
     preparation: Option<IcebergCommitPreparation>,
-    /// What commits published during an attempt that went on to fail, which the next attempt that
-    /// succeeds reports beside its own.
+    /// What commits published that no answer of [`EmitterLifecycle::commit`] has reported yet: what
+    /// the call in progress published, and what an earlier call published before it failed or its
+    /// caller ended it, which the next call that succeeds reports beside its own.
     unreported: Option<EmitterCommitReport>,
 }
 
@@ -664,6 +690,7 @@ impl IcebergTableEmitter {
             batch,
             commit,
             writer,
+            staging_removal_hold,
         } = config;
         // A node without its resolver cannot open the emitter at all, so that is reported before
         // anything its configuration says.
@@ -735,6 +762,7 @@ impl IcebergTableEmitter {
             staged_batches: Vec::new(),
             staged_rows: 0,
             staged_bytes: 0,
+            staging_removal_hold,
             host,
         })
     }
@@ -1390,8 +1418,7 @@ impl EmitterLifecycle for IcebergTableEmitter {
             if self.staged_batches.is_empty() {
                 return Ok(self.commit_state.unreported.take());
             }
-            let published = self.commit_covered().await?;
-            self.commit_state.record_published(published);
+            self.commit_covered().await?;
         }
     }
 }
@@ -1659,9 +1686,10 @@ impl IcebergTableEmitter {
     }
 
     /// Publishes the staged batches the commit in progress covers, beginning a commit of every
-    /// staged batch when none is in progress, and reports what they held. A commit that begins
-    /// seals the open staging file, so what later writes stage goes to a file of its own.
-    async fn commit_covered(&mut self) -> EmitterWriteResult<EmitterCommitReport> {
+    /// staged batch when none is in progress, and records what they held for the report of the
+    /// commit. A commit that begins seals the open staging file, so what later writes stage goes to
+    /// a file of its own.
+    async fn commit_covered(&mut self) -> EmitterWriteResult<()> {
         let staged_batches = self.staged_batches.len();
         let capacity = self.executor.memory(MemoryClass::Bulk).capacity_bytes;
         if self.commit_state.preparation.is_none() {
@@ -1712,13 +1740,21 @@ impl IcebergTableEmitter {
             .await?;
         let covered = preparation.covered;
         self.commit_state.preparation = None;
-        Ok(self.publish_committed(covered).await)
+        self.publish_committed(covered).await;
+        Ok(())
     }
 
-    /// Removes the `covered` leading staged batches a commit appended, removes every staging file
-    /// that no longer holds a staged batch, resolves the acknowledgements the batches retained,
-    /// and reports what they held.
-    async fn publish_committed(&mut self, covered: usize) -> EmitterCommitReport {
+    /// Removes the `covered` leading staged batches a commit appended, resolves the
+    /// acknowledgements the batches retained, records what they held for the commit's report, and
+    /// removes every staging file that no longer holds a staged batch.
+    ///
+    /// The table holds those rows before this runs, and the host can end the commit at any wait,
+    /// as a drop or a stop deadline does. So the acknowledgements and the report are settled before
+    /// the first wait: a commit ended while it removes staging files leaves no published row
+    /// unanswered and none still staged for a drop to release, and the next commit reports what it
+    /// published. A staging file it did not remove stays until the staging directory goes with the
+    /// emitter. The test harness can hold the removals there, after that settlement.
+    async fn publish_committed(&mut self, covered: usize) {
         let committed = self.staged_batches.drain(..covered).collect::<Vec<_>>();
         let mut messages = 0_u64;
         let mut bytes = 0_u64;
@@ -1743,19 +1779,22 @@ impl IcebergTableEmitter {
             .staged_bytes
             .checked_sub(bytes)
             .assured("the staged total counts the bytes of every staged batch");
-        let mut acknowledgements = Vec::with_capacity(committed.len());
+        let mut files = Vec::with_capacity(committed.len());
         for batch in committed {
-            nervix_primitives::task::consume_budget().await;
-            acknowledgements.extend(batch.acknowledgements);
-            self.release_staged_batch(batch.file).await;
+            if let Some(acknowledgements) = batch.acknowledgements {
+                acknowledgements.acknowledge();
+            }
+            files.push(batch.file);
         }
-        for acknowledgements in acknowledgements {
-            acknowledgements.acknowledge();
-        }
-        EmitterCommitReport {
+        self.commit_state.record_published(EmitterCommitReport {
             messages,
             bytes,
             domain_timestamp,
+        });
+        self.staging_removal_hold.hold_if_armed().await;
+        for file in files {
+            nervix_primitives::task::consume_budget().await;
+            self.release_staged_batch(file).await;
         }
     }
 
