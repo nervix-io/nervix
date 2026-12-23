@@ -110,6 +110,10 @@ grep -Fq "BATCH TIMEOUT 100ms ACK TIMEOUT ${slow_replica_ack_timeout}s RETRY POL
     || fail 'the source does not declare the ACK TIMEOUT the hold is measured against'
 ((slow_replica_hold >= 2 * slow_replica_ack_timeout)) \
     || fail 'the hold does not outlast two ACK TIMEOUTs of the source'
+grep -Fq "DOMAIN WIDE PREFER NODES WHERE node.name = '${slow_replica_owner}';" <<<"${graph_words}" \
+    || fail 'the graph does not put its parts on their planned node'
+grep -Fq "FOR ${slow_replica_processor} REQUIRE NODES WHERE node.name = '${slow_replica_owner}' OR node.name = '${slow_replica_keeper}';" \
+    <<<"${graph_words}" || fail 'the graph does not keep the replica on its planned node'
 
 # --- The records and the results they owe --------------------------------------------------------
 
@@ -147,10 +151,34 @@ jq -e '.replica == "node-3" and .owners == ["node-1"] and (.entities | length) =
 placed_emitter=node-2
 ! slow_replica_placed "${tmp_dir}" scattered || fail 'an emitter on another node counts as the planned placement'
 placed_emitter=node-1
-for placed_replica in '' none node-1 node-2,node-3; do
+for placed_replica in '' none node-1 node-2 node-2,node-3; do
     ! slow_replica_placed "${tmp_dir}" unreplicated \
-        || fail "a processor whose replicas read '${placed_replica}' counts as having one replica elsewhere"
+        || fail "a processor whose replicas read '${placed_replica}' counts as having its one replica on node-3"
 done
+
+# Nothing may run on the replica's node: the baseline's emitter leaves it, and the run goes on only
+# once DESCRIBE shows the emitter elsewhere.
+[[ "$(printf '%s\n' "${slow_replica_owner}" "${slow_replica_keeper}" "${slow_replica_emitter_home}" | sort -u | wc -l)" -eq 3 ]] \
+    || fail 'the graph, its replica and the baseline emitter do not each have a node of their own'
+domain_cli_command() {
+    [[ "$1" == 'RELOCATE EMITTER chaos_emitter ONTO NODE node-2 IGNORE PREFERENCES;' ]] || return 1
+    "${relocation_answered}"
+}
+describe_owner_ready() {
+    [[ "$1" == 'DESCRIBE EMITTER chaos_emitter;' && "$2" == "${emitter_owner}" ]]
+}
+wait_for() {
+    shift 2
+    "$@"
+}
+relocation_answered=true
+emitter_owner=node-2
+slow_replica_clear_keeper "${tmp_dir}" || fail 'an emitter that moved does not clear its former node'
+emitter_owner=node-3
+! slow_replica_clear_keeper "${tmp_dir}" || fail 'an emitter that stayed counts as moved'
+emitter_owner=node-2
+relocation_answered=false
+! slow_replica_clear_keeper "${tmp_dir}" || fail 'a refused relocation counts as a move'
 
 # --- What the checkpoints say -----------------------------------------------------------------------
 

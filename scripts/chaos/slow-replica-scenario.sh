@@ -4,20 +4,25 @@
 # ends its callback waits for a replica that cannot store it. The baseline path keeps its own
 # traffic and exact ledger in its domain.
 #
-# The domain chaos_slow_replica installs fixtures/slow-replica.plexus, whose every part runs on
-# node-1: an acknowledged Kafka source with an ACK TIMEOUT of 15 seconds, a relay, a WASM processor
-# whose state has one replica on another node, and an acknowledged Kafka emitter. The guest
-# (fixtures/wasm/processors/row-holder.wat) decides nothing about a row in the callback that hands it
-# the row. It keeps the row and lets it go in a timeout callback 200 milliseconds later, and that
-# callback runs only once the checkpoint of the first one is complete.
+# The domain chaos_slow_replica installs fixtures/slow-replica.plexus: an acknowledged Kafka source
+# with an ACK TIMEOUT of 15 seconds, a relay, a WASM processor and an acknowledged Kafka emitter. Its
+# placement rules put every part on node-1 and the one replica of the processor's state on node-3.
+# The guest (fixtures/wasm/processors/row-holder.wat) decides nothing about a row in the callback
+# that hands it the row. It keeps the row and lets it go in a timeout callback 200 milliseconds
+# later, and that callback runs only once the checkpoint of the first one is complete.
 #
 # Every node's database, where a replica stores the checkpoints it receives, lies on a filesystem of
 # its own (compose.slow-replica.yaml). Once each of the two branches delivered its first row, the run
-# freezes the replica's (storage-faults.sh). The replica's process is not touched: it stays a member
-# of the cluster and answers every request, but nothing it receives reaches its database. Each
-# branch's second row then waits in the guest, for three times the source's ACK TIMEOUT, until the
-# run thaws the database and sends the rest. The run sends one row for each branch while the
-# database is frozen, so every row that waits is one the guest holds.
+# freezes node-3's (storage-faults.sh). The process of node-3 is not touched: it stays a member of
+# the cluster and answers every request, but nothing it receives reaches its database. Each branch's
+# second row then waits in the guest, for three times the source's ACK TIMEOUT, until the run thaws
+# the database and sends the rest. The run sends one row for each branch while the database is
+# frozen, so every row that waits is one the guest holds.
+#
+# node-3 only keeps copies: before the freeze the run moves the baseline's emitter off it. A node
+# saves the state of what it runs from the threads that serve its network, so one that runs a part
+# of a graph falls silent while its database hangs, and the cluster loses it. That is another defect
+# than the one this scenario judges: https://app.clickup.com/t/1k5v1m7989v
 #
 # A replica that is slow to store costs time only. An image that reports only the rows a guest has
 # decided about leaves the held ones silent: the source takes them for lost and sends them again,
@@ -41,8 +46,12 @@ slow_replica_input=chaos_slow_input
 slow_replica_output=chaos_slow_output
 slow_replica_processor=chaos_slow_holder
 slow_replica_guest=row-holder.wat
-# The node every part of the graph runs on, and the parts, as DESCRIBE and RELOCATE name them.
+# The node every part of the graph runs on, the one that keeps the replica of the processor's state
+# and runs nothing, and the one the baseline's emitter moves to from there.
 slow_replica_owner=node-1
+slow_replica_keeper=node-3
+slow_replica_emitter_home=node-2
+# The parts of the graph, as DESCRIBE names them.
 slow_replica_entities=('INGESTOR chaos_slow_reader' 'RELAY chaos_slow_records'
     "WASM PROCESSOR ${slow_replica_processor}" 'RELAY chaos_counted' 'EMITTER chaos_slow_writer')
 # The run's records alternate between two branches: one of each before the replica's database is
@@ -109,9 +118,20 @@ slow_replica_install_graph() {
         || recovery_fail product 'the slow-replica graph could not be installed; see slow-replica/configure-plexus.txt'
 }
 
-# Writes where every part of the graph runs to CASE_DIR/placement-WHEN.json, with the one node that
-# holds the processor's replica. True when the whole graph runs on its planned node and the replica
-# is on another.
+# Moves the baseline's emitter, the one part that runs on the replica's node, to another and waits
+# until it runs there. The baseline still crosses two nodes.
+slow_replica_clear_keeper() {
+    local case_dir="$1"
+    domain_cli_command \
+        "RELOCATE EMITTER chaos_emitter ONTO NODE ${slow_replica_emitter_home} IGNORE PREFERENCES;" \
+        >"${case_dir}/clear-keeper.txt" 2>&1 || return 1
+    wait_for "the baseline emitter on ${slow_replica_emitter_home}" 60 \
+        describe_owner_ready 'DESCRIBE EMITTER chaos_emitter;' \
+        "${slow_replica_emitter_home}" "${case_dir}/baseline-emitter.txt"
+}
+
+# Writes where every part of the graph runs to CASE_DIR/placement-WHEN.json, with the node that holds
+# the processor's replica. True when both are the planned ones.
 slow_replica_placed() {
     local case_dir="$1"
     local when="$2"
@@ -131,9 +151,8 @@ slow_replica_placed() {
         '{entities: ., owners: (map(.owner) | unique),
           replica: (map(select(.entity == $processor))[0].replicas)}' \
         <<<"${placements}" >"${answers}.json"
-    jq -e --arg owner "${slow_replica_owner}" \
-        '.owners == [$owner] and (.replica | test("^node-[0-9]+$")) and .replica != $owner' \
-        "${answers}.json" >/dev/null
+    jq -e --arg owner "${slow_replica_owner}" --arg keeper "${slow_replica_keeper}" \
+        '.owners == [$owner] and .replica == $keeper' "${answers}.json" >/dev/null
 }
 
 # Sends the records FIRST to LAST of the run, counted from 1, at once.
@@ -340,9 +359,8 @@ run_slow_replica() {
     failure_category=product
     phase 'slow replica: graph installation'
     slow_replica_install_graph "${case_dir}"
-    slow_replica_cli "RELOCATE $(printf '%s, ' "${slow_replica_entities[@]}" | sed 's/, $//') ONTO NODE ${slow_replica_owner} IGNORE PREFERENCES;" \
-        >"${case_dir}/relocate.txt" 2>&1 \
-        || recovery_fail product "the graph could not be placed on ${slow_replica_owner}; see slow-replica/relocate.txt"
+    slow_replica_clear_keeper "${case_dir}" \
+        || recovery_fail product "the baseline emitter did not leave ${slow_replica_keeper}; see slow-replica/clear-keeper.txt"
     slow_replica_cli 'START;' >"${case_dir}/start.txt" 2>&1 \
         || recovery_fail product "START of ${slow_replica_domain} was not acknowledged; see slow-replica/start.txt"
 
@@ -357,27 +375,25 @@ run_slow_replica() {
     wait_for 'the first row of each branch delivered' "${slow_replica_delivery_bound}" \
         slow_replica_delivered "${slow_replica_warm_records}" \
         || recovery_fail product "the first rows did not arrive within ${slow_replica_delivery_bound}s"
-    wait_for "the whole graph on ${slow_replica_owner} with one replica elsewhere" 60 \
+    wait_for "the whole graph on ${slow_replica_owner} and its replica on ${slow_replica_keeper}" 60 \
         slow_replica_placed "${case_dir}" before \
-        || recovery_fail product 'the graph did not report its planned node or a replica; see slow-replica/placement-before.json'
+        || recovery_fail product 'the graph or its replica is not where its placement rules put it; see slow-replica/placement-before.json'
     wait_for 'every checkpoint complete' "${slow_replica_checkpoint_bound}" \
         slow_replica_checkpoints_complete "${case_dir}/checkpoints-before" \
         || recovery_fail product 'the checkpoints did not complete before the freeze; see slow-replica/checkpoints-before-page.json'
-    local replica replica_host
-    replica="$(jq -r '.replica' "${case_dir}/placement-before.json")"
-    replica_host="nervix-${replica##*-}"
+    local keeper_host="nervix-${slow_replica_keeper##*-}"
     slow_replica_counters "${case_dir}" before
 
-    phase "slow replica: freeze the database of ${replica}"
+    phase "slow replica: freeze the database of ${slow_replica_keeper}"
     failure_category=injection
-    slow_replica_storage "${case_dir}" freeze "${replica_host}" \
-        || recovery_fail injection "the database of ${replica} was not proven frozen; see slow-replica/storage-freeze.txt"
+    slow_replica_storage "${case_dir}" freeze "${keeper_host}" \
+        || recovery_fail injection "the database of ${slow_replica_keeper} was not proven frozen; see slow-replica/storage-freeze.txt"
 
     phase 'slow replica: one row of each branch waits in the guest'
     slow_replica_produce $((slow_replica_warm_records + 1)) $((slow_replica_warm_records + slow_replica_held_records))
     wait_for 'both checkpoints waiting for the replica' "${slow_replica_checkpoint_bound}" \
         slow_replica_checkpoints_waiting "${case_dir}/checkpoints-first" \
-        || recovery_fail injection "the checkpoints did not wait for the frozen ${replica}; see slow-replica/checkpoints-first-page.json"
+        || recovery_fail injection "the checkpoints did not wait for the frozen ${slow_replica_keeper}; see slow-replica/checkpoints-first-page.json"
     failure_category=observation
     : >"${case_dir}/held.ndjson"
     local held_ms=0
@@ -388,14 +404,14 @@ run_slow_replica() {
         held_ms="$(jq -s '.[-1].at_ms - .[0].at_ms' "${case_dir}/held.ndjson")"
     done
     local members_proven=false
-    if wait_for 'every node a member, the frozen one included' 30 slow_replica_all_members "${case_dir}" "${replica_host}"; then
+    if wait_for 'every node a member, the frozen one included' 30 slow_replica_all_members "${case_dir}" "${keeper_host}"; then
         members_proven=true
     fi
 
-    phase "slow replica: thaw the database of ${replica}"
+    phase "slow replica: thaw the database of ${slow_replica_keeper}"
     failure_category=injection
-    slow_replica_storage "${case_dir}" thaw "${replica_host}" \
-        || recovery_fail injection "the database of ${replica} was not proven thawed; see slow-replica/storage-thaw.txt"
+    slow_replica_storage "${case_dir}" thaw "${keeper_host}" \
+        || recovery_fail injection "the database of ${slow_replica_keeper} was not proven thawed; see slow-replica/storage-thaw.txt"
 
     phase 'slow replica: the remaining rows'
     slow_replica_produce $((slow_replica_warm_records + slow_replica_held_records + 1)) "${slow_replica_records}"
