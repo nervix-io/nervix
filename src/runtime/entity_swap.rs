@@ -552,6 +552,11 @@ impl Runtime {
                 entrypoints: old_entrypoints,
             }
         };
+        // A route that waits for the owner of a branch's partition holds up the task that feeds it,
+        // so each route learns of its stop first.
+        for route in &old_entrypoints {
+            route.begin_stop(RouteStop::Finish);
+        }
         // The tasks end first: what they flush goes to the routes, which finish it afterwards.
         for task in old_tasks {
             nervix_primitives::task::consume_budget().await;

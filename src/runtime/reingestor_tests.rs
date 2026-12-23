@@ -29,7 +29,7 @@ use crate::{
     runtime::{
         RuntimeEvent,
         branch_runtime::{
-            BranchExecutionDispatchContext, BranchExecutionRuntime, IngestorRouteTask,
+            BranchExecutionDispatchContext, BranchExecutionRuntime, IngestorRouteTask, RouteEnding,
         },
     },
     runtime_ack::{AckOutcome, AckSet},
@@ -432,6 +432,7 @@ async fn reingestor_parametrized_entrypoint_reuses_existing_branches() {
     let domain_clock = runtime
         .bind_domain_clock(&domain)
         .expect("the fixture installs a running unpaced clock");
+    let (_ending, ending) = watch::channel(RouteEnding::Running);
     for round in 0..3 {
         let mut prepared = Vec::new();
         for index in 0..64 {
@@ -457,7 +458,7 @@ async fn reingestor_parametrized_entrypoint_reuses_existing_branches() {
                 ingestor: &named("tenant_partition"),
                 template: &template,
                 domain_clock: &domain_clock,
-                enforced_stop: None,
+                ending: &ending,
             },
             &mut instances,
             prepared,

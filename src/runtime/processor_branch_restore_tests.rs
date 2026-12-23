@@ -33,6 +33,7 @@ use crate::{
             ClaimProgress, ClaimedKey, ProcessorPartitionMoves, ReleasedProcessorBranch,
         },
         processor_template::RetainedStateOpening,
+        test_fixtures::schedule_parametrizer,
         window_state::{
             WindowSnapshotSchemas, decode_window_processor_snapshot,
             encode_window_processor_snapshot,
@@ -644,35 +645,6 @@ impl RunningProcessor {
             .expect("the processor task stops")
             .expect("the processor task joins");
     }
-}
-
-/// Schedules the parametrizer `by_tenant` in `domain`, through which a unit finds the partition
-/// that decides about a key's branch.
-fn schedule_parametrizer(runtime: &Runtime, domain: &DomainName) {
-    let key_schema = nervix_models::Model::Schema(nervix_models::CreateSchema {
-        labels: Default::default(),
-        name: named("tenant_key"),
-        fields: vec![nervix_models::SchemaField {
-            name: named("tenant"),
-            ty: ParseAsType::String,
-            optional: false,
-            sensitive: false,
-        }],
-    });
-    let parametrizer = nervix_models::Model::Parametrizer(nervix_models::CreateParametrizer {
-        labels: Default::default(),
-        name: named("by_tenant"),
-        schema: named("tenant_key"),
-        ttl: "5m".to_string(),
-        partitions: nervix_models::ParametrizerPartitions::ONE,
-        max_branches: nonzero_ext::nonzero!(1024u64),
-    });
-    install_test_domain_execution(
-        runtime,
-        domain,
-        vec![scheduled_model(key_schema), scheduled_model(parametrizer)],
-        DomainRoutingSnapshot::default(),
-    );
 }
 
 /// Every byte of `executor`'s bulk memory but one, held until the test releases it, so the next
@@ -2723,6 +2695,13 @@ mod claim_settlement;
 )]
 #[path = "processor_unit_steps_loop_tests.rs"]
 mod unit_steps;
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_unit_teardown_tests.rs"]
+mod unit_teardown;
 
 /// Give the fixture's processor, which runs on `node-1`, the replicas `replicas`.
 fn assign_replicas(

@@ -204,6 +204,9 @@ pub(in crate::runtime) async fn run_processor_unit(
         // interaction therefore delivers each dequeued batch unchanged.
         .map(|(relay, receiver)| RelayInteractionInput::immediate(relay, receiver))
         .collect();
+    // The dispatch of a batch waits for the partition's owner outside the interaction, and the stop
+    // ends that wait too.
+    let stop = shutdown_rx.clone();
     let mut interaction = RelayInteraction::with_commands(
         interaction_inputs,
         shutdown_rx,
@@ -825,6 +828,7 @@ pub(in crate::runtime) async fn run_processor_unit(
                     template: &template,
                     domain_clock: &domain_clock,
                     held_rows: &restore_context.held_rows,
+                    stop: &stop,
                 };
                 nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
@@ -956,6 +960,7 @@ pub(in crate::runtime) async fn run_processor_unit(
                         template: &template,
                         domain_clock: &domain_clock,
                         held_rows: &restore_context.held_rows,
+                        stop: &stop,
                     },
                     &mut parts,
                     input.relay,
@@ -1328,6 +1333,7 @@ pub(in crate::runtime) async fn run_processor_unit(
                     template: &template,
                     domain_clock: &domain_clock,
                     held_rows: &restore_context.held_rows,
+                    stop: &stop,
                 },
                 &mut parts,
                 input.relay,
@@ -1409,6 +1415,7 @@ pub(in crate::runtime) async fn run_processor_unit(
             template: &template,
             domain_clock: &domain_clock,
             held_rows: &restore_context.held_rows,
+            stop: &stop,
         };
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
@@ -1448,6 +1455,7 @@ pub(in crate::runtime) async fn run_processor_unit(
                                 template: &template,
                                 domain_clock: &domain_clock,
                                 held_rows: &restore_context.held_rows,
+                                stop: &stop,
                             },
                             &mut parts,
                             input,

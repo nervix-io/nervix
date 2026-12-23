@@ -49,7 +49,7 @@
     "nervix_server::runtime::branch_runtime::entrypoint::{impl#0}::flush_due::keys",
     "nervix_server::runtime::branch_runtime::evict_branches_to_capacity::evicted_keys",
     "nervix_server::runtime::branch_runtime::expire_branches::expired_keys",
-    "nervix_server::runtime::branch_runtime::{impl#4}::new::instances",
+    "nervix_server::runtime::branch_runtime::{impl#5}::new::instances",
     "nervix_server::runtime::ingest_group::IngestRouteCollector::routed",
     "nervix_server::runtime::ingest_group::{impl#14}::branch_selections::positions",
     "nervix_server::runtime::ingest_group::{impl#8}::drain_groups::routed",
