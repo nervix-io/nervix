@@ -172,10 +172,11 @@ ingestor's is a parse error that completion never offers.
 For `ACK SEQUENTIAL` and `ACK PARALLEL`, `ACK TIMEOUT` bounds how long a payload may make no
 acknowledgement progress, not how long its processing takes. Work under way on its records reports
 them alive on the physical clock: a node that received a record from another node does for as long
-as it holds it, the node delivering a
-record to another node does until that node has admitted it, and an emitter whose publish waits for
-a retry does for the records it holds. A payload whose records report nothing for its `ACK TIMEOUT`
-is delivered again, and its earlier delivery is not cancelled and may still complete. The ingestor
+as it holds it, the node delivering a record to another node does until that node has admitted it, a
+WASM processor does for the records that wait for a [checkpoint](wasm-state.md#the-checkpoint) of
+its guest's state, and an emitter whose publish waits for a retry does for the records it holds. A
+payload whose records report nothing for its `ACK TIMEOUT` is delivered again, and its earlier
+delivery is not cancelled and may still complete. The ingestor
 reports that as a timeout, not as a failed acknowledgement: its error event names the expired
 `ACK TIMEOUT`, and `nervix_ingestor_ack_outcomes_total` counts it as `timed_out` beside the
 `acknowledged`, `failed` and `shutdown` waits, while a tree the graph failed keeps the reason its
@@ -1021,7 +1022,7 @@ fact columns a program reads, shares them across selected views and routes, and 
 body to measure it. For example:
 
 ```plexus,ignore
-FILTER WHERE payload.bytes > CAST::<U64>(1024)
+FILTER WHERE payload.bytes > 1024
 TO measured INHERIT ALL SET size = payload.bytes
   UNPARAMETRIZED FLUSH IMMEDIATE
 ```
@@ -1374,11 +1375,14 @@ published to its error relay, and a row that is rethrown or that no arm handles 
 acknowledged, so its batch fails processing as `rejected`. The other rows of the batch are processed
 either way.
 
-Only `suspended` and `busy` are temporary: sending the same batch again on the same producer may
-succeed, and the Rust client does so on the declared backoff. Every other outcome is final for that
-attempt. Nervix never replays a batch that failed or whose outcome is unknown; replaying it is the
-application's decision, and it may duplicate the batch's effects. The application therefore keeps
-its replayable source data until a batch completes.
+`suspended`, `busy`, `draining` and `producer ended` refuse a batch for the producer's sake, not for
+its own, so sending the same batch again can succeed and repeats nothing. The client libraries do it
+themselves: on the declared backoff while the producer stays attached, and otherwise once it is
+attached again, for which they reopen a lost session. An application sees `producer ended` only when
+its producer itself ended. `invalid batch` and `credit exceeded` are final for the batch. Nervix never
+replays a batch that failed or whose outcome is unknown; replaying it is the application's decision,
+and it may duplicate the batch's effects. The application therefore keeps its replayable source data
+until a batch completes.
 
 ### Producers
 
@@ -1423,8 +1427,8 @@ An ended producer's queued batches are refused as `producer ended`, and its admi
 acknowledgement is unresolved have an unknown outcome. That holds when the node that executes the
 ingestor dies or stops answering, too: the node that forwards a producer's batches to it clears each
 batch before it may be admitted, so after the loss it refuses every batch it never cleared as
-`producer ended`, and only the cleared ones have an unknown outcome with cause `owner_lost`. A new
-producer can be opened as soon as the ingestor runs again. An alteration that keeps the contract, such as one that changes only a route's
+`producer ended`, and only the cleared ones have an unknown outcome with cause `owner_lost`. A
+producer can be attached again as soon as the ingestor runs again. An alteration that keeps the contract, such as one that changes only a route's
 `FLUSH`, suspends admission for its hold and reopens it afterwards with every producer attached. A
 planned ownership handoff stops intake for good on the former owner: batches that arrive are
 refused as `draining`, admitted ones complete there, and its producers end as `relocated` once the
@@ -3881,7 +3885,7 @@ metadata fields:
 A field the service omits is null. Invalid numeric system attributes fail the read with a typed
 error naming the attribute; they never become zero or null. Timestamps must fit Nervix's signed
 Unix-nanosecond range. `TIMESTAMP AT metadata.sent_at` selects the service's send time for event
-admission and downstream windows. A route may use `WHERE metadata.receive_count >= CAST::<U32>(2)`
+admission and downstream windows. A route may use `WHERE metadata.receive_count >= 2`
 to direct redeliveries to a retry relay. The values remain attached to their exact message through
 ingest grouping and an in-flight receive completed during quiesce.
 
@@ -3953,6 +3957,11 @@ system attribute. Nervix leaves that message on the queue and reports a typed re
 identifies the missing handle or names the invalid attribute. If the read gathered other messages,
 it hands them to the host before reporting the error on the next read. The invalid message
 becomes visible again when its visibility timeout expires.
+
+A receive whose connection breaks, or that Nervix gives up on after the client's `timeout_ms`, can
+still be waiting at SQS. The service may answer it with the next message, which then reaches nobody
+and stays hidden until the queue's visibility timeout ends. The ingestor receives that message
+afterwards, so after such a failure a message can arrive late by up to the visibility timeout.
 
 Suspension stops polling. Messages wait in the queue only for its configured retention period, and
 the ingestor resumes by polling past anything the service expired. A poll still waiting when the

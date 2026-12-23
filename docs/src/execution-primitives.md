@@ -606,7 +606,8 @@ bulk memory or an open bulk stream:
   snapshot's install opens the copy the transfer left in its store, taking its state-read share
   before it charges any section it reads. A checkpoint fetch that decodes its copy at once admits the
   whole payload before it opens the stream, and a receive into the store admits the one chunk it
-  holds before it opens its stream.
+  holds before it opens its stream. The receive gives that chunk's share back with its last write,
+  before its copy is synchronized or selected, which take a share of bulk memory of their own.
 - An operation that keeps memory across steps that take classes of their own keeps it in the class
   it takes first. The description of a relay keeps the census of its moving keys in state-read
   memory, and admits it together with one share of that class for the steps that may need it

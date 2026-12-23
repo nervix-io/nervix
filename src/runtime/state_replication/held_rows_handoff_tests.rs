@@ -28,9 +28,9 @@ use crate::runtime::{
 };
 
 /// A node that keeps the held rows of one branch in its own store.
-struct KeepingNode {
-    runtime: Runtime,
-    placement: RuntimeStatePlacement,
+pub(super) struct KeepingNode {
+    pub(super) runtime: Runtime,
+    pub(super) placement: RuntimeStatePlacement,
     state: Arc<ReplicatedReordererState>,
     fixture: HeldRowsFixture,
     _directory: tempfile::TempDir,
@@ -38,7 +38,7 @@ struct KeepingNode {
 
 impl KeepingNode {
     /// A node whose branch has published nothing, and whose routing doesn't know the branch.
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let directory = tempfile::tempdir().assured("the state directory opens");
         let database = Database::builder(directory.path())
             .open()
@@ -70,7 +70,7 @@ impl KeepingNode {
     }
 
     /// A node that runs the branch, so its routing leads to what the branch publishes.
-    fn running() -> Self {
+    pub(super) fn running() -> Self {
         let node = Self::new();
         node.runtime.publish_state_replication_route(
             &node.placement,

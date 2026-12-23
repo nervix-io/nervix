@@ -425,7 +425,9 @@ cancelled before another identity is accepted.
 
 Admission can be suspended during quiescence. A session gap restores a producer only while its
 domain generation and contract match. `REOPEN_REQUIRED` requires an explicit new open; inspect
-`reopen()` for the reason. The client does not replay an unknown batch on its own.
+`reopen()` for the reason. The client does not replay an unknown batch on its own. A batch it had
+not sent when the session ended stays with its producer: the client reopens the session for it
+without another call and sends it there.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/RecoveryTests.java:reopen}}

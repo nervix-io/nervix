@@ -1042,6 +1042,49 @@ pub(super) fn test_optional_schema(fields: &[OptionalTestField]) -> Arc<super::C
     }))
 }
 
+/// A guest whose `nervix_load_state` runs `load`, and whose every other export succeeds without
+/// emitting anything.
+pub(super) fn quiet_wasm_guest(load: &str) -> String {
+    format!(
+        r#"
+        (module
+            (memory (export "memory") 1)
+            (func (export "nervix_buffer_ptr") (result i32) i32.const 1024)
+            (func (export "nervix_alloc") (param i32) (result i32) i32.const 1024)
+            (func (export "nervix_init") (param i32 i32) (result i32) i32.const 0)
+            (func (export "nervix_current_domain_time_nanos") (result i64) i64.const 0)
+            (func (export "nervix_process_batch") (param i32 i32) (result i32) i32.const 0)
+            (func (export "nervix_on_timeout") (param i64) (result i32) i32.const 0)
+            (func (export "nervix_flush") (result i32) i32.const 0)
+            (func (export "nervix_read_emit") (result i32) i32.const 0)
+            (func (export "nervix_dump_state") (result i32) i32.const 0)
+            (func (export "nervix_load_state") (param i32 i32) (result i32) {load})
+            (func (export "nervix_reset_state") (result i32) i32.const 0)
+            (func (export "nervix_describe_state") (result i32) i32.const 0)
+            (func (export "nervix_global_error_ptr") (result i32) i32.const 2048)
+            (func (export "nervix_global_error_len") (result i32) i32.const 0)
+            (func (export "nervix_clear_global_error") (result i32) i32.const 0)
+        )
+        "#
+    )
+}
+
+/// `wat` compiled as the module of a WASM processor.
+pub(super) async fn compiled_wasm_guest(
+    executor: &Executor,
+    wat: String,
+) -> WasmCompiledBranchProcessor {
+    let runtime = WasmRuntime::new(WasmRuntimeConfig::default())
+        .assured("the default WASM runtime configures");
+    let compiled = runtime
+        .compile_processor(executor, wat)
+        .await
+        .assured("the fixture module compiles");
+    WasmCompiledBranchProcessor {
+        compiled: Arc::new(compiled),
+    }
+}
+
 pub(super) async fn wasm_input_for_records(
     schema: &Arc<super::CompiledSchema>,
     records: Vec<RuntimeRow>,
@@ -1914,7 +1957,8 @@ impl RowHolder {
     /// outcome waits on: the ingestor that read the row, or the watch that tells the node which
     /// forwarded it.
     pub(crate) fn take_row(&self) -> (RowInHand, AckCompletion) {
-        let (acknowledgement, completion) = AckSet::confirmed_roots(vec![self.roots.clone()]);
+        let (acknowledgement, completion) =
+            AckSet::confirmed_roots(RootCounts::Domain(self.roots.clone()));
         let row = RowInHand {
             work: NodeQuiesceWorkGuard::begin(self.work.clone()),
             acknowledgement,

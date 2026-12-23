@@ -83,6 +83,9 @@ pub enum Domain {
     /// one. Only the Plexus domain avoids the keywords Plexus refuses for a kind of name or at a
     /// position, such as `message` for a relay. The name properties cover the rest of the name rule
     /// on each name type directly.
+    ///
+    /// Neither domain holds an ordinary model input that is one `state` field and nothing else,
+    /// because that is the binding of a carried field.
     Vocabulary,
 }
 
@@ -115,7 +118,8 @@ impl<'bytes> Arbitrary<'bytes> {
 #[cfg(test)]
 mod tests {
     use nervix_models::{
-        EmitterEntityKind, IngestorEntityKind, NatsEmitterEntity, PostgresEmitterEntity,
+        EmitterEntityKind, Expression, FieldScope, IngestorEntityKind, NatsEmitterEntity,
+        PostgresEmitterEntity,
     };
     use strum::IntoEnumIterator as _;
 
@@ -300,6 +304,21 @@ mod tests {
                 Ok(()),
                 "{values:?} {conflict_action:?}"
             );
+        }
+    }
+
+    /// One `state` field and nothing else is the binding of a carried field, never an ordinary model
+    /// input.
+    #[test]
+    fn an_ordinary_model_input_is_never_a_carried_field_alone() {
+        // One input without a name or an axis, whose value is drawn as a field of the `state` scope.
+        let bytes = [0, 0, 0, 0, 0, 1, 13];
+        for domain in [Domain::Plexus, Domain::Vocabulary] {
+            let inferencer = Arbitrary::new(&bytes, domain).create_inferencer();
+            let Some(Expression::Field(reference)) = inferencer.inputs[0].expression() else {
+                panic!("the bytes draw one field, found {:?}", inferencer.inputs);
+            };
+            assert_eq!(reference.scope, FieldScope::Input, "{domain:?}");
         }
     }
 

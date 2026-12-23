@@ -3865,11 +3865,15 @@ and its acknowledgement under the declared retry policy. No record rejection is 
 
 Native endpoint recovery keeps failure states distinct. A lost producer submission resolves to
 `ProducerOutcome::OutcomeUnknown(SessionLost)` when its frame was sent but no outcome arrived; the
-client never calls that batch not admitted or replays it automatically. A consumer read crossing a
-session gap returns `ClientError::ConsumerInterrupted` before any batch from the replacement
-attachment. `ClientError::ConsumerReopenRequired` names a changed, stopped or removed endpoint that
-needs a fresh application open; `ConsumerSessionUnavailable` means the bounded reconnect attempt
-did not establish a session. A delivery from a revoked attachment returns
+client never calls that batch not admitted or replays it automatically. A batch that was never sent
+waits for the producer's next attachment instead; it resolves to `NotAdmitted(ProducerEnded)`, with
+the reason in its message, only when none can follow. After a [fatal client
+error](./client-host-bindings.md#fatal-client-errors) none can, and a new batch is refused with
+`ProducerError::Fatal`, whose `ClientError::Fatal` beneath it names the work that panicked. A
+consumer read crossing a session gap returns `ClientError::ConsumerInterrupted` before any batch
+from the replacement attachment. `ClientError::ConsumerReopenRequired` names a changed, stopped or
+removed endpoint that needs a fresh application open; `ConsumerSessionUnavailable` means the bounded
+reconnect attempt did not establish a session. A delivery from a revoked attachment returns
 `DeliveryReferenceExpired` before settlement, while `SettlementUnknown` means a settlement request
 may have reached the server but its answer was lost. The application must resolve such an ACK with
 its own idempotency policy. None of these errors claims that a downstream effect did or did not
