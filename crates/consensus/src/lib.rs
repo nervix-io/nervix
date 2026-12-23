@@ -2904,6 +2904,31 @@ impl RaftTopologyWatcher {
         true
     }
 
+    /// The tenure `node` leads once Raft's full metrics show one other than `refused`, or nothing
+    /// once the Raft core has stopped.
+    ///
+    /// A new leader's peers can follow it before its own metrics show its election. So a node that
+    /// is asked for what only the leader answers waits here instead of refusing.
+    async fn next_tenure_of(
+        &mut self,
+        node: &ClusterNodeName,
+        refused: Option<&LeaderTenure>,
+    ) -> Option<LeaderTenure> {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let observed = LeaderTenure::observed(&self.metrics.borrow_watched());
+            if let Some(tenure) = observed
+                && tenure.leader_id() == node
+                && Some(&tenure) != refused
+            {
+                return Some(tenure);
+            }
+            if !self.changed().await {
+                return None;
+            }
+        }
+    }
+
     /// Wait for a server-state change, returning `false` after the Raft core has stopped.
     pub async fn changed(&mut self) -> bool {
         if !self.pending {

@@ -3599,6 +3599,11 @@ open. Once a request slot is free, it ends the response normally, telling the se
 The original stream limit bounds the number of pending notices. A reset or a closed connection
 ends the notice and lets the sender observe peer or leadership changes.
 
+A node that starts can know of an election before the new leader's own Raft metrics show it. A
+leader asked for a runtime-admission read therefore holds the request until it sees itself leading
+and a majority confirms the read. The asking node withdraws the request once it sees that
+leadership end, and asks the next leader.
+
 `raft.lost_nodes` in `SHOW CLUSTER STATUS`, the `lost` state of `SHOW NODES` and the `lost` line of
 `DESCRIBE CLUSTER` show each verdict with its run, since when and the leader term, apart from the
 node's cordoned and terminating states. [Control
