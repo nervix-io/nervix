@@ -81,7 +81,7 @@ fn a_prepared_revision_may_switch_and_is_installed_again() {
 fn a_failed_pass_records_nothing_and_ends_what_was_prepared() {
     for failed in [7, 9] {
         let mut installation = prepared(7);
-        drop(installation.begin(failed));
+        assert!(installation.begin(failed).is_some());
         assert_eq!(installation.outstanding(7), Outstanding::Installation);
         assert_eq!(installation.outstanding(failed), Outstanding::Installation);
         assert!(installation.admits(7));
@@ -89,7 +89,7 @@ fn a_failed_pass_records_nothing_and_ends_what_was_prepared() {
     }
 
     let mut installation = completed(7);
-    drop(installation.begin(9));
+    assert!(installation.begin(9).is_some());
     assert!(!installation.admits(7));
     assert!(installation.admits(8));
     assert_eq!(installation.outstanding(7), Outstanding::Nothing);

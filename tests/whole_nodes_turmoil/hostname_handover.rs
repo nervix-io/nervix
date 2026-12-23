@@ -22,7 +22,7 @@ use hyper_util::rt::TokioIo;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::{
     net::TcpStream,
-    sync::watch,
+    sync::{CancellationToken, watch},
     task::{AbortOnDropHandle, consume_budget, spawn},
     time::{sleep, timeout},
 };
@@ -127,6 +127,7 @@ struct Progress {
 /// connection, and fails on the first answer that no single switch explains.
 struct Asking {
     progress: watch::Receiver<Progress>,
+    ending: CancellationToken,
     task: AbortOnDropHandle<io::Result<()>>,
 }
 
@@ -138,6 +139,8 @@ impl Asking {
             owner: Owner::Orders,
             answers: 0,
         });
+        let ending = CancellationToken::new();
+        let ended = ending.clone();
         let task = AbortOnDropHandle::new(spawn(async move {
             let mut found = *published.borrow();
             loop {
@@ -167,10 +170,17 @@ impl Asking {
                     }
                     published.send_replace(found);
                 }
-                sleep(ROUND).await;
+                nervix_primitives::select! {
+                    () = ended.cancelled() => return Ok(()),
+                    () = sleep(ROUND) => {},
+                }
             }
         }));
-        Ok(Self { progress, task })
+        Ok(Self {
+            progress,
+            ending,
+            task,
+        })
     }
 
     /// Goes on asking for `duration`, and requires `owner` to answer throughout.
@@ -211,6 +221,17 @@ impl Asking {
         })
         .await
         .map_err(|_| io::Error::other(format!("{owner:?} never took the hostname over")))?
+    }
+
+    /// Stops asking, and waits until every request the client sent was answered. The answer follows
+    /// the delivery of the record to the relay on the other node. A delivery that the end of the
+    /// simulation cut off would ask for the time on a host that no longer runs, which fails the run.
+    async fn finish(self) -> io::Result<()> {
+        self.ending.cancel();
+        timeout(READY, self.task)
+            .await
+            .map_err(|_| io::Error::other("the client's last requests were never answered"))?
+            .map_err(io::Error::other)?
     }
 }
 
@@ -363,6 +384,7 @@ pub(super) async fn hostname_handover_plan(
     controls.release_application_revision_responses_from(&other);
     asking.finds(Owner::Billing).await?;
     asking.finds_only(Owner::Billing, SETTLED).await?;
+    asking.finish().await?;
     trace.record(
         "observer",
         format!("{returning_host} handed {HOSTNAME} over to billing at once and for good"),

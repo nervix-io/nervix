@@ -107,7 +107,7 @@ fn ingestors(domain: &str, names: &[&str]) -> BTreeSet<DomainNodeRef> {
         ingestors.insert(DomainNodeRef::node_in(
             named(domain),
             ModelKind::Ingestor,
-            &named::<IngestorName>(name),
+            named::<IngestorName>(name),
         ));
     }
     ingestors
@@ -1056,8 +1056,7 @@ fn a_hostname_that_passes_to_or_from_a_domain_that_is_behind_waits_for_it() {
     let node = unread_handover().runs(domain("catalog", ""), domain("catalog", ""));
     let plan = node.plan();
     assert!(plan.transfers.hostnames.is_empty());
-    let [orders, billing, catalog] =
-        ["orders", "billing", "catalog"].map(|name| named::<DomainName>(name));
+    let [orders, billing, catalog] = ["orders", "billing", "catalog"].map(named::<DomainName>);
 
     for behind in [&["orders"][..], &["billing"], &["billing", "orders"]] {
         let unfinished = node.unfinished(&plan, behind);
