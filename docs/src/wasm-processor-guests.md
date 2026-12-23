@@ -999,6 +999,11 @@ processed, and an ingestor with acknowledgements sends it again. A guest that bu
 must therefore release that buffer here instead of waiting for more input or for its next timeout. A
 guest that never buffers can return success without emitting.
 
+An ownership move asks the guest to flush before it copies the guest's state. From that copy on, the
+earlier instance gets no further callback: neither another `nervix_flush` nor a timeout that falls
+due before the instance ends. The new instance goes on from the copied state alone, so a result such
+as the total of a period leaves once.
+
 This is what lets a WASM processor participate in `ENTITY_PAUSE` like every other stateful node:
 the host pauses intake at the relay gate, asks the guest to flush, checkpoints it, and restores that
 checkpoint into the replacement instance.

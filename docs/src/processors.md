@@ -740,7 +740,9 @@ or expiry of a branch, and a window whose routes are all gone, clear rows the wi
 
 A planned operation carries the window with every row it admitted: `STOP` and `START`, a restart in
 order, `RELOCATE`, `DRAIN NODE`, a [partition move](relay.md#changing-the-partition-count), and a
-quiesced backup and its restore cut nothing and send nothing again. After a crash, a forced
+quiesced backup and its restore cut nothing and send nothing again. A window whose time runs out
+during one of them still sends its result once. For example, a window of 6 seconds that is on its way
+to another node when its time runs out sends its result from the new node. After a crash, a forced
 recovery, an enforced stop, a power loss or a restore from a `WITHOUT PAUSE` backup, a window branch
 continues from the newest surviving copy of its window. Rows the window confirmed after that copy
 are lost: no source sends them again, so nothing is counted twice. While the branch itself

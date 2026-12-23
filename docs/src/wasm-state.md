@@ -468,11 +468,14 @@ callback ran.
 A planned ownership handoff keeps the generation. Intake and boundary admission close first.
 Affected branches remain runnable until their admitted work and requested force flush complete;
 only then does the participant freeze their state for capture. The capture reads the completed
-checkpoints without asking a frozen guest to flush. The source sends the destination a small
-revision, length and digest description for each branch. The destination fetches each exact
-checkpoint that capture retained in the source's stable storage through the bulk stream and
-verifies it before restoring the guest. A fetch or restore failure ends the handoff before the
-schedule changes. The replacement instances then restore the transferred checkpoints. See
+checkpoints without asking a frozen guest to flush. From then on the source calls that guest no more,
+also when a timeout falls due before its branch ends, so the captured checkpoint stays the last one of
+the source's instance ([Data-Plane
+Concurrency](./data-plane-concurrency.md#ownership-handoff-drain-before-freeze)). The source sends
+the destination a small revision, length and digest description for each branch. The destination
+fetches each exact checkpoint that capture retained in the source's stable storage through the bulk
+stream and verifies it before restoring the guest. A fetch or restore failure ends the handoff
+before the schedule changes. The replacement instances then restore the transferred checkpoints. See
 [Planned Ownership Handoffs And
 Failover](./control-plane.md#planned-ownership-handoffs-and-failover).
 
