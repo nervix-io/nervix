@@ -877,6 +877,13 @@
           "run": ["acknowledgements", "--nodes", "3"]
         },
         {
+          "id": "crowded-relays",
+          "shard": 9,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Branch Ownership 15",
+          "run": ["crowded-relays"]
+        },
+        {
           "id": "inferencer-errors",
           "shard": 18,
           "budget_minutes": 8,

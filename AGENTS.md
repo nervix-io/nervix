@@ -162,6 +162,10 @@ ownership. State the target contract and name any contradiction and the layer it
   Interconnect](docs/src/interconnect.md#membership-consensus-and-bulk-transfer) owns the transfer.
 - The registry validates domains, references, schemas, branches, capabilities and execution
   contracts before a graph becomes active.
+- Apply every statement in a model run to its candidate Models in written order, checking each
+  statement's own targets as it applies. Only a completed run supplies Models to the graph
+  builder. Build and validate the graph from the result of that run. A resource or reset step ends
+  the preceding run, so each run that can publish and run receives its own graph verdict.
 - A change that passed validation commits, and nothing after the commit fails it on a node:
   everything after the commit is scheduling and connector behavior. Whatever is structurally wrong
   is found before the commit, a WASM module and every plan and program included. An external
@@ -733,6 +737,15 @@ own contract.
   travels along a route, the `SEND TO` of an error arm or an `ON CORRELATION TIMEOUT SEND
   TO` action, or reaches a node as a relay's materialized state. The registry refuses a change that
   would close one before any of it applies, and names the loop.
+- `Model::relay_access` in the vocabulary owns every Model kind's record inputs, materialized
+  state reads and relay writes, including how each write delivers rows. Route, node and emitter
+  error arms all contribute their `SEND TO` writes. Use these declarations as the sole source for
+  loop refusal, swap stop order, model-change gates, ownership handoffs and repartition planning.
+- In the same change that adds a clause or graph node, declare every relay connection it adds in
+  that owner. This includes `FALLBACK SEND TO`, the reads and writes of query nodes, and sends
+  from `CATCH` arms. When adding a `CATCH` arm, also account for the result hop from each attached
+  graph node whose result the origin awaits. Reject an arm that sends back into the path it came
+  from. A record the arm sends starts a separate path from those original results.
 - Every order that follows the data may rely on it, such as the order in which a change stops the
   parts it replaces. No placement, scheduling, runtime or rendering path keeps a case for a loop in
   one domain graph; a view that overlays a graph before and after a change still meets cycles.
