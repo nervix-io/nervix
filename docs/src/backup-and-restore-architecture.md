@@ -240,9 +240,11 @@ after the freeze ends. The leader's backup coordinator runs it in this order:
    cluster's own revision budget allows.
 5. **Drain.** The coordinator asks every live node and every node the schedule assigns the domain's
    work to, all at once, for each of three steps.
-   A node reads the admitted work it still holds: admitting ingestors and generators, outstanding
-   ingestor acknowledgement roots, relays that admitted a batch while the node read its view, relay
-   and node buffers, and emitter buffers and publishes. That is the view the shutdown drain uses.
+   A node reads the admitted work it still holds: ingestors still admitting or [finishing the read
+   they were in](./data-plane-concurrency.md#when-an-ingestor-has-stopped-admitting), admitting
+   generators, outstanding ingestor acknowledgement roots, relays that admitted a batch while the
+   node read its view, relay and node buffers, and emitter buffers and publishes. That is the view
+   the shutdown drain uses.
    The node registers with the owners of that work before it reads it, and reads again whenever one
    of them announces that work left, so it answers within one read of the moment it reaches the
    step, and a slow node delays only its own answer. A question installs no runtime state: the
