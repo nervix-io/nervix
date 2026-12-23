@@ -1986,6 +1986,8 @@ pub(crate) struct IngestorQuiesceMetrics {
 
 #[derive(Debug)]
 struct IngestorQuiesceSeries {
+    /// The entity the series name, whose quiesce they count.
+    entity: nervix_models::IngestorEntityKind,
     buffered_records: IntGauge,
     buffered_bytes: IntGauge,
     dropped: IntCounter,
@@ -4085,6 +4087,7 @@ impl RuntimeMetrics {
         ];
         let prometheus = &self.series.prometheus;
         let series = IngestorQuiesceSeries {
+            entity: kind,
             buffered_records: prometheus
                 .ingestor_quiesce_buffered_records
                 .with_label_values(&values),

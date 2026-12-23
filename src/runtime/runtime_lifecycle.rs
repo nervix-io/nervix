@@ -306,7 +306,8 @@ impl Runtime {
                 replicated_materialized_stream_states: DashMap::default(),
                 restored_materialized_stream_states: DashMap::default(),
                 relay_state_epochs: DashMap::default(),
-                materialized_state_changed: Notify::new(),
+                materialized_unit_watches: Default::default(),
+                partition_holdings_watches: Default::default(),
                 replicated_window_processor_states: DashMap::default(),
                 replicated_wasm_processor_states: DashMap::default(),
                 wasm_state_recovery_requests: ArcSwapOption::empty(),
@@ -349,7 +350,7 @@ impl Runtime {
                 ),
                 cluster_parameter_installs: watch::Sender::new(0),
                 state_assignment_publications: watch::Sender::new(0),
-                state_replication_poll_interval: settings.data_plane.replication_poll(),
+                branch_lifecycle_installs: watch::Sender::new(0),
                 state_publication_interval: settings.data_plane.state_publication_interval,
                 replica_readiness: Default::default(),
                 stop_report_after: settings.data_plane.stop_report_after,
@@ -808,6 +809,18 @@ impl Runtime {
         self.inner
             .fault_injection
             .pause_runtime_preparation_if_armed(node_id)
+            .await;
+    }
+
+    #[cfg(feature = "testing")]
+    pub(crate) async fn pause_runtime_activation_if_armed(
+        &self,
+        node_id: &ClusterNodeName,
+        domains: &std::collections::BTreeMap<DomainName, nervix_models::DomainState>,
+    ) {
+        self.inner
+            .fault_injection
+            .pause_runtime_activation_if_armed(node_id, domains)
             .await;
     }
 

@@ -893,16 +893,20 @@ The concurrent map inventory records their lifecycle registration, observation a
 ### Server endpoint intake
 
 `EndpointIntakeRoutes` owns one immutable table. It holds the published routes by host and path,
-each with the definition of every domain that declares it and the intakes it reaches. Beside them it
-holds every ingestor lifetime that can still admit a request, with the routes its ingestor reads
-from. Definitions and lifetimes change apart. A revision publishes what all domains of the node
-declare in one step, at the end of the pass over them, and an ingestor's start or end binds or ends
-one lifetime. The table derives from both what a route reaches. No route keeps an
-intake its definition no longer names, and no teardown, retry or called-off stop brings back a
-definition that the installed revision does not make. Every writer derives a replacement from the
-current publication with `ArcSwap::rcu`, and concurrent writers retry against the latest complete
-table. A passive execution declares nothing for the publication. The listening socket remains present
-on every node independently of this table.
+each with the definition of every domain that declares it and the seats of the ingestors it reaches.
+Beside them it holds every seat whose ingestor goes on, whether a route shows it or not, with the
+definition its connections opened under. Definitions and seats change apart. A revision publishes
+what all domains of the node declare in one step, at the end of the pass over them, and an
+ingestor's bind, hand-over or end changes the ingestor's own seats. The table derives from both
+what a route reaches. No route keeps a seat its definition no longer names, and no teardown, retry
+or called-off stop brings back a definition that the installed revision does not make. A passive
+execution declares nothing for the publication. The listening socket remains present on every node
+independently of this table.
+
+One change spans the table and the seats it lists, so changes take turns on a thread-blocking lock
+and each starts from the previous one's complete result, preserving unrelated domains and ingestors.
+The lock is a leaf: a change waits for nothing and takes no other Nervix lock while it has its turn.
+Requests and connections never take it.
 
 A hostname that the installed revision gives to other domains can stay with its previous owners for a
 while. The plan names it as held, with the domains that are parties to the change, the ingestors that
@@ -912,7 +916,7 @@ publication that installs the revision keeps on it the routes its parties had. T
 sources bind in the table and reach none of them. `switch` then replaces the whole route set of every
 held hostname whose next owners all have a live source, again in one publication, so a request finds
 every path of the hostname in one set or in the other. A request or connection that resolved a route
-before keeps the intakes it found there and never reaches one of the next owner's.
+before keeps the seats it found there and never reaches one of the next owner's.
 
 The publication that ends a failed pass names the domains that do not run the revision yet, and the
 hostnames that pass to or from one of them ([Installation And
@@ -924,8 +928,8 @@ a pass succeeds. All other routes follow the revision at once.
 Endpoint definitions carry `EndpointKind` through activation and route publication. Its WebSockets
 variant carries the optional prepared signaling protocol, and request classification derives from
 that same kind. A retained route therefore retains its selected kind and signaling allocation
-alongside the intakes whose exact lifetimes it borrows. The existing route-table and acknowledgement
-Shuttle checks construct these typed definitions and exercise their publication and intake owners.
+alongside the seats of the ingestors it reaches. The route-table and acknowledgement Shuttle checks
+construct these typed definitions and exercise their publication and intake owners.
 
 The table also records whether a revision installed it since the node started or the runtime last
 cleared it. The first pass that succeeds marks it installed: after a failed one, a missing route may
@@ -945,43 +949,99 @@ can service the same socket while a pause holds the frame. The route-table, ackn
 pause Shuttle checks exercise the downstream owners. The endpoint scenarios exercise the socket
 handoff and responses.
 
-Each ingestor lifetime publishes its optional intake through `ArcSwapOption`. It also owns a
-`TaskTracker` for request handoffs. A request borrows the published intake, registers a token, and
-then checks that admission to that tracker is open. The count and closed bit share one atomic
-state. Unbind closes admission permanently before publishing absence and withdrawing the exact
-ingestor allocation. A retained route refuses later requests, including after a replacement with
-the same identity starts. Configuration withdrawal removes the route, while ingestor withdrawal
-retains the endpoint definition so it can report unavailable intake.
+An ingestor has one seat on each route it reads. A seat is an allocation of its own, shared by every
+table that lists the route, and it publishes through `ArcSwap` who has it: a source of the ingestor,
+the stand-in such a source leaves, or nobody. The ingestor's sources take the seat in turn. A
+request or a connection that resolved the route holds the seat, so it reaches whichever source has
+it when its body or its next frame is complete. The seats and the ingestor's quiesce control have
+one lifetime, the ingestor's on this node, which no single source ends.
 
-A source that stops while its ingestor's quiesce is engaged, as the rebuild of a paused domain
-stops it, hands over instead of unbinding. It first names a stand-in as its lifetime's successor,
-then closes and empties its own lifetime as unbind does, and one publication puts the stand-in in
-its place on every route it was bound to. The stand-in is a lifetime of the same identity whose
-intake holds the ingestor's quiesce control, request policy and counters, never its graph: what it
-admits the quiesce decides, retaining it in the pause buffer or refusing it as the mode declares,
-and nothing it admits is dispatched live. A request that finds the stopped lifetime closed or empty
-borrows from its successor instead, so a request that resolved its route while the source ran and
-completed its body after the stop is decided the same way. Once the quiesce has ended, an HTTP
-request the stand-in takes waits in the pause buffer for the ingestor's next source, while a
-WebSocket upgrade or frame is refused, so its connection reaches the next source anew. Such a
-request can arrive after the next source's replay loop found the buffer empty, so that loop
-registers for the buffer's retention notification before it looks at the buffer again and never
-misses one. That next
-source replaces every stand-in of its identity when it binds, without ending them, and its replay
-delivers what the quiesce kept, including what a request still holding a stand-in left there.
-Removing the ingestor's quiesce control, which discards what it kept, ends and withdraws its
-stand-ins. A paused domain's rebuild leaves the domain's routes published from the stop of its
-execution to the publication that ends the installation. That one keeps a stand-in as long as the
-domain declares one of its routes, and ends it otherwise. A rebuild that ends without installing
-withdraws the domain's routes as a stop does.
+Each source's intake lifetime owns a `TaskTracker` for request handoffs. A request reads the seat,
+registers a token with the intake it finds there, and then checks that admission to that tracker is
+open. The count and closed bit share one atomic state, so a close either counts the handoff or
+refuses it. A source gives its seats up before it closes. Whoever a closed source refuses therefore
+reads the seat again and finds what followed, and one that finds the same closed source there was
+cut by an enforced stop, which leaves nothing to follow. The end of an ingestor vacates its seats,
+closes the admission of whoever had them permanently and withdraws them. A vacated seat takes no
+later request, including after a replacement with the same identity starts. Configuration withdrawal
+removes the route, while ingestor withdrawal retains the endpoint definition so it can report
+unavailable intake.
 
-The unit that stops its source waits for the closed tracker to empty before stopping its routes.
-An admitted request holds its token through decoding and the handoff to those routes. A request
+A request or a frame borrows an intake at every seat of its route before it dispatches to any. A
+vacated seat takes no part: the ingestors that are left decide what the client is told, and with
+none left it is refused.
+
+A payload that waits out a pause waits in the quiesce of every ingestor it was dispatched to, and
+one of these can end for good meanwhile. The end says which of two things happened. A stop leaves
+the ingestor in place without the payload, so its refusal counts in full and the client sends the
+payload again. An ingestor that gives its input up, as when a statement drops it, is owed nothing
+any more: its refusal counts only when no other ingestor of the route is left to tell the client
+what became of the payload. Counted beside the others' success, it would have the client repeat a
+payload they delivered.
+
+A source that stops hands over: a stand-in takes its seats, and then the source closes. The stand-in
+is a lifetime of the same identity whose intake holds the ingestor's quiesce control, request policy
+and counters, never its graph: what it admits the quiesce decides, retaining it in the pause buffer
+or refusing it as the mode declares, and nothing it admits is dispatched live. A request that
+resolved its route while the source ran and completed its body after the stop is decided the same
+way. While no cause holds the quiesce, because the pause has ended or there was none, a request or a
+WebSocket frame the stand-in takes waits in the pause buffer for the ingestor's next source, and
+`REJECT RETRY AFTER` refuses it with the declared delay. Such a request can arrive after the next
+source's replay loop found the buffer empty, so that loop registers for the buffer's retention
+notification before it looks at the buffer again and never misses one. That next source takes the
+stand-in's seat when it binds, without ending the stand-in, and its replay delivers what the quiesce
+kept, including what a request still holding the stand-in left there.
+
+A source that the node's termination cuts off closes without a stand-in. No statement replaces it, so
+nothing would take what a stand-in kept, and its clients are turned away instead.
+
+A connection goes on with the source that takes its seat. Its frames stay in order: it hands one
+frame over at a time, the quiesce keeps frames oldest first and counts one that is out for delivery
+as kept, and a source takes a frame live only while the quiesce keeps none.
+
+A frame can wait at several ingestors of its route, and each resumes on its own. All of them share
+one decision about the frame, an atomic that leaves its open state once. The first ingestor that
+takes the frame sets it to taken, and the others then keep it until they deliver it too. A client
+that sends its next frame sets it to called off, if no ingestor was first, and then none delivers
+the frame. The client is therefore told to send a frame again only where no ingestor delivers it.
+The decision carries no data and guards none: the payload stays with each quiesce's own claim.
+
+A connection stays only with the terms it opened under. Where the ingestor's next source replies to
+frames otherwise than the one before it, or a revision or the switch of a hostname gives the route
+another definition, such as another signaling protocol, the ingestor gets another seat on that route.
+The table that lists the new seat is published first, and only then does the first seat send its
+connections there. A frame that reaches the first seat is then refused for the whole route, so no
+other ingestor of the route takes a frame whose sender will send it again, and its connection closes
+with 1013. A client that connects again at once finds the new seat. On a route the ingestor's next
+source does not read, the stand-in gives its seat up. In both cases a request that is already on its
+way through the first seat still reaches the quiesce, whose payloads the next source replays. The
+end of the last ingestor that replies to a connection's frames changes its terms as well, since
+nothing would answer its client: while ingestors that send no reply are left on the route, its next
+frame is refused for the whole route in the same way.
+
+The ingestor's end removes its quiesce control, which discards what it kept, and ends its seats,
+whoever has them. That happens when a statement drops the ingestor or replaces it with another
+entity, when an applied schedule no longer runs it on this node, and when its domain stops or goes. An
+ingestor that ran on only for a hostname its domain gave up ends once the hostname passed on, or as
+soon as its copy stops.
+The expiry of an entity hold only releases the quiesce, so an alteration that outlasts its hold
+loses nothing the quiesce kept. A paused domain's rebuild leaves the domain's routes published from
+the stop of its execution to the publication that ends the installation. That one keeps a stand-in as
+long as the domain declares one of its routes, and ends it otherwise. A rebuild that ends without
+installing withdraws the domain's routes as a stop does and leaves each ingestor's quiesce, with what
+it kept, to the attempt that follows it. No attempt follows once the schedule
+lacks the domain or the ingestor, so applying that schedule ends the quiesce.
+
+The unit that stops its source waits for the closed tracker to empty before stopping its routes. An
+admitted request holds its token through decoding and the handoff to those routes. A request
 retained in a pause buffer gives ownership to that buffer. A response still waiting on a graph
-acknowledgement has already released its handoff token. The stop waits on the tracker without a
-deadline of its own. An enforced stop or the limit of node termination can interrupt the
-remaining handoffs. A planned retry follows the same upstream-first order as the first attempt.
-The route publication and handoff tracker are volatile data-plane state.
+acknowledgement has already released its handoff token. That wait belongs to the request, not to the
+source that delivered it, whether the source took the request live or replayed it from the pause
+buffer: an ordinary stop of the source leaves the answer to the graph, and only an enforced stop,
+the node's shutdown or a handoff of the ingestor ends the wait as interrupted. The stop waits on the
+tracker without a deadline of its own. An enforced stop or the limit of node termination can
+interrupt the remaining handoffs. A planned retry follows the same upstream-first order as the first
+attempt. The route publication and handoff tracker are volatile data-plane state.
 
 The token only keeps the routes alive while their unit ends. A drain that decides whether the unit
 may end at all, such as a domain's graceful stop, waits for the request through the item of the
@@ -989,17 +1049,18 @@ ingestor's work the request holds for the same time ([Node quiesce
 accounting](#node-quiesce-accounting)).
 
 A stopping domain's routes are withheld once its intake holds. The publication of the revision that
-stops it leaves the domain's definitions out and keeps its lifetimes in the table without ending
-them: a request that resolved the route before keeps the intake it borrowed, so work it admitted
-finishes, while a later request finds no route and is answered 404. The stop's teardown ends those
-lifetimes with the domain. The revision that calls the stop off publishes what the domain declares
-in that revision, with every lifetime that has not ended, a source bound meanwhile included. An
-endpoint dropped since the stop began does not come back. The routes come back also when that pass
-fails on another domain. If it failed before the stopped domain's turn, the ingestors still hold
-their intake, so a request is answered 503 until a pass gets that far. Each route keeps its bindings
-in the order the table created them, a sequence a relaxed counter assigns for uniqueness alone. A
-binding published again returns to its place. An interrupted handoff makes the shared HTTP result
-uncertain. Otherwise the first failure stays the earliest acknowledged binding's.
+stops it leaves the domain's definitions out and keeps the seats of its ingestors in the table
+without ending them: a request that resolved the route before keeps the intake it borrowed, so work
+it admitted finishes, while a later request finds no route and is answered 404. The stop's teardown
+ends those seats with the domain. The revision that calls the stop off publishes what the domain
+declares in that revision, with every seat that has not ended, that of a source bound meanwhile
+included. An endpoint dropped since the stop began does not come back. The routes come back also when
+that pass fails on another domain. If it failed before the stopped domain's turn, the ingestors still
+hold their intake, so a request is answered 503 until a pass gets that far. Each route keeps its
+seats in the order the table created them, so a seat published again returns to its place and an
+ingestor keeps its place through its next sources. An interrupted handoff makes the shared HTTP
+result uncertain. Otherwise the first failure stays that of the earliest acknowledged ingestor's
+seat.
 
 A request dispatches all bindings of its resolved endpoint concurrently before waiting for their
 combined result. One binding's downstream ACK cannot gate delivery to another binding. The
@@ -1022,27 +1083,40 @@ events, assert exact capacity and independent completion order, race ACK against
 resolve a retained lifetime while preserving its replacement. Semaphore, cancellation-token and
 network waits are asynchronous and untracked by Deloxide. The tagged one-/three-node endpoint
 scenarios join the active, order and stressed lifecycle selections and reach the existing quiesce,
-entity-gate and root-lifecycle blocking owners; the restore selection retains its existing scope.
+entity-gate and root-lifecycle blocking owners and the lock the route table's changes take turns on;
+the restore selection retains its existing scope.
 The bounded outcome-body property checks the public projection separately.
 
-Unit regressions and a registered Bolero property exercise the production owner and retained
-lifetimes. The property generates sequences of whole revisions, failed passes, held hostnames,
-switches, binds, hand-overs to a stand-in, stops and endings. After every step it compares each
-route with a reference that keeps only the facts and derives the route anew. Shuttle races a
-revision's publication with requests for two routes of a hostname, a switch with the same two
-requests, a switch with the end of a next owner's source, a hand-over with a switch, unbind with
-admitted requests and replacement, a hand-over with a request that holds the stopping source, domain
-teardown with retained routes, a stopping domain's withdrawal with a retained request, and the
-publication that calls a stop off with an unbind. Two further Shuttle checks race a request the
-quiesce let in live with a pause that publishes itself in the domain's clock before the quiesce
-engages, so that the request takes its ingestion time wherever the pause lands, and a request a
-stand-in keeps after the quiesce ended with the next source's replay loop, which it always wakes.
-The checks of `src/runtime/ingestors/endpoint_shuttle_tests.rs` race a domain's stop, graceful or
-enforced, with a request on its way into the graph, let in live or replayed after a pause. All of
-them treat publication operations as opaque scheduling points. A switch replaces the same one
-pointer that every other writer of the table replaces, and both publications reuse the primitive
-boundary's existing implementation: they introduce no memory-ordering protocol, and Loom does not
-model their internals. The intake's one memory-ordering claim, the [endpoint request admission
+Unit regressions and a registered Bolero property exercise the production owner, its seats, retained
+lifetimes and what one request or frame borrows across a route. The property generates sequences of
+whole revisions, failed passes, held hostnames, switches, binds, hand-overs to a stand-in, stops and
+endings, with sources and definitions whose terms differ from the ones before them. After every step
+it compares each route with a reference that keeps only the facts and derives the route anew.
+Shuttle races a revision's publication with requests for two routes of a hostname, a switch with the
+same two requests, a switch with the end of a next owner's source, a hand-over with a switch, a
+switch that ends a connection with its next frames and its return, unbind with admitted requests and
+replacement, a hand-over with a request and with a frame that hold the stopping source's seat, a
+rebuild with a connection that follows its ingestor through it, a source on other terms with a
+connection that closes and opens again, the end of a connection's only replies with its frames, each
+of which reaches every ingestor or none, domain teardown with retained routes, a stopping domain's
+withdrawal with a retained request, and the publication that calls a stop off with an unbind.
+
+Further Shuttle checks drive the table together with the quiesce. One races a request the quiesce
+let in live with a pause that publishes itself in the domain's clock before the quiesce engages, so
+that the request takes its ingestion time wherever the pause lands. One races a request a stand-in
+keeps after the quiesce ended with the next source's replay loop, which it always wakes. Two race a
+connection's frames, with and without replies, with the replacement of its source inside a pause and
+outside one, the next source's bind and its replay, and find each frame delivered once and in order.
+One races a frame that waits at two ingestors with the drop of the first and the resume of the
+second, which alone delivers and answers it. One races the call-off of such a frame with the resume
+of both, and finds it delivered by both or by neither. The checks of
+`src/runtime/ingestors/endpoint_shuttle_tests.rs` race a domain's stop, graceful or enforced, with a
+request on its way into the graph, let in live or replayed after a pause.
+
+All of these checks treat publication operations as opaque scheduling points. The order the route
+table relies on, a seat's next occupant published before the previous one's closed bit, lies inside
+the publication and task-tracker implementations, and Loom does not model their internals. The
+intake's one memory-ordering claim, the [endpoint request admission
 fence](#endpoint-request-admission-fence), has a model of its own. Listener ownership and network
 primitives retain their existing contracts. The whole-node simulation passes a hostname on at a node
 that returns while the cluster's progress reaches it late or its leader changes ([Whole-Node
@@ -2441,11 +2515,34 @@ bounded group conversion, even if a later publication replaces or reclaims the g
 They retain one stored chunk and one charged group at a time and publish no runtime state.
 Running and paused backup capture continues to borrow current row views under the assignment barrier.
 
-The required-wait observation creates its notification before reading dependencies. The primitive
-boundary registers a `notify_waiters` observer at future creation, so an update after the read and
-before its first poll still wakes it. Broadcast publication occurs once after each changed batch
-and after a deletion. Periodic rechecks also cover remote changes; they do not establish the local
-wake invariant.
+A message that `REQUIRED WAIT` holds waits for the inputs its read consulted, and nothing else wakes
+it. For each dependency the read consults the units that may hold the key's row: the key's unit and
+the unit its previous partition count placed it in, or every unit of the relay while the key's
+origin decides. A unit this node keeps is followed through its installed states, which its
+publication announces whenever a state is installed, ended or reclaimed, and through the branches of
+each state the read consulted, which the state announces once a branch's first row or its removal is
+published, or a snapshot of another branch generation or a later owner run is installed. A newer row
+of a branch that already holds one announces nothing. A unit another node owns is followed through
+this node's held question to that owner ([Awaited Materialized
+Units](interconnect.md#awaited-materialized-units)). A read that a dispatch fence held back waits
+for the fence to lift, one whose branch an unplaced relay's partition view did not show waits for
+the view, and every wait follows the domain's installed revisions, which move where a key's row
+lies. The node-wide wake of every parked message on any change is gone, and so is its timer.
+
+The wait registers before the read it waits after. A read that finds a required row absent takes the
+scope of what it consulted; a registration that covers that scope was made before the read, so the
+message waits on it, and otherwise the waiter registers on the scope and reads again. A message
+whose row is present takes no registration, so the read of a ready message pays nothing, and the
+update path notifies only when which branches hold a row changes: the state counts each change once
+it is published, and a waiter takes the count before it reads and waits past it. The count is the
+node's own rather than the branch generation, which a snapshot of a later owner run may set back to
+a number seen before with other branches. A burst of changes wakes the waiter once, and every wake
+reads the dependencies again from the first declaration. A branch task keeps one registration for
+all the messages it parked and drops it once none waits, which withdraws its units from the question
+to their owners. The scope is the relay unit, not the key: a branch's first row wakes the messages
+parked for the unit's other branches too, which read again and wait again. Moving the wake into each
+branch's own part narrows it to the key ([Branch Ownership
+06](https://app.clickup.com/t/86bd1z3bd)).
 
 The registered `materialized-publication-lifetimes` property exercises bounded updates, captures,
 deletes and rebinding, then restores every captured schema, logical value, watermark and branch.
@@ -3104,8 +3201,8 @@ it in. Its key is `(domain, entity, epoch, branch key)`.
    the key's state.
 
 Release and forget are idempotent, and the holder keeps a released key's state until it is told to
-forget it, so a failure of either side between the steps loses nothing: a claimant that fails
-retries the claim, a claimant that restarted without the key claims it again, and a holder that
+forget it, so a failure of either side between the steps loses nothing: a claimant whose step fails
+takes it again, a claimant that restarted without the key claims it again, and a holder that
 restarted before it was asked to forget the key restores the released key as a live branch and
 releases it again. A released slot or row leaves without a forget only once no partition of the
 parametrizer holds the key's branch any more. Claim results reach the claimant's supervisor or state
@@ -3114,10 +3211,31 @@ claims are in flight and two units claiming from each other cannot deadlock. A c
 build that waits for capacity reports the same way, and the end of the unit's moves (its stop, its
 handoff or its retired transition) ends that wait. A retained branch that resumes once its origin is
 confirmed builds the same way, and a forget or the expiry of its released slot while the build waits
-drops what was built: the key's location then resolves as if the slot had never been retained. A
-failed step, other than a processor claimant's save of its lifecycle, is tried again after the
-runtime's reconnect backoff, which grows with each failure; each request waits for its answer for as
-long as the holder's node and the connection to it live.
+drops what was built: the key's location then resolves as if the slot had never been retained.
+
+A failed claim step of a processor's or a relay's unit waits for what can end its failure, with no
+timer. Each attempt subscribes, before it reads anything, to the domain's installed revisions and to
+the node's published state assignments, so what arrives while the attempt runs takes the step again.
+A topology that changed under the step, or a unit the installed revision gives no owner, waits for
+the next installed revision. A state identity not published yet waits for the next published state
+assignment. A request that fails on the way is sent again by the transport once a connection to the
+owner can carry it ([Sending A Request Again](interconnect.md#sending-a-request-again)), as is the
+fetch of a released checkpoint; one whose owner's run ended is taken again at once for the owner's
+next run, and one whose owner left waits for the revision that names the unit's next owner. Each
+attempt of a request has no deadline of its own: it waits as long as the holder and the connection
+to it live. A holder that refused the step as not ready or unknown, or holders that hold
+indistinguishable copies of the key, are waited for until what they publish about the transition
+changes: on this node's own holdings registry when this node owns the holder, and through the node's
+held question to the holder's owner otherwise ([Awaited Partition
+Holdings](interconnect.md#awaited-partition-holdings)). Every other failure fails the same way
+however often it is taken: a request this node cannot send because it has no interconnect, which a
+node attaches as it joins, before any graph runs, a refusal the holder failed, an answer of another
+kind, a key or a placement this node cannot read, a fetched checkpoint or row that does not decode
+or install, a lookup larger than its whole memory class. The step reports it once, at `error`, and
+is not taken again; the key's parked input stays parked, holding the unit's input back once its
+bound is full. A processor claimant's save of the lifecycle that names its installed claims is not
+taken again either when it fails: it is reported once, and those claims wait for the unit's next
+snapshot. The end of the unit's moves ends every step that waits.
 
 A parametrizer's own partitions move the lifetimes of their keys by the same steps, with no
 checkpoint to fetch. Each partition has one turn to claim, which a place request for a key another
