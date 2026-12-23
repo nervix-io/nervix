@@ -468,16 +468,18 @@ therefore neither release nor erase a replacement lease occupying the same logic
 A domain's stop asks its nodes two kinds of question over the [drain exchange](#drain-exchange),
 from the leader that owns the stop. A stop drain question names the domain and one step of the
 stop's drain, and the node's reading is its view of the stopping domain, entity by entity: work in
-motion (an ingestor still admitting, a generator still producing, work a node holds or a flush
-releases, batches a relay delivers, records an emitter's next flush publishes, a publish on the
-wire, a relay admitting during the view) and held work the stop does not wait for (`REQUIRED WAIT`
-messages, records an emitter holds for a retry, rows a reorderer or correlator holds), the
-force-flush obligations of participants that still take work, and the node's count of relay
-admissions, which the owner compares across its confirming round. A node that has not applied the
-stopping record still runs its intake and reports its ingestors as admitting. A stop report
-question names the domain and the start version the stop ended it at; the answer is what the node's
-teardown cut, with one count of an entity for each kind, work in motion under the state it was in,
-or that the node holds no report for that stop because it restarted or never ran the domain.
+motion (an ingestor still admitting or [finishing the read it was
+in](./data-plane-concurrency.md#when-an-ingestor-has-stopped-admitting), a generator still
+producing, work a node holds or a flush releases, batches a relay delivers, records an emitter's
+next flush publishes, a publish on the wire, a relay admitting during the view) and held work the
+stop does not wait for (`REQUIRED WAIT` messages, records an emitter holds for a retry, rows a
+reorderer or correlator holds), the force-flush obligations of participants that still take work,
+and the node's count of relay admissions, which the owner compares across its confirming round. A
+node that has not applied the stopping record still runs its intake and reports its ingestors as
+admitting. A stop report question names the domain and the start version the stop ended it at; the
+answer is what the node's teardown cut, with one count of an entity for each kind, work in motion
+under the state it was in, or that the node holds no report for that stop because it restarted or
+never ran the domain.
 
 A change that drops entities collects what every node discarded with one management-pool request
 from the leader that committed it, `entity_drop_report`, carrying the coordinator's identity, which
@@ -1260,15 +1262,16 @@ withdraws it:
   before it when rows can pass between the cluster nodes the hold covers, because the next phase
   relies on what every one of them handed on.
 - **Paused domain.** Stands. The node announces its part of a paused domain: whether an ingestor
-  admits, a generator produces, an acknowledgement root is unresolved or an emitter holds a message.
-  The coordinator finishes once every node's newest reading shows none of them. The question names
-  the runtime revision whose application paused the domain on the coordinator, and the node
-  announces nothing until it applied that revision itself, so no reading comes from a state older
-  than the pause. It also names the reorderers whose ordering key the change that paused the domain
-  replaces: once the node applied that revision, every branch of theirs it runs releases the rows
-  it holds, in the order of the key that admitted them, and every row that reaches it during the
-  pause at once, so the rows leave while the rest of the domain still carries them on. A node
-  whose domain runs on without the change, as after a drain that ran out, holds its rows again.
+  admits or has rows it took in left to hand on, a generator produces, an acknowledgement root is
+  unresolved or an emitter holds a message. The coordinator finishes once every node's newest
+  reading shows none of them. The question names the runtime revision whose application paused the
+  domain on the coordinator, and the node announces nothing until it applied that revision itself,
+  so no reading comes from a state older than the pause. It also names the reorderers whose ordering
+  key the change that paused the domain replaces: once the node applied that revision, every branch
+  of theirs it runs releases the rows it holds, in the order of the key that admitted them, and
+  every row that reaches it during the pause at once, so the rows leave while the rest of the domain
+  still carries them on. A node whose domain runs on without the change, as after a drain that ran
+  out, holds its rows again.
 - **Backup cut.** One step of a backup cut's drain: the quiet step stands, the confirming
   force-flush generation and the last look settle.
   [Backup And Restore Architecture](./backup-and-restore-architecture.md#the-quiesced-cut) owns the
