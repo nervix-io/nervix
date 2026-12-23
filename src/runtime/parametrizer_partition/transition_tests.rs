@@ -1676,10 +1676,7 @@ async fn a_branch_a_replaced_owner_took_over_stays_with_its_former_partition() {
         ),
         "{refusal:#}"
     );
-    node.bring_followers_up_to_date(moving.claimant).await;
-    node.runtime
-        .claim_moved_keys(&node.service(moving.claimant))
-        .await;
+    node.take_keys_over(moving.claimant).await;
 
     let given = node.ask(moving.claim(PartitionClaimStep::Release)).await;
     assert!(
