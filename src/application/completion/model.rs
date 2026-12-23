@@ -30,10 +30,10 @@ use super::observation::{
 pub(super) const REVISION: u64 = 7;
 
 #[cfg(feature = "shuttle")]
-pub(super) const MODEL_THREAD_JOINS: &str =
+pub(in crate::application) const MODEL_THREAD_JOINS: &str =
     "Shuttle fails the whole execution when a model thread panics, so no join observes one";
 
-pub(super) fn identity(name: &str, incarnation: u64) -> ClusterNodeIdentity {
+pub(in crate::application) fn identity(name: &str, incarnation: u64) -> ClusterNodeIdentity {
     ClusterNodeIdentity::new(
         ClusterNodeName::parse(name).assured("the model node name is valid"),
         ClusterNodeIncarnation::new(incarnation),
@@ -41,7 +41,7 @@ pub(super) fn identity(name: &str, incarnation: u64) -> ClusterNodeIdentity {
 }
 
 /// The tenure in which `leader` leads `term`.
-pub(super) fn tenure(leader: &ClusterNodeIdentity, term: u64) -> LeaderTenure {
+pub(in crate::application) fn tenure(leader: &ClusterNodeIdentity, term: u64) -> LeaderTenure {
     LeaderTenure::new(leader.node_id().clone(), term)
 }
 
@@ -75,12 +75,12 @@ pub(in crate::application) async fn wait_for_model_runtime_revision_ready(
 
 /// The leadership a model node observes: a value the check publishes.
 #[derive(Clone)]
-pub(super) struct ModelLeadership {
+pub(in crate::application) struct ModelLeadership {
     tenure: Arc<watch::Sender<Option<LeaderTenure>>>,
 }
 
 impl ModelLeadership {
-    pub(super) fn new(tenure: Option<LeaderTenure>) -> Self {
+    pub(in crate::application) fn new(tenure: Option<LeaderTenure>) -> Self {
         let (tenure, _) = watch::channel(tenure);
         Self {
             tenure: Arc::new(tenure),
@@ -88,12 +88,12 @@ impl ModelLeadership {
     }
 
     /// Publishes that the node now observes `tenure`.
-    pub(super) fn observe(&self, tenure: Option<LeaderTenure>) {
+    pub(in crate::application) fn observe(&self, tenure: Option<LeaderTenure>) {
         self.tenure.send_replace(tenure);
     }
 }
 
-pub(super) struct ModelLeadershipWatch {
+pub(in crate::application) struct ModelLeadershipWatch {
     tenure: watch::Receiver<Option<LeaderTenure>>,
 }
 

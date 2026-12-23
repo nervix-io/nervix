@@ -2617,13 +2617,14 @@ start at the acknowledged boundary, including when ticks arrived while the clien
 
 ### Leadership Moves
 
-A scenario moves leadership with `leadership is transferred from node … to node …`, with
-`leadership is transferred to node …`, which starts from the running leader, with the moves a
-scenario arms under a held command, and when a restore coordinator yields leadership in a
-multi-node cluster. Only the harness asks for a transfer: a node never transfers leadership on its
-own, not even when it stops. Every move ends only when its target reports itself the leader, within
-the 40-second status wait budget, so the step that follows starts from the leadership the scenario
-named.
+A scenario moves leadership with `leadership is transferred from node … to node …`, with `leadership
+is transferred to node …`, which starts from the running leader, with the moves a scenario arms
+under a held command, and when a restore coordinator yields leadership in a multi-node cluster. A
+node asks for a transfer on its own in one case only: when it leads [without
+graphs](control-plane.md#a-node-that-runs-no-graph). It does not ask for one when it stops. Every
+move ends only when its target reports itself the leader, within the 40-second status wait budget,
+so the step that follows starts from the leadership the scenario named. A move to a node without
+graphs ends the same way, and that node then gives leadership to one that runs graphs.
 
 A transfer is a request, not a reservation of the next election. The leader stops sending
 heartbeats, every voter is told to grant the target's vote despite the leader's lease, and the

@@ -39,8 +39,8 @@ mod exchanges;
 #[cfg(test)]
 mod held_tests;
 #[cfg(test)]
-mod model;
-mod observation;
+pub(in crate::application) mod model;
+pub(in crate::application) mod observation;
 mod progress;
 mod rounds;
 #[cfg(all(test, feature = "shuttle"))]

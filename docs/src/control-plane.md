@@ -189,16 +189,22 @@ others keep running and changing their graphs without it:
   unit with a live replica continues from it. A unit without one starts again on another node
   without the state the node holds.
 - **Clocks.** It produces no domain clock.
+- **Leadership.** It still votes, so an election can make it the leader. A leader without graphs
+  moves no work and answers a committed change of a graph as failed, so it asks the voters to elect
+  another node: the first in name order that is live, is not stopping and has reported that it runs
+  graphs. Every node reports its progress to a new leader at once, so this follows the election
+  directly. If that node does not win, the others elect a leader once their election timeout has
+  passed, as after a leader's crash.
 
 This lasts until the node prepares a revision that builds, and then it takes work like any other
 node. Two things bring that about:
 
-- A change of the refused domain that leaves Models this node can build, made while a node that
-  accepts the domain as it is leads the cluster. The refusing node then loads every graph without a
-  restart.
+- A change of the refused domain that leaves Models this node can build. Only a leader that accepts
+  the domain as it is can commit one. The refusing node then loads every graph without a restart.
 - Starting the node on a version that accepts every committed graph.
 
-While no voter runs graphs, nothing could take the work, and everything stays where it is.
+While no voter runs graphs, nothing could take the work and no other leader could do more, so
+everything stays where it is.
 
 ### The Leader's Maintenance
 

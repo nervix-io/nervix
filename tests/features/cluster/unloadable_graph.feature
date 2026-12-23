@@ -231,6 +231,77 @@ Feature: A server that cannot load the committed graphs
       {"sequence":4}
       """
 
+  Scenario: A server that loads no graph hands leadership to a server that runs graphs
+    Given the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the active domain is saved as placeholder "base"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{base}};
+      CREATE UNPACED DOMAIN {{base}}_logs;
+      """
+    When leadership is transferred to node "node-1"
+    Given the active domain is "{{base}}_logs"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE SCHEMA syslog_event (
+        facility U8,
+        severity U8,
+        timestamp DATETIME OPTIONAL,
+        hostname STRING OPTIONAL,
+        app_name STRING OPTIONAL,
+        proc_id STRING OPTIONAL,
+        msg_id STRING OPTIONAL,
+        structured_data STRING OPTIONAL,
+        message STRING
+      );
+      CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_event;
+      CREATE RELAY syslog_events SCHEMA syslog_event UNPARAMETRIZED;
+      CREATE SYSLOG CLIENT forwarders
+        CONFIG { 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514' }
+        INGESTOR { 'max_connections' = '16' };
+      CREATE SYSLOG LISTENER INGESTOR forwarded_logs
+        FROM forwarders MODE NO ACK
+        ON QUIESCE SUSPEND
+        DECODE USING syslog_codec
+        TO syslog_events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      """
+    Given the active domain is "{{base}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE SCHEMA order_event ( sequence U64 );
+      CREATE RELAY orders SCHEMA order_event UNPARAMETRIZED;
+      START;
+      """
+    And client "operator" is connected to node "node-1"
+    When node "node-3" is stopped
+    And the data of stopped node "node-3" defines these in domain "{{base}}_logs" instead
+      """
+      CREATE SYSLOG CLIENT forwarders
+        CONFIG { 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514' };
+      """
+    And node "node-3" is started
+    Then within "60s" the cluster status of node "node-3" names no loaded graph and refuses domain "{{base}}_logs" because
+      """
+      missing client config key 'max_connections' in INGESTOR, required by SYSLOG LISTENER ingestor
+      """
+    When leadership is transferred to node "node-3"
+    Then node "node-1" eventually reports a leader other than "node-3"
+    When within "30s" client "operator" executes these Plexus commands
+      """
+      CREATE RELAY audited SCHEMA order_event UNPARAMETRIZED;
+      """
+    And within "30s" client "operator" executes these Plexus commands
+      """
+      STOP;
+      """
+    And within "30s" client "operator" executes these Plexus commands
+      """
+      START;
+      """
+    Then node "node-3" observability path "/readyz" eventually responds with 503 and contains "SHOW CLUSTER STATUS"
+
   Scenario: The clock of a healthy domain ticks, stops and starts beside a server that loads no graph
     Given the production sticky scheduler is configured
     And a 3 node nervix cluster is started

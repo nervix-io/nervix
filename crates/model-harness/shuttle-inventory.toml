@@ -232,6 +232,7 @@ checks = [
   "application::restore::shuttle_tests::shuttle_an_abandoned_restore_upload_releases_its_quota_exactly_once",
   "application::restore::shuttle_tests::shuttle_an_ended_restore_releases_its_archive_once_after_the_read",
   "application::restore::shuttle_tests::shuttle_concurrent_restore_retries_join_one_execution",
+  "application::leadership_hand_over::shuttle_tests::shuttle_a_leader_without_graphs_hands_over_once_whatever_it_learns_last",
   "application::maintenance::leader::shuttle_tests::shuttle_a_burst_of_commits_during_a_pass_costs_one_more_pass",
   "application::maintenance::leader::shuttle_tests::shuttle_a_transaction_committed_between_the_read_and_the_wait_re_arms_the_due_instant",
   "application::membership_reconciliation::shuttle_tests::shuttle_a_burst_is_coalesced_and_a_pass_ignores_its_gossip_publications",

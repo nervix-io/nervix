@@ -182,6 +182,7 @@ mod http_endpoint;
 mod interconnect_relay;
 mod join_supervision;
 mod leader_redirect;
+mod leadership_hand_over;
 mod license_description;
 pub mod licensing;
 mod maintenance;
@@ -1810,6 +1811,13 @@ impl Application {
             consensus.observer(),
             interconnect.clone(),
             fault_injection.clone(),
+            shutdown.clone(),
+        ));
+        background_tasks.push(leadership_hand_over::spawn(
+            application_progress.clone(),
+            consensus.observer(),
+            consensus.administrator(),
+            cluster.clone(),
             shutdown.clone(),
         ));
         background_tasks.push(nervix_primitives::task::spawn({

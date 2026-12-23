@@ -145,6 +145,12 @@ impl ApplicationProgress {
         self.refused_graphs.is_some()
     }
 
+    /// Whether the incarnation runs graphs. From its first prepared revision on it always does. One
+    /// that has neither prepared nor refused a revision yet is still building its first.
+    pub const fn runs_graphs(&self) -> bool {
+        self.runtime_prepared.is_some()
+    }
+
     /// Whether runtime revision `revision` gives the incarnation nothing to prepare: it could not
     /// build the graphs of that revision, or of a later one, and runs none. It never runs that
     /// revision: the first one it can run is later.
