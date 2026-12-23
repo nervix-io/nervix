@@ -593,7 +593,8 @@ async fn a_paced_loop_flushes_what_a_failed_intake_left_in_the_open_group() {
     let (mut connector, observations) = scripted();
     connector.polls = VecDeque::from([empty_poll()]);
     let mut host = FakeHost::running(observations.clone());
-    host.failed_intakes = 2;
+    host.failed_intakes =
+        VecDeque::from([IngestorIntakeError::Dispatch, IngestorIntakeError::Dispatch]);
     let cadence = BeatCadence::every(Duration::from_secs(10), 1);
     let failures = run_paced_on(host, connector, cadence).await;
     assert!(
@@ -618,12 +619,31 @@ async fn a_paced_loop_flushes_what_a_failed_intake_left_in_the_open_group() {
 async fn a_request_loop_flushes_what_a_failed_replay_left_in_the_open_group() {
     let (connector, observations) = scripted();
     let mut host = FakeHost::running(observations.clone());
-    host.failed_intakes = 1;
+    host.failed_intakes = VecDeque::from([IngestorIntakeError::Dispatch]);
     let (shutdown, shutdown_rx) = watch::channel(false);
     shutdown.send_replace(true);
     run_request_ingestor(connector, IngestorLoopHost::new(host), shutdown_rx).await;
     let record = observations.lock();
     assert_eq!(record.reported_errors.len(), 1);
+    assert_eq!(record.flushes, 1);
+}
+
+/// A stop can end a replay after the payload's first rows reached the open group. The request loop
+/// sends those on as well, and it ends without reporting a failure.
+#[nervix_primitives::test]
+async fn a_request_loop_flushes_what_a_replay_the_stop_ended_left_in_the_open_group() {
+    let (connector, observations) = scripted();
+    let mut host = FakeHost::running(observations.clone());
+    host.failed_intakes = VecDeque::from([IngestorIntakeError::Stopped]);
+    let (shutdown, shutdown_rx) = watch::channel(false);
+    shutdown.send_replace(true);
+    run_request_ingestor(connector, IngestorLoopHost::new(host), shutdown_rx).await;
+    let record = observations.lock();
+    assert!(
+        record.reported_errors.is_empty(),
+        "a stop is no failure: {:?}",
+        record.reported_errors
+    );
     assert_eq!(record.flushes, 1);
 }
 
