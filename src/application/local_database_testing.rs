@@ -142,9 +142,7 @@ pub(super) fn spawn_background_failure_if_asked(
     shutdown: &CancellationToken,
     db: &Database,
 ) -> Option<JoinHandle<()>> {
-    if std::env::var_os(BACKGROUND_TRIGGER).is_none() {
-        return None;
-    }
+    std::env::var_os(BACKGROUND_TRIGGER)?;
     let shutdown = shutdown.clone();
     let db = db.clone();
     Some(task::spawn(async move {
@@ -180,8 +178,6 @@ async fn fail_background_work(db: Database) -> Result<(), Report<BackgroundFailu
 
 #[cfg(test)]
 mod tests {
-    use meticulous::ResultExt as _;
-
     use super::*;
 
     #[test]
