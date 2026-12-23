@@ -4,9 +4,10 @@
 //!
 //! - **Owns.** Waiting on `DESCRIBE PARAMETRIZER` until it reports a parametrizer's partition
 //!   epoch, the transition from its previous partition count and the keys that transition still
-//!   moves, while a running domain changes the parametrizer's partition count.
+//!   moves, while a running domain changes the parametrizer's partition count, and keeping keys in
+//!   use with records during such a wait.
 //! - **Depends on.** The public command path of the in-process cluster and of the real-process
-//!   cluster.
+//!   cluster, and the HTTP and Kafka publishing of the in-process cluster.
 //! - **Must not know.** How the runtime moves a key between partitions or decides that an epoch
 //!   retires.
 
@@ -14,6 +15,10 @@ use super::*;
 
 /// How often a wait on `DESCRIBE PARAMETRIZER` asks again.
 const DESCRIBE_PARAMETRIZER_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+/// How often a wait that keeps keys in use sends each key's next record. A scenario declares a
+/// `TTL` several times as long, so no key expires while the wait lasts.
+const KEYS_IN_USE_RECORD_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Whether `output` holds `expected` as one of its lines, compared without surrounding spaces.
 fn output_has_line(output: &str, expected: &str) -> bool {
@@ -129,6 +134,55 @@ impl std::fmt::Display for DescribeParametrizerReader {
     }
 }
 
+/// The records a wait on `DESCRIBE PARAMETRIZER` keeps sending, so that their keys stay in use for
+/// as long as the wait lasts.
+enum KeysInUse {
+    /// Each payload is posted to one HTTP endpoint of one node.
+    Http {
+        node_id: String,
+        host: String,
+        path: String,
+        payloads: Vec<String>,
+    },
+    /// One payload is published to one partition of a Kafka topic.
+    Kafka {
+        topic: String,
+        partition: i32,
+        payload: String,
+    },
+}
+
+impl KeysInUse {
+    /// Sends every record once.
+    async fn send(&self, world: &ScenarioWorld) {
+        match self {
+            Self::Http {
+                node_id,
+                host,
+                path,
+                payloads,
+            } => {
+                for payload in payloads {
+                    world
+                        .cluster()
+                        .publish_http(node_id, host, path, payload)
+                        .await
+                        .assured("a running domain accepts a record that keeps its key in use");
+                }
+            }
+            Self::Kafka {
+                topic,
+                partition,
+                payload,
+            } => world
+                .cluster()
+                .publish_kafka_partition(topic, *partition, payload)
+                .await
+                .assured("the broker confirms a record that keeps its key in use"),
+        }
+    }
+}
+
 /// Asks `reader` to describe `parametrizer` until its output meets `expectation`, failing with the
 /// last output once `duration` passes.
 async fn wait_for_describe_parametrizer(
@@ -138,12 +192,34 @@ async fn wait_for_describe_parametrizer(
     reader: DescribeParametrizerReader,
     expectation: DescribeParametrizerExpectation,
 ) {
+    wait_for_describe_parametrizer_beside(world, duration, parametrizer, reader, expectation, None)
+        .await;
+}
+
+/// Asks `reader` to describe `parametrizer` until its output meets `expectation`, and sends the
+/// records of `keys_in_use` again and again meanwhile. Fails with the last output once `duration`
+/// passes.
+async fn wait_for_describe_parametrizer_beside(
+    world: &mut ScenarioWorld,
+    duration: &str,
+    parametrizer: &str,
+    reader: DescribeParametrizerReader,
+    expectation: DescribeParametrizerExpectation,
+    keys_in_use: Option<KeysInUse>,
+) {
     let duration = parse_duration_text(duration).expect("step duration must be a valid duration");
     let parametrizer = expand_placeholders(world, parametrizer);
     let command = format!("DESCRIBE PARAMETRIZER {parametrizer};");
     let deadline = PhaseDeadline::after(duration);
+    let mut next_records_at = Instant::now();
     loop {
         nervix_primitives::task::consume_budget().await;
+        if let Some(keys_in_use) = &keys_in_use
+            && Instant::now() >= next_records_at
+        {
+            keys_in_use.send(world).await;
+            next_records_at = Instant::now() + KEYS_IN_USE_RECORD_INTERVAL;
+        }
         assert!(
             !deadline.has_passed(),
             "timed out waiting for DESCRIBE PARAMETRIZER {parametrizer} on {reader}. last output: \
@@ -165,8 +241,9 @@ async fn wait_for_describe_parametrizer(
     }
 }
 
-/// The `DESCRIBE PARAMETRIZER` lines a step's docstring lists.
-fn expected_describe_lines(world: &ScenarioWorld, step: &Step) -> Vec<String> {
+/// The lines a step's docstring lists, such as the `DESCRIBE PARAMETRIZER` lines it expects or the
+/// payloads it sends.
+fn listed_lines(world: &ScenarioWorld, step: &Step) -> Vec<String> {
     let mut lines = Vec::new();
     for line in docstring(step).lines() {
         let line = line.trim();
@@ -176,7 +253,7 @@ fn expected_describe_lines(world: &ScenarioWorld, step: &Step) -> Vec<String> {
     }
     assert!(
         !lines.is_empty(),
-        "step docstring must list at least one expected DESCRIBE PARAMETRIZER line"
+        "step docstring must list at least one line"
     );
     lines
 }
@@ -194,7 +271,7 @@ async fn then_within_duration_describe_parametrizer_contains(
     node_id: String,
     #[step] step: &Step,
 ) {
-    let lines = expected_describe_lines(world, step);
+    let lines = listed_lines(world, step);
     let reader = named_node(world, &node_id);
     wait_for_describe_parametrizer(
         world,
@@ -219,7 +296,7 @@ async fn then_within_duration_describe_parametrizer_reports_moves(
     node_id: String,
     #[step] step: &Step,
 ) {
-    let lines = expected_describe_lines(world, step);
+    let lines = listed_lines(world, step);
     let reader = named_node(world, &node_id);
     wait_for_describe_parametrizer(
         world,
@@ -252,6 +329,72 @@ async fn then_within_duration_describe_parametrizer_reports_no_transition(
     .await;
 }
 
+/// A partition count change ends although keys stay in use: for as long as the step waits, the node
+/// that describes the parametrizer keeps receiving each payload the docstring lists, one a line.
+#[then(
+    expr = "within {string} DESCRIBE PARAMETRIZER {string} on node {string} reports no partition \
+            transition while the node keeps receiving these http payloads with host {string} path \
+            {string}"
+)]
+async fn then_describe_parametrizer_reports_no_transition_while_posting(
+    world: &mut ScenarioWorld,
+    duration: String,
+    parametrizer: String,
+    node_id: String,
+    host: String,
+    path: String,
+    #[step] step: &Step,
+) {
+    let reader = named_node(world, &node_id);
+    let keys_in_use = KeysInUse::Http {
+        node_id: expand_placeholders(world, &node_id),
+        host: expand_placeholders(world, &host),
+        path: expand_placeholders(world, &path),
+        payloads: listed_lines(world, step),
+    };
+    wait_for_describe_parametrizer_beside(
+        world,
+        &duration,
+        &parametrizer,
+        reader,
+        DescribeParametrizerExpectation::NoTransition,
+        Some(keys_in_use),
+    )
+    .await;
+}
+
+/// The same for a key whose records one partition of a Kafka topic carries.
+#[then(
+    expr = "within {string} DESCRIBE PARAMETRIZER {string} on node {string} reports no partition \
+            transition while this Kafka message keeps being published to topic {string} partition \
+            {int}"
+)]
+async fn then_describe_parametrizer_reports_no_transition_while_publishing(
+    world: &mut ScenarioWorld,
+    duration: String,
+    parametrizer: String,
+    reader: String,
+    topic: String,
+    partition: i32,
+    #[step] step: &Step,
+) {
+    let reader = named_node(world, &reader);
+    let keys_in_use = KeysInUse::Kafka {
+        topic: expand_placeholders(world, &topic),
+        partition,
+        payload: expand_placeholders(world, docstring(step)),
+    };
+    wait_for_describe_parametrizer_beside(
+        world,
+        &duration,
+        &parametrizer,
+        reader,
+        DescribeParametrizerExpectation::NoTransition,
+        Some(keys_in_use),
+    )
+    .await;
+}
+
 /// The moves of a parametrizer's units as the leader of a real-process cluster reports them.
 #[then(
     expr = "within {string} DESCRIBE PARAMETRIZER {string} on the server process cluster reports \
@@ -263,7 +406,7 @@ async fn then_server_process_cluster_reports_parametrizer_moves(
     parametrizer: String,
     #[step] step: &Step,
 ) {
-    let lines = expected_describe_lines(world, step);
+    let lines = listed_lines(world, step);
     wait_for_describe_parametrizer(
         world,
         &duration,

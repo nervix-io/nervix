@@ -992,6 +992,13 @@ impl BranchQuiesceGauges {
         self.publish(depths);
     }
 
+    /// Whether the branch held nothing when its last event ended: no batch it has to finish, no
+    /// message parked on required materialized state, and no row that waits for its time or its
+    /// partner.
+    pub(super) fn holds_nothing(&self) -> bool {
+        self.published.total() == 0 && self.published.held == 0
+    }
+
     /// Replaces this processor's contribution to its node's quiesce accounting with `depths`.
     ///
     /// The depths are published together because a batch that left an input collector for an

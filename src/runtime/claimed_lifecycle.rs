@@ -57,11 +57,19 @@ mod tests;
 ///
 /// The unit starts one save for each claim, shared with the claims that installed before it. A save
 /// that fails is not repeated: its claims wait for whichever of the other saves comes next.
+///
+/// The claim of a key that no input waits for starts no save of its own. A unit can install many
+/// such keys one after another, and its lifecycle grows with each, so a save for each would write
+/// the square of what they need. They all settle together with the first save that names the newest
+/// of them.
 pub(super) struct ClaimedLifecycle {
     /// The newest stored revision these claims were told of, which each of them waits on.
     stored: watch::Sender<u64>,
     /// What the installed claims wait for, until a stored revision covers it.
     owed: Option<OwedLifecycle>,
+    /// The revision that names the newest installed key no input waits for, until a stored one
+    /// covers it.
+    unawaited: Option<u64>,
 }
 
 /// The lifecycle the installed claims of a unit wait for.
@@ -77,7 +85,11 @@ impl ClaimedLifecycle {
     /// The accounting of a unit that installed no claim yet.
     pub(super) fn new() -> Self {
         let (stored, _) = watch::channel(0);
-        Self { stored, owed: None }
+        Self {
+            stored,
+            owed: None,
+            unawaited: None,
+        }
     }
 
     /// Makes a claim, whose key's branch the unit's lifecycle names since `revision`, wait until a
@@ -97,12 +109,30 @@ impl ClaimedLifecycle {
         }
     }
 
+    /// Notes a claim whose key no input waits for, and whose branch the unit's lifecycle names since
+    /// `revision`. It asks for no save.
+    pub(super) fn note_unawaited(&mut self, revision: u64) {
+        let newest = match self.unawaited {
+            Some(noted) => noted.max(revision),
+            None => revision,
+        };
+        self.unawaited = Some(newest);
+    }
+
     /// Notes that the unit's lifecycle of `revision` is stored, which ends the wait of every claim
-    /// it covers.
-    pub(super) fn observe_stored(&mut self, revision: u64) {
+    /// it covers. Returns whether claims that no input waits for were noted and it names the keys of
+    /// all of them.
+    pub(super) fn observe_stored(&mut self, revision: u64) -> bool {
         // The unit asks on every pass of its loop, and almost always no claim waits.
+        let covers_unawaited = match self.unawaited {
+            Some(noted) => noted <= revision,
+            None => false,
+        };
+        if covers_unawaited {
+            self.unawaited = None;
+        }
         let Some(owed) = &self.owed else {
-            return;
+            return covers_unawaited;
         };
         let covers_every_claim = owed.revision <= revision;
         self.stored.send_if_modified(|stored| {
@@ -115,6 +145,7 @@ impl ClaimedLifecycle {
         if covers_every_claim {
             self.owed = None;
         }
+        covers_unawaited
     }
 
     /// Whether the unit starts a save for its claims now, because one of them installed since the

@@ -312,10 +312,49 @@ impl<I> PartitionClaimant<I> {
                 CatalogResolution::Claim { key, holder }
             }
             None => {
+                // The claim of an offered key is in flight from the offer on.
+                self.claiming.shift_remove(&key);
                 let inputs = self.release(&key);
                 CatalogResolution::Begin { key, inputs }
             }
         }
+    }
+
+    /// Begins the claim of `key`, which `holder` offered while no input of the key waits here. The
+    /// key's input parks behind the claim from now on.
+    pub(super) fn claim_offered(&mut self, key: BranchKey, holder: Unit) {
+        self.claiming.insert(key, holder);
+    }
+
+    /// Gives up the claim of an offered key whose input never came, which leaves the key in its
+    /// holder. The key's first input claims it again.
+    pub(super) fn abandon_offered(&mut self, key: &BranchKey) {
+        self.claiming.shift_remove(key);
+    }
+
+    /// Settles every claim whose key `installed` says has its state here while no input of the key
+    /// waits, and returns how many there were.
+    pub(super) fn settle_unawaited(&mut self, installed: impl Fn(&BranchKey) -> bool) -> usize {
+        let Self {
+            catalog,
+            parked,
+            claiming,
+            ..
+        } = self;
+        let mut settled: usize = 0;
+        claiming.retain(|key, _| {
+            if parked.contains_key(key) || !installed(key) {
+                return true;
+            }
+            if let ClaimCatalog::Read(holders) = catalog {
+                holders.remove(&key.fingerprint());
+            }
+            settled = settled
+                .checked_add(1)
+                .assured("a unit claims fewer keys at once than it can address");
+            false
+        });
+        settled
     }
 
     /// Whether the claimant holds as much parked input as its bounds allow.

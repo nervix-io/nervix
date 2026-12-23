@@ -733,7 +733,8 @@ impl Runtime {
         step: PartitionClaimStep,
     ) -> Result<PartitionClaimOutcome, RemoteOperationFailure> {
         match step {
-            PartitionClaimStep::Release => {
+            // A row waits for nothing, so it is always at rest.
+            PartitionClaimStep::Release | PartitionClaimStep::ReleaseAtRest => {
                 self.release_materialized_row(commands, subject, &key).await
             }
             PartitionClaimStep::Forget => {

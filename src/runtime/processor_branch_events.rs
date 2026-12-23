@@ -2,9 +2,10 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** The commands a branch task answers beside the event it is running — an inspection,
-//!   from what the branch held as the event began, and a checkpoint its processor needs no live
-//!   state for — the commands it keeps for the event's end, the drop that ends the event where it
-//!   waits, and taking the branch's one processor out for each event and back.
+//!   from what the branch held as the event began, a checkpoint its processor needs no live state
+//!   for, and a handoff at rest, which it declines — the commands it keeps for the event's end, the
+//!   drop that ends the event where it waits, and taking the branch's one processor out for each
+//!   event and back.
 //! - **Depends on.** The branch task's command channel, the branch's runtime and the held-rows view
 //!   of its processor.
 //! - **Must not know.** What an event does, a processor's live state or the unit that sends the
@@ -164,9 +165,10 @@ pub(super) enum EventEnd<T> {
 /// Runs `event` to its end while answering the branch's commands beside it.
 ///
 /// An inspection is answered at once from what the branch held as the event began, and a
-/// checkpoint its processor needs no live state for is answered at once. Every other checkpoint,
-/// every other stop and the end of the channel are kept for the event's end, in the order they
-/// arrived: a planned stop still lets the event finish the work in hand. The drop that destroys the
+/// checkpoint its processor needs no live state for is answered at once. A handoff at rest is
+/// declined at once, because the branch is at work. Every other checkpoint, every other stop and the
+/// end of the channel are kept for the event's end, in the order they arrived: a planned stop still
+/// lets the event finish the work in hand. The drop that destroys the
 /// processor waits for nothing: the event is dropped where it waits, and what it was doing is
 /// thrown away.
 #[cfg_attr(
@@ -211,6 +213,8 @@ pub(super) async fn run_beside_commands<F: Future>(
                     deferred.keep(DeferredCommand::Checkpoint { purpose, response });
                 }
             }
+            // The branch runs this event, so it is not at rest: dropping the answer declines.
+            Some(ProcessorBranchCommand::HandOffAtRest(declined)) => drop(declined),
             Some(ProcessorBranchCommand::Stop(ProcessorBranchStopMode::Discard(response))) => {
                 return EventEnd::Dropped(response);
             }

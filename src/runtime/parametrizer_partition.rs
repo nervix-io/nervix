@@ -1933,7 +1933,8 @@ impl Runtime {
         }
         let _backup_publication = self.backup_publication(&subject.domain);
         let (outcome, publication) = match step {
-            PartitionClaimStep::Release => owner.release(&key),
+            // A lifetime entry holds no work, so it is always at rest.
+            PartitionClaimStep::Release | PartitionClaimStep::ReleaseAtRest => owner.release(&key),
             PartitionClaimStep::Forget => (PartitionClaimOutcome::Forgotten, owner.forget(&key)),
         };
         let changed = publication.is_some();

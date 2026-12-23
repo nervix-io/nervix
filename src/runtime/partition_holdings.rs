@@ -326,8 +326,8 @@ impl UnitHoldingsPublication {
             .publish(&self.published, holdings);
     }
 
-    /// Counts one key claimed into the unit in the node's claimed counter of its parametrizer.
-    fn observe_claimed(&self, parametrizer: &ParametrizerName) {
+    /// Counts `keys` claimed into the unit in the node's claimed counter of its parametrizer.
+    fn observe_claimed(&self, parametrizer: &ParametrizerName, keys: u64) {
         let Some(runtime) = self.runtime.upgrade() else {
             return;
         };
@@ -335,12 +335,13 @@ impl UnitHoldingsPublication {
         runtime
             .inner
             .metrics
-            .observe_parametrizer_partition_key_claimed(
+            .observe_parametrizer_partition_keys_claimed(
                 &self.unit.entity.domain,
                 parametrizer,
                 dispatcher
                     .as_deref()
                     .map(super::RemoteDispatcher::local_node_id),
+                keys,
             );
     }
 }
@@ -507,11 +508,22 @@ impl HoldingsTracker {
 
     /// Counts one key claimed into this unit.
     pub(super) fn claimed_one(&mut self) {
+        self.claimed(1);
+    }
+
+    /// Counts `keys` claimed into this unit.
+    pub(super) fn claimed(&mut self, keys: usize) {
+        let keys = u64::try_from(keys).assured("a unit claims fewer keys at once than 2^64");
         self.claimed = self
             .claimed
-            .checked_add(1)
+            .checked_add(keys)
             .assured("a unit claims fewer than 2^64 keys in one epoch");
-        self.publication.observe_claimed(&self.parametrizer);
+        self.publication.observe_claimed(&self.parametrizer, keys);
+    }
+
+    /// Drops `key`, which this unit no longer holds.
+    pub(super) fn left(&mut self, key: &BranchKey) {
+        self.misplaced.remove(&key.fingerprint());
     }
 
     /// Drops every key `holds` says this unit no longer holds, and reports whether any was.

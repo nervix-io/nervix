@@ -5,13 +5,14 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** The subject of a claim between two units of one entity, the claim exchange (a
-//!   release followed by a forget) with its typed outcomes, the catalog shard a claimant reads from
-//!   each unit of its entity, the holdings a node reports for a parametrizer's transition, and the
-//!   drain question through which the leader waits for a node's units to settle.
+//!   release followed by a forget) with its typed outcomes, the offer through which a holding unit
+//!   has a key claimed that no record waits for, the catalog shard a claimant reads from each unit
+//!   of its entity, the holdings a node reports for a parametrizer's transition, and the drain
+//!   question through which the leader waits for a node's units to settle.
 //! - **Depends on.** The vocabulary a unit, a key and an epoch name, the runtime state envelopes,
 //!   the coordination identity a drain question carries, and the typed request contract.
-//! - **Must not know.** How a runtime parks input, stops a branch, stores the state it moves or
-//!   decides that a transition retires.
+//! - **Must not know.** How a runtime parks input, stops a branch, stores the state it moves,
+//!   decides which key is still in use or decides that a transition retires.
 
 #![cfg_attr(
     nervix_lint,
@@ -31,7 +32,7 @@ use nervix_models::{
 use rkyv::{Archive, Deserialize, Serialize};
 
 use crate::{
-    InterconnectRequest, RemoteOperationFailure, RequestSubquota,
+    InterconnectRequest, PoolClass, RemoteOperationFailure, RequestAnswer, RequestSubquota,
     runtime_state::{StatePlacementEnvelope, StateSnapshotEnvelope},
 };
 
@@ -53,7 +54,12 @@ pub struct PartitionClaimSubject {
 /// installed it and asks the holder to forget it, so neither side's failure loses the state.
 #[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub enum PartitionClaimStep {
+    /// Release the key for input of it that waits in the claimant, once its branch finished the
+    /// work it holds.
     Release,
+    /// Release the key only while its branch holds no work: the claimant has no input of it that
+    /// waits, so the holder refuses rather than let the key's state wait anywhere.
+    ReleaseAtRest,
     Forget,
 }
 
@@ -227,6 +233,55 @@ impl InterconnectRequest for PartitionTransitionRequest {
     const SUBQUOTA: RequestSubquota = RequestSubquota::Shared;
 }
 
+/// Offers a key its holder still holds to the unit the current count places it in, although no
+/// record of the key waits for it there.
+///
+/// A unit claims a key for the first record of it that arrives. A key in use whose records no
+/// longer reach the entity would therefore stay where the previous count placed it, and keep the
+/// transition open for as long as it is in use. Its holder offers it instead, and the claimant
+/// claims it with the same steps.
+///
+/// The claimant holds the request until it installed the key's state or gave the claim up, so a
+/// holder that offers one key at a time starts one claim at a time. Offered again, the key's answer
+/// waits until the claimant stored that it holds the key. The request has no deadline of its own:
+/// like every typed request it ends with its answer, with the holder that withdraws it, or when
+/// liveness or membership end the peer.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
+pub struct PartitionKeyOfferRequest {
+    pub subject: PartitionClaimSubject,
+    pub key: nervix_models::RemoteBranchKey,
+}
+
+/// What a holder does with its copy of a key it offered.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum PartitionKeyOfferEnd {
+    /// Keep it, and offer the key again: no stored lifecycle of the claimant names the key yet. The
+    /// claimant only just installed the key's state, claims the key for a record of it, or could
+    /// not claim it.
+    Keep,
+    /// Forget it: a stored lifecycle of the claimant names the key, or the copy is an outdated one
+    /// that came back with the holder after a crash.
+    Forget,
+}
+
+/// The answer to a [`PartitionKeyOfferRequest`]. A failure says that the claimant takes no key now,
+/// so the holder offers it none for a while.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
+pub struct PartitionKeyOfferResponse {
+    pub result: Result<PartitionKeyOfferEnd, RemoteOperationFailure>,
+}
+
+impl InterconnectRequest for PartitionKeyOfferRequest {
+    type Response = PartitionKeyOfferResponse;
+
+    const NAME: &'static str = "partition_key_offer";
+    // The claim an offer waits for takes command slots of both directions between the two nodes, so
+    // offers held in command slots could keep each other's claims waiting for ever.
+    const CLASS: PoolClass = PoolClass::Management;
+    const SUBQUOTA: RequestSubquota = RequestSubquota::Shared;
+    const ANSWER: RequestAnswer = RequestAnswer::Held;
+}
+
 #[cfg(all(test, not(any(feature = "shuttle", feature = "turmoil"))))]
 mod properties {
     use meticulous::ResultExt as _;
@@ -300,6 +355,11 @@ mod properties {
                     subject: self.subject(),
                     key: self.key(),
                     step: PartitionClaimStep::Release,
+                },
+                PartitionTransitionRequest::Claim {
+                    subject: self.subject(),
+                    key: self.key(),
+                    step: PartitionClaimStep::ReleaseAtRest,
                 },
                 PartitionTransitionRequest::Claim {
                     subject: self.subject(),
@@ -395,21 +455,39 @@ mod properties {
                         },
                     },
                 ])),
-                Err(RemoteOperationFailure::not_ready(
-                    RemoteOperationSubject::Entity {
-                        domain: self.subject().domain,
-                        entity: self.subject().entity,
-                    },
-                )),
+                Err(self.refusal()),
             ]
+        }
+
+        fn refusal(&self) -> RemoteOperationFailure {
+            RemoteOperationFailure::not_ready(RemoteOperationSubject::Entity {
+                domain: self.subject().domain,
+                entity: self.subject().entity,
+            })
+        }
+
+        fn offer(&self) -> PartitionKeyOfferRequest {
+            PartitionKeyOfferRequest {
+                subject: self.subject(),
+                key: self.key(),
+            }
+        }
+
+        fn offer_ends(&self) -> [PartitionKeyOfferResponse; 3] {
+            [
+                Ok(PartitionKeyOfferEnd::Keep),
+                Ok(PartitionKeyOfferEnd::Forget),
+                Err(self.refusal()),
+            ]
+            .map(|result| PartitionKeyOfferResponse { result })
         }
     }
 
-    async fn assert_round_trip<M>(executor: &Executor, message: M)
+    /// `message` as the peer of a request of `class` reads it.
+    async fn assert_round_trip<M>(executor: &Executor, class: PoolClass, message: M)
     where
         M: RkyvMessage + Clone + std::fmt::Debug + PartialEq,
     {
-        let class = <PartitionTransitionRequest as InterconnectRequest>::CLASS;
         let limit = class.payload_limit(executor);
         let (bytes, charge) = message
             .clone()
@@ -426,7 +504,8 @@ mod properties {
 
     /// Every request and answer of the claim exchange keeps its complete value through the
     /// production wire codec of its class: every claim step, catalog cursor and holdings request,
-    /// and every claim outcome, catalog page and holdings answer, including a refusal.
+    /// every claim outcome, catalog page and holdings answer, including a refusal, and the offer of
+    /// a key with each of its ends.
     #[test]
     fn bolero_partition_transition_messages_round_trip() {
         let runtime = nervix_primitives::runtime::Builder::new_current_thread()
@@ -440,18 +519,36 @@ mod properties {
             .for_each(|case| {
                 runtime.block_on(async {
                     let executor = Executor::default();
+                    let claims = PartitionTransitionRequest::CLASS;
                     for request in case.requests() {
                         nervix_primitives::task::consume_budget().await;
-                        assert_round_trip(&executor, request).await;
+                        assert_round_trip(&executor, claims, request).await;
                     }
                     for result in case.answers() {
                         nervix_primitives::task::consume_budget().await;
-                        assert_round_trip(&executor, PartitionTransitionResponse { result }).await;
+                        let answer = PartitionTransitionResponse { result };
+                        assert_round_trip(&executor, claims, answer).await;
+                    }
+                    let offers = PartitionKeyOfferRequest::CLASS;
+                    assert_round_trip(&executor, offers, case.offer()).await;
+                    for end in case.offer_ends() {
+                        nervix_primitives::task::consume_budget().await;
+                        assert_round_trip(&executor, offers, end).await;
                     }
                     let snapshot = executor.snapshot();
                     assert_eq!(snapshot.management_memory.reserved_bytes, 0);
                     assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
                 });
             });
+    }
+
+    /// Two nodes that offer each other keys hold their offers while each claims from the other. An
+    /// offer in a command slot could take the last one a claim it waits for needs.
+    #[test]
+    fn a_held_offer_waits_in_no_slot_its_claim_needs() {
+        assert_eq!(PartitionTransitionRequest::CLASS, PoolClass::Commands);
+        assert_eq!(PartitionKeyOfferRequest::CLASS, PoolClass::Management);
+        assert_eq!(PartitionKeyOfferRequest::SUBQUOTA, RequestSubquota::Shared);
+        assert_eq!(PartitionKeyOfferRequest::ANSWER, RequestAnswer::Held);
     }
 }

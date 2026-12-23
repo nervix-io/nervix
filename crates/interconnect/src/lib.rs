@@ -114,10 +114,10 @@ pub use observation::{
 pub use operation::{RemoteOperationFailure, RemoteOperationFailureKind, RemoteOperationSubject};
 pub use partition_transition::{
     PartitionCatalogKey, PartitionCatalogShard, PartitionClaimOutcome, PartitionClaimStep,
-    PartitionClaimSubject, PartitionKeyLocation, PartitionTransitionAnswer,
-    PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PartitionTransitionRequest,
-    PartitionTransitionResponse, ReleasedBranch, ReleasedCheckpoint, ReleasedKey, ReleasedRow,
-    UnitPartitionHoldings,
+    PartitionClaimSubject, PartitionKeyLocation, PartitionKeyOfferEnd, PartitionKeyOfferRequest,
+    PartitionKeyOfferResponse, PartitionTransitionAnswer, PartitionTransitionDrainRequest,
+    PartitionTransitionDrainStatus, PartitionTransitionRequest, PartitionTransitionResponse,
+    ReleasedBranch, ReleasedCheckpoint, ReleasedKey, ReleasedRow, UnitPartitionHoldings,
 };
 pub use peer_resolver::PeerResolver;
 pub use peer_target::PeerTarget;

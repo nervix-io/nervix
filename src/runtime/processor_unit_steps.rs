@@ -5,10 +5,11 @@
 //!
 //! - **Owns.** Running each heavy step a command or the unit's own schedule starts on a task of
 //!   its own (a checkpoint's visit of every branch, a WASM reset's preparation and the
-//!   confirmations its commit waits for, a claimant's release or forget of a key, and the branch
-//!   stops of an expiry scan or of an eviction to the branch limit), what each step holds while it
-//!   runs and what it reports once it ends; for a checkpoint, an expiry and an eviction, also
-//!   marking the branches the step changes in the unit's branch list and applying its result.
+//!   confirmations its commit waits for, a claimant's release or forget of a key, the release of a
+//!   key at rest, and the branch stops of an expiry scan or of an eviction to the branch limit),
+//!   what each step holds while it runs and what it reports once it ends; for a checkpoint, an
+//!   expiry and an eviction, also marking the branches the step changes in the unit's branch list
+//!   and applying its result.
 //! - **Depends on.** Processor branch tasks and their stop, the unit's branch list, the WASM
 //!   reset's fresh guests and initial checkpoints, partition-move checkpoint descriptors and the
 //!   branch lifecycle's replica confirmation.
@@ -41,14 +42,17 @@ use super::{
 };
 
 /// The heavy steps of one processor unit that run on tasks of their own: at most one that needs
-/// the whole unit or a WASM reset's scope, and at most one that changes single branches.
+/// the whole unit or a WASM reset's scope, at most one that changes single branches, and at most
+/// one release of a key at rest.
 ///
-/// A step of each kind runs beside one of the other as long as they hold different branches, so
-/// a claimant's release of a key is answered while a reset of other branches prepares. A step that
-/// needs the whole unit runs alone.
+/// A step of each kind runs beside the others as long as they hold different branches, so
+/// a claimant's release of a key is answered while a reset of other branches prepares, and a
+/// release that input waits for never waits for one that nothing waits for. A step that needs the
+/// whole unit runs alone.
 pub(super) struct UnitSteps {
     unit: Option<RunningStep>,
     branches: Option<RunningStep>,
+    at_rest: Option<RunningStep>,
 }
 
 /// One step on its task, and what it holds while it runs.
@@ -162,12 +166,13 @@ impl UnitSteps {
         Self {
             unit: None,
             branches: None,
+            at_rest: None,
         }
     }
 
     /// Whether no step runs.
     pub(super) fn is_idle(&self) -> bool {
-        self.unit.is_none() && self.branches.is_none()
+        self.unit.is_none() && !self.branch_step_runs()
     }
 
     /// Whether a step that needs the whole unit or a reset's scope runs.
@@ -175,9 +180,20 @@ impl UnitSteps {
         self.unit.is_some()
     }
 
-    /// Whether a step that changes single branches runs.
+    /// Whether a step that changes single branches runs, the release of a key at rest included.
     pub(super) fn branch_step_runs(&self) -> bool {
-        self.branches.is_some()
+        self.branches.is_some() || self.at_rest.is_some()
+    }
+
+    /// Whether a further step that changes single branches can start: a claimant's release or
+    /// forget, an expiry or an eviction.
+    pub(super) fn takes_branch_step(&self) -> bool {
+        self.branches.is_none()
+    }
+
+    /// Whether the release of a further key at rest can start.
+    pub(super) fn takes_release_at_rest(&self) -> bool {
+        self.at_rest.is_none()
     }
 
     /// Whether a running step holds the unit's input back.
@@ -245,23 +261,39 @@ impl UnitSteps {
         self.branches = Some(RunningStep::start(reach, step));
     }
 
+    /// Runs the release of a key at rest on a task of its own. It holds nothing but that key's
+    /// branch.
+    pub(super) fn start_release_at_rest(
+        &mut self,
+        step: impl Future<Output = StepDone> + Send + 'static,
+    ) {
+        debug_assert!(self.at_rest.is_none(), "one key at rest is released at a time");
+        self.at_rest = Some(RunningStep::start(StepReach::Branches, step));
+    }
+
     /// What the next step to end reports, or nothing once the runtime ended the step's task as it
     /// shut down. Pending while no step runs.
     ///
     /// A panic in a step resumes here, as it would have in the supervisor had it run the step
     /// itself.
     pub(super) async fn next_done(&mut self) -> Option<StepDone> {
-        let Self { unit, branches } = self;
-        // Each lane reports its step once, so a fixed order starves neither and draws no random
+        let Self {
+            unit,
+            branches,
+            at_rest,
+        } = self;
+        // Each lane reports its step once, so a fixed order starves none and draws no random
         // choice.
         let (lane, ended) = nervix_primitives::select! {
             biased;
             ended = RunningStep::ended(unit) => (Lane::Unit, ended),
             ended = RunningStep::ended(branches) => (Lane::Branches, ended),
+            ended = RunningStep::ended(at_rest) => (Lane::AtRest, ended),
         };
         match lane {
             Lane::Unit => *unit = None,
             Lane::Branches => *branches = None,
+            Lane::AtRest => *at_rest = None,
         }
         match ended {
             Ok(done) => Some(done),
@@ -273,10 +305,11 @@ impl UnitSteps {
     }
 }
 
-/// Which of a unit's two step slots a step ran in.
+/// Which of a unit's step slots a step ran in.
 enum Lane {
     Unit,
     Branches,
+    AtRest,
 }
 
 impl RunningStep {
