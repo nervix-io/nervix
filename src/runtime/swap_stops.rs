@@ -63,10 +63,39 @@ pub(super) struct SwapStops<'a> {
     /// Every relay the swap holds.
     pub(super) relays: &'a BTreeSet<RelayName>,
     /// The relays among them whose preceding routes the swap ends as it holds them.
-    pub(super) forced_recovery_relays: &'a BTreeSet<RelayName>,
+    pub(super) forced_recovery: &'a ForcedRecoveryRoutes,
     /// What the swap holds back, which every hold it engages fences the same way.
     pub(super) targets: &'a EntityGateTargets,
     pub(super) local_node_id: Option<&'a ClusterNodeName>,
+}
+
+/// The relays whose preceding routes a swap ends as it holds them, because a forced recovery takes
+/// them or their consumers over, with where the swap's revision routes them.
+pub(super) struct ForcedRecoveryRoutes {
+    pub(super) relays: BTreeSet<RelayName>,
+    /// The consumers on other nodes the revision gives each relay this node owns, computed once for
+    /// all the holds of the swap. Empty where no relay is recovered.
+    pub(super) remote_consumers: HashMap<RelayName, Vec<RemoteRuntimeConsumer>>,
+}
+
+impl ForcedRecoveryRoutes {
+    pub(super) fn of(
+        change: &EntitySwapExecution,
+        revision: &ExecutionRevision,
+        local_node_id: Option<&ClusterNodeName>,
+    ) -> Self {
+        let relays = BTreeSet::from_iter(change.forced_recovery_relays.iter().cloned());
+        let remote_consumers = match local_node_id {
+            Some(local_node_id) if !relays.is_empty() => {
+                Runtime::remote_runtime_consumers_for_revision(revision, local_node_id)
+            }
+            _ => HashMap::default(),
+        };
+        Self {
+            relays,
+            remote_consumers,
+        }
+    }
 }
 
 impl SwapStops<'_> {
@@ -373,13 +402,13 @@ impl Runtime {
             RelayDispatchGateHold::ProducersAndHandOn,
         );
         if let Some(local_node_id) = stops.local_node_id {
-            let mut forced = Vec::new();
-            for relay in relays {
-                if stops.forced_recovery_relays.contains(relay) {
-                    forced.push(relay.clone());
-                }
-            }
-            self.fence_forced_recovery_routes(domain, revision, &forced, local_node_id);
+            self.fence_forced_recovery_routes(
+                domain,
+                revision,
+                relays,
+                stops.forced_recovery,
+                local_node_id,
+            );
         }
         let fenced = hold.wait_quiescent().await;
         holds.push(hold);
@@ -411,17 +440,14 @@ impl Runtime {
         let placed = revision
             .nodes
             .get(&NodeRef::new(ModelKind::Relay, ModelName::from(relay)));
-        for owned in execution.relay_owner_tasks.keys() {
-            if owned.relay != *relay {
-                continue;
-            }
+        for unit in execution.relay_owner_units(relay) {
             let leaves = match (local_node_id, placed) {
                 _ if repartitioned => true,
-                (Some(local), Some(placed)) => !placed.unit_executes_on(owned.unit, local),
+                (Some(local), Some(placed)) => !placed.unit_executes_on(unit, local),
                 (None, _) | (_, None) => false,
             };
             if leaves {
-                leaving.insert(owned.unit);
+                leaving.insert(unit);
             }
         }
         leaving
@@ -443,15 +469,15 @@ impl Runtime {
         let mut drain_failure = None;
         for unit in leaving {
             nervix_primitives::task::consume_budget().await;
-            let owner =
-                self.inner
-                    .executions
-                    .get_mut(domain)
-                    .and_then(|mut execution| {
-                        execution
-                            .relay_owner_tasks
-                            .remove(&RelayUnitRef::new(relay.clone(), unit))
-                    });
+            let owner = self
+                .inner
+                .executions
+                .get_mut(domain)
+                .and_then(|mut execution| {
+                    execution
+                        .relay_owner_tasks
+                        .remove(&RelayUnitRef::new(relay.clone(), unit))
+                });
             let Some(owner) = owner else {
                 continue;
             };
@@ -542,3 +568,7 @@ impl StagedIdentities {
         runtime.install_state_identities_of(revision, node);
     }
 }
+
+#[cfg(test)]
+#[path = "swap_stops_tests.rs"]
+mod tests;

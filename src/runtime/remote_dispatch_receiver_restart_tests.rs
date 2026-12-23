@@ -597,9 +597,7 @@ fn probe_receiver(fixture: &RestartingReceiver, incarnation: u64, answer: &Healt
 /// that moves the owner does.
 fn owner_route() -> (CancellationToken, StdArc<RelayOutboundSlot>) {
     let withdrawing = CancellationToken::new();
-    let route = StdArc::new(RelayOutboundSlot::withdrawn_by(
-        withdrawing.clone(),
-    ));
+    let route = StdArc::new(RelayOutboundSlot::withdrawn_by(withdrawing.clone()));
     (withdrawing, route)
 }
 

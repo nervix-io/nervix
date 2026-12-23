@@ -137,11 +137,7 @@ fn a_processor_stops_before_the_swap_holds_the_relay_it_writes_into(
         node(ModelKind::Junction, first),
     ];
 
-    let order = SwapStopOrder::plan(
-        &existing,
-        &gated,
-        &[relay("a"), relay("b"), relay("c")],
-    );
+    let order = SwapStopOrder::plan(&existing, &gated, &[relay("a"), relay("b"), relay("c")]);
 
     assert_eq!(
         order.steps(),
@@ -169,11 +165,7 @@ fn processors_and_reingestors_stop_in_one_order() {
         node(ModelKind::Reingestor, "z_regroup"),
     ];
 
-    let order = SwapStopOrder::plan(
-        &existing,
-        &gated,
-        &[relay("a"), relay("b"), relay("c")],
-    );
+    let order = SwapStopOrder::plan(&existing, &gated, &[relay("a"), relay("b"), relay("c")]);
 
     assert_eq!(
         order.steps(),
@@ -210,10 +202,10 @@ fn a_part_left_in_place_reads_a_held_relay_before_the_swap_holds_the_one_it_writ
 
 #[test]
 fn processors_linked_by_an_own_error_arm_or_a_correlation_timeout_stop_upstream_first() {
-    let error_arm = "CREATE JUNCTION z_checked FROM a FILTER WHERE 10 / input.v > 0 UNPARAMETRIZED \
-                     ON EVALUATION ERROR SEND TO failed SET k = input.k, v = input.v TO b INHERIT \
-                     ALL FLUSH IMMEDIATE; CREATE JUNCTION a_reader FROM failed UNPARAMETRIZED TO c \
-                     INHERIT ALL FLUSH IMMEDIATE;";
+    let error_arm = "CREATE JUNCTION z_checked FROM a FILTER WHERE 10 / input.v > 0 \
+                     UNPARAMETRIZED ON EVALUATION ERROR SEND TO failed SET k = input.k, v = \
+                     input.v TO b INHERIT ALL FLUSH IMMEDIATE; CREATE JUNCTION a_reader FROM \
+                     failed UNPARAMETRIZED TO c INHERIT ALL FLUSH IMMEDIATE;";
     let existing = schedule("processor_own_error_arm", error_arm);
     let gated = [
         node(ModelKind::Junction, "a_reader"),
@@ -234,8 +226,8 @@ fn processors_linked_by_an_own_error_arm_or_a_correlation_timeout_stop_upstream_
     );
 
     let timeout = "CREATE CORRELATOR z_pairs LEFT FROM a RIGHT FROM b CORRELATE WHERE left.k = \
-                   right.k MATCH EARLIEST MAX TIME 30s ON CORRELATION TIMEOUT SEND TO failed, DROP \
-                   UNPARAMETRIZED TO c SET k = left.k, v = right.v FLUSH IMMEDIATE; CREATE \
+                   right.k MATCH EARLIEST MAX TIME 30s ON CORRELATION TIMEOUT SEND TO failed, \
+                   DROP UNPARAMETRIZED TO c SET k = left.k, v = right.v FLUSH IMMEDIATE; CREATE \
                    JUNCTION a_reader FROM failed UNPARAMETRIZED TO m INHERIT ALL FLUSH IMMEDIATE;";
     let existing = schedule("processor_correlation_timeout", timeout);
     let gated = [

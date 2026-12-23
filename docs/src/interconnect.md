@@ -2207,6 +2207,12 @@ record acknowledgements so the ingestor can send the records again. A destinatio
 the unit keeps its settlement obligation, including when its acknowledgement mode changes. A
 reachable former destination can still settle deliveries it had begun receiving.
 
+When forced recovery takes the owner itself from a node that still runs, the swap there keeps that
+owner's routes open until the owner has handed on what its buffer holds. It withdraws every
+destination of those routes first, the nodes of the relay's consumers and those of its subscribers.
+A delivery to one of them ends in the same way once the node's own probes cannot reach the
+destination, so the owner's end never waits for a node that only membership still lists.
+
 A routed batch that carries record acknowledgements and finds no attached consumer of its relay on
 the receiving node fails those acknowledgements. Its admission stands, so the transport does not
 send it again, but the owner receives a failed record acknowledgement and fails its ingestor attempt.

@@ -662,6 +662,7 @@ impl Runtime {
             steps,
             stopped_before_holds: _,
             stopped_processors: _,
+            stopped_emitters: _,
         } = journal;
         let Some(previous) = previous else {
             return true;

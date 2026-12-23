@@ -353,6 +353,13 @@ impl RelayUnitRef {
 }
 
 impl DomainExecution {
+    /// The units of `relay` whose owner task this execution runs, in unit order.
+    pub(super) fn relay_owner_units(&self, relay: &RelayName) -> impl Iterator<Item = Unit> {
+        self.relay_owner_tasks
+            .range(RelayUnitRef::units_of(relay))
+            .map(|(owned, _)| owned.unit)
+    }
+
     /// Removes the owner task of every unit of `relay` this execution runs, in unit order.
     pub(super) fn take_relay_owner_tasks(&mut self, relay: &RelayName) -> Vec<RelayOwnerTask> {
         let units = self

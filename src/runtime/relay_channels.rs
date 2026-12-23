@@ -400,6 +400,13 @@ impl RelayChannels {
     /// Withdraws every consumer and subscriber node of `units` from their owners on this node, which
     /// a forced schedule swap ends once each has handed on what it holds. The units' routing
     /// generations stay open for that, and a delivery to a receiver this node cannot reach ends.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a committed forced move withdraws the receivers of the owners it ends here"
+        )
+    )]
     pub(super) fn withdraw_receivers_of(&self, units: &BTreeSet<Unit>) {
         self.routing.withdraw_receivers(units);
     }

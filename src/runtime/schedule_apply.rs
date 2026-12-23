@@ -27,7 +27,7 @@ use super::{
     ingestor_start::RetiringIngestorInput,
     partition_claims::UnitPartitionTransition,
     relay_repartition::InstalledRegistrations,
-    swap_stops::SwapStops,
+    swap_stops::{ForcedRecoveryRoutes, SwapStops},
     *,
 };
 
@@ -1140,11 +1140,7 @@ impl Runtime {
         };
         let mut relays = BTreeSet::from_iter(self.entity_pause_relays(domain, &targets));
         relays.extend(change.gate_relays.iter().cloned());
-        let forced_recovery_relays = change
-            .forced_recovery_relays
-            .iter()
-            .cloned()
-            .collect::<BTreeSet<_>>();
+        let forced_recovery = ForcedRecoveryRoutes::of(change, &revision, local_node_id);
 
         let installed = self
             .inner
@@ -1162,7 +1158,7 @@ impl Runtime {
             explicitly_replaced: &explicitly_replaced,
             reassignments: &reassignments,
             relays: &relays,
-            forced_recovery_relays: &forced_recovery_relays,
+            forced_recovery: &forced_recovery,
             targets: &targets,
             local_node_id,
         };
@@ -1527,9 +1523,10 @@ impl Runtime {
         Ok(layouts)
     }
 
-    /// Close only changing routing generations selected by the forced-recovery plan. Closing
-    /// precedes the gate wait: otherwise a remote admission held by the former owner retains the
-    /// very permit that installation needs. The normal publication below opens new generations.
+    /// Close only changing routing generations among `held` that the forced-recovery plan selects.
+    /// Closing precedes the gate wait: otherwise a remote admission held by the former owner
+    /// retains the very permit that installation needs. The normal publication below opens new
+    /// generations.
     ///
     /// The routes of a unit whose owner leaves this node stay open: the swap ends that owner next,
     /// and the owner hands on what its buffer holds along them.
@@ -1537,17 +1534,20 @@ impl Runtime {
         &self,
         domain: &DomainName,
         desired: &ExecutionRevision,
-        relays: &[RelayName],
+        held: &[RelayName],
+        forced_recovery: &ForcedRecoveryRoutes,
         local_node_id: &ClusterNodeName,
     ) {
-        if relays.is_empty() {
+        if forced_recovery.relays.is_empty() {
             return;
         }
-        let consumers = Self::remote_runtime_consumers_for_revision(desired, local_node_id);
         let Some(execution) = self.inner.executions.get(domain) else {
             return;
         };
-        for relay in relays {
+        for relay in held {
+            if !forced_recovery.relays.contains(relay) {
+                continue;
+            }
             let Some(services) = execution.relay_services.get(relay) else {
                 continue;
             };
@@ -1556,7 +1556,7 @@ impl Runtime {
                 Some(node) => RelayOwnerRoutes::new(node.unit_execution_nodes()),
                 None => RelayOwnerRoutes::default(),
             };
-            let destinations = match consumers.get(relay) {
+            let destinations = match forced_recovery.remote_consumers.get(relay) {
                 Some(destinations) => destinations.as_slice(),
                 None => &[],
             };
