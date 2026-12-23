@@ -360,21 +360,10 @@ impl Runtime {
             / std::mem::size_of::<BranchTableEntryWire>();
         let mut count = (view.branches.len() - start).min(max_entries.max(1));
         loop {
-            let entries = view
-                .branches
-                .values()
-                .skip(start)
-                .take(count)
-                .map(|branch| BranchTableEntryWire {
-                    key: BranchKey::to_remote_key(&Some(branch.key.clone())),
-                    incarnation: branch.entry.incarnation,
-                    draining: branch.entry.draining,
-                })
-                .collect();
             let answer = BranchOwnershipAnswer::Table {
                 version: view.version,
                 total,
-                entries,
+                entries: view.wire_entries(start, count),
             };
             let response = BranchOwnershipResponse {
                 result: Ok(answer.clone()),

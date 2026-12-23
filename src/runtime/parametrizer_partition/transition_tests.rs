@@ -121,6 +121,28 @@ pub(super) fn changed_epoch(
     ParametrizerPartitionEpoch::changed(Some(&first_epoch(from)), from, to)
 }
 
+/// Takes `owner` into the change of its parametrizer's partitions from `from` to `to`.
+pub(super) fn begin_transition(
+    runtime: &Runtime,
+    owner: &mut ParametrizerPartition,
+    from: ResolvedParametrizerPartitions,
+    to: ResolvedParametrizerPartitions,
+) {
+    let subject = owner.subject.clone();
+    owner.transition = Some(OwnerTransition::begin(
+        runtime,
+        &subject,
+        UnitPartitionTransition {
+            parametrizer: subject.parametrizer.clone(),
+            epoch: subject.epoch,
+            current: RelayPartitioning::of_partitions(to),
+            previous: RelayPartitioning::of_partitions(from),
+            unit: subject.unit,
+        },
+        &owner.registry,
+    ));
+}
+
 /// `default` in `epoch` of `by_tenant`, with every unit on the node under test: the parametrizer
 /// with the units its transition still holds keys in, a relay of its branches, and a junction
 /// outside them that a change can replace.

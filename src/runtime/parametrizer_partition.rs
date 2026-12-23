@@ -27,6 +27,8 @@ mod named_branch_tests;
 mod publication;
 mod requests;
 mod table;
+#[cfg(test)]
+mod table_tests;
 mod transition;
 #[cfg(all(test, feature = "shuttle"))]
 mod transition_shuttle_tests;

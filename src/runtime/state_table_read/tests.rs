@@ -703,7 +703,7 @@ async fn a_page_ends_where_its_memory_does_and_the_rest_follows() {
     for initial in [1, room] {
         let read = node.read(&table, &layout(&columns()));
         let pages = read_to_end(read, async |read| {
-            executor
+            let mut page = executor
                 .within_allowance(MemoryClass::Bulk, initial, |share| {
                     let state = &state;
                     let node = &node;
@@ -711,7 +711,10 @@ async fn a_page_ends_where_its_memory_does_and_the_rest_follows() {
                 })
                 .await
                 .assured("a share within the class is granted")
-                .assured("a page with room for its first row is read")
+                .assured("a page with room for its first row is read");
+            // The reader wrote the page's rows, and gives its memory back before the next one.
+            page.memory = None;
+            page
         })
         .await;
         assert_eq!(rows_of_all(&pages), state.rows());

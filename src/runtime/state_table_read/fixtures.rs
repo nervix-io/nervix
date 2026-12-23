@@ -368,20 +368,9 @@ impl TableNode {
         }
     }
 
-    /// Routes reads of the relay to the states installed for it.
-    pub(in crate::runtime) fn route_installed_records(&self, schema: &CompiledSchema) {
-        self.route_records(schema);
-        self.route(|routing| {
-            routing.materialized_stream_reads = self.runtime.materialized_relay_publications(
-                &self.domain,
-                &routing.materialized_stream_specs,
-                &HashMap::default(),
-            );
-        });
-    }
-
-    /// Tells the domain's routing that the node is a relay whose records have `schema`.
-    fn route_records(&self, schema: &CompiledSchema) {
+    /// Tells the domain's routing that the node is a relay whose records have `schema`, and where
+    /// the states installed for it are read, if there are any.
+    pub(in crate::runtime) fn route_records(&self, schema: &CompiledSchema) {
         let execution = self
             .runtime
             .inner
@@ -403,6 +392,11 @@ impl TableNode {
         let relay = RelayName::from(&self.node.identifier);
         self.route(|routing| {
             routing.materialized_stream_specs.insert(relay, spec);
+            routing.materialized_stream_reads = self.runtime.materialized_relay_publications(
+                &self.domain,
+                &routing.materialized_stream_specs,
+                &HashMap::default(),
+            );
         });
     }
 
@@ -784,7 +778,7 @@ impl RecordedRelay {
     /// Installs the state of the relay `node`, whose records have `schema`, and routes its reads.
     pub(in crate::runtime) fn of(node: TableNode, schema: &CompiledSchema) -> Self {
         let records = node.install_records(schema, None);
-        node.route_installed_records(schema);
+        node.route_records(schema);
         let relay = RelayName::from(&node.node.identifier);
         Self {
             node,

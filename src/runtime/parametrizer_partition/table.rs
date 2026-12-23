@@ -254,6 +254,20 @@ impl BranchTableView {
         Some(next)
     }
 
+    /// At most `count` of this table's branches after its first `start`, as the owner sends them to
+    /// a node that asks for the whole table. [`Self::replace_from_wire`] reads them.
+    pub(super) fn wire_entries(&self, start: usize, count: usize) -> Vec<BranchTableEntryWire> {
+        let branches = self.branches.values().skip(start).take(count);
+        let entries = branches.map(|branch| BranchTableEntryWire {
+            key: BranchKey::to_remote_key(&Some(branch.key.clone())),
+            incarnation: branch.entry.incarnation,
+            draining: branch.entry.draining,
+        });
+        entries.collect()
+    }
+
+    /// The table at `version` of its owner `owner`, whose branches are `entries`, or nothing when
+    /// one of them has no key of the parametrizer.
     pub(in crate::runtime) fn replace_from_wire(
         order: BranchKeyOrder,
         owner: ClusterNodeName,

@@ -190,7 +190,7 @@ async fn records_are_found_in_the_states_of_their_branches() {
             .assured("the branch's own state takes its record");
         installed.push(records);
     }
-    node.route_installed_records(&schema);
+    node.route_records(&schema);
 
     let table = StateTableRef::Relay(RelayName::from(&node.node.identifier));
     let read = node.read(&table, &layout(&text_columns()));

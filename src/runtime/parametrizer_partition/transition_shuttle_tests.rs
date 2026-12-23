@@ -25,7 +25,7 @@ use nervix_models::ResolvedParametrizerPartitions;
 
 use super::{
     tests::{at, ordered, tenant},
-    transition_tests::{changed_epoch, first_epoch, inherited, inherited_tenant},
+    transition_tests::{begin_transition, changed_epoch, first_epoch, inherited, inherited_tenant},
     *,
 };
 use crate::runtime::test_fixtures::{domain, named};
@@ -37,28 +37,6 @@ fn partitions(count: u16) -> ResolvedParametrizerPartitions {
     ResolvedParametrizerPartitions::Direct(
         NonZeroU16::new(count).assured("the model counts are positive"),
     )
-}
-
-/// Takes `owner` into the change of its parametrizer's partitions from `from` to `to`.
-fn begin_transition(
-    runtime: &Runtime,
-    owner: &mut ParametrizerPartition,
-    from: ResolvedParametrizerPartitions,
-    to: ResolvedParametrizerPartitions,
-) {
-    let subject = owner.subject.clone();
-    owner.transition = Some(OwnerTransition::begin(
-        runtime,
-        &subject,
-        UnitPartitionTransition {
-            parametrizer: subject.parametrizer.clone(),
-            epoch: subject.epoch,
-            current: RelayPartitioning::of_partitions(to),
-            previous: RelayPartitioning::of_partitions(from),
-            unit: subject.unit,
-        },
-        &owner.registry,
-    ));
 }
 
 /// Partition `holder` of a parametrizer whose count changes from `from` to `to` keeps `kept` and
