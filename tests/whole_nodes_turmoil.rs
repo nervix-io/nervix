@@ -5124,8 +5124,8 @@ async fn expect_no_publication(client: &Client, window: Duration, during: &str) 
 /// than it takes to lose it, so the question ends with its link and no input of the publication
 /// changes. The leader makes no other try until the node, reachable again, has answered the question
 /// asked anew. That try fails too, and then nothing but a changed input allows another: the leader
-/// stays quiet although commits would succeed again, until the node restarts. With the node's new run
-/// the leader tries again and publishes.
+/// stays quiet although commits would succeed again, until the node restarts. The node's new run
+/// allows the try that publishes.
 async fn publication_rehearsal_plan(
     trace: SemanticTrace,
     faults: mpsc::Sender<FaultRequest>,
@@ -5182,6 +5182,13 @@ async fn publication_rehearsal_plan(
         format!("the first try failed and {held} is asked to rehearse it"),
     );
 
+    // A follower that hears nothing from its leader runs a pre-vote each time its election timeout
+    // passes. After the repair the leader grants the first such pre-vote that reaches it, unless its
+    // own append reached the follower before. The follower would then lead, start the tries afresh
+    // and report them on its own node, so the node that is cut off does not campaign.
+    let observer = pauses.consensus_observer(&leader);
+    let tenure = observer.current_leader_tenure();
+    pauses.withhold_consensus_elections(&node);
     request(&faults, Fault::Partition(held)).await?;
     pauses.release_domain_question_pause(&node, &domain, question);
     expect_no_publication(
@@ -5211,15 +5218,27 @@ async fn publication_rehearsal_plan(
         "a third time on the inputs that failed twice",
     )
     .await?;
+    assert_eq!(
+        observer.current_leader_tenure(),
+        tenure,
+        "one leader made both tries and then stayed quiet"
+    );
     request(&faults, Fault::Crash(held)).await?;
     request(&faults, Fault::Restart(held)).await?;
-    // A try can meet the node while it still joins. That try fails, and a later one publishes.
+    // The node's new run may win the next term as it joins, and a try can meet the node while it
+    // still joins. So this waits for the committed topology, whoever leads and however many tries
+    // that takes.
+    let mut schedules = observer.subscribe_schedule();
     let published = async {
         loop {
             consume_budget().await;
-            if next_publication_news(&session).await? == PublicationNews::Published {
+            let current = observer.current_schedule().await;
+            if let Some(scheduled) = current.domain(&domain)
+                && !scheduled.schedule.partition_topology.sources.is_empty()
+            {
                 return io::Result::Ok(());
             }
+            schedules.changed().await.map_err(io::Error::other)?;
         }
     };
     timeout(READY, published)
