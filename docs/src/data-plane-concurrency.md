@@ -995,7 +995,9 @@ The expiry of an entity hold only releases the quiesce, so an alteration that ou
 loses nothing the quiesce kept. A paused domain's rebuild keeps the domain's routes published from
 the stop of its execution to the installation of the next one, whose publication replaces the
 domain's definitions and keeps each stand-in on a route the domain still publishes; a rebuild that
-ends without installing withdraws them as a stop does.
+ends without installing withdraws them as a stop does. Such a rebuild leaves each ingestor's
+quiesce, with what it kept, to the attempt that follows it. No attempt follows once the schedule
+lacks the domain or the ingestor, so applying that schedule ends the quiesce.
 
 The unit that stops its source waits for the closed tracker to empty before stopping its routes. An
 admitted request holds its token through decoding and the handoff to those routes. A request
