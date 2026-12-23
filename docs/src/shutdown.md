@@ -1508,8 +1508,8 @@ execution no save stopped. An emitter finishes its emitter by the deadline its d
 it, so its own wait ends there, and the node's termination limits that wait too. Once the domain's
 tasks have ended, its stop tells the checkpoint writer of each placement's state to make its last
 write, and waits for those writes and for the last write of each of its deduplicator, window,
-stateful inferencer and WASM processor branches, which a branch ended at once left to its snapshot
-task, before teardown moves to the next domain.
+stateful inferencer, reorderer and WASM processor branches, which a branch ended at once left to its
+snapshot task, before teardown moves to the next domain.
 
 The routes of an ingestor or a reingestor that divide rows into branches have no limit of their
 own either. A domain's stop ends an ingestor's routes when it stops the ingestor, before the domain's
