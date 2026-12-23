@@ -72,21 +72,22 @@ impl IngestorLoopRead {
         }
     }
 
-    /// Begins a read unless the ingestor is suspended, and answers whether it began.
+    /// Begins a read unless the ingestor is suspended, and answers whether it began. The read counts
+    /// before the loop looks at the decision. The other way round, a suspension could be published
+    /// and find no read between the two.
     pub(in crate::runtime) fn begin(&mut self) -> bool {
-        self.begin_unless(IngestorQuiesceControl::should_suspend_intake)
+        self.count();
+        if self.control.should_suspend_intake() {
+            self.end();
+        }
+        self.underway
     }
 
     /// Begins a poll unless the ingestor's decision skips its polls, and answers whether it began.
+    /// It counts before the loop looks at the decision, as a read does.
     pub(in crate::runtime) fn begin_poll(&mut self) -> bool {
-        self.begin_unless(IngestorQuiesceControl::should_skip_poll)
-    }
-
-    /// Counts the read before it asks whether the ingestor's decision refuses it. Asked first, a
-    /// suspension could be published and find no read between the two.
-    fn begin_unless(&mut self, refused: fn(&IngestorQuiesceControl) -> bool) -> bool {
         self.count();
-        if refused(&self.control) {
+        if self.control.should_skip_poll() {
             self.end();
         }
         self.underway
