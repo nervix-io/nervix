@@ -54,6 +54,7 @@ Usage:
   just chaos run stopped-requests --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run iceberg-commit-drop --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run kept-connections --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run kept-records --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run crowded-relays --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run hostname-handover --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run mixed-instability --image IMAGE [--seed N] [--duration 30m] [--policy POLICY]
@@ -286,6 +287,9 @@ kept-connections  WebSocket and HTTP clients that send through every node while 
                  them, judged strictly: every connection open until its client closes it, every
                  upgrade and post accepted, every frame answered as completed, and every record
                  delivered exactly once and in order (one-node, three-node by default)
+kept-records  Alterations of an ingestor that reads an MQTT broker, while one node answers late and a
+              time limit ends each pause before the ingestor's next copy runs, judged strictly:
+              every record the broker took delivered exactly once and in order (three-node)
 crowded-relays  A small server that owns sixteen relays takes a burst for all of them at once from an
                 acknowledged and an unacknowledged Kafka source on two other nodes, judged strictly:
                 every record exactly once and no negative acknowledgement (three-node)
@@ -339,7 +343,7 @@ case "${command_name}" in
             backup)
                 exec "${script_dir}/run-backup.sh" "$@"
                 ;;
-            kept-connections)
+            kept-connections | kept-records)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             stale-follower | former-owner-restart | cluster-restart)

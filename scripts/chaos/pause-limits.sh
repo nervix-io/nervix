@@ -2,12 +2,13 @@
 # Sourced by the scenarios whose alterations outlast the limit of the pause they begin, after
 # recovery-scenario.sh and endpoint-statements.sh. Owns how they get there.
 #
-# An alteration pauses what it replaces, and ENTITY_GATE_DEADLINE limits how long. On three nodes that
-# limit can pass after a node stopped its copy of an ingestor and before it starts the next one, so the
-# pause ends while nothing there could deliver what it kept. The gap between the two is milliseconds
-# long, and the node logs show when it was. So the first alteration runs under the default limit, and
-# each later one under a limit that passes in the middle of the gap the one before it showed. One node
-# starts the next copies within two milliseconds, too soon to aim at.
+# An alteration pauses what it replaces, and ENTITY_GATE_DEADLINE limits how long. An ingestor's next
+# copy starts only once every node has prepared the change. On three nodes the limit can therefore pass
+# after a node stopped its copy and before it starts the next one, so the pause ends while nothing there
+# could deliver what it kept. The gap between the two is as long as the other nodes take, milliseconds
+# unless one is slow, and the node logs show when it was. So the first alteration runs under the default
+# limit, and each later one under a limit that passes in the middle of the gap the one before it showed.
+# One node starts the next copies within two milliseconds, too soon to aim at.
 #
 # A scenario empties CASE_DIR/alterations.ndjson and CASE_DIR/holds.ndjson before it starts.
 
