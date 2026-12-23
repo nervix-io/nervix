@@ -452,12 +452,11 @@ Feature: A server that cannot load the committed graphs
       """
       DROP INGESTOR order_ingestor;
       """
-    Then the background Plexus execution is still running after "5s"
     # node-1 cannot learn who places branches after node-3 before it has ended the ingestor, so the
-    # record may not wait for node-3 any longer.
-    When application progress reports from node "node-3" are released
+    # record may not wait for node-3.
     Then within "60s" the background Plexus execution reaches a successful outcome
-    When within "60s" client "operator" executes these Plexus commands
+    When application progress reports from node "node-3" are released
+    And within "60s" client "operator" executes these Plexus commands
       """
       CREATE HTTP ENDPOINT INGESTOR order_ingestor
         FROM order_intake MODE NO ACK
