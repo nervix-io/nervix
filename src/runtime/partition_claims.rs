@@ -81,11 +81,8 @@ impl UnitPartitionTransition {
         if self.needs_key_lookup() {
             return key.is_some();
         }
-        match self.current.unit_of(key) {
-            Ok(unit) => unit != self.unit,
-            // A key no unit owns is no unit's to claim.
-            Err(_) => false,
-        }
+        // A key no unit owns is no unit's to claim.
+        self.current.places_outside(self.unit, key)
     }
 
     /// The unit the current count places `key` in.
@@ -126,10 +123,7 @@ impl UnitPartitionTransition {
         if self.needs_key_lookup() {
             return key.is_some();
         }
-        match self.previous.unit_of(key) {
-            Ok(unit) => unit != self.unit,
-            Err(_) => false,
-        }
+        self.previous.places_outside(self.unit, key)
     }
 }
 
@@ -214,7 +208,7 @@ pub(super) struct ReadCatalog {
 }
 
 impl ReadCatalog {
-    fn insert(&mut self, fingerprint: BranchKeyFingerprint, key: CatalogedKey) {
+    pub(super) fn insert(&mut self, fingerprint: BranchKeyFingerprint, key: CatalogedKey) {
         self.keys.insert(fingerprint, key);
     }
 
@@ -232,6 +226,11 @@ impl ReadCatalog {
             holders.insert(*fingerprint, cataloged.holder);
         }
         holders
+    }
+
+    /// Whether it names no key.
+    pub(super) fn is_empty(&self) -> bool {
+        self.keys.is_empty()
     }
 
     /// Every key the catalog names, in fingerprint order.
@@ -255,6 +254,12 @@ impl ReadCatalog {
 /// The input one claimant unit parks for the keys it is resolving or claiming, bounded by a count
 /// of parked inputs: once the bound is reached the unit stops taking input, so its relays hold the
 /// rest back, until a resolution releases what it parked.
+///
+/// Input of a key that is still being resolved or claimed fills `capacity`. A claimant can keep the
+/// input of a key parked for a moment after its claim installed the key's state, until it has
+/// recorded that. Such input gives its place back at once, so the unit goes on taking its other
+/// keys' input, and the unit stops only once more than `capacity` of it waits. Both kinds together
+/// never exceed twice `capacity`.
 pub(super) struct PartitionClaimant<I> {
     catalog: ClaimCatalog,
     #[cfg_attr(
@@ -266,6 +271,8 @@ pub(super) struct PartitionClaimant<I> {
     )]
     parked: IndexMap<BranchKey, VecDeque<I>, ahash::RandomState>,
     parked_inputs: usize,
+    /// How many of the parked inputs belong to keys whose claims installed their state here.
+    installed_inputs: usize,
     capacity: usize,
     #[cfg_attr(
         nervix_lint,
@@ -278,12 +285,14 @@ pub(super) struct PartitionClaimant<I> {
 }
 
 impl<I> PartitionClaimant<I> {
-    /// A claimant that parks at most `capacity` inputs, which must be at least one.
+    /// A claimant that parks at most `capacity` inputs, at least one, for the keys it is resolving
+    /// or claiming.
     pub(super) fn new(capacity: usize) -> Self {
         Self {
             catalog: ClaimCatalog::Unread,
             parked: IndexMap::default(),
             parked_inputs: 0,
+            installed_inputs: 0,
             capacity: capacity.max(1),
             claiming: IndexMap::default(),
         }
@@ -310,9 +319,13 @@ impl<I> PartitionClaimant<I> {
         }
     }
 
-    /// Whether the claimant holds as much parked input as its bound allows.
+    /// Whether the claimant holds as much parked input as its bounds allow.
     pub(super) fn is_full(&self) -> bool {
-        self.parked_inputs >= self.capacity
+        let unresolved = self
+            .parked_inputs
+            .checked_sub(self.installed_inputs)
+            .verified("every input counted for an installed key is a parked one");
+        unresolved >= self.capacity || self.installed_inputs > self.capacity
     }
 
     /// How many claims this claimant has in flight.
@@ -418,7 +431,8 @@ impl<I> PartitionClaimant<I> {
     }
 
     /// Begins reading the catalog before any input asks for it, for a claimant that claims every
-    /// key its catalog names, and again after a failed read. Returns whether a read is to start.
+    /// key its catalog names or that may still owe a holder a forget, and again after a failed
+    /// read. Returns whether a read is to start.
     pub(super) fn start_catalog_read(&mut self) -> bool {
         if let ClaimCatalog::Unread = self.catalog {
             self.catalog = ClaimCatalog::Reading;
@@ -453,14 +467,73 @@ impl<I> PartitionClaimant<I> {
         false
     }
 
+    /// Whether the catalog was read, so this claimant knows every key another unit holds for it.
+    pub(super) fn has_read_catalog(&self) -> bool {
+        match &self.catalog {
+            ClaimCatalog::Read(_) => true,
+            ClaimCatalog::Lookup | ClaimCatalog::Unread | ClaimCatalog::Reading => false,
+        }
+    }
+
+    /// The unit the read catalog names as the holder of `key`, unless a claim of the key is in
+    /// flight: that claim settles with its holder itself.
+    pub(super) fn unclaimed_holder(&self, key: &BranchKey) -> Option<Unit> {
+        let ClaimCatalog::Read(holders) = &self.catalog else {
+            return None;
+        };
+        if self.claiming.contains_key(key) {
+            return None;
+        }
+        holders.get(&key.fingerprint()).copied()
+    }
+
+    /// Takes `key` out of the read catalog, once no unit keeps it for this one any more.
+    pub(super) fn drop_holder(&mut self, key: &BranchKey) {
+        if let ClaimCatalog::Read(holders) = &mut self.catalog {
+            holders.remove(&key.fingerprint());
+        }
+    }
+
     /// The claim of `key` settled, with or without state from its holder: the key begins or
     /// resumes here, and the input it parked runs in arrival order.
     pub(super) fn claim_settled(&mut self, key: &BranchKey) -> VecDeque<I> {
         self.claiming.shift_remove(key);
-        if let ClaimCatalog::Read(holders) = &mut self.catalog {
-            holders.remove(&key.fingerprint());
-        }
+        self.drop_holder(key);
         self.release(key)
+    }
+
+    /// The claim of `key` installed the key's state here. The input it parked now waits only until
+    /// the unit has recorded that, and no longer takes the place of input whose key is still being
+    /// resolved or claimed. [`Self::installed_claim_settled`] releases it.
+    pub(super) fn claim_installed(&mut self, key: &BranchKey) {
+        if let Some(inputs) = self.parked.get(key) {
+            self.installed_inputs = self
+                .installed_inputs
+                .checked_add(inputs.len())
+                .assured("every parked input occupies memory, so fewer than usize::MAX are parked");
+        }
+    }
+
+    /// Parks a further input of `key`, whose claim installed its state, behind those that wait.
+    pub(super) fn park_installed(&mut self, key: BranchKey, input: I) {
+        self.park(key, input);
+        self.installed_inputs = self
+            .installed_inputs
+            .checked_add(1)
+            .assured("every parked input occupies memory, so fewer than usize::MAX are parked");
+    }
+
+    /// The claim of `key`, which [`Self::claim_installed`] was told of, settled: the input it
+    /// parked runs in arrival order.
+    pub(super) fn installed_claim_settled(&mut self, key: &BranchKey) -> VecDeque<I> {
+        let inputs = self.claim_settled(key);
+        // Input that parked after the unit lost the key again was not counted as installed.
+        let counted = self.installed_inputs.min(inputs.len());
+        self.installed_inputs = self
+            .installed_inputs
+            .checked_sub(counted)
+            .verified("the line above takes no more than the whole count");
+        inputs
     }
 
     /// The holder that a key in flight is claimed from, while its claim runs.
@@ -468,11 +541,24 @@ impl<I> PartitionClaimant<I> {
         self.claiming.get(key).copied()
     }
 
+    /// Whether a claim is in flight whose key satisfies `matches`.
+    pub(super) fn claims_any(&self, matches: impl Fn(&BranchKey) -> bool) -> bool {
+        self.claiming.keys().any(matches)
+    }
+
+    /// Takes a claim still in flight, for a unit that ends its claims one by one. The input its key
+    /// parked stays until [`Self::claim_settled`] releases it or [`Self::drain_parked`] ends it.
+    pub(super) fn end_claim(&mut self) -> Option<CatalogedKey> {
+        let (key, holder) = self.claiming.pop()?;
+        Some(CatalogedKey { key, holder })
+    }
+
     /// Every input this claimant parked, for a unit that ends its claims before they settle, as a
     /// teardown or a retired transition does, in the order each key's first input arrived.
     pub(super) fn drain_parked(&mut self) -> Vec<(BranchKey, VecDeque<I>)> {
         self.claiming.clear();
         self.parked_inputs = 0;
+        self.installed_inputs = 0;
         self.parked.drain(..).collect()
     }
 
@@ -1125,6 +1211,160 @@ mod tests {
                 (tenant("beta"), VecDeque::from([1, 3])),
                 (tenant("kappa"), VecDeque::from([2]))
             ]
+        );
+        assert!(!claimant.is_full());
+    }
+
+    #[test]
+    fn a_unit_that_ends_its_claims_one_by_one_settles_those_it_chooses_and_keeps_the_others_input()
+    {
+        let mut claimant = PartitionClaimant::new(4);
+        let beta = tenant("beta");
+        let zeta = tenant("zeta");
+        claimant.catalog_read(BTreeMap::from([
+            (beta.fingerprint(), Unit::partition(1)),
+            (zeta.fingerprint(), Unit::partition(1)),
+        ]));
+        claimant.admit(beta.clone(), 1);
+        claimant.admit(zeta.clone(), 2);
+        claimant.admit(beta.clone(), 3);
+        assert!(claimant.claims_any(|key| *key == beta));
+        assert!(!claimant.claims_any(|key| *key == tenant("xi")));
+
+        let mut settled = VecDeque::new();
+        while let Some(CatalogedKey { key, holder }) = claimant.end_claim() {
+            assert_eq!(holder, Unit::partition(1));
+            if key == beta {
+                settled.extend(claimant.claim_settled(&key));
+            }
+        }
+        assert_eq!(settled, VecDeque::from([1, 3]));
+        assert!(!claimant.claims_any(|_| true));
+        assert_eq!(
+            claimant.drain_parked(),
+            vec![(zeta, VecDeque::from([2]))],
+            "the input of a claim that ended unsettled stays parked"
+        );
+    }
+
+    #[test]
+    fn a_read_catalog_names_a_keys_holder_until_the_key_is_claimed_or_its_holder_is_dropped() {
+        let mut claimant = PartitionClaimant::new(4);
+        let beta = tenant("beta");
+        let zeta = tenant("zeta");
+        assert!(!claimant.has_read_catalog());
+        assert_eq!(claimant.unclaimed_holder(&beta), None);
+        claimant.catalog_read(BTreeMap::from([
+            (beta.fingerprint(), Unit::partition(1)),
+            (zeta.fingerprint(), Unit::partition(2)),
+        ]));
+        assert!(claimant.has_read_catalog());
+        assert_eq!(claimant.unclaimed_holder(&beta), Some(Unit::partition(1)));
+        assert_eq!(claimant.unclaimed_holder(&zeta), Some(Unit::partition(2)));
+        assert_eq!(claimant.unclaimed_holder(&tenant("xi")), None);
+
+        claimant.admit(beta.clone(), 1);
+        assert_eq!(
+            claimant.unclaimed_holder(&beta),
+            None,
+            "a claim in flight settles with its holder itself"
+        );
+        claimant.claim_settled(&beta);
+        assert_eq!(claimant.unclaimed_holder(&beta), None);
+
+        claimant.drop_holder(&zeta);
+        assert_eq!(claimant.unclaimed_holder(&zeta), None);
+        // No unit keeps the key any more, so its next input begins it here.
+        assert_eq!(claimant.admit(zeta, 2), ClaimAdmission::Begin(2));
+    }
+
+    #[test]
+    fn an_installed_keys_input_gives_its_place_to_other_keys_and_has_a_bound_of_its_own() {
+        let mut claimant = PartitionClaimant::new(1);
+        let beta = tenant("beta");
+        let zeta = tenant("zeta");
+        claimant.catalog_read(BTreeMap::from([
+            (beta.fingerprint(), Unit::partition(1)),
+            (zeta.fingerprint(), Unit::partition(1)),
+        ]));
+        claimant.admit(beta.clone(), 1);
+        assert!(
+            claimant.is_full(),
+            "a key being claimed fills the only place"
+        );
+        claimant.claim_installed(&beta);
+        assert!(!claimant.is_full(), "an installed key gives its place back");
+
+        claimant.admit(zeta.clone(), 2);
+        assert!(claimant.is_full(), "another key's claim takes the place");
+        assert_eq!(claimant.installed_claim_settled(&beta), VecDeque::from([1]));
+        assert!(
+            claimant.is_full(),
+            "settling an installed key frees no place of a key being claimed"
+        );
+
+        claimant.claim_installed(&zeta);
+        assert!(!claimant.is_full());
+        claimant.park_installed(zeta.clone(), 3);
+        assert!(
+            claimant.is_full(),
+            "more input of installed keys than the capacity stops the unit as well"
+        );
+        assert_eq!(
+            claimant.installed_claim_settled(&zeta),
+            VecDeque::from([2, 3])
+        );
+        assert!(!claimant.is_full());
+    }
+
+    #[test]
+    fn both_kinds_of_parked_input_together_never_exceed_twice_the_capacity() {
+        let mut claimant = PartitionClaimant::new(2);
+        let beta = tenant("beta");
+        let zeta = tenant("zeta");
+        claimant.catalog_read(BTreeMap::from([
+            (beta.fingerprint(), Unit::partition(1)),
+            (zeta.fingerprint(), Unit::partition(1)),
+        ]));
+        claimant.admit(beta.clone(), 1);
+        claimant.claim_installed(&beta);
+        claimant.park_installed(beta.clone(), 2);
+        claimant.admit(zeta.clone(), 3);
+        assert!(!claimant.is_full(), "each kind is still within its bound");
+        claimant.park_installed(beta.clone(), 4);
+        assert!(claimant.is_full(), "four inputs are twice the capacity");
+        claimant.claim_installed(&zeta);
+        assert!(
+            claimant.is_full(),
+            "a further installed claim adds no input and frees no place"
+        );
+        assert_eq!(
+            claimant.installed_claim_settled(&beta),
+            VecDeque::from([1, 2, 4])
+        );
+        assert!(!claimant.is_full());
+        assert_eq!(
+            claimant.drain_parked(),
+            vec![(zeta, VecDeque::from([3]))],
+            "a teardown ends the input of installed keys with the rest"
+        );
+        assert!(!claimant.is_full());
+    }
+
+    #[test]
+    fn input_that_parks_after_the_unit_lost_an_installed_key_again_is_released_with_the_rest() {
+        let mut claimant = PartitionClaimant::new(1);
+        let beta = tenant("beta");
+        claimant.catalog_read(BTreeMap::from([(beta.fingerprint(), Unit::partition(1))]));
+        claimant.admit(beta.clone(), 1);
+        claimant.claim_installed(&beta);
+        // The partition ended the key's branch here before its claim settled, so its next input is
+        // admitted as that of a key the unit does not hold.
+        claimant.admit(beta.clone(), 2);
+        assert!(claimant.is_full());
+        assert_eq!(
+            claimant.installed_claim_settled(&beta),
+            VecDeque::from([1, 2])
         );
         assert!(!claimant.is_full());
     }
