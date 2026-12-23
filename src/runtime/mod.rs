@@ -410,6 +410,7 @@ mod task_status;
 
 mod scheduled_node;
 mod shared_clients;
+mod shared_loads;
 mod signaling_protocols;
 mod state_assignment;
 mod state_checkpoint_transfer;

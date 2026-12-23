@@ -1366,6 +1366,7 @@ pub(in crate::application) fn format_wasm_processor_describe_output(
     processor: &nervix_models::CreateWasmProcessor,
     scheduled_node: Option<&NodeSchedule>,
     summaries: &[(Unit, WasmUnitStateInspection)],
+    guests: &[nervix_models::WasmUnitGuests],
 ) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
     let mut lines = vec![
@@ -1406,6 +1407,11 @@ pub(in crate::application) fn format_wasm_processor_describe_output(
     ));
     lines.extend(format_error_arm_lines("", &processor.error_arms)?);
     lines.extend(format_processor_output_lines(&processor.output_routes)?);
+    // What the live guests of each unit hold on its owner, by unit.
+    let mut held = std::collections::BTreeMap::new();
+    for unit_guests in guests {
+        held.insert(unit_guests.unit, unit_guests);
+    }
     // The summary of each unit's lifetimes and counts; `SHOW WASM PROCESSOR ... STATE` pages the
     // branch entries behind them.
     for (unit, summary) in summaries {
@@ -1413,6 +1419,13 @@ pub(in crate::application) fn format_wasm_processor_describe_output(
             lines.push(format!("state partition: {partition}"));
         }
         lines.extend(nervix_client_wire::wasm_unit_summary_lines(summary));
+        // A unit whose owner reported no guests holds none.
+        let (count, bytes) = match held.get(unit) {
+            Some(unit_guests) => (unit_guests.guests, unit_guests.bytes),
+            None => (0, 0),
+        };
+        lines.push(format!("guests: {count}"));
+        lines.push(format!("guest bytes: {bytes}"));
     }
     append_entity_label_lines(&mut lines, &processor.labels);
     Ok(lines.join("\n"))

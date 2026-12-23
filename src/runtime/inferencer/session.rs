@@ -1,13 +1,14 @@
-//! The one native ONNX session of a branch's inferencer, and the model run every
-//! inferencer makes for each admitted batch.
+//! A branch's inferencer model, run in its node's one session of the model, and the model run
+//! every inferencer makes for each admitted batch.
 //!
 //! Layer: data plane.
-//! Owns: the prepared definition every branch of one inferencer shares; the branch's native
-//! session, loaded once and resolved to its ports; and the model run over an admitted batch, one
-//! message at a time in arrival order, or one call for each group of equally shaped messages when
-//! the tensors declare `BATCH`. An inferencer that declares `STATE SCHEMA` runs one message at a
-//! time and carries its tensors from message to message.
-//! Depends on: typed tensor and state plans, Arrow, the bounded executor and ONNX Runtime.
+//! Owns: the prepared definition every branch of one inferencer shares; the branch's use of its
+//! node's session of the model, bound once and resolved to its ports; and the model run over an
+//! admitted batch, one message at a time in arrival order, or one call for each group of equally
+//! shaped messages when the tensors declare `BATCH`. An inferencer that declares `STATE SCHEMA`
+//! runs one message at a time and carries its tensors from message to message.
+//! Depends on: typed tensor and state plans, Arrow, the bounded executor, the node's loaded
+//! sessions and ONNX Runtime.
 //! Must not know: Models, routes, flush cadence, acknowledgements, snapshots or placement.
 
 #![cfg_attr(
@@ -37,7 +38,7 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass};
 use nervix_models::{
-    InferencerExecutionMode, InferencerTensorDeclaration, InferencerWorkingMemory,
+    HeldMemoryHolder, InferencerExecutionMode, InferencerTensorDeclaration, InferencerWorkingMemory,
 };
 use nervix_primitives::sync::{Arc, StdArc};
 use nervix_roto::UdfExecutor;
@@ -47,15 +48,16 @@ use ort::{
 };
 
 use super::{
-    InferencerError, OnnxSessionOptions, RuntimeTensorSchema,
+    InferencerError, RuntimeTensorSchema,
     columns::{MessageTensor, TensorColumn},
-    onnx_environment,
-    session_memory::SessionMemory,
+    loaded_models::{LoadedModel, LoadedModels, ModelIdentity, SessionKey, SharedModel},
+    session_memory::{PoolReads, SessionPool, ThreadCount},
     stateful::{CarriedState, NativeGeneration, PreparedInitial},
 };
 use crate::{
-    metrics::InferencerStateMetrics,
+    metrics::{InferencerSessionUse, InferencerStateMetrics},
     registry::{InferencerMessageInputPlan, InferencerStatePlan},
+    runtime::shared_loads::Acquired,
     runtime_schema::RuntimeRecordBatch,
 };
 
@@ -204,25 +206,31 @@ enum InputSlot {
     State(usize),
 }
 
-/// The branch's native session, with each model port resolved to the declaration it serves, and the
-/// count of the native memory it holds.
+/// The branch's use of its node's session of its model, with each model port resolved to the
+/// declaration it serves.
 struct BoundSession {
-    session: Session,
-    memory: SessionMemory,
     inputs: Vec<InputSlot>,
     public_outputs: Vec<usize>,
     state_outputs: Vec<usize>,
+    /// What the branch's jobs took since it last read the session's pool, for a session that keeps
+    /// its working memory.
+    pool_reads: Option<PoolReads>,
+    /// The unit's count of the session, which it gives back before the session.
+    _use: InferencerSessionUse,
+    /// The node's session of the model. Declared last: the unit's count of it goes first.
+    model: StdArc<SharedModel>,
 }
 
-/// One branch's model: its native session, loaded on the first admitted batch, and the
-/// tensors it carries when the inferencer declares `STATE SCHEMA`.
+/// One branch's model: its use of the node's session of the model, bound on the first admitted
+/// batch, and the tensors it carries when the inferencer declares `STATE SCHEMA`.
 ///
-/// The branch task owns both. A run moves the session into its admitted job and the job hands it
-/// back with the run's outcome, so the branch holds one session and no lock guards it.
+/// The branch task owns both. A run moves the branch's use into its admitted job and the job hands
+/// it back with the run's outcome, so no lock guards it. ONNX Runtime runs the session for every
+/// branch that runs the model at once, each run with its own inputs, outputs and temporary tensors.
 pub(in crate::runtime) struct InferenceSession {
     bound: Option<BoundSession>,
     carried: Option<CarriedState>,
-    /// The unit's recorder, in whose figures a loaded session counts what it holds.
+    /// The unit's recorder, in whose figures the session the branch runs counts what it holds.
     metrics: InferencerStateMetrics,
 }
 
@@ -325,7 +333,7 @@ impl InferenceSession {
         }
     }
 
-    /// Whether the branch has not loaded its native session yet.
+    /// Whether the branch is not bound to its node's session of the model yet.
     pub(in crate::runtime) fn needs_load(&self) -> bool {
         self.bound.is_none()
     }
@@ -334,37 +342,50 @@ impl InferenceSession {
         self.carried.as_ref()
     }
 
-    /// Load the model at `path` behind the node's data-path semaphore and resolve each of its ports
-    /// to the declaration it serves. A held permit or a full bulk memory class waits, because the
-    /// branch already holds the batch that needs the session.
+    /// Binds the branch to its node's session of the model `identity` names, which keeps the
+    /// working memory the inferencer states, and resolves each of the session's ports to the
+    /// declaration it serves. The first branch on the node to need the session loads the model at
+    /// `path` behind the node's data-path semaphore; a branch that needs it while that load runs
+    /// waits for the load rather than loading a second session, and every later branch runs the
+    /// same session. A held permit or a full bulk memory class waits, because the branch already
+    /// holds the batch that needs the session.
     pub(in crate::runtime) async fn load(
         &mut self,
         executor: &Executor,
+        models: &LoadedModels,
+        identity: &ModelIdentity,
         path: &Path,
         prepared: &Arc<PreparedInference>,
     ) -> error_stack::Result<(), InferencerError> {
-        let path = path.to_path_buf();
-        let definition = prepared.clone();
-        let metrics = self.metrics.clone();
-        // ONNX Runtime allocates a session's memory itself and keeps it for as long as the
-        // inferencer holds the session, which no transient budget can stand for, so the load takes
-        // only the admission token behind the data-path semaphore. The session counts what it holds
-        // once it is loaded.
-        let reservation = executor
-            .reserve_admission(MemoryClass::Bulk)
-            .await
-            .change_context(InferencerError::LoadExecution)?;
-        let bound = executor
-            .run(
-                CpuForm::Behind(CpuSemaphore::DataPath),
-                reservation,
-                move |_charge, cancellation| {
-                    BoundSession::load(&path, &definition, &metrics, cancellation)
-                },
-            )
-            .await
-            .change_context(InferencerError::LoadExecution)??;
-        self.bound = Some(bound);
+        let key = SessionKey::new(identity.clone(), prepared.working_memory);
+        let model = match models.acquire(&key).await {
+            Acquired::Loaded(model) => model,
+            Acquired::Load(loading) => {
+                let path = path.to_path_buf();
+                let working_memory = prepared.working_memory;
+                let sessions = models.sessions().clone();
+                // ONNX Runtime allocates a session's memory itself and keeps it for as long as a
+                // branch runs the session, which no transient budget can stand for, so the load
+                // takes only the admission token behind the data-path semaphore. The session counts
+                // what it holds once it is loaded.
+                let reservation = executor
+                    .reserve_admission(MemoryClass::Bulk)
+                    .await
+                    .change_context(InferencerError::LoadExecution)?;
+                let loaded = executor
+                    .run(
+                        CpuForm::Behind(CpuSemaphore::DataPath),
+                        reservation,
+                        move |_charge, cancellation| {
+                            LoadedModel::load(&path, working_memory, &sessions, cancellation)
+                        },
+                    )
+                    .await
+                    .change_context(InferencerError::LoadExecution)??;
+                models.complete(loading, loaded)
+            }
+        };
+        self.bound = Some(BoundSession::bind(model, prepared, &self.metrics)?);
         Ok(())
     }
 
@@ -417,8 +438,17 @@ impl InferenceSession {
                         let held = executor
                             .held_memory()
                             .line(nervix_models::HeldMemoryHolder::State);
-                        successor =
-                            Some(Arc::new(next.account(&held, state.plan.bytes_per_branch)));
+                        let bytes = state.plan.bytes_per_branch;
+                        // The job handed the branch's use back with its outcome.
+                        let pool = match &self.bound {
+                            Some(bound) => bound.pool(),
+                            None => None,
+                        };
+                        let next = match pool {
+                            Some(pool) => next.account_in_pool(&held, bytes, pool),
+                            None => next.account(&held, bytes),
+                        };
+                        successor = Some(Arc::new(next));
                     }
                     if let Some(batch) = outcome.outputs {
                         outputs.push(batch);
@@ -556,10 +586,11 @@ impl InferenceSession {
         chunks
     }
 
-    /// One admitted job over `chunk`, starting from the carried state `carried`. The session moves
-    /// into the job and returns with its outcome; a job withdrawn before it runs hands the session
-    /// straight back, so the branch keeps it however long the job waits for a data-path permit. A
-    /// job that panicked loses the session, and the next batch loads it again.
+    /// One admitted job over `chunk`, starting from the carried state `carried`. The branch's use of
+    /// its session moves into the job and returns with its outcome; a job withdrawn before it runs
+    /// hands it straight back, so the branch keeps it however long the job waits for a data-path
+    /// permit. A job that panicked loses the branch's use, and the next batch binds the session
+    /// again.
     async fn run_chunk(
         &mut self,
         executor: &Executor,
@@ -569,10 +600,14 @@ impl InferenceSession {
         carried: Option<Arc<NativeGeneration>>,
         limit: u64,
     ) -> error_stack::Result<ChunkOutcome, InferencerError> {
+        // The run's working memory counts in the node's held memory and in its unit's figures for
+        // as long as the job that runs it lives.
         let charge = executor
             .reserve(MemoryClass::Relay, chunk.charge.max(1))
             .await
-            .change_context(InferencerError::RunExecution)?;
+            .change_context(InferencerError::RunExecution)?
+            .held_as(&executor.held_memory().line(HeldMemoryHolder::Runs));
+        let running = self.metrics.track_run(charge.bytes());
         let bound = self
             .bound
             .take()
@@ -587,7 +622,8 @@ impl InferenceSession {
                 bound,
                 &mut self.bound,
                 move |mut bound, _charge, cancellation| {
-                    let taken = bound.memory.begin_job();
+                    let _running = running;
+                    let taken = bound.begin_job();
                     let outcome = match definition.mode {
                         InferencerExecutionMode::PerMessage => bound.run_messages(
                             &definition,
@@ -601,7 +637,7 @@ impl InferenceSession {
                             bound.run_groups(&definition, &mapped, &rows, cancellation)
                         }
                     };
-                    bound.memory.end_job(&bound.session, taken);
+                    bound.end_job(taken);
                     (bound, outcome)
                 },
             )
@@ -630,29 +666,14 @@ impl InferenceSession {
 }
 
 impl BoundSession {
-    /// Load the model and resolve every one of its ports, which validation has already matched to
-    /// the declaration. The session carries the options [`OnnxSessionOptions`] sets on every
-    /// session, keeping the working memory the inferencer states, and counts what it holds in the
-    /// figures of `metrics`.
-    fn load(
-        path: &Path,
+    /// Binds the branch to `model`, the node's session of its model, resolving every port of the
+    /// session, which validation has already matched to the declaration.
+    fn bind(
+        model: StdArc<SharedModel>,
         definition: &PreparedInference,
         metrics: &InferencerStateMetrics,
-        cancellation: &Cancellation,
     ) -> error_stack::Result<Self, InferencerError> {
-        cancellation
-            .check()
-            .change_context(InferencerError::Cancelled)?;
-        let environment = onnx_environment().change_context(InferencerError::InitializeSession)?;
-        let (session, memory) =
-            SessionMemory::count_load(definition.working_memory, metrics, || {
-                OnnxSessionOptions::inference(environment, definition.working_memory)
-                    .change_context(InferencerError::InitializeSession)?
-                    .commit_from_file(path)
-                    .change_context_lazy(|| InferencerError::LoadModel {
-                        path: path.to_path_buf(),
-                    })
-            })?;
+        let session = model.value().session();
         let mut message_ports = HashMap::with_capacity(definition.inputs.len());
         for (index, mapping) in definition.inputs.iter().enumerate() {
             message_ports.insert(mapping.tensor.as_str(), index);
@@ -665,7 +686,7 @@ impl BoundSession {
         }
         let mut inputs = Vec::with_capacity(session.inputs().len());
         for port in session.inputs() {
-            let name = port.name();
+            let name: &str = port.name();
             let slot = match (message_ports.get(name), state_ports.get(name)) {
                 (Some(index), _) => InputSlot::Message(*index),
                 (None, Some(index)) => InputSlot::State(*index),
@@ -679,7 +700,8 @@ impl BoundSession {
         }
         let mut output_ports = HashMap::with_capacity(session.outputs().len());
         for (index, port) in session.outputs().iter().enumerate() {
-            output_ports.insert(port.name(), index);
+            let name: &str = port.name();
+            output_ports.insert(name, index);
         }
         let output_index = |name: &str| {
             output_ports.get(name).copied().ok_or_else(|| {
@@ -698,13 +720,44 @@ impl BoundSession {
                 state_outputs.push(output_index(&binding.output)?);
             }
         }
+        let memory = model.value().memory();
+        let pool_reads = memory.pool().map(|_| PoolReads::default());
+        let session_use = metrics.use_session(memory.count());
         Ok(Self {
-            session,
-            memory,
             inputs,
             public_outputs,
             state_outputs,
+            pool_reads,
+            _use: session_use,
+            model,
         })
+    }
+
+    fn session(&self) -> &Session {
+        self.model.value().session()
+    }
+
+    /// The pool of the session, for a session that keeps its working memory.
+    fn pool(&self) -> Option<StdArc<SessionPool>> {
+        self.model.value().memory().pool().cloned()
+    }
+
+    /// Begins one admitted job on the calling thread, measuring what it takes when the session has
+    /// a pool to count.
+    fn begin_job(&self) -> Option<ThreadCount> {
+        self.pool_reads.as_ref().map(|_| PoolReads::begin_job())
+    }
+
+    /// Ends the job `taken` began, on the same thread, once its runs are over and it has dropped the
+    /// tensors they answered with.
+    fn end_job(&mut self, taken: Option<ThreadCount>) {
+        let (Some(reads), Some(taken)) = (&mut self.pool_reads, taken) else {
+            return;
+        };
+        let loaded = self.model.value();
+        if let Some(pool) = loaded.memory().pool() {
+            reads.end_job(pool, loaded.session(), taken);
+        }
     }
 }
 
@@ -719,7 +772,7 @@ impl BoundSession {
     /// or whose outputs its declaration does not describe, fails alone and leaves the carried state
     /// as it was; all state successors advance together once a message is accepted.
     fn run_messages(
-        &mut self,
+        &self,
         definition: &PreparedInference,
         carried: Option<&NativeGeneration>,
         mapped: &RuntimeRecordBatch,
@@ -760,7 +813,7 @@ impl BoundSession {
     /// One message's model call. Nothing is added to `columns` and no successor is returned unless
     /// every public output and every state successor is valid.
     fn run_message(
-        &mut self,
+        &self,
         definition: &PreparedInference,
         state: Option<&NativeGeneration>,
         mapped: &RuntimeRecordBatch,
@@ -801,7 +854,7 @@ impl BoundSession {
             };
             inputs.push(value);
         }
-        let answer = match self.session.run(inputs.as_slice()) {
+        let answer = match self.session().run(inputs.as_slice()) {
             Ok(answer) => answer,
             // The native refusal text can quote tensor values, so only its status is kept.
             Err(refusal) => {
@@ -916,7 +969,7 @@ impl BoundSession {
     /// share one concrete shape, in the order the groups first appear. Each message keeps its
     /// arrival position in the outputs. A call the model refuses fails its messages together.
     fn run_groups(
-        &mut self,
+        &self,
         definition: &PreparedInference,
         mapped: &RuntimeRecordBatch,
         rows: &[usize],
@@ -1025,7 +1078,7 @@ impl BoundSession {
     /// One batched model call over `group`, its message tensors joined along each port's `BATCH`
     /// axis. Only the native status of a refusal is kept.
     fn run_group(
-        &mut self,
+        &self,
         definition: &PreparedInference,
         group: &ShapeGroup,
     ) -> error_stack::Result<GroupAnswer, InferencerError> {
@@ -1057,7 +1110,7 @@ impl BoundSession {
             };
             inputs.push(SessionInputValue::from(&joined[index]));
         }
-        let answer = match self.session.run(inputs.as_slice()) {
+        let answer = match self.session().run(inputs.as_slice()) {
             Ok(answer) => answer,
             // The native refusal text can quote tensor values, so only its status is kept.
             Err(refusal) => {

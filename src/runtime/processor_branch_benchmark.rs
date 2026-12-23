@@ -352,11 +352,13 @@ impl ProcessorBranchFixture {
         );
         if matches!(kind, ModelKind::Deduplicator | ModelKind::Correlator) {
             // Schedule application publishes the identity a stateful branch's replicated state is
-            // keyed by before any branch binds it; a fixture branch needs the same.
+            // keyed by, with the checkpoint lineage of the owner run the schedule committed, before
+            // any branch binds it; a fixture branch needs the same. Outside unit tests a branch
+            // opens no state whose lineage names no committed run, so the fixture names the first.
             runtime.publish_state_assignment(
                 DomainNodeRef::node_in(domain.clone(), kind, processor.clone()),
                 ScheduledStateAssignment {
-                    checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
+                    checkpoint_lineage: nervix_models::CheckpointLineage::new(1),
                     identity: ScheduledStateIdentity {
                         schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
                         inferencer_model: None,
