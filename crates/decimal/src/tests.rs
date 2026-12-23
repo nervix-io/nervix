@@ -338,3 +338,34 @@ fn unscaled_bytes_take_the_width_of_their_digits() {
         Err(BytesRefusal::TooManyDigits { precision: 10 })
     );
 }
+
+#[test]
+fn a_coefficient_reads_exactly_even_with_a_scale_outside_i64() {
+    use bigdecimal::num_bigint::BigInt;
+
+    let target = digits(5, 2);
+    for (coefficient, scale, expected) in [
+        (-12_300, 4, Ok(value(-123, 5, 2))),
+        (12, 1, Ok(value(120, 5, 2))),
+        (12_301, 4, Err(RescaleRefusal::LostDigit { scale: 2 })),
+        (
+            100_000,
+            2,
+            Err(RescaleRefusal::TooManyDigits { precision: 5 }),
+        ),
+        (1, i128::MAX, Err(RescaleRefusal::LostDigit { scale: 2 })),
+        (
+            1,
+            i128::MIN,
+            Err(RescaleRefusal::TooManyDigits { precision: 5 }),
+        ),
+        (0, i128::MAX, Ok(DecimalValue::zero(target))),
+        (0, i128::MIN, Ok(DecimalValue::zero(target))),
+    ] {
+        assert_eq!(
+            DecimalValue::from_coefficient(BigInt::from(coefficient), scale, target),
+            expected,
+            "coefficient {coefficient}, scale {scale}"
+        );
+    }
+}
