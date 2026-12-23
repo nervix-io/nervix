@@ -38,6 +38,14 @@ mod shuttle_tests;
 /// Where a node keeps the lifecycle of a unit across a restart, as far as a save depends on it.
 ///
 /// It is the node's state store. A model check of a save brings one of its own.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "a unit's run stores each changed list of its branches, from its loop or beside \
+                  it"
+    )
+)]
 pub(in crate::runtime) trait LifecycleStore {
     /// The revision of the lifecycle it keeps for `placement`, if there is one.
     fn kept_revision(
