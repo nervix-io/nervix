@@ -1687,6 +1687,7 @@ impl Runtime {
                 _ => receive().await,
             }
             .change_context_lazy(|| PartitionClaimError::Fetch {
+                unit: subject.holder,
                 branch: BranchScope::from(&branch),
             })?;
             self.install_claimed_checkpoint(&target, received)

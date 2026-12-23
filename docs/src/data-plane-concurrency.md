@@ -3126,13 +3126,14 @@ A topology that changed under the step, or a unit the installed revision gives n
 the next installed revision. A state identity not published yet waits for the next published state
 assignment. A request that fails on the way is sent again by the transport once a connection to the
 owner can carry it ([Sending A Request Again](interconnect.md#sending-a-request-again)), as is the
-fetch of a released checkpoint; one whose owner's run ended is taken again at once for the owner's
-next run, and one whose owner left waits for the revision that names the unit's next owner. Each
-attempt of a request has no deadline of its own: it waits as long as the holder and the connection
-to it live. A holder that refused the step as not ready or unknown, or holders that hold
-indistinguishable copies of the key, are waited for until what they publish about the transition
-changes: on this node's own holdings registry when this node owns the holder, and through the node's
-held question to the holder's owner otherwise ([Awaited Partition
+fetch of a released checkpoint. One whose owner's run ended is taken again at once for the owner's
+next run. One whose owner left waits for the owner's return, since membership can drop an owner for
+a moment without any change of the schedule, or for the revision that names the unit's next owner,
+whichever comes first. Each attempt of a request has no deadline of its own: it waits as long as the
+holder and the connection to it live. A holder that refused the step as not ready or unknown, or
+holders that hold indistinguishable copies of the key, are waited for until what they publish about
+the transition changes: on this node's own holdings registry when this node owns the holder, and
+through the node's held question to the holder's owner otherwise ([Awaited Partition
 Holdings](interconnect.md#awaited-partition-holdings)). Every other failure fails the same way
 however often it is taken: a request this node cannot send because it has no interconnect, which a
 node attaches as it joins, before any graph runs, a refusal the holder failed, an answer of another
