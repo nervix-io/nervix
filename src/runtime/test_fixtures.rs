@@ -612,12 +612,38 @@ impl FollowedRun {
         }
     }
 
+    /// Starts the run `run` of `node` behind this one: this run's node reaches it, and the node that
+    /// follows this run does not.
+    pub(super) async fn start_beyond(
+        &self,
+        authority: &crate::application::test_fixtures::TestCertificateAuthority,
+        node: &str,
+        run: ClusterNodeIncarnation,
+    ) -> Self {
+        let transport = self.transport.clone();
+        let local = transport.node_id().clone();
+        attach_loopback_cluster_over(&self.runtime, &local, transport).await;
+        Self::start(authority, &self.transport, node, run).await
+    }
+
     /// Ends this run as a crash does: nothing it holds is answered.
     pub(super) async fn crash(&self) {
         let at_once = nervix_interconnect::ExchangeDeadline::OperationCeiling(
             nervix_primitives::time::Instant::now(),
         );
         self.transport.shutdown(Some(at_once)).await;
+    }
+
+    /// Waits until this run has a question to answer.
+    pub(super) async fn until_followed(&self) {
+        let mut questions = self.questions.clone();
+        timeout(
+            Duration::from_secs(30),
+            questions.wait_for(|seen| seen.open > 0),
+        )
+        .await
+        .expect("another node follows this run")
+        .expect("the run keeps its handler");
     }
 
     /// Waits until this run was asked `asked` times and has yet to answer `open` of the questions.
