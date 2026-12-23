@@ -5258,13 +5258,9 @@ async fn when_nervix_server_process_is_started_with_written_option(
     start_server_process_without_waiting(world, ServerProcessLaunch::Direct, &[option]).await;
 }
 
-/// Starts the server process with every option of the table, each written exactly as its row gives
-/// it. The first row names the columns.
-#[given("a nervix-server process is started with these command-line options")]
-async fn given_nervix_server_process_is_started_with_these_options(
-    world: &mut ScenarioWorld,
-    #[step] step: &Step,
-) {
+/// The options a step's table lists, each written exactly as its row gives it. The first row names
+/// the columns.
+fn written_server_options(step: &Step) -> Vec<ServerProcessOption> {
     let table = step
         .table
         .as_ref()
@@ -5279,7 +5275,16 @@ async fn given_nervix_server_process_is_started_with_these_options(
             value: value.clone(),
         });
     }
-    start_ready_server_process(world, &options).await;
+    options
+}
+
+/// Starts the server process with every option of the step's table.
+#[given("a nervix-server process is started with these command-line options")]
+async fn given_nervix_server_process_is_started_with_these_options(
+    world: &mut ScenarioWorld,
+    #[step] step: &Step,
+) {
+    start_ready_server_process(world, &written_server_options(step)).await;
 }
 
 /// Starts a real server with an environment value, an option, or both. The table order is the
