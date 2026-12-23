@@ -11,6 +11,8 @@ source "${script_dir}/tool-images.sh"
 source "${script_dir}/docker-event-recording.sh"
 # shellcheck source=require-jq.sh
 source "${script_dir}/require-jq.sh"
+# shellcheck source=utc-time.sh
+source "${script_dir}/utc-time.sh"
 # shellcheck source=image-identity.sh
 source "${script_dir}/image-identity.sh"
 # shellcheck source=binding-image.sh
