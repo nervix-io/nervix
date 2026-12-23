@@ -706,7 +706,8 @@ impl Client {
     /// [`CancellationStage::BeforeAdmission`](nervix_client_wire::CancellationStage), and had no
     /// effect. One it had admitted keeps running, so the call fails with
     /// [`ClientError::UncertainCommand`] above the cancellation; a command that finished first
-    /// returns its outcome. Every other wait of the call stops at once: a call cancelled between
+    /// returns its outcome, and so does a `DELETE ... STATE` that had begun, which the cancellation
+    /// ends. Every other wait of the call stops at once: a call cancelled between
     /// attempts, or while it opens a session or follows a redirect, sends nothing more and fails
     /// with [`ClientError::CallCancelled`], beneath `UncertainCommand` for a command it may already
     /// have sent. A statement the client serves itself or streams on a call of its own stops where

@@ -55,6 +55,14 @@ use crate::{
     },
 };
 
+/// The start number `sequence` of a unit's part in a partition transition, under one owner run.
+pub(super) fn holder_start(sequence: u64) -> nervix_models::HolderStart {
+    nervix_models::HolderStart {
+        lineage: nervix_models::CheckpointLineage::new(1),
+        sequence,
+    }
+}
+
 /// A processor unit's scheduled handle around `commands` and `task` whose reads nothing takes, for
 /// a test of the unit's lifecycle commands alone.
 pub(super) fn scheduled_unit_without_reads(
@@ -67,6 +75,7 @@ pub(super) fn scheduled_unit_without_reads(
     ScheduledNodeTask {
         commands,
         reads,
+        change_turn: crate::runtime::state_change::ChangeTurn::default(),
         held_rows,
         task,
     }
@@ -638,6 +647,48 @@ pub(super) fn install_unpaced_test_domain(runtime: &super::Runtime, domain: &Dom
         domain.clone(),
         StdArc::new(ArcSwap::from_pointee(DomainRoutingSnapshot::default())),
     );
+}
+
+/// Applies the committed `revision`, in which `domain` has `status`, as the node does when a change,
+/// a backup or an operator brings the domain to rest or has it go on.
+pub(super) fn apply_test_domain_status(
+    runtime: &super::Runtime,
+    domain: &DomainName,
+    status: DomainStatus,
+    revision: u64,
+) {
+    let state = DomainState {
+        status,
+        ..unpaced_domain_state(domain.as_str())
+    };
+    runtime.sync_domains(&BTreeMap::from([(domain.clone(), state)]));
+    runtime.record_applied_runtime_revision(revision, []);
+}
+
+/// The freeze the holder of a planned move puts on a unit that holds no work, while it captures the
+/// unit's state for the next owner.
+pub(super) struct TestUnitFreeze {
+    state: Arc<OwnershipHandoffFreezeState>,
+    holder: nervix_models::CoordinationIdentity,
+}
+
+impl TestUnitFreeze {
+    pub(super) fn of(runtime: &super::Runtime, unit: DomainNodeUnitRef) -> Self {
+        let state = runtime
+            .inner
+            .frozen_ownership_handoff_entities
+            .entry(unit)
+            .or_default()
+            .clone();
+        let holder = nervix_models::CoordinationIdentity::new(named("coordinator"), 1, 1);
+        state.insert(holder.clone());
+        Self { state, holder }
+    }
+
+    /// Lifts the freeze, as the end of the move does whether it completed or was called off.
+    pub(super) fn lift(self) {
+        self.state.remove(&self.holder);
+    }
 }
 
 /// End `domain` as the stop that ended as `ending` does, while this node still owes the report of

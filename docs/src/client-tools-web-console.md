@@ -788,6 +788,12 @@ statement's options, because the browser cannot read the path the statement name
 `RESTORE`, and `DESCRIBE BACKUP` must each be sent on their own, and `DESCRIBE BACKUP`, which reads
 an archive file on the client's machine, runs only in `nervix-cli`.
 
+A typed `DELETE ... STATE` shows what it deleted in each partition once it is done. It waits while the
+domain is stopped or the node of a partition is gone, and the console's next command waits behind it.
+No control ends a waiting one: it ends with the `CANCEL AFTER <duration>` it was written with, or with
+the console's session when the page is closed or reloaded. So write a `CANCEL AFTER` where it may
+wait ([Changing State](./state-inspection.md#changing-state)).
+
 The REPL renders attachment outcomes, domain-clock state and tick frames, and attachment ends.
 Tick entries include the id, boundary, authority UTC observation, and serving node's logical
 reading. Every tick adds a line, so a fast clock can push earlier output out of the REPL's latest

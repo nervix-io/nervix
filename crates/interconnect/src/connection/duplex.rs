@@ -368,11 +368,7 @@ impl FrameWriter {
             let assigned = loop {
                 let assigned = poll_fn(|context| self.stream.poll_capacity(context))
                     .await
-                    .ok_or_else(|| {
-                        Report::new(TransportError::Decode(
-                            "HTTP/2 stream closed while assigning send capacity".to_string(),
-                        ))
-                    })?
+                    .ok_or_else(|| Report::new(TransportError::SendStreamClosed))?
                     .map_err(TransportError::from)?;
                 if assigned > 0 {
                     break assigned;
@@ -381,9 +377,7 @@ impl FrameWriter {
             };
             let ready = assigned.min(body.len());
             let data = body.split_to(ready);
-            self.stream
-                .send_data(data, end_stream && body.is_empty())
-                .map_err(TransportError::from)?;
+            self.send_granted(data, end_stream && body.is_empty())?;
             // Capacity is assigned only once the peer's flow-control window has room for these
             // bytes, so this records the peer accepting them rather than this side wanting to send.
             self.send_progress.record_accepted();
@@ -392,6 +386,19 @@ impl FrameWriter {
             self.stream.reserve_capacity(0);
         }
         Ok(())
+    }
+
+    /// Hand the stream `data`, which fits the capacity it was assigned. Only a stream that closed
+    /// after that assignment refuses it.
+    fn send_granted(
+        &mut self,
+        data: Bytes,
+        end_stream: bool,
+    ) -> Result<(), Report<TransportError>> {
+        self.stream.send_data(data, end_stream).map_err(|error| {
+            Report::new(TransportError::from(error))
+                .change_context(TransportError::SendStreamClosed)
+        })
     }
 
     /// Half-close this direction. The peer sees the frame sequence end here.
@@ -754,7 +761,16 @@ impl ClientConnection {
                     .map_err(TransportError::from)?
             };
             let mut writer = FrameWriter::new(stream);
-            writer.send_frame(opening, end_with_opening).await?;
+            // A stream that closed before it took the whole opening answers with what closed it:
+            // the lost connection, or the refusal of a peer that did not read the rest.
+            let sent = match writer.send_frame(opening, end_with_opening).await {
+                Err(error)
+                    if !matches!(error.current_context(), TransportError::SendStreamClosed) =>
+                {
+                    return Err(error);
+                }
+                sent => sent,
+            };
             let response = response.await.map_err(TransportError::from)?;
             let status = response.status();
             if !status.is_success() {
@@ -774,6 +790,7 @@ impl ClientConnection {
                     message: String::from_utf8_lossy(message.as_ref()).into_owned(),
                 }));
             }
+            sent?;
             Ok(OpenedDuplexStream {
                 writer,
                 body: response.into_body(),

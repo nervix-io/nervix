@@ -8,6 +8,8 @@ correlator waits to match, the named state an inferencer carries and the checkpo
 State inspection lets an operator and a program read that state while the graph runs. One family
 of Plexus statements, `SHOW <kind> <name> [MATERIALIZED] STATE`, reads it. A complete read has a
 typed `StateInspection` value. WASM state reaches the reader as records while the command runs.
+A second family, `DELETE <kind> <name> [MATERIALIZED] STATE`, removes rows that a read lists, while
+the graph keeps running. [Changing State](#changing-state) describes it.
 
 The central rule is that a read is answered by the owner of the state, from what the owner has
 already published or holds at a batch boundary, within bounds the owner enforces before anything
@@ -39,8 +41,11 @@ guest-state facts.
 | Engines and infrastructure | The continuation codec | The canonical encoding of a read's cursor, per inspected kind, and the sealing that binds it to its read: the key each node derives from the cluster's continuation secret, the sealed token's layout, and opening a token only for the read it was sealed for. |
 | Engines and infrastructure | Consensus | The cluster's continuation secret: 256 random bits replicated to every node, installed when the cluster is first formed and replaced by `ROTATE CONTINUATION SECRET`. |
 | Engines and infrastructure | The WASM host and the guest protocol | Rendering a guest's description of its committed checkpoint on a scratch instance, and the `StateDescription` payload the guest returns. |
-| Data plane | The owners of the state | Answering a bounded read: the materialized relay state, the deduplicator, window and inferencer generations a branch publishes, the reorderer and correlator branch tasks, and the WASM processor's committed guest-state facts. |
+| Vocabulary | The state declaration | For every kind of graph node, each state it keeps, whether the node's work built it or its rows are messages that wait to be sent, the tables it is read as, and the changes each table accepts. |
+| Decisions | The target and the turns of a change | Which units a statement concerns, whether a later schedule still holds the target it was planned for, and the order in which units take their turns while branches move between partitions. |
+| Data plane | The owners of the state | Answering a bounded read: the materialized relay state, the deduplicator, window and inferencer generations a branch publishes, the reorderer and correlator branch tasks, and the WASM processor's committed guest-state facts. Changing the rows of one page of a unit's branches, each branch by the task that keeps its rows. |
 | Control plane | The inspection coordinator | Planning a read against one committed schedule, routing each execution unit to its owner, the census during a partition transition, fencing continuations, assembling the page and the `DESCRIBE` counts of stateful processors. The licensing policy answers `DESCRIBE LICENSE` the same way. |
+| Control plane | The change coordinator | One statement that changes a table: checking it before any effect, following each unit to the node that runs it, ending it early, and the report of what each partition did. |
 | Edges | The session service and the clients | Encoding the whole reply under the session's limits, the Rust client and the host bindings that keep the typed envelope, the CLI's standalone JSON mode, and the web console, which shows the text projection. |
 
 ## The Statement Family
@@ -131,6 +136,11 @@ Before reading, the planner inspects the condition for direct-lookup pruning:
   predicate behind `CpuSemaphore::DataPath`, and `LIMIT` counts matching rows so nothing past the
   limit is built or transmitted. Stored-copy reads filter identically. Unfiltered reads perform no
   VM work.
+
+A row matches when the condition is true for it. A row for which the condition is null does not
+match, and neither does one on which the condition fails, as `100 / state.reading > 10` does on a
+reading of zero. A read leaves such rows out. A change treats the failure differently, because it
+cannot tell whether the row was meant: [What A Condition Selects](#what-a-condition-selects).
 
 `SHOW WASM PROCESSOR ... STATE` and `RESET WASM PROCESSOR ... STATE` continue to use `FOR ALL
 BRANCHES`, `FOR UNPARAMETRIZED`, and `FOR BRANCH KEY { <field> = <literal>, ... }`.
@@ -524,6 +534,240 @@ live guest. [Data-Plane
 Concurrency](./data-plane-concurrency.md#processor-state-inspection-requests) owns these protocols
 and their evidence.
 
+## Changing State
+
+A wrong row in a running graph can be removed in seconds, without stopping the graph or rebuilding a
+graph node. `DELETE ... STATE` names a table and a condition the way a read does, and removes the rows
+a `SHOW` with the same condition lists:
+
+```text
+SHOW DEDUPLICATOR dedup_events STATE keys WHERE state.txn_id = 21234;
+DELETE DEDUPLICATOR dedup_events STATE keys WHERE state.txn_id = 21234;
+```
+
+The deduplicator forgets order 21234 in every branch that remembers it, so the next copy of the
+order passes as a first one. It keeps everything else it remembers. No message is refused, dropped
+or returned while the statement runs, and the reply says how many rows each partition removed.
+
+### Tables That Accept A Change
+
+```text
+DELETE RELAY <relay> MATERIALIZED STATE <table> [ WHERE <condition> ] [ CANCEL AFTER <duration> ]
+DELETE DEDUPLICATOR <deduplicator> STATE <table> [ WHERE <condition> ] [ CANCEL AFTER <duration> ]
+```
+
+Without `WHERE` the statement removes every row of the table in every branch.
+
+| Table | Accepts | What follows |
+| --- | --- | --- |
+| `keys` of a deduplicator | `DELETE` | The branch forgets the key, and the next row with it passes as a first row. |
+| `record` of a materialized relay | `DELETE` | The branch has no record. From its next batch on, each consumer follows the `REQUIRED WAIT`, `REQUIRED SKIP` or `DEFAULT` it declares, and the next record that arrives becomes the branch's record. |
+| `pending` of a reorderer, `left` and `right` of a correlator | Nothing | The rows are messages that wait to be sent. Removing one would lose it. |
+| `rows`, `accumulators` and `header` of a window processor, `state` and `header` of an inferencer | Nothing | The node computes its next results from them, and no statement changes them. |
+
+A statement on a table that accepts no change is refused before anything happens, and the refusal
+names the tables that do accept it. The grammar therefore reads the head of every kind that has
+tables.
+
+Whether the node's work built a state or its rows are messages that wait to be sent, and which
+changes each of its tables accepts, are facts of the one declaration of state per kind of graph node.
+The check, the refusal and the completion of a statement read that declaration. A new kind or a new
+table does not compile until it declares both.
+
+### What A Condition Selects
+
+The condition is the one a read takes, with the same scopes, the same checks and the same [direct
+lookups](#filtering-with-where-and-direct-lookups): one that fixes every branch-key field reaches
+that one branch without walking the others. It is evaluated on the owner over Arrow batches.
+
+- A row for which the condition is null is not selected.
+- A condition can fail on a row, as `100 / state.reading > 10` does where the reading is zero. A read
+  leaves such a row out. A change cannot tell whether the row was meant, so it changes nothing in
+  that row's branch and reports the branch as failed. The other branches are changed. `CASE` guards
+  such an operation. `AND` does not, because both of its sides are computed.
+- An expired deduplicator key is no row of the table. The branch drops it on the way and does not
+  count it.
+- A condition may test a sensitive field. The reply, the log and the metrics carry counts and branch
+  fingerprints, never a value of a row or a literal of the condition.
+
+### How A Change Runs
+
+A change belongs to no transaction. It is refused inside `BEGIN ... COMMIT`, takes no graph lock and
+is not atomic: each branch is changed by itself, and a reader can see one branch changed and another
+not yet.
+
+1. **Check.** Any node serves the statement. Once the node has caught up with the cluster since its
+   own start, it checks the statement against the newest committed schedule: the domain, the entity
+   and its kind, the table and the change it accepts, and the condition. A refused statement changed
+   nothing.
+2. **Plan.** The statement is about the graph node as that schedule defines it: its definition
+   without its labels, its schema and parametrizer, and the parametrizer's partition epoch. The
+   condition selects the execution units, as it does for a read.
+3. **Ask the owners.** Every selected unit's owner gets the change at the same time and runs it
+   beside its data work. [Cluster Interconnect](./interconnect.md#state-change-runs) owns the messages.
+4. **Walk the branches.** The owner takes the branches from the partition's branch table in the order
+   of their fingerprints, up to 1,024 at a time, and finds each one's running part. A node keeps no
+   other list of them, and the statement builds none of the keys it deletes. A node that just came
+   back may not have the table yet, and asks the node that decides about the partition for it.
+5. **Judge the rows.** Each branch publishes the keys it remembers at that moment. The owner evaluates
+   the condition over them away from the branch, which goes on with its messages meanwhile. A
+   relay's records are published already.
+6. **Change.** The branch's own task removes the selected keys between two batches and publishes what
+   is left. Only this step and the publication before it hold up the branch's input. A relay's
+   state task removes the records between two batches of its unit. A record that a newer one
+   replaced in the meantime counts as removed, and the newer one stays.
+7. **Report.** The reply is sent once every changed state is published, so the next `SHOW` sees it.
+
+A unit works on one page of one statement at a time, and further statements take their turns in the
+order they came. A unit that no statement runs against does nothing for this on its message path.
+[Data-Plane Concurrency](./data-plane-concurrency.md#state-changes) owns the protocol between the
+page, the unit's task and its branches.
+
+### Moves, Stops And Alterations
+
+The statement follows each unit through the committed schedule, and nothing but its cancellation
+ends a wait.
+
+- **A unit moves to another node.** The old owner says how far it came, and the new owner goes on
+  behind that branch. Each branch is changed once.
+- **A node is turned off** while units it changes stay on it, because no other node can take them.
+  Before it goes, it says how far each unit came, and the change goes on behind that branch once the
+  unit runs again, on that node or another one. Each branch is changed once here too.
+- **The domain pauses or stops**, for a graph change, a backup or a `STOP`. The statement begins no
+  further step until the domain runs again, and then goes on behind the last branch it did.
+- **The domain hands a hostname to another domain.** A node has taken such a commit in full only once
+  the hostname's next owner answers there ([Hostnames That Pass Between
+  Domains](./execution-plans.md#hostnames-that-pass-between-domains)). The statement goes on with that
+  node's units then, as a `DROP` in the domain does.
+- **A unit has no running owner**, because its node is gone. The statement waits until the unit runs
+  again.
+- **An owner is lost before its unit is done.** The unit runs again from its last saved state, on
+  the same node or on another one that takes it over. That state may still hold rows the lost owner
+  deleted. The statement therefore starts that unit over, counts included, even when the lost owner
+  had said how far it came. A key that was deleted, let its next copy through and is then deleted
+  again lets one more copy through. Only a lost owner can cause that. [While the partition count
+  changes](#while-the-partition-count-changes), a unit works in several steps, and only the step the
+  lost owner was at is repeated. Rows deleted in an earlier step, like the rows of a unit that was
+  already done, can come back with the saved state, as [What A Change Costs](#what-a-change-costs)
+  says of every change made just before a loss.
+
+  A unit that starts again after a crash brings back the branches its last saved list names. A branch
+  that began after that list was saved comes back with its next message, and with the keys it had
+  saved. Until then neither `SHOW` nor `DELETE` finds those keys.
+- **A commit changes the target**: the graph node is altered or dropped, or its parametrizer begins
+  another partition epoch. The statement is cancelled with the cause that the graph node was
+  changed, and what it changed before stays changed. The commit never fails because of the
+  statement and does not wait for its end. A label edit, a change of another node, `START` or
+  `STOP` of the domain and the end of a partition transition do not touch the target.
+
+A commit, a move, a backup or a stop waits for the work a unit has in hand, and the one short step a
+statement is at is part of that work: up to 1,024 branches publish their keys or remove the selected
+ones. The unit begins no further step until the commit, the move, the backup or the stop is done with
+it, however many branches the statement still has to change.
+
+### While The Partition Count Changes
+
+During a [partition transition](./partitioned-branches.md#repartitioning), a branch's state moves
+from the unit that holds it to the unit the current count places it in. It moves when the branch's
+next row arrives there, and a relay's record can move without one. Two units asked at the same time
+could both find the branch, or neither.
+
+So the statement goes through the branches in ranges of their fingerprints, and takes each range in
+the order the state can move. A branch moves at most once in a transition and never back, so it is
+changed once wherever its state lies when its turn comes. For example, while `by_tenant` grows from
+four partitions to eight, partition 1 holds the branch `beta` for partition 5:
+
+1. The units that hold branches for other partitions go first. Partition 1 changes `beta`, and
+   answers which branches it settled and which had left it before their turn, up to 1,024 at a time.
+2. The units the branches belong in go second, and are told those answers. When `beta` arrives in
+   partition 5 afterwards, partition 5 leaves it alone. Had `beta` left partition 1 before its turn,
+   partition 5 would change it, and ask for its state first if it had not arrived yet.
+
+Each answer names the start of the unit that gave it. The claim that takes a branch over names the
+start that released it, so the new unit can tell a branch that was settled before it left from one
+that came another way.
+
+A relay's old unit keeps its copy of a record until the new unit has stored its own, and a consumer
+that finds no record in the new unit reads the old copy. A record is therefore deleted in its new
+unit only once the old unit has forgotten its copy. Otherwise the deleted record would come back.
+
+A unit that is being handed to another node takes no branch over meanwhile. The branch stays in the
+unit that holds it until the handover has ended, and the statement waits for it.
+
+Each range waits for its slowest unit. If the units on both sides of one branch's move start anew in
+the moment between the take-over and the old unit's forgetting, the branch can be skipped. A `SHOW`
+with the same condition lists what is left.
+
+### Ending A Change Early
+
+Ctrl-C (a `CancelRequest`), a session that ends, `CANCEL AFTER` and a commit that changes the target
+all do the same. No further branch is begun, a branch that is being changed is finished, and
+everything else is reported as cancelled with its cause. `CANCEL AFTER` counts from when the serving
+node begins the statement, and `CANCEL AFTER 0s` changes nothing. After the end, the statement no
+longer waits for a node that is gone or that the serving node cannot reach. It reports that node's
+partitions as cancelled, with the counts the node had told it before. A statement ended while its
+node still catches up with the cluster fails without a report, because no partition was asked yet.
+
+The statement ends with the session that sent it, so it is none of the waiting operations of the
+cluster: `SHOW OPERATIONS` does not list it, and `CANCEL '<id>'` does not end it. A client that only
+stops waiting for the reply does not end it either. That is all a host library's token or deadline
+does, and the web console has no control for it, so a statement sent through one of them runs until it
+is done, its `CANCEL AFTER` passes or its session is closed. The next command of that session waits
+behind it.
+
+A cancelled statement leaves the work it did in place. A `SHOW` with the same condition lists exactly
+the rows it left, and the same statement can be sent again. Nervix keeps nothing of a statement after
+its reply: a repeated request runs again, on the rows that match then.
+
+### The Report
+
+The outcome carries a typed `StateChangeReport`, which every client exposes and none reads from text:
+
+- the graph node, the table and the change;
+- for each partition, the branches examined, the branches changed, the rows changed, the rows left
+  alone because their messages are in flight, and the outcome: applied, cancelled with its cause, or
+  failed with its reason;
+- up to 100 branches on which something went wrong, by fingerprint and with the reason, and how many
+  more there are.
+
+The command is completed when every partition applied the change, and failed otherwise. The report is
+there in both cases. A partition is `failed` when one of its branches is, and its other branches are
+changed all the same. The text is a projection of the report:
+
+```text
+cancelled in 1 of 2 partitions: the graph node was changed; deleted 2 rows of table 'keys' of deduplicator 'dedup_events' in 2 of 3 examined branches
+partition 0: deleted 2 rows in 2 of 2 examined branches
+partition 1: deleted 0 rows in 0 of 1 examined branch; cancelled: the graph node was changed
+```
+
+A deduplicator settles the messages of a batch before it takes a change, so no key is in flight
+between two batches today, and that count is zero.
+
+| Failure, as the text names it | Of | What happened |
+| --- | --- | --- |
+| "the condition could not be evaluated" | A branch | The condition failed on one of its rows. None of its rows changed. |
+| "a row is too large to evaluate the condition on" | A branch | One of its rows is larger than the memory a condition is evaluated in. None of its rows changed. |
+| "the branch's task ended before the change was done" | A branch | Its task ended by itself, in the middle of the change or before the statement came to the branch, so whether its rows changed is unknown. The rows its task had published stay, and the branch goes on with them from its next message. The same statement can be sent again then. |
+| "the partition's node refused the change" | A partition | The node that runs it could not carry the change out. Its log names the cause. |
+
+The serving node writes one administration log line at `info` for the statement, with the target, the
+table and the counts. `nervix_state_rows_changed_total` counts the changed rows of each graph node by
+table, change and outcome, and the entity's `DESCRIBE` shows it.
+[Metrics And Observability](./metrics-and-observability.md#changed-state-rows) defines the counter,
+and the [Client Session Protocol](./client-session-protocol.md#state-change-report) the tables of the
+report.
+
+### What A Change Costs
+
+A page keeps the published keys of its branches alive while it judges them, up to 1,024 branches at a
+time, and waits for room in the bulk memory class for the batches of the condition. A branch whose
+rows do not fit into one batch is judged in several. A wait for memory has no time limit, and only
+the statement waits.
+
+The change is made in the owner's memory. The regular snapshot saves it, and the replicas receive it
+with the next publication. A change made just before its owner is lost can be lost with it, like any
+other update of that state, although the statement reported it as applied.
+
 ## Guarantees And Limits
 
 A read guarantees:
@@ -538,6 +782,26 @@ A read guarantees:
 - sensitive values redacted on every path, and guest-state values never carried;
 - a reply within the serving node's and the session's bounds, or a typed refusal;
 - no change to the state, its publication cadence or the work that reads and writes it.
+
+A change guarantees:
+
+- no effect before every check passed;
+- exactly the rows its condition selects in the branches it settled, each branch once, also through
+  planned moves and a partition transition;
+- no message refused, dropped, returned or repeated, and no acknowledgement touched;
+- a commit that never waits for it, and a report of what was done until a commit or a cancellation
+  ended it;
+- a reply only after the changed state is published.
+
+A change does not provide:
+
+- one atomic step over several branches, or a way to undo it;
+- the rows that arrive, and the branches that begin, while it runs: it may or may not reach them;
+- a single deletion of a key when an owner is lost in the middle of the statement, as [Moves, Stops
+  And Alterations](#moves-stops-and-alterations) explains, or durability before the next snapshot;
+- state a crash left out of sight: a branch that began shortly before a crash can be missing from its
+  unit until its next row arrives, and then continue from its own saved state. Neither `SHOW` nor
+  `DELETE` finds that state before.
 
 A read does not provide:
 
@@ -575,13 +839,14 @@ arrives. The web console displays those lines as they arrive too. See
 
 | Method | What it establishes |
 | --- | --- |
-| Cucumber | One- and three-node public scenarios, most of them with interleaved keys of two branches: `tests/features/runtime/materialized_state_inspection.feature`, `processor_state_inspection.feature`, `published_processor_state_inspection.feature`, `inferencer_state_inspection.feature`, `wasm_state_inspection.feature`, `partition_state_inspection.feature`, `native_binding_inspection.feature` and `state_inspection_continuations.feature`, which hands a continuation back through another node and after its issuer restarts, changes each of its characters, shortens it, uses it with another read and rotates the secret, and looks for every spelling of the secret, before and after a rotation, in command output, every node's metrics and a backup archive |
-| Shuttle | Continuations sealed while a rotation replaces the secret: each is sealed under one generation, at least its read's, opens under it and no other, and the seal never returns to an earlier secret, so the rotated key is derived once and counts every continuation sealed under it (`shuttle_a_rotation_while_continuations_are_sealed_and_opened_seals_each_under_one_generation`); the branch task's answer to a read, whole batches in arrival order or a refusal after the end, also while a batch is under way, over the production owner and its driver of commands beside a batch (`shuttle_a_branch_inspection_answers_whole_batches_in_arrival_order_or_is_refused_after_the_end`); an answer while a batch waits for room only the answer releases, with a planned stop that waits for that batch and a drop that does not (`shuttle_a_branch_answers_an_inspection_and_takes_a_stop_while_its_batch_waits_for_room`); reads racing the end of a reorderer's key, before its handoff or before its rows arrive as during a domain pause's drain, while every held row leaves once in the order of the key that admitted it and a key that continues keeps them (`shuttle_a_branch_whose_key_ends_releases_every_held_row_once_in_the_order_that_admitted_it`) |
-| Turmoil | Materialized pages recovering after a partition and lost stream chunks (`materialized_inspection_pages_recover_after_partition_and_lost_stream_chunks`) |
-| Bolero | Lossless round trips of the envelope, the published processor sections, both cursor kinds, the three page messages, the guest's state description on both sides, the host views and the Python enums (`client-state-inspection`, `client-published-processor-sections`, `state-inspection-cursor`, `wasm-state-inspection-cursor`, `state-inspection-sealed-continuation`, `state-inspection-sealed-continuation-malformed`, `interconnect-state-inspection`, `interconnect-processor-state-inspection`, `interconnect-wasm-state-inspection`, `wasm-state-descriptions`, `wasm-host-state-descriptions`, `client-host-inspection-views`, `client-python-inspection-enums`) |
+| Cucumber | One- and three-node public scenarios, most of them with interleaved keys of two branches: `tests/features/runtime/materialized_state_inspection.feature`, `processor_state_inspection.feature`, `published_processor_state_inspection.feature`, `inferencer_state_inspection.feature`, `wasm_state_inspection.feature`, `partition_state_inspection.feature`, `native_binding_inspection.feature` and `state_inspection_continuations.feature`, which hands a continuation back through another node and after its issuer restarts, changes each of its characters, shortens it, uses it with another read and rotates the secret, and looks for every spelling of the secret, before and after a rotation, in command output, every node's metrics and a backup archive. `state_table_changes.feature` deletes keys and records of interleaved branches while events keep arriving, calls statements off half way, and runs them beside an alteration, a stop of the domain, a move, a change of the partition count and a stop of the unit's node. It sends one through the CLI, which Ctrl-C ends, and one through the web console |
+| Shuttle | Continuations sealed while a rotation replaces the secret: each is sealed under one generation, at least its read's, opens under it and no other, and the seal never returns to an earlier secret, so the rotated key is derived once and counts every continuation sealed under it (`shuttle_a_rotation_while_continuations_are_sealed_and_opened_seals_each_under_one_generation`); the branch task's answer to a read, whole batches in arrival order or a refusal after the end, also while a batch is under way, over the production owner and its driver of commands beside a batch (`shuttle_a_branch_inspection_answers_whole_batches_in_arrival_order_or_is_refused_after_the_end`); an answer while a batch waits for room only the answer releases, with a planned stop that waits for that batch and a drop that does not (`shuttle_a_branch_answers_an_inspection_and_takes_a_stop_while_its_batch_waits_for_room`); reads racing the end of a reorderer's key, before its handoff or before its rows arrive as during a domain pause's drain, while every held row leaves once in the order of the key that admitted it and a key that continues keeps them (`shuttle_a_branch_whose_key_ends_releases_every_held_row_once_in_the_order_that_admitted_it`). The checks of `runtime::state_change::shuttle_tests` run a delete over the production branch task, supervisor and relay state task beside a batch, a publication, the removal of a branch, a planned move, a pause of the domain, the take-over of a record by its new unit, a commit and its own cancellation, and hold it to removing each row at most once and counting exactly the rows that went. [Data-Plane Concurrency](./data-plane-concurrency.md#protocols-and-their-checks) lists them |
+| Turmoil | Materialized pages recovering after a partition and lost stream chunks (`materialized_inspection_pages_recover_after_partition_and_lost_stream_chunks`). A delete whose owner is cut off from the node that asked, starts again, or gives the units away reports each key once (`whole_nodes_delete_each_state_row_once_while_its_owner_is_cut_off_restarts_or_gives_it_away`), and one that is called off ends while its owner cannot be reached (`whole_nodes_end_a_called_off_delete_while_the_rows_owner_cannot_be_reached`) |
+| Bolero | Lossless round trips of the envelope, the published processor sections, both cursor kinds, the three page messages, the guest's state description on both sides, the host views and the Python enums (`client-state-inspection`, `client-published-processor-sections`, `state-inspection-cursor`, `wasm-state-inspection-cursor`, `state-inspection-sealed-continuation`, `state-inspection-sealed-continuation-malformed`, `interconnect-state-inspection`, `interconnect-processor-state-inspection`, `interconnect-wasm-state-inspection`, `wasm-state-descriptions`, `wasm-host-state-descriptions`, `client-host-inspection-views`, `client-python-inspection-enums`). For a change: the report through the wire, the shared host runtime and the Python and JVM bindings, the messages between nodes, wire and messages with damaged input too, and the rounds a statement makes over the units of a partition transition against a model of the keys (`client-wire-state-change`, `client-wire-state-change-malformed`, `client-host-state-change`, `client-python-state-change`, `client-jvm-state-change`, `interconnect-state-change`, `interconnect-state-change-malformed`, `state-change-rounds`) |
+| Kani | The decision about a branch whose state moved between two units while a change ran, for up to three visits of its key and every pair of starts: the state is changed exactly when no visit changed it before, and no branch is passed over that nobody changed (`moved-key-claimed`, `moved-key-unknown-origin`, `moved-key-without-state`) |
 | Chaos | Every `SHOW ... STATE` family read through the packaged CLI while the three-node `owner-crash` fault kills the state owner and it recovers ([State Inspection During Failover](./cluster-chaos.md#state-inspection-during-failover)) |
-| Benchmark | `just bench-state-inspection`: the cost a concurrent reader adds to a materialized relay owner and a window branch, at the default row bound and near the session transfer bound; `just bench-processor-branches`: what a junction's, a reorderer's and a correlator's branch task spends on each batch, the ready copy included |
-| Client conformance | The Python, Ruby and JVM suites' cluster-tier inspection tests and the C suite's contract read the typed envelope through each binding |
+| Benchmark | `just bench-state-inspection`: the cost a concurrent reader adds to a materialized relay owner and a window branch, at the default row bound and near the session transfer bound; `just bench-processor-branches`: what a junction's, a reorderer's and a correlator's branch task spends on each batch, the ready copy included; `just bench-state-units`: what a whole deduplicator unit and a whole materialized relay unit spend on each batch while no change runs on them |
+| Client conformance | The Python, Ruby and JVM suites' cluster-tier inspection tests and the C suite's contract read the typed envelope through each binding, and the report of a change in which one branch failed, one that was cancelled and one that applied |
 
 ## Adding A Readable State
 
@@ -595,6 +860,8 @@ in the change that adds it:
   allowances and is fenced by a continuation that names everything a resume depends on;
 - the section's name and fields in the vocabulary, its sensitivity derived from what it reads, and
   its counts' meaning stated in its owning chapter;
+- whether the node's work built the state or its rows are messages that wait to be sent, and the
+  changes a statement may make to the table, which its declaration does not compile without;
 - the page operation's descriptor, the wire tables when the kind has typed facts, and their Bolero
   properties;
 - `DESCRIBE` counts for the entity that holds it;
@@ -602,3 +869,10 @@ in the change that adds it:
 - red-first one- and three-node scenarios with two branches, a Shuttle check when a task answers the
   read, and chaos coverage when the state is a branch-local runtime-state kind;
 - this chapter, the owning manual section and the Plexus skill's routing.
+
+A table that begins to accept a change adds, in the same change, the task's step between two batches
+that applies it and publishes the result, the lookup that finds each branch's state through the unit's
+own task, also while branches move between partitions, the table's columns for the condition, one-
+and three-node scenarios with two branches, a Shuttle check of the change against a batch, a
+publication and the end of the branch, and the table's row in [Tables That Accept A
+Change](#tables-that-accept-a-change).

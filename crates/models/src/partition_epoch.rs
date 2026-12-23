@@ -5,8 +5,10 @@
 //! - **Owns.** A parametrizer's partition epoch once its partition count first changed: the epoch's
 //!   number and count and, while keys placed under the previous count may still lie outside their
 //!   partition under the current one, the transition from that previous count together with the
-//!   units it keeps scheduled for those keys.
-//! - **Depends on.** Parametrizer partitions and execution-unit identity.
+//!   units it keeps scheduled for those keys, and the order in which a unit starts its part in
+//!   that transition anew.
+//! - **Depends on.** Parametrizer partitions, execution-unit identity and the committed history a
+//!   unit's owner runs it in.
 //! - **Must not know.** How a key moves between units, how a unit's keys are counted, or when a
 //!   transition retires.
 //!
@@ -24,7 +26,7 @@ use meticulous::OptionExt as _;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
-use crate::{ResolvedParametrizerPartitions, Unit};
+use crate::{CheckpointLineage, ResolvedParametrizerPartitions, Unit};
 
 /// The number of a parametrizer's partition epoch: one for the count the parametrizer was created
 /// with, and one more for each committed change of that count.
@@ -90,6 +92,30 @@ pub struct ParametrizerPartitionEpoch {
     /// Present while keys placed under the previous count may still lie outside their partition
     /// under this one.
     pub transition: Option<PartitionTransition>,
+}
+
+/// Names one start of a unit's part in a partition transition. A unit that starts anew, on its
+/// node or on another one, takes the part up under a greater start, so the starts of one unit
+/// compare in the order they happened.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub struct HolderStart {
+    /// The committed history the unit's owner runs it in. Another owner takes a later one, and so
+    /// does an owner whose process started again.
+    pub lineage: CheckpointLineage,
+    /// Numbers the starts of one process in the order they happened.
+    pub sequence: u64,
 }
 
 /// The change from the count keys were placed by before an epoch began.

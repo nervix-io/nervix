@@ -647,6 +647,10 @@ scale, the `Decimal128` and `Decimal256` columns of relay payloads, and the deci
 keys, materialized records and other runtime values carry between nodes as their unscaled integer
 with its digits. A receiver refuses a value that holds more digits than its declared precision.
 
+The fingerprint also covers [state change runs](#state-change-runs): the change a run carries with
+its condition, the branches it visits, its end with its counts, failed branches and visited keys,
+and the start of the holding unit that a claimed key's release names.
+
 The fingerprint also covers bounded entity labels on configuration Models and the typed label edits retained in transactions, with their committed acceptance limits. It identifies the combined label, inferencer-description, inferencer state page, listener-capability, licensing stop-gate, licensing transition (a quota reduction or a removed capability), node-record and inherited partition-topology contract; metadata-only edits preserve the execution and state identities those reports observe.
 
 All nodes in a running cluster use one current wire contract. A fixed fingerprint covers the set of
@@ -1241,7 +1245,7 @@ peers.
 
 A coordinator that waits for nodes to reach a state asks each node once, and asks them all at
 once, over the drain exchange: an ordered duplex stream it keeps to each peer while it has a
-question outstanding there. The exchange carries eight kinds of question, each with its own
+question outstanding there. The exchange carries nine kinds of question, each with its own
 coordination identity. A question either settles, and the node answers it once it reaches the
 asked state, or stands, and the node acts on it and announces each new reading until the coordinator
 withdraws it:
@@ -1293,6 +1297,9 @@ withdraws it:
   that waits until an ingestor's records are finished. The coordinator reads what is left from the
   ingestor's own node, as [Planned Ownership Handoffs And
   Failover](./control-plane.md#planned-ownership-handoffs-and-failover) describes.
+- **State change run.** Settles once a run the coordinator started on the node ended, with what the
+  run changed, or at once when the node has no such run. Any node asks it, because any node serves a
+  statement that changes state. [State Change Runs](#state-change-runs) owns the run.
 
 The node holds each question registered with the owners of what it reads before it reads them, so
 the state changing between its read and its wait still wakes it, and it streams each new reading as
@@ -1311,7 +1318,10 @@ at most one unsent progress update per question, and a newer update replaces an 
 Connection loss moves outstanding questions to the replacement connection with the same identities,
 so a node that restarted is asked the same question in its new run; a run still starting refuses
 the exchange until it registered its handler, and the coordinator opens it again as [a refused
-request is sent again](#sending-a-request-again). The coordinator's operation
+request is sent again](#sending-a-request-again). A lost connection closes both directions of the
+stream, and only the answers' direction, or the response while the exchange opens, ends with the
+cause, so the coordinator reads the cause there also when it was sending a question. The
+coordinator's operation
 ceiling ends every question it asked. A question that ended without an answer is asked again, under
 a new identity, once its node can answer: once it is live again when it left, and once the run the
 question reached ended and the node is live after any other failure. Nothing is asked again on a
@@ -4170,3 +4180,70 @@ the owner stream at that cutoff. The owner uses the carried duration on its own 
 revision waits and scratch renders. Each completed entry can keep flowing to the client while the
 owner renders the next. Branches cross the interconnect only as fingerprints. Guest state values
 stay at the owner.
+
+## State Change Runs
+
+A statement that changes the rows of a state table reaches every node that runs a unit of its graph
+node. [Changing State](./state-inspection.md#changing-state) describes the statement. The node that
+serves it, the coordinator, asks the owner of each unit for a **run**: the change of the branches the
+request names in one unit, until they are done or the unit leaves the node. Three exchanges carry a
+run, and no request stays open while the owner works.
+
+1. **Start.** `start_state_change` is a typed request of the Commands class. It carries the run's
+   coordination identity, the unit, the branches to visit and the change: the domain, the graph
+   node, the table, the operation, the condition as a structured `Expression`, the committed
+   revision in which the coordinator last read the unit's owner, the fingerprint of the definition the
+   statement was planned for, and the partition epoch. The owner answers as soon as it has the run
+   and asks no other node before that, so a start waits for no other
+   [command](#traffic-and-resource-isolation). A request delivered twice finds the run it started.
+   A statement whose request no node could carry is refused before it changes anything.
+2. **End.** The coordinator asks for the run's end through the [drain exchange](#drain-exchange). The
+   answer carries the counts, the branches on which something went wrong, and why the run ended: it
+   finished, it was stopped, the unit moved, the node is turning off, the target changed, or the node
+   refused it with a typed operation failure. A run whose unit moved names the committed revision that
+   moved it and the last branch it did, and the next owner's run begins behind that branch. A unit
+   that left the node and came back while the run was at it moved too. So does a run on a node that
+   turns off: the next one begins behind the last branch it did, once the node is back or another one
+   runs the unit.
+3. **Stop and release.** `state_change_run_step` uses the cancellation subquota of the Management
+   class, so command traffic cannot hold it back. A stopped run finishes the branches it is changing
+   and begins no other. A release lets the owner forget the run.
+
+The owner keeps the end of a run until its coordinator releases it or the coordinator's process has
+ended. A process issues the sequences of its identities in ascending order and none of them twice.
+A start that arrives after its run was stopped or released therefore starts nothing and is answered
+as overtaken, and a coordinator that still wants the run asks under a new identity.
+
+A run lives as long as the owner's process, not as long as a connection: a question that was
+outstanding on a lost connection moves to the next one and finds the same run. When the owner's
+process ends without telling how far its run came, what the run changed is unknown, and the
+coordinator starts the unit's part again on the node that runs the unit next. A node that is turned
+off tells it first: once its units have moved or are saved, it ends every run that waits for a unit
+and waits, within its shutdown timeout, until each coordinator that is live has released its runs
+([Moving The Node's Units](./shutdown.md#moving-the-nodes-units)). From then on it answers a start
+that it is turning off and begins nothing, so the coordinator goes on where the part stood.
+
+How far a run came counts only as long as the unit's state went the same way. The coordinator
+follows both through the committed schedules. The state stays with the unit while the node that ran
+it last runs it, and goes along with a planned move, whose completed ownership transition names that
+node as its source. Any other takeover starts from the copy another node had, which may be older
+than the run. The coordinator then takes nothing over from the runs before it and starts the unit's
+part again, and a run still under way on the former owner is lost to it.
+
+None of the three exchanges has a timer. A wait ends with an answer, with the liveness of the peer,
+with a schedule that has another node run the unit, or with the end of the statement. After the end
+of the statement the coordinator waits only for the runs it can still reach: a wait for the end of a
+stopped run also ends once the coordinator's own [health probes](#judging-a-run-lost) of the owner's
+run fail.
+
+While a parametrizer moves between partition counts, a run visits one of two sets of branches:
+
+- **The keys the unit holds outside their partition**, the next page of at most 1,024. The run ends
+  with a visit: the unit, the start of the unit's part in the transition, and for each key whether
+  the unit settled it or had given it away before. The largest visit fits one frame of the drain
+  exchange.
+- **The keys the current count places in the unit**, in one range of fingerprints. The request
+  carries the visits of that range that concern the unit, at most 1,024 keys in all, or the visits of
+  a single key that more units held.
+
+Keys cross as fingerprints alone, and no value of a row crosses at all.

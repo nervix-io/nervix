@@ -61,6 +61,12 @@ impl OwnerTransition {
         }
     }
 
+    /// Which start of the partition's part in the transition this is. Every key the partition gives
+    /// away names it.
+    pub(super) fn start(&self) -> HolderStart {
+        self.holdings.start()
+    }
+
     /// Whether this partition counts `key` among those it holds outside their place.
     pub(super) fn holds_outside_place(&self, key: &BranchKey) -> bool {
         self.holdings.needs_confirmation(&Some(key.clone()))

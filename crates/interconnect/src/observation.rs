@@ -144,6 +144,7 @@ impl ConnectionFailureReason {
             | TransportError::Io(_)
             | TransportError::Tls(_)
             | TransportError::Http2(_)
+            | TransportError::SendStreamClosed
             | TransportError::Http(_)
             | TransportError::DeadlinePassed { .. }
             | TransportError::PeerProcessChanged { .. }
@@ -221,6 +222,7 @@ impl StreamResetReason {
             TransportError::Io(_)
             | TransportError::Tls(_)
             | TransportError::Http2(_)
+            | TransportError::SendStreamClosed
             | TransportError::Closed(_)
             | TransportError::PeerProcessChanged { .. }
             | TransportError::Resolution { .. }

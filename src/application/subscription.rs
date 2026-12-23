@@ -96,6 +96,7 @@ use super::{
         completed_batch_result,
     },
     session::{
+        admission::CallingOff,
         outbound::{SessionOutbound, SubscriptionWithdrawal},
         refused_opens::{SubscriptionRefusalCause, SubscriptionRefusalPassing},
     },
@@ -1255,6 +1256,7 @@ impl SessionServiceImpl {
         &self,
         commands: Vec<PendingSessionCommand>,
         session: InspectingSession<'_>,
+        calling_off: CallingOff<'_>,
         explicit_batch: bool,
         output: &mut super::command_result::CommandRecordOutput<'_>,
     ) -> CommandResult {
@@ -1306,6 +1308,7 @@ impl SessionServiceImpl {
                             &command.source,
                             command.domain.as_ref(),
                             session,
+                            calling_off,
                             output,
                         )
                         .await;
@@ -1857,6 +1860,7 @@ impl SessionServiceImpl {
         &self,
         operations: Vec<SessionCommandOperation>,
         subscriptions: &mut SessionSubscriptions,
+        calling_off: CallingOff<'_>,
         output: &mut super::command_result::CommandRecordOutput<'_>,
     ) -> CommandResult {
         let is_batch = operations.len() > 1;
@@ -1934,6 +1938,7 @@ impl SessionServiceImpl {
                     self.process_pending_session_commands(
                         vec![command],
                         subscriptions.inspecting(),
+                        calling_off,
                         false,
                         &mut indexed,
                     )

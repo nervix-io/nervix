@@ -6,7 +6,8 @@
 //! - **Owns.** A claimant unit's catalog of the keys other units hold for it, the input it parks
 //!   for a key while that key is unresolved or claimed, the bound on that parked input, which
 //!   claims are in flight and when a failed step is tried again; the requests a claimant sends to
-//!   the owner of a holding unit (a claim step, a catalog page) and how each fails.
+//!   the owner of a holding unit (a claim step, a catalog page) and how each fails; and naming
+//!   where a claimed key's state came from.
 //! - **Depends on.** Branch keys, execution-unit identity, the partition epoch an execution plan
 //!   carries, the installed revision's unit owners and the interconnect claim exchange.
 //! - **Must not know.** Plexus text, consensus, transaction planning, how a key's state is stored
@@ -39,7 +40,7 @@ use nervix_models::{
     BranchKeyFingerprint, ClusterNodeName, DomainName, ModelKind, NodeRef, ParametrizerName,
     PartitionEpochNumber, Unit,
 };
-use nervix_primitives::time::Instant;
+use nervix_primitives::{sync::CancellationToken, time::Instant};
 
 use super::{BranchKey, BranchScope, RelayPartitioning, Runtime, RuntimeReconnectBackoff};
 use crate::registry::ExecutionNode;
@@ -345,14 +346,34 @@ impl<I> PartitionClaimant<I> {
         self.parked.contains_key(key)
     }
 
+    /// Whether the claimant is finding or claiming `key`, so where the key's state is settles soon.
+    pub(super) fn is_moving(&self, key: &BranchKey) -> bool {
+        self.parked.contains_key(key) || self.claiming.contains_key(key)
+    }
+
     /// Decides what one input for `key`, a key this unit does not hold, does next.
     pub(super) fn admit(&mut self, key: BranchKey, input: I) -> ClaimAdmission<I> {
+        let Some(start) = self.resolve(&key) else {
+            return ClaimAdmission::Begin(input);
+        };
+        self.park(key, input);
+        ClaimAdmission::Parked { start }
+    }
+
+    /// Asks for the state of `key` without an input, for a statement that changes it. The key then
+    /// waits as one with parked input does, until it is found or claimed. Returns the work to
+    /// start, or nothing when no unit holds the key.
+    pub(super) fn demand(&mut self, key: BranchKey) -> Option<ClaimStart> {
+        let start = self.resolve(&key)?;
+        self.parked.entry(key).or_default();
+        Some(start)
+    }
+
+    /// What it takes to settle `key`, or nothing when no unit holds it.
+    fn resolve(&mut self, key: &BranchKey) -> Option<ClaimStart> {
         // A key with parked input, or with a claim in flight, settles all of its input at once.
-        if self.parked.contains_key(&key) || self.claiming.contains_key(&key) {
-            self.park(key, input);
-            return ClaimAdmission::Parked {
-                start: ClaimStart::Nothing,
-            };
+        if self.is_moving(key) {
+            return Some(ClaimStart::Nothing);
         }
         let start = match &self.catalog {
             ClaimCatalog::Lookup => ClaimStart::Locate,
@@ -361,17 +382,13 @@ impl<I> PartitionClaimant<I> {
                 ClaimStart::CatalogRead
             }
             ClaimCatalog::Reading => ClaimStart::Nothing,
-            ClaimCatalog::Read(holders) => match holders.get(&key.fingerprint()) {
-                None => return ClaimAdmission::Begin(input),
-                Some(holder) => {
-                    let holder = *holder;
-                    self.claiming.insert(key.clone(), holder);
-                    ClaimStart::Claim { holder }
-                }
-            },
+            ClaimCatalog::Read(holders) => {
+                let holder = *holders.get(&key.fingerprint())?;
+                self.claiming.insert(key.clone(), holder);
+                ClaimStart::Claim { holder }
+            }
         };
-        self.park(key, input);
-        ClaimAdmission::Parked { start }
+        Some(start)
     }
 
     fn park(&mut self, key: BranchKey, input: I) {
@@ -790,6 +807,37 @@ impl Runtime {
         }
     }
 
+    /// Asks the holder `subject` names to forget `key`, which the claimant's stored state names by
+    /// now, once the domain runs on this node. Nothing once `ended`, the end of the claimant's
+    /// moves, comes first: the unit's next owner settles the key with its holder.
+    ///
+    /// A backup pauses the domain, and each node captures its units when it comes to them. A key
+    /// installed during the pause may be missing from what its claimant captured, and then only its
+    /// holder's copy reaches the archive. The holder is therefore asked after the pause. The wait
+    /// holds up nothing but the end of the key's move: the key's input runs at its claimant already.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a claimant asks a holder to forget a key once, again only after a failed \
+                      attempt"
+        )
+    )]
+    pub(super) async fn request_partition_forget(
+        &self,
+        subject: &PartitionClaimSubject,
+        key: &BranchKey,
+        ended: &CancellationToken,
+    ) -> Option<error_stack::Result<(), PartitionClaimError>> {
+        ended
+            .run_until_cancelled(self.until_domain_runs(&subject.domain))
+            .await?;
+        let answered = self
+            .request_partition_step(subject, key, PartitionClaimStep::Forget)
+            .await;
+        Some(answered.map(|_| ()))
+    }
+
     /// A demanded inherited key may have moved to any external shard on growth. Ask holders
     /// about this fingerprint only, retaining no cross-product of partition and key catalogs.
     #[cfg_attr(
@@ -1170,6 +1218,81 @@ mod tests {
         assert!(claimant.is_parked(&beta));
         assert_eq!(claimant.claiming(), 1);
         assert_eq!(claimant.claim_settled(&beta), VecDeque::from([1]));
+    }
+
+    #[test]
+    fn a_key_that_is_asked_for_settles_as_one_with_input_does_and_takes_no_place() {
+        let mut claimant = PartitionClaimant::new(1);
+        let beta = tenant("beta");
+        let eta = tenant("eta");
+        assert_eq!(claimant.demand(beta.clone()), Some(ClaimStart::CatalogRead));
+        for key in [&beta, &eta] {
+            assert_eq!(
+                claimant.demand(key.clone()),
+                Some(ClaimStart::Nothing),
+                "the catalog that is being read answers for every key"
+            );
+            assert!(claimant.is_moving(key));
+        }
+        assert!(!claimant.is_full(), "only inputs count toward the bound");
+        assert_eq!(
+            claimant.catalog_read(BTreeMap::from([(beta.fingerprint(), Unit::partition(1))])),
+            vec![
+                CatalogResolution::Claim {
+                    key: beta.clone(),
+                    holder: Unit::partition(1)
+                },
+                CatalogResolution::Begin {
+                    key: eta.clone(),
+                    inputs: VecDeque::new()
+                }
+            ]
+        );
+        assert!(!claimant.is_moving(&eta));
+        assert_eq!(
+            claimant.admit(beta.clone(), 1),
+            ClaimAdmission::Parked {
+                start: ClaimStart::Nothing
+            },
+            "an input waits behind the claim that was asked for"
+        );
+        assert!(claimant.is_full());
+        assert_eq!(claimant.claim_settled(&beta), VecDeque::from([1]));
+        assert!(!claimant.is_moving(&beta));
+        for key in [beta, eta] {
+            assert_eq!(claimant.demand(key), None, "no unit holds the key any more");
+        }
+    }
+
+    #[test]
+    fn a_key_whose_holder_is_known_or_can_be_looked_up_is_asked_for_directly() {
+        let beta = tenant("beta");
+        let mut cataloged = PartitionClaimant::<u64>::new(1);
+        cataloged.catalog_read(BTreeMap::from([(beta.fingerprint(), Unit::partition(1))]));
+        assert_eq!(
+            cataloged.demand(beta.clone()),
+            Some(ClaimStart::Claim {
+                holder: Unit::partition(1)
+            })
+        );
+        assert_eq!(
+            cataloged.demand(beta.clone()),
+            Some(ClaimStart::Nothing),
+            "a claim in flight is not begun twice"
+        );
+
+        let mut inherited = PartitionClaimant::<u64>::new(1);
+        inherited.catalog = ClaimCatalog::Lookup;
+        assert_eq!(inherited.demand(beta.clone()), Some(ClaimStart::Locate));
+        assert_eq!(inherited.demand(beta.clone()), Some(ClaimStart::Nothing));
+        assert_eq!(
+            inherited.located(beta.clone(), None),
+            CatalogResolution::Begin {
+                key: beta.clone(),
+                inputs: VecDeque::new()
+            }
+        );
+        assert!(!inherited.is_moving(&beta));
     }
 
     #[test]

@@ -1,0 +1,631 @@
+//! Changing the rows of a state table on the node that runs the unit they belong to.
+//!
+//! Layer: data plane.
+//! - **Owns.** The handle of one running unit whose state a statement changes; working through the
+//!   unit's branches one page at a time, the ones its partition has and the ones it still holds for
+//!   other partitions; and admitting each page's changes as the unit's own work.
+//! - **Depends on.** The unit's task, the partitions' branch tables, the unit's part in a partition
+//!   transition with what it publishes about it, its freeze and work counts, whether its domain
+//!   stops or pauses on this node, and the statement's compiled condition.
+//! - **Must not know.** Plexus text, the schedule a statement was planned against, who asked for
+//!   the change, or where its report goes.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
+)]
+
+pub(in crate::runtime) mod branch;
+mod counters;
+mod judge;
+mod keys;
+pub(in crate::runtime) mod lookup;
+pub(in crate::runtime) mod moves;
+mod page;
+pub(in crate::runtime) mod records;
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_tests;
+
+use std::future::Future;
+
+use arrow_schema::FieldRef;
+use nervix_models::{
+    BranchKeyFingerprint, DeduplicatorName, DomainName, DomainNodeRef, DomainNodeUnitRef,
+    ModelKind, NodeRef, NodeUnitRef, ParametrizerName, RelayName, StateChangeOperation, Unit,
+};
+use nervix_primitives::sync::{Arc, CancellationToken, DropGuard, Mutex, MutexGuard, StdArc, mpsc};
+use tracing::debug;
+
+pub(crate) use self::{
+    counters::StateChangeCounters,
+    judge::UnitCondition,
+    moves::RangeVisits,
+    page::{ChangedPage, KeyRange, NextPage, NextVisit, VisitedPage},
+};
+use self::{
+    judge::{Judgement, RowsToJudge},
+    keys::KeysChange,
+    moves::VisitedKeys,
+    page::{ChangePage, PageCut, UnitTables},
+    records::RelayRecordsChange,
+};
+use super::{
+    BranchKey, ProcessorUnitRead, RelayUnitRef, Runtime,
+    entity_gate::{NodeQuiesceCounters, NodeQuiesceWorkGuard, OwnershipHandoffFreezeWatch},
+    materialized_partition_moves::RelayStateCommand,
+    parametrizer_partition::BranchTableView,
+    partition_claims::UnitPartitionTransition,
+    partition_holdings::UnitHoldings,
+};
+
+/// A unit's one place for a page of changes, for as long as the unit's task runs.
+///
+/// Statements that change the same unit take turns, in the order they came, so a branch has at most
+/// one change to apply. The end of the task is announced here too, so a statement that waits for
+/// the unit learns of it whatever it waits for.
+#[derive(Clone, Default)]
+pub(super) struct ChangeTurn(Arc<TurnOfTask>);
+
+#[derive(Default)]
+struct TurnOfTask {
+    page: Mutex<()>,
+    /// Cancelled once the task ended, by the guard it held while it ran.
+    ended: CancellationToken,
+}
+
+impl ChangeTurn {
+    /// What the unit's task holds for as long as it runs, however it ends.
+    pub(super) fn held_by_task(&self) -> DropGuard {
+        self.0.ended.clone().drop_guard()
+    }
+
+    async fn take(&self) -> MutexGuard<'_, ()> {
+        self.0.page.lock().await
+    }
+
+    fn task_has_ended(&self) -> bool {
+        self.0.ended.is_cancelled()
+    }
+
+    /// Resolves once the unit's task ended.
+    async fn task_ended(&self) {
+        self.0.ended.cancelled().await;
+    }
+}
+
+/// What a statement does to the rows of one unit's state table, compiled for the unit.
+pub(crate) struct UnitStateChange {
+    pub(crate) operation: StateChangeOperation,
+    pub(crate) rows: SelectedRows,
+}
+
+/// A state table a statement can change: the graph node that keeps it, and what its rows are read
+/// by.
+pub(crate) enum ChangedTable {
+    /// The keys a deduplicator remembers, whose key has these fields, in its order.
+    DeduplicatorKeys {
+        deduplicator: DeduplicatorName,
+        key: Vec<FieldRef>,
+    },
+    /// The record each branch of a materialized relay keeps, which has this many fields.
+    RelayRecord { relay: RelayName, fields: usize },
+}
+
+impl ChangedTable {
+    /// The graph node that keeps the table.
+    pub(crate) fn node(&self) -> NodeRef {
+        match self {
+            Self::DeduplicatorKeys { deduplicator, .. } => {
+                NodeRef::new(ModelKind::Deduplicator, deduplicator)
+            }
+            Self::RelayRecord { relay, .. } => NodeRef::new(ModelKind::Relay, relay),
+        }
+    }
+}
+
+/// The rows of a table a change selects.
+pub(crate) enum SelectedRows {
+    Every,
+    Where {
+        condition: UnitCondition,
+        /// The one branch the condition can hold for, when it fixes every field of the branch key.
+        branch: Option<BranchKey>,
+    },
+}
+
+impl SelectedRows {
+    fn condition(&self) -> Option<&UnitCondition> {
+        match self {
+            Self::Every => None,
+            Self::Where { condition, .. } => Some(condition),
+        }
+    }
+
+    fn branch(&self) -> Option<&BranchKey> {
+        match self {
+            Self::Every => None,
+            Self::Where { branch, .. } => branch.as_ref(),
+        }
+    }
+}
+
+/// One running unit of a graph node, whose state a statement changes.
+///
+/// The handle is of the unit's present task and never of a later one: a page that outlives the task
+/// ends with [`NextPage::UnitEnded`] or [`NextVisit::UnitEnded`], and whoever asked decides whether
+/// the unit's next task is still the statement's target.
+pub(crate) struct StateChangeUnit {
+    runtime: Runtime,
+    unit: DomainNodeUnitRef,
+    /// The parametrizer whose partition decides the unit's branches, or nothing for a graph node
+    /// that runs unparametrized.
+    parametrizer: Option<ParametrizerName>,
+    /// The unit's part in a transition of that parametrizer between partition counts, which the
+    /// state of a key may not have followed yet.
+    transition: Option<UnitPartitionTransition>,
+    owner: StateOwner,
+    freeze: OwnershipHandoffFreezeWatch,
+    counters: Arc<NodeQuiesceCounters>,
+    turn: ChangeTurn,
+}
+
+/// The task that keeps the unit's part of a table, with what the table's rows are read by.
+enum StateOwner {
+    /// The supervisor of a deduplicator's unit, whose branch tasks keep the keys.
+    Deduplicator {
+        reads: mpsc::Sender<ProcessorUnitRead>,
+        key: Vec<FieldRef>,
+    },
+    /// The state task of a materialized relay's unit.
+    Relay {
+        commands: mpsc::Sender<RelayStateCommand>,
+        fields: usize,
+    },
+}
+
+impl Runtime {
+    /// The running task that keeps the part of `table` that belongs to `unit`, or nothing while this
+    /// node runs none. `parametrizer` is the one the committed schedule resolves for the table's
+    /// graph node.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a statement resolves the unit whose state it changes once for each task the \
+                      unit runs under"
+        )
+    )]
+    pub(crate) fn state_change_unit(
+        &self,
+        domain: &DomainName,
+        table: &ChangedTable,
+        unit: Unit,
+        parametrizer: Option<&ParametrizerName>,
+    ) -> Option<StateChangeUnit> {
+        let node = table.node();
+        let (owner, turn, transition) = {
+            let execution = self.inner.executions.get(domain)?;
+            let transition = match execution.revision.nodes.get(&node) {
+                Some(node) => UnitPartitionTransition::of(node, unit),
+                None => None,
+            };
+            match table {
+                ChangedTable::DeduplicatorKeys { key, .. } => {
+                    let task = execution
+                        .node_tasks
+                        .get(&NodeUnitRef::new(node.clone(), unit))?;
+                    let owner = StateOwner::Deduplicator {
+                        reads: task.reads.clone(),
+                        key: key.clone(),
+                    };
+                    (owner, task.change_turn.clone(), transition)
+                }
+                ChangedTable::RelayRecord { relay, fields } => {
+                    let task = execution
+                        .relay_state_tasks
+                        .get(&RelayUnitRef::new(relay.clone(), unit))?;
+                    let owner = StateOwner::Relay {
+                        commands: task.commands.clone(),
+                        fields: *fields,
+                    };
+                    (owner, task.change_turn.clone(), transition)
+                }
+            }
+        };
+        if turn.task_has_ended() {
+            return None;
+        }
+        let entity = DomainNodeRef::node_in(domain.clone(), node.kind, node.identifier.clone());
+        let entity_unit = DomainNodeUnitRef::new(entity, unit);
+        Some(StateChangeUnit {
+            runtime: self.clone(),
+            parametrizer: parametrizer.cloned(),
+            transition,
+            owner,
+            freeze: OwnershipHandoffFreezeWatch::for_unit(self, entity_unit.clone()),
+            counters: self.unit_quiesce_counters(domain, NodeUnitRef::new(node, unit)),
+            turn,
+            unit: entity_unit,
+        })
+    }
+
+    /// Whether the partition transition `unit` took part in ended with the schedule this node has
+    /// installed. A node that has the graph node no more says nothing about it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a statement that waits for a partition transition reads the installed \
+                      schedule once for each one the node applies"
+        )
+    )]
+    fn partition_transition_retired(
+        &self,
+        unit: &DomainNodeUnitRef,
+        transition: &UnitPartitionTransition,
+    ) -> bool {
+        let Some(execution) = self.inner.executions.get(&unit.entity.domain) else {
+            return false;
+        };
+        let Some(node) = execution.revision.nodes.get(&unit.entity.node) else {
+            return false;
+        };
+        match UnitPartitionTransition::of(node, unit.unit) {
+            Some(installed) => installed.epoch != transition.epoch,
+            None => true,
+        }
+    }
+}
+
+impl StateChangeUnit {
+    /// Applies `change` to the next page of the unit's branches: the first ones of `range` that the
+    /// current partition count places in the unit. `visits` says what the units that held keys of
+    /// the range outside their partition did with them.
+    ///
+    /// Once `stop` is cancelled the page begins no further branch, and ends when the branches it
+    /// began are done.
+    pub(crate) async fn change_placed_page(
+        &self,
+        change: &UnitStateChange,
+        range: KeyRange,
+        visits: &Arc<RangeVisits>,
+        stop: &CancellationToken,
+    ) -> ChangedPage {
+        let mut page = ChangePage::empty(range.after);
+        let cut = self
+            .work_through(change, range, visits, &mut page, stop)
+            .await
+            .err();
+        page.finish(self.unit.unit, visits, cut)
+    }
+
+    async fn work_through(
+        &self,
+        change: &UnitStateChange,
+        range: KeyRange,
+        visits: &Arc<RangeVisits>,
+        page: &mut ChangePage,
+        stop: &CancellationToken,
+    ) -> Result<(), PageCut> {
+        let _turn = self.take_turn(stop).await?;
+        *page = match &self.parametrizer {
+            Some(parametrizer) => {
+                let tables = self.tables(parametrizer, stop).await?;
+                ChangePage::of_tables(&tables, range, change.rows.branch()).await
+            }
+            None => ChangePage::of_execution(),
+        };
+        let visited = VisitedKeys::Placed(visits.clone());
+        self.change_branches(change, visited, page, stop).await
+    }
+
+    /// Applies `change` to the next page of the keys the unit holds outside their partition, the
+    /// ones that follow `after` by fingerprint, and says what became of each. `stop` ends the page
+    /// as it ends [`Self::change_placed_page`].
+    pub(crate) async fn change_misplaced_page(
+        &self,
+        change: &UnitStateChange,
+        after: Option<BranchKeyFingerprint>,
+        stop: &CancellationToken,
+    ) -> VisitedPage {
+        let Some(transition) = &self.transition else {
+            return VisitedPage::unvisited(NextVisit::Finished);
+        };
+        let _turn = match self.take_turn(stop).await {
+            Ok(turn) => turn,
+            Err(cut) => return VisitedPage::cut(cut),
+        };
+        let holdings = match self.until(self.holdings(transition), stop).await {
+            Ok(Some(holdings)) => holdings,
+            Ok(None) => return VisitedPage::unvisited(NextVisit::Finished),
+            Err(cut) => return VisitedPage::cut(cut),
+        };
+        let mut page = ChangePage::of_holdings(&holdings, after, change.rows.branch());
+        let cut = self
+            .change_branches(change, VisitedKeys::Misplaced, &mut page, stop)
+            .await
+            .err();
+        page.finish_visit(self.unit.unit, holdings.start, cut)
+    }
+
+    /// The unit's turn for one page, in the order the pages came. Until a page has it, the page
+    /// holds nothing of the unit, so a scenario can hold a statement there while the unit moves.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the statements that change one unit take turns, page by page",
+            key = "the running unit whose rows the statements change",
+            bound = "one page at a time has the turn, for its own branches, and a page that is \
+                     cut leaves the queue"
+        )
+    )]
+    async fn take_turn(&self, stop: &CancellationToken) -> Result<MutexGuard<'_, ()>, PageCut> {
+        let turn = async {
+            self.runtime
+                .inner
+                .fault_injection
+                .pause_state_change_if_armed(&self.unit)
+                .await;
+            self.turn.take().await
+        };
+        self.until(turn, stop).await
+    }
+
+    /// Has the unit's task change the branches of `page`, which are the ones `visited` says of the
+    /// unit's keys.
+    async fn change_branches(
+        &self,
+        change: &UnitStateChange,
+        visited: VisitedKeys,
+        page: &mut ChangePage,
+        stop: &CancellationToken,
+    ) -> Result<(), PageCut> {
+        // Every operation of these tables removes the selected rows. One that does something else
+        // with them does not compile until it is handled here.
+        let StateChangeOperation::Delete = change.operation;
+        let condition = change.rows.condition();
+        match &self.owner {
+            StateOwner::Deduplicator { reads, key } => {
+                KeysChange {
+                    unit: self,
+                    visited,
+                    reads,
+                    key,
+                    condition,
+                    stop,
+                }
+                .change(page)
+                .await
+            }
+            StateOwner::Relay { commands, fields } => {
+                RelayRecordsChange {
+                    unit: self,
+                    visited,
+                    commands,
+                    fields: *fields,
+                    condition,
+                    stop,
+                }
+                .change(page)
+                .await
+            }
+        }
+    }
+
+    /// The tables that list the unit's branches, as this node knows them now.
+    ///
+    /// Until a key's entry has moved to its partition, the table of the partition the previous
+    /// count placed it in lists it. A key whose external partition was inherited has its partition
+    /// decided by the records that arrive: until one does, only the unit that holds the key can
+    /// answer for it, so its own table lists every branch a unit has under such a count.
+    async fn tables(
+        &self,
+        parametrizer: &ParametrizerName,
+        stop: &CancellationToken,
+    ) -> Result<UnitTables<'_>, PageCut> {
+        let moving = self
+            .transition
+            .as_ref()
+            .filter(|transition| !transition.needs_key_lookup());
+        let mut tables = Vec::new();
+        if let Some(transition) = moving {
+            for former in transition.catalog_peers() {
+                match self.partition_table(parametrizer, former, stop).await? {
+                    Some(table) => tables.push(table),
+                    // The node drops a former partition as it applies the end of the transition,
+                    // when every key is listed in its own partition. A schedule that failed after
+                    // it dropped one is applied again, and ends this wait then.
+                    None => {
+                        self.until(self.transition_retired(transition), stop)
+                            .await?;
+                    }
+                }
+            }
+        }
+        let Some(own) = self
+            .partition_table(parametrizer, self.unit.unit, stop)
+            .await?
+        else {
+            // The node drops the unit's own partition only as it ends the unit's task.
+            return Err(self.cut(stop).await);
+        };
+        tables.push(own);
+        Ok(UnitTables { tables, moving })
+    }
+
+    /// The branch table of the partition `unit` as its scheduled owner published it, once this node
+    /// has it, or nothing when the node has no part of the partition any more.
+    ///
+    /// The owner tells its followers of its next change only. A node that returned, or that was out
+    /// of reach, therefore has no table while the partition is quiet, so the page asks for it.
+    async fn partition_table(
+        &self,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+        stop: &CancellationToken,
+    ) -> Result<Option<StdArc<BranchTableView>>, PageCut> {
+        let domain = &self.unit.entity.domain;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            // Subscribed before the read, so no table published after it goes unseen.
+            let changes = self
+                .runtime
+                .branch_partition_changes(domain, parametrizer, unit);
+            if let Ok(table) =
+                self.runtime
+                    .branch_partition_view_for_unit(domain, parametrizer, unit)
+            {
+                return Ok(Some(table));
+            }
+            let Some(mut changes) = changes else {
+                return Ok(None);
+            };
+            let arrival = async {
+                nervix_primitives::select! {
+                    biased;
+                    // A closed channel means another service took the partition over, whose table
+                    // the next turn reads.
+                    _changed = changes.changed() => {}
+                    () = self.ask_for_partition_table(parametrizer, unit) => {}
+                }
+            };
+            self.until(arrival, stop).await?;
+        }
+    }
+
+    /// Asks the owner of the partition `unit` for its branch table until this node has got it.
+    async fn ask_for_partition_table(&self, parametrizer: &ParametrizerName, unit: Unit) {
+        let domain = &self.unit.entity.domain;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let asked = self
+                .runtime
+                .refresh_unit_partition_view(domain, parametrizer, unit);
+            let Err(error) = asked.await else {
+                return;
+            };
+            debug!(
+                domain = domain.as_str(),
+                parametrizer = parametrizer.as_str(),
+                ?unit,
+                error = %format_args!("{error:#}"),
+                "a state change asks for the partition's branch table again"
+            );
+            nervix_primitives::declare_timer!(
+                retry,
+                "Retry asking for the branch table a state change needs after an owner or \
+                 transport failure",
+                setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(
+                    self.runtime.branch_follow_retry_interval()
+                )
+            )
+            .await;
+        }
+    }
+
+    /// What the unit's task publishes about the keys it holds in `transition`, or nothing once the
+    /// transition ended with every key in its partition.
+    async fn holdings(&self, transition: &UnitPartitionTransition) -> Option<StdArc<UnitHoldings>> {
+        nervix_primitives::select! {
+            biased;
+            holdings = self.runtime.unit_holdings_in(&self.unit, transition.epoch) => Some(holdings),
+            () = self.transition_retired(transition) => None,
+        }
+    }
+
+    /// Resolves once this node applied a schedule in which `transition` is over.
+    async fn transition_retired(&self, transition: &UnitPartitionTransition) {
+        let mut applied = self.runtime.inner.applied_runtime_revisions.subscribe();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            // Marked seen before the read, so a revision applied after it wakes the wait.
+            applied.mark_unchanged();
+            if self
+                .runtime
+                .partition_transition_retired(&self.unit, transition)
+            {
+                return;
+            }
+            if applied.changed().await.is_err() {
+                // The runtime owns the sender for as long as it lives, and `self` keeps it alive.
+                return std::future::pending().await;
+            }
+        }
+    }
+
+    /// Counts one step of a page as the unit's own work, which a planned move, an alteration, a stop
+    /// and a backup wait for.
+    ///
+    /// Whatever waits for the unit's work goes first: it waits for the step a page is at, and for
+    /// none that follows, however many branches the statement still has to change. A stop and a
+    /// backup ask every node several times and find the domain at rest only when nothing moved
+    /// between their questions, so no step begins while the domain stops or pauses, whether or not
+    /// a question waits just then. A change of the graph and a planned move drain the unit once and
+    /// replace its task afterwards, so no step begins while one of them holds the unit: it would
+    /// end half done with that task. A frozen unit's state is about to leave with it, so nothing
+    /// begins until the freeze ends either, which can be a moment after the hold.
+    async fn admit(&self, stop: &CancellationToken) -> Result<Arc<NodeQuiesceWorkGuard>, PageCut> {
+        let domain = &self.unit.entity.domain;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            self.until(self.runtime.until_domain_runs(domain), stop)
+                .await?;
+            self.until(self.runtime.until_no_operation_holds(&self.unit), stop)
+                .await?;
+            self.until(self.freeze.thawed(), stop).await?;
+            self.until(self.counters.undrained(), stop).await?;
+            // The step is counted before the freeze, the holds and the domain are read again. A
+            // drain that reads the count after that waits for the step, and one that read it before
+            // had registered its hold or published the freeze, or its node had applied the stop or
+            // the pause, which is read here.
+            let Some(work) = self.freeze.begin_own_work(&self.counters) else {
+                continue;
+            };
+            if self.runtime.domain_comes_to_rest(domain)
+                || self.runtime.is_held_by_an_operation(&self.unit)
+            {
+                drop(work);
+                continue;
+            }
+            return Ok(Arc::new(work));
+        }
+    }
+
+    /// Evaluates `condition` over `rows`, outside the unit's admitted work: it may wait for memory
+    /// or for processor time as long as the statement does.
+    async fn judge<R: RowsToJudge>(
+        &self,
+        condition: &UnitCondition,
+        rows: &R,
+        stop: &CancellationToken,
+    ) -> Result<Judgement, PageCut> {
+        let judged = condition.judge(self.runtime.executor(), rows);
+        match self.until(judged, stop).await? {
+            Ok(judged) => Ok(judged),
+            Err(judge::ExecutorClosed) => Err(self.cut(stop).await),
+        }
+    }
+
+    /// Waits for `event`, unless the page is cut first.
+    async fn until<T>(
+        &self,
+        event: impl Future<Output = T>,
+        stop: &CancellationToken,
+    ) -> Result<T, PageCut> {
+        nervix_primitives::select! {
+            biased;
+            cut = self.cut(stop) => Err(cut),
+            outcome = event => Ok(outcome),
+        }
+    }
+
+    /// Resolves once the statement is called off or the unit's task ended.
+    async fn cut(&self, stop: &CancellationToken) -> PageCut {
+        nervix_primitives::select! {
+            biased;
+            () = stop.cancelled() => PageCut::Stopped,
+            () = self.turn.task_ended() => PageCut::UnitEnded,
+        }
+    }
+}

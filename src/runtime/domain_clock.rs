@@ -87,6 +87,18 @@ impl DomainClockAccessError {
     pub(crate) fn is_stopped(&self) -> bool {
         matches!(self, Self::Stopped { .. })
     }
+
+    /// Whether the clock is only missing until this node applies a later revision: it does not run
+    /// the domain, the domain stopped, or its next start is not installed yet.
+    pub(crate) fn ends_with_a_later_revision(&self) -> bool {
+        match self {
+            Self::Missing { .. }
+            | Self::Stopped { .. }
+            | Self::Uninstalled { .. }
+            | Self::StaleGeneration { .. } => true,
+            Self::DeadlineDomainMismatch { .. } | Self::Arithmetic { .. } => false,
+        }
+    }
 }
 
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]

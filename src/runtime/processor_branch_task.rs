@@ -22,6 +22,7 @@
 )]
 
 use error_stack::ResultExt as _;
+use nervix_branches::ClaimOrigin;
 use nervix_execution::CapacityWaits;
 use nervix_models::DiscardedWorkKind;
 
@@ -34,7 +35,7 @@ use super::{
     processor_partition_moves::{
         ClaimProgress, ClaimProgressOutcome, HolderKeyRequest, HolderStepStart,
         ProcessorBranchSlot, ProcessorBranches, ProcessorPartitionMoves, begin_holder_step,
-        finish_forget, finish_release,
+        finish_forget, finish_release, refuse_forget_while_frozen,
     },
     processor_unit_steps::{
         StepDone, UnitSteps, begin_eviction, begin_expiry, begin_owner_removals,
@@ -47,6 +48,11 @@ use super::{
     relay_interaction::{
         RELAY_INTERACTION_COMMAND_CAPACITY, RelayCommandDrain, RelayInteractionFailure,
         RelayInteractionWork,
+    },
+    state_change::{
+        ChangeTurn,
+        branch::BranchStateChange,
+        lookup::{BranchLookup, UnitBranches},
     },
     *,
 };
@@ -134,6 +140,9 @@ pub(super) enum ProcessorBranchCommand {
     Inspect {
         response: oneshot::Sender<BranchStateView>,
     },
+    /// A statement's change of the branch's state, which the branch applies between two of its
+    /// events.
+    ChangeState(Box<BranchStateChange>),
     Stop(ProcessorBranchStopMode),
 }
 
@@ -149,6 +158,9 @@ pub(super) struct ProcessorBranchTask {
     /// The copy a restore continued the branch from, when the partition's list of branches decides
     /// whether the branch keeps the rows of that copy.
     pub(super) continued_copy: Option<ContinuedCopy>,
+    /// Where the branch's unit claimed its state from, when the branch came here with one key's
+    /// claim. A branch the unit restored or began itself has none.
+    pub(super) claimed: Option<ClaimOrigin>,
 }
 
 pub(super) struct ProcessorBranchInput {
@@ -232,6 +244,8 @@ pub(super) enum ProcessorUnitRead {
         selection: nervix_models::StateInspectionBranchSelection,
         response: oneshot::Sender<error_stack::Result<SelectedStateBranches, BranchStateReadError>>,
     },
+    /// Finds the running branches of a page a statement changes, once each has settled.
+    LocateBranches(BranchLookup),
 }
 
 /// How many reads a unit's read channel queues. A reader waits for room, and every read awaits
@@ -399,27 +413,21 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
         reads: read_rx,
         claim_reports,
     };
-    let task = if template.owner.node.kind == ModelKind::Inferencer {
-        let metrics = context.runtime_handle.inferencer_state_metrics(
+    let metrics = if template.owner.node.kind == ModelKind::Inferencer {
+        Some(context.runtime_handle.inferencer_state_metrics(
             &context.domain,
             &template.owner.node.identifier,
             template.owner.unit,
-        );
-        nervix_primitives::task::spawn(async move {
-            let _inferencer_state_metrics = metrics;
-            run_processor_node_runtime(
-                context,
-                template,
-                inputs,
-                shutdown_rx,
-                channels,
-                handoffs,
-                expiration_scan_interval,
-            )
-            .await;
-        })
+        ))
     } else {
-        nervix_primitives::task::spawn(run_processor_node_runtime(
+        None
+    };
+    let change_turn = ChangeTurn::default();
+    let running = change_turn.held_by_task();
+    let task = nervix_primitives::task::spawn(async move {
+        let _running = running;
+        let _inferencer_state_metrics = metrics;
+        run_processor_node_runtime(
             context,
             template,
             inputs,
@@ -427,11 +435,13 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
             channels,
             handoffs,
             expiration_scan_interval,
-        ))
-    };
+        )
+        .await;
+    });
     ScheduledNodeTask {
         commands,
         reads,
+        change_turn,
         held_rows,
         task,
     }
@@ -1191,9 +1201,17 @@ pub(super) struct PreparedProcessorBranch {
     branch: BranchRuntime,
     delivery_lifetime: CancellationToken,
     incarnation: u64,
+    /// Where the unit claimed the state from that the branch was built for.
+    claimed: Option<ClaimOrigin>,
 }
 
 impl PreparedProcessorBranch {
+    /// The branch, built for the state its unit claimed from `origin`.
+    pub(super) fn claimed_from(mut self, origin: ClaimOrigin) -> Self {
+        self.claimed = Some(origin);
+        self
+    }
+
     /// When the window this branch was built for continued from a running copy, the domain time
     /// the copy was published at, taken once.
     pub(super) fn take_window_recovery(&mut self, template: &BranchTemplate) -> Option<Timestamp> {
@@ -1275,6 +1293,7 @@ impl PreparedProcessorBranch {
             branch,
             delivery_lifetime,
             incarnation,
+            claimed: None,
         })
     }
 
@@ -1292,6 +1311,7 @@ impl PreparedProcessorBranch {
             mut branch,
             delivery_lifetime,
             incarnation,
+            claimed,
         } = self;
         let processor = branch.owner.node.identifier.clone();
         if let Some(node) = branch.processors.get_mut(&processor) {
@@ -1334,6 +1354,7 @@ impl PreparedProcessorBranch {
             delivery_lifetime,
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_copy: awaited_listing.map(ContinuedCopy::HeldRows),
+            claimed,
         }
     }
 }
@@ -1444,7 +1465,7 @@ async fn run_processor_branch_task(
         // Commands kept for the end of the last event come before every other, in arrival order,
         // and a drop that threw the last event away ends the branch here.
         if commands.keeps_commands()
-            && let Some(stop) = commands.answer_kept(&mut branch, events).await
+            && let Some(stop) = commands.answer_kept(&mut branch, &mut events).await
         {
             handoff_execution_snapshot = stop.handoff_snapshot;
             stop_mode = Some(stop.mode);
@@ -1532,6 +1553,10 @@ async fn run_processor_branch_task(
                     Some(ProcessorBranchCommand::Checkpoint { purpose, response }) => {
                         // The loop's next turn runs it, beside further commands.
                         commands.keep_checkpoint(purpose, response);
+                    }
+                    Some(ProcessorBranchCommand::ChangeState(change)) => {
+                        // The loop's next turn applies it, beside further commands.
+                        commands.keep_change(change);
                     }
                     Some(ProcessorBranchCommand::Inspect { response }) => {
                         let held = commands.held(&mut branch, now);

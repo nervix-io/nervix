@@ -17,6 +17,8 @@ mod presented_certificate;
 mod runner;
 #[path = "../crates/interconnect/tests/simulation/scenario.rs"]
 mod scenario;
+#[path = "whole_nodes_turmoil/state_change.rs"]
+mod state_change;
 
 use std::{
     cell::Cell,
@@ -67,6 +69,7 @@ use runner::{
 };
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use scenario::{Scenario, ScenarioRun};
+use state_change::StateChangeFault;
 use ubyte::ByteUnit;
 
 const WORKSPACE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
@@ -686,6 +689,54 @@ fn whole_nodes_read_filtered_state_table_from_remote_owner() {
     });
 }
 
+#[test]
+fn whole_nodes_delete_each_state_row_once_while_its_owner_is_cut_off_restarts_or_gives_it_away() {
+    for (fault, plan) in [
+        (
+            StateChangeFault::LostLink,
+            "break the link between the node a client asked and the units' owner while both units \
+             wait to be changed, let them be changed, and repair the link",
+        ),
+        (
+            StateChangeFault::OwnerRestart,
+            "crash the units' owner while both units wait to be changed, and start it again with \
+             its own files",
+        ),
+        (
+            StateChangeFault::Move,
+            "break the link between the node a client asked and the units' owner, change one \
+             unit, move both to the third node, and repair the link",
+        ),
+    ] {
+        Scenario {
+            name: plan,
+            fault_plan: plan,
+            seeds: &[41],
+        }
+        .check(configuration, |run| {
+            Fixture::new()
+                .assured("the simulation provisions node directories and certificates")
+                .run(run, Check::StateChange(fault))
+        });
+    }
+}
+
+#[test]
+fn whole_nodes_end_a_called_off_delete_while_the_rows_owner_cannot_be_reached() {
+    Scenario {
+        name: "a statement that is called off ends although the units' owner cannot answer",
+        fault_plan: "break the link between the node a client asked and the units' owner, change \
+                     one unit, call the statement off, repair the link once the statement ended, \
+                     and send the same statement again",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::CalledOffStateChange)
+    });
+}
+
 fn configuration(seed: u64) -> SimulationConfig {
     SimulationConfig {
         seed,
@@ -731,6 +782,8 @@ enum Check {
     BranchFollowing,
     CredentialReload,
     FilteredStateTable,
+    StateChange(StateChangeFault),
+    CalledOffStateChange,
     Retirement(RetirementFault),
     UnreplicatedState,
     Listener(ListenerFault),
@@ -1034,6 +1087,8 @@ impl Fixture {
             | Check::BranchFollowing
             | Check::CredentialReload
             | Check::FilteredStateTable
+            | Check::StateChange(_)
+            | Check::CalledOffStateChange
             | Check::Retirement(_)
             | Check::UnreplicatedState
             | Check::Listener(_)
@@ -1305,6 +1360,27 @@ async fn exercise(
         Check::FilteredStateTable => {
             return filtered_state_table_plan(trace, [&first, &second, &third], &faults, &leader)
                 .await;
+        }
+        Check::StateChange(fault) => {
+            return state_change::state_change_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &pauses,
+                &leader,
+                fault,
+            )
+            .await;
+        }
+        Check::CalledOffStateChange => {
+            return state_change::called_off_state_change_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &pauses,
+                &leader,
+            )
+            .await;
         }
         Check::Retirement(fault) => {
             return retirement_fault_plan(trace, faults, pauses, leader, fault).await;

@@ -81,7 +81,7 @@ Shutdown reports four phases in order. Each logs when it finishes and with what 
 | --- | --- | --- |
 | Stop admission | `shutdown admission phase finished` | Advertising the terminating incarnation, closing the public listeners and the client connections they had accepted, and ending the service work the node runs |
 | Save | `shutdown save phase finished` | Closing intake, letting the work in motion come to rest, cutting the held work that has no saved form yet, and writing the final checkpoints of every domain the node runs |
-| Moves | `shutdown move phase finished` | Moving the node's units to other nodes within the shutdown timeout |
+| Moves | `shutdown move phase finished` | Moving the node's units to other nodes within the shutdown timeout, and telling the statements that change state on the node how far they came |
 | Terminal teardown | `shutdown terminal-teardown phase finished` | Stopping the node's tasks, then the runtime, failure detection, consensus, cluster membership, and the interconnect, and releasing its storage |
 
 ```text
@@ -155,6 +155,8 @@ Every other wait of a shutdown has a bound of its own:
 - The release of the cordon the moves set waits for what remains of the shutdown timeout, and for
   at least four Raft heartbeats, as [Releasing The Drain Cordon](#releasing-the-drain-cordon)
   describes.
+- Telling other nodes how far their state changes came waits for what remains of the shutdown
+  timeout, as [Moving The Node's Units](#moving-the-nodes-units) describes.
 - Terminal teardown's final stops — the installation of the committed state still under way, the
   runtime, failure detection, consensus, cluster membership, and the interconnect — run to
   completion rather than being cut short, because stopping them is what releases the node's tasks,
@@ -959,6 +961,15 @@ node stops at once, nothing moves: the node logs `no other node can take this no
 stay saved here and a restart restores them`, and its moves report `NowhereToMove`. A node whose
 units all moved logs `every unit of this node moved to another node`, and its moves report
 `Moved`.
+
+Another node may be running a [statement that changes state](./state-inspection.md#changing-state)
+in units of the stopping node. Once those units have moved or are saved, none of their rows changes
+any more. The node then tells each node that asked for such a change how far the change came in every
+unit, so the statement goes on exactly there when the unit runs again. The node waits until each of
+them has that answer. It does not wait for a node that is not live, and not past its shutdown
+timeout: then it logs `timed out telling the nodes that asked for state changes how far they came`,
+and a statement it could not tell starts the unit over, as it does after a crash. The outcome the
+moves report stays the same. A node that no statement asked for a change waits for nothing.
 
 ### When Units Do Not Move
 
@@ -2160,6 +2171,7 @@ The phase records are the primary signal:
 | `info` | `every unit of this node moved to another node` |
 | `info` | `no other node can take this node's units, so they stay saved here and a restart restores them` |
 | `error` | `this node's units did not all move before the shutdown timeout passed or their move failed, so the units left stay saved here and a restart restores them: a cluster disruption` |
+| `warn` | `timed out telling the nodes that asked for state changes how far they came` |
 | `info` | `shutdown move phase finished` |
 | `warn` | `terminal teardown is still running past the shutdown timeout` |
 | `info` | `shutdown terminal-teardown phase finished` |

@@ -686,4 +686,4 @@ mod tests;
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 #[path = "deduplicator_branch_removal_tests.rs"]
-mod deduplicator_branch_removal_tests;
+pub(in crate::runtime) mod deduplicator_branch_removal_tests;

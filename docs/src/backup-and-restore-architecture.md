@@ -795,16 +795,18 @@ restored layout and stages every piece of the key's state for its authoritative 
 - each unit of a materialized relay holds the archived rows of the keys it owns, regrouped from
   every archived unit into the unit's own checkpoint.
 
-A backup cut while the branch's keys moved between units can hold a claimed key twice: in the unit the
-count current at the cut places it in, where its claim installed it, and in the unit that released
-it and had not forgotten it yet. The restore keeps the copy in the key's own unit, since the
-released copy stopped changing when it was released; a lifecycle entry archived in neither keeps the
-one last active. A direct parametrizer begins its first partition epoch with every key in its
-partition. An inherited parametrizer's `partitions.rkyv` restores the captured external
-observations, partition epochs, holding units and installed intake counts before discovery. Copy
-selection retains the newest admitted origin; equal-authority ambiguity is refused. A retained
-direct key during an inherited transition stays in the actual holding unit the capture records until
-a later input claims it.
+A backup cut while the branch's keys moved between units can hold a claimed key twice: in the unit
+the count current at the cut places it in, where its claim installed it, and in the unit that
+released it and had not forgotten it yet. One of the two always has the key, because a claimant asks
+a holder to forget only [while the domain
+runs](./data-plane-concurrency.md#captures-beside-a-settling-claim). The restore keeps the copy in
+the key's own unit, since the released copy stopped changing when it was released; a lifecycle entry
+archived in neither keeps the one last active. A direct parametrizer begins its first partition
+epoch with every key in its partition. An inherited parametrizer's `partitions.rkyv` restores the
+captured external observations, partition epochs, holding units and installed intake counts before
+discovery. Copy selection retains the newest admitted origin; equal-authority ambiguity is refused.
+A retained direct key during an inherited transition stays in the actual holding unit the capture
+records until a later input claims it.
 
 Running generators enumerate only their own source partition and keep remote source views only in
 their task-local read cache. They describe

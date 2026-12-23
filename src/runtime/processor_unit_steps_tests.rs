@@ -17,7 +17,9 @@
 use std::time::Duration;
 
 use nervix_interconnect::PartitionClaimStep;
-use nervix_models::{ModelKind, ModelName, NodeRef, ParseAsType, RelayName, WasmStateResetScope};
+use nervix_models::{
+    HolderStart, ModelKind, ModelName, NodeRef, ParseAsType, RelayName, WasmStateResetScope,
+};
 use nervix_primitives::{
     sync::{mpsc, oneshot},
     time::timeout,
@@ -115,6 +117,7 @@ fn held_branch() -> HeldBranch {
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_copy: None,
+            claimed: None,
         },
         took,
         told_to_stop,
@@ -636,11 +639,13 @@ impl Holder {
         (request, answer)
     }
 
+    /// Takes `request` at the holder, whose part in the transition is `start` once it restored
+    /// its branches.
     fn take(
         &self,
         instances: &mut ProcessorBranches,
         steps: &mut UnitSteps,
-        restoring: bool,
+        start: Option<HolderStart>,
         request: HolderKeyRequest,
     ) -> HolderStepStart {
         begin_holder_step(
@@ -648,7 +653,7 @@ impl Holder {
             &self.template,
             instances,
             steps,
-            restoring,
+            start,
             &self.clock,
             request,
         )
@@ -659,11 +664,11 @@ impl Holder {
         &self,
         instances: &mut ProcessorBranches,
         steps: &mut UnitSteps,
-        restoring: bool,
+        start: Option<HolderStart>,
         request: HolderKeyRequest,
         mut answer: oneshot::Receiver<HolderAnswer>,
     ) -> HolderAnswer {
-        let started = self.take(instances, steps, restoring, request);
+        let started = self.take(instances, steps, start, request);
         assert!(
             matches!(started, HolderStepStart::Answered),
             "the step needs no branch stopped"
@@ -682,7 +687,7 @@ impl Holder {
         why: &str,
     ) {
         let (request, mut answer) = self.request(key, PartitionClaimStep::Release);
-        let started = self.take(instances, steps, false, request);
+        let started = self.take(instances, steps, Some(holder_start(7)), request);
         assert!(matches!(started, HolderStepStart::Waits(_)), "{why}");
         assert!(
             answer.try_recv().is_err(),
@@ -713,6 +718,7 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
             last_activity: long_ago(),
             incarnation: 1,
             checkpoints: Vec::new(),
+            start: holder_start(6),
         }),
     ));
     drop(instances.insert_restored(
@@ -730,38 +736,72 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
     let mut steps = UnitSteps::new();
 
     let (request, answer) = holder.request(&running, PartitionClaimStep::Release);
-    let restoring = holder.answer_at_once(&mut instances, &mut steps, true, request, answer);
+    let restoring = holder.answer_at_once(&mut instances, &mut steps, None, request, answer);
     assert!(
         restoring.is_err(),
         "a unit still restoring its branches is not ready for a claim"
     );
     let (mut request, answer) = holder.request(&running, PartitionClaimStep::Release);
     request.epoch = request.epoch.next();
-    let other_epoch = holder.answer_at_once(&mut instances, &mut steps, false, request, answer);
+    let other_epoch = holder.answer_at_once(
+        &mut instances,
+        &mut steps,
+        Some(holder_start(7)),
+        request,
+        answer,
+    );
     assert!(
         other_epoch.is_err(),
         "a unit in another epoch is not ready for a claim"
     );
     let (request, answer) = holder.request(&absent, PartitionClaimStep::Release);
-    let not_held = holder.answer_at_once(&mut instances, &mut steps, false, request, answer);
+    let not_held = holder.answer_at_once(
+        &mut instances,
+        &mut steps,
+        Some(holder_start(7)),
+        request,
+        answer,
+    );
     assert!(
         matches!(not_held, Ok(PartitionClaimOutcome::NotHeld)),
         "a key the unit does not hold is not held"
     );
     let (request, answer) = holder.request(&absent, PartitionClaimStep::Forget);
-    let not_held = holder.answer_at_once(&mut instances, &mut steps, false, request, answer);
+    let not_held = holder.answer_at_once(
+        &mut instances,
+        &mut steps,
+        Some(holder_start(7)),
+        request,
+        answer,
+    );
     assert!(
         matches!(not_held, Ok(PartitionClaimOutcome::Forgotten)),
         "a key the unit does not hold is already forgotten"
     );
     let (request, answer) = holder.request(&released, PartitionClaimStep::Release);
-    let released_again = holder.answer_at_once(&mut instances, &mut steps, false, request, answer);
-    assert!(
-        matches!(released_again, Ok(PartitionClaimOutcome::Released(_))),
-        "a released key answers with its released state again"
+    let released_again = holder.answer_at_once(
+        &mut instances,
+        &mut steps,
+        Some(holder_start(7)),
+        request,
+        answer,
+    );
+    let Ok(PartitionClaimOutcome::Released { start, .. }) = released_again else {
+        panic!("a released key answers with its released state again");
+    };
+    assert_eq!(
+        start,
+        holder_start(6),
+        "the released state names the start that released it"
     );
     let (request, answer) = holder.request(&released, PartitionClaimStep::Forget);
-    let forgotten = holder.answer_at_once(&mut instances, &mut steps, false, request, answer);
+    let forgotten = holder.answer_at_once(
+        &mut instances,
+        &mut steps,
+        Some(holder_start(7)),
+        request,
+        answer,
+    );
     assert!(
         matches!(forgotten, Ok(PartitionClaimOutcome::Forgotten)),
         "a released key is forgotten on the spot"
@@ -832,7 +872,7 @@ async fn a_holder_forgets_a_running_key_once_its_branch_has_stopped() {
     let mut steps = UnitSteps::new();
 
     let (request, mut answer) = holder.request(&running, PartitionClaimStep::Forget);
-    let started = holder.take(&mut instances, &mut steps, false, request);
+    let started = holder.take(&mut instances, &mut steps, Some(holder_start(7)), request);
     assert!(
         matches!(started, HolderStepStart::Started),
         "a running key's forget stops its branch as a step"
