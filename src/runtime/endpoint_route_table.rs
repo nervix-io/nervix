@@ -791,7 +791,18 @@ impl<T> EndpointIntakeRoutes<T> {
             RouteTableInstallation::Awaiting => EndpointResolution::Uninstalled,
         }
     }
+}
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "a schedule application, the start and end of an ingestor's source, a domain's \
+                  stop and the node's shutdown each change the table once; requests and \
+                  connections only read what they publish"
+    )
+)]
+impl<T> EndpointIntakeRoutes<T> {
     /// The current table, for the change whose turn it is to derive the next one from.
     fn derive(&self) -> EndpointRouteTable<T> {
         EndpointRouteTable::clone(&self.current.load())

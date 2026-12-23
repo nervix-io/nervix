@@ -1531,7 +1531,9 @@ mod tests {
         );
         assert_eq!(
             unacknowledged_resume.bound,
-            WaitBound::Clause("resume, client disconnect, or intake ending")
+            WaitBound::Clause(
+                "resume, the ingestor's next run, client disconnect, or intake ending"
+            )
         );
         assert_eq!(bounds.deadline_keys(), Vec::new());
     }

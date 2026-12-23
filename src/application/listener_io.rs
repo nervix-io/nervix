@@ -75,6 +75,11 @@ pub(in crate::application) struct OwedAnswers(watch::Sender<usize>);
 impl OwedAnswers {
     /// Runs `answer`, the node's work on one answer, to its end, and owes the client that answer
     /// while the client has to wait for it. An answer that is ready at once keeps no one waiting.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "polls the answer its caller prepared for one request or \
+                                   frame; the effects of that work belong to the caller")
+    )]
     pub(in crate::application) async fn owe_until_ready<T>(
         &self,
         mut answer: Pin<&mut impl Future<Output = T>>,
