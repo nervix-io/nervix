@@ -76,10 +76,9 @@ impl WasmCheckpointState {
 }
 
 /// One branch's checkpoint progress as its owning runtime samples it. A fingerprint is a
-/// fixed-size opaque identity, never a branch value; `None` is the unparametrized execution.
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
+/// fixed-size opaque identity, never a branch value; `None` is the unparametrized execution. The
+/// sample stays on its owner, which pages or counts it there.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WasmCheckpointInspection {
     pub branch: Option<BranchKeyFingerprint>,
     pub state: WasmCheckpointState,
@@ -413,10 +412,19 @@ impl WasmBranchStateInspection {
 /// What the live guests of one execution unit's branches hold on the unit's owner: how many guests,
 /// and the bytes their linear memory and tables are charged together.
 #[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
 )]
 pub struct WasmUnitGuests {
-    pub unit: Unit,
     pub guests: u64,
     pub bytes: u64,
 }
@@ -436,6 +444,18 @@ pub struct WasmUnitStateInspection {
     pub progress: WasmStateProgress,
     pub recoveries: WasmRecoveryCounts,
     pub branches: Vec<WasmBranchStateInspection>,
+}
+
+/// What the description of a WASM processor prints of one execution unit, as the unit's owner
+/// reports it.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub struct WasmUnitDescription {
+    pub unit: Unit,
+    /// The unit's lifetimes and its counts over all of its branches, without branch entries.
+    pub state: WasmUnitStateInspection,
+    pub guests: WasmUnitGuests,
 }
 
 /// One unit's page and whether selected entries remain after its last entry.

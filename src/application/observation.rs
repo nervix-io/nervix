@@ -39,7 +39,6 @@ use nervix_interconnect::{
     DataflowNodeStatusResponse as RemoteDataflowNodeStatusResponse,
     DescribeIngestorRequest as RemoteDescribeIngestorRequest,
     DescribeLookupRequest as RemoteDescribeLookupRequest,
-    DescribeMetricsEnvelope as RemoteDescribeMetricsEnvelope,
     DescribeMetricsRequest as RemoteDescribeMetricsRequest,
     DescribeRelayRequest as RemoteDescribeRelayRequest,
     DescribeRelayResponse as RemoteDescribeRelayResponse, IngestorDescribeEnvelope,
@@ -57,7 +56,7 @@ use nervix_models::{
     HttpIngestor, IngestorEntity, IngestorInput, IngestorName, LookupName, LookupQuery, Model,
     ModelKind, ModelName, NodeRef, NodeSchedule, ParseAsType, ResourceDescription, ResourceId,
     ResourceName, ResourceUsage, ResourceVersion, ResourceVersionDescription,
-    ResourceVersionEntries, SchemaName, UniquelyKindedModel, Unit, UnitKind,
+    ResourceVersionEntries, SchemaName, UniquelyKindedModel, Unit, UnitKind, WasmProcessorName,
 };
 use tracing::{debug, warn};
 
@@ -126,6 +125,13 @@ pub(in crate::application) enum ObservationError {
     },
     #[error("remote describe failed: {failure}")]
     RemoteDescribeFailure { failure: RemoteOperationFailure },
+    #[error(
+        "failed to summarize the guest state of wasm processor '{processor}' in domain '{domain}'"
+    )]
+    SummarizeGuestState {
+        domain: DomainName,
+        processor: WasmProcessorName,
+    },
     #[error("hash map '{name}' in domain '{domain}' has no execution node")]
     NoLookupExecutionNode {
         domain: DomainName,
@@ -1037,51 +1043,35 @@ impl SessionServiceImpl {
         scheduled_node: Option<&NodeSchedule>,
     ) -> error_stack::Result<Vec<String>, ObservationError> {
         let identifier = identifier.into();
-        let details = self
-            .describe_runtime_for_scheduled_node(domain, kind, identifier, scheduled_node)
-            .await?;
-        Ok(details.metrics)
-    }
-
-    async fn describe_runtime_for_scheduled_node(
-        &self,
-        domain: &DomainName,
-        kind: ModelKind,
-        identifier: impl Into<ModelName>,
-        scheduled_node: Option<&NodeSchedule>,
-    ) -> error_stack::Result<RemoteDescribeMetricsEnvelope, ObservationError> {
-        let identifier = identifier.into();
-        let metric_kind = kind.as_str().to_ascii_uppercase();
         let Some(node) = scheduled_node else {
-            return Ok(self.local_runtime_describe(domain, kind, identifier, &metric_kind));
+            return Ok(self.local_metrics(domain, kind, &identifier));
         };
         // Each partition owner, and each owner of an emitter's instances, reports the units it
         // executes.
         let placement = &node.placement;
         if placement.is_partitioned() || (kind == ModelKind::Emitter && placement.is_instanced()) {
             return self
-                .describe_partitioned_runtime(domain, kind, identifier, node)
+                .describe_partitioned_metrics(domain, kind, &identifier, node)
                 .await;
         }
         let local_node_id = self.inner.consensus.local_node_id();
         let placed = node.placed();
         if placed.executes_on(local_node_id) {
-            return Ok(self.local_runtime_describe(domain, kind, identifier, &metric_kind));
+            return Ok(self.local_metrics(domain, kind, &identifier));
         }
         let Some(owner) = placed.execution_node() else {
-            return Ok(self.local_runtime_describe(domain, kind, identifier, &metric_kind));
+            return Ok(self.local_metrics(domain, kind, &identifier));
         };
-        self.remote_runtime_describe(domain, kind, identifier, owner)
-            .await
+        self.remote_metrics(domain, kind, &identifier, owner).await
     }
 
-    async fn remote_runtime_describe(
+    async fn remote_metrics(
         &self,
         domain: &DomainName,
         kind: ModelKind,
-        identifier: ModelName,
+        identifier: &ModelName,
         owner: &ClusterNodeName,
-    ) -> error_stack::Result<RemoteDescribeMetricsEnvelope, ObservationError> {
+    ) -> error_stack::Result<Vec<String>, ObservationError> {
         self.inner
             .interconnect
             .request(
@@ -1095,52 +1085,33 @@ impl SessionServiceImpl {
             .await
             .change_context(ObservationError::RemoteDescribeRequest {
                 domain: domain.clone(),
-                entity: NodeRef::new(kind, identifier),
+                entity: NodeRef::new(kind, identifier.clone()),
                 node: owner.clone(),
             })?
             .result
             .map_err(|failure| Report::new(ObservationError::RemoteDescribeFailure { failure }))
     }
 
-    fn local_runtime_describe(
+    /// The lines of the metrics this node keeps of one graph node.
+    fn local_metrics(
         &self,
         domain: &DomainName,
         kind: ModelKind,
-        identifier: impl Into<ModelName>,
-        metric_kind: &str,
-    ) -> RemoteDescribeMetricsEnvelope {
-        let identifier = identifier.into();
-        let (checkpoints, guests) = if let ModelKind::WasmProcessor = kind {
-            let checkpoints = self
-                .inner
-                .runtime
-                .inspect_wasm_processor_state_for(domain, identifier.clone());
-            let guests = self
-                .inner
-                .runtime
-                .wasm_unit_guests_for(domain, identifier.clone());
-            (checkpoints, guests)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        RemoteDescribeMetricsEnvelope {
-            metrics: self
-                .inner
-                .runtime
-                .describe_metrics_for(domain, metric_kind, identifier),
-            checkpoints,
-            guests,
-        }
+        identifier: &ModelName,
+    ) -> Vec<String> {
+        let metric_kind = kind.as_str().to_ascii_uppercase();
+        self.inner
+            .runtime
+            .describe_metrics_for(domain, &metric_kind, identifier.clone())
     }
 
     pub(in crate::application) async fn handle_describe_metrics_request(
         &self,
         request: RemoteDescribeMetricsRequest,
-    ) -> Result<RemoteDescribeMetricsEnvelope, RemoteOperationFailure> {
+    ) -> Result<Vec<String>, RemoteOperationFailure> {
         self.prepare_owner_control_request(&request.domain, request.kind, &request.name)
             .await?;
-        let metric_kind = request.kind.as_str().to_ascii_uppercase();
-        Ok(self.local_runtime_describe(&request.domain, request.kind, &request.name, &metric_kind))
+        Ok(self.local_metrics(&request.domain, request.kind, &request.name))
     }
 
     pub(in crate::application) async fn handle_describe_ingestor_request(
@@ -1500,87 +1471,21 @@ impl SessionServiceImpl {
                 ));
             }
         };
-        let (scheduled_node, inherited_units) = {
-            let schedule = self.inner.consensus.current_schedule().await;
-            let node = NodeRef::new(ModelKind::WasmProcessor, describe.name.clone());
-            match schedule.domain(domain) {
-                Some(domain) => match domain.node(&node) {
-                    Some(placed) => {
-                        let epoch = placed
-                            .node
-                            .partition_parametrizer()
-                            .and_then(|parametrizer| {
-                                domain.schedule.partition_epochs.get(parametrizer)
-                            });
-                        (
-                            Some(placed.cloned()),
-                            placed.node.has_inherited_partition_state(epoch),
-                        )
-                    }
-                    None => (None, false),
-                },
-                None => (None, false),
-            }
-        };
-
-        let runtime_details = match self
-            .describe_runtime_for_scheduled_node(
-                domain,
-                ModelKind::WasmProcessor,
-                &describe.name,
-                scheduled_node.as_ref(),
-            )
+        let description = match self
+            .wasm_processor_description(domain, &describe.name)
             .await
         {
-            Ok(metrics) => metrics,
-            Err(message) => return command_error(format!("{message:#}")),
-        };
-        let summaries = match scheduled_node.as_ref() {
-            Some(node) => {
-                let checkpoints = if inherited_units {
-                    match self
-                        .inherited_wasm_checkpoints(domain, &ModelName::from(&describe.name), node)
-                        .await
-                    {
-                        Ok(checkpoints) => checkpoints,
-                        Err(error) => return command_error(format!("{error:#}")),
-                    }
-                } else {
-                    let mut by_unit = std::collections::BTreeMap::<
-                        Unit,
-                        Vec<nervix_models::WasmCheckpointInspection>,
-                    >::new();
-                    for checkpoint in runtime_details.checkpoints {
-                        let unit = node.placed().unit_of_branch(checkpoint.branch.as_ref());
-                        if let Some(unit) = unit {
-                            by_unit.entry(unit).or_default().push(checkpoint);
-                        }
-                    }
-                    by_unit
-                };
-                match wasm_state::wasm_unit_summaries(node, checkpoints) {
-                    Ok(summaries) => summaries,
-                    Err(error) => {
-                        return command_error(format!(
-                            "failed to summarize the guest state of wasm processor '{}' in domain \
-                             '{}': {error:#}",
-                            describe.name.as_str(),
-                            domain.as_str()
-                        ));
-                    }
-                }
-            }
-            None => Vec::new(),
+            Ok(description) => description,
+            Err(error) => return command_error(format!("{error:#}")),
         };
         command_described(
             format_wasm_processor_describe_output(
                 &describe.name,
                 &processor,
-                scheduled_node.as_ref(),
-                &summaries,
-                &runtime_details.guests,
+                description.scheduled.as_ref(),
+                &description.units,
             ),
-            runtime_details.metrics,
+            description.metrics,
         )
     }
 
@@ -2364,7 +2269,7 @@ mod tests {
             peer.as_str(),
         );
         let error = service
-            .describe_runtime_for_scheduled_node(
+            .describe_metrics_for_scheduled_node(
                 &domain,
                 ModelKind::Junction,
                 named::<ModelName>("events"),

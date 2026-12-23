@@ -476,9 +476,11 @@ reports the same typed refusal in place of each of them, as in
 lines with its partition, as in `partition 1 rows: 1`, and the materialized relay summary with the
 label of its placement line, as in `partition 1: rows: 1`. `DESCRIBE WASM PROCESSOR` reports the
 default generation, the latest reset, the counts of branches whose copies or saves lag or failed and
-of recoveries, and the published revision, the persisted revision and each replica's. These
-summaries read no row, tensor, key or guest value. The materialized relay summary uses the owner's
-stored state when the domain is stopped.
+of recoveries, and the published revision, the persisted revision and each replica's. It asks each
+node that executes units of the processor once for all of them, and the node counts, so the
+description holds for any number of branches. A node that is gone fails that command, because its
+metrics are missing too. These summaries read no row, tensor, key or guest value. The materialized
+relay summary uses the owner's stored state when the domain is stopped.
 
 A summary has no time limit, neither per unit nor for the whole command, and never reports
 `deadline`. The serving node asks every unit's owner at the same time and waits for each one for as

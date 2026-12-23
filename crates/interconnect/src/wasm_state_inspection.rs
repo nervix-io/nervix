@@ -1,9 +1,10 @@
-//! The bounded owner-page operation for WASM processor guest-state inspection.
+//! The owner operations of WASM processor inspection: one unit's bounded guest-state page, and what
+//! a description prints of every unit a node executes.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Typed WASM state page requests, their replies, the archived bounds of one branch
-//!   entry's own facts and of what each assigned replica adds to them, and the archived measures
-//!   that keep a reply carrying guest-state descriptions within its request class.
+//! - **Owns.** Typed WASM state page and processor description requests, their replies, the archived
+//!   bounds of one branch entry's own facts and of what each assigned replica adds to them, and the
+//!   archived measures that keep a reply carrying guest-state descriptions within its request class.
 //! - **Depends on.** State and WASM inspection vocabulary, the execution limits and the
 //!   interconnect request contract.
 //! - **Must not know.** Plexus, session envelopes, rendering, checkpoint storage or owner selection.
@@ -20,11 +21,11 @@ use nervix_execution::Executor;
 use nervix_models::{
     ClusterNodeIdentity, DomainName, StateInspectionBranchSelection, StateInspectionOrigin,
     StateInspectionRejection, Unit, WasmBranchStateInspection, WasmProcessorName,
-    WasmStateEntryKey, WasmUnitStateInspection,
+    WasmStateEntryKey, WasmUnitDescription, WasmUnitStateInspection,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
-use crate::{DuplexSetupDeadline, InterconnectDuplexRequest, PoolClass};
+use crate::{DuplexSetupDeadline, InterconnectDuplexRequest, PoolClass, RemoteOperationFailure};
 
 /// The archived size one branch entry's own facts cannot exceed without its replicas: its optional
 /// 32-byte fingerprint, checkpoint and recovery with the longest command reference the vocabulary
@@ -162,6 +163,34 @@ impl InterconnectDuplexRequest for ReadWasmStatePage {
     const SETUP_DEADLINE: DuplexSetupDeadline = DuplexSetupDeadline::Liveness;
 }
 
+/// Asks a node for everything `DESCRIBE` prints of a WASM processor's units it executes. The node
+/// counts its branches itself and answers one unit at a time, so its answer grows with its units
+/// alone, and no frame grows with either.
+#[derive(Debug, Clone, PartialEq, Eq, Archive, Serialize, Deserialize)]
+pub struct DescribeWasmProcessorUnits {
+    pub domain: DomainName,
+    pub processor: WasmProcessorName,
+}
+
+/// One answer to [`DescribeWasmProcessorUnits`]. The normal end of the stream tells the asking node
+/// that every unit the answering node executes was reported. A refusal is its stream's only answer.
+#[derive(Debug, Clone, PartialEq, Eq, Archive, Serialize, Deserialize)]
+pub enum WasmProcessorDescriptionFrame {
+    /// The lines of the metrics the answering node keeps of the processor.
+    Metrics(Vec<String>),
+    Unit(WasmUnitDescription),
+    Refused(RemoteOperationFailure),
+}
+
+impl InterconnectDuplexRequest for DescribeWasmProcessorUnits {
+    type Item = ();
+    type Response = WasmProcessorDescriptionFrame;
+
+    const NAME: &'static str = "stream_wasm_processor_description";
+    const CLASS: PoolClass = PoolClass::Commands;
+    const SETUP_DEADLINE: DuplexSetupDeadline = DuplexSetupDeadline::Liveness;
+}
+
 #[cfg(all(
     test,
     not(any(feature = "shuttle", feature = "turmoil", feature = "loom"))
@@ -172,34 +201,17 @@ mod tests {
     use nervix_arbitrary::Arbitrary;
     use nervix_models::{
         BranchKeyFingerprint, ClusterNodeIncarnation, ClusterNodeName, CommandExecutionReference,
-        FieldName, MAX_NAME_LEN, ParseAsType, StateInspectionStage, WasmCheckpointCounts,
-        WasmCheckpointState, WasmGuestStateDescription, WasmGuestStateField, WasmGuestStateRender,
-        WasmGuestStateRenderStage, WasmGuestStateSection, WasmRecoveryCounts,
+        FieldName, MAX_NAME_LEN, ModelKind, ParseAsType, StateInspectionStage,
+        WasmCheckpointCounts, WasmCheckpointState, WasmGuestStateDescription, WasmGuestStateField,
+        WasmGuestStateRender, WasmGuestStateRenderStage, WasmGuestStateSection, WasmRecoveryCounts,
         WasmRecoveryInspection, WasmReplicaProgress, WasmSavedStateRejection, WasmStateGeneration,
         WasmStateProgress, WasmStateRecoveryOutcome, WasmStateReset, WasmStateResetInspection,
-        WasmStateResetReadiness, WasmStateResetReason, WasmStateResetScope,
+        WasmStateResetReadiness, WasmStateResetReason, WasmStateResetScope, WasmUnitGuests,
         WasmUnitStateInspection, WasmUnitStatePage,
     };
 
     use super::*;
-    use crate::RkyvMessage;
-
-    async fn assert_message_round_trip<M>(message: M)
-    where
-        M: RkyvMessage + Clone + PartialEq + std::fmt::Debug,
-    {
-        let executor = Executor::default();
-        let class = PoolClass::Management;
-        let (encoded, _charge) = message
-            .clone()
-            .encode_rkyv(executor.clone(), class, class.payload_limit(&executor))
-            .await
-            .assured("the bounded current message encodes");
-        let (decoded, _charge) = M::decode_rkyv(executor, class, encoded)
-            .await
-            .assured("the current message decodes");
-        assert_eq!(decoded, message);
-    }
+    use crate::{RemoteOperationSubject, RkyvMessage};
 
     fn generation(arbitrary: &mut Arbitrary<'_>) -> WasmStateGeneration {
         WasmStateGeneration::try_from(arbitrary.positive_u64().get())
@@ -557,7 +569,7 @@ mod tests {
         };
         runtime.block_on(async {
             for frame in page_frames(origin, page) {
-                assert_wasm_frame_round_trip(frame).await;
+                assert_stream_round_trip::<ReadWasmStatePage, _>(frame).await;
             }
         });
     }
@@ -574,18 +586,24 @@ mod tests {
         frames
     }
 
-    async fn assert_wasm_frame_round_trip(frame: WasmStatePageFrame) {
+    /// `message`, a request or an answer of the stream `R` opens, crosses that stream's codec
+    /// unchanged.
+    async fn assert_stream_round_trip<R, M>(message: M)
+    where
+        R: InterconnectDuplexRequest,
+        M: RkyvMessage + Clone + PartialEq + std::fmt::Debug,
+    {
         let executor = Executor::default();
-        let codec = crate::DuplexCodec::of::<ReadWasmStatePage>(&executor);
+        let codec = crate::DuplexCodec::of::<R>(&executor);
         let encoded = codec
-            .encode(frame.clone())
+            .encode(message.clone())
             .await
-            .assured("bounded frame encodes");
+            .assured("a bounded message encodes");
         let decoded = codec
-            .decode::<WasmStatePageFrame>(encoded.bytes)
+            .decode::<M>(encoded.bytes)
             .await
-            .assured("stream frame decodes");
-        assert_eq!(decoded.item, frame);
+            .assured("a stream's message decodes");
+        assert_eq!(decoded.item, message);
     }
 
     /// One page request addressed to `target`.
@@ -638,6 +656,56 @@ mod tests {
         page_frames(origin, page(arbitrary))
     }
 
+    /// One request for what a processor's description prints of its units.
+    fn description_request(arbitrary: &mut Arbitrary<'_>) -> DescribeWasmProcessorUnits {
+        DescribeWasmProcessorUnits {
+            domain: arbitrary.name(),
+            processor: arbitrary.name(),
+        }
+    }
+
+    /// Every frame a node answers `request` with: a refusal, or its metric lines and each of its
+    /// units.
+    fn description_answer(
+        arbitrary: &mut Arbitrary<'_>,
+        request: &DescribeWasmProcessorUnits,
+    ) -> Vec<WasmProcessorDescriptionFrame> {
+        if arbitrary.entropy().flag() {
+            let subject = RemoteOperationSubject::entity(
+                &request.domain,
+                ModelKind::WasmProcessor,
+                request.processor.clone(),
+            );
+            let failure = match arbitrary.entropy().byte() % 4 {
+                0 => RemoteOperationFailure::rejected(subject),
+                1 => RemoteOperationFailure::unavailable(subject),
+                2 => RemoteOperationFailure::not_ready(subject),
+                _ => RemoteOperationFailure::failed(subject, arbitrary.name_text()),
+            };
+            return vec![WasmProcessorDescriptionFrame::Refused(failure)];
+        }
+        let mut lines = Vec::new();
+        for _ in 0..arbitrary.entropy().byte() % 4 {
+            lines.push(arbitrary.name_text());
+        }
+        let mut frames = vec![WasmProcessorDescriptionFrame::Metrics(lines)];
+        for _ in 0..arbitrary.entropy().byte() % 4 {
+            let unit = arbitrary.unit();
+            let mut state = page(arbitrary).state;
+            state.branches.clear();
+            let guests = WasmUnitGuests {
+                guests: arbitrary.entropy().any_u64(),
+                bytes: arbitrary.entropy().any_u64(),
+            };
+            frames.push(WasmProcessorDescriptionFrame::Unit(WasmUnitDescription {
+                unit,
+                state,
+                guests,
+            }));
+        }
+        frames
+    }
+
     #[test]
     fn bolero_wasm_state_page_messages_round_trip() {
         let runtime = nervix_primitives::runtime::Builder::new_current_thread()
@@ -652,58 +720,16 @@ mod tests {
                 let target = arbitrary.node_identity();
                 let request = request(&mut arbitrary, target.clone());
                 let frames = answer(&mut arbitrary, target);
-                let inherited = crate::DescribeInheritedWasmStateRequest {
-                    domain: arbitrary.name(),
-                    processor: arbitrary.name(),
-                };
-                let mut units = Vec::new();
-                for _ in 0..arbitrary.entropy().byte() % 5 {
-                    let unit = arbitrary.unit();
-                    let mut checkpoints = Vec::new();
-                    for _ in 0..arbitrary.entropy().byte() % 5 {
-                        let branch = if arbitrary.entropy().flag() {
-                            Some(arbitrary.branch_fingerprint())
-                        } else {
-                            None
-                        };
-                        checkpoints.push(nervix_models::WasmCheckpointInspection {
-                            branch,
-                            state: checkpoint(&mut arbitrary),
-                        });
-                    }
-                    units.push((unit, checkpoints));
-                }
-                let inherited_reply = crate::DescribeInheritedWasmStateResponse {
-                    result: if arbitrary.entropy().flag() {
-                        Err(crate::RemoteOperationFailure::unavailable(
-                            crate::RemoteOperationSubject::Entity {
-                                domain: inherited.domain.clone(),
-                                entity: nervix_models::NodeRef::new(
-                                    nervix_models::ModelKind::WasmProcessor,
-                                    inherited.processor.clone(),
-                                ),
-                            },
-                        ))
-                    } else {
-                        Ok(units)
-                    },
-                };
+                let described = description_request(&mut arbitrary);
+                let description = description_answer(&mut arbitrary, &described);
                 runtime.block_on(async {
-                    assert_message_round_trip(inherited).await;
-                    assert_message_round_trip(inherited_reply).await;
-                    let executor = Executor::default();
-                    let codec = crate::DuplexCodec::of::<ReadWasmStatePage>(&executor);
-                    let encoded = codec
-                        .encode(request.clone())
-                        .await
-                        .assured("a bounded request encodes");
-                    let decoded = codec
-                        .decode::<ReadWasmStatePage>(encoded.bytes)
-                        .await
-                        .assured("the request decodes");
-                    assert_eq!(decoded.item, request);
+                    assert_stream_round_trip::<ReadWasmStatePage, _>(request).await;
                     for frame in frames {
-                        assert_wasm_frame_round_trip(frame).await;
+                        assert_stream_round_trip::<ReadWasmStatePage, _>(frame).await;
+                    }
+                    assert_stream_round_trip::<DescribeWasmProcessorUnits, _>(described).await;
+                    for frame in description {
+                        assert_stream_round_trip::<DescribeWasmProcessorUnits, _>(frame).await;
                     }
                 });
             });
@@ -796,10 +822,19 @@ mod tests {
                 let target = arbitrary.node_identity();
                 let request = request(&mut arbitrary, target.clone());
                 let frames = answer(&mut arbitrary, target);
+                let described = description_request(&mut arbitrary);
+                let description = description_answer(&mut arbitrary, &described);
                 runtime.block_on(async {
                     let executor = Executor::default();
                     assert_damage_is_refused_or_canonical(&executor, &mut arbitrary, request).await;
                     for frame in frames {
+                        nervix_primitives::task::consume_budget().await;
+                        assert_damage_is_refused_or_canonical(&executor, &mut arbitrary, frame)
+                            .await;
+                    }
+                    assert_damage_is_refused_or_canonical(&executor, &mut arbitrary, described)
+                        .await;
+                    for frame in description {
                         nervix_primitives::task::consume_budget().await;
                         assert_damage_is_refused_or_canonical(&executor, &mut arbitrary, frame)
                             .await;
@@ -976,8 +1011,8 @@ mod tests {
             },
         });
         assert!(WasmStatePageFrame::archived_entry_bytes(&entry) <= room);
-        runtime.block_on(assert_wasm_frame_round_trip(WasmStatePageFrame::Branch(
-            entry,
-        )));
+        runtime.block_on(assert_stream_round_trip::<ReadWasmStatePage, _>(
+            WasmStatePageFrame::Branch(entry),
+        ));
     }
 }

@@ -2728,12 +2728,9 @@ and the existing bounded state-store retention removes them locally.
 
 The leader forwards coordinated reset requests with a typed reason, so a guest request, operator
 request, transaction effect, and rejected-snapshot recovery keep their provenance across nodes.
-The existing remote describe exchange returns typed facts of each branch's guest state from the
-execution owner: its generation, its published and persisted revision, the revision each assigned
-replica reported, and whether its latest save failed. The receiver combines them with its scheduled
-binding, reset, and recovery facts, accepting only branches of the schedule's current generation.
-This read makes no save, has none offered or written, and takes no ownership. A replica that has
-reported nothing to this owner is listed without a revision.
+[WASM State Page Operation](#wasm-state-page-operation) lists a unit's lifetimes and copies branch by
+branch, and [WASM Processor Description Operation](#wasm-processor-description-operation) counts
+them. Neither makes a save, has one offered or written, or takes ownership.
 
 A replica acknowledges a branch-state checkpoint — WASM guest state, deduplicator and window state,
 and the branch lifecycle that names the branches — only after it has written the checkpoint to its
@@ -2750,10 +2747,8 @@ offers it ([Naming a new branch to its
 replicas](./data-plane-concurrency.md#naming-a-new-branch-to-its-replicas)).
 Every catch-up round of a replica synchronizes the
 owner's branch lifecycle before it installs any branch checkpoint, and the replica refuses a
-checkpoint of a branch that lifecycle does not name, as for a branch the owner has evicted.
-Guest state is the exception: it is kept for an evicted key's return, so a replica installs a
-guest's checkpoint for any branch. [WASM State And Recovery](./wasm-state.md#copies) describes how a
-guest's saves reach the replicas.
+checkpoint of a branch that lifecycle does not name, as for a branch the owner has evicted. [WASM
+State And Recovery](./wasm-state.md#copies) describes how a guest's saves reach the replicas.
 
 A replica catches the branch-keyed entities it replicates up in rounds, one replica task for each
 entity, through two replication-class request kinds and, when a checkpoint advanced, a bulk stream.
@@ -4162,3 +4157,28 @@ instead of issuing a continuation that cannot advance. The coordinator applies
 The owner uses the carried duration on its own clock to bound revision waits and scratch renders.
 Each completed entry can keep flowing to the client while the owner renders the next. Branches cross
 the interconnect only as fingerprints. Guest state values stay at the owner.
+
+## WASM Processor Description Operation
+
+`stream_wasm_processor_description` opens a duplex stream in the Commands class to a node that
+executes units of a WASM processor, and names the domain and the processor. `DESCRIBE WASM
+PROCESSOR` asks each such node once. The node answers from its own committed schedule: first the
+lines of the metrics it keeps of the processor, then one record for each unit it executes, in unit
+order. A unit's record carries its default lifetime and its latest reset, its counts over all of
+its branches and recoveries, the newest revision any of its branches has published, written to disk
+and copied to each replica, and what its live guests hold. A replica that has reported nothing to
+the owner has no revision. A branch counts in the unit the schedule gives its key to. While an
+external producer places the processor's keys, or placed them before a transition of its partitions
+that has not retired, it counts in the unit that holds its state.
+
+The owner counts, so a unit's record is as large for one branch as for all of them, and each unit's
+record is a frame of its own. A processor with any number of branches and units has a description.
+
+A node refuses a processor that its schedule does not have, or that it does not execute, with the
+typed refusal of every remote control operation, as the only record of its stream. The asking node
+takes a unit from the owner its own schedule names, because a unit's former owner can still report
+it while the unit moves. A unit nobody reported, as one whose new owner has not applied the schedule
+yet, keeps its scheduled lifetimes and counts nothing. An owner that is gone, or whose stream breaks
+off, fails the command, as an owner of any other kind's metrics does. The operation has no deadline
+of its own, so a busy owner costs time. It makes no save, has none offered or written, and takes no
+ownership.
