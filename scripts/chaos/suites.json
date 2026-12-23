@@ -918,6 +918,13 @@
           "run": ["replaced-owner"]
         },
         {
+          "id": "held-rows",
+          "shard": 15,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of State Replication 03",
+          "run": ["held-rows", "--nodes", "3"]
+        },
+        {
           "id": "repartition-holder-loss",
           "shard": 18,
           "budget_minutes": 24,

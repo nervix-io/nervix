@@ -1157,12 +1157,14 @@ waits, as the unit's loop does beside an attempt; the event runs alone while it 
 - An inspection of a reorderer or a correlator is answered at once, from the ready copy of what the
   branch held as the event began ([State Inspection](./state-inspection.md#concurrency)). It never
   waits for the event's wait for a worker or for memory, and never sees part of the event.
-- A checkpoint that publishes nothing from the live state is answered at once: a reorderer's, a
-  correlator's and a junction's, and the backup cut of an inferencer, whose carried state the branch
-  published at the end of the last batch that advanced it, and of a WASM guest, whose last
-  callback's checkpoint already holds its state. A deduplicator's and a window's checkpoint, and a
-  handoff's checkpoint of an inferencer or a WASM guest, publish the live state, which holds part of
-  an event while one runs, so they wait for the event's end. A backup cut and a handoff send them
+- A checkpoint that publishes nothing from the live state is answered at once: a correlator's and a
+  junction's, and the backup cut of a reorderer, whose rows a backup leaves out, of an inferencer,
+  whose carried state the branch published at the end of the last batch that advanced it, and of a
+  WASM guest, whose last callback's checkpoint already holds its state. A deduplicator's and a
+  window's checkpoint, and a handoff's checkpoint of an inferencer or a WASM guest, publish the live
+  state, which holds part of an event while one runs, so they wait for the event's end. A handoff's
+  checkpoint of a reorderer publishes that the branch holds nothing, because the move cuts its rows,
+  and waits for the event's end too. A backup cut and a handoff send them
   only after their drain has waited for the batch in hand, so they wait at most for a tick, a flush
   or a retry the branch began before. A checkpoint's own work, a WASM guest's save and its wait for
   the replicas included, then runs as an event of its own, beside further commands.
@@ -1174,8 +1176,8 @@ waits, as the unit's loop does beside an attempt; the event runs alone while it 
   retry of parked messages takes a message out of the processor's queue only once the state it
   waits for was read, so a drop that arrives during the read, which can wait for another node,
   finds the message among what the processor still holds.
-- A deduplicator's, a window's or an inferencer's snapshot task asks for a publication of the whole
-  state of the branch, so the branch takes that request between two events.
+- A deduplicator's, a window's, an inferencer's or a reorderer's snapshot task asks for a
+  publication of the whole state of the branch, so the branch takes that request between two events.
 - A reorderer branch follows its unit's held-row ordering, one value the unit's handle publishes
   for all of its branches: whether the key its rows were admitted under ended. The unit publishes
   an end only when a change replaces the key, before it hands the unit over or, for a domain
@@ -1764,13 +1766,15 @@ is a synchronous decision over two full-width incarnations, and the Kani proofs
 ### Periodically snapshotted branch state
 
 `ReplicatedBranchState<C>` is the shared data-plane owner for the published state of a
-deduplicator, window or stateful inferencer branch. Its snapshot codec selects the immutable published value and
-implements persistence; the owner retains the placement, `PublishedGenerations`,
+deduplicator, window, stateful inferencer or reorderer branch. Its snapshot codec selects the
+immutable published value and implements persistence; the owner retains the placement,
+`PublishedGenerations`,
 `CheckpointReplication` and branch checkpoint-catalog registration together. Publishing replaces
 the generation before recording its revision in the catalog, and persistence advances only after
 the codec's write succeeds. Dropping the state drops its exact catalog registration. The concrete
-deduplicator, window and inferencer state types are specializations of this carrier, with no additional
-allocation or shared handle. Their live state, snapshot codecs, branch-incarnation checks and
+deduplicator, window, inferencer and reorderer state types are specializations of this carrier, with
+no additional allocation or shared handle. Their live state, snapshot codecs, branch-incarnation
+checks and
 restore/rebuild logic remain with their processor owners.
 
 `PublishedBranchState` selects the concrete state at composition and forwards publication and
@@ -1782,8 +1786,9 @@ the wake's own synchronization orders the mark before the writer reads it. The w
 dirty branch's publication no sooner than `--runtime-state-publication-interval` (1 second by
 default) after the previous request, persists a publication it has not saved at the snapshot
 cadence, and persists its last publication when the branch stops, even when its task is already
-gone. A clean branch whose publication is saved holds no timer. A window codec keeps
-its resident or quota-owned segmented write; the deduplicator keeps its resident key checkpoint.
+gone. A clean branch whose publication is saved holds no timer. A window codec and a reorderer codec
+keep their resident or quota-owned segmented write; the deduplicator keeps its resident key
+checkpoint.
 Neither a snapshot nor a replica takes the live branch state from its task.
 
 A stateful inferencer publishes the native tensor generation after each admitted batch that
@@ -1794,6 +1799,61 @@ advance the branch. The final write uses the same carrier, and eviction publishe
 generation before its exact replication route retires. Restoration validates the snapshot frame,
 model identity and branch incarnation before installing native tensors into a new session. See
 [Inferencer State And Recovery](./inferencer-state.md) for the carried state's contract.
+
+A reorderer branch publishes the rows it holds. Its task keeps them in one buffer for each output
+route, and each buffer keeps an immutable journal of its batches, which a [state
+read](#processor-state-inspection-requests) uses as well. Taking a batch in, or releasing rows, only
+sets the dirty mark. When the snapshot task asks, the branch task takes a journal copy at the end of
+its event: a few pointers, whatever the branch holds, and nothing is encoded there. Every batch
+reaches every route, and a route releases everything it holds at once, so what each route holds is
+the end of what the fullest route holds. The publication therefore keeps one list of batches, each
+with its rows, metadata, order keys, arrival sequence and received time, and for each route only how
+many of the newest batches it holds and when its flush is due. It also carries the arrival sequence
+the branch's next row takes, and the branch's incarnation. A branch that holds nothing publishes
+that once, and then nothing until it holds a row again, so a reorderer whose routes release every
+batch at once writes and sends nothing.
+
+The snapshot task encodes the publication as two sealed containers, the rows and beside them their
+order, behind a header and the route table. Rows that fit one snapshot section are encoded in
+memory. More are sealed in bounded portions on quota-owned disk and published in segments, as a
+window's are. A replica and a handoff read the copy from the owner's state store alone, never from
+an encoding in memory, so a copy larger than a memory class still reaches them. A restored branch
+opens both containers, builds its typed order keys from the second and frees it, and keeps the rows
+in the columns of the first. A domain can start again at an earlier time than the copy was taken at.
+A row received later than that then counts as received as the branch continues, and no route's flush
+is due later than one armed at that moment, so rows of a later time never hold back the rows that
+arrive behind them.
+
+A planned operation refuses the rows it cuts to their sources, so no copy may bring such a row back:
+
+- A branch that ends in a planned way, by a stop, a move, a change of the partition count or an
+  alteration, publishes that it holds nothing. The snapshot task has stored that empty copy before
+  the branch refuses its first row.
+- A handoff's checkpoint publishes the empty copy, and the branch publishes nothing more while its
+  unit is frozen. When the move is abandoned, the next publication holds the rows again.
+- An evicted branch publishes the empty copy before its replication route retires, and a branch of a
+  later lifetime of the key withdraws what an earlier one published.
+
+An enforced stop is a disruption, so the branch leaves its last copy as it is and the rows of that
+copy continue after `START`. The committed ending decides this, never which task ends first: a
+branch also ends by itself, as soon as the stopped clock refuses to be read, and it then publishes
+nothing either. The ending is installed before the clock stops, and it stays readable while the
+domain is stopped, so a node that first learns of the stop after its report was committed decides
+the same.
+
+A copy can also be older than the partition's list of branches, because a node recovers the two
+apart. A parametrized branch that a restore continued with rows therefore holds them back until its
+unit has found the branch in that list, or until input reaches the branch, which proves the same.
+The unit compares its branches with the list once its restore is complete, whenever the list
+changes, and at its maintenance cadence. It confirms the branches the list names through a one-time
+signal of each branch, and ends the others with their rows. A unit that hands its branches over
+while one of them still waits compares them once more, so an order key that ends with the unit
+releases the rows of every branch the list names. The unit finds the waiting branches in its own
+registry, so nothing else is keyed by branch. [Held Rows When A Node Is
+Lost](./processors.md#held-rows-when-a-node-is-lost) describes the contract, and the [reorderer
+state qualification
+ledger](https://github.com/nervix-io/nervix/blob/main/tests/reorderer-state-qualification-ledger.md)
+names the evidence for each guarantee.
 
 Every checkpoint writer sleeps until its next save, one snapshot interval after the previous one,
 and wakes when this node installs the cluster parameters, the announcement of which it subscribes
@@ -1881,11 +1941,12 @@ drops the retained old tasks and accepts completion.
 ### Checkpoint replication
 
 Every replicated runtime state owns its replication: the domain offsets of a Kafka ingestor, the
-state of a deduplicator, window or WASM processor branch, the tensors of an inferencer branch, a
-materialized relay, an entity's branch-aggregated metrics, and the branch lifecycle of a
-branch-keyed entity. Which of them a graph node keeps comes from the one declaration of each kind's
+state of a deduplicator, window or WASM processor branch, the tensors of an inferencer branch, the
+rows a reorderer branch holds, a materialized relay, an entity's branch-aggregated metrics, and the
+branch lifecycle of a branch-keyed entity. Which of them a graph node keeps comes from the one
+declaration of each kind's
 state, which [What Each Graph Node Keeps](control-plane.md#what-each-graph-node-keeps) describes.
-A state that declaration holds without a replica, such as the rows a reorderer holds, has no
+A state that declaration holds without a replica, such as the records a correlator holds, has no
 replication, and no task polls or offers it. On the node that owns
 a placement, the replication records the highest revision each replica reported holding on its
 stable storage, and offers the placement's newest checkpoint to the replicas that do not hold it
@@ -2120,16 +2181,18 @@ instead, as described above, and their units make no offers of their own.
 ### Replica catch-up
 
 A replica keeps each branch-keyed entity it replicates current through one replica task: the
-entity's branch lifecycle and, for a deduplicator, window or WASM processor, the state of every
-branch. The task retains the entity's lifecycle handle and alone owns what it learned: the owner's
+entity's branch lifecycle and, for a deduplicator, window, reorderer or WASM processor or an
+inferencer that declares state, the state of every branch. The task retains the entity's lifecycle
+handle and alone owns what it learned: the owner's
 catalog as far as it read it, the revision this node holds of each branch it looked at, and the
 branches it still has to fetch or acknowledge. Nothing else reads or changes that record, so it
 takes no lock.
 
 The owner keeps, with each entity's lifecycle, a catalog of the newest replicable revision of every
 branch state it owns. A branch state registers when it is created, records every revision it offers
-its replicas, each generation a deduplicator or window branch publishes and each WASM checkpoint on
-the owner's stable storage, and leaves the catalog when it goes away. A branch state that another
+its replicas, each generation a branch of the shared snapshot owner publishes and each WASM
+checkpoint on the owner's stable storage, and leaves the catalog when it goes away. A branch state
+that another
 one of the same branch replaced neither changes nor removes its successor's entry. The catalog is
 one immutable value that each change replaces by a read-copy-update, so recording a revision never
 waits for a reader and a reader never waits for a branch. Every change is numbered, and a replica
@@ -2413,7 +2476,7 @@ correlator holds keeps its share active.
 | --- | --- | --- | --- |
 | Junction | Pass-through | A row that `FROM … WHERE`, `FILTER WHERE` or every route's `WHERE` leaves out is answered at the node, any other row once every route that keeps it has handed its output to the route's relay | The input row's shares, or descendants of them when several routes keep the row |
 | Deduplicator | Pass-through | A duplicate is answered at the node as it is admitted, a first occurrence as a junction's row | As from a junction |
-| Reorderer | Pass-through | A held row keeps its share, active, until `MAX TIME` or its route's flush releases it, and is then answered as a junction's row | As from a junction |
+| Reorderer | Pass-through | A held row keeps its share, active, until `MAX TIME` or its route's flush releases it, and is then answered as a junction's row | As from a junction. A held row that a branch continues with after its node was lost carries the share of a new root of its own, started at the restore: the share it had belonged to a source that was answered already or sends the row again |
 | Correlator | Pass-through | A waiting record keeps its share, active, until it pairs or its `MAX TIME` passes. A waiting record that matched an arriving record but was not chosen, and a record a `DROP` timeout ends, are answered at the node | A pair carries the merged shares of exactly the left and right records it joins, and a timed-out record that `SEND TO` sends on carries its own |
 | Reingestor | Pass-through | Once its route has handed a descendant of the row's share to the entry point of the row's new branch | A descendant of the incoming row's share, in its new branch |
 | Inferencer | Pass-through | As a junction's row. In every mode, `STATE` included, each output row comes from exactly one admitted input row | As from a junction |
@@ -5185,6 +5248,7 @@ A family of names means each member runs independently through the recipe.
 | Resolved state replication (`src/runtime/state_replication/routing_shuttle_tests.rs`) | `shuttle_state_replacement_and_retirement_fence_frames_in_flight` exercises the production routing owner: a frame can complete only on its selected lifetime, never change a successor, and cannot enter a route after retirement. `shuttle_a_route_published_as_later_owner_histories_begin_replicates_in_the_last_one` races the publication of a state's route against two later histories of its owner: whichever comes first, the state offers its checkpoints in the last one. ArcSwap internals remain opaque; these checks cover owner use and scheduling, with no new Nervix-owned memory-ordering claim. |
 | Branch publication wake (`src/runtime/published_generation_shuttle_tests.rs`) | `shuttle_a_branch_change_racing_the_snapshot_task_wait_is_never_missed` races a branch task that changes its live state twice, marking it dirty, and publishes when asked, against the snapshot task that registers for the wake, reads the mark and asks for a publication while it is dirty: the snapshot task ends having had the last change published, and the last publication leaves the state clean. A missed wake would leave it waiting while the state is dirty, which Shuttle reports as a deadlock. |
 | Removed deduplicator branch (`src/runtime/deduplicator_branch_removal_tests.rs`) | `shuttle_a_branch_keys_next_lifetime_never_sees_the_removed_branchs_keys` drives the production unit steps, dispatch and deduplicator branch task: the partition removes a branch while its key's next record arrives and a reader keeps resolving the state the node holds for the key. Whenever the removed branch ends, the next record waits for that end, the node holds neither an entry nor a route of the removed branch once the unit applied the removal, the next branch remembers its own record alone, and no publication shows one lifetime's keys as another's. |
+| Copies of held rows (`src/runtime/reorderer/held_copy.rs`, `src/runtime/reorderer/held_copy_shuttle_tests.rs`) | `shuttle_a_stored_copy_of_held_rows_shows_the_end_of_one_event` lets a reorderer branch of two routes take and release batches while the checkpoint writer asks for its copies and reads each one batch at a time: every stored copy holds exactly what both routes held at the end of one event, no copy shows an earlier event than the copy before it, and the writer ends having stored the last event. A missed wake would leave it waiting for a changed branch, which Shuttle reports as a deadlock. `shuttle_no_copy_holds_a_row_a_graceful_end_refused` ends a branch gracefully, through the production end of its snapshot task, while the writer asks for, reads or stores a copy: the source hears that its row was refused only once the last stored copy holds no row, and nothing is stored after that. |
 | Replica catch-up announcements and the held lifecycle (`src/runtime/branch_lifecycle_state_shuttle_tests.rs`) | `shuttle_an_announced_branch_racing_the_replica_round_is_never_missed` races an owner's announcement of a branch checkpoint against the replica task taking the pending announcements and waiting for the next: the task takes it whether it lands before the take, between the take and the wait, or during the wait. `shuttle_announcements_of_one_branch_keep_the_newest_pending` delivers two announcements of one branch in either order while the task takes them: an older one never replaces a newer one still pending. `shuttle_a_saved_lifecycle_is_held_as_a_later_owner_history_begins` races a unit's save, which holds the lifecycle it formed, against the installation of a later history of the same owner, which carries the lifecycle held so far into it: the node ends up holding the saved lifecycle in the later history, never the one before it. |
 | A unit's lifecycle in a later history of its owner (`src/runtime/state_replication/lifecycle_saves_shuttle_tests.rs`) | `shuttle_a_first_lifecycle_saved_as_a_later_owner_history_begins_is_held_and_offered_in_it` and `shuttle_a_lifecycle_saved_as_a_later_owner_history_begins_is_held_and_offered_in_it` race the production save against the production installation of a later history of the same owner, before the node holds any lifecycle of the unit and after it held one: the node ends up holding the saved lifecycle in the later history, and a replica that asks is offered it there. `shuttle_an_offer_made_as_a_later_owner_history_begins_finds_its_assignment_in_it` races an offer against the same installation: an offer made in the later history finds the unit's assignment in it, so its announcer does not drop it. |
 | Backup capture, restore publication and reclamation (`src/runtime/backup_capture_fence.rs`, `src/runtime/branch_state_capture_shuttle_tests.rs`, `crates/consensus/src/restore.rs`, `materialized_state.rs`) | `shuttle_backup_cut_includes_pre_cut_branch_publication` includes every registered publication before a cut. `shuttle_a_forced_deduplicator_publication_holds_every_key_acknowledged_before_the_cut` and `shuttle_a_forced_window_publication_holds_every_step_acknowledged_before_the_cut` race a branch task's admissions or window steps against the cut's checkpoint request over the branch task's own command and input channels: once the task answers, the keyspace or window the capture reads holds every change acknowledged before the cut asked. `shuttle_a_forced_window_publication_holds_every_row_confirmed_before_the_cut` races a source that sends each row under a fresh acknowledgement root, and waits for the window to confirm it, against the same checkpoint request: the window the capture reads holds every row the window confirmed before the cut asked. The cut waits for the first acknowledged change and then races the second, because an unwaited cut reads before any acknowledgement in almost every schedule and bounds nothing. `shuttle_backup_cut_includes_pre_cut_branch_publication` explores random and PCT schedules only, since its publisher and its cut each spin while waiting for the other. Restored deduplicator and window checkpoints install through the same staged publisher and domain handle clear as the other kinds, so the restore checks below hold their installation order too; the unit test `a_restored_domain_drops_its_deduplicator_and_window_handles` requires that clear to drop both kinds' handles of the restored domain and only its own. `shuttle_restore_publication_and_handle_clear_precede_resume_and_fence_delayed_publishers` drives the applied-state authority guard against a successor generation and RESUME, requiring complete publication and cleared handles before activation. `shuttle_materialized_capture_names_exactly_its_branch_generation` races capture with an update and eviction. `shuttle_replica_synchronization_preserves_the_restored_materialized_revision` races delayed and current owner snapshots. `shuttle_restore_reclamation_holds_the_revision_through_queued_installation` races the reclamation guard with a successor generation and queued installer, requiring the borrowed revision to stay fixed through deletion and preserving the current installation. They register in the shared Shuttle inventory and use its exploration, nondeterminism and replay contract. |
@@ -5740,7 +5804,9 @@ a side released since its base outnumbers what it holds, that copy rebuilds the 
 held, so a reader walks at most three entries or changes for each one held, and a rebuild costs a
 constant amortized over the releases that start it. An entry is a row view and its arrival time,
 never an acknowledgement, so what a copy keeps alive changes no outcome; a copy keeps only the views
-a reader still copies from alive. `just bench-processor-branches` measures what a branch task spends
+a reader still copies from alive, and a reorderer branch's newest publication, which is such a copy,
+the views of the batches it lists. `just bench-processor-branches` measures what a branch task
+spends
 on each batch, a reorderer's and a correlator's included, and what the ready copy adds to a batch
 alone.
 

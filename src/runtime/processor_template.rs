@@ -100,6 +100,14 @@ pub(super) enum ProcessorTemplateError {
         processor: ModelName,
         branch: BranchScope,
     },
+    #[error(
+        "failed to restore the rows reorderer '{}' held ({branch})",
+        .processor.as_str()
+    )]
+    HeldRowsRestore {
+        processor: ModelName,
+        branch: BranchScope,
+    },
     #[error("could not bind branch domain clock")]
     BindDomainClock,
 }
@@ -241,6 +249,7 @@ impl RelayProcessorOperationNode {
                     order_by: desired_order_by,
                     max_time: desired_max_time,
                     compiled_program: desired_compiled_program,
+                    ..
                 },
             ) => {
                 if order_by != desired_order_by {
@@ -448,6 +457,15 @@ pub(super) fn wasm_instance_next_deadline(
     next_deadline
 }
 
+/// What a starting branch of a reorderer holds: the rows of its newest copy, or nothing.
+struct StartedHeldRows {
+    /// What each output route holds, in the order of the routes.
+    output_buffers: Vec<ReordererOutputBuffer>,
+    /// The arrival sequence the branch's next row takes.
+    arrival_sequence: u64,
+    held_copy: HeldRowsCopy,
+}
+
 impl RelayProcessorTemplate {
     /// An output route whose pending batches count in `held`, the line for route and collect
     /// buffers.
@@ -477,6 +495,82 @@ impl RelayProcessorTemplate {
                 .map(|output| Self::instantiate_output(output, held))
                 .collect(),
         }
+    }
+
+    /// Start what `branch` of a reorderer holds: the rows of its newest copy, each in the route of
+    /// `routes` that held it, or nothing.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "the rows a branch held are opened once, as the branch is created"
+        )
+    )]
+    async fn start_held_rows(
+        &self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        branch: ProcessorNodeBranch<'_>,
+        held_schemas: &Arc<HeldRowSchemas>,
+        executor: &Executor,
+        routes: &mut [RelayProcessorOutputNode],
+    ) -> error_stack::Result<StartedHeldRows, ProcessorTemplateError> {
+        let ProcessorNodeBranch {
+            unit,
+            key,
+            incarnation,
+        } = branch;
+        let context = || ProcessorTemplateError::HeldRowsRestore {
+            processor: self.processor.clone(),
+            branch: BranchScope::from(key),
+        };
+        let placement = runtime
+            .run_state_placement_for_unit(
+                domain,
+                RuntimeStateKind::Reorderer,
+                self.kind,
+                &self.processor,
+                unit,
+                key.clone(),
+            )
+            .change_context_lazy(context)?;
+        let publication = runtime
+            .replicated_reorderer_state(placement, held_schemas, executor)
+            .await
+            .change_context_lazy(context)?;
+        let (mut held_copy, continued) =
+            HeldRowsCopy::open(publication, held_schemas.clone(), incarnation);
+        let line = super::state_memory::line(runtime.executor());
+        let mut output_buffers = Vec::with_capacity(routes.len());
+        for _ in routes.iter() {
+            output_buffers.push(ReordererOutputBuffer::counted(&line));
+        }
+        let mut arrival_sequence = 0;
+        if let Some(continued) = continued {
+            let clock = runtime
+                .bind_domain_clock(domain)
+                .change_context(ProcessorTemplateError::BindDomainClock)?;
+            let snapshot = clock
+                .snapshot()
+                .change_context(ProcessorTemplateError::BindDomainClock)?;
+            let target = ResumedRowTarget {
+                key,
+                clock: &clock,
+                snapshot: &snapshot,
+                roots: &NewRowRoots::new(runtime.domain_ack_root_tracker(domain)),
+                routes,
+                buffers: &mut output_buffers,
+            };
+            arrival_sequence = held_copy
+                .resume(continued, target)
+                .await
+                .change_context_lazy(context)?;
+        }
+        Ok(StartedHeldRows {
+            output_buffers,
+            arrival_sequence,
+            held_copy,
+        })
     }
 
     #[cfg_attr(
@@ -646,21 +740,29 @@ impl RelayProcessorTemplate {
                 RelayProcessorOperationTemplate::Reorderer {
                     output_routes,
                     order_by,
+                    held_schemas,
                     max_time,
                     compiled_program,
                 } => {
-                    let output_routes = Self::instantiate_outputs(output_routes, &held_outputs);
-                    let line = super::state_memory::line(runtime.executor());
-                    let output_buffers = (0..output_routes.routes.len())
-                        .map(|_| ReordererOutputBuffer::counted(&line))
-                        .collect();
+                    let mut output_routes = Self::instantiate_outputs(output_routes, &held_outputs);
+                    let held = self
+                        .start_held_rows(
+                            runtime,
+                            domain,
+                            branch,
+                            held_schemas,
+                            opening.executor(runtime),
+                            &mut output_routes.routes,
+                        )
+                        .await?;
                     RelayProcessorOperationNode::Reorderer {
                         output_routes,
                         order_by: order_by.clone(),
                         max_time: *max_time,
                         compiled_program: compiled_program.clone().map(Box::new),
-                        output_buffers,
-                        arrival_sequence: 0,
+                        output_buffers: held.output_buffers,
+                        arrival_sequence: held.arrival_sequence,
+                        held_copy: held.held_copy,
                     }
                 }
                 RelayProcessorOperationTemplate::Correlator {
