@@ -35,8 +35,10 @@ use nervix_interconnect::{
     RemoteOperationFailure, RemoteOperationSubject, RuntimeStateKind,
 };
 use nervix_models::{
-    ClusterNodeName, DomainName, DomainNodeRef, DomainNodeUnitRef, ModelKind, ModelName, NodeRef,
-    ParametrizerName, PartitionEpochNumber, Timestamp, Unit, parse_duration_text,
+    BranchWasmStates, ClusterNodeName, CommandExecutionReference, DomainName, DomainNodeRef,
+    DomainNodeUnitRef, ModelKind, ModelName, NodeRef, ParametrizerName, PartitionEpochNumber,
+    Timestamp, Unit, WasmSavedStateRejection, WasmStateGeneration, WasmStateRecoveryAdmission,
+    WasmStateRecoveryOutcome, WasmStateResetScope, parse_duration_text,
 };
 use nervix_primitives::{
     publication::ArcSwap,
@@ -66,11 +68,14 @@ use crate::{
 type BranchMap = GenericHashMap<BranchKey, BranchTableEntry, ahash::RandomState, DefaultSharedPtr>;
 type BranchViewMap = GenericOrdMap<ViewKey, BranchViewEntry, DefaultSharedPtr>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct BranchTableEntry {
     pub(super) incarnation: u64,
     pub(super) draining: bool,
     pending_forget: Option<Unit>,
+    /// What the lifetime records about the guest state of each WASM processor the partition
+    /// divides: its own generation and its recovery budget.
+    pub(super) wasm: BranchWasmStates,
 }
 
 /// The owner's immutable publication. Only the owner constructs its next value.
@@ -115,8 +120,8 @@ pub(super) struct BranchViewEntry {
 }
 
 impl BranchViewEntry {
-    pub(super) fn decision(&self) -> Option<BranchTableEntry> {
-        self.decision
+    pub(super) fn decision(&self) -> Option<&BranchTableEntry> {
+        self.decision.as_ref()
     }
 
     pub(super) fn parts(&self) -> &BranchParts {
@@ -141,16 +146,16 @@ pub(super) struct BranchTableView {
 }
 
 impl BranchTableView {
-    pub(super) fn entry(&self, key: &BranchKey) -> Option<BranchTableEntry> {
-        self.branches.get(&ViewKey(key.clone()))?.decision
+    pub(super) fn entry(&self, key: &BranchKey) -> Option<&BranchTableEntry> {
+        self.branches.get(&ViewKey(key.clone()))?.decision.as_ref()
     }
 
     /// Every branch the owner holds, draining or not, with its decision. A removed branch whose
     /// parts are still stopping on this node no longer exists, so it is not among them.
-    pub(super) fn decided(&self) -> impl Iterator<Item = (&BranchKey, BranchTableEntry)> {
+    pub(super) fn decided(&self) -> impl Iterator<Item = (&BranchKey, &BranchTableEntry)> {
         self.branches
             .iter()
-            .filter_map(|(key, entry)| Some((key.key(), entry.decision?)))
+            .filter_map(|(key, entry)| Some((key.key(), entry.decision.as_ref()?)))
     }
 
     /// The branch's parts on this node, also while a removed branch's parts are still stopping.
@@ -204,7 +209,8 @@ impl BranchTableView {
             match change.kind {
                 BranchDecisionKind::Create | BranchDecisionKind::Keep => {
                     if change.kind == BranchDecisionKind::Keep
-                        && next.branches.get(&view_key)?.decision?.incarnation != change.incarnation
+                        && next.branches.get(&view_key)?.decision.as_ref()?.incarnation
+                            != change.incarnation
                     {
                         return None;
                     }
@@ -214,6 +220,7 @@ impl BranchTableView {
                             incarnation: change.incarnation,
                             draining: false,
                             pending_forget: None,
+                            wasm: change.wasm.clone(),
                         },
                     );
                 }
@@ -224,11 +231,18 @@ impl BranchTableView {
                     }
                     entry.draining = true;
                 }
+                BranchDecisionKind::Record => {
+                    let entry = next.branches.get_mut(&view_key)?.decision.as_mut()?;
+                    if entry.incarnation != change.incarnation {
+                        return None;
+                    }
+                    entry.wasm = change.wasm.clone();
+                }
                 BranchDecisionKind::Remove => {
                     if next
                         .branches
                         .get(&view_key)
-                        .and_then(|entry| entry.decision)
+                        .and_then(|entry| entry.decision.as_ref())
                         .is_some_and(|entry| entry.incarnation == change.incarnation)
                     {
                         next.remove_decision(&view_key);
@@ -254,6 +268,7 @@ impl BranchTableView {
                     incarnation: entry.incarnation,
                     draining: entry.draining,
                     pending_forget: None,
+                    wasm: entry.wasm.clone(),
                 },
             );
         }
@@ -272,6 +287,7 @@ impl BranchTableView {
                     incarnation: entry.incarnation,
                     draining: entry.draining,
                     pending_forget: None,
+                    wasm: entry.wasm.clone(),
                 },
             );
         }
@@ -333,7 +349,7 @@ impl BranchTableView {
 /// The only mutable branch registry for one scheduled partition. Its value is unit because the
 /// branch's actual runtime parts remain with their follower units until the later migration tasks.
 pub(super) struct ParametrizerPartition {
-    pub(super) registry: BranchRegistry<BranchKey, ()>,
+    pub(super) registry: BranchRegistry<BranchKey, BranchWasmStates>,
     pub(super) table: BranchTable,
     pub(super) subject: BranchPartitionSubject,
     pub(super) limit: NonZeroUsize,
@@ -382,19 +398,20 @@ impl ParametrizerPartition {
         limit: NonZeroUsize,
         ttl: std::time::Duration,
         peers: Vec<ClusterNodeName>,
-        registry: BranchRegistry<BranchKey, ()>,
+        registry: BranchRegistry<BranchKey, BranchWasmStates>,
     ) -> Self {
         let mut table = BranchTable {
             version: registry.version(),
             ..BranchTable::default()
         };
-        for entry in registry.snapshot_entries() {
+        for entry in registry.snapshot_entries_with(BranchWasmStates::clone) {
             table.branches.insert(
                 entry.key,
                 BranchTableEntry {
                     incarnation: entry.incarnation,
                     draining: false,
                     pending_forget: None,
+                    wasm: entry.wasm,
                 },
             );
         }
@@ -416,16 +433,23 @@ impl ParametrizerPartition {
 
     /// Restore one lifetime directly into the partition owner's registry and published table.
     /// The checkpoint's revision is installed after its final entry.
-    fn restore_entry(&mut self, key: BranchKey, last_ingestion: Timestamp, incarnation: u64) {
+    fn restore_entry(
+        &mut self,
+        key: BranchKey,
+        last_ingestion: Timestamp,
+        incarnation: u64,
+        wasm: BranchWasmStates,
+    ) {
         self.limit_needs_trim = true;
         self.registry
-            .insert_restored(key.clone(), last_ingestion, incarnation, ());
+            .insert_restored(key.clone(), last_ingestion, incarnation, wasm.clone());
         self.table.branches.insert(
             key,
             BranchTableEntry {
                 incarnation,
                 draining: false,
                 pending_forget: None,
+                wasm: wasm.clone(),
             },
         );
     }
@@ -466,6 +490,7 @@ impl ParametrizerPartition {
                     key: BranchKey::to_remote_key(&Some(key)),
                     incarnation,
                     kind: BranchDecisionKind::Remove,
+                    wasm: BranchWasmStates::none(),
                 }
             })
             .collect();
@@ -570,6 +595,7 @@ impl ParametrizerPartition {
                         .branches
                         .remove(&key)
                         .verified("the kept branch has one published table entry");
+                    let wasm = entry.wasm.clone();
                     self.table.branches.insert(key.clone(), entry);
                     self.table.version = self.registry.version();
                     BranchTablePublication {
@@ -579,6 +605,7 @@ impl ParametrizerPartition {
                             key: BranchKey::to_remote_key(&Some(key.clone())),
                             incarnation,
                             kind: BranchDecisionKind::Keep,
+                            wasm,
                         }],
                     }
                 });
@@ -600,9 +627,11 @@ impl ParametrizerPartition {
                         key: BranchKey::to_remote_key(&Some(retired)),
                         incarnation,
                         kind: BranchDecisionKind::Remove,
+                        wasm: BranchWasmStates::none(),
                     });
                 }
-                self.registry.insert_changed(key.clone(), accepted_at, ());
+                self.registry
+                    .insert_changed(key.clone(), accepted_at, BranchWasmStates::none());
                 let incarnation = self
                     .registry
                     .incarnation_of(&key)
@@ -613,6 +642,7 @@ impl ParametrizerPartition {
                         incarnation,
                         draining: false,
                         pending_forget: None,
+                        wasm: BranchWasmStates::none(),
                     },
                 );
                 self.table.version = self.registry.version();
@@ -620,6 +650,7 @@ impl ParametrizerPartition {
                     key: BranchKey::to_remote_key(&Some(key)),
                     incarnation,
                     kind: BranchDecisionKind::Create,
+                    wasm: BranchWasmStates::none(),
                 });
                 PlacedBranch {
                     incarnation,
@@ -674,10 +705,15 @@ impl ParametrizerPartition {
                 key: BranchKey::to_remote_key(&Some(retired)),
                 incarnation: old_incarnation,
                 kind: BranchDecisionKind::Remove,
+                wasm: BranchWasmStates::none(),
             });
         }
-        self.registry
-            .insert_restored(key.clone(), last_activity, incarnation, ());
+        self.registry.insert_restored(
+            key.clone(),
+            last_activity,
+            incarnation,
+            BranchWasmStates::none(),
+        );
         self.registry.set_version(
             self.registry
                 .version()
@@ -691,6 +727,9 @@ impl ParametrizerPartition {
                 incarnation,
                 draining: false,
                 pending_forget: Some(holder),
+                // A claimed key keeps its lifetime, and its WASM guest state is placed under this
+                // unit's generations, as a claim has always placed it, so it starts no record.
+                wasm: BranchWasmStates::none(),
             },
         );
         self.table.version = self.registry.version();
@@ -702,6 +741,7 @@ impl ParametrizerPartition {
             key: BranchKey::to_remote_key(&Some(key.clone())),
             incarnation,
             kind: BranchDecisionKind::Create,
+            wasm: BranchWasmStates::none(),
         });
         let publication = BranchTablePublication {
             subject: self.subject.clone(),
@@ -762,6 +802,12 @@ impl ParametrizerPartition {
         }
         let publication = origin_changed.then(|| {
             self.table.version = self.registry.version();
+            let wasm = self
+                .table
+                .branches
+                .get(key)
+                .map(|entry| entry.wasm.clone())
+                .verified("the reported branch has one published table entry");
             BranchTablePublication {
                 subject: self.subject.clone(),
                 version: self.table.version,
@@ -769,6 +815,7 @@ impl ParametrizerPartition {
                     key: BranchKey::to_remote_key(&Some(key.clone())),
                     incarnation,
                     kind: BranchDecisionKind::Keep,
+                    wasm,
                 }],
             }
         });
@@ -821,6 +868,7 @@ impl ParametrizerPartition {
                     key: BranchKey::to_remote_key(&Some(key.clone())),
                     incarnation: entry.incarnation,
                     kind: BranchDecisionKind::Drain,
+                    wasm: BranchWasmStates::none(),
                 }],
             }),
         )
@@ -851,8 +899,76 @@ impl ParametrizerPartition {
                 key: BranchKey::to_remote_key(&Some(key.clone())),
                 incarnation,
                 kind: BranchDecisionKind::Remove,
+                wasm: BranchWasmStates::none(),
             }],
         })
+    }
+
+    /// Forget what every lifetime records about the guest state of a WASM processor `kept` does
+    /// not name, as a processor that left the schedule ended every lifetime of its guest state. The
+    /// owner's next resynchronization publishes the changed records.
+    pub(super) fn forget_wasm_records_except(&mut self, kept: &BTreeSet<ModelName>) {
+        let changed = self.registry.record_states(|state| {
+            let mut next = BranchWasmStates::clone(state);
+            if next.retain_processors(|processor| kept.contains(processor)) {
+                return Some(next);
+            }
+            None
+        });
+        if !changed {
+            return;
+        }
+        // The table publishes each held lifetime's record, so the same change keeps it equal.
+        for (_, entry) in self.table.branches.iter_mut() {
+            entry
+                .wasm
+                .retain_processors(|processor| kept.contains(processor));
+        }
+        self.table.version = self.registry.version();
+        self.needs_resync = true;
+    }
+
+    /// Change what `key`'s lifetime `incarnation` records about WASM guest state through `change`,
+    /// and publish the record when it changed. `None` when this partition no longer holds that
+    /// lifetime, whose record ended with it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies one change to the lifetime's WASM record")
+    )]
+    pub(super) fn change_wasm_record<R>(
+        &mut self,
+        key: &BranchKey,
+        incarnation: u64,
+        change: impl FnOnce(&mut BranchWasmStates) -> R,
+    ) -> Option<(R, Option<BranchTablePublication>)> {
+        if self.registry.incarnation_of(key) != Some(incarnation) {
+            return None;
+        }
+        let current = self.registry.get(key)?;
+        let mut next = BranchWasmStates::clone(&current);
+        let result = change(&mut next);
+        if next == *current {
+            return Some((result, None));
+        }
+        self.registry.record_state(key, next.clone());
+        let entry = self
+            .table
+            .branches
+            .get_mut(key)
+            .verified("a lifetime this registry holds has one published table entry");
+        entry.wasm = next.clone();
+        self.table.version = self.registry.version();
+        let publication = BranchTablePublication {
+            subject: self.subject.clone(),
+            version: self.table.version,
+            changes: vec![BranchDecisionChange {
+                key: BranchKey::to_remote_key(&Some(key.clone())),
+                incarnation,
+                kind: BranchDecisionKind::Record,
+                wasm: next,
+            }],
+        };
+        Some((result, Some(publication)))
     }
 
     pub(super) fn expire(&mut self, now: Timestamp) -> Option<BranchTablePublication> {
@@ -892,6 +1008,7 @@ impl ParametrizerPartition {
                 key: BranchKey::to_remote_key(&Some(key)),
                 incarnation,
                 kind: BranchDecisionKind::Remove,
+                wasm: BranchWasmStates::none(),
             });
         }
         if changes.is_empty() {
@@ -909,6 +1026,17 @@ impl ParametrizerPartition {
 
 /// A node's one view of a partition, and its owner state only when the schedule places the
 /// partition here. Tokio's mutex admits place requests in their arrival order.
+/// One WASM processor's guest state in one lifetime of one branch: what a request to the owner of
+/// the branch's partition names when it records a generation or a recovery attempt there.
+pub(crate) struct BranchWasmLifetime<'a> {
+    pub(crate) domain: &'a DomainName,
+    pub(crate) parametrizer: &'a ParametrizerName,
+    pub(crate) key: &'a BranchKey,
+    /// The branch's lifetime on its partition.
+    pub(crate) incarnation: u64,
+    pub(crate) processor: ModelName,
+}
+
 pub(super) struct ParametrizerPartitionService {
     pub(super) subject: BranchPartitionSubject,
     scheduled_owner: ClusterNodeName,
@@ -1120,7 +1248,7 @@ pub(super) enum FollowedBranch {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(super) enum BranchOwnershipError {
+pub(crate) enum BranchOwnershipError {
     #[error("the scheduled parametrizer partition is not available")]
     Unavailable,
     #[error("the key does not belong to the scheduled parametrizer partition")]
@@ -1200,12 +1328,13 @@ impl Runtime {
             .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))?;
         let entries = owner
             .registry
-            .snapshot_entries()
+            .snapshot_entries_with(BranchWasmStates::clone)
             .into_iter()
             .map(|entry| BranchSnapshotEntry {
                 key: Some(entry.key),
                 last_ingestion: entry.last_ingestion,
                 incarnation: entry.incarnation,
+                wasm: entry.wasm,
             })
             .collect::<Vec<_>>();
         let payload = super::branch_lru_state::encode_branch_lru_snapshot(&entries)
@@ -1268,7 +1397,7 @@ impl Runtime {
         parametrizer: &ParametrizerName,
         transition: &UnitPartitionTransition,
         key: &BranchKey,
-        holds: impl Fn(BranchTableEntry) -> bool,
+        holds: impl Fn(&BranchTableEntry) -> bool,
     ) -> Option<bool> {
         // A shrink keeps the previous count's extra units scheduled until their processor
         // state has moved. Their owner views still name live incarnations before a new
@@ -1692,6 +1821,245 @@ impl Runtime {
         Ok(incarnation)
     }
 
+    /// The parametrizer that divides the WASM processor `processor` of `domain`, as this node's
+    /// execution revision resolves it. `None` for an unparametrized processor.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a reset, a recovery decision or an inspection resolves one processor's \
+                      parametrizer once"
+        )
+    )]
+    pub(crate) fn wasm_processor_parametrizer(
+        &self,
+        domain: &DomainName,
+        processor: &ModelName,
+    ) -> Option<ParametrizerName> {
+        let execution = self.inner.executions.get(domain)?;
+        let node = execution
+            .revision
+            .nodes
+            .get(&NodeRef::new(ModelKind::WasmProcessor, processor.clone()))?;
+        node.resolved_parametrization
+            .as_ref()?
+            .parametrizer()
+            .cloned()
+    }
+
+    /// The recovery attempts the branches of `processor`'s units that execute on this node spent,
+    /// in unit and branch order, as this node's views of those units' partitions record them.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            observer,
+            reason = "a state inspection or an observation lists one processor's branch recovery \
+                      attempts"
+        )
+    )]
+    pub(crate) fn inspect_wasm_branch_recoveries_for(
+        &self,
+        domain: &DomainName,
+        processor: &ModelName,
+    ) -> Vec<nervix_interconnect::WasmUnitBranchRecovery> {
+        let mut recoveries = Vec::new();
+        let Some(parametrizer) = self.wasm_processor_parametrizer(domain, processor) else {
+            return recoveries;
+        };
+        let units = {
+            let Some(execution) = self.inner.executions.get(domain) else {
+                return recoveries;
+            };
+            let Some(node) = execution
+                .revision
+                .nodes
+                .get(&NodeRef::new(ModelKind::WasmProcessor, processor.clone()))
+            else {
+                return recoveries;
+            };
+            let dispatcher = self.inner.remote_dispatcher.load_full();
+            let local = dispatcher
+                .as_deref()
+                .map(crate::runtime::RemoteDispatcher::local_node_id);
+            node.units
+                .keys()
+                .copied()
+                .filter(|unit| Self::scheduled_unit_executes_locally(node, *unit, local))
+                .collect::<Vec<_>>()
+        };
+        for unit in units {
+            let Some(service) = self.installed_branch_partition(domain, &parametrizer, unit) else {
+                continue;
+            };
+            let view = service.view.load();
+            for (key, entry) in view.decided() {
+                let Some(attempt) = entry
+                    .wasm
+                    .of(processor)
+                    .and_then(|state| state.recovery.attempt())
+                else {
+                    continue;
+                };
+                recoveries.push(nervix_interconnect::WasmUnitBranchRecovery {
+                    unit,
+                    recovery: nervix_models::WasmBranchRecovery {
+                        branch: key.fingerprint(),
+                        recovery: attempt.clone(),
+                    },
+                });
+            }
+        }
+        recoveries.sort_by_key(|recovery| (recovery.unit, recovery.recovery.branch));
+        recoveries
+    }
+
+    /// The generation `processor`'s guest state started of its own in the current lifetime of
+    /// `key`'s branch, as this node's view of the branch's partition records it. `None` when the
+    /// view holds no such record.
+    pub(crate) fn current_branch_wasm_generation(
+        &self,
+        domain: &DomainName,
+        processor: &ModelName,
+        key: &BranchKey,
+    ) -> Option<WasmStateGeneration> {
+        let parametrizer = self.wasm_processor_parametrizer(domain, processor)?;
+        let subject = self
+            .branch_partition_subject(domain, &parametrizer, key)
+            .ok()?;
+        let service = self.branch_partition_service(&subject).ok()?;
+        let view = service.view.load();
+        view.entry(key)?.wasm.generation_of(processor)
+    }
+
+    /// The generation `processor`'s guest state started of its own in `key`'s lifetime
+    /// `incarnation`, as this node's view of the key's partition records it. `None` when the view
+    /// records none for that lifetime.
+    pub(super) fn recorded_branch_wasm_generation(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        key: &BranchKey,
+        incarnation: u64,
+        processor: &ModelName,
+    ) -> Option<WasmStateGeneration> {
+        let subject = self
+            .branch_partition_subject(domain, parametrizer, key)
+            .ok()?;
+        let service = self.branch_partition_service(&subject).ok()?;
+        let view = service.view.load();
+        let entry = view.entry(key)?;
+        if entry.incarnation != incarnation {
+            return None;
+        }
+        entry.wasm.generation_of(processor)
+    }
+
+    /// Ask the owner of the branch's partition to record that `lifetime` began `generation` of its
+    /// processor's guest state, as a coordinated reset of that one branch commits. Answered once
+    /// the owner saved and published the record.
+    pub(super) async fn record_branch_wasm_generation(
+        &self,
+        lifetime: BranchWasmLifetime<'_>,
+        generation: WasmStateGeneration,
+    ) -> error_stack::Result<(), BranchOwnershipError> {
+        let BranchWasmLifetime {
+            domain,
+            parametrizer,
+            key,
+            incarnation,
+            processor,
+        } = lifetime;
+        let subject = self.branch_partition_subject(domain, parametrizer, key)?;
+        let answer = self
+            .send_branch_ownership_request(
+                &subject,
+                BranchOwnershipRequest::BeginWasmGeneration {
+                    subject: subject.clone(),
+                    key: BranchKey::to_remote_key(&Some(key.clone())),
+                    incarnation,
+                    processor,
+                    generation,
+                },
+            )
+            .await?;
+        match answer {
+            BranchOwnershipAnswer::WasmRecorded { .. } => Ok(()),
+            _ => Err(Report::new(BranchOwnershipError::UnexpectedAnswer)),
+        }
+    }
+
+    /// Ask the owner of the branch's partition what the refused `generation` of its processor's
+    /// guest state in `lifetime` is entitled to. The owner records an admitted attempt in the
+    /// branch's entry before it answers.
+    pub(crate) async fn admit_branch_wasm_recovery(
+        &self,
+        lifetime: BranchWasmLifetime<'_>,
+        generation: WasmStateGeneration,
+        rejection: WasmSavedStateRejection,
+    ) -> error_stack::Result<WasmStateRecoveryAdmission, BranchOwnershipError> {
+        let BranchWasmLifetime {
+            domain,
+            parametrizer,
+            key,
+            incarnation,
+            processor,
+        } = lifetime;
+        let subject = self.branch_partition_subject(domain, parametrizer, key)?;
+        let answer = self
+            .send_branch_ownership_request(
+                &subject,
+                BranchOwnershipRequest::AdmitWasmRecovery {
+                    subject: subject.clone(),
+                    key: BranchKey::to_remote_key(&Some(key.clone())),
+                    incarnation,
+                    processor,
+                    generation,
+                    rejection,
+                },
+            )
+            .await?;
+        match answer {
+            BranchOwnershipAnswer::WasmRecovery(admission) => Ok(admission),
+            _ => Err(Report::new(BranchOwnershipError::UnexpectedAnswer)),
+        }
+    }
+
+    /// Record at the owner of the branch's partition what the admitted recovery attempt `request`
+    /// of its processor's guest state in `lifetime` achieved. Returns whether it was the
+    /// unresolved attempt the entry recorded.
+    pub(crate) async fn settle_branch_wasm_recovery(
+        &self,
+        lifetime: BranchWasmLifetime<'_>,
+        request: CommandExecutionReference,
+        outcome: WasmStateRecoveryOutcome,
+    ) -> error_stack::Result<bool, BranchOwnershipError> {
+        let BranchWasmLifetime {
+            domain,
+            parametrizer,
+            key,
+            incarnation,
+            processor,
+        } = lifetime;
+        let subject = self.branch_partition_subject(domain, parametrizer, key)?;
+        let answer = self
+            .send_branch_ownership_request(
+                &subject,
+                BranchOwnershipRequest::SettleWasmRecovery {
+                    subject: subject.clone(),
+                    key: BranchKey::to_remote_key(&Some(key.clone())),
+                    incarnation,
+                    processor,
+                    request,
+                    outcome,
+                },
+            )
+            .await?;
+        match answer {
+            BranchOwnershipAnswer::WasmRecoverySettled { settled } => Ok(settled),
+            _ => Err(Report::new(BranchOwnershipError::UnexpectedAnswer)),
+        }
+    }
+
     pub(super) async fn withdraw_entrypoint_branch(
         &self,
         domain: &DomainName,
@@ -2070,7 +2438,9 @@ impl Runtime {
                     &changed_key,
                     Some(BranchEvictionReason::Lru),
                 ),
-                BranchDecisionKind::Keep | BranchDecisionKind::Drain => {}
+                BranchDecisionKind::Keep
+                | BranchDecisionKind::Drain
+                | BranchDecisionKind::Record => {}
             }
         }
         service.publish(&publication);
@@ -2193,12 +2563,13 @@ impl Runtime {
             .change_context(BranchOwnershipError::StatePlacement)?;
         let entries = owner
             .registry
-            .snapshot_entries()
+            .snapshot_entries_with(BranchWasmStates::clone)
             .into_iter()
             .map(|entry| BranchSnapshotEntry {
                 key: Some(entry.key),
                 last_ingestion: entry.last_ingestion,
                 incarnation: entry.incarnation,
+                wasm: entry.wasm,
             })
             .collect::<Vec<_>>();
         let payload = super::branch_lru_state::encode_branch_lru_snapshot(&entries)
@@ -2338,6 +2709,7 @@ impl TestBranchPartition {
                     key: BranchKey::to_remote_key(&Some(key)),
                     incarnation,
                     kind,
+                    wasm: BranchWasmStates::none(),
                 })
                 .collect(),
         };
@@ -2395,6 +2767,7 @@ fn test_table_view(
                 key: BranchKey::to_remote_key(&Some(key)),
                 incarnation,
                 draining: false,
+                wasm: BranchWasmStates::none(),
             })
             .collect(),
     )

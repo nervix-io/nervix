@@ -431,6 +431,8 @@ async fn a_wasm_state_reset_keeps_the_report_of_the_task_that_did_not_apply_it()
             request,
             WasmStateResetScope::AllBranches,
             WasmStateResetReason::Operator,
+            nervix_models::WasmStateGeneration::try_from(2)
+                .assured("the reset begins the processor's second generation"),
         ),
     }];
 

@@ -25,6 +25,8 @@ use super::*;
 pub(crate) struct WasmStateRecoveryRequest {
     placement: RuntimeStatePlacement,
     generation: WasmStateGeneration,
+    /// The branch lifetime whose save was refused, absent for unparametrized execution.
+    incarnation: Option<u64>,
     rejection: WasmSavedStateRejection,
     unit: Option<Unit>,
     /// Held until the control plane has answered. Without it, every record arriving for a refused
@@ -52,6 +54,21 @@ impl WasmStateRecoveryRequest {
     /// The guest-state lifetime the owner was refused.
     pub(crate) const fn generation(&self) -> WasmStateGeneration {
         self.generation
+    }
+
+    /// The unit whose placement holds the refused guest state.
+    pub(crate) fn placement_unit(&self) -> Unit {
+        self.placement.unit
+    }
+
+    /// The key of the refused branch, absent for unparametrized execution.
+    pub(crate) fn key(&self) -> Option<&BranchKey> {
+        self.placement.branch_key.as_ref()
+    }
+
+    /// The branch lifetime whose save was refused, absent for unparametrized execution.
+    pub(crate) const fn incarnation(&self) -> Option<u64> {
+        self.incarnation
     }
 
     /// The guest's verdict on the refused snapshot.
@@ -132,6 +149,7 @@ impl Runtime {
     pub(in crate::runtime) fn raise_wasm_state_recovery(
         &self,
         state: &ReplicatedWasmProcessorState,
+        lifetime: nervix_branches::BranchLifetime,
         rejection: WasmSavedStateRejection,
     ) {
         let placement = &state.placement;
@@ -147,6 +165,7 @@ impl Runtime {
         let request = WasmStateRecoveryRequest {
             placement: placement.clone(),
             generation,
+            incarnation: lifetime.incarnation(),
             rejection,
             unit: self.wasm_lifetime_unit(&placement.domain, &placement.identifier, placement.unit),
             _waiting: waiting,

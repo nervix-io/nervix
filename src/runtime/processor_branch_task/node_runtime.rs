@@ -150,10 +150,7 @@ pub(in crate::runtime) async fn run_processor_unit(
     .verified("the registry validated these processor inputs before the node was started");
     let mut next_expiration_scan = Instant::now() + expiration_scan_interval;
     let mut next_lru_snapshot = Instant::now() + runtime_handle.state_snapshot_interval();
-    let mut reset_fence = template
-        .wasm_state_reset
-        .clone()
-        .filter(|reset| reset.phase() == nervix_models::WasmStateResetPhase::Publishing);
+    let mut reset_fence = WasmStateResetFence::of_published(template.wasm_state_reset.as_ref());
     let mut prepared_reset = None::<PreparedWasmStateReset>;
     let mut moves = None::<ProcessorPartitionMoves>;
     // The first batch of a key the unit had not seen, waiting for its branch's build, which goes on
@@ -824,7 +821,7 @@ pub(in crate::runtime) async fn run_processor_unit(
                 let branch = input.batch.key.as_ref().map(BranchKey::fingerprint);
                 if reset_fence
                     .as_ref()
-                    .is_some_and(|reset| reset.scope().contains(branch.as_ref()))
+                    .is_some_and(|fence| fence.contains(branch.as_ref()))
                 {
                     for ack in input.batch.acks.iter() {
                         ack.no_ack("WASM guest-state reset is not ready for this branch");
@@ -1132,9 +1129,8 @@ pub(in crate::runtime) async fn run_processor_unit(
                     )
                     .await;
                     if result.is_ok() {
-                        reset_fence = template.wasm_state_reset.clone().filter(|reset| {
-                            reset.phase() == nervix_models::WasmStateResetPhase::Publishing
-                        });
+                        reset_fence =
+                            WasmStateResetFence::of_published(template.wasm_state_reset.as_ref());
                     }
                     response
                         .send(result)
@@ -1156,7 +1152,7 @@ pub(in crate::runtime) async fn run_processor_unit(
                 ProcessorNodeCommand::ApplyWasmStateReset { reset, response } => {
                     match reset.phase() {
                         nervix_models::WasmStateResetPhase::Publishing => {
-                            reset_fence = Some(reset.clone());
+                            reset_fence = WasmStateResetFence::of_published(Some(&reset));
                             let reset_context = ProcessorWasmStateResetContext::new(
                                 &runtime_handle,
                                 &domain,

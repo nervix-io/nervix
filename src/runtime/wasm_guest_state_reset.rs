@@ -138,6 +138,11 @@ impl GuestWasmStateResetRequest {
         self.branch.branch.as_ref()
     }
 
+    /// The key of the branch that asked, absent for unparametrized execution.
+    pub(crate) fn key(&self) -> Option<&BranchKey> {
+        self.key.as_ref()
+    }
+
     pub(crate) fn unit(&self) -> Option<Unit> {
         self.branch.unit
     }

@@ -3,14 +3,14 @@ use nervix_arbitrary::{Arbitrary, Domain};
 use nonzero_ext::nonzero;
 
 use crate::{
-    AckMode, BranchKeyFingerprint, ClusterNodeName, ClusterSchedule, CommandExecutionReference,
-    CreateIngestor, CreateJunction, CreateRelay, CreateSchema, DomainName, DomainSchedule,
-    DomainWrites, EndpointIngestMode, FlushPolicy, HttpEndpointIngestor, HttpIngestor,
-    IngestQuiesceMode, IngestorEntity, Model, ModelKind, NodeParametrization, NodeRef,
-    NodeSchedule, PlacementGroup, ProcessorInputs, ProcessorOutput, ProcessorOutputs,
-    RelayParametrization, ResolvedParametrization, ScheduledDomain, ScheduledNode,
-    SchemaFingerprint, SyslogIngestMode, SyslogIngestor, SyslogListenerIngestor, Unit, UnitRecord,
-    WasmStateResetReason, WasmStateResetScope,
+    AckMode, ClusterNodeName, ClusterSchedule, CommandExecutionReference, CreateIngestor,
+    CreateJunction, CreateRelay, CreateSchema, DomainName, DomainSchedule, DomainWrites,
+    EndpointIngestMode, FlushPolicy, HttpEndpointIngestor, HttpIngestor, IngestQuiesceMode,
+    IngestorEntity, Model, ModelKind, NodeParametrization, NodeRef, NodeSchedule, PlacementGroup,
+    ProcessorInputs, ProcessorOutput, ProcessorOutputs, RelayParametrization,
+    ResolvedParametrization, ScheduledDomain, ScheduledNode, SchemaFingerprint, SyslogIngestMode,
+    SyslogIngestor, SyslogListenerIngestor, Unit, UnitRecord, WasmStateResetReason,
+    WasmStateResetScope,
 };
 
 #[test]
@@ -727,7 +727,7 @@ fn a_relay_scheduled_as_partitions_takes_no_guest_state_lifetime_or_reset() {
     relay.placement.begin_wasm_state_generation();
     relay
         .placement
-        .begin_wasm_branch_state_generation(BranchKeyFingerprint::new([7; 32]), None);
+        .begin_wasm_unit_state_generation(Unit::partition(0));
     let request = CommandExecutionReference::parse("reset-tenant-events")
         .expect("the reset reference must be valid");
     let published = relay.placement.begin_wasm_state_reset(

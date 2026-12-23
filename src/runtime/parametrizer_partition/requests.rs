@@ -119,7 +119,9 @@ impl Runtime {
                         &key,
                         Some(BranchEvictionReason::Lru),
                     ),
-                    BranchDecisionKind::Keep | BranchDecisionKind::Drain => {}
+                    BranchDecisionKind::Keep
+                    | BranchDecisionKind::Drain
+                    | BranchDecisionKind::Record => {}
                 }
             }
             service.publish(publication);
@@ -228,6 +230,154 @@ impl Runtime {
         Ok(BranchOwnershipAnswer::Reported)
     }
 
+    /// Answer a request that changes what one lifetime records about WASM guest state: the
+    /// generation a reset of the branch began, or the recovery attempt a refused lifetime spends or
+    /// settles. A changed record is saved and published before the answer, so the answer is never
+    /// ahead of what the partition's followers and its saved registry hold.
+    async fn answer_wasm_record(
+        &self,
+        request: BranchOwnershipRequest,
+    ) -> Result<BranchOwnershipAnswer, RemoteOperationFailure> {
+        let (subject, key, incarnation) = match &request {
+            BranchOwnershipRequest::BeginWasmGeneration {
+                subject,
+                key,
+                incarnation,
+                ..
+            }
+            | BranchOwnershipRequest::AdmitWasmRecovery {
+                subject,
+                key,
+                incarnation,
+                ..
+            }
+            | BranchOwnershipRequest::SettleWasmRecovery {
+                subject,
+                key,
+                incarnation,
+                ..
+            } => (subject.clone(), key.clone(), *incarnation),
+            _ => unreachable!("only a WASM record request is dispatched to this handler"),
+        };
+        let service = self
+            .branch_partition_service(&subject)
+            .map_err(|_| RemoteOperationFailure::unavailable(subject_failure(&subject)))?;
+        let key = BranchKey::from_remote_key(key)
+            .ok()
+            .flatten()
+            .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
+        let mut owner = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one partition owner lock records one lifetime's WASM guest-state record",
+            service.owner.lock().await,
+        );
+        if !self.serves_branch_partition(&subject) {
+            return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
+        }
+        let owner = owner
+            .as_mut()
+            .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
+        if owner.subject != subject {
+            return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
+        }
+        let _backup_publication = self.backup_publication(&subject.domain);
+        let (answer, publication) = match request {
+            BranchOwnershipRequest::BeginWasmGeneration {
+                processor,
+                generation,
+                ..
+            } => {
+                let changed = owner.change_wasm_record(&key, incarnation, |record| {
+                    record.begin_generation(processor, generation)
+                });
+                // A reset of a lifetime that ended has nothing to begin: the branch's guest state
+                // ended with it.
+                let Some((_, publication)) = changed else {
+                    return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
+                };
+                (
+                    BranchOwnershipAnswer::WasmRecorded {
+                        version: owner.table.version,
+                    },
+                    publication,
+                )
+            }
+            BranchOwnershipRequest::AdmitWasmRecovery {
+                processor,
+                generation,
+                rejection,
+                ..
+            } => {
+                let request =
+                    WasmStateResetScope::Branch(key.fingerprint()).recovery_request(generation);
+                let changed = owner.change_wasm_record(&key, incarnation, |record| {
+                    // The branch already began a later lifetime of its own, so the refused one
+                    // was replaced and there is nothing left to discard.
+                    if record
+                        .generation_of(&processor)
+                        .is_some_and(|own| own > generation)
+                    {
+                        return WasmStateRecoveryAdmission::AlreadyRecovered;
+                    }
+                    record
+                        .recovery_of(processor)
+                        .admit(generation, rejection, request)
+                });
+                match changed {
+                    Some((admission, publication)) => {
+                        (BranchOwnershipAnswer::WasmRecovery(admission), publication)
+                    }
+                    // A lifetime that ended took its refused guest state with it.
+                    None => (
+                        BranchOwnershipAnswer::WasmRecovery(
+                            WasmStateRecoveryAdmission::AlreadyRecovered,
+                        ),
+                        None,
+                    ),
+                }
+            }
+            BranchOwnershipRequest::SettleWasmRecovery {
+                processor,
+                request,
+                outcome,
+                ..
+            } => {
+                let changed = owner.change_wasm_record(&key, incarnation, |record| {
+                    record.recovery_of(processor).settle(&request, outcome)
+                });
+                match changed {
+                    Some((settled, publication)) => (
+                        BranchOwnershipAnswer::WasmRecoverySettled { settled },
+                        publication,
+                    ),
+                    None => (
+                        BranchOwnershipAnswer::WasmRecoverySettled { settled: false },
+                        None,
+                    ),
+                }
+            }
+            _ => unreachable!("only a WASM record request is dispatched to this handler"),
+        };
+        if let Some(publication) = publication {
+            service.publish(&publication);
+            self.persist_partition_registry(owner).map_err(|error| {
+                RemoteOperationFailure::failed(subject_failure(&subject), format!("{error:#}"))
+            })?;
+            if let Err(error) = nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "a changed WASM guest-state record is sent to the partition followers before the \
+                 change is answered",
+                self.send_partition_publication(owner, publication),
+            )
+            .await
+            {
+                owner.needs_resync = true;
+                return Err(error);
+            }
+        }
+        Ok(answer)
+    }
+
     /// Answer an authenticated request. A remote follower installs exactly the owner's published
     /// transition, while only the scheduled owner may change a registry.
     pub(crate) async fn answer_branch_ownership(
@@ -298,6 +448,11 @@ impl Runtime {
                 Ok(BranchOwnershipAnswer::Published {
                     version: publication.version,
                 })
+            }
+            record @ (BranchOwnershipRequest::BeginWasmGeneration { .. }
+            | BranchOwnershipRequest::AdmitWasmRecovery { .. }
+            | BranchOwnershipRequest::SettleWasmRecovery { .. }) => {
+                self.answer_wasm_record(record).await
             }
             BranchOwnershipRequest::ReplaceTable { subject, version } => {
                 if self.branch_partition_owner(&subject).as_ref().ok() != Some(peer) {
@@ -396,6 +551,7 @@ impl Runtime {
                     key: BranchKey::to_remote_key(&Some(key.clone())),
                     incarnation: entry.incarnation,
                     draining: entry.draining,
+                    wasm: entry.wasm.clone(),
                 })
                 .collect();
             let answer = BranchOwnershipAnswer::Table {

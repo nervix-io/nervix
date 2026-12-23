@@ -923,6 +923,7 @@ impl ClaimedBranchInstall {
                 Some(key),
                 ProcessorBranchLifetime::Restored,
                 incarnation,
+                crate::runtime::BranchWasmGeneration::Recorded,
                 &opening,
             )
             .await

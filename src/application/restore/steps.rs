@@ -536,9 +536,11 @@ impl SessionServiceImpl {
                                 reference.identifier
                             )));
                         };
+                        // A restored branch starts no generation of its own: its lifecycle is
+                        // restored without one, so its save takes every branch's generation.
                         RuntimeState::WasmProcessor {
                             schema,
-                            generation: generations.of_branch(branch_fingerprint.as_ref()),
+                            generation: generations.default_generation(),
                         }
                     }
                     state => state,

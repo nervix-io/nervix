@@ -369,8 +369,7 @@ impl Runtime {
         let Some(assignment) = assignment.as_ref() else {
             return Err(superseded());
         };
-        let branch = placement.branch_key.as_ref().map(BranchKey::fingerprint);
-        if !assignment.identity.names(placement.state, branch.as_ref()) {
+        if !assignment.identity.names(placement.state) {
             return Err(superseded());
         }
         let dispatcher = self.inner.remote_dispatcher.load();
@@ -511,6 +510,57 @@ impl Runtime {
         self.inner
             .replicated_wasm_processor_states
             .remove_if(placement, |_, held| Arc::ptr_eq(held, state));
+        match self.inner.state_store.as_ref() {
+            Some(store) => store.remove_wasm_guest_state(placement),
+            None => Ok(()),
+        }
+    }
+
+    /// Remove the stored saves of the WASM branches among `ended`, the replica checkpoints an
+    /// installed branch lifecycle no longer names: a WASM branch's guest state ends with the branch,
+    /// on the replicas as on its owner.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "a replica's lifecycle installation prunes the checkpoints of the branches \
+                      it no longer names"
+        )
+    )]
+    pub(super) fn retire_ended_replica_wasm_guest_states(
+        &self,
+        ended: &[RuntimeStatePlacement],
+    ) -> RuntimeStateResult<()> {
+        let Some(store) = self.inner.state_store.as_ref() else {
+            return Ok(());
+        };
+        for placement in ended {
+            if let RuntimeState::WasmProcessor { .. } = placement.state {
+                store
+                    .remove_wasm_guest_state(placement)
+                    .change_context(RuntimeStateOperationError::Persistence)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// End this owner's guest state of `placement`, a generation a reset of its branch replaced:
+    /// its replication route, the state its branch held and its stored save.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a committed reset of one branch ends the generation it replaced once"
+        )
+    )]
+    pub(in crate::runtime) fn retire_superseded_wasm_guest_state(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
+        self.inner.state_replication_routing.retire(placement);
+        self.inner
+            .replicated_wasm_processor_states
+            .remove(placement);
         match self.inner.state_store.as_ref() {
             Some(store) => store.remove_wasm_guest_state(placement),
             None => Ok(()),

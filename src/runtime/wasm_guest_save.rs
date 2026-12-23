@@ -122,10 +122,10 @@ impl GuestSave {
     pub(super) fn open(stored: &[u8]) -> error_stack::Result<OpenedGuestSave<'_>, GuestSaveError> {
         let archived = rkyv::access::<ArchivedGuestSave, rkyv::rancor::Error>(stored)
             .map_err(|error| Report::new(GuestSaveError::Decode).attach_printable(error))?;
-        let lifetime = match archived.lifetime.as_ref() {
-            Some(incarnation) => Some(incarnation.to_native()),
-            None => None,
-        };
+        let lifetime = archived
+            .lifetime
+            .as_ref()
+            .map(|incarnation| incarnation.to_native());
         Ok(OpenedGuestSave {
             lifetime: BranchLifetime::new(lifetime),
             guest: archived.guest.as_slice(),

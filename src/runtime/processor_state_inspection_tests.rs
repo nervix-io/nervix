@@ -454,6 +454,7 @@ fn branch_channels() -> (ProcessorBranchTask, mpsc::Receiver<ProcessorBranchComm
         delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
         task: nervix_primitives::sync::blocking::Mutex::new(None),
         continued_window: false,
+        wasm_generation: None,
     };
     (branch, received)
 }

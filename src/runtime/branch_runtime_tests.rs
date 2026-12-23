@@ -81,6 +81,7 @@ async fn runtime_report_chain_branch_routing_logs() {
             &domain,
             None,
             1,
+            crate::runtime::BranchWasmGeneration::Recorded,
             &RetainedStateOpening::OnNodeExecutor,
         )
         .await
@@ -136,6 +137,7 @@ async fn materialized_membership_is_reconciled_against_the_routing_its_epoch_fol
             &domain,
             None,
             1,
+            crate::runtime::BranchWasmGeneration::Recorded,
             &RetainedStateOpening::OnNodeExecutor,
         )
         .await
@@ -197,6 +199,7 @@ async fn pending_materialized_batches_remain_visible_in_entity_drain_status() {
             &domain,
             None,
             1,
+            crate::runtime::BranchWasmGeneration::Recorded,
             &RetainedStateOpening::OnNodeExecutor,
         )
         .await
@@ -372,6 +375,7 @@ impl RequiredWaitJunction {
                 &domain,
                 None,
                 1,
+                crate::runtime::BranchWasmGeneration::Recorded,
                 &RetainedStateOpening::OnNodeExecutor,
             )
             .await

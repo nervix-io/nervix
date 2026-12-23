@@ -561,16 +561,18 @@ pub use unit_placement::{
     OwnershipStateResetCause, OwnershipTransition, RecordGeneration, ScheduledUnit, UnitRecord,
 };
 pub use wasm_state_generation::{
-    InvalidWasmStateGeneration, WasmSavedStateRejection, WasmStateGeneration, WasmStateGenerations,
-    WasmStateRecoveries, WasmStateRecovery, WasmStateRecoveryAdmission, WasmStateRecoveryOutcome,
-    WasmStateReset, WasmStateResetPhase, WasmStateResetReason, WasmStateResetScope,
+    BranchWasmState, BranchWasmStates, InvalidWasmStateGeneration, WasmSavedStateRejection,
+    WasmStateGeneration, WasmStateGenerations, WasmStateRecovery, WasmStateRecoveryAdmission,
+    WasmStateRecoveryBudget, WasmStateRecoveryOutcome, WasmStateReset, WasmStateResetPhase,
+    WasmStateResetReason, WasmStateResetScope,
 };
 pub use wasm_state_inspection::{
-    WasmBranchStateInspection, WasmCheckpointCounts, WasmCheckpointInspection, WasmCheckpointStage,
-    WasmCheckpointState, WasmGuestStateDescription, WasmGuestStateField, WasmGuestStateRender,
-    WasmGuestStateRenderStage, WasmGuestStateSection, WasmRecoveryCounts, WasmRecoveryInspection,
-    WasmStateBinding, WasmStateEntryKey, WasmStateInspectionError, WasmStateResetInspection,
-    WasmStateResetReadiness, WasmUnitStateInspection, WasmUnitStatePage, WasmUnitStateSelection,
+    WasmBranchRecovery, WasmBranchStateInspection, WasmCheckpointCounts, WasmCheckpointInspection,
+    WasmCheckpointStage, WasmCheckpointState, WasmGuestStateDescription, WasmGuestStateField,
+    WasmGuestStateRender, WasmGuestStateRenderStage, WasmGuestStateSection, WasmRecoveryCounts,
+    WasmRecoveryInspection, WasmStateBinding, WasmStateEntryKey, WasmStateInspectionError,
+    WasmStateResetInspection, WasmStateResetReadiness, WasmUnitStateInspection, WasmUnitStatePage,
+    WasmUnitStateSelection,
 };
 pub use window_model_digest::WindowModelDigest;
 pub use wire_schema_definition::{WireSchemaDefinition, WireSchemaRef};

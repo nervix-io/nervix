@@ -289,7 +289,7 @@ impl SessionServiceImpl {
 
     /// Run one reset where it is coordinated: on the leader, which serializes it with every other
     /// mutation of the domain. A request that starts on another node is forwarded there.
-    async fn coordinate_wasm_state_reset(
+    pub(in crate::application) async fn coordinate_wasm_state_reset(
         &self,
         domain: &DomainName,
         processor: &ModelName,
@@ -396,7 +396,8 @@ impl SessionServiceImpl {
 
     /// Whether the lifetime this request asked to leave behind is already gone, which is the one
     /// way a guest's request stops meaning anything. Coordinating it then would replace the
-    /// lifetime that replaced it instead.
+    /// lifetime that replaced it instead. The branch's own generation is its partition's record,
+    /// which this node, the one whose branch asked, reads from its view of the partition.
     async fn guest_wasm_state_reset_is_obsolete(
         &self,
         request: &GuestWasmStateResetRequest,
@@ -418,7 +419,15 @@ impl SessionServiceImpl {
         else {
             return true;
         };
-        generations.of_branch(request.branch_fingerprint()) != request.generation()
+        let own = match request.key() {
+            Some(key) => self.inner.runtime.current_branch_wasm_generation(
+                request.domain(),
+                request.processor(),
+                key,
+            ),
+            None => None,
+        };
+        generations.of_branch(own) != request.generation()
     }
 
     pub(in crate::application) async fn reset_wasm_processor_state(
@@ -703,7 +712,6 @@ impl SessionServiceImpl {
             RemoteWasmStateResetRuntimeAction::Prepare {
                 branch_key: plan.branch_key.clone(),
                 published: plan.published,
-                reason,
             },
         )
         .await
@@ -1082,7 +1090,6 @@ impl SessionServiceImpl {
                 RemoteWasmStateResetRuntimeAction::Prepare {
                     branch_key,
                     published,
-                    reason,
                 } => {
                     let preparation = WasmStateResetPreparation::from_remote(
                         processor,
@@ -1090,7 +1097,6 @@ impl SessionServiceImpl {
                         scope,
                         branch_key,
                         published,
-                        reason,
                     )
                     .change_context_lazy(|| WasmStateResetError::Prepare {
                         processor: processor.clone(),
@@ -1206,7 +1212,6 @@ impl SessionServiceImpl {
             RemoteWasmStateResetRuntimeAction::Prepare {
                 branch_key,
                 published,
-                reason,
             } => {
                 let preparation = WasmStateResetPreparation::from_remote(
                     &request.processor,
@@ -1214,7 +1219,6 @@ impl SessionServiceImpl {
                     request.scope,
                     branch_key,
                     published,
-                    reason,
                 );
                 match preparation {
                     Ok(preparation) => self

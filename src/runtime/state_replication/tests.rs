@@ -16,12 +16,13 @@ use nervix_interconnect::{
     ActivateOwnershipHandoffStateRequest, EntityGatePurpose, PrepareOwnershipHandoffStateRequest,
 };
 use nervix_models::{
-    ClusterNodeIncarnation, ClusterNodeName, ClusterSchedule, CoordinationIdentity, CreateRelay,
-    CreateSchema, DomainNodeRef, DomainStatus, MaterializedRelayState, ModelKind, ModelName,
-    NodeRef, NodeSchedule, NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipStateReset,
-    OwnershipStateResetCause, OwnershipTransition, ParseAsType, RelayName, RelayParametrization,
-    ResolvedParametrization, ScheduledDomain, SchemaField, SchemaFingerprint, SchemaName,
-    SettingDefinition as _, Timestamp,
+    ClusterNodeIncarnation, ClusterNodeName, ClusterSchedule, CommandExecutionReference,
+    CoordinationIdentity, CreateRelay, CreateSchema, DomainNodeRef, DomainStatus,
+    MaterializedRelayState, ModelKind, ModelName, NodeRef, NodeSchedule, NodeUnitRef,
+    OwnershipStateRecoveryOutcome, OwnershipStateReset, OwnershipStateResetCause,
+    OwnershipTransition, ParseAsType, RelayName, RelayParametrization, ResolvedParametrization,
+    ScheduledDomain, SchemaField, SchemaFingerprint, SchemaName, SettingDefinition as _, Timestamp,
+    WasmStateResetReason, WasmStateResetScope,
 };
 use nervix_primitives::{
     sync::{
@@ -525,6 +526,7 @@ async fn stopped_wasm_ownership_recovery_preserves_the_complete_checkpoint_inven
         key: None,
         last_ingestion: Timestamp::from_unix_nanos(42),
         incarnation: 7,
+        wasm: nervix_models::BranchWasmStates::none(),
     }];
     let store = runtime
         .inner
@@ -2739,11 +2741,12 @@ fn guest_state_placement(
         .expect("the installed schedule publishes the processor's generations")
 }
 
-/// Only the generation the committed schedule names for a branch is current. A branch
-/// transition leaves every other branch in its lifetime, a transition of every branch replaces all
-/// of them at once, and installing the same committed schedule again changes nothing.
+/// A branch's guest state is placed in the generation it runs: the one a reset of that branch
+/// began, while the unit's generations still admit it, and every branch's otherwise. A reset of one
+/// branch leaves every other branch in its lifetime, a transition of every branch replaces all of
+/// them at once, and installing the same committed schedule again changes nothing.
 #[test]
-fn only_the_committed_generation_of_each_branch_is_current() {
+fn a_branch_runs_its_own_generation_until_every_branch_moves_on() {
     let runtime = Runtime::default();
     let domain = domain("default");
     let acme = string_branch_key("tenant", "acme");
@@ -2756,6 +2759,18 @@ fn only_the_committed_generation_of_each_branch_is_current() {
             Vec::new(),
         ));
     };
+    let in_generation = |branch: &Option<BranchKey>, own| {
+        let unit = guest_state_placement(&runtime, &domain, branch.clone()).unit;
+        runtime
+            .wasm_state_placement_for_branch(
+                &domain,
+                named::<ModelName>("counting_guest"),
+                unit,
+                branch.clone(),
+                own,
+            )
+            .expect("the installed schedule publishes the processor's generations")
+    };
 
     install(&node);
     let first_acme = guest_state_placement(&runtime, &domain, acme.clone());
@@ -2767,24 +2782,32 @@ fn only_the_committed_generation_of_each_branch_is_current() {
         .as_ref()
         .expect("the acme branch is concrete")
         .fingerprint();
-    node.placement
-        .begin_wasm_branch_state_generation(acme_fingerprint, None);
+    let request = CommandExecutionReference::parse("reset-acme").expect("a valid reference");
+    assert!(node.placement.begin_wasm_state_reset(
+        request,
+        WasmStateResetScope::Branch(acme_fingerprint),
+        WasmStateResetReason::Operator,
+        None,
+    ));
+    let began = node
+        .placement
+        .units
+        .values()
+        .find_map(|unit| unit.wasm_state_reset.as_ref())
+        .expect("the reset is published")
+        .generation();
     install(&node);
-    let second_acme = guest_state_placement(&runtime, &domain, acme.clone());
+    let second_acme = in_generation(&acme, Some(began));
     assert_ne!(second_acme, first_acme);
-    assert!(!runtime.runtime_state_placement_is_current(&first_acme));
     assert!(runtime.runtime_state_placement_is_current(&second_acme));
-    assert_eq!(
-        guest_state_placement(&runtime, &domain, beta.clone()),
-        first_beta
-    );
+    assert_eq!(in_generation(&beta, None), first_beta);
     assert!(runtime.runtime_state_placement_is_current(&first_beta));
 
     node.placement.begin_wasm_state_generation();
     install(&node);
     install(&node);
-    let third_acme = guest_state_placement(&runtime, &domain, acme);
-    let third_beta = guest_state_placement(&runtime, &domain, beta);
+    let third_acme = in_generation(&acme, Some(began));
+    let third_beta = in_generation(&beta, None);
     for replaced in [&first_acme, &second_acme, &first_beta] {
         assert!(!runtime.runtime_state_placement_is_current(replaced));
     }

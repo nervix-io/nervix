@@ -35,11 +35,7 @@ pub(in crate::runtime) type SharedStateAssignment = Arc<ArcSwapOption<ScheduledS
 
 impl ScheduledStateAssignment {
     pub(in crate::runtime) fn names(&self, placement: &RuntimeStatePlacement) -> bool {
-        let branch = placement
-            .branch_key
-            .as_ref()
-            .map(|branch| branch.fingerprint());
-        self.identity.names(placement.state, branch.as_ref())
+        self.identity.names(placement.state)
     }
 
     /// The replicas this assignment gives `placement` while it names the placement and makes

@@ -534,12 +534,13 @@ impl Runtime {
         // the only time this node holds all of it.
         self.verify_replica_copy(owner, placement, lifecycle)?;
         if placement.branch_key.is_some() {
-            let named = lifecycle
-                .names(placement.branch_key.as_ref())
+            let held = lifecycle
+                .holds(placement)
                 .map_err(|error| RuntimeStateOperationError::replication(error.to_string()))?;
-            if !named {
+            if !held {
                 return Err(RuntimeStateOperationError::replication(
-                    "runtime state checkpoint belongs to an evicted branch",
+                    "runtime state checkpoint belongs to an evicted branch or a replaced \
+                     generation",
                 ));
             }
         }
@@ -694,17 +695,7 @@ impl Runtime {
             .branches()
             .map_err(|error| RuntimeStateOperationError::replication(error.to_string()))?;
         let ended = lifecycle.prune_passive_checkpoints(branches);
-        // A WASM branch's guest state ends with the branch, on the replicas as on its owner.
-        if let Some(store) = self.inner.state_store.as_ref() {
-            for placement in ended {
-                if let RuntimeState::WasmProcessor { .. } = placement.state {
-                    store
-                        .remove_wasm_guest_state(&placement)
-                        .change_context(RuntimeStateOperationError::Persistence)?;
-                }
-            }
-        }
-        Ok(())
+        self.retire_ended_replica_wasm_guest_states(&ended)
     }
 
     fn acknowledge_state_replica_install(

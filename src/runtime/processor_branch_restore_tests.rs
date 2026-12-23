@@ -285,6 +285,7 @@ impl OpenWindowFixture {
                 key: branch.key.clone(),
                 last_ingestion: Timestamp::from_unix_nanos(1_000),
                 incarnation: branch.incarnation,
+                wasm: nervix_models::BranchWasmStates::none(),
             });
             let window = self.open_window(runtime.executor(), branch).await;
             store
@@ -400,6 +401,7 @@ impl OpenWindowFixture {
             key.clone(),
             lifetime,
             incarnation,
+            BranchWasmGeneration::Recorded,
             &RetainedStateOpening::OnNodeExecutor,
         )
         .await
@@ -1577,6 +1579,7 @@ async fn a_former_lifetime_that_held_no_window_is_not_reported_as_lost() {
             key: key.clone(),
             last_ingestion: Timestamp::from_unix_nanos(1_000),
             incarnation,
+            wasm: nervix_models::BranchWasmStates::none(),
         });
     }
     let stale = encode_branch_lru_snapshot(&former).expect("a current branch lifecycle encodes");
@@ -1748,6 +1751,7 @@ async fn a_stale_branch_list_leaves_the_present_branchs_window_alone() {
         key: acme.clone(),
         last_ingestion: Timestamp::from_unix_nanos(1_000),
         incarnation: REPLACED,
+        wasm: nervix_models::BranchWasmStates::none(),
     }])
     .expect("a current branch lifecycle encodes");
     let lifecycle = branch_lru_placement(&runtime, &domain, &fixture.template)
@@ -2058,7 +2062,6 @@ async fn a_failed_restore_holds_the_processor_until_a_later_attempt_installs_eve
                 scope: WasmStateResetScope::AllBranches,
                 branch_key: None,
                 published: false,
-                reason: WasmStateResetReason::Operator,
             },
             response,
         })
@@ -2069,6 +2072,8 @@ async fn a_failed_restore_holds_the_processor_until_a_later_attempt_installs_eve
                 request.clone(),
                 WasmStateResetScope::AllBranches,
                 WasmStateResetReason::Operator,
+                nervix_models::WasmStateGeneration::try_from(2)
+                    .expect("the reset begins the processor's second generation"),
             ),
             response,
         })

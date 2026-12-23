@@ -28,7 +28,7 @@ Nodes](./processors.md#wasm-processor) owns the Plexus statements.
 
 | Layer | Owner | What it owns |
 | --- | --- | --- |
-| Vocabulary | WASM state models | The guest-state generation of every branch, a reset's scope, phase, and reason, the recovery attempts refused lifetimes have spent, and the typed state inspection. The processor's entry in the committed domain schedule carries all of them. |
+| Vocabulary | WASM state models | The guest-state generations of each unit, a reset's scope, phase, reason and generation, the recovery attempt a refused lifetime spends, what a branch records of each processor's guest state, and the typed state inspection. The processor's entry in the committed domain schedule carries each unit's generations, latest reset and the unparametrized execution's attempt; a branch's own generation and attempt are its partition entry's. |
 | Language | Plexus | `ON REJECTED STATE`, `RESET WASM PROCESSOR ... STATE`, `DESCRIBE WASM PROCESSOR` and `SHOW WASM PROCESSOR ... STATE`, lowered into Models. |
 | Engines and infrastructure | The WASM host | Compiling a pinned module, instantiating a branch store, the fuel and memory limits of every guest operation, the domain snapshot each operation reads, and answering a guest's reset request. |
 | Engines and infrastructure | The guest SDK | The guest side of the ABI: the snapshot envelope, strict restore verdicts, and keeping its own execution state out of every save. |
@@ -36,9 +36,10 @@ Nodes](./processors.md#wasm-processor) owns the Plexus statements.
 | Engines and infrastructure | The interconnect | Replica synchronization and acknowledgements, the coordination requests a reset and a recovery send, and the bounded page a unit's owner answers a state read with. |
 | Decisions | Registry and scheduling | Planning a reset as a transaction step, deciding which schedule publication starts a new generation, and binding the pinned module and generation identity to that scheduled processor revision. |
 | Data plane | The branch task | Running guest callbacks one at a time, holding back the acknowledgements each callback decides, and checkpointing the instance the callback leaves behind. |
-| Data plane | The processor supervisor | Fencing the scope of an unfinished reset, and preparing, aborting, and committing a reset on the owner. |
+| Data plane | The processor supervisor | Fencing the scope of an unfinished reset, preparing, aborting, and committing a reset on the owner, and running each branch in the generation it runs. |
+| Data plane | The parametrizer partition | Recording, saving and publishing in each branch's entry the generation a reset of the branch began and the recovery attempt its refused lifetime spends, which end with the branch's lifetime. |
 | Control plane | The reset coordinator on the leader | Validating a reset, gating its scope, preparing it, and publishing it through its `Publishing` and `Ready` phases. |
-| Control plane | The recovery coordinator on the leader | Deciding whether a refused lifetime still has its one recovery attempt, recording the decision, and driving the reset it admits. |
+| Control plane | The recovery coordinator | Deciding whether a refused lifetime still has its one recovery attempt, recording the decision in the schedule on the leader for the unparametrized execution or in the branch's partition entry for a branch, and driving the reset it admits. |
 | Edges | The session service and clients | Admitting a Plexus reset as a transaction step, and returning a state read's typed envelope beside its text or JSON. |
 
 During normal execution, guest bytes stay in the data plane and state store. A backup is an
@@ -152,7 +153,8 @@ instance uses to execute belongs to that instance.
 | State | Where it lives | Survives |
 | --- | --- | --- |
 | Guest computation state, the bytes `nervix_dump_state` returns, with the lifetime of the branch that saved them | The state store of the owner and of every replica that confirmed it | A restart, and an owner loss when a replica holds it; not the branch's eviction |
-| Generations, the latest reset, and the recovery attempts refused lifetimes spent | The committed record of each of the processor's units | Everything consensus survives |
+| Each unit's generations, the latest reset, and the unparametrized execution's recovery attempt | The committed record of each of the processor's units | Everything consensus survives |
+| A branch's own generation and its recovery attempt | Its entry in its parametrizer partition's registry, saved and replicated with it and published in its branch table; the generation also in the branch lifecycle of the processor's unit | A restart and an owner change; not the branch's eviction |
 | Checkpoint revisions | Stored with each checkpoint; the owner's next revision is derived from the one it restored | With the checkpoint |
 | Input the guest buffers, with its ACK tokens, row sidecars, and input-column references | The instance | Nothing; the branch's end answers each such input as not processed |
 | Output groups the guest has not emitted, and output already dispatched to relays | The instance and the relays | Nothing |
@@ -250,29 +252,42 @@ Transfer](./interconnect.md#membership-consensus-and-bulk-transfer).
 
 ### Generations
 
-A generation is one lifetime of a branch's guest state. The processor's schedule entry holds a
-default generation for every branch and a generation of its own for each branch reset
-separately since the default last advanced. A new generation number is always the successor of the
-highest one the processor has handed out, so a branch's generation only moves forward.
+A generation is one lifetime of a branch's guest state. Each execution unit's schedule entry holds
+the generation of every branch that has not started one of its own, the newest generation the unit
+has handed out, and the latest coordinated reset, which names the generation it begins. A new
+generation number is always the successor of the newest one handed out, so a branch's generation
+only moves forward.
 
-Each execution unit retains its own generations, reset and recovery attempts when it is
+A branch that a reset of that branch alone started a generation of its own keeps it in its entry in
+its [parametrizer partition](./branch-owned-runtime.md): the partition's owner records it, saves
+it with the registry and publishes it in the branch table before the reset becomes ready, and the
+record ends with the branch's lifetime. The schedule names no branch. A branch runs the newer of
+its own generation and every branch's, so a transition of every branch supersedes every branch's
+own without touching the partition, and a returning key starts in every branch's generation. The
+unit's branch lifecycle lists the generation each running branch is in, which is what a replica
+holds that branch's checkpoints against.
+
+Each execution unit retains its own generations, reset and recovery attempt when it is
 rescheduled. A changed module binding starts new lifetimes in every retained unit and clears the
-attempts spent on its preceding lifetimes. A newly declared unit starts with its own initial
-generations; it never borrows another partition's state.
+attempt spent on its preceding lifetimes. A newly declared unit starts with its own initial
+generations; it never borrows another partition's state. A key that moves to another partition
+keeps its lifetime and runs the new unit's generation of every branch, as its state is placed
+under that unit.
 
 | Event | Generation effect |
 | --- | --- |
 | The processor is created | Every branch starts in generation 1 |
-| A reset of one branch | That branch moves to the next generation; every other branch keeps its own |
-| A reset of every branch, or of the unparametrized instance | The default moves to the next generation and every per-branch generation is cleared, which also covers branches that exist only as stored checkpoints |
+| A reset of one branch | That branch moves to the next generation, recorded in its partition entry; every other branch keeps its own |
+| A reset of every branch, or of the unparametrized instance | Every branch's generation moves to the next one, which supersedes each branch's own and also covers branches that exist only as stored checkpoints |
 | A forced recovery after owner loss | Every branch moves to the next generation, in the publication that names the new owner |
 | A binding change: another resource, version, or module file | Every branch moves to the next generation, in the publication that commits the change |
 | A change of the schemas the processor's records are laid out by | No change; the state moves to a placement under the new fingerprint, which starts without a checkpoint |
 | A planned ownership handoff, a limits or policy change, a no-op rebinding | No change |
 
-Only a committed schedule publishes a generation, so every transition is serialized with every other
-mutation of the domain through the same alteration lease or automatic-decision fence as the schedule
-itself. Reapplying a committed schedule, after a restart or a domain rebuild, publishes nothing new.
+Only a committed schedule hands out a generation, so every transition is serialized with every
+other mutation of the domain through the same alteration lease or automatic-decision fence as the
+schedule itself; a partition records only a generation a committed reset handed out. Reapplying a
+committed schedule, after a restart or a domain rebuild, publishes nothing new.
 
 ### Revisions
 
@@ -527,21 +542,25 @@ Ownership](./shutdown.md#whole-cluster-restart-keeps-ownership).
 
 A node that was away installs the committed schedule before it accepts any runtime state, and then
 synchronizes only the placements that schedule names. Applying the committed schedule of a running
-domain removes every stored checkpoint whose placement is no longer current: state of a replaced
-generation, state laid out by a replaced schema fingerprint, and state of a node the schedule
+domain removes every stored checkpoint whose placement is no longer current: state of a generation
+every branch left, state laid out by a replaced schema fingerprint, and state of a node the schedule
 dropped. A reset or a forced recovery therefore never sweeps the cluster to delete old bytes:
 addressing by generation makes them unreachable at once, and each node removes them locally when it
-applies the schedule.
+applies the schedule. The generation a reset of one branch replaced ends on the owner once the
+reset's initial checkpoint is committed, and on each replica once it installs the branch lifecycle
+that lists the new one.
 
 ### Why State Does Not Resurrect
 
 A lifetime that a reset, a forced recovery, or a binding change replaced cannot become current
 again:
 
-- a generation only moves forward, and only a committed schedule publishes one;
+- a generation only moves forward, and only a committed schedule hands one out;
 - every checkpoint is written, served, installed, transferred, staged, and restored under the
-  generation the committed schedule names for its branch, so a snapshot of an earlier generation is
-  never current, whatever revision it carries;
+  generation its branch runs: the one the branch's partition records as its own while the unit's
+  generations still admit it, every branch's otherwise. A snapshot of a generation every branch left
+  is never current, whatever revision it carries, and a replica refuses and removes a snapshot of a
+  generation older than the one its branch lifecycle lists for the branch;
 - a replica acknowledgement counts only toward the placement it names, so an acknowledgement for a
   replaced generation never satisfies the current one;
 - a handoff or forced-recovery preparation is bound to the fingerprint of the unit's target
@@ -626,17 +645,21 @@ request reference with a different scope or reason is rejected.
    preparation runs on a task of its own beside the processor's unit, so the unit keeps taking the
    input of the branches outside the scope and answering its other commands while it runs ([Control
    Commands Beside Data Work](./data-plane-concurrency.md#control-commands-beside-data-work)).
-3. **Publishing.** The leader commits the schedule that advances the selected generation and records
-   the reset with its request, scope, reason, and the `Publishing` phase. Only the runs that hold the
+3. **Publishing.** The leader commits the schedule that hands out the next generation and records
+   the reset with its request, scope, reason, the generation it begins and the `Publishing` phase. Only the runs that hold the
    gate can activate it, so the commit is refused once one of them ended or the record of a unit of
    the processor changed, and the reset then fails like one that could not prepare. Once this schedule
    is applied the old checkpoints are unreachable and the reset cannot roll back. Live replicas install
    the new placement before the owner, in an activation ordered by the coordinator rather than the
    ordinary cluster runtime-revision barrier, because an owner whose initial checkpoint fails is the
    node that would keep that barrier incomplete.
-4. **Initial checkpoint.** The owner installs the fresh branch tasks, republishes the branch
-   lifecycle that names them and waits for its replicas to hold it, writes each fresh instance's
-   first save as the initial checkpoint of the new generation, and waits for every assigned replica.
+4. **Initial checkpoint.** The owner installs the fresh branch tasks in the new generation and
+   republishes the branch lifecycle that names them in it. For a reset of one branch, the owner of
+   the branch's partition then records the generation in the branch's entry, saves it with its
+   registry and publishes it in its branch table before it answers. The owner waits for its replicas
+   to hold the lifecycle, writes each fresh instance's first save as the initial checkpoint of the
+   new generation, waits for every assigned replica, and ends the generation the reset of one branch
+   replaced.
 5. **Ready.** The leader commits the same reset as `Ready`, every live node applies it while the
    scope is still gated, and the gate is released.
 
@@ -681,8 +704,8 @@ callback then succeeds or fails:
 The branch then fences itself: it refuses, and negatively acknowledges, every input until the reset
 stops its task, so it can never instantiate the guest again from the lifetime being replaced. The
 owner holds at most one request per branch in memory and hands it to the leader, and drops it
-instead when the committed schedule shows the branch has already left the generation it was made
-from. The request reference is derived from the domain, processor, branch, and generation, so every
+instead when the committed schedule, or for a branch its partition's record, shows the branch has
+already left the generation it was made from. The request reference is derived from the domain, processor, branch, and generation, so every
 request the guests of one lifetime make is the same reset, and the first request from the next
 lifetime is a new one.
 
@@ -704,16 +727,25 @@ RESET` replaces the refused lifetime once. No other failure reaches the policy, 
 initialization, fuel, memory, trap, storage, replication, and authority failures never discard state
 through it.
 
-The owner raises a refused lifetime once per placement and holds the raise until the leader answers;
-at most 32 distinct refused lifetimes wait on one node, and a refusal beyond that is raised when the
-branch is refused again. A node that is not the leader forwards the raise. The leader then:
+The owner raises a refused lifetime once per placement and holds the raise until it is answered; at
+most 32 distinct refused lifetimes wait on one node, and a refusal beyond that is raised when the
+branch is refused again. A branch's attempt is its partition's record, kept in the entry of the
+branch's lifetime, so the owner of the branch's unit:
 
 1. refuses the recovery when the processor's policy is not `RESET` or the domain is not running, and
-   does nothing when the branch has already left the refused generation;
-2. records in the committed schedule that this refused lifetime is spending its one attempt, before
-   anything is reset, or finds the attempt already recorded;
-3. runs the coordinated reset under the reference derived from the scope and the refused generation;
-4. records what the attempt achieved.
+   does nothing when every branch has already left the refused generation;
+2. asks the owner of the branch's partition to record that this refused lifetime is spending its
+   one attempt, before anything is reset. The partition's owner finds the attempt already recorded,
+   or answers that there is nothing left to discard when the branch began a later generation of its
+   own or its lifetime ended, and saves and publishes the record before it answers;
+3. has the leader run the coordinated reset under the reference derived from the branch's
+   fingerprint and the refused generation;
+4. asks the partition's owner to record what the attempt achieved.
+
+The unparametrized execution's attempt is the schedule's: a node that is not the leader forwards the
+raise, and the leader records the attempt in the committed schedule, runs the reset and records what
+it achieved. The attempt of a branch ends with the branch's lifetime, as a returning key starts with
+its budget unspent.
 
 A refusal or failure is reported as a runtime error naming the processor and domain.
 
@@ -735,7 +767,8 @@ Snapshot](./wasm-processor-guests.md#recovering-a-rejected-snapshot).
 
 A generation belongs to the module binding it was published for: the resource, its pinned version,
 and the module file. A model change that binds another one starts a new generation for every branch
-in the publication that commits it, clears the processor's latest reset and its recovery attempts,
+in the publication that commits it, which supersedes every branch's own, clears the processor's
+latest reset and its recovery attempt, starts every branch's budget again,
 and the replacement instances initialize from the new module without guest state. No state is
 migrated between module versions. A change of the execution limits, the error arms, or the
 rejected-state policy, and a rebinding that leaves the version unchanged, keep every generation.
@@ -864,15 +897,16 @@ counts.
 | `DESCRIBE TRANSACTION` | The planned and actual effect of a transaction's `RESET WASM PROCESSOR` step |
 | `SHOW CLUSTER STATUS` | A forced recovery's `state_recovery` outcome and the `wasm_processor` component it reset with the cause |
 | Runtime errors | Every failure in the [diagnostic shape](./wasm-processor-guests.md#failure-diagnostics), a reset that could not replace a guest-requested lifetime, and a rejected-state recovery that failed or was refused; delivered to the sessions attached to any node |
-| Server log | At `info`: `WASM guest-state reset generation published` and `WASM guest-state reset became usable` on the leader, `wasm guest requested a new branch state lifetime` and `raised a refused WASM guest-state lifetime for recovery` on the owner, and `WASM rejected-state recovery admitted` and `WASM rejected-state recovery settled` on the leader |
+| Server log | At `info`: `WASM guest-state reset generation published` and `WASM guest-state reset became usable` on the leader, `wasm guest requested a new branch state lifetime` and `raised a refused WASM guest-state lifetime for recovery` on the owner, and `WASM rejected-state recovery admitted` and `WASM rejected-state recovery settled` on the leader for the unparametrized execution and on the branch's owner for a branch |
 
 Both reads are read-only. The owner of each unit answers a state read from the committed schedule at
 the read's control revision, its published checkpoint observations and, for the descriptions of
 `SHOW ... STATE`, its committed checkpoints, without taking a branch's execution lane, requesting
 synchronization, or advancing a checkpoint, and it applies the selection, the entry limit and the
-description bounds before anything crosses the interconnect. Only checkpoints of the generation the
-committed schedule names for their branch count, so a lagging owner or an in-flight rebind is fenced
-out of the read. A continuation names the processor, the selection and the committed control
+description bounds before anything crosses the interconnect. Only checkpoints of a generation the
+committed schedule still admits for their unit count, the newest of each branch, so a lagging owner
+or an in-flight rebind is fenced out of the read. Each branch's recovery attempt comes from the
+owner's view of the branch's partition. A continuation names the processor, the selection and the committed control
 revision it was issued for; a resume after any later schedule change, such as a reset or a recovery
 that starts a new lifetime, is refused as `stale_continuation` rather than mixing lifetimes. Checkpoint
 progress inside the same lifetimes does not invalidate a continuation, because entries resume by

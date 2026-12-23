@@ -16,7 +16,9 @@ use std::{io::Write, mem::MaybeUninit};
 use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
 use nervix_execution::Cancellation;
-use nervix_models::{RemoteRuntimeElementValue, RemoteRuntimeField, RemoteRuntimeValue, Timestamp};
+use nervix_models::{
+    BranchWasmStates, RemoteRuntimeElementValue, RemoteRuntimeField, RemoteRuntimeValue, Timestamp,
+};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use thiserror::Error;
 
@@ -32,6 +34,10 @@ struct BranchLruSnapshotEntry {
     key: nervix_models::RemoteBranchKey,
     last_ingestion_unix_nanos: i64,
     incarnation: u64,
+    /// What the lifetime records about WASM guest state, which the lifecycle's owner keeps with
+    /// the lifetime: a partition's per-processor generations and recovery budgets, or the
+    /// generation a WASM unit's branch runs.
+    wasm: BranchWasmStates,
 }
 
 #[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -91,6 +97,10 @@ pub(super) fn write_branch_lru_snapshot(
                     key: BranchKey::to_remote_key(&key),
                     last_ingestion_unix_nanos: entry.last_ingestion.unix_nanos(),
                     incarnation: entry.incarnation,
+                    // A restored lifecycle starts every branch in its processors' every-branch
+                    // generation with an unspent budget, as the restored schedule does; an empty
+                    // record also needs no scratch beyond the key's.
+                    wasm: BranchWasmStates::none(),
                 }
             }),
         },
@@ -171,6 +181,7 @@ pub(super) fn encode_branch_lru_snapshot(
                 key: BranchKey::to_remote_key(&entry.key),
                 last_ingestion_unix_nanos: entry.last_ingestion.unix_nanos(),
                 incarnation: entry.incarnation,
+                wasm: entry.wasm.clone(),
             })
             .collect(),
     };
@@ -220,10 +231,13 @@ impl ArchivedBranchLruSnapshotEntry {
         }
         let key = BranchKey::from_remote_key(self.stored_key()?)
             .change_context(BranchLruSnapshotError::BranchKey { entry: index })?;
+        let wasm = rkyv::deserialize::<BranchWasmStates, rkyv::rancor::Error>(&self.wasm)
+            .map_err(|error| Report::new(BranchLruSnapshotError::Decode).attach_printable(error))?;
         Ok(BranchSnapshotEntry {
             key,
             last_ingestion: self.last_ingestion(),
             incarnation,
+            wasm,
         })
     }
 
@@ -355,11 +369,12 @@ fn assert_same_entries(
         assert_eq!(key_bits(&restored.key), key_bits(&expected.key));
         assert_eq!(restored.last_ingestion, expected.last_ingestion);
         assert_eq!(restored.incarnation, expected.incarnation);
+        assert_eq!(restored.wasm, expected.wasm);
     }
 }
 
 /// A generated lifecycle snapshot stores through `stored`, the checkpoint envelope a node keeps it
-/// in, and restores every branch's typed key, last activity and incarnation in order.
+/// in, and restores every branch's typed key, last activity, incarnation and WASM record in order.
 #[cfg(test)]
 pub(in crate::runtime) fn assert_generated_lifecycle_survives(
     arbitrary: &mut nervix_arbitrary::Arbitrary<'_>,
@@ -371,6 +386,7 @@ pub(in crate::runtime) fn assert_generated_lifecycle_survives(
         key: BranchKey::generated_scope(arbitrary),
         last_ingestion: arbitrary.timestamp(),
         incarnation: arbitrary.positive_u64().get(),
+        wasm: arbitrary.branch_wasm_states(),
     });
     let payload =
         encode_branch_lru_snapshot(&entries).assured("a bounded generated lifecycle encodes");
@@ -421,6 +437,7 @@ mod tests {
             key: None,
             last_ingestion: Timestamp::from_unix_nanos(42),
             incarnation: 7,
+            wasm: BranchWasmStates::none(),
         }];
         let encoded = encode_branch_lru_snapshot(&entries)
             .expect("a current lifecycle snapshot should encode");
@@ -439,6 +456,7 @@ mod tests {
                 key: nervix_models::RemoteBranchKey::Unparametrized,
                 last_ingestion_unix_nanos: 42,
                 incarnation: 0,
+                wasm: BranchWasmStates::none(),
             }],
         };
         let payload = rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot)
@@ -464,16 +482,19 @@ mod tests {
                 key: super::super::string_branch_key("tenant", "beta"),
                 last_ingestion: Timestamp::from_unix_nanos(7),
                 incarnation: 3,
+                wasm: BranchWasmStates::none(),
             },
             BranchSnapshotEntry {
                 key: None,
                 last_ingestion: Timestamp::from_unix_nanos(5),
                 incarnation: 1,
+                wasm: BranchWasmStates::none(),
             },
             BranchSnapshotEntry {
                 key: super::super::string_branch_key("tenant", "alpha"),
                 last_ingestion: Timestamp::from_unix_nanos(9),
                 incarnation: 8,
+                wasm: BranchWasmStates::none(),
             },
         ];
         let payload = encode_branch_lru_snapshot(&entries).assured("a current lifecycle encodes");
@@ -519,6 +540,7 @@ mod tests {
                 key: nervix_models::RemoteBranchKey::Unparametrized,
                 last_ingestion_unix_nanos: 42,
                 incarnation: 0,
+                wasm: BranchWasmStates::none(),
             }],
         };
         let zero = rkyv::to_bytes::<rkyv::rancor::Error>(&zero)
@@ -529,6 +551,7 @@ mod tests {
                 key: nervix_models::RemoteBranchKey::Direct((Vec::new()).into()),
                 last_ingestion_unix_nanos: 0,
                 incarnation: 1,
+                wasm: BranchWasmStates::none(),
             }],
         };
         let empty_key = rkyv::to_bytes::<rkyv::rancor::Error>(&empty_key)
@@ -547,6 +570,7 @@ mod tests {
                 ),
                 last_ingestion_unix_nanos: 0,
                 incarnation: 1,
+                wasm: BranchWasmStates::none(),
             }],
         };
         let unordered_key = rkyv::to_bytes::<rkyv::rancor::Error>(&unordered_key)
@@ -601,6 +625,7 @@ mod tests {
                 key: nervix_models::RemoteBranchKey::Direct((Vec::new()).into()),
                 last_ingestion_unix_nanos: 0,
                 incarnation: 1,
+                wasm: BranchWasmStates::none(),
             }],
         };
         let payload = rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot)

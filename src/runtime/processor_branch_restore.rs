@@ -202,6 +202,7 @@ impl PendingProcessorBranchRestore {
                         key: handoff.key.clone(),
                         last_ingestion: handoff.restored_at,
                         incarnation: handoff.incarnation,
+                        wasm: nervix_models::BranchWasmStates::none(),
                     });
                 }
                 Ok(Some(RestorePlan {
@@ -286,6 +287,7 @@ impl RestorePlan {
                 lifetime.key.clone(),
                 ProcessorBranchLifetime::Restored,
                 lifetime.incarnation,
+                BranchWasmGeneration::Recorded,
                 &opening,
             )
             .await?;

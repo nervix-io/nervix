@@ -2115,6 +2115,15 @@ drained place, and withdrawal of a request whose entry point stopped. These shap
 draining and waiting rules to use the same request path when those rules are enabled. The
 ownership-handoff poll interval supplies the retry cadence after an owner becomes unavailable.
 
+Three requests change what one branch lifetime records about a WASM processor's guest state: the
+processor unit that commits a reset of the branch asks the owner to record the generation the reset
+began, and the processor unit that raised a refused lifetime asks it to admit the refusal's recovery
+attempt and later to settle it. Each names the branch's lifetime, the owner answers one whose
+lifetime ended without changing anything, and it saves its registry and publishes the changed entry
+as a `Record` decision of the same lifetime before it answers. Every table revision and page carries
+each entry's record. [WASM State And Recovery](wasm-state.md#generations) owns what the record
+means.
+
 ## Membership, Consensus, And Bulk Transfer
 
 Gossip carries membership-scoped state: node identities and endpoints, prerequisites, admission

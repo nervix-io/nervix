@@ -2951,7 +2951,7 @@ fn render_wasm_unit_state(state: &nervix_models::WasmUnitStateInspection, lines:
             reset.reset.request().as_str(),
             reset.reset.phase(),
             reset.reset.reason(),
-            reset.generation,
+            reset.generation(),
             reset.readiness
         ));
     }

@@ -527,9 +527,9 @@ async fn node_admission_fence_recovers_after_reopen() -> TestResult {
 }
 
 /// A WASM processor's guest-state generations are committed control-plane state. The transitions a
-/// domain mutation publishes, for one branch and then for every branch, are exactly what the
-/// store recovers after a restart, and a publication that does not hold the domain mutation lease
-/// changes neither the stored generations nor anything else.
+/// domain mutation publishes, a reset of one branch and then a generation for every branch, are
+/// exactly what the store recovers after a restart, and a publication that does not hold the domain
+/// mutation lease changes neither the stored generations nor anything else.
 #[nervix_primitives::test]
 async fn wasm_state_generation_transitions_survive_restart_and_require_the_mutation_lease()
 -> TestResult {
@@ -619,9 +619,12 @@ async fn wasm_state_generation_transitions_survive_restart_and_require_the_mutat
 
     let branch = BranchKeyFingerprint::new([3; 32]);
     let mut transitioned = processor;
-    transitioned
-        .placement
-        .begin_wasm_branch_state_generation(branch, None);
+    transitioned.placement.begin_wasm_state_reset(
+        nervix_models::CommandExecutionReference::parse("reset-branch")?,
+        nervix_models::WasmStateResetScope::Branch(branch),
+        nervix_models::WasmStateResetReason::Operator,
+        None,
+    );
     let branch_schedule = ScheduledDomain::new(domain.id.clone(), [transitioned.clone()], vec![]);
     transitioned.placement.begin_wasm_state_generation();
     let every_branch_schedule =
@@ -680,7 +683,7 @@ async fn wasm_state_generation_transitions_survive_restart_and_require_the_mutat
     };
     let third = WasmStateGeneration::try_from(3)?;
     assert_eq!(generations.of_branch(None), third);
-    assert_eq!(generations.of_branch(Some(&branch)), third);
+    assert_eq!(generations.latest(), third);
     Ok(())
 }
 

@@ -101,6 +101,7 @@ impl LaneRelays {
                 &self.domain,
                 key.clone(),
                 1,
+                crate::runtime::BranchWasmGeneration::Recorded,
                 &RetainedStateOpening::OnNodeExecutor,
             )
             .await
@@ -155,6 +156,7 @@ fn processor_branch_task(instance: BranchLaneRuntime) -> ProcessorBranchTask {
         delivery_lifetime,
         task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
         continued_window: false,
+        wasm_generation: None,
     }
 }
 

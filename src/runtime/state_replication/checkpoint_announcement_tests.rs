@@ -788,13 +788,19 @@ fn a_replica_decodes_each_branch_lifecycle_once_and_prunes_the_branches_it_drops
         .expect("a lifecycle naming both branches installs");
     assert!(
         lifecycle
-            .names(acme.as_ref())
+            .latest()
+            .expect("a lifecycle is held")
+            .branches()
             .expect("the lifecycle decodes")
+            .names(acme.as_ref())
     );
     assert!(
         lifecycle
-            .names(beta.as_ref())
+            .latest()
+            .expect("a lifecycle is held")
+            .branches()
             .expect("the lifecycle decodes")
+            .names(beta.as_ref())
     );
     let held = lifecycle
         .latest()
@@ -815,8 +821,11 @@ fn a_replica_decodes_each_branch_lifecycle_once_and_prunes_the_branches_it_drops
         .expect("a newer lifecycle without beta installs");
     assert!(
         !lifecycle
-            .names(beta.as_ref())
+            .latest()
+            .expect("a lifecycle is held")
+            .branches()
             .expect("the lifecycle decodes")
+            .names(beta.as_ref())
     );
     assert!(lifecycle.passive_checkpoint(&acme_placement).is_some());
     assert!(
@@ -839,8 +848,11 @@ fn a_replica_decodes_each_branch_lifecycle_once_and_prunes_the_branches_it_drops
     );
     assert!(
         !lifecycle
-            .names(beta.as_ref())
+            .latest()
+            .expect("a lifecycle is held")
+            .branches()
             .expect("the lifecycle decodes")
+            .names(beta.as_ref())
     );
 }
 
@@ -886,12 +898,7 @@ fn assignment_replacement_purges_superseded_passive_guest_generations() {
     let mut current = guest.clone();
     current.state = RuntimeState::WasmProcessor {
         schema: schema(),
-        generation: generations.begin_branch(
-            branch
-                .as_ref()
-                .assured("the test names a branch")
-                .fingerprint(),
-        ),
+        generation: generations.begin_every_branch(),
     };
     publish(generations);
     lifecycle.hold_passive_checkpoint(&current, 1);
@@ -953,8 +960,11 @@ async fn a_replica_task_restores_the_stored_branch_lifecycle_only_while_it_holds
     assert_eq!(lifecycle.latest().map(|held| held.lsm()), Some(4));
     assert!(
         lifecycle
-            .names(acme.as_ref())
+            .latest()
+            .expect("a lifecycle is held")
+            .branches()
             .expect("the lifecycle decodes")
+            .names(acme.as_ref())
     );
 
     lifecycle.install(StdArc::new(BranchLifecycleCheckpoint::new(

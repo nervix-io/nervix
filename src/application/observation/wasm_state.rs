@@ -27,7 +27,9 @@ use nervix_client_wire::{
     StateInspectionUnit, WasmStateRecord, encoded_wasm_branch_entry_bytes,
 };
 use nervix_consensus::ConsensusRuntimeState;
-use nervix_interconnect::{DuplexResponses, ReadWasmStatePage, WasmStatePageFrame};
+use nervix_interconnect::{
+    DuplexResponses, ReadWasmStatePage, WasmStatePageFrame, WasmUnitBranchRecovery,
+};
 use nervix_models::{
     ClusterNodeIdentity, CreateWasmProcessor, DomainName, DomainNodeRef, InspectionFormat,
     ModelKind, ModelName, NodeSchedule, ResolvedParametrization, ResolvedStateBranchSelection,
@@ -287,14 +289,25 @@ fn wasm_origin(
 pub(in crate::application) fn wasm_unit_summaries(
     node: &NodeSchedule,
     mut by_unit: BTreeMap<Unit, Vec<WasmCheckpointInspection>>,
+    mut recoveries: Vec<WasmUnitBranchRecovery>,
 ) -> Result<Vec<(Unit, WasmUnitStateInspection)>, WasmStateInspectionError> {
     let units = &node.placement.units;
     let mut summaries = Vec::with_capacity(units.len());
+    // Each unit's branches are reported once, by the node that runs the unit, in unit order.
+    recoveries.sort_by_key(|recovery| (recovery.unit, recovery.recovery.branch));
+    let mut recoveries = recoveries.into_iter().peekable();
     for (unit, scheduled) in units {
         let sampled = by_unit.remove(unit).unwrap_or_default();
+        let mut branch_recoveries = Vec::new();
+        while let Some(recovery) = recoveries.next_if(|recovery| recovery.unit <= *unit) {
+            if recovery.unit == *unit {
+                branch_recoveries.push(recovery.recovery);
+            }
+        }
         let selection = WasmUnitStateSelection::of_unit(
             scheduled,
             sampled,
+            branch_recoveries,
             StateInspectionBranchSelection::All,
         )?;
         summaries.push((*unit, selection.page(None, 0).state));
@@ -760,8 +773,23 @@ impl SessionServiceImpl {
                 sources.push(sample.source);
             }
         }
-        let selection = WasmUnitStateSelection::of_unit(scheduled, checkpoints, request.selection)
-            .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?;
+        let mut branch_recoveries = Vec::new();
+        for recovery in self
+            .inner
+            .runtime
+            .inspect_wasm_branch_recoveries_for(&request.domain, &processor)
+        {
+            if recovery.unit == request.unit {
+                branch_recoveries.push(recovery.recovery);
+            }
+        }
+        let selection = WasmUnitStateSelection::of_unit(
+            scheduled,
+            checkpoints,
+            branch_recoveries,
+            request.selection,
+        )
+        .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?;
         let origin = wasm_origin(local, &selection);
         let executor = self.inner.runtime.inspection_executor();
         let capacity = ReadWasmStatePage::entry_capacity(executor);

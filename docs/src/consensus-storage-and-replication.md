@@ -695,8 +695,8 @@ expression-only SQS FIFO groups. A deduplicator Model carries its named key sche
 construction, an inferencer Model its state schema, `INITIALIZE` and `SAVE` records and the
 `INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` the result
 type it wrote, if any. The dedicated database owns exactly four current keyspaces:
-`raft_8e0b3e471bcdf2b3_logs`, `raft_8e0b3e471bcdf2b3_meta`, `raft_8e0b3e471bcdf2b3_state` and
-`raft_8e0b3e471bcdf2b3_snapshots`, named by the stored-shape marker `8e0b3e471bcdf2b3` ([Keyspace
+`raft_4382140c511c2408_logs`, `raft_4382140c511c2408_meta`, `raft_4382140c511c2408_state` and
+`raft_4382140c511c2408_snapshots`, named by the stored-shape marker `4382140c511c2408` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -803,7 +803,7 @@ each under a generation that rises with every write of it:
 | Tag | Key | Value |
 |---|---|---|
 | `s` | The domain | The domain's Models: each node's Model, resolved parametrization and schema fingerprint, the hard colocation groups, the partition epochs and the partition topology |
-| `U` | The domain, the node and the unit | Where the unit is: its primary and assigned nodes, its ownership transition, and a WASM processor's guest-state generations, resets and recovery attempts |
+| `U` | The domain, the node and the unit | Where the unit is: its primary and assigned nodes, its ownership transition, and a WASM processor's guest-state generations, its latest reset and its unparametrized execution's recovery attempt; a branch's own generation and attempt are its partition entry's |
 | `M` | The domain | The MQTT session retirements its ingestor instances owe: each instance unit with the generation of the Models write the debt arose at |
 
 The Models say nothing about where a unit runs, and a Model nothing schedules, such as a schema, has

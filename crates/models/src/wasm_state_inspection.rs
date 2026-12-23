@@ -24,8 +24,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     BranchKeyFingerprint, CommandExecutionReference, FieldName, ParseAsType, ResourceName,
     ScheduledNode, ScheduledUnit, StateInspectionBranchSelection, WasmSavedStateRejection,
-    WasmStateGeneration, WasmStateRecoveryOutcome, WasmStateReset, WasmStateResetPhase,
-    WasmStateResetScope,
+    WasmStateGeneration, WasmStateRecovery, WasmStateRecoveryOutcome, WasmStateReset,
+    WasmStateResetPhase, WasmStateResetScope,
 };
 
 /// The latest checkpoint's progress through its durability boundary.
@@ -83,6 +83,17 @@ pub struct WasmCheckpointState {
 pub struct WasmCheckpointInspection {
     pub branch: Option<BranchKeyFingerprint>,
     pub state: WasmCheckpointState,
+}
+
+/// The recovery attempt one branch's refused lifetime spent, as the branch's parametrizer
+/// partition records it in the branch's entry and the owner of the processor's unit reads it from
+/// its view of that partition. A fingerprint is a fixed-size opaque identity, never a branch value.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub struct WasmBranchRecovery {
+    pub branch: BranchKeyFingerprint,
+    pub recovery: WasmStateRecovery,
 }
 
 /// Counts every selected checkpoint of the current lifetimes, including those beyond the returned
@@ -217,14 +228,21 @@ pub enum WasmStateResetReadiness {
     Ready,
 }
 
-/// The latest reset, the generation it published for its selected scope and its readiness.
+/// The latest reset, which names the generation it published for its selected scope, and its
+/// readiness.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub struct WasmStateResetInspection {
     pub reset: WasmStateReset,
-    pub generation: WasmStateGeneration,
     pub readiness: WasmStateResetReadiness,
+}
+
+impl WasmStateResetInspection {
+    /// The generation the reset published for its selected scope.
+    pub const fn generation(&self) -> WasmStateGeneration {
+        self.reset.generation()
+    }
 }
 
 /// The identity a branch entry is ordered and resumed by. `None` is the unparametrized execution,
@@ -420,11 +438,6 @@ impl WasmStateBinding {
 pub enum WasmStateInspectionError {
     #[error("the scheduled unit records no WASM guest-state lifetimes")]
     NoLifetimes,
-    #[error(
-        "a rejected-state recovery is recorded for every branch at once, which no single \
-         execution's refusal records"
-    )]
-    AllBranchesRecovery,
 }
 
 /// One unit's complete selection in entry order, before a page is taken from it.
@@ -438,37 +451,66 @@ pub struct WasmUnitStateSelection {
 }
 
 impl WasmUnitStateSelection {
-    /// The facts of a unit's committed lifetimes and the checkpoints its owner sampled, over the
-    /// branches `selection` admits.
+    /// Adds the recovery attempt recorded for `branch` as its own entry and counts it, when
+    /// `selection` admits the branch. The entry joins that branch's checkpoint once the entries
+    /// are sorted.
+    fn select_recovery(
+        entries: &mut Vec<WasmBranchStateInspection>,
+        counts: &mut WasmRecoveryCounts,
+        selection: &StateInspectionBranchSelection,
+        branch: Option<BranchKeyFingerprint>,
+        recovery: &WasmStateRecovery,
+    ) {
+        if !selection.admits(branch.as_ref()) {
+            return;
+        }
+        let recovery = WasmRecoveryInspection {
+            generation: recovery.generation(),
+            rejection: recovery.rejection(),
+            request: recovery.request().clone(),
+            outcome: recovery.outcome(),
+        };
+        counts.count(&recovery);
+        entries.push(WasmBranchStateInspection {
+            branch,
+            checkpoint: None,
+            recovery: Some(recovery),
+            description: None,
+        });
+    }
+
+    /// The facts of a unit's committed lifetimes, and the checkpoints and branch recovery attempts
+    /// its owner sampled, over the branches `selection` admits.
     ///
-    /// Only checkpoints of the lifetime the schedule names for their branch are current, so a
-    /// lagging owner or an in-flight rebind is fenced out of this read. The readiness of the
-    /// latest reset is judged from every current checkpoint of the unit, whatever the selection.
+    /// Only checkpoints of a lifetime the schedule still admits for the unit are current, so a
+    /// lagging owner or an in-flight rebind is fenced out of this read; the owner samples the
+    /// newest lifetime each branch runs. The readiness of the latest reset is judged from every
+    /// current checkpoint of the unit, whatever the selection.
     pub fn of_unit(
         scheduled: &ScheduledUnit,
         checkpoints: impl IntoIterator<Item = WasmCheckpointInspection>,
+        branch_recoveries: impl IntoIterator<Item = WasmBranchRecovery>,
         selection: StateInspectionBranchSelection,
     ) -> Result<Self, WasmStateInspectionError> {
         let Some(generations) = scheduled.wasm_state_generations.as_ref() else {
             return Err(WasmStateInspectionError::NoLifetimes);
         };
-        let Some(recorded) = scheduled.wasm_state_recoveries.as_ref() else {
+        let Some(unparametrized) = scheduled.wasm_state_recovery.as_ref() else {
             return Err(WasmStateInspectionError::NoLifetimes);
         };
         let reset = scheduled.wasm_state_reset.as_ref();
-        let reset_generation = reset.map(|reset| generations.of_reset_scope(reset.scope()));
         let mut entries = Vec::<WasmBranchStateInspection>::new();
         let mut checkpoint_counts = WasmCheckpointCounts::default();
         let mut reset_checkpoint_confirmed = false;
         for checkpoint in checkpoints {
             let branch = checkpoint.branch.as_ref();
-            if generations.of_branch(branch) != checkpoint.state.generation {
+            if !generations.admits(checkpoint.state.generation) {
                 continue;
             }
-            if let (Some(reset), Some(generation)) = (reset, reset_generation) {
+            if let Some(reset) = reset {
                 reset_checkpoint_confirmed |= reset.scope() != &WasmStateResetScope::AllBranches
                     && reset.scope().contains(branch)
-                    && checkpoint.state.generation == generation
+                    && checkpoint.state.generation == reset.generation()
                     && checkpoint.state.stage == WasmCheckpointStage::ReplicaConfirmed;
             }
             if !selection.admits(checkpoint.branch.as_ref()) {
@@ -483,30 +525,25 @@ impl WasmUnitStateSelection {
             });
         }
         let mut recovery_counts = WasmRecoveryCounts::default();
-        for (scope, recovery) in recorded.iter() {
-            let branch = match scope {
-                WasmStateResetScope::Unparametrized => None,
-                WasmStateResetScope::Branch(branch) => Some(*branch),
-                WasmStateResetScope::AllBranches => {
-                    return Err(WasmStateInspectionError::AllBranchesRecovery);
-                }
-            };
-            if !selection.admits(branch.as_ref()) {
-                continue;
-            }
-            let recovery = WasmRecoveryInspection {
-                generation: recovery.generation(),
-                rejection: recovery.rejection(),
-                request: recovery.request().clone(),
-                outcome: recovery.outcome(),
-            };
-            recovery_counts.count(&recovery);
-            entries.push(WasmBranchStateInspection {
+        if let Some(attempt) = unparametrized.attempt() {
+            Self::select_recovery(
+                &mut entries,
+                &mut recovery_counts,
+                &selection,
+                None,
+                attempt,
+            );
+        }
+        for recovery in branch_recoveries {
+            let branch = Some(recovery.branch);
+            let recovery = &recovery.recovery;
+            Self::select_recovery(
+                &mut entries,
+                &mut recovery_counts,
+                &selection,
                 branch,
-                checkpoint: None,
-                recovery: Some(recovery),
-                description: None,
-            });
+                recovery,
+            );
         }
         // Sorting in entry order brings a branch's checkpoint and its refusal record together, where
         // they become one entry.
@@ -523,8 +560,8 @@ impl WasmUnitStateSelection {
             }
             true
         });
-        let reset = match (reset, reset_generation) {
-            (Some(reset), Some(generation)) => {
+        let reset = match reset {
+            Some(reset) => {
                 let readiness = match reset.phase() {
                     WasmStateResetPhase::Ready => WasmStateResetReadiness::Ready,
                     WasmStateResetPhase::Publishing if reset_checkpoint_confirmed => {
@@ -534,11 +571,10 @@ impl WasmUnitStateSelection {
                 };
                 Some(WasmStateResetInspection {
                     reset: reset.clone(),
-                    generation,
                     readiness,
                 })
             }
-            _ => None,
+            None => None,
         };
         Ok(Self {
             default_generation: generations.default_generation(),
