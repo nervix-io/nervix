@@ -317,6 +317,7 @@ pub(super) fn owner_from(
         std::time::Duration::from_millis(3),
         followers,
         BranchRegistry::new(),
+        nervix_models::CheckpointLineage::new(1).into(),
     );
     for BranchSnapshotEntry {
         key,

@@ -24,7 +24,8 @@ impl ParametrizerPartitionService {
     }
 
     /// Whether this node's view, and every follower `news` reaches, hold the table of `owner`, so
-    /// that an answer of the owner has nobody to wait for.
+    /// that an answer of the owner has nobody to wait for. A follower whose node ran no graph when
+    /// it was told last needs no table, so none is missing there.
     pub(super) fn table_is_current(
         &self,
         owner: &ParametrizerPartition,
@@ -41,6 +42,20 @@ impl ParametrizerPartitionService {
         news: &impl FollowerNews,
     ) -> bool {
         !self.table_is_current(owner, news) || owner.reaches_followers_without_graphs(news)
+    }
+
+    /// Whether every step of a claim that `owner` took is settled, so that the other partition may
+    /// rely on it: it is stored, and this node's view and every follower `news` reaches know it.
+    ///
+    /// No view shows a step that is not stored, which [`Self::publish_table`] sees to, with one
+    /// exception: an owner whose registry a later owner's keeps out of the store goes on telling its
+    /// followers what it decides.
+    pub(super) fn claim_steps_are_settled(
+        &self,
+        owner: &ParametrizerPartition,
+        news: &impl FollowerNews,
+    ) -> bool {
+        owner.last_save == RegistrySave::Stored && self.table_is_current(owner, news)
     }
 
     /// Bring this node's view, and every follower `news` reaches, to the table of `owner`. `change`
@@ -169,9 +184,14 @@ impl FollowerNews for Runtime {
     }
 
     fn store(&self, owner: &mut ParametrizerPartition) -> Result<(), RemoteOperationFailure> {
-        self.persist_partition_registry(owner).map_err(|error| {
-            RemoteOperationFailure::failed(subject_failure(&owner.subject), format!("{error:#}"))
-        })
+        match self.persist_partition_registry(owner) {
+            // The followers of an owner another node replaced still learn what it decides.
+            Ok(RegistrySave::Stored | RegistrySave::Superseded) => Ok(()),
+            Err(error) => Err(RemoteOperationFailure::failed(
+                subject_failure(&owner.subject),
+                format!("{error:#}"),
+            )),
+        }
     }
 
     /// Placements and activity reports wait for the owner's lock, which this news is sent under,

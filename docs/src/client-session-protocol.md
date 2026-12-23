@@ -1692,7 +1692,8 @@ makes its `DROPPING` ones drop, while replies and session events keep flowing on
 ### Fan-Out Across Nodes
 
 The relay owner is the only fan-out source. It delivers each admitted batch to its local
-subscriptions, to every node that advertises interest in the relay, and to its runtime consumers. It
+subscriptions, to every node that advertises interest in the relay, one that has only been silent
+for a moment included, and to its runtime consumers. It
 encodes one Arrow body for the whole subscription fan-out and shares it across nodes; a node that
 also hosts a runtime consumer of the relay receives the batch once, for that consumer, and its
 subscriptions piggyback on that delivery. Each batch reaches a subscription at most once. Delivery
@@ -1736,6 +1737,7 @@ protocol reports the losses the server knows of and states which ones it cannot 
 | A batch with a row too large for a frame | `SubscriptionRowsSkipped` with `EncodingFailed` for every selected row of the batch |
 | Batches published while the subscription was opening | Not reported; they precede the subscription |
 | Batches lost in transit while relay ownership moves or a node-to-node delivery fails | Not reported; the nodes log them |
+| Batches published while the session's node is silent for longer than `NODE_UNAVAILABILITY_TIMEOUT` and then returns | Not reported; they are not sent to it. The relay owner's log says when the node left and joined. A shorter silence loses nothing: the relay waits for the node |
 | The session itself | Not reported by the server, whose session is gone; the Rust client reports an interruption of each subscription the server had not ended |
 | A restoration the new session refused | Not a server event; the Rust client reports each refused attempt with its typed cause and what it waits for before the next, and the gap lasts until an attempt succeeds. A refusal that says the relay was removed or redefined ends the subscription instead, reported as the server's `SubscriptionEnded` would be |
 
