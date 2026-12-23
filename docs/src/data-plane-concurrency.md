@@ -3279,9 +3279,12 @@ The Shuttle checks `shuttle_a_drain_waits_for_what_a_broker_unit_is_reading`,
 `shuttle_a_drain_meets_a_unit_that_reads_through_its_pause` hold every one of those operations to it
 over both production loops, and `shuttle_an_operation_finds_a_row_on_its_way_out_of_a_read` holds
 each to the order of its two looks. No drain waits for the reads of an ingestor whose pause lets it
-read on, so `shuttle_a_pause_finds_a_payload_in_hand_or_decides_on_it` holds the ingestor's host to
-counting each payload before it looks at the decision. Two [memory-ordering
-models](#memory-ordering-models) cover the counts themselves:
+read on, so there only the count of what the host has in hand keeps the drain waiting.
+`shuttle_a_pause_finds_a_payload_in_hand_or_decides_on_it` holds the host to it: the pause
+decides on every payload that a look at the paused ingestor does not find in hand. It cannot show
+whether the host counts a payload before it looks at the decision. Shuttle yields at every
+cooperative budget check, so there the host always sees a newer decision before it sends the
+payload on. Two [memory-ordering models](#memory-ordering-models) cover the counts themselves:
 `runtime.ingestor-read.suspension-fence` a read that begins as the ingestor is suspended, and
 `runtime.local-drain.taken-in-row` a row on its way from its read to the unit's work.
 

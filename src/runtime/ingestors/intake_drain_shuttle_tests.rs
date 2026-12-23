@@ -573,8 +573,8 @@ fn a_drain_meets_a_reading_unit<P>(
 /// again.
 ///
 /// The production loops count a row among their unit's work before they end the read that returned
-/// it, which the other checks of this module hold them to. So the row always shows in one of the
-/// two, and a look that finds neither asked for the work before it asked for the reads.
+/// it. So the row always shows in one of the two, and a look that finds neither asked for the work
+/// before it asked for the reads.
 fn an_operation_looks_for_rows_leaving_their_reads(operation: Operation) {
     shuttle::future::block_on(async move {
         let node = ComposingNode::resolving().await;
@@ -623,8 +623,10 @@ fn an_operation_looks_for_rows_leaving_their_reads(operation: Operation) {
 /// No drain waits for what such a unit reads, so only the count of what its host has in hand can
 /// keep a drain of the pause waiting for a payload the host took in before it. The host counts a
 /// payload before it looks at the decision it takes the payload in under. So once a look at the
-/// paused unit has found nothing in hand, the pause decides on the payload, and no row of it reaches
-/// the route.
+/// paused unit has found nothing in hand, the pause decides on the payload, and no row of it
+/// reaches the route. The order of those two steps cannot fail here: Shuttle yields at every
+/// cooperative budget check, so the host always sees a newer decision before it sends the
+/// payload on.
 fn a_pause_meets_payloads_entering_the_host<P>(mode: FakeMode, plan: fn(FakeIngestor) -> P)
 where
     P: IngestorComposition,
