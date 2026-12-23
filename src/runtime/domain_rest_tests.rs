@@ -290,7 +290,7 @@ async fn a_unit_starts_at_rest_only_while_its_domain_is_paused() {
     node.enter(DomainStatus::Paused);
     assert_eq!(node.starting_courses(), Courses::at_rest());
     for status in [DomainStatus::Running, DomainStatus::Stopping] {
-        node.enter(status);
+        node.enter(status.clone());
         assert_eq!(
             node.starting_courses(),
             Courses::all(UnitCourse::RunsOn),

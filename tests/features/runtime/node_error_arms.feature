@@ -404,6 +404,83 @@ Feature: Error arms of the node itself
       | 1            |
       | 3            |
 
+  # A window's records are its state, and its arms say nothing about them. The first two records of each
+  # branch are in the window when the arms change, and the third one completes it.
+  @node_error_arms @altered_window
+  Scenario Outline: A window keeps the records it holds while ALTER adds <arm>, on <cluster_size> nodes
+    Given a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA rec ( tenant STRING, v I64 );
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE WIRE JSON SCHEMA rec_wire MODE STRICT ( tenant string, v integer );
+      CREATE WIRE JSON CODEC rec_codec FROM WIRE SCHEMA rec_wire TO SCHEMA rec;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 16 EVICT LRU;
+      CREATE RELAY incoming SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE RELAY result SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE RELAY refused SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge http-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/records';
+      CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING rec_codec
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
+      CREATE WINDOW PROCESSOR totals FROM incoming
+        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
+        TO result SET tenant = FIRST(input.tenant), v = SUM(input.v);
+      START;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SUBSCRIPTION observed TO result;
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/records"
+      """
+      {"tenant":"acme","v":3}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/records"
+      """
+      {"tenant":"globex","v":100}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/records"
+      """
+      {"tenant":"acme","v":4}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/records"
+      """
+      {"tenant":"globex","v":200}
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      ALTER WINDOW PROCESSOR totals ADD <definition>;
+      """
+    Then the last command output contains
+      """
+      quiesce level: <level>
+      """
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/records"
+      """
+      {"tenant":"acme","v":5}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/records"
+      """
+      {"tenant":"globex","v":300}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"acme","v":12
+      "tenant":"globex","v":600
+      """
+    And the relay subscription does not receive a payload within "3s"
+
+    Examples:
+      | arm                          | definition                                                                   | level        | cluster_size |
+      | an arm that logs             | ON LIMIT ERROR LOG                                                           | DYNAMIC      | 1            |
+      | an arm that logs             | ON LIMIT ERROR LOG                                                           | DYNAMIC      | 3            |
+      | an arm that sends to a relay | ON LIMIT ERROR SEND TO refused SET tenant = input.tenant, v = input.v        | ENTITY_PAUSE | 1            |
+      | an arm that sends to a relay | ON LIMIT ERROR SEND TO refused SET tenant = input.tenant, v = input.v        | ENTITY_PAUSE | 3            |
+
   # Correlators, inferencers and WASM processors had no ALTER statement before their own arms; each
   # now alters its own list by position, and a correlator its route's list beside it.
   @node_error_arms

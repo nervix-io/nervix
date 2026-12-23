@@ -685,13 +685,15 @@ operator `PAUSE` or `RESUME` statement.
   colocation group moves in one narrow activation, and a model batch applies its model and schedule
   changes together.
 - `DOMAIN_PAUSE` changes stop ingestion and generators across the domain and fully drain attached
-  work before commit. Relay schema or parametrization changes and schema or wire-schema definition
-  changes use this level. Changing the membership of an emitter's `FROM` relay list also uses this
-  level because it changes graph topology. Configuration entities use this level too: codec,
-  client, endpoint, signaling-protocol, hash-map, and UDF definitions, vhost hostnames, adding or
-  removing a vhost's TLS, binding a vhost to another TLS resource, and changing a parametrizer's
-  key schema, TTL or eviction settings. Their consumers read that configuration when they are
-  built, so the domain rebuilds around the new models.
+  work before commit. Windows and WASM processors then [rest until the domain runs
+  on](./data-plane-concurrency.md#a-paused-domain-at-rest), so a result that falls due during the
+  rebuild leaves once, after it. Relay schema or parametrization changes and schema or wire-schema
+  definition changes use this level. Changing the membership of an emitter's `FROM` relay list also
+  uses this level because it changes graph topology. Configuration entities use this level too:
+  codec, client, endpoint, signaling-protocol, hash-map, and UDF definitions, vhost hostnames,
+  adding or removing a vhost's TLS, binding a vhost to another TLS resource, and changing a
+  parametrizer's key schema, TTL or eviction settings. Their consumers read that configuration when
+  they are built, so the domain rebuilds around the new models.
 
 For an HTTP emitter, the method and path expressions are part of its emitter definition. Replacing
 them, the client reference, body selection, or retry mode takes `ENTITY_PAUSE`; a `FLUSH`-only
@@ -1086,12 +1088,15 @@ attempted and releases the hold.
 
 Capture reads what each frozen branch publishes, not the last periodic snapshot. The freeze asks
 every branch of a moved processor to publish its live state, so a deduplicator's keys, a window's
-rows and a stateful inferencer's tensors reach the destination with every input the source
-admitted before the hold, even when no periodic snapshot covers them yet. A WASM branch carries
-its committed guest checkpoint. A branch with nothing published, as in a stopped domain, carries
-the newest checkpoint on the source's storage. The destination stages the transferred checkpoints
-durably before the schedule changes, installs them when it activates the new revision, and each
-branch restores from them when it starts again.
+rows and a stateful inferencer's tensors reach the destination with every input the source admitted
+before the hold, even when no periodic snapshot covers them yet. A WASM branch carries its committed
+guest checkpoint. A branch with nothing published, as in a stopped domain, carries the newest
+checkpoint on the source's storage. The destination stages the transferred checkpoints durably
+before the schedule changes, installs them when it activates the new revision, and each branch
+restores from them when it starts again. What falls due in a moved unit after its capture is sent
+[once, by one of its two owners](./data-plane-concurrency.md#ownership-handoff-drain-before-freeze):
+a window's result by the new one, from the copy, and a row a reorderer or a correlator holds by the
+old one, because no copy carries it.
 
 Nervix writes the new schedule only after that drain succeeds. A drain writes and activates one hard
 group or independent node at a time. Placement consolidation gates all of its moved groups together

@@ -672,11 +672,13 @@ pre-commit drain leaves the previous task responsible for it. These buffers and 
 volatile; terminal cancellation never treats an unanswered member as delivered.
 
 Window processors are the one exception to that release. A force flush purges timed-out aggregate
-state but emits only windows that have met their declared `WIDTH`. A partially filled window is not
-emitted early by a shutdown, so its rows do not reach the emitter. The window confirmed each row
-as it admitted it, so its retained rows hold no acknowledgement for the drain to wait for and
-nothing about them is cut. The branch's final checkpoint, a final copy of the window, keeps the
-retained rows for the next task of the branch to restore, and no source sends them again.
+state but emits only windows that have met their declared `WIDTH`. The last flush of a stopping
+branch emits none, because the relays end beside it: a window that is due by then stays in its final
+checkpoint, and the next task of the branch sends the result. A partially filled window is not
+emitted early by a shutdown, so its rows do not reach the emitter. The window confirmed each row as
+it admitted it, so its retained rows hold no acknowledgement for the drain to wait for and nothing
+about them is cut. The branch's final checkpoint, a final copy of the window, keeps the retained
+rows for the next task of the branch to restore, and no source sends them again.
 
 An ownership handoff publishes the remaining window for the destination to restore. Evicting a
 branch has a different endpoint: it drops the branch's retained rows and aggregate state
@@ -2077,20 +2079,20 @@ keeps the processor waiting, unrestored, and logs its error once.
 A restart reopens a runtime-state checkpoint only under the identity the committed schedule
 publishes for its scheduled unit. Kafka domain offsets and the metric summaries behind `DESCRIBE`
 output depend on no schema: they are keyed by their entity and unit alone and survive a restart
-whatever schemas changed while the node was down. Every other checkpoint, including deduplicator, window, and
-materialized relay state, branch lifecycle records, and WASM guest state, is keyed by the
-fingerprint of the schemas its entity lays records out by, and WASM guest state also by its
-generation. Window state additionally includes the current window model in its identity, so a
-replacement that changes `WIDTH`, `STEP`, or aggregate expressions begins with an empty window even
-when its schemas are unchanged. Inferencer state additionally names an `InferencerModelFingerprint`
-over the resource, pinned version, file, state declaration and the inputs that read state, so a
-different binding
-cannot reopen its tensors. Its frame records the snapshot revision, tensor shapes, exact float
-bits and branch incarnation. A checkpoint written under a replaced fingerprint is never restored
-as the new layout, served, replicated, handed over, or selected by a forced recovery. Applying the
+whatever schemas changed while the node was down. Every other checkpoint, including deduplicator,
+window, and materialized relay state, branch lifecycle records, and WASM guest state, is keyed by
+the fingerprint of the schemas its entity lays records out by, and WASM guest state also by its
+generation. Window state additionally includes the current window model, without its error arms, in
+its identity, so a replacement that changes `WIDTH`, `STEP`, or aggregate expressions begins with an
+empty window even when its schemas are unchanged, and a change of its error arms keeps the open
+window. Inferencer state additionally names an `InferencerModelFingerprint` over the resource,
+pinned version, file, state declaration and the inputs that read state, so a different binding
+cannot reopen its tensors. Its frame records the snapshot revision, tensor shapes, exact float bits
+and branch incarnation. A checkpoint written under a replaced fingerprint is never restored as the
+new layout, served, replicated, handed over, or selected by a forced recovery. Applying the
 committed schedule of a running domain removes it. Until the node has applied a schedule that names
-an entity,
-it has no fingerprint for that entity's schema-bound state and does not place that state at all.
+an entity, it has no fingerprint for that entity's schema-bound state and does not place that state
+at all.
 
 Within one placement, each checkpoint also records an owner history from the committed Raft log
 and a local revision within that history. The former changes when the owner changes, the unit is

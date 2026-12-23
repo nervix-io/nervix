@@ -1005,6 +1005,12 @@ earlier instance gets no further callback: neither another `nervix_flush` nor a 
 due before the instance ends. The new instance goes on from the copied state alone, so a result such
 as the total of a period leaves once.
 
+A change that rebuilds the domain asks for one flush while the domain drains. After it the guest
+rests until the domain runs on: its timeouts wait, unless a source still waits for an input the
+guest has not decided. If the rebuild replaces the instance meanwhile, the new one starts from the
+saved state and without timeouts, so it has to request the timeout it needs again, as with any other
+new instance.
+
 This is what lets a WASM processor participate in `ENTITY_PAUSE` like every other stateful node:
 the host pauses intake at the relay gate, asks the guest to flush, checkpoints it, and restores that
 checkpoint into the replacement instance.

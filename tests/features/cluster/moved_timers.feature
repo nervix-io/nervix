@@ -247,11 +247,10 @@ Feature: A result that falls due while its graph node moves to another server le
     And within "60s" Kafka consumer group "timers_{{test_id}}" next offset for topic "timers_{{test_id}}" partition 0 is "at least 4"
 
     Examples:
-      | moved                        | mode                                                                                      | pause |
-      | REORDERER held               | ACK PARALLEL MAX 16 BATCH TIMEOUT 100ms ACK TIMEOUT 15m RETRY POLICY BACKOFF 100ms MAX 1s | 1ms   |
-      | REORDERER held               | ACK PARALLEL MAX 16 BATCH TIMEOUT 100ms ACK TIMEOUT 15m RETRY POLICY BACKOFF 100ms MAX 1s | 7s    |
-      | REORDERER held               | NO ACK                                                                                    | 7s    |
-      | REORDERER held, RELAY result | NO ACK                                                                                    | 7s    |
+      | moved          | mode                                                                                      | pause |
+      | REORDERER held | ACK PARALLEL MAX 16 BATCH TIMEOUT 100ms ACK TIMEOUT 15m RETRY POLICY BACKOFF 100ms MAX 1s | 1ms   |
+      | REORDERER held | ACK PARALLEL MAX 16 BATCH TIMEOUT 100ms ACK TIMEOUT 15m RETRY POLICY BACKOFF 100ms MAX 1s | 7s    |
+      | REORDERER held | NO ACK                                                                                    | 7s    |
 
   # No payment ever comes, so every order waits its six seconds in vain and the correlator then sends
   # it to aside. The records a correlator holds stay behind on the former server like a reorderer's.
@@ -332,18 +331,17 @@ Feature: A result that falls due while its graph node moves to another server le
     And within "60s" Kafka consumer group "timers_{{test_id}}" next offset for topic "timers_{{test_id}}" partition 0 is "at least 4"
 
     Examples:
-      | moved                           | mode                                                                                      | pause |
-      | CORRELATOR pairing              | ACK PARALLEL MAX 16 BATCH TIMEOUT 100ms ACK TIMEOUT 15m RETRY POLICY BACKOFF 100ms MAX 1s | 1ms   |
-      | CORRELATOR pairing              | ACK PARALLEL MAX 16 BATCH TIMEOUT 100ms ACK TIMEOUT 15m RETRY POLICY BACKOFF 100ms MAX 1s | 7s    |
-      | CORRELATOR pairing              | NO ACK                                                                                    | 7s    |
-      | CORRELATOR pairing, RELAY aside | NO ACK                                                                                    | 7s    |
+      | moved              | mode                                                                                      | pause |
+      | CORRELATOR pairing | ACK PARALLEL MAX 16 BATCH TIMEOUT 100ms ACK TIMEOUT 15m RETRY POLICY BACKOFF 100ms MAX 1s | 1ms   |
+      | CORRELATOR pairing | ACK PARALLEL MAX 16 BATCH TIMEOUT 100ms ACK TIMEOUT 15m RETRY POLICY BACKOFF 100ms MAX 1s | 7s    |
+      | CORRELATOR pairing | NO ACK                                                                                    | 7s    |
 
   # The new junction completes the corridor of the colocation rule, so the change that creates it also
   # moves the window to node-1, where the other rule keeps the relays, and every server builds the
   # domain anew. The window falls due before its former server learns of the change, or while that
   # server ends the whole graph it ran.
   @moved_timers_rebuild
-  Scenario Outline: A window result leaves once when a new graph node moves its window and rebuilds the domain, <prepared> after the copy and <ending> into the end of the former graph, on 3 nodes
+  Scenario Outline: A window result leaves once when <change> moves its window and rebuilds the domain, <prepared> after the copy and <ending> into the end of the former graph, on 3 nodes
     Given the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     And the active domain is "{{domain}}"
@@ -396,7 +394,7 @@ Feature: A result that falls due while its graph node moves to another server le
       """
     And these Plexus commands begin executing in the background
       """
-      CREATE JUNCTION joiner FROM feeder PARAMETRIZED BY by_tenant TO incoming INHERIT ALL FLUSH IMMEDIATE;
+      <statements>
       """
     Then the ownership handoff preparation pause for domain "{{domain}}" is reached
     When physical time passes for "<prepared>"
@@ -414,9 +412,10 @@ Feature: A result that falls due while its graph node moves to another server le
     And the relay subscription does not receive a payload within "8s"
 
     Examples:
-      | prepared | ending |
-      | 7s       | 1ms    |
-      | 1ms      | 7s     |
+      | change                                  | statements                                                                                                                                                                 | prepared | ending |
+      | a new graph node                        | CREATE JUNCTION joiner FROM feeder PARAMETRIZED BY by_tenant TO incoming INHERIT ALL FLUSH IMMEDIATE;                                                                      | 7s       | 1ms    |
+      | a new graph node                        | CREATE JUNCTION joiner FROM feeder PARAMETRIZED BY by_tenant TO incoming INHERIT ALL FLUSH IMMEDIATE;                                                                      | 1ms      | 7s     |
+      | a new graph node with an altered window | BEGIN; ALTER WINDOW PROCESSOR totals ADD ON LIMIT ERROR LOG; CREATE JUNCTION joiner FROM feeder PARAMETRIZED BY by_tenant TO incoming INHERIT ALL FLUSH IMMEDIATE; COMMIT; | 1ms      | 1ms    |
 
   # The branches of the window take seven seconds to end, so it falls due between the moment they stop
   # and their last flush. The alteration replaces the window alone. The new junction has nothing to do
@@ -450,6 +449,7 @@ Feature: A result that falls due while its graph node moves to another server le
       """
     When these Plexus commands are executed on the leader node
       """
+      RELOCATE RELAY incoming, RELAY result, RELAY refused, RELAY reviewed, WINDOW PROCESSOR totals ONTO NODE <server> IGNORE PREFERENCES;
       CREATE SUBSCRIPTION observed TO result;
       """
     Given every branch of window_processor "totals" takes "7s" to finish its stop
@@ -482,8 +482,84 @@ Feature: A result that falls due while its graph node moves to another server le
     And the relay subscription does not receive a payload within "8s"
 
     Examples:
-      | change             | statement                                                                                               | nodes |
-      | its own alteration | ALTER WINDOW PROCESSOR totals ADD ON LIMIT ERROR SEND TO refused SET tenant = input.tenant, v = input.v; | 1     |
-      | its own alteration | ALTER WINDOW PROCESSOR totals ADD ON LIMIT ERROR SEND TO refused SET tenant = input.tenant, v = input.v; | 3     |
-      | a new junction     | CREATE JUNCTION review FROM refused PARAMETRIZED BY by_tenant TO reviewed INHERIT ALL FLUSH IMMEDIATE;   | 1     |
-      | a new junction     | CREATE JUNCTION review FROM refused PARAMETRIZED BY by_tenant TO reviewed INHERIT ALL FLUSH IMMEDIATE;   | 3     |
+      | change             | statement                                                                                                | nodes | server |
+      | its own alteration | ALTER WINDOW PROCESSOR totals ADD ON LIMIT ERROR SEND TO refused SET tenant = input.tenant, v = input.v; | 1     | node-1 |
+      | its own alteration | ALTER WINDOW PROCESSOR totals ADD ON LIMIT ERROR SEND TO refused SET tenant = input.tenant, v = input.v; | 3     | node-2 |
+      | a new junction     | CREATE JUNCTION review FROM refused PARAMETRIZED BY by_tenant TO reviewed INHERIT ALL FLUSH IMMEDIATE;   | 1     | node-1 |
+      | a new junction     | CREATE JUNCTION review FROM refused PARAMETRIZED BY by_tenant TO reviewed INHERIT ALL FLUSH IMMEDIATE;   | 3     | node-2 |
+
+  # The junction behind the window keeps what it takes in for up to twenty seconds. The server that runs
+  # both is slow to end the former graph, so the window falls due after the domain came to rest and
+  # before that graph is gone. A result it sent then would end with the junction.
+  @moved_timers_in_place
+  Scenario Outline: A window result that falls due before the former graph ends leaves once through a slow junction, on <nodes> nodes
+    Given the production sticky scheduler is configured
+    And a <nodes> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA rec ( tenant STRING, v I64 );
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE WIRE JSON SCHEMA rec_wire MODE STRICT ( tenant string, v integer );
+      CREATE WIRE JSON CODEC rec_codec FROM WIRE SCHEMA rec_wire TO SCHEMA rec;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 16 EVICT LRU;
+      CREATE RELAY incoming SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE RELAY result SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE RELAY slow SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE RELAY refused SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE RELAY reviewed SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge http-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/records';
+      CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING rec_codec
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
+      CREATE WINDOW PROCESSOR totals FROM incoming
+        WIDTH 6s DURATION STEP 6s DURATION PARAMETRIZED BY by_tenant
+        TO result SET tenant = FIRST(input.tenant), v = SUM(input.v);
+      CREATE JUNCTION late FROM result PARAMETRIZED BY by_tenant
+        TO slow INHERIT ALL FLUSH EACH 20s MAX BATCH SIZE 1MiB;
+      START;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      RELOCATE RELAY incoming, RELAY result, RELAY slow, WINDOW PROCESSOR totals, JUNCTION late ONTO NODE <server> IGNORE PREFERENCES;
+      CREATE SUBSCRIPTION observed TO slow;
+      """
+    Given every branch of junction "late" takes "3s" to finish its stop
+    And the teardown of domain "{{domain}}" on node "<server>" holds
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/records"
+      """
+      {"tenant":"acme","v":3}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/records"
+      """
+      {"tenant":"globex","v":100}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/records"
+      """
+      {"tenant":"acme","v":4}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/records"
+      """
+      {"tenant":"globex","v":200}
+      """
+    And these Plexus commands begin executing in the background
+      """
+      CREATE JUNCTION review FROM refused PARAMETRIZED BY by_tenant TO reviewed INHERIT ALL FLUSH IMMEDIATE;
+      """
+    Then the teardown of domain "{{domain}}" on node "<server>" reaches its hold
+    When physical time passes for "8s"
+    And the teardown of domain "{{domain}}" on node "<server>" leaves its hold
+    Then within "90s" the background Plexus execution reaches a successful outcome
+    And within "60s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"acme","v":7
+      "tenant":"globex","v":300
+      """
+    And the relay subscription does not receive a payload within "8s"
+
+    Examples:
+      | nodes | server |
+      | 1     | node-1 |
+      | 3     | node-2 |

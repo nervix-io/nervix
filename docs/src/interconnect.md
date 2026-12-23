@@ -753,15 +753,16 @@ retry policy's optional `GIVE UP AFTER`, the client emitter description a forwar
 receives with that limit, and the dataflow node status that says whether an emitter's retried
 failure is a misconfiguration and how long remains before it gives up its oldest retried unit,
 the partition-transition holdings question and its answer with each unit's held, claiming, waiting
-and claimed key counts, the two claim requests of a partition transition, the
-`branch_publication` request with the revision a change follows and its answer with the revision a
-follower holds, and the [drain exchange](#drain-exchange)'s questions of every kind, each step of an
-entity gate's drain with the hold it asks about, a paused domain's with the revision that paused it,
-each step of a backup cut's, a drop's report and the delivery of the records an ingestor's hold
-waits for, with their readings and answers. It also covers the states a forced recovery reports it
-reset, among them those [no replica keeps](./control-plane.md#what-each-graph-node-keeps), with the
-`no_replica` cause, in the committed schedule's ownership transitions and in a destination's answer
-to the recovery's preparation. Peers must match it exactly.
+and claimed key counts, the two claim requests of a partition transition, the `branch_publication`
+request with the revision a change follows and its answer with the revision a follower holds, and
+the [drain exchange](#drain-exchange)'s questions of every kind, each step of an entity gate's drain
+with the hold it asks about, each step of a paused domain's with the revision that paused it, the
+processors whose state its change ends and what a domain at rest still has in motion, each step of a
+backup cut's, a drop's report and the delivery of the records an ingestor's hold waits for, with
+their readings and answers. It also covers the states a forced recovery reports it reset, among them
+those [no replica keeps](./control-plane.md#what-each-graph-node-keeps), with the `no_replica`
+cause, in the committed schedule's ownership transitions and in a destination's answer to the
+recovery's preparation. Peers must match it exactly.
 
 Execution-unit identities use an eight-byte rank with four-byte archive alignment. Single and
 partition relay grants retain that bounded footprint when other entities declare external
@@ -1273,12 +1274,18 @@ withdraws it:
   unresolved or an emitter holds a message. The coordinator finishes once every node's newest
   reading shows none of them. The question names the runtime revision whose application paused the
   domain on the coordinator, and the node announces nothing until it applied that revision itself,
-  so no reading comes from a state older than the pause. It also names the reorderers whose ordering
-  key the change that paused the domain replaces: once the node applied that revision, every branch
-  of theirs it runs releases the rows it holds, in the order of the key that admitted them, and
-  every row that reaches it during the pause at once, so the rows leave while the rest of the domain
-  still carries them on. A node whose domain runs on without the change, as after a drain that ran
-  out, holds its rows again.
+  so no reading comes from a state older than the pause. The question also names one of two steps.
+  In the release step the domain's units run on. In the rest step windows and WASM processors start
+  no result of their own any more, and the reading adds what the domain's graph on the node has in
+  hand, the unresolved roots that do not wait on `REQUIRED WAIT`, and how many batches the domain's
+  relays there have admitted in all. [A Paused Domain At
+  Rest](./data-plane-concurrency.md#a-paused-domain-at-rest) explains how the coordinator compares
+  the readings of two rounds. The question names the processors whose state the change that paused
+  the domain ends, too. In both steps their units go on to send what falls due in them, and every
+  branch of a reorderer among them releases the rows it holds, in the order of the key that admitted
+  them, and every row that reaches it during the pause at once, so the rows leave while the rest of
+  the domain still carries them on. A node whose domain runs on without the change, as after a drain
+  that ran out, lets all of its units run on and holds its rows again.
 - **Backup cut.** One step of a backup cut's drain: the quiet step stands, the confirming
   force-flush generation and the last look settle.
   [Backup And Restore Architecture](./backup-and-restore-architecture.md#the-quiesced-cut) owns the
