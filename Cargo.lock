@@ -4057,7 +4057,7 @@ checksum = "5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175"
 [[package]]
 name = "fjall"
 version = "3.1.10"
-source = "git+https://github.com/glebpom/fjall.git?rev=f2fad4eeb774943c0ed03af6f1db0319b6af7db5#f2fad4eeb774943c0ed03af6f1db0319b6af7db5"
+source = "git+https://github.com/glebpom/fjall.git?rev=1c15795950cec32a130ac4fdf5a4c56469491d2b#1c15795950cec32a130ac4fdf5a4c56469491d2b"
 dependencies = [
  "byteorder-lite",
  "byteview",
@@ -7479,11 +7479,14 @@ dependencies = [
  "nervix-arbitrary",
  "nervix-connector",
  "nervix-connector-fake",
+ "nervix-execution",
  "nervix-models",
  "nervix-primitives",
  "nervix-recovery",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "url",
 ]
@@ -7513,6 +7516,7 @@ dependencies = [
  "nkeys 0.4.5 (registry+https://github.com/rust-lang/crates.io-index)",
  "nkeys 0.4.5 (git+https://github.com/nervix-io/nkeys.git?rev=248dc49a1a8d4ebc47504358cc011f5c26583dfe)",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "zeroize",
@@ -7566,12 +7570,17 @@ dependencies = [
  "meticulous",
  "nervix-connector",
  "nervix-connector-fake",
+ "nervix-execution",
  "nervix-models",
  "nervix-primitives",
  "nervix-test-environment",
+ "rustls-pki-types",
  "sqlx",
+ "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
+ "tracing-subscriber",
  "url",
 ]
 
@@ -7736,7 +7745,6 @@ dependencies = [
  "nervix-test-environment",
  "rcgen 0.13.2",
  "rustls",
- "rustls-pki-types",
  "shuttle",
  "tempfile",
  "thiserror 2.0.21",
@@ -7945,6 +7953,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-decimal"
+version = "0.1.0-dev"
+dependencies = [
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-schema",
+ "bigdecimal",
+ "bolero",
+ "meticulous",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "nervix-dns"
 version = "0.1.0-dev"
 dependencies = [
@@ -7993,6 +8014,7 @@ version = "0.1.0-dev"
 dependencies = [
  "arch-into",
  "error-stack",
+ "futures-util",
  "meticulous",
  "nervix-model-harness",
  "nervix-models",
@@ -8178,6 +8200,7 @@ dependencies = [
  "nervix-approx-into",
  "nervix-arbitrary",
  "nervix-crypto-policy",
+ "nervix-decimal",
  "nervix-licensing-vocabulary",
  "nervix-primitives",
  "nervix-simd-kernels",
@@ -8282,6 +8305,7 @@ dependencies = [
  "error-stack",
  "futures-channel",
  "futures-util",
+ "libc",
  "loom",
  "meticulous",
  "nervix-primitives-macros",
@@ -8345,6 +8369,10 @@ dependencies = [
  "nervix-model-harness",
  "nervix-primitives",
 ]
+
+[[package]]
+name = "nervix-revision-installation"
+version = "0.1.0-dev"
 
 [[package]]
 name = "nervix-roto"
@@ -8588,6 +8616,7 @@ dependencies = [
  "nervix-primitives",
  "nervix-rate-limit",
  "nervix-recovery",
+ "nervix-revision-installation",
  "nervix-roto",
  "nervix-simd-kernels",
  "nervix-storage-keys",
@@ -8761,6 +8790,7 @@ dependencies = [
  "nervix-model-harness",
  "nervix-primitives",
  "rustls",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -9635,8 +9665,7 @@ dependencies = [
 [[package]]
 name = "ort"
 version = "2.0.0-rc.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "37c87aa7a90b7ff3e0fe36cccd475df8d67f15f07f4d6c370c4b38464232813c"
+source = "git+https://github.com/pykeio/ort.git?rev=bb62cfd0ae37077e1617a7a2ad27ea56e3e9afd5#bb62cfd0ae37077e1617a7a2ad27ea56e3e9afd5"
 dependencies = [
  "libloading 0.9.1",
  "ndarray",
@@ -9648,8 +9677,7 @@ dependencies = [
 [[package]]
 name = "ort-sys"
 version = "2.0.0-rc.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d22b0417f1838db5a3ac0b3f98dfe39f6fb73624aa0a27c6bbb5040b9c7db2b"
+source = "git+https://github.com/pykeio/ort.git?rev=bb62cfd0ae37077e1617a7a2ad27ea56e3e9afd5#bb62cfd0ae37077e1617a7a2ad27ea56e3e9afd5"
 dependencies = [
  "glob",
 ]

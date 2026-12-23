@@ -922,16 +922,6 @@ pub(in crate::application) fn format_lookup_describe_output(
     lines.join("\n")
 }
 
-fn format_expression_list(expressions: &[nervix_models::Expression]) -> String {
-    expressions
-        .iter()
-        .map(|expression| {
-            expression_to_plexus(expression).unwrap_or_else(|error| format!("<invalid: {error}>"))
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 /// The `persistent state:` and `replicated state:` lines a processor's `DESCRIBE` writes for
 /// `state`, the state its branches keep: whether the owner saves it and its replicas copy it, as
 /// the declaration of each kind's state says.
@@ -1118,6 +1108,7 @@ pub(in crate::application) fn format_reorderer_describe_output(
     scheduled_node: Option<&NodeSchedule>,
 ) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
+    let key = reorderer.order_by.to_canonical_plexus()?;
     let mut lines = vec![
         format!("reorderer: {}", name.as_str()),
         "kind: REORDERER".to_string(),
@@ -1126,7 +1117,7 @@ pub(in crate::application) fn format_reorderer_describe_output(
     lines.extend([
         format!("from: {}", processor_input_names(&reorderer.from)),
         format!("mode: {}", reorderer.mode.as_ref()),
-        format!("order by: {}", format_expression_list(&reorderer.order_by)),
+        format!("order by: {key}"),
         format!("max time: {}", reorderer.max_time),
         format!(
             "filter-where: {}",
@@ -1377,6 +1368,7 @@ pub(in crate::application) fn format_wasm_processor_describe_output(
     processor: &nervix_models::CreateWasmProcessor,
     scheduled_node: Option<&NodeSchedule>,
     summaries: &[(Unit, WasmUnitStateInspection)],
+    guests: &[nervix_models::WasmUnitGuests],
 ) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
     let mut lines = vec![
@@ -1417,6 +1409,11 @@ pub(in crate::application) fn format_wasm_processor_describe_output(
     ));
     lines.extend(format_error_arm_lines("", &processor.error_arms)?);
     lines.extend(format_processor_output_lines(&processor.output_routes)?);
+    // What the live guests of each unit hold on its owner, by unit.
+    let mut held = std::collections::BTreeMap::new();
+    for unit_guests in guests {
+        held.insert(unit_guests.unit, unit_guests);
+    }
     // The summary of each unit's lifetimes and counts; `SHOW WASM PROCESSOR ... STATE` pages the
     // branch entries behind them.
     for (unit, summary) in summaries {
@@ -1424,6 +1421,13 @@ pub(in crate::application) fn format_wasm_processor_describe_output(
             lines.push(format!("state partition: {partition}"));
         }
         lines.extend(nervix_client_wire::wasm_unit_summary_lines(summary));
+        // A unit whose owner reported no guests holds none.
+        let (count, bytes) = match held.get(unit) {
+            Some(unit_guests) => (unit_guests.guests, unit_guests.bytes),
+            None => (0, 0),
+        };
+        lines.push(format!("guests: {count}"));
+        lines.push(format!("guest bytes: {bytes}"));
     }
     append_entity_label_lines(&mut lines, &processor.labels);
     Ok(lines.join("\n"))
@@ -1869,10 +1873,10 @@ mod tests {
         assert_eq!(EmitterInstanceStatus::Stopped.to_string(), "stopped");
     }
 
-    /// A reorderer's held rows and a correlator's held records live only in their running branch
-    /// tasks, so their descriptions say that no snapshot persists them and no replica copies them.
+    /// A snapshot persists the rows a reorderer holds and its replicas copy them, while a
+    /// correlator's held records live only in its running branch tasks. Each description says so.
     #[test]
-    fn a_reorderer_and_a_correlator_describe_what_they_hold_as_neither_persisted_nor_replicated() {
+    fn only_a_reorderer_describes_what_it_holds_as_persisted_and_replicated() {
         let entropy = [0_u8; 256];
         let mut arbitrary =
             nervix_arbitrary::Arbitrary::new(&entropy, nervix_arbitrary::Domain::Plexus);
@@ -1881,14 +1885,11 @@ mod tests {
             format_reorderer_describe_output(name.clone(), &arbitrary.create_reorderer(), None);
         let correlator =
             format_correlator_describe_output(name, &arbitrary.create_correlator(), None);
-        for description in [reorderer, correlator] {
+        for (description, kept) in [(reorderer, true), (correlator, false)] {
             let description = description.assured("a generated model renders as canonical Plexus");
-            assert!(
-                description.contains(
-                    "branch-local: true\npersistent state: false\nreplicated state: false\n"
-                ),
-                "{description}"
-            );
+            let expected =
+                format!("branch-local: true\npersistent state: {kept}\nreplicated state: {kept}\n");
+            assert!(description.contains(&expected), "{description}");
         }
     }
 

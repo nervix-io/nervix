@@ -2,7 +2,8 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** Encoding and validating branch keys, last activity, and incarnations in the
-//!   lifecycle snapshot, and walking a validated stored snapshot one branch at a time.
+//!   lifecycle snapshot, measuring what encoding one takes, and walking a validated stored snapshot
+//!   one branch at a time.
 //! - **Depends on.** Typed branch identities, timestamps, and the state codec.
 //! - **Must not know.** Plexus parsing, graph scheduling, connector protocols, or record payloads.
 
@@ -11,13 +12,18 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use std::{io::Write, mem::MaybeUninit};
+use std::{
+    io::Write,
+    mem::{MaybeUninit, size_of},
+};
 
+use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
 use nervix_execution::Cancellation;
 use nervix_models::{
-    BranchWasmStates, RemoteRuntimeElementValue, RemoteRuntimeField, RemoteRuntimeValue, Timestamp,
+    BranchWasmState, BranchWasmStates, ModelName, RemoteRuntimeElementValue, RemoteRuntimeField,
+    RemoteRuntimeValue, Timestamp,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use thiserror::Error;
@@ -28,6 +34,7 @@ use super::{
         CancellableEntry, CancellableIterator, IteratorAsVec, scratch_bytes,
     },
 };
+use crate::runtime_schema::{RemoteFootprint, alignment_padding};
 
 #[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
 struct BranchLruSnapshotEntry {
@@ -38,6 +45,17 @@ struct BranchLruSnapshotEntry {
     /// the lifetime: a partition's per-processor generations and recovery budgets, or the
     /// generation a WASM unit's branch runs.
     wasm: BranchWasmStates,
+}
+
+impl From<&BranchSnapshotEntry<Option<BranchKey>>> for BranchLruSnapshotEntry {
+    fn from(branch: &BranchSnapshotEntry<Option<BranchKey>>) -> Self {
+        Self {
+            key: BranchKey::to_remote_key(&branch.key),
+            last_ingestion_unix_nanos: branch.last_ingestion.unix_nanos(),
+            incarnation: branch.incarnation,
+            wasm: branch.wasm.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -81,42 +99,240 @@ pub(super) fn write_branch_lru_snapshot(
                 .ok_or_else(|| Report::new(encode_error()))?,
         );
     }
-    let capacity = scratch_bytes::<BranchLruSnapshotEntry>(entries.len(), nested)
+    let entries = entries.map(|entry| {
+        // The immutable input was validated above; both serializer passes reconstruct exactly
+        // that entry. Typed normalization preserves the ordinary checkpoint's field ordering.
+        let key = BranchKey::from_remote_key(entry.key)
+            .verified("every entry of this immutable lifecycle was validated before serialization");
+        BranchLruSnapshotEntry {
+            key: BranchKey::to_remote_key(&key),
+            last_ingestion_unix_nanos: entry.last_ingestion.unix_nanos(),
+            incarnation: entry.incarnation,
+            // A restored lifecycle starts every branch in its processors' every-branch generation
+            // with an unspent budget, as the restored schedule does; an empty record also needs no
+            // scratch beyond the key's.
+            wasm: BranchWasmStates::none(),
+        }
+    });
+    stream_branch_lru_snapshot(entries, nested, writer, cancellation)
+}
+
+/// Streams `entries` into `writer` in the current native shape, byte for byte what
+/// [`encode_branch_lru_snapshot`] writes for the same branches. Each entry is converted when it is
+/// serialized and again when it is resolved, so one converted entry exists at a time. `nested` is
+/// the most serializer scratch the key of any one entry takes.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "each caller's iterator converts the branches of one lifecycle it already holds; \
+                  it waits for nothing and acquires nothing"
+    )
+)]
+fn stream_branch_lru_snapshot(
+    entries: impl ExactSizeIterator<Item = BranchLruSnapshotEntry> + Clone,
+    nested: usize,
+    writer: &mut dyn Write,
+    cancellation: &Cancellation,
+) -> error_stack::Result<(), BranchLruSnapshotError> {
+    let count = entries.len();
+    let encode_error = || BranchLruSnapshotError::Encode { entries: count };
+    let capacity = scratch_bytes::<BranchLruSnapshotEntry>(count, nested)
         .ok_or_else(|| Report::new(encode_error()))?;
     let mut scratch = vec![MaybeUninit::uninit(); capacity];
     let snapshot = StreamingBranchLruSnapshot {
         entries: CancellableIterator {
             cancellation,
-            entries: entries.clone().map(|entry| {
-                // The immutable input was validated above; both serializer passes reconstruct exactly
-                // that entry. Typed normalization preserves the ordinary checkpoint's field ordering.
-                let key = BranchKey::from_remote_key(entry.key).verified(
-                    "every entry of this immutable lifecycle was validated before serialization",
-                );
-                BranchLruSnapshotEntry {
-                    key: BranchKey::to_remote_key(&key),
-                    last_ingestion_unix_nanos: entry.last_ingestion.unix_nanos(),
-                    incarnation: entry.incarnation,
-                    // A restored lifecycle starts every branch in its processors' every-branch
-                    // generation with an unspent budget, as the restored schedule does; an empty
-                    // record also needs no scratch beyond the key's.
-                    wasm: BranchWasmStates::none(),
-                }
-            }),
+            entries,
         },
     };
-    {
-        let mapping_input = rkyv::api::low::to_bytes_in_with_alloc::<_, _, rkyv::rancor::Error>(
-            &snapshot,
-            rkyv::ser::writer::IoWriter::new(writer),
-            rkyv::ser::allocator::SubAllocator::new(&mut scratch),
-        )
-        .map(|_| ());
-        match mapping_input {
-            Ok(mapped_value) => Ok(mapped_value),
-            Err(error) => Err(Report::new(error).change_context(encode_error())),
+    rkyv::api::low::to_bytes_in_with_alloc::<_, _, rkyv::rancor::Error>(
+        &snapshot,
+        rkyv::ser::writer::IoWriter::new(writer),
+        rkyv::ser::allocator::SubAllocator::new(&mut scratch),
+    )
+    .map_err(|error| Report::new(error).change_context(encode_error()))?;
+    Ok(())
+}
+
+/// What encoding one lifecycle takes, counted from its branches one at a time.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct LifecycleFootprint {
+    branches: usize,
+    /// What the branches' keys archive to beyond their archived entries.
+    archived: u64,
+    /// The most serializer resolvers archiving one branch's key holds at once.
+    nested: u64,
+    /// The most heap one branch's remote key takes while it is built. One is built at a time.
+    converted: u64,
+}
+
+impl LifecycleFootprint {
+    /// Counts one more branch: its key and its WASM record. Nothing when what the lifecycle takes
+    /// does not fit a `u64`.
+    pub(super) fn add(&mut self, branch: &BranchSnapshotEntry<Option<BranchKey>>) -> Option<()> {
+        let key = BranchKey::remote_footprint(&branch.key)?;
+        let wasm = wasm_record_footprint(&branch.wasm)?;
+        self.branches = self.branches.checked_add(1)?;
+        self.archived = self
+            .archived
+            .checked_add(key.archived)?
+            .checked_add(wasm.archived)?;
+        // The entry archives its key and then its record, each with the scratch of its own.
+        self.nested = self.nested.max(key.resolvers).max(wasm.resolvers);
+        // The converted branch holds its remote key and its copy of the record at once.
+        let converted = key.heap.checked_add(key.growing)?.checked_add(wasm.heap)?;
+        self.converted = self.converted.max(converted);
+        Some(())
+    }
+
+    /// The encoded lifecycle, at most: the archived root and the archived branches, each behind the
+    /// padding that aligns it, and what the branches' keys write beyond them. Nothing when that
+    /// does not fit the address space.
+    pub(super) fn payload_bytes(&self) -> Option<usize> {
+        let root = size_of::<rkyv::Archived<BranchLruSnapshot>>()
+            .checked_add(alignment_padding::<rkyv::Archived<BranchLruSnapshot>>())?;
+        let branches = self
+            .branches
+            .checked_mul(size_of::<rkyv::Archived<BranchLruSnapshotEntry>>())?
+            .checked_add(alignment_padding::<rkyv::Archived<BranchLruSnapshotEntry>>())?;
+        root.checked_add(branches)?
+            .checked_add(usize::try_from(self.archived).ok()?)
+    }
+
+    /// The most [`Self::encode`] holds beside the branches it reads: the encoded lifecycle, the
+    /// serializer's scratch and one converted branch. Nothing when that does not fit a `u64`.
+    pub(super) fn encoding_bytes(&self) -> Option<u64> {
+        let scratch = scratch_bytes::<BranchLruSnapshotEntry>(self.branches, self.nested()?)?;
+        let held: u64 = self.payload_bytes()?.checked_add(scratch)?.arch_into();
+        held.checked_add(self.converted)
+    }
+
+    fn nested(&self) -> Option<usize> {
+        usize::try_from(self.nested).ok()
+    }
+
+    /// Encodes the lifecycle of `branches`, the branches this footprint counted, into one buffer
+    /// of the measured size, checking `cancellation` before each branch.
+    pub(super) fn encode(
+        &self,
+        branches: &[BranchSnapshotEntry<Option<BranchKey>>],
+        cancellation: &Cancellation,
+    ) -> error_stack::Result<Vec<u8>, BranchLruSnapshotError> {
+        debug_assert_eq!(self.branches, branches.len(), "every branch was counted");
+        let encode_error = || {
+            Report::new(BranchLruSnapshotError::Encode {
+                entries: branches.len(),
+            })
+        };
+        let capacity = self.payload_bytes().ok_or_else(encode_error)?;
+        let nested = self.nested().ok_or_else(encode_error)?;
+        let mut payload = Vec::with_capacity(capacity);
+        stream_branch_lru_snapshot(
+            branches.iter().map(BranchLruSnapshotEntry::from),
+            nested,
+            &mut payload,
+            cancellation,
+        )?;
+        debug_assert!(
+            payload.len() <= capacity,
+            "the encoded lifecycle outgrew its measure"
+        );
+        Ok(payload)
+    }
+}
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "rkyv 0.8 archives an ordered map as a B-tree of five entries in a node, its \
+                  DEFAULT_ENTRIES_PER_NODE"
+    )
+)]
+const ARCHIVED_BTREE_NODE_ENTRIES: usize = 5;
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "an inner node of rkyv 0.8's archived B-tree points to one more child than its \
+                  entries"
+    )
+)]
+const ARCHIVED_BTREE_NODE_CHILDREN: usize = ARCHIVED_BTREE_NODE_ENTRIES + 1;
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "a node of rkyv 0.8's archived B-tree lays out its kind, its keys and values, \
+                  its count or children in that order, each field at most one alignment short of \
+                  the next, the node rounded to its alignment, and the node starts behind one more"
+    )
+)]
+const ARCHIVED_BTREE_NODE_PADDINGS: usize = 5;
+
+/// One node of rkyv's archived B-tree of a branch's WASM record, at most, behind the padding that
+/// aligns it: the node's kind, its keys and values, and both its count, which a leaf holds, and its
+/// children, which an inner node points to.
+fn archived_wasm_node_bytes() -> Option<usize> {
+    type Key = rkyv::Archived<ModelName>;
+    type Value = rkyv::Archived<BranchWasmState>;
+    type Count = rkyv::primitive::ArchivedUsize;
+    type Child = rkyv::RawRelPtr;
+    let padding = alignment_padding::<Key>()
+        .max(alignment_padding::<Value>())
+        .max(alignment_padding::<Count>())
+        .max(alignment_padding::<Child>());
+    let entries = ARCHIVED_BTREE_NODE_ENTRIES
+        .checked_mul(size_of::<Key>().checked_add(size_of::<Value>())?)?;
+    let children = ARCHIVED_BTREE_NODE_CHILDREN.checked_mul(size_of::<Child>())?;
+    size_of::<u8>()
+        .checked_add(entries)?
+        .checked_add(size_of::<Count>())?
+        .checked_add(children)?
+        .checked_add(ARCHIVED_BTREE_NODE_PADDINGS.checked_mul(padding)?)
+}
+
+/// What a branch's WASM record takes beyond its archived entry, at most.
+///
+/// Archived: rkyv writes at most one B-tree node for each processor the record names, each behind
+/// the padding that aligns it, and the text of each processor's name and of each recovery request.
+/// Resolvers: while the tree is written, rkyv keeps one open node of borrowed entries for each level
+/// above the leaves, fewer levels than processors. Heap: the copy of the record the converted entry
+/// holds, the ordered map and each recovery request's text; a name's copy shares its text.
+fn wasm_record_footprint(record: &BranchWasmStates) -> Option<RemoteFootprint> {
+    type OpenNode<'a> = rkyv::util::InlineVec<
+        (&'a ModelName, &'a BranchWasmState, Option<usize>),
+        ARCHIVED_BTREE_NODE_ENTRIES,
+    >;
+    let processors = record.iter().count();
+    if processors == 0 {
+        return Some(RemoteFootprint::default());
+    }
+    let node = archived_wasm_node_bytes()?;
+    let mut archived: u64 = processors.checked_mul(node)?.arch_into();
+    let resolvers: u64 = processors
+        .checked_mul(size_of::<OpenNode<'_>>())?
+        .checked_add(alignment_padding::<OpenNode<'_>>())?
+        .arch_into();
+    let mut heap =
+        crate::std_collection_memory::btree_map_bytes::<ModelName, BranchWasmState>(processors)?;
+    for (processor, state) in record.iter() {
+        let name: u64 = processor.as_str().len().arch_into();
+        archived = archived.checked_add(name)?;
+        if let Some(attempt) = state.recovery.attempt() {
+            let request: u64 = attempt.request().as_str().len().arch_into();
+            archived = archived.checked_add(request)?;
+            heap = heap.checked_add(request)?;
         }
     }
+    Some(RemoteFootprint {
+        heap,
+        archived,
+        resolvers,
+        growing: 0,
+    })
 }
 
 fn field_scratch(fields: &[RemoteRuntimeField]) -> Option<usize> {
@@ -149,6 +365,8 @@ fn element_scratch(values: &[RemoteRuntimeElementValue]) -> Option<usize> {
 pub(super) enum BranchLruSnapshotError {
     #[error("failed to encode {entries} branch-LRU entries")]
     Encode { entries: usize },
+    #[error("storing {entries} branch-LRU entries was not admitted to bounded execution")]
+    Admission { entries: usize },
     #[error("failed to decode the branch-LRU snapshot")]
     Decode,
     #[error("reading the branch-LRU snapshot was cancelled between entries")]
@@ -167,6 +385,8 @@ pub(super) enum BranchLruSnapshotError {
     Restore { entry: usize },
     #[error("failed to persist the branch-LRU snapshot at lsm {lsm}")]
     Persist { lsm: u64 },
+    #[error("the state store keeps another owner's branch-LRU snapshot instead of lsm {lsm}")]
+    Superseded { lsm: u64 },
     #[error("failed to carry the branch lifecycle checkpoint to the replacement")]
     Handoff,
 }
@@ -175,15 +395,7 @@ pub(super) fn encode_branch_lru_snapshot(
     entries: &[BranchSnapshotEntry<Option<BranchKey>>],
 ) -> error_stack::Result<Vec<u8>, BranchLruSnapshotError> {
     let snapshot = BranchLruSnapshot {
-        entries: entries
-            .iter()
-            .map(|entry| BranchLruSnapshotEntry {
-                key: BranchKey::to_remote_key(&entry.key),
-                last_ingestion_unix_nanos: entry.last_ingestion.unix_nanos(),
-                incarnation: entry.incarnation,
-                wasm: entry.wasm.clone(),
-            })
-            .collect(),
+        entries: entries.iter().map(BranchLruSnapshotEntry::from).collect(),
     };
     {
         let mapping_input =
@@ -390,9 +602,49 @@ pub(in crate::runtime) fn assert_generated_lifecycle_survives(
     });
     let payload =
         encode_branch_lru_snapshot(&entries).assured("a bounded generated lifecycle encodes");
+    assert_eq!(
+        measured_encoding(&entries),
+        payload,
+        "the measured encoding writes the bytes of the ordinary one"
+    );
     let restored = decode_branch_lru_snapshot(&stored(payload))
         .assured("a stored lifecycle decodes from its own encoding");
     assert_same_entries(&restored, &entries);
+}
+
+#[cfg(test)]
+fn footprint_of(entries: &[BranchSnapshotEntry<Option<BranchKey>>]) -> LifecycleFootprint {
+    use meticulous::OptionExt as _;
+
+    let mut footprint = LifecycleFootprint::default();
+    for entry in entries {
+        footprint
+            .add(entry)
+            .assured("a bounded lifecycle is counted");
+    }
+    footprint
+}
+
+/// `entries` encoded as a save beside its unit encodes them: measured first, then written into a
+/// buffer of the measured size, which the encoding stays within.
+#[cfg(test)]
+fn measured_encoding(entries: &[BranchSnapshotEntry<Option<BranchKey>>]) -> Vec<u8> {
+    use meticulous::{OptionExt as _, ResultExt as _};
+
+    let footprint = footprint_of(entries);
+    let bound = footprint
+        .payload_bytes()
+        .assured("a bounded lifecycle's size fits the address space");
+    let payload = footprint
+        .encode(entries, &Cancellation::cooperative())
+        .assured("a counted lifecycle encodes");
+    assert!(
+        payload.len() <= bound,
+        "{} branches encode to {} bytes, past the {bound} they were measured at",
+        entries.len(),
+        payload.len()
+    );
+    payload
 }
 
 /// Arbitrary bytes read as a stored lifecycle either fail with the snapshot's typed decode, key or
@@ -430,6 +682,7 @@ mod tests {
     use meticulous::OptionExt as _;
 
     use super::*;
+    use crate::runtime_schema::RuntimeValue;
 
     #[test]
     fn lifecycle_snapshot_preserves_the_branch_incarnation() {
@@ -473,6 +726,125 @@ mod tests {
         let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(payload.len());
         aligned.extend_from_slice(payload);
         aligned
+    }
+
+    /// The WASM record of a branch that `processors` WASM processors with long names reset on
+    /// their own, each with a recovery attempt whose request has a long reference.
+    fn wasm_record(processors: u64) -> BranchWasmStates {
+        let mut record = BranchWasmStates::none();
+        for index in 0..processors {
+            let processor = ModelName::from(
+                &nervix_models::WasmProcessorName::parse(&format!(
+                    "a_guest_with_a_long_name_{index}"
+                ))
+                .assured("a literal processor name parses"),
+            );
+            let generation = nervix_models::WasmStateGeneration::try_from(index + 2)
+                .assured("a positive test generation");
+            record.begin_generation(processor.clone(), generation);
+            let request = nervix_models::CommandExecutionReference::parse(format!(
+                "a-recovery-request-with-a-long-reference-{index}"
+            ))
+            .assured("a literal reference parses");
+            let admission = record.recovery_of(processor).admit(
+                generation,
+                nervix_models::WasmSavedStateRejection::ApplicationState,
+                request,
+            );
+            assert!(matches!(
+                admission,
+                nervix_models::WasmStateRecoveryAdmission::Admitted(_)
+            ));
+        }
+        record
+    }
+
+    /// Lifecycles of the shapes a unit stores: none, the unparametrized branch alone, many
+    /// branches with a short key, a key past the archive's inline text and a key of several fields
+    /// with a list, and branches whose WASM records name from one to more processors than one node
+    /// of the archived tree holds.
+    fn lifecycles() -> Vec<Vec<BranchSnapshotEntry<Option<BranchKey>>>> {
+        let branch = |index: u64, key| BranchSnapshotEntry {
+            key,
+            last_ingestion: Timestamp::from_unix_nanos(42),
+            incarnation: index + 1,
+            wasm: BranchWasmStates::none(),
+        };
+        let text = |name: &str, value: String| {
+            (
+                nervix_models::FieldName::parse(name).assured("a literal field name parses"),
+                RuntimeValue::String(value),
+            )
+        };
+        let wide = |index: u64| {
+            let values = (0..8)
+                .map(|position| RuntimeValue::String(format!("value-{index}-{position}")))
+                .collect();
+            BranchKey::from_fields([
+                text("region", format!("a region with a long name {index}")),
+                (
+                    nervix_models::FieldName::parse("path").assured("a literal field name parses"),
+                    RuntimeValue::Vec(values),
+                ),
+                text("tenant", format!("t{index}")),
+            ])
+            .assured("a key of three distinct fields forms")
+        };
+        vec![
+            Vec::new(),
+            vec![branch(0, None)],
+            (0..300)
+                .map(|index| branch(index, super::super::string_branch_key("tenant", "beta")))
+                .collect(),
+            (0..300)
+                .map(|index| {
+                    let tenant = format!("a tenant with a long name {index}");
+                    branch(index, super::super::string_branch_key("tenant", &tenant))
+                })
+                .collect(),
+            (0..300)
+                .map(|index| branch(index, Some(wide(index))))
+                .collect(),
+            (0..300)
+                .map(|index| {
+                    let tenant = format!("a tenant with a long name {index}");
+                    BranchSnapshotEntry {
+                        wasm: wasm_record(index % 13 + 1),
+                        ..branch(index, super::super::string_branch_key("tenant", &tenant))
+                    }
+                })
+                .collect(),
+        ]
+    }
+
+    /// Encoding a measured lifecycle holds at most what its measure says, so the save that admits
+    /// that much allocates within its charge.
+    #[test]
+    fn encoding_a_measured_lifecycle_holds_at_most_what_it_was_measured_at() {
+        // The executor gives a job its cancellation, so the job's charge does not cover it.
+        let cancellation = Cancellation::cooperative();
+        for entries in lifecycles() {
+            let footprint = footprint_of(&entries);
+            let held = footprint
+                .encoding_bytes()
+                .assured("a test lifecycle's measure fits a u64");
+            let (peak, payload) = crate::test_allocator::peak_of(|| {
+                footprint
+                    .encode(&entries, &cancellation)
+                    .assured("a counted lifecycle encodes")
+            });
+            assert!(
+                peak <= held,
+                "encoding {} branches held {peak} bytes at once, past the {held} it was measured \
+                 at",
+                entries.len()
+            );
+            assert_eq!(
+                payload,
+                encode_branch_lru_snapshot(&entries).assured("the lifecycle encodes"),
+                "the measured encoding writes the bytes of the ordinary one"
+            );
+        }
     }
 
     #[nervix_primitives::test]

@@ -100,8 +100,9 @@ At runtime, the ingestor:
 - decodes inbound payloads into runtime records; a JAQ-backed codec may
   [unfold](schemas-and-codecs.md#unfolding-payloads) one payload into zero or more records
 - collects decoded records into a bounded ingest group that closes once it holds 1,024 or
-  more messages, or earlier when the ingestor goes quiet for 5 ms. With a `JAQ JSON` or `JAQ CBOR`
-  codec, a payload whose records fill the group closes it at once, and the rest of the payload goes
+  more messages, or earlier when the ingestor goes quiet for 5 ms, is quiesced, or waits to try a
+  failed transport again. With a `JAQ JSON` or `JAQ CBOR` codec, a payload whose records fill the
+  group closes it at once, and the rest of the payload goes
   on into the next group; only one value's records always stay together, so a value that unfolds
   past the remaining room closes its group above 1,024. With every other codec the records of one
   payload always join one group together, so a payload that unfolds past the remaining room closes
@@ -321,8 +322,10 @@ ingestor take nothing more from its transport, which keeps what the allowance ca
 - `ACK TIMEOUT` starts when a payload is admitted, so no hold times an acknowledgement out.
 - A quiesce change or a stop ends a hold before a read at once. A stop that meets a payload waiting
   for the allowance leaves its position unconfirmed, so its transport presents it again by its own
-  redelivery contract. A payload that `BUFFER` retains was admitted when it arrived, so replaying it
-  charges nothing again.
+  redelivery contract. A `RABBITMQ QUEUE` in `MODE NO ACK` has none: the broker counts the payload
+  as delivered, and the stop loses it. [Deliver a record that a rate limit holds back when a STOP, a
+  move or an alteration begins](https://app.clickup.com/t/1k5v1m796xp) records this. A payload that
+  `BUFFER` retains was admitted when it arrived, so replaying it charges nothing again.
 - A `CLIENT PRODUCER` batch waits for the allowance in the ingestor's request intake. Later batches
   wait in the endpoint's queue, and the endpoint reports admission as open. A batch no allowance
   can ever admit is answered `processing_failed` with cause `rejected`.
@@ -529,23 +532,36 @@ The shared mode vocabulary is:
 - `DROP` keeps the ingestor connection and protocol maintenance active but discards and counts every
   payload received during the quiesce.
 - `REJECT RETRY AFTER <duration>` is available only to `HTTP ENDPOINT` and `WEBSOCKETS ENDPOINT`.
-  HTTP requests and new WebSocket upgrades receive 503; HTTP includes `Retry-After`, rounded up to
-  whole seconds. Established WebSockets close with code 1013 (Try Again Later).
+  HTTP requests and new WebSocket upgrades receive 503 with `Retry-After`, rounded up to whole
+  seconds. An established WebSocket in `MODE NO ACK` closes with code 1013 (Try Again Later) when it
+  sends its next payload. In `MODE ACK` it stays open, and the payload is answered `not_admitted`
+  with cause `suspended`. One that sends nothing meanwhile stays open in both modes.
 - `BUFFER MAX SIZE <bytes> RESPOND IMMEDIATE` retains what fits and sends HTTP 202 as soon as the
   body is buffered. An unacknowledged WebSocket buffers each frame that fits and sends no
   per-frame reply.
 - `BUFFER MAX SIZE <bytes> RESPOND AFTER RESUME` holds the client's reply while the body waits.
   An unacknowledged HTTP request receives 202 once its payload proceeds. An acknowledged HTTP
-  request or WebSocket frame gets the outcome of its graph acknowledgement. A disconnected
-  client’s waiting body is removed before it can reach the graph.
+  request or WebSocket frame gets the outcome of its graph acknowledgement. When a client
+  disconnects, each ingestor that still keeps its waiting body removes it and never sends it into
+  the graph. Another ingestor of the same endpoint can have delivered it by then.
 - Both endpoint buffer forms refuse overflow, with HTTP 503 or WebSocket close code 1013. Each
-  serving ingestor keeps its buffered bodies in arrival order ahead of new live input. A stop
-  discards the pause buffer with its session and refuses the requests still waiting to enter the
-  graph.
+  serving ingestor keeps its buffered bodies in arrival order ahead of new live input. A `STOP`, a
+  `DROP INGESTOR` or the node's shutdown discards the pause buffer with its session and refuses the
+  requests still waiting to enter the graph. A statement that stops the ingestor and starts it again
+  keeps the buffer for the ingestor's next run, even when the pause ends before that run starts, and
+  the ingestor's WebSocket connections stay open for it. See
+  [While A Statement Restarts The Ingestor](#while-a-statement-restarts-the-ingestor).
 
 A read already in progress when an ingestor quiesces ends without losing what it took from
 the transport: under `SUSPEND` those payloads still dispatch before the ingestor suspends, and under
 `BUFFER` and `DROP` the mode decides on them like any payload received during the quiesce.
+
+A pause holds intake through each ingestor's quiesce, never through the domain's clock. A payload an
+ingestor took in before its quiesce engaged runs on into the graph and takes its ingestion time as it
+gets there, from the logical time the paused domain keeps running, and the pause's drain waits for
+it. That covers an endpoint request whose body was still being decoded when a statement paused the
+domain, which is delivered as its answer promised, and a broker batch on its way to the graph, which
+is neither refused nor sent back for redelivery.
 
 An ingestor accepts only the modes it can honor, and completion of its body offers only those.
 `SET QUIESCE` parses every body and refuses one the stored ingestor does not honor:
@@ -572,14 +588,17 @@ mode retained for a pause still open at the stop are discarded with the session 
 stop's answer as `discarded with the ingestor session`. The stopping domain's endpoints are
 withdrawn, so a request that arrives later is answered `404`; one that reached an endpoint without
 being admitted is answered `503`, and a request admitted before the stop gets its real answer once
-its message finishes. A stop that is called off publishes the endpoints again. `STOP` and
-`DROP INGESTOR` terminate the ingestor session. A `DROP INGESTOR` ends it at once and discards
-what the ingestor retained without admitting it, such as the payloads a `BUFFER` mode kept for a
-pause, which the drop's answer reports as retained payloads; what it already admitted travels on,
-and the acknowledgements it still owes its transport are left to the transport as its connector
-declares. Unexpected
-owner loss also terminates it immediately; volatile quiesce buffers and in-memory ACK state do not
-survive, so recovery depends on the external system's retention and redelivery contract.
+its message finishes. A stop that is called off publishes again the endpoints that the domain still
+declares. `STOP` and `DROP INGESTOR` terminate the ingestor session. A `DROP INGESTOR` ends it at
+once and discards what the ingestor retained without admitting it, such as the payloads a `BUFFER`
+mode kept for a pause, which the drop's answer reports as retained payloads; what it already admitted
+travels on, and the acknowledgements it still owes its transport are left to the transport as its
+connector declares. When the same transaction creates an ingestor of another connector or entity
+under the dropped one's name, the created ingestor starts with a pause buffer of its own and takes
+over nothing the dropped one kept. Unexpected owner loss also terminates it immediately; volatile
+quiesce buffers and in-memory ACK state do not survive, so recovery depends on the external system's
+retention and
+redelivery contract.
 
 Node drain, graceful-shutdown drain, placement relocation, and explicit relocation with
 `RELOCATE` use a planned ownership handoff.
@@ -625,9 +644,11 @@ already answered or its ingestor has moved past it, so when its codec's `ON INGE
 transformation finds every data-path permit held, or no room in the relay class, the payload waits
 for them. It stays ahead of work that asks later and keeps its place at the front of the buffer. A
 new quiesce or a shutdown before its first messages enter their group ends the wait and leaves the
-payload there. From then on the payload has left the buffer and finishes as work in motion. A
-payload its codec refuses leaves the buffer as a decode rejection, after the messages before the
-failure. See
+payload there. From then on the payload has left the buffer and finishes as work in motion, which a
+graceful stop, a shutdown drain and an ownership handoff wait for. Nothing else holds the payload
+then, so an ingestor that stops delivers the rest of it first, however many pieces its codec decodes
+it in. Only a stop that is enforced cuts it. A payload its codec refuses leaves the buffer as a
+decode rejection, after the messages before the failure. See
 [When The Codec Refuses A Payload](#when-the-codec-refuses-a-payload).
 
 Memory pressure never adds buffered bytes. During memory-pressure quiesce, a `BUFFER` push ingestor
@@ -830,8 +851,10 @@ While a payload waits, its ingestor keeps its transport within the transport's o
 
 A wait never delays a stop or a new quiesce beyond their own limits. A graceful stop, a shutdown
 drain and an ownership handoff wait for a payload that waits for a permit, as for any other work in
-motion, because the payload counts as work its ingestor admitted. When the ingestor stops while
-the payload waits, the rest of it is not delivered and its positions stay unconfirmed, so a
+motion, because the payload counts as work its ingestor admitted. In `MODE NO ACK` they also wait
+until the records decoded from it have left the ingestor for their routes, because its transport
+presents none of them again. When the ingestor stops while the payload waits, the rest of it is not
+delivered and its positions stay unconfirmed, so a
 transport that keeps positions presents it again: a Kafka offset is not committed, and a Pulsar or
 RabbitMQ acknowledgement is not sent. A transport that keeps no positions loses it with the rest of
 the ingestor's in-flight input; see [Shutdown And Recovery](shutdown.md#connector-contracts). A new
@@ -959,18 +982,18 @@ Common expression patterns include:
 - arithmetic expressions such as `(amount + fee) / divisor`
 - explicit conversions such as `PARSE(raw)` in an assignment to an `I64` field.
   `TRY_PARSE(raw)` yields a typed null when the text cannot be read as an integer.
-- typed reads of JSON text held in a `STRING` field, such as
-  `JSON_VALUE(raw, '$.order.id' AS INT64)`; see
+- typed reads of JSON text held in a `STRING` field, such as `JSON_VALUE(raw, '$.order.id')` in
+  an assignment to an `I64` field, or `JSON_VALUE::<INT64>(raw, '$.order.id')` elsewhere; see
   [JSON Documents](filter-map-functions.md#json-documents)
 
 The expression type surface matches the full Nervix internal schema type set:
 
 - `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`
 - `F32`, `F64`
-- `BOOL`, `STRING`, `BYTES`, `DATETIME`, `DURATION`
+- `BOOL`, `STRING`, `BYTES`, `DATETIME`, `DURATION`, `DECIMAL<p, s>`
 - `ARRAY<...>` and `VEC<...>`
 
-`DATETIME` is the internal logical timestamp type. JSON or AVRO `string` and CBOR `text` wire values require `ENCODE <field> AS RFC3339` on the codec before they can decode into the named `DATETIME` field. `DURATION` is a signed length of time, which a codec reads as ISO 8601 text or as a number of a unit its `ENCODE` rule names; see [Durations](schemas-and-codecs.md#durations).
+`DATETIME` is the internal logical timestamp type. JSON or AVRO `string` and CBOR `text` wire values require `ENCODE <field> AS RFC3339` on the codec before they can decode into the named `DATETIME` field. `DURATION` is a signed length of time, which a codec reads as ISO 8601 text or as a number of a unit its `ENCODE` rule names; see [Durations](schemas-and-codecs.md#durations). `DECIMAL<p, s>` is an exact decimal number, which no codec carries: it enters through a [client ingestor](#client-ingestors), as an Arrow decimal column; see [Decimals](schemas-and-codecs.md#decimals).
 
 ### Payload Facts
 
@@ -1113,6 +1136,13 @@ Transport-specific schemes and keys:
 - `SYSLOG`: select `'protocol' = 'tls'`. An ingestor requires `tls_cert_file` and
   `tls_key_file`; optional `tls_client_ca_file` enables required client-certificate verification.
 
+A damaged TLS file keeps the ingestor from starting or from connecting. The answer of the statement
+that starts it, or `DESCRIBE INGESTOR`, then names the file and what is wrong with it, such as
+`TLS private key '/etc/nervix/client-key.pem' has a PEM section without an end` for a key that lost
+its line breaks. Kafka's driver names its property instead, such as `ssl.key.location`. No answer,
+status or log line shows what such a file holds. [TLS Files](./errors-and-diagnostics.md#tls-files)
+lists the kinds of damage.
+
 `HTTP REQUEST` and `PROMETHEUS QUERY` ingestors resolve endpoint names through the node's
 configured DNS resolver.
 A client `timeout_ms` covers name resolution, connection establishment, TLS, and the response.
@@ -1160,7 +1190,9 @@ connection: name resolution, the address attempts, TLS and the protocol's own ha
 `idle_timeout_ms` bounds how long a connection may carry nothing while its connector waits to read
 from it. Each value is a positive whole number of milliseconds.
 
-`HTTP` and `PROMETHEUS` clients read `timeout_ms`. `RABBITMQ`, `REDIS` and `WEBSOCKETS` clients read
+`HTTP` and `PROMETHEUS` clients read `timeout_ms`. A `NATS STREAM` ingestor bounds the release of
+its pull by it, and a `NATS SUBJECT` ingestor refuses a client that sets it; see
+[NATS time limits](#nats-time-limits). `RABBITMQ`, `REDIS` and `WEBSOCKETS` clients read
 `connect_timeout_ms`, and allow 30 seconds when it is left out. A `WEBSOCKETS` client also reads
 `idle_timeout_ms`: where it is left out, three `ping_interval_ms` intervals bound the silence, or 30
 seconds without configured pings; see [`WEBSOCKETS CONNECTION`](#websockets-connection). An `HTTP`
@@ -2759,8 +2791,9 @@ An `amqps` connection trusts the platform roots and the PEM certificates in `tls
 verifies the broker certificate against the host `addr` names, whichever of its addresses was
 dialled. A client names `tls_cert_file` and `tls_key_file` together or not at all. With them, the
 connection presents that PEM certificate chain and its unencrypted PEM private key, PKCS #8,
-PKCS #1 or SEC1, to a broker that asks for a client certificate. A file that cannot be read, or that
-holds no PEM certificate or no private key, fails the connection as a configuration error. A broker
+PKCS #1 or SEC1, to a broker that asks for a client certificate. A file that cannot be read, that is
+damaged, or that holds no PEM certificate or no private key, fails the connection as a configuration
+error that [names the file](#tls-client-configuration). A broker
 that requires a client certificate and receives none, or one it does not accept, ends the TLS
 session with an alert: `DESCRIBE INGESTOR` shows that the broker refused the TLS session, naming the
 alert, as the transient error, and the instance tries again on its
@@ -3294,6 +3327,28 @@ exceeds the cap, the driver closes the connection before reading the whole frame
 stops and reports the required and configured sizes as a client error. To resume, correct the
 server's traffic or the client configuration and restart the ingestor. A JetStream delivery that
 fits this connection cap but exceeds `max_pull_bytes` still follows the STREAM delivery rule below.
+
+<a id="nats-time-limits"></a>
+
+A `NATS CLIENT` can also set `timeout_ms`, a time limit that two of the four NATS entities use. It
+bounds the release of a `NATS STREAM` ingestor's pull, described below, and each write of a
+[`NATS SUBJECT` emitter](emitters.md#nats). No wait of a `NATS SUBJECT` ingestor or a `NATS STREAM`
+emitter ends at it, so those two refuse a client that sets it rather than ignore the limit. For
+example, a `NATS SUBJECT` emitter can write through this client:
+
+```plexus
+CREATE NATS CLIENT orders_writer CONFIG {
+  'addr' = 'nats://nats.example.net:4222', 'max_message_size' = 1048576, 'timeout_ms' = 2000
+};
+```
+
+Creating a `NATS SUBJECT` ingestor that reads through `orders_writer` fails with
+`NATS SUBJECT ingestor does not read client config key 'timeout_ms' in CONFIG`. `ALTER` is refused
+in the same way when it moves such an entity to a client that sets the key, and when it adds the key
+to a client such an entity already uses. Give the ingestor a client of its own without the key. A
+second client opens no additional connection, because every NATS ingestor instance and emitter
+connects by itself. `ALTER CLIENT` cannot remove a key, so to take a limit away from an entity, move
+the entity to another client with `SET CLIENT`.
 
 Both ingestors preserve header order, including repeated names separated by other headers.
 For headers `Trace=one`, `Route=blue`, `Trace=two` in that order, `read_header('Trace')`
@@ -4218,7 +4273,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Position class | none |
 | Acknowledgement confirmation | none |
 | Buffers | a request head: set by node setting `--public-listener-http1-max-header-bytes`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>the header lines of a request head: set by node setting `--public-listener-http1-max-headers`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>a request body: set by node setting `--endpoint-http-max-request-body-bytes`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>the request input of every HTTP endpoint connection on the node together, read buffers included: set by node setting `--execution-intake-memory-bytes`; when full, immediately refuses the request for its sender to retry<br>unresolved requests under MODE ACK, per node and ingestor: set by MODE ACK MAX; when full, immediately refuses the request for its sender to retry<br>request bodies and their metadata retained during a pause, per node and ingestor: set by ON QUIESCE BUFFER MAX SIZE; when full, immediately refuses the request for its sender to retry |
-| Network waits | a client's request head: node setting `--public-listener-http1-request-head-timeout`; at the bound, closes the connection without an answer<br>a client's request body: node setting `--endpoint-http-request-body-timeout`; at the bound, refuses the request as timed out<br>graph acknowledgement under MODE ACK: `ACK TIMEOUT from complete body arrival, client disconnect, or intake ending`<br>HTTP MODE NO ACK response under RESPOND AFTER RESUME: `resume, client disconnect, or intake ending` |
+| Network waits | a client's request head: node setting `--public-listener-http1-request-head-timeout`; at the bound, closes the connection without an answer<br>a client's request body: node setting `--endpoint-http-request-body-timeout`; at the bound, refuses the request as timed out<br>graph acknowledgement under MODE ACK: `ACK TIMEOUT from complete body arrival, client disconnect, or intake ending`<br>HTTP MODE NO ACK response under RESPOND AFTER RESUME, or for a restarting ingestor: `resume, the ingestor's next run, client disconnect, or intake ending` |
 | Driver limits | None declared. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
@@ -4258,8 +4313,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | not used |
 | Position class | none |
 | Acknowledgement confirmation | none |
-| Buffers | the upgrade request head: set by node setting `--public-listener-http1-max-header-bytes`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>the header lines of the upgrade request head: set by node setting `--public-listener-http1-max-headers`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>an incoming frame payload, per session: set by node setting `--endpoint-websocket-max-frame-bytes`; when exceeded, closes only that peer's session<br>an incoming message assembled from frames, per session: set by node setting `--endpoint-websocket-max-message-bytes`; when exceeded, closes only that peer's session<br>outgoing frames collected before a write, per session: set by node setting `--public-listener-websocket-write-buffer-bytes`; when full, holds back what fills it<br>unresolved data frames under MODE ACK, per node and ingestor: set by MODE ACK MAX; when full, immediately refuses the request for its sender to retry<br>data frames and their metadata retained during a pause, per node and ingestor: set by ON QUIESCE BUFFER MAX SIZE; when exceeded, closes only that peer's session<br>a data frame waiting for admission under RESPOND AFTER RESUME: at most 1 frame per connection; when exceeded, closes only that peer's session<br>a message read as the previous frame enters the graph: at most 1 message per connection; when full, holds back what fills it |
-| Network waits | the upgrade request head: node setting `--public-listener-http1-request-head-timeout`; at the bound, closes the connection without an answer<br>the signaling handshake: `the signaling protocol's TIMEOUT`<br>reading the next frame: node setting `--public-listener-io-idle-timeout`; at the bound, closes that session after no read or write byte progress<br>graph acknowledgement under MODE ACK: `ACK TIMEOUT from complete frame arrival, client disconnect, or intake ending` |
+| Buffers | the upgrade request head: set by node setting `--public-listener-http1-max-header-bytes`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>the header lines of the upgrade request head: set by node setting `--public-listener-http1-max-headers`; when exceeded, refuses the request as too large; the same request sent again is refused again<br>an incoming frame payload, per session: set by node setting `--endpoint-websocket-max-frame-bytes`; when exceeded, closes only that peer's session<br>an incoming message assembled from frames, per session: set by node setting `--endpoint-websocket-max-message-bytes`; when exceeded, closes only that peer's session<br>outgoing frames collected before a write, per session: set by node setting `--public-listener-websocket-write-buffer-bytes`; when full, holds back what fills it<br>unresolved data frames under MODE ACK, per node and ingestor: set by MODE ACK MAX; when full, immediately refuses the request for its sender to retry<br>data frames and their metadata retained during a pause, per node and ingestor: set by ON QUIESCE BUFFER MAX SIZE; when exceeded, closes only that peer's session<br>a data frame under MODE ACK waiting for its paused or restarting ingestor: at most 1 frame per connection; when exceeded, closes only that peer's session<br>a data frame under MODE NO ACK waiting for its restarting ingestor: at most 1 frame per connection; when full, holds back what fills it<br>a message read as the previous frame enters the graph: at most 1 message per connection; when full, holds back what fills it |
+| Network waits | the upgrade request head: node setting `--public-listener-http1-request-head-timeout`; at the bound, closes the connection without an answer<br>the signaling handshake: `the signaling protocol's TIMEOUT`<br>reading the next frame: node setting `--public-listener-io-idle-timeout`; at the bound, closes that session after no read or write byte progress<br>graph acknowledgement under MODE ACK: `ACK TIMEOUT from complete frame arrival, client disconnect, or intake ending`<br>a data frame under MODE NO ACK for its restarting ingestor: `the ingestor's next run, or intake ending` |
 | Driver limits | None declared. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
@@ -4404,9 +4459,12 @@ all refusals supply a delay. When an acknowledged binding participates, success 
 After any binding admits input, the reply describes the resulting delivery or processing outcome.
 
 Each acknowledged WebSocket connection can hold one frame during a pause, including during
-`ACCEPT DATA`. If it sends another data frame while its first is still buffered, Nervix closes that
-connection with 1013 and removes the waiting frame. Requests on other connections retain their
-place. A frame that resumes before the next frame arrives keeps its normal ordered reply.
+`ACCEPT DATA`. If it sends another data frame while every ingestor of the route still holds the
+first, Nervix closes that connection with 1013 and removes the waiting frame, so its client can send
+both again. Once one of the ingestors took the first frame, the connection stays open instead, and
+the next frame waits until the first has its reply. An ingestor in `MODE NO ACK` that shares the
+route takes a frame as soon as its pause buffer has it. Requests on other connections retain their
+place.
 
 Each node counts every request and WebSocket data frame it receives once for each ingestor bound to
 the route, in `nervix_ingestor_endpoint_requests_total` under the outcome that ingestor reached:
@@ -4422,13 +4480,37 @@ and after signaling. JSON and YAML use text; CBOR and protobuf use binary. RAW c
 JSON text. A protobuf outbound message must represent both string fields; startup validates every
 fixed outcome before binding intake. The protocol's control frames retain their declared meaning.
 
-A WebSocket retains its selected route and signaling protocol throughout the connection. Stopping
-or replacing its ingestor ends that exact intake, including signaling data intake. An interrupted
+A WebSocket retains its selected route and signaling protocol throughout the connection. In
+`MODE ACK` a payload that no ingestor of the route takes is answered `not_admitted`, and the
+connection stays open unless the pause buffer was full. Where no answer can tell the client, the
+connection closes with 1013 (Try Again Later), during signaling too. Either way the payload was not
+taken, so the client sends it again, after a close on a new connection. An interrupted
 acknowledgement wait returns HTTP 503 or the equivalent WebSocket outcome frame. A request admitted
-before the ending may still finish. The next payload on a retained ended route closes with 1013.
-Open a new connection for a replacement ingestor.
+before its ingestor ended may still finish.
+
 Stopping a domain withdraws only its routes and intakes; other domains on the same host and path
 continue receiving requests. A withdrawn route returns HTTP 404.
+
+An endpoint that is declared but that no ingestor reads from returns HTTP 503. Once the endpoint, or
+its `VHOST`, is dropped, its paths return HTTP 404. This needs no other change in the domain.
+
+A hostname can move to another domain. One domain drops its endpoints and its `VHOST`, and another
+domain takes the same name for a `VHOST` of its own. A node can learn of both changes at once, for
+example after it was cut off for a while. It then answers every path of the hostname from the first
+domain until the ingestors of the second one run, and from then on every path from the second one. A
+request never finds some paths of each. An HTTP request that the first domain accepted finishes
+there, and a WebSocket connection opened there closes with 1013 on its next frame. A node that learns
+of the release first answers 404 for the hostname until the other domain takes it.
+
+The first domain can go on answering only as long as everything behind its ingestors is still there.
+If the same catch-up also stops or pauses that domain, drops a relay or an emitter that its requests
+reach, or changes it in a way that restarts its ingestors, the hostname answers 503 until the
+ingestors of the second domain run. The same holds for two domains that exchange hostnames, and for a
+statement that changes the graph of the first domain while a node still answers the hostname for it.
+
+A node can fail to install one domain of a change while it installs the others, and it tries again
+until it succeeds. Meanwhile the routes of that domain stay as they were, and so do all paths of a
+hostname that passes to it or from it. The routes of the other domains change at once.
 
 A node answers 404 only once it has installed a revision since it started. Before that, it cannot
 tell a route the cluster binds from one no domain declares. This happens, for example, when the
@@ -4464,6 +4546,60 @@ The referenced resource bundle must contain:
 - `tls.crt`
 - `tls.key`
 - `ca.crt`
+
+#### While A Statement Restarts The Ingestor
+
+Some statements stop an endpoint's ingestor on every node and start it again. A statement that
+pauses a domain can rebuild the domain's execution, such as a `CREATE` that moves graph nodes to
+other servers or `ALTER PARAMETRIZER … SET MAX BRANCHES`, and the ingestor then runs again only once
+the domain does. An `ALTER` of the ingestor itself replaces it the same way. The endpoint keeps its
+route meanwhile, its WebSocket connections stay open, and the ingestor's `ON QUIESCE` mode decides
+what becomes of whatever arrives:
+
+- During the pause, `BUFFER` keeps each request and each WebSocket frame, answering a request with
+  202 at once under `RESPOND IMMEDIATE`. `REJECT` refuses each with its declared delay, as
+  `ON QUIESCE` describes.
+- Between the end of the pause and the start of the ingestor's next run, `BUFFER` keeps what arrives
+  until that run delivers it, and answers it then, whatever its `RESPOND`. A WebSocket connection
+  whose frame waits like that reads nothing further in `MODE NO ACK`, so its client is held back,
+  not refused. A new WebSocket client is let in. `REJECT` goes on refusing. This time is usually
+  well under a second. It is longer when a statement outlasts its own pause, as an `ALTER` of the
+  ingestor does that takes longer than the cluster parameter `ENTITY_GATE_DEADLINE`. What the pause
+  kept waits for the next run then too.
+- The next run delivers what `BUFFER` kept first, in the order it arrived, and then takes whatever
+  arrives later. A WebSocket client therefore sees its connection go on: each frame it sent before,
+  during and after the statement is delivered once, in order.
+
+In `MODE ACK` the client is told what became of its own payload, whichever run of the ingestor
+delivers it. A run that stops leaves the answer to the graph, which still acknowledges what the run
+delivered. A request or a frame that a statement finds waiting for its answer still gets it when the
+statement changes the ingestor to `MODE NO ACK`.
+
+The same holds for a request whose route was resolved while the stopped ingestor still ran, such as
+one still uploading its body when the ingestor stopped. An ingestor that the statement replaces with
+one of another connector or entity, or that the node no longer runs, ends its quiesce instead, which
+refuses with 503 what it would have kept.
+
+Several ingestors can read one endpoint. While one of them restarts, a payload waits for its next
+run as well, and `MODE ACK` answers once all of them are done with it. When a statement drops one of
+them, or makes it read another endpoint, a connection goes on with the others, and in `MODE ACK` its
+client is told only what those made of a payload. The same holds for a request or a frame that was
+waiting for the end of a pause when a statement dropped one of its ingestors: the dropped one never
+takes it, and the others deliver and answer it. If the dropped one was the only ingestor in
+`MODE ACK`, nobody is left to confirm a waiting frame. Its client is then told `processing_failed`
+even if another ingestor took the frame, and sending it again repeats it there.
+
+A connection goes on only while what it opened under stays the same. It closes with 1013 at its next
+payload when:
+
+- no ingestor that read it is left, as after a `STOP` of the domain or the drop of its only one;
+- the last ingestor that answered it in `MODE ACK` is gone, so its client would wait in vain;
+- one of its ingestors changed between `MODE ACK` and `MODE NO ACK`;
+- the endpoint has another address or another signaling protocol.
+
+No ingestor takes the payload that closes a connection for one of these reasons, so its client can
+send it again on a new connection, which finds the endpoint as it is now. An ingestor that is created
+later for the same endpoint reads only the connections opened after it started.
 
 ### `WEBSOCKETS CONNECTION`
 
@@ -4838,6 +4974,10 @@ signaling steps succeed, then delivers the retained messages in order before rea
 frames. A failed or cancelled handshake discards that attempt's queue. Without `ACCEPT DATA`,
 unmatched frames are discarded throughout signaling and ordinary payload reads begin after the
 handshake succeeds.
+
+A `WEBSOCKETS ENDPOINT` hands each accepted payload to its ingestors as it arrives, during signaling
+as after it, and answers it the same way. A payload that no ingestor takes and no answer reports
+closes the connection with 1013 without finishing the handshake.
 
 ### Sequencing And Captured State
 

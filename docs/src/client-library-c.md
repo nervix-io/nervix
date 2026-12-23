@@ -6,7 +6,7 @@ The Nervix C ABI runs the [Rust Client Library](client-library.md) in your proce
 programs use the same session, execution recovery, subscriptions, clocks, server notices and client
 endpoints as other Nervix clients. Include `nervix_client.h` and link the shared binding. The
 [Client Implementation Manual](client-implementation-manual.md#using-the-c-abi) gives
-the normative B-1 to B-17 host rules.
+the normative B-1 to B-18 host rules.
 
 Every example below comes from the C11 or C++17 application suite under
 `tests/client_conformance/{c,cpp}/suite`. The common cases compile and execute in both languages;
@@ -167,8 +167,9 @@ C++ can own both handles with a typed deleter.
 `SHOW ... STATE <table> [WHERE <condition>]` statements return a flat `StateTablePage` inside the
 command outcome's `nx_inspection` handle. `nx_inspection_table` reports the table name, returned
 row count, column count, frame count, and optional continuation; `nx_inspection_table_column`
-reports each column's scope (`NX_INSPECTION_COLUMN_SCOPE_PARTITION`, `BRANCH`, or `STATE`), field
-name, and display name (`partition`, `branch.<field>`, `state.<column>`);
+reports each column's scope (`NX_INSPECTION_COLUMN_PARTITION`, `BRANCH`, `STATE`, or
+`ORDERING_KEY`), field name, and display name (`partition`, `branch.<field>`, `state.<column>`,
+`ordering_key.<field>`, the fields of the key a reorderer's held row is ordered by);
 `nx_inspection_table_schema` returns an owned flat schema; and `nx_inspection_table_row_frame`
 borrows each verified `NXRB` Row batch frame. `nx_inspection_rejection_detail` reads any refusal
 detail string (such as offered table names for `UNKNOWN_TABLE` or column names for
@@ -233,6 +234,25 @@ signed length of time, over their whole ranges.
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:columns}}
+```
+
+A `DECIMAL` (`NX_TYPE_DECIMAL`) is copied as its unscaled integer, the number times ten to its
+scale, in native byte order: 16 bytes per cell for a precision up to 38 and 32 above it.
+`nx_schema_field_level_decimal` reads the precision and scale of a decimal level, and fails with
+`NX_ERROR_TYPE` for a level that holds none.
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:decimal_digits}}
+```
+
+C has no exact decimal type, so the binding writes a decimal's canonical text with
+`nx_decimal_text`, every digit of its scale written and no exponent, and reads text back into
+unscaled words with `nx_decimal_words`, exactly: text with a digit the scale would lose, or more
+digits than the precision holds, is refused rather than rounded. A null text buffer asks
+`nx_decimal_text` for the text's length.
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:decimal_text_and_words}}
 ```
 
 An interrupted event names a subscription gap: rows between sessions are unavailable. A restoration
@@ -477,6 +497,21 @@ column.
 {{#include ../../tests/client_conformance/c/suite/contract.h:build_submit}}
 ```
 
+A `DECIMAL` field names its digits, so it is described with `nx_fields_add_decimal`, or
+`nx_fields_element_decimal` inside a list, and never as a bare `NX_TYPE_DECIMAL` level. Its column
+takes unscaled words in native byte order, which `nx_decimal_words` writes from text, and
+`nx_batch_builder_finish` refuses a value with more digits than its field holds with
+`NX_ERROR_INVALID_ARGUMENT`, before anything is sent. In an IPC stream a decimal is an Arrow
+`Decimal128` column up to 38 digits and a `Decimal256` column above.
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:decimal_fields}}
+```
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:decimal_column}}
+```
+
 A submission owns credit until its outcome is taken with `nx_producer_rejoin` or released with
 `nx_producer_release`. Cancelling a rejoin leaves that submission pending; use its original
 identity to wait again. Inspect Completed, NotAdmitted, ProcessingFailed and OutcomeUnknown as
@@ -536,6 +571,14 @@ The [Execute Plexus](#execute-plexus) example checks cancellation and the execut
 [Publish](#publish-through-a-client-ingestor) and [Consume](#consume-a-client-emitter) examples
 check endpoint and settlement results. No exception crosses the C ABI. C++ callers can turn an
 error into an application exception after copying its message and releasing its owner.
+
+`NX_ERROR_FATAL` reports a defect in the Nervix client, never an outcome of the call: it poisoned
+the session the call was made on, so every later call on that session, and on what was opened on
+it, that can fail returns it too. A function that returns a plain value, such as a count, a flag, a
+kind or a handle, has no failure to return: after such a defect it returns 0, false, NULL or a
+fixed kind, and the next call on the session that can fail returns `NX_ERROR_FATAL`. The library
+never ends the process and never unwinds into it; release what you hold, and stop the process
+([Fatal Client Errors](./client-host-bindings.md#fatal-client-errors)).
 
 ## Threads, Cancellation And Deadlines
 

@@ -3,10 +3,11 @@
 //! Outside the layer order: a harness. It may name any layer, and no product code may name it.
 //!
 //! - **Owns.** Starting, killing and restarting every persisted voter, signalling, freezing and
-//!   restarting one of them, the address joining members dial the bootstrap member on, having
-//!   another socket hold a member's ports, the budget its members have to converge before a
-//!   scenario sends commands, and, in a diagnostic build, retaining the members' deadlock evidence
-//!   and logs, whether the cluster started or its start failed.
+//!   restarting one of them, holding the first registry view build of one member's next start, the
+//!   address joining members dial the bootstrap member on, having another socket hold a member's
+//!   ports, the budget its members have to converge before a scenario sends commands, and, in a
+//!   diagnostic build, retaining the members' deadlock evidence and logs, whether the cluster
+//!   started or its start failed.
 //! - **Depends on.** The single-process fixture, its test certificate authority, bounded public
 //!   cluster-status requests, and the convergence its members report.
 //! - **Must not know.** Server state beyond the command and status surfaces each process exposes.
@@ -225,6 +226,86 @@ impl ServerProcessCluster {
 
     pub(crate) fn trigger_fatal_service_exit(&self, node: &str, service: &str) -> io::Result<()> {
         self.member(node)?.trigger_fatal_service_exit(service)
+    }
+
+    /// Every member that has exited, with its status, without waiting for any of them.
+    pub(crate) fn exited_members(&mut self) -> io::Result<Vec<(String, ExitStatus)>> {
+        let mut exited = Vec::new();
+        for (node_id, process) in &mut self.nodes {
+            if let Some(status) = process.exit_status_now()? {
+                exited.push((node_id.clone(), status));
+            }
+        }
+        Ok(exited)
+    }
+
+    pub(crate) fn trigger_native_panic(&self, node: &str, owner: &str) -> io::Result<()> {
+        self.member(node)?.trigger_native_panic(owner)
+    }
+
+    pub(crate) fn trigger_local_database_failure(
+        &self,
+        node: &str,
+        background: bool,
+    ) -> io::Result<()> {
+        self.member(node)?
+            .trigger_local_database_failure(background)
+    }
+
+    /// A running member that does not lead, so the cluster keeps its leader while that member
+    /// stops.
+    pub(crate) async fn follower(&self) -> io::Result<String> {
+        let (leader, _) = self.leader_entry().await?;
+        self.nodes
+            .iter()
+            .find(|(node_id, process)| {
+                *node_id != leader && !process.has_exited() && !self.frozen.contains(*node_id)
+            })
+            .map(|(node_id, _)| node_id.clone())
+            .ok_or_else(|| io::Error::other("the process cluster has no running follower"))
+    }
+
+    pub(crate) fn fail_next_node_file(
+        &self,
+        node: &str,
+        file: &str,
+        operation: &str,
+    ) -> io::Result<()> {
+        self.member(node)?.fail_next_node_file(file, operation)
+    }
+
+    pub(crate) fn resource_store_root(&self, node: &str) -> io::Result<std::path::PathBuf> {
+        Ok(self.member(node)?.resource_store_root())
+    }
+
+    pub(crate) fn is_running(&mut self, node: &str) -> io::Result<bool> {
+        self.member_mut(node)?.is_running()
+    }
+
+    /// Runs Plexus through a session on `node` itself, whose answer may describe that node only.
+    pub(crate) async fn run_commands_on(
+        &self,
+        node: &str,
+        domain: &str,
+        commands: &str,
+    ) -> io::Result<String> {
+        self.member(node)?.run_commands(domain, commands).await
+    }
+
+    /// The gRPC endpoint of the node that leads now.
+    pub(crate) async fn leader_grpc_uri(&self) -> io::Result<String> {
+        Ok(self.leader().await?.grpc_uri())
+    }
+
+    /// Holds the first registry view build of one member's next start between two domains.
+    pub(crate) fn hold_next_registry_view_build(&self, node: &str) -> io::Result<()> {
+        self.member(node)?.hold_next_registry_view_build()
+    }
+
+    /// Starts an exited member again from its own database and ports without waiting for it to
+    /// become ready or for the members to converge, for a start a scenario holds before then.
+    pub(crate) async fn restart_without_waiting(&mut self, node_id: &str) -> io::Result<()> {
+        self.member_mut(node_id)?.restart_without_waiting().await
     }
 
     pub(crate) async fn wait_for_log(&mut self, node: &str, fragment: &str) -> io::Result<()> {

@@ -372,9 +372,10 @@ impl ReplicatedWasmProcessorState {
     /// this node's stable storage recorded in `catalog`, so the entity's replicas learn of it.
     pub(super) fn cataloged(mut self, catalog: &BranchCheckpointCatalog) -> Self {
         let revision = self.published.load().revision;
-        self.catalog = Some(catalog.register(
+        self.catalog = Some(catalog.register_in_line(
             self.placement.branch_key.clone(),
             self.placement.state,
+            self.placement.checkpoint_lineage.current(),
             revision,
         ));
         self
@@ -548,7 +549,7 @@ impl ReplicatedWasmProcessorState {
         let revision = saved.revision;
         self.published.store(saved.clone());
         if let Some(catalog) = &self.catalog {
-            catalog.record(revision);
+            catalog.record_in_line(self.placement.checkpoint_lineage.current(), revision);
         }
         self.record_progress(WasmCheckpointProgress::LocallyDurable);
         LocallyDurableWasmCheckpoint { saved, boundary }
@@ -643,6 +644,7 @@ mod tests {
 
     fn placement() -> RuntimeStatePlacement {
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: DomainName::parse("test").expect("valid domain"),
             state: RuntimeState::WasmProcessor {
                 schema: SchemaFingerprint::from_digest([7; 32]),
@@ -717,6 +719,7 @@ mod tests {
     #[test]
     fn a_checkpoint_restores_the_guest_bytes_its_own_lifetime_saved() {
         let initial = PersistedRuntimeStateEntry {
+            lineage: nervix_models::CheckpointLineage::new(0),
             lsm: 7,
             payload: GuestSave::new(lifetime(), vec![9, 8, 7]).encode(),
         };
@@ -741,6 +744,7 @@ mod tests {
     #[test]
     fn a_save_of_another_lifetime_is_not_restored() {
         let initial = PersistedRuntimeStateEntry {
+            lineage: nervix_models::CheckpointLineage::new(0),
             lsm: 7,
             payload: GuestSave::new(BranchLifetime::new(Some(2)), vec![9, 8, 7]).encode(),
         };
@@ -763,6 +767,7 @@ mod tests {
     #[test]
     fn stored_bytes_that_are_not_a_save_are_refused_as_the_branch_opens() {
         let initial = PersistedRuntimeStateEntry {
+            lineage: nervix_models::CheckpointLineage::new(0),
             lsm: 7,
             payload: vec![9, 8, 7],
         };

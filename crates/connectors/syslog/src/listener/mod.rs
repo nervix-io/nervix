@@ -105,7 +105,6 @@ impl ConfiguredStreamAccept {
     }
 }
 
-const SYSLOG: &str = "syslog";
 mod settings;
 pub use settings::{
     SyslogIntakeQueueCapacity, SyslogListenerSettings, SyslogListenerSettingsError,
@@ -374,8 +373,11 @@ impl IngestorConnector for SyslogListenerIngestor {
         async move {
             let tls_acceptor = match &plan.client.transport {
                 SyslogListenerTransport::Tls { files, .. } => {
-                    let config = tls_server_config(files, &host.tls_policy())
-                        .change_context(IngestorError::Open { connector: SYSLOG })?;
+                    let config = tls_server_config(files, &host.tls_policy()).change_context(
+                        IngestorError::Open {
+                            connector: Self::connector_name(),
+                        },
+                    )?;
                     Some(TlsAcceptor::from(config))
                 }
                 SyslogListenerTransport::Udp | SyslogListenerTransport::Tcp { .. } => None,
@@ -419,7 +421,9 @@ impl IngestorConnector for SyslogListenerIngestor {
                             addr: self.bind_addr,
                             source,
                         })
-                        .change_context(IngestorError::Resume { connector: SYSLOG })
+                        .change_context(IngestorError::Resume {
+                            connector: Self::connector_name(),
+                        })
                     })?;
                     listener.listener = Some(socket);
                 }
@@ -430,7 +434,9 @@ impl IngestorConnector for SyslogListenerIngestor {
         let listener = self
             .bind_listener()
             .await
-            .change_context(IngestorError::Resume { connector: SYSLOG })?;
+            .change_context(IngestorError::Resume {
+                connector: Self::connector_name(),
+            })?;
         self.listener = Some(listener);
         Ok(IngestorResume::Ready)
     }
@@ -495,6 +501,12 @@ impl BrokerIngestorConnector for SyslogListenerIngestor {
 }
 
 impl SyslogListenerIngestor {
+    /// The one name every failure of this ingestor carries, as the vocabulary displays the
+    /// connector of its entity.
+    fn connector_name() -> &'static str {
+        Self::KIND.connector().keyword()
+    }
+
     fn on_listener_error(&mut self, error: Report<SyslogListenerError>) -> Report<IngestorError> {
         if matches!(
             error.current_context(),
@@ -506,7 +518,9 @@ impl SyslogListenerIngestor {
         } else {
             self.drop_listener();
         }
-        error.change_context(IngestorError::Read { connector: SYSLOG })
+        error.change_context(IngestorError::Read {
+            connector: Self::connector_name(),
+        })
     }
 
     async fn bind_listener(&self) -> error_stack::Result<SyslogListener, SyslogListenerError> {
@@ -679,14 +693,11 @@ impl SyslogStreamListener {
                     return Ok(SyslogReceived::Message(frame.into_message()));
                 }
                 joined = self.connections.join_next(), if !self.connections.is_empty() => {
-                    match joined {
-                        Some(Ok(Err(error))) => {
-                            debug!(error = ?error, "closed malformed or failed syslog connection");
-                        }
-                        Some(Err(error)) if !error.is_cancelled() => {
-                            debug!(error = %error, "syslog connection task failed");
-                        }
-                        Some(Ok(Ok(()))) | Some(Err(_)) | None => {}
+                    // A connection task's panic re-raises in this join, where no panic endpoint
+                    // ended the process first; a cancellation is the stop's, and a connection
+                    // that closed cleanly leaves nothing to record.
+                    if let Some(Ok(Err(error))) = joined {
+                        debug!(error = ?error, "closed malformed or failed syslog connection");
                     }
                 }
             }
@@ -862,7 +873,7 @@ enum FrameProgress {
 /// The bytes before the cursor are discarded once, when the next read needs room, so the bytes
 /// a read delivers are moved at most once however many frames they hold. Delimiters are found
 /// with `memchr`, from where the previous search of the same frame stopped.
-struct StreamFrameDecoder {
+pub(crate) struct StreamFrameDecoder {
     read_chunk_bytes: usize,
     /// Framed bytes before `cursor`, then the bytes of the frames not yet complete.
     buffer: Vec<u8>,
@@ -876,7 +887,7 @@ struct StreamFrameDecoder {
 }
 
 impl StreamFrameDecoder {
-    fn new(
+    pub(crate) fn new(
         max_message_size: NonZeroUsize,
         framing: Option<SyslogFraming>,
         read_chunk_bytes: usize,
@@ -897,7 +908,9 @@ impl StreamFrameDecoder {
 
     /// Discards the framed bytes and returns the buffer the next read appends to, limited to what
     /// the frame bound still admits and to one read chunk.
-    fn read_buffer(&mut self) -> error_stack::Result<Limit<&mut Vec<u8>>, SyslogFrameError> {
+    pub(crate) fn read_buffer(
+        &mut self,
+    ) -> error_stack::Result<Limit<&mut Vec<u8>>, SyslogFrameError> {
         let cap = self
             .max_message_size
             .get()
@@ -925,7 +938,7 @@ impl StreamFrameDecoder {
         Ok((&mut self.buffer).limit(limit))
     }
 
-    fn next_frame(&mut self) -> error_stack::Result<Option<Vec<u8>>, SyslogFrameError> {
+    pub(crate) fn next_frame(&mut self) -> error_stack::Result<Option<Vec<u8>>, SyslogFrameError> {
         let Some(first) = self.buffer.get(self.cursor).copied() else {
             return Ok(None);
         };

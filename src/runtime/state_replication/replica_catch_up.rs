@@ -14,12 +14,13 @@
     nervix_lint,
     nervix::context(
         recurring,
-        reason = "a replica task's catch-up round runs every replication poll interval and on \
-                  every announcement that wakes the task"
+        reason = "a replica task's catch-up round runs when the task starts and on every owner \
+                  announcement that wakes it"
     )
 )]
 
 use nervix_interconnect::{BranchCheckpointCursor, BranchCheckpointListingRequest};
+use nervix_models::CheckpointRevision;
 use nervix_recovery::Reported as _;
 
 use super::*;
@@ -46,7 +47,7 @@ pub(in crate::runtime) trait StateOwner: Send + Sync {
     fn checkpoint_after(
         &self,
         placement: &RuntimeStatePlacement,
-        after_lsm: Option<u64>,
+        after: Option<CheckpointRevision>,
     ) -> impl Future<Output = error_stack::Result<Option<ReceivedCopy>, StateReplicationError>> + Send;
 
     /// The owner's branch lifecycle `placement` places when it holds one newer than `after_lsm`,
@@ -54,7 +55,7 @@ pub(in crate::runtime) trait StateOwner: Send + Sync {
     fn lifecycle_after(
         &self,
         placement: &RuntimeStatePlacement,
-        after_lsm: Option<u64>,
+        after: Option<CheckpointRevision>,
     ) -> impl Future<
         Output = error_stack::Result<
             Option<(PersistedRuntimeStateEntry, nervix_execution::Reservation)>,
@@ -91,14 +92,14 @@ impl StateOwner for RemoteStateOwner {
     async fn checkpoint_after(
         &self,
         placement: &RuntimeStatePlacement,
-        after_lsm: Option<u64>,
+        after: Option<CheckpointRevision>,
     ) -> error_stack::Result<Option<ReceivedCopy>, StateReplicationError> {
         self.runtime
             .until_owner_answers::<nervix_interconnect::StateSyncRequest, _, _, _, _>(
                 &self.node,
                 || {
                     self.runtime
-                        .request_state_sync_with_deadline(&self.node, placement, after_lsm, None)
+                        .request_state_sync_with_deadline(&self.node, placement, after, None)
                 },
             )
             .await
@@ -107,7 +108,7 @@ impl StateOwner for RemoteStateOwner {
     async fn lifecycle_after(
         &self,
         placement: &RuntimeStatePlacement,
-        after_lsm: Option<u64>,
+        after: Option<CheckpointRevision>,
     ) -> error_stack::Result<
         Option<(PersistedRuntimeStateEntry, nervix_execution::Reservation)>,
         StateReplicationError,
@@ -116,9 +117,8 @@ impl StateOwner for RemoteStateOwner {
             .until_owner_answers::<nervix_interconnect::StateSyncRequest, _, _, _, _>(
                 &self.node,
                 || {
-                    self.runtime.request_state_snapshot_with_deadline(
-                        &self.node, placement, after_lsm, None,
-                    )
+                    self.runtime
+                        .request_state_snapshot_with_deadline(&self.node, placement, after, None)
                 },
             )
             .await
@@ -207,7 +207,7 @@ impl Runtime {
             CatchUpRound::Offered if announced.lifecycle.is_some() => None,
             CatchUpRound::Offered => announced.changed,
         };
-        let held_lifecycle = lifecycle.latest().map(|held| held.lsm());
+        let held_lifecycle = lifecycle.latest().map(|held| held.revision());
         let lifecycle_is_current =
             offered.is_some_and(|offered| held_lifecycle >= offered.lifecycle);
         if !lifecycle_is_current {
@@ -278,11 +278,11 @@ impl Runtime {
         branch_lru: &RuntimeStatePlacement,
         lifecycle: &ReplicatedBranchLifecycle,
         checkpoints: &mut ReplicaBranchCheckpoints,
-        announced: Option<u64>,
+        announced: Option<CheckpointRevision>,
     ) {
         let previous = lifecycle.latest();
-        let after_lsm = previous.as_ref().map(|previous| previous.lsm());
-        let fetched = match owner.lifecycle_after(branch_lru, after_lsm).await {
+        let after = previous.as_ref().map(|previous| previous.revision());
+        let fetched = match owner.lifecycle_after(branch_lru, after).await {
             Ok(fetched) => fetched,
             Err(error) => {
                 warn!(error = %format_args!("{error:#}"), "failed to sync replicated branch lifecycle state");
@@ -296,13 +296,13 @@ impl Runtime {
             let Some(held) = previous else {
                 return;
             };
-            if held.lsm() < announced {
+            if held.revision() < announced {
                 return;
             }
             // The owner waits for this node to acknowledge the revision it announced, and this
             // node's earlier acknowledgement of it may have been lost.
             if let Err(error) = self
-                .acknowledge_durable_state_replica(owner.node(), branch_lru, held.lsm())
+                .acknowledge_durable_state_replica(owner.node(), branch_lru, held.revision())
                 .await
             {
                 warn!(error = %format_args!("{error:#}"), "failed to acknowledge replicated branch lifecycle checkpoint");
@@ -383,6 +383,7 @@ impl Runtime {
         step: &BranchStep,
     ) -> StepOutcome {
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: step.target.lineage.into(),
             domain: branch_lru.domain.clone(),
             state: step.state,
             kind: branch_lru.kind,
@@ -413,9 +414,9 @@ impl Runtime {
         };
         if held.covers(step.target) {
             if step.acknowledge
-                && let Held::Revision(lsm) = held
+                && let Held::Revision(revision) = held
                 && let Err(error) = self
-                    .acknowledge_durable_state_replica(owner.node(), &placement, lsm)
+                    .acknowledge_durable_state_replica(owner.node(), &placement, revision)
                     .await
             {
                 warn!(error = %format_args!("{error:#}"), "failed to acknowledge replicated branch state checkpoint");
@@ -423,7 +424,10 @@ impl Runtime {
             }
             return StepOutcome::Settled(held);
         }
-        let received = match owner.checkpoint_after(&placement, held.after_lsm()).await {
+        let received = match owner
+            .checkpoint_after(&placement, held.after_revision())
+            .await
+        {
             Ok(Some(received)) => received,
             Ok(None) => return StepOutcome::Settled(held),
             Err(error) => {

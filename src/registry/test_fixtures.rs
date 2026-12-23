@@ -8,11 +8,10 @@
 //! Fixtures the registry's unit tests share.
 //!
 //! A fixture lives here only when tests in more than one registry module build the
-//! same value: the Models a batch is assembled from, the schemas they reference, and
-//! the temporary store a test opens. A fixture used by one module belongs in that
-//! module's own test module instead.
+//! same value: the Models a batch is assembled from and the schemas they reference. A
+//! fixture used by one module belongs in that module's own test module instead.
 
-use std::{fs, num::NonZeroU64, path::PathBuf};
+use std::num::NonZeroU64;
 
 use nervix_models::{
     AckMode, Assignment, AssignmentTarget, AssignmentTargetScope, ClientConfigEntry, ClientName,
@@ -28,29 +27,19 @@ use nervix_models::{
     KafkaConfigEntry, KafkaConsumerGroupName, KafkaEmitter, KafkaIngestMode, KafkaIngestor,
     KafkaOffsetMode, KafkaTopicEmitter, KafkaTopicIngestor, KafkaTopicName, MaterializedRelayState,
     Model, ModelIndex, ModelKind, ModelName, NodeParametrization, NodePlacement, NodeRef,
-    NodeSchedule, ParametrizerName, ParseAsType, PlacementPolicy, ProcessorInputs,
+    NodeSchedule, NodeUnitRef, ParametrizerName, ParseAsType, PlacementPolicy, ProcessorInputs,
     ProcessorOutputs, ReingestorName, RelayName, RelayParametrization, ResolvedParametrization,
     RetryPolicy, RouteParametrization, ScheduledDomain, SchemaField, SchemaFingerprint, SchemaName,
-    SignalingProtocolOnConnect, SignalingStep, SignalingWaitStep, SignalingWireFormat, VhostName,
-    WindowBound, WindowProcessorName, WireSchemaField, WireSchemaName,
+    SignalingProtocolOnConnect, SignalingStep, SignalingWaitStep, SignalingWireFormat, Unit,
+    VhostName, WindowBound, WindowProcessorName, WireSchemaField, WireSchemaName,
 };
 use nonzero_ext::nonzero;
 
-use crate::registry::{
-    DomainActivationPlan, EntrypointPlanError, EntrypointPlans, storage::Registry,
-};
+use crate::registry::{DomainActivationPlan, EntrypointPlanError, EntrypointPlans, view::Registry};
 
 /// Duration text `humantime` panicked on instead of refusing: spans that add up to the last second
 /// a duration holds, and fractions of exactly one more second.
 pub(in crate::registry) const TOO_LONG_DURATION_TEXT: &str = "18446744073709551615s 1000000000ns";
-
-pub(in crate::registry) fn temp_db_path() -> PathBuf {
-    tempfile::Builder::new()
-        .prefix("nervix-server-registry-test-")
-        .tempdir()
-        .expect("temporary registry directory should be created")
-        .keep()
-}
 
 pub(in crate::registry) fn sample_transport_model(name: &str) -> Model {
     Model::ClientKafka(CreateClientKafka {
@@ -65,10 +54,17 @@ pub(in crate::registry) fn sample_transport_model(name: &str) -> Model {
     })
 }
 
-/// Schedules `models` unplaced, resolving each relay's parametrization against the branch and
-/// schema Models among them as registry validation would.
 /// The domain `sales` of `models`, its units placed on no node.
 pub(in crate::registry) fn unplaced_schedule(models: Vec<Model>) -> ScheduledDomain {
+    unplaced_domain(named("sales"), models)
+}
+
+/// Schedules `models` unplaced as `domain`, resolving each relay's parametrization against the
+/// branch and schema Models among them as registry validation would.
+pub(in crate::registry) fn unplaced_domain(
+    domain: DomainName,
+    models: Vec<Model>,
+) -> ScheduledDomain {
     let index = models.iter().cloned().collect::<ModelIndex>();
     let mut nodes = Vec::new();
     for model in models {
@@ -97,7 +93,7 @@ pub(in crate::registry) fn unplaced_schedule(models: Vec<Model>) -> ScheduledDom
             .with_resolved_parametrization(parametrization);
         nodes.push(node);
     }
-    ScheduledDomain::new(named("sales"), nodes, Vec::new())
+    ScheduledDomain::new(domain, nodes, Vec::new())
 }
 
 /// Plans the ingestors and reingestors of `models` as the installed schedule would.
@@ -1115,6 +1111,14 @@ pub(in crate::registry) fn error_arms(text: &str) -> ErrorArms {
     junction.output_routes.routes[0].error_arms.clone()
 }
 
+/// The single unit of each of `nodes`.
+pub(in crate::registry) fn single_units(nodes: &[NodeRef]) -> Vec<NodeUnitRef> {
+    nodes
+        .iter()
+        .map(|node| NodeUnitRef::new(node.clone(), Unit::SINGLE))
+        .collect()
+}
+
 /// A parsed fixture model with the resource versions its source names. Registry fixtures build
 /// graphs without a resource catalog, so a source that writes `VERSION LATEST` is a fixture defect.
 pub(in crate::registry) fn pinned_test_model(
@@ -1134,11 +1138,8 @@ pub(in crate::registry) fn pinned_test_model(
 
 pub(in crate::registry) fn assert_example_graph_validates(name: &str, source: &str) {
     let (domain, models) = example_graph_models(name, source);
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     registry
         .apply_batch(&domain, models)
         .unwrap_or_else(|error| panic!("{name} example graph should validate: {error:?}"));
-
-    let _ = fs::remove_dir_all(path);
 }

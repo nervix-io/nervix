@@ -61,7 +61,8 @@ pub(super) struct EndpointRetainedQueue {
     indexed: Option<BTreeMap<EndpointPauseId, EndpointRetainedEntry>>,
     last_id: u64,
     pub(super) max_size: Option<usize>,
-    pub(super) ended: bool,
+    /// How the quiesce ended for good, after which this queue takes nothing more.
+    pub(super) ended: Option<IngestorQuiesceEnd>,
 }
 
 impl EndpointRetainedQueue {
@@ -301,6 +302,11 @@ impl IngestorQuiesceBuffer {
         }
     }
 
+    /// Whether [`Self::take_oldest`] would take a payload out for delivery now.
+    pub(super) fn can_take(&self) -> bool {
+        self.delivering.is_none() && self.retained_records() > 0
+    }
+
     /// Takes the oldest payload out for delivery, unless one already is.
     pub(super) fn take_oldest(&mut self) -> Option<RetainedIngestEntry> {
         if self.delivering.is_some() {
@@ -354,14 +360,14 @@ impl IngestorQuiesceBuffer {
             .assured("the retained payloads are held in this node's memory")
     }
 
-    pub(super) fn end(&mut self) {
+    pub(super) fn end(&mut self, end: IngestorQuiesceEnd) {
         self.bytes = 0;
         self.observe_held();
         self.delivering = None;
         match &mut self.pending {
             RetainedIngestQueue::Transport(queue) => queue.clear(),
             RetainedIngestQueue::Endpoint(queue) => {
-                queue.ended = true;
+                queue.ended = Some(end);
                 queue.immediate.clear();
                 queue.indexed = None;
             }
@@ -546,7 +552,7 @@ mod held_tests {
         buffer.account(50);
         buffer.release(100);
         assert_eq!(held(&memory), (50, 50));
-        buffer.end();
+        buffer.end(IngestorQuiesceEnd::Stopped);
         assert_eq!(held(&memory), (0, 0));
     }
 

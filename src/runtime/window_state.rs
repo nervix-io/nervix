@@ -968,7 +968,7 @@ pub(super) enum WindowPersistence {
     Resident(PersistedRuntimeStateEntry),
     /// A checkpoint sealed in bounded pieces on quota-owned disk, published in segments.
     Sealed {
-        revision: u64,
+        revision: nervix_models::CheckpointRevision,
         artifact: StagedArtifact,
     },
 }
@@ -1483,12 +1483,13 @@ impl ReplicatedWindowProcessorState {
         if let Some(WindowPublishedSnapshot::Live(snapshot)) = &published.value
             && snapshot.retains_more_than(section_limit)
         {
+            let lineage = self.placement.checkpoint_lineage.current();
             let artifact =
                 seal_window_processor_snapshot(snapshot, published.revision, executor, staging)
                     .await
                     .change_context(RuntimePersistenceError::WindowSnapshot)?;
             return Ok(Some(WindowPersistence::Sealed {
-                revision: published.revision,
+                revision: nervix_models::CheckpointRevision::new(lineage, published.revision),
                 artifact,
             }));
         }
@@ -1501,6 +1502,7 @@ impl ReplicatedWindowProcessorState {
         published: &Generation<Option<WindowPublishedSnapshot>>,
         executor: &Executor,
     ) -> Result<PersistedRuntimeStateEntry, Report<RuntimePersistenceError>> {
+        let lineage = self.placement.checkpoint_lineage.current();
         let payload = match &published.value {
             Some(WindowPublishedSnapshot::Live(snapshot)) => {
                 encode_window_processor_snapshot(snapshot, published.revision, executor)
@@ -1527,6 +1529,7 @@ impl ReplicatedWindowProcessorState {
             .change_context(RuntimePersistenceError::WindowSnapshot)?,
         };
         Ok(PersistedRuntimeStateEntry {
+            lineage,
             lsm: published.revision,
             payload,
         })
@@ -1551,7 +1554,7 @@ impl BranchSnapshotCodec for WindowSnapshotCodec {
             None => return Ok(None),
             Some(WindowPersistence::Resident(snapshot)) => {
                 store
-                    .persist_latest_snapshot(&state.placement, snapshot.lsm, &snapshot.payload)
+                    .persist_captured_snapshot(&state.placement, &snapshot)
                     .change_context(RuntimeStateOperationError::Persistence)?;
                 snapshot.lsm
             }
@@ -1560,7 +1563,7 @@ impl BranchSnapshotCodec for WindowSnapshotCodec {
                     .publish_checkpoint_artifact(&state.placement, revision, Arc::new(artifact))
                     .await
                     .change_context(RuntimeStateOperationError::Persistence)?;
-                revision
+                revision.lsm
             }
         };
         Ok(Some(revision))
@@ -1579,7 +1582,7 @@ mod restore_tests;
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
-mod tests {
+pub(super) mod tests {
     use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
     use meticulous::ResultExt as _;
     use nervix_models::{ParseAsType, SettingDefinition as _};
@@ -2188,7 +2191,10 @@ mod tests {
 
     /// `payload` damaged once at a generated position: a flipped bit, a cut, appended bytes, or a
     /// four-byte little-endian length overwritten with a boundary value.
-    fn damaged(arbitrary: &mut nervix_arbitrary::Arbitrary<'_>, mut payload: Vec<u8>) -> Vec<u8> {
+    pub(in crate::runtime) fn damaged(
+        arbitrary: &mut nervix_arbitrary::Arbitrary<'_>,
+        mut payload: Vec<u8>,
+    ) -> Vec<u8> {
         use meticulous::{OptionExt as _, ResultExt as _};
 
         let length = u64::try_from(payload.len()).assured("a payload length fits in u64");
@@ -2499,6 +2505,7 @@ mod tests {
         let small = fixture.window_of(1, 9);
         let large = fixture.window_of(300, 9);
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: nervix_models::DomainName::parse("test").assured("a valid domain name"),
             state: super::super::RuntimeState::WindowProcessor {
                 schema: nervix_models::SchemaFingerprint::from_digest([3; 32]),
@@ -2546,7 +2553,7 @@ mod tests {
         let WindowPersistence::Sealed { revision, artifact } = sealed else {
             panic!("a window beyond one section seals in pieces");
         };
-        assert_eq!(revision, large_revision);
+        assert_eq!(revision.lsm, large_revision);
         let payload = std::fs::read(artifact.path()).assured("the sealed window reads");
         assert_eq!(
             payload,
@@ -2578,6 +2585,7 @@ mod tests {
             database,
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .assured("the state store opens");
         assert_eq!(

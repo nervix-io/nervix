@@ -46,7 +46,7 @@ use super::{
     session_service::SessionServiceImpl,
 };
 use crate::{
-    registry::RecordCarriers,
+    registry::{EntityGateEngagementOrder, RecordCarriers},
     runtime::{GuestWasmStateResetRequest, Runtime, WasmStateResetPreparation},
 };
 
@@ -476,6 +476,7 @@ impl SessionServiceImpl {
                     participants: EntityGateParticipants::EveryAvailableNode,
                     // The gate fences dispatch only and waits for no ingestor's records.
                     carriers: &RecordCarriers::default(),
+                    engagement_order: &EntityGateEngagementOrder::of(&plan.scheduled, &plan.relays),
                 },
                 deadline,
                 None,

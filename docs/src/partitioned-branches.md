@@ -498,33 +498,42 @@ Keys then move one at a time, when they are needed:
 - A **claim** moves one key's state from the unit that holds it to the unit the current count
   places it in, the first time that unit receives one of the key's records. The record waits, and
   so do the key's later records, while the holder drains the key's pending work, checkpoints its
-  state and releases it. The claimant installs the state, runs the waiting records in arrival order
-  and only then tells the holder to forget the key. Release and forget can be repeated, so a failure
-  of either side loses nothing.
+  state and releases it. The claimant installs the state and saves its own list of branches with the
+  key in it. Then it runs the waiting records in arrival order and tells the holder to forget the
+  key. Until that save the holder's copy is the one a crash goes back to, and after it the
+  claimant's is, so a server of either side that crashes and starts again loses nothing. Release and
+  forget can be repeated.
 - A materialized relay's unit claims every row its catalog names as soon as it starts, since a row
   is read far more often than it is written.
 - A record that `REQUIRED WAIT` held in the old partition when its key moved is refused, and its
   source sends it again to the new partition.
-- A key that never reappears expires by its TTL in the unit that holds it.
+- A key that never reappears expires by its TTL, and its state leaves the unit that holds it. An
+  inherited key counts as pending until a record shows which partition its publisher now places it
+  in, so an idle one lets the change finish when it expires. It expires no earlier than one TTL after
+  the change reached its partition or that partition last started again, and not while other keys are
+  still being claimed from there, since a record of it may be on its way to its new partition.
 - An inherited key is found by its origin and epoch. Holding units stay scheduled across later
   topology changes, and a claim takes the newest copy of the key.
 
-The state that moves with a key is its deduplicator keys, its window, its WASM guest state, the
-declared state of its inferencer and its materialized row. A parametrizer none of whose graph
-nodes keeps such state has nothing to move: its new count applies at once, with no transition.
+What moves with a key is its branch's lifetime, its deduplicator keys, its window, its WASM guest
+state, the declared state of its inferencer and its materialized row. The parametrizer's own
+partitions hold the lifetimes, so every count change begins a transition, even when no graph node
+keeps state per key.
 
 Once no unit holds or claims a key outside its partition, the leader retires the transition: the
-holding units end and `previous partitions` disappears from `DESCRIBE PARAMETRIZER`. Until then a
-further count change is refused, so every key has exactly one unit that may hold it outside its
-partition. [Changing the partition count](relay.md#changing-the-partition-count) shows the commands
-and the progress report, and
+holding units end and `previous partitions` disappears from `DESCRIBE PARAMETRIZER`. Every partition
+then works as it did before the change, and a new key is placed without asking any other. Until then
+a further count change is refused, so a direct parametrizer's key has exactly one unit that may hold
+it outside its partition. [Changing the partition count](relay.md#changing-the-partition-count)
+shows the commands and the progress report, and
 [Partition transitions and key claims](data-plane-concurrency.md#partition-transitions-and-key-claims)
 gives the protocol and its bounds.
 
 ## Guarantees And Failures
 
 - **One owner.** Each unit has one primary owner at a time, and each key has one partition at a
-  time. During a repartition exactly one unit may hold a key outside its partition.
+  time. During a repartition exactly one unit may hold a direct parametrizer's key outside its
+  partition. An inherited key can lie in several, and a claim takes its newest copy.
 - **Order.** One key's records pass through one owner on each relay and one emitter instance, in
   order, with the publishing exceptions [Emitter instances](emitters.md#emitter-instances) lists.
   Records of different partitions have no order between them.
@@ -534,7 +543,10 @@ gives the protocol and its bounds.
   unit keeps its owner, state and tasks. A unit's replicated state, such as materialized rows,
   processor state and domain-owned Kafka offsets, continues from its replicas. A relay owner's
   buffered batches and relay metrics are not replicated and are lost with the owner; a source that
-  acknowledges sends those records again.
+  acknowledges sends those records again. A key that has just moved in a repartition is exposed for
+  a moment: its new unit's replicas fetch its state after the unit it left has given its copy up, so
+  a new owner whose node is lost for good before that [loses the key's
+  state](https://app.clickup.com/t/1k5v1m7944m).
 - **Disagreeing sources.** Co-producing topics whose counts disagree suspend their readers, which
   keep their offsets and lifecycles until the counts agree.
 - **Failed publications.** A topology publication that cannot finish its offset transfer within the

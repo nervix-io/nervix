@@ -400,8 +400,9 @@ they are compared with the current catalog twice: by the leader just before it a
 again at the replicated apply boundary. An upload that completes in the domain in between, for any
 of its resources, makes the plan stale. The step is then rejected as
 `domain '<domain>' resource inputs changed` before any model is committed. The leader's check runs
-before anything pauses; a rejection at the replicated boundary first releases the pause, gates, and
-handoff the step had engaged and rolls back the leader's local registry.
+before anything pauses; a rejection at the replicated boundary releases the pause, gates, and
+handoff the step had engaged. Nothing of the refused step reached any registry, since a registry
+changes only when its node installs a committed revision.
 
 A restored model batch pins its versions from the same authoritative snapshot that supplies its
 Models and committed parameter record for validation. Binding and content preparation retain those
@@ -621,6 +622,20 @@ with:
 - Each revision is attempted once. A failed installation leaves the previous certificates in place,
   is recorded with its reason for that revision, and is attempted again at the next revision.
 
+A hostname that the revision gives to another domain can keep its certificate a little longer. The
+node goes on answering such a hostname for its previous owner until the next owner's ingestors run
+([Hostnames That Pass Between Domains](./execution-plans.md#hostnames-that-pass-between-domains)),
+and until then its listener presents the previous owner's certificate for it. If that owner still
+has the hostname and moves its certificate to another version, the listener presents the new
+version at once. All other hostnames present the certificates of the revision at once. The
+installation has loaded and checked the next owner's certificate together with all others, so the
+node reports the revision's certificates as installed, and presenting this one later cannot fail.
+The routes switch first and the certificate right after them. A connection opened between the two is
+greeted with the previous owner's certificate and reaches the next owner's routes. A hostname that
+gains or loses TLS with its new owner follows the same rule. So does a hostname whose routes stay
+with their previous owner because the node could not install some domain of the revision yet: the
+certificate always follows the routes.
+
 Each node records its listener's latest installation in its application progress, in the same
 change as the revision it prepared. A command that creates, changes, or drops a VHOST confirms the
 installation on every live process incarnation through a barrier over those records, described in
@@ -692,6 +707,7 @@ cluster. Local reports remain typed until that projection.
 | Consensus refuses the start of an upload before proposing it, such as a leader that cannot confirm its lease | Nothing is assigned. A native client receives a leader redirect and sends the upload again; the console receives `409 Conflict` and sends the same files under the same identity again for as long as its upload dialog stays open. |
 | Consensus refuses the publication of an upload's version, such as a leader that cannot confirm it still leads | The uploading client receives a leader redirect and sends the upload again. The leader's next reconciliation publishes its own installed copy, so the upload completes, and the repetition joins it or recovers its outcome. |
 | A node lacks a published version | Its reconciliation fetches the version from a live node that holds it, from the beginning of the archive. Until it holds the version, that node cannot build a domain that needs it. |
+| The storage under a node's own resource files fails an operation, such as a manifest read, a staged archive's write or sync, an extraction, or a rename into place, including a disk that fills during the write | The node ends its process at once with status `1`, as [Storage Faults In Node-Owned Files](./shutdown.md#storage-faults-in-node-owned-files) describes, and publishes no failed copy for it. An upload it was installing fails or is sent again under its identity, and the other nodes keep their copies. After a restart on healthy storage the node reclaims the versions whose manifests match and fetches the rest. A copy that is absent, or a manifest that does not decode, from a healthy disk stays an ordinary failure that reconciliation repairs. |
 
 Pinned bindings are what make recovery reproduce the same versions. After a process restart, a
 leader failover, a cluster restart, or a relocation, every consumer is rebuilt from the stored

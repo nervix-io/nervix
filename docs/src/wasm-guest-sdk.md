@@ -180,7 +180,9 @@ types Nervix compares, including `Datetime` as
 `Timestamp(Nanosecond, "+00:00")`, `Duration` as `Duration(Nanosecond)` and `Bytes` as Arrow
 `Binary`. Use it when constructing generated arrays for non-trivial destination fields. A
 `DURATION` field reaches the guest as a `DurationNanosecondArray`, whose values are `i64` counts of
-nanoseconds under Arrow's `DurationNanosecondType`, and the guest returns one the same way.
+nanoseconds under Arrow's `DurationNanosecondType`, and the guest returns one the same way. No
+`DECIMAL` reaches a guest: a processor whose input or output schema holds one is refused when it is
+created.
 
 ## Error Handling
 
@@ -220,7 +222,10 @@ numbers its other failure kinds, and the example guests return the same codes:
 
 Panics are converted into latched global errors; with `panic = "abort"` they
 surface as Wasmtime traps, which the host also treats as
-[guest failures](./wasm-processor-guests.md#guest-failures).
+[guest failures](./wasm-processor-guests.md#guest-failures). The SDK's export wrapper is the guest's
+declared panic boundary: a guest's own panic is its documented failure, and only that wrapper
+observes it. A panic in the node that runs the guest is not a guest failure: it ends the node's
+process ([Panics End The Process](./errors-and-diagnostics.md#panics-end-the-process)).
 
 ## Guest State
 

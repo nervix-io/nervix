@@ -19,6 +19,8 @@
 
 use std::collections::BTreeSet;
 
+use nervix_models::LocalDatabaseOperation;
+
 use super::{generation::*, *};
 use crate::metrics::RestoreStagingObservation;
 
@@ -133,10 +135,12 @@ impl RuntimeStateStore {
         for kind in MaintenanceKeyspace::ALL {
             let keyspace = kind.keyspace(self);
             let mut cursor = Vec::new();
-            while let Some((namespace, domain, next)) = next_namespace(&view, keyspace, &cursor)? {
+            while let Some((namespace, domain, next)) =
+                next_namespace(&self.failures, &view, keyspace, &cursor)?
+            {
                 check()?;
                 cursor = next;
-                let active = backup::active_namespace(&view, &self.restore_publications, &domain)?;
+                let active = self.active_namespace(&view, &domain)?;
                 if namespace == StateNamespace::Initial
                     || (!kind.is_receipt() && namespace == active)
                 {
@@ -148,6 +152,7 @@ impl RuntimeStateStore {
                     // from the keyspace a second time for its length.
                     let (key, value) = item
                         .into_inner()
+                        .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
                         .change_context(RuntimePersistenceError::ReadValue)?;
                     physical_namespace(&key)?;
                     let key_bytes = u64::try_from(key.len()).verified("database keys fit u64");
@@ -223,12 +228,11 @@ impl RuntimeStateStore {
                 let keyspace = kind.keyspace(self);
                 let mut cursor = Vec::new();
                 while let Some((namespace, domain, next)) =
-                    next_namespace(&view, keyspace, &cursor)?
+                    next_namespace(&self.failures, &view, keyspace, &cursor)?
                 {
                     check()?;
                     cursor = next;
-                    let active =
-                        backup::active_namespace(&view, &self.restore_publications, &domain)?;
+                    let active = self.active_namespace(&view, &domain)?;
                     if namespace == active
                         && let MaintenanceKeyspace::Chunks = kind
                     {
@@ -253,6 +257,7 @@ impl RuntimeStateStore {
                         // has still removed some of them.
                         self.restore_staging_usage.forget();
                         let bytes = remove_bounded(
+                            &self.failures,
                             &self.db,
                             keyspace,
                             &namespace.prefix(&domain),
@@ -272,6 +277,7 @@ impl RuntimeStateStore {
             if reclaimed > 0 {
                 self.db
                     .persist(PersistMode::SyncAll)
+                    .stop_on_failure(&self.failures, LocalDatabaseOperation::Sync)
                     .change_context(RuntimePersistenceError::Synchronize)?;
             }
             // The chunk sets a newer checkpoint replaced were removed by its header switch; they
@@ -309,9 +315,7 @@ impl RuntimeStateStore {
                 }
                 let (namespace, tail) = physical_namespace(address)?;
                 let domain = Self::restore_key_domain(tail)?;
-                if backup::active_namespace(&view, &self.restore_publications, &domain)?
-                    != namespace
-                {
+                if self.active_namespace(&view, &domain)? != namespace {
                     continue;
                 }
                 let Some(item) = view
@@ -322,15 +326,17 @@ impl RuntimeStateStore {
                 };
                 let key = item
                     .key()
+                    .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
                     .change_context(RuntimePersistenceError::ReadValue)?;
                 if !key.starts_with(address) {
                     continue;
                 }
                 let chunks = CheckpointChunkSet::try_from(key.as_ref())?;
-                if chunks.is_selected(&view, &self.latest)? {
+                if chunks.is_selected(&self.failures, &view, &self.latest)? {
                     continue;
                 }
                 let bytes = remove_bounded(
+                    &self.failures,
                     &self.db,
                     &self.checkpoint_chunks,
                     address,
@@ -345,6 +351,7 @@ impl RuntimeStateStore {
             if reclaimed > 0 {
                 self.db
                     .persist(PersistMode::SyncAll)
+                    .stop_on_failure(&self.failures, LocalDatabaseOperation::Sync)
                     .change_context(RuntimePersistenceError::Synchronize)?;
             }
             Ok(reclaimed)
@@ -376,6 +383,7 @@ impl RuntimeStateStore {
             };
             let key = item
                 .key()
+                .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
                 .change_context(RuntimePersistenceError::ReadValue)?;
             if !key.starts_with(&prefix) {
                 break;
@@ -384,12 +392,13 @@ impl RuntimeStateStore {
             cursor = chunks.exclusive_end();
             // A receive, a preparation or an offered copy may hold chunks no header selects;
             // every hold is registered under the installation barrier this sweep holds.
-            if chunks.is_selected(view, &self.latest)?
+            if chunks.is_selected(&self.failures, view, &self.latest)?
                 || self.copy_holds.holds(&chunks.metadata_prefix())
             {
                 continue;
             }
             let bytes = remove_bounded(
+                &self.failures,
                 &self.db,
                 &self.checkpoint_chunks,
                 &chunks.metadata_prefix(),
@@ -426,12 +435,16 @@ impl RuntimeStateStore {
         let chunk_keys = chunks
             .checked_mul(chunk_key_bytes)
             .ok_or(RuntimePersistenceError::RestoreStagingSize)?;
-        // One header, one receipt, and an index whose value is the placement key.
+        // One header, one receipt, and an index whose value is the placement key. The index key
+        // adds a separator, the committed lineage and the local revision to that placement key.
         let metadata_keys = key_bytes
             .checked_mul(4)
             .ok_or(RuntimePersistenceError::RestoreStagingSize)?;
         let metadata_keys = metadata_keys
-            .checked_add(9)
+            .checked_add(
+                u64::try_from(1 + 2 * std::mem::size_of::<u64>())
+                    .verified("fixed index coordinates fit u64"),
+            )
             .ok_or(RuntimePersistenceError::RestoreStagingSize)?;
         let encoded_metadata = u64::try_from(header_bytes)
             .verified("bounded header fits u64")
@@ -469,6 +482,7 @@ impl RuntimeStateStore {
 
 /// The required trailing zero separator gives every physical namespace a bounded exclusive end.
 fn next_namespace(
+    failures: &StoreFailures,
     view: &fjall::Snapshot,
     keyspace: &Keyspace,
     cursor: &[u8],
@@ -487,6 +501,7 @@ fn next_namespace(
     };
     let key = item
         .key()
+        .stop_on_failure(failures, LocalDatabaseOperation::Iterate)
         .change_context(RuntimePersistenceError::ReadValue)?;
     let (namespace, tail) = physical_namespace(&key)?;
     let domain = RuntimeStateStore::restore_key_domain(tail)?;
@@ -536,12 +551,14 @@ pub(in crate::runtime::state_store) mod tests {
                 .assured("the test database opens"),
             Executor::default(),
             limit,
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .assured("the current store opens")
     }
 
     pub(super) fn placement(domain: &str) -> RuntimeStatePlacement {
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: DomainName::parse(domain).assured("the test domain is valid"),
             kind: ModelKind::Ingestor,
             identifier: ModelName::parse("source").assured("the test name is valid"),
@@ -573,6 +590,7 @@ pub(in crate::runtime::state_store) mod tests {
                 &authority(generation),
                 placement,
                 CheckpointMetadata {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     lsm: 3,
                     length: u64::try_from(payload.len()).verified("test payload fits u64"),
                     digest: *blake3::hash(payload).as_bytes(),
@@ -587,6 +605,50 @@ pub(in crate::runtime::state_store) mod tests {
         store
             .restore_staging_observation(&mut || Ok(()))
             .assured("storage is measurable")
+    }
+
+    /// A staging quota refusal is a capacity outcome its caller keeps: no failure of the database
+    /// is reported for it, and the database goes on serving.
+    #[test]
+    fn a_restore_staging_quota_refusal_reports_no_database_failure() {
+        let directory = tempfile::tempdir().assured("the test directory opens");
+        let recorded = crate::local_database::testing::RecordedFailures::new();
+        let store = RuntimeStateStore::from_database(
+            Database::builder(directory.path())
+                .open()
+                .assured("the test database opens"),
+            Executor::default(),
+            1,
+            recorded.handle(nervix_models::LocalDatabase::Node),
+        )
+        .assured("the current store opens");
+        let payload = b"more than the one byte the quota admits";
+        let Err(error) = store.stage_restored_checkpoint(
+            &authority(1),
+            &placement("orders"),
+            CheckpointMetadata {
+                lineage: nervix_models::CheckpointLineage::new(0),
+                lsm: 1,
+                length: u64::try_from(payload.len()).verified("test payload fits u64"),
+                digest: *blake3::hash(payload).as_bytes(),
+            },
+            &payload[..],
+            || Ok(()),
+        ) else {
+            panic!("a checkpoint larger than the staging quota is refused");
+        };
+        assert!(matches!(
+            error.current_context(),
+            RuntimePersistenceError::RestoreStagingQuota { .. }
+        ));
+        assert_eq!(recorded.failures(), []);
+        assert!(
+            store
+                .latest_snapshot(&placement("orders"))
+                .assured("the database still serves reads")
+                .is_none()
+        );
+        assert_eq!(recorded.failures(), []);
     }
 
     #[test]
@@ -613,6 +675,7 @@ pub(in crate::runtime::state_store) mod tests {
             &authority(20),
             &other,
             CheckpointMetadata {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 lsm: 1,
                 length: 1,
                 digest: *blake3::hash(b"x").as_bytes(),
@@ -649,6 +712,7 @@ pub(in crate::runtime::state_store) mod tests {
             &authority(19),
             &checkpoint,
             CheckpointMetadata {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 lsm: 3,
                 length: u64::try_from(payload.len()).verified("test payload fits"),
                 digest: *blake3::hash(&payload).as_bytes(),
@@ -733,9 +797,15 @@ pub(in crate::runtime::state_store) mod tests {
         assert!(retained.reclaimed_bytes > 0);
         assert!(retained.staged_bytes > 0 && retained.staged_bytes < before.staged_bytes);
         assert_eq!(
-            read_checkpoint(&reader, &store.checkpoint_chunks, &key, &header)
-                .assured("the retained snapshot reads its deleted chunks")
-                .payload,
+            read_checkpoint(
+                &store.failures,
+                &reader,
+                &store.checkpoint_chunks,
+                &key,
+                &header
+            )
+            .assured("the retained snapshot reads its deleted chunks")
+            .payload,
             b"abandoned"
         );
         store
@@ -787,6 +857,7 @@ pub(in crate::runtime::state_store) mod tests {
             let mut chunk = chunk_prefix(
                 &key,
                 &CheckpointMetadata {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     lsm: 3,
                     length: 0,
                     digest: [0; 32],
@@ -868,6 +939,7 @@ pub(in crate::runtime::state_store) mod tests {
         let Err(error) = store.admit_restore_checkpoint(
             &key,
             CheckpointMetadata {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 lsm: 1,
                 length: u64::MAX,
                 digest: [3; 32],
@@ -973,6 +1045,7 @@ pub(in crate::runtime::state_store) mod tests {
                 &authority(20),
                 &beside,
                 CheckpointMetadata {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     lsm: 3,
                     length: u64::try_from(payload.len()).verified("test payload fits u64"),
                     digest: *blake3::hash(&payload).as_bytes(),
@@ -1027,6 +1100,7 @@ pub(in crate::runtime::state_store) mod tests {
             &authority(19),
             &invoices,
             CheckpointMetadata {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 lsm: 3,
                 length: u64::try_from(payload.len()).verified("test payload fits u64"),
                 digest: [9; 32],

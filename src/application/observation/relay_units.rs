@@ -37,6 +37,7 @@ impl SessionServiceImpl {
             metrics: Vec::new(),
             checkpoints: Vec::new(),
             recoveries: Vec::new(),
+            guests: Vec::new(),
         };
         for owner in node.placed().execution_nodes() {
             let owned = if &owner == local_node_id {
@@ -48,6 +49,7 @@ impl SessionServiceImpl {
             described.metrics.extend(owned.metrics);
             described.checkpoints.extend(owned.checkpoints);
             described.recoveries.extend(owned.recoveries);
+            described.guests.extend(owned.guests);
         }
         Ok(described)
     }

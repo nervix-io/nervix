@@ -1266,8 +1266,11 @@ async fn evaluate_inferencer_header_row(
         .evaluate_chunk(
             executor,
             where_filter.partition,
-            branch_columns,
-            state_columns,
+            ChunkColumns {
+                branch: branch_columns,
+                state: state_columns,
+                ordering_key: Vec::new(),
+            },
             1,
             where_filter.now,
         )
@@ -1306,8 +1309,11 @@ async fn evaluate_inferencer_state_row(
         .evaluate_chunk(
             executor,
             where_filter.partition,
-            branch_columns,
-            state_columns,
+            ChunkColumns {
+                branch: branch_columns,
+                state: state_columns,
+                ordering_key: Vec::new(),
+            },
             1,
             where_filter.now,
         )

@@ -133,6 +133,15 @@ and the cause from the frame beneath it. The client decides retries, session rec
 uncertainty from those typed contexts, and a caller needs no text to decide either; `{report:#}`
 renders the whole chain for display.
 
+A panic in a task the client runs for the session, such as its exchange reader, an upload's or a
+restore's feeder, or a follower that restores subscriptions, consumers, producers or a clock,
+poisons the session. Every call waiting on the session, the events waits included, and every later
+call on it fails with `ClientError::Fatal`, which names the task, and `Client::poisoned_by` reports
+it. The client never ends the process and installs no panic hook; a panic in a call the application
+itself awaits keeps unwinding into the application, as Rust panics do. A fatal failure is never
+expected, because it is a defect in the client: stop the process once one is reported. The [host
+bindings](./client-host-bindings.md#fatal-client-errors) poison a session the same way.
+
 `ConnectOptions` also owns `retry_backoff` and `retry_max_backoff` (100 ms and 1 s by default),
 `restoration_backoff` and `restoration_max_backoff` (1 s and 30 s), positive subscription
 record/frame retention and aggregate retention multipliers, upload, restore and request frame queue
@@ -279,20 +288,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 A subscription delivers typed rows against the schema its subscribe reply announced. A cell is a
 `wire::CellView` of its field's exact type: a `DATETIME` is a `Timestamp`, and a `DURATION` a
-`DurationValue`, whose `nanoseconds()` is its signed 64-bit count.
-`SubscriptionRowsEvent::display_lines()` renders each row as one JSON object, prefixed with its
-branch key as `key=<object> payload=<object>` on a parametrized relay. A sensitive field
-reads `"<masked>"`, and a duration uses its literal, such as `"1h 30m"`. The other subscription
-events report rows a dropping subscription could not deliver, rows it skipped, and the end of the
-subscription with its reason. `RelayChanged` means the relay was redefined and the announced schema
-no longer describes its rows. `RelayRemoved` means the relay or its domain no longer exists. The end is the
-last event of that subscription, and the client never opens it again on its own, because a new
-session would not change why it ended. `Client::subscription_lifecycle(&name)` reads it as `Ended`
-from the moment the end arrives until you subscribe again under the same name, which opens a new
-generation that announces the relay's current schema, or unsubscribe, which completes without a
-request and releases the name. An end whose session ended before you read it is still reported,
-once, after the events that session left unread are dropped; a subscription whose events overflowed
-reports the overflow as its last event instead. See [Sessions](sessions.md#subscription-lifecycle).
+`DurationValue`, whose `nanoseconds()` is its signed 64-bit count. A `DECIMAL` is a
+`DecimalCellView`: `unscaled()` counts units of the field's last digit, so `19.90` under scale 2 is
+`1990`, and `value(ty)` reads it under the `DecimalType` its field declares, as a `DecimalValue`
+whose text is canonical. `SubscriptionRowsEvent::display_lines()` renders each row as one JSON
+object, prefixed with its branch key as `key=<object> payload=<object>` on a parametrized relay. A
+sensitive field reads `"<masked>"`, a duration uses its literal, such as `"1h 30m"`, and a decimal
+is text with every digit of its scale, such as `"19.90"`. The other subscription events report rows
+a dropping subscription could not deliver, rows it skipped, and the end of the subscription with its
+reason. `RelayChanged` means the relay was redefined and the announced schema no longer describes
+its rows. `RelayRemoved` means the relay or its domain no longer exists. The end is the last event
+of that subscription, and the client never opens it again on its own, because a new session would
+not change why it ended. `Client::subscription_lifecycle(&name)` reads it as `Ended` from the moment
+the end arrives until you subscribe again under the same name, which opens a new generation that
+announces the relay's current schema, or unsubscribe, which completes without a request and releases
+the name. An end whose session ended before you read it is still reported, once, after the events
+that session left unread are dropped; a subscription whose events overflowed reports the overflow as
+its last event instead. See [Sessions](sessions.md#subscription-lifecycle).
 
 A subscription the server acknowledged, and did not end, outlives its session. When the session
 ends, `next_subscription()` reports `Interrupted`, the gap before the subscription opens again, and
@@ -626,7 +638,9 @@ batch as the canonical stream the server accepts after checking it against the p
 row limit; `ProducerBatch::from_arrow_ipc` takes a stream the application already wrote.
 `Producer::arrow_schema` names the Arrow type of each field; a `DURATION` is `Duration(Nanosecond)`,
 built as a `DurationNanosecondArray` of signed counts, and a delivery's `record_batch` holds the
-same.
+same. A `DECIMAL<p, s>` is `Decimal128(p, s)` up to 38 digits and `Decimal256(p, s)` above, built as a
+`Decimal128Array` or `Decimal256Array` of unscaled integers that carries those digits; a batch whose
+column has other digits, or a value with more digits than `p`, is refused.
 
 `send` waits for credit, submits the batch, and returns its terminal outcome. `submit` returns once
 the producer holds the batch, and `rejoin` waits for that submission's outcome. A submission keeps
@@ -886,9 +900,12 @@ Execute `SHOW RELAY events MATERIALIZED STATE record WHERE state.id = 71 LIMIT 1
 Read `outcome.state`, match `StateInspectionResult::Table`, `StateInspectionResult::Page`, or
 `StateInspectionResult::Rejected`. For the six flat state-table statements (materialized relays,
 deduplicators, reorderers, correlators, window processors and inferencers), `StateTablePage`
-exposes the `table` name, scoped `columns` (`Partition`, `Branch`, `State`), unparametrized
-`frames` matching `table.row_schema()`, returned `rows`, and optional `continuation`. Typed cells
-preserve sensitivity, integer widths, float bits, datetime and duration nanoseconds and bytes.
+exposes the `table` name, scoped `columns` (`Partition`, `Branch`, `State`, and on a reorderer's
+`pending` table `OrderingKey`, the fields of the key each held row is ordered by), unparametrized
+`frames` matching `table.row_schema()`, returned `rows`, and optional `continuation`. Read a column
+by its scope: an `OrderingKey` column may share its name with a `State` column. Typed cells
+preserve sensitivity, integer widths, float bits, datetime and duration nanoseconds, every
+digit of a decimal, and bytes.
 `state.to_json()` and `state.display_text()` render the same value. Unfiltered totals and resident
 memory remain in `DESCRIBE`. See [Runtime Nodes](processors.md#inspect-remembered-keys) and
 [State Inspection](state-inspection.md).

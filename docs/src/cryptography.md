@@ -52,7 +52,9 @@ algorithm identities: exact names, IANA identifiers, alias membership and bounde
 selections. Models, settings and the browser console share those typed identities without a
 native TLS or runtime dependency. `nervix-tls`, in `crates/tls`, is the engine that publishes a
 node's committed outward algorithm pair and caches the connection configurations new connections
-capture; it takes every provider from `nervix-crypto`.
+capture; it takes every provider from `nervix-crypto`. It also reads the PEM text of TLS files with
+the maintained parser and says what is wrong with one by the [kind of its
+damage](./errors-and-diagnostics.md#tls-files), never by what it holds.
 
 No other Nervix crate implements cryptography or builds or installs a provider. [The
 check](#the-check-and-the-count) refuses an authored use of another implementation anywhere in
@@ -563,6 +565,7 @@ preserves their digest bytes, ordering, prefixes and stored representations.
 | `crates/client-core/src/restore.rs` and `crates/web-console/src/backup_dialog/restore_stream.rs`: `measure_archive` | Bind a restore attempt to the operator-selected file's bytes. The digest does not authenticate the file or authorize a restore. |
 | `src/resource.rs`: archive staging, bundle construction, extraction and manifest checksums | Identify immutable content and detect mismatched copies. The authenticated user and committed catalog own the upload; the interconnect authenticates replicas. Archives and manifests are not signed. |
 | `src/runtime/snapshot_staging.rs` and `snapshot_staging/encoding.rs` | Identify and measure an immutable staged artifact for its selected checkpoint or archive section. Staging ownership and the selected descriptor determine where it belongs. |
+| `src/runtime/reorderer_state/fixture.rs`: `ReordererCopy::into_bytes` | Check in tests that a staged copy of held rows reads back as the bytes its artifact recorded. The fixture owns both sides. |
 | `src/runtime/state_checkpoint_transfer.rs` | Compare fetched bytes with the exact descriptor selected over the authenticated interconnect. Peer and placement admission are independent. |
 | `src/runtime/state_store.rs` and `src/runtime/state_store/{generation,checkpoint_reader,checkpoint_stream,copies,backup}.rs` | Check segmented checkpoint consistency against node-owned metadata during reading, publication, receipt and restore, and name each chunk set by its digest so two copies of one revision never share chunks. The database and installation authority select the generation, and the authenticated interconnect delivers a received copy's description; the digest does not authenticate an adversarially rewritten store. |
 | `crates/models/src/schema_fingerprint.rs` and `src/registry/graph.rs` | Identify schema-dependent state and domain-start generations. Configuration admission and schema validation happen independently. |

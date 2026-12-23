@@ -22,6 +22,7 @@ module RubySuite
           NX::InspectionColumnScope::PARTITION => 1,
           NX::InspectionColumnScope::BRANCH => 2,
           NX::InspectionColumnScope::STATE => 3,
+          NX::InspectionColumnScope::ORDERING_KEY => 4,
         },
         NX::InspectionStage => {
           NX::InspectionStage::LIVE => 1,
@@ -80,6 +81,7 @@ module RubySuite
           NX::FailureKind::CLOSED => 11,
           NX::FailureKind::INTERRUPTED => 12,
           NX::FailureKind::REOPEN_REQUIRED => 13,
+          NX::FailureKind::FATAL => 14,
         },
         NX::Disposition => {
           NX::Disposition::COMPLETED => 1,
@@ -151,6 +153,7 @@ module RubySuite
           NX::FieldType::FIXED_LIST => 15,
           NX::FieldType::LIST => 16,
           NX::FieldType::DURATION => 17,
+          NX::FieldType::DECIMAL => 18,
         },
         NX::Part => {
           NX::Part::ROWS => 1,
@@ -303,6 +306,7 @@ module RubySuite
         NX::ClosedError,
         NX::ConsumerInterruptedError,
         NX::ReopenRequiredError,
+        NX::FatalError,
       ]
       classes.each { |klass| assert_operator klass, :<, NX::ClientError }
     end

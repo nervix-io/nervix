@@ -33,10 +33,12 @@ fn bolero_stored_wasm_checkpoints_preserve_bytes_and_typed_placement() {
             let revision = arbitrary.entropy().any_u64();
             for checkpoint in [
                 StoredCheckpoint::Inline(PersistedRuntimeStateEntry {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     lsm: revision,
                     payload: payload.clone(),
                 }),
                 StoredCheckpoint::Segmented(CheckpointMetadata {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     lsm: revision,
                     length: arbitrary.entropy().any_u64(),
                     digest: std::array::from_fn(|_| arbitrary.entropy().byte()),
@@ -66,6 +68,7 @@ fn bolero_stored_wasm_checkpoints_preserve_bytes_and_typed_placement() {
                     None
                 };
                 let placement = RuntimeStatePlacement {
+                    checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
                     domain: arbitrary.name(),
                     state: RuntimeState::WasmProcessor { schema, generation },
                     kind: ModelKind::WasmProcessor,
@@ -104,6 +107,7 @@ fn bolero_stored_wasm_checkpoints_preserve_bytes_and_typed_placement() {
                         let mut chunk_key = generation::chunk_prefix(
                             &key,
                             &generation::CheckpointMetadata {
+                                lineage: nervix_models::CheckpointLineage::new(0),
                                 lsm: revision,
                                 length: 0,
                                 digest,

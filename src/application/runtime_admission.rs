@@ -4,8 +4,13 @@
 //!
 //! - **Owns.** The process-local linearizable catch-up proof and ordering of coherent runtime-state
 //!   installation and activation after that proof and this run's committed capacity claim: the
-//!   one installation turn, and the task each installation or activation runs to its end in.
-//! - **Depends on.** Consensus observation, execution primitive synchronization and shutdown.
+//!   one installation turn, the task each installation or activation runs to its end in, the order
+//!   of planning a revision and switching the hostnames an earlier plan held, and the staged build
+//!   and publication of the registry view of each admitted revision, with the wait of every reader
+//!   that needs one.
+//! - **Depends on.** Consensus observation, the registry view, execution primitive
+//!   synchronization and shutdown, and the test harness's hold of a view build, which a node built
+//!   without the harness never takes.
 //! - **Must not know.** Runtime graph internals, connector implementations, or scheduling policy.
 
 #![cfg_attr(
@@ -22,22 +27,26 @@ use error_stack::ResultExt as _;
 use meticulous::ResultExt as _;
 use nervix_consensus::{ConsensusRuntimeState, Observer, RuntimeAdmissionReadError};
 use nervix_interconnect::Transport;
-use nervix_models::{ClusterNodeName, DomainName};
+use nervix_models::{ClusterNodeName, ClusterParameterRecord, DomainName};
 use nervix_primitives::sync::{
-    CancellationToken, Mutex, OwnedMutexGuard, StdArc, blocking::OnceLock, watch,
+    Arc, CancellationToken, Mutex, OwnedMutexGuard, StdArc, blocking::OnceLock, watch,
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
     cluster::ClusterHandle,
-    registry::InstalledSchedule,
-    runtime::{Runtime, RuntimeError},
+    registry::{
+        CommittedRevision, InstalledSchedule, Registry, RegistryError, RegistryRevision,
+        RegistryView, ViewPublication,
+    },
+    runtime::{CommittedRuntimeFacts, HostnameSwitch, Runtime, RuntimeError},
 };
 
 /// What this node's runtime applied of the committed schedule.
 #[derive(Debug, Default)]
 struct AppliedSchedule {
-    /// The last revision this node applied to every domain; none before its first.
+    /// The last revision this node applied whole to every domain; none before its first. A revision
+    /// that left hostnames with their previous owners is not applied whole until it switched them.
     revision: Option<u64>,
     /// The committed schedule each domain's execution runs, which that domain's next change is
     /// planned against.
@@ -64,12 +73,22 @@ pub(in crate::application) struct RuntimeAdmission {
     /// one applied, against the schedule each domain's execution runs, including after a local WASM
     /// reset application.
     applied_schedule: Mutex<AppliedSchedule>,
+    /// The registry that holds the view of the newest admitted revision this node installed.
+    registry: Arc<Registry>,
+    /// The revision of the registry view this node published last, none before its first. A
+    /// reader that subscribed before it read the registry learns of every publication.
+    registry_published: watch::Sender<Option<RegistryRevision>>,
+    /// The test harness's seams, which can hold a view build between two domains; a node built
+    /// without the harness holds a marker that never does.
+    fault_injection: crate::ConfiguredFaultInjection,
 }
 
 impl RuntimeAdmission {
     pub(in crate::application) fn new(
         identity: nervix_models::ClusterNodeIdentity,
         retry_interval: Duration,
+        registry: Arc<Registry>,
+        fault_injection: crate::ConfiguredFaultInjection,
     ) -> Self {
         Self {
             retry_interval,
@@ -80,7 +99,112 @@ impl RuntimeAdmission {
             installation: StdArc::new(Mutex::new(())),
             finished: OnceLock::new(),
             applied_schedule: Mutex::new(AppliedSchedule::default()),
+            registry,
+            registry_published: watch::channel(None).0,
+            fault_injection,
         }
+    }
+
+    /// The registry view of the newest admitted revision this node installed, or none before its
+    /// first: a node that has not caught up with a majority since it started has no view.
+    pub(in crate::application) fn registry_view(&self) -> Option<StdArc<RegistryView>> {
+        self.registry.view()
+    }
+
+    /// Subscribes to the registry views this node publishes. Subscribe before reading
+    /// [`Self::registry_view`], so a publication between the read and the wait wakes it.
+    pub(in crate::application) fn subscribe_registry_views(
+        &self,
+    ) -> watch::Receiver<Option<RegistryRevision>> {
+        self.registry_published.subscribe()
+    }
+
+    /// The registry view of the newest admitted revision this node installed, once it installed
+    /// one. The installation that publishes it follows this node's catch-up with a majority.
+    pub(in crate::application) async fn admitted_registry_view(&self) -> StdArc<RegistryView> {
+        let mut published = self.registry_published.subscribe();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if let Some(view) = self.registry.view() {
+                return view;
+            }
+            published.changed().await.assured(
+                "the admission owns the publication sender and outlives every reader it serves",
+            );
+        }
+    }
+
+    /// Builds the registry view of the admitted `state` with its committed `parameters`, one domain
+    /// per cooperative unit, and publishes it unless a view of the same or a newer revision is
+    /// published already. A domain the published view holds with the same Models keeps its built
+    /// graph.
+    pub(in crate::application) async fn install_registry_view(
+        &self,
+        state: &ConsensusRuntimeState,
+        parameters: &ClusterParameterRecord,
+    ) -> error_stack::Result<ViewPublication, RegistryError> {
+        let revision = RegistryRevision::new(state.revision, parameters.revision);
+        if let Some(published) = self.registry.view()
+            && !revision.supersedes(published.revision())
+        {
+            return Ok(ViewPublication::Superseded {
+                published: published.revision(),
+            });
+        }
+        let mut stage = self
+            .registry
+            .stage(revision, &parameters.values, &state.schedule);
+        while stage.build_next()? {
+            nervix_primitives::task::consume_budget().await;
+            // A recovery scenario can end the node here, with one domain of the revision built and
+            // the view not yet published.
+            self.fault_injection
+                .pause_registry_view_build_if_armed(self.identity.node_id())
+                .await;
+        }
+        let staged = stage.finish();
+        let reused = staged.reused;
+        let rebuilt = staged.rebuilt.len();
+        let domains = staged.view.domain_count();
+        let view_revision = staged.view.revision();
+        let mut described = Vec::with_capacity(rebuilt);
+        for domain in staged.rebuilt {
+            if let Some(description) = staged.view.describe_domain(&domain) {
+                described.push((domain, description));
+            }
+        }
+        let publication = self.registry.publish(staged.view);
+        match publication {
+            ViewPublication::Published => {
+                self.registry_published.send_replace(Some(view_revision));
+                for (domain, description) in described {
+                    info!(
+                        domain = domain.as_str(),
+                        revision = view_revision.runtime(),
+                        node_count = description.node_count,
+                        edge_count = description.edge_count,
+                        "built the graph of a domain's committed Models\n{}",
+                        description.graph
+                    );
+                }
+                info!(
+                    revision = view_revision.runtime(),
+                    parameters_revision = view_revision.parameters().get(),
+                    domains,
+                    rebuilt,
+                    reused,
+                    "published the registry view of an admitted revision"
+                );
+            }
+            ViewPublication::Superseded { published } => {
+                debug!(
+                    revision = view_revision.runtime(),
+                    published = published.runtime(),
+                    "a newer registry view was published while this one was built"
+                );
+            }
+        }
+        Ok(publication)
     }
 
     pub(in crate::application) fn retry_interval(&self) -> Duration {
@@ -100,6 +224,9 @@ impl RuntimeAdmission {
         self.admitted.subscribe()
     }
 
+    /// Applies what this node has left to apply of `state`. A revision that hands hostnames to other
+    /// domains leaves them with their previous owners first, and is applied again once
+    /// [`Self::switch_held_hostnames`] switched them.
     pub(in crate::application) async fn apply_planned_cluster_state(
         &self,
         runtime: &Runtime,
@@ -113,17 +240,24 @@ impl RuntimeAdmission {
         {
             return Ok(());
         }
+        let committed = CommittedRevision {
+            schedule: &state.schedule,
+            domains: &state.domains,
+        };
         let planned = applied
             .installed
-            .plan(&state.schedule)
+            .plan(local_node_id, committed, &runtime.served_hostnames())
             .change_context(RuntimeError::PlanScheduleRevision)?;
         let application = runtime
             .apply_planned_cluster_state(
                 local_node_id,
                 state.revision,
-                &state.domains,
-                &state.domain_clock_authorities,
-                &state.mqtt_session_retirements,
+                CommittedRuntimeFacts {
+                    domains: &state.domains,
+                    domain_clock_authorities: &state.domain_clock_authorities,
+                    mqtt_session_retirements: &state.mqtt_session_retirements,
+                    checkpoint_lineages: &state.checkpoint_lineages,
+                },
                 &planned,
             )
             .await;
@@ -163,8 +297,23 @@ impl RuntimeAdmission {
             );
         }
         application?;
-        applied.revision = Some(state.revision);
+        if planned.transfers.hostnames.is_empty() {
+            applied.revision = Some(state.revision);
+        }
         Ok(())
+    }
+
+    /// Switches the hostnames that the application of `revision` held and whose next owners this
+    /// node runs, and answers what the node has left to do for the revision. No revision is planned
+    /// meanwhile: a plan made from what the node served before the switch would give the hostnames
+    /// back.
+    pub(in crate::application) async fn switch_held_hostnames(
+        &self,
+        runtime: &Runtime,
+        revision: u64,
+    ) -> error_stack::Result<HostnameSwitch, RuntimeError> {
+        let _planning = self.applied_schedule.lock().await;
+        runtime.switch_held_hostnames(revision).await
     }
 
     /// Waits for this node's installation turn, which serializes each local runtime installation
@@ -302,8 +451,9 @@ impl InstallationTurn {
     /// The section is the installation or activation this turn began. A caller that goes away only
     /// stops waiting: the section still ends, and both the next turn and
     /// [`RuntimeAdmission::finish_installations`] wait for it. `None` means the section's task
-    /// ended without an outcome, which only the async runtime's own shutdown does. A section that
-    /// panics panics the caller that waits for it, as a section run inline would.
+    /// ended without an outcome, which only the async runtime's own shutdown does. A section's panic
+    /// re-raises in the caller that waits for it, as a section run inline would, where no panic
+    /// endpoint ended the process first.
     pub(in crate::application) async fn run<Section>(
         self,
         section: Section,
@@ -318,13 +468,8 @@ impl InstallationTurn {
             drop(turn);
             outcome
         });
-        match task.await {
-            Ok(outcome) => Some(outcome),
-            Err(ended) => match ended.try_into_panic() {
-                Ok(panic) => std::panic::resume_unwind(panic),
-                Err(_cancelled) => None,
-            },
-        }
+        // A cancelled section has no outcome; a panic in it re-raises in this join.
+        task.await.ok()
     }
 }
 
@@ -336,6 +481,7 @@ mod shuttle_tests;
 mod tests {
     use std::collections::BTreeMap;
 
+    use meticulous::OptionExt as _;
     use nervix_models::{
         ClusterSchedule, CreateRelay, Model, NodeSchedule, RelayParametrization, ScheduledDomain,
         SchemaFingerprint,
@@ -343,6 +489,309 @@ mod tests {
     use nonzero_ext::nonzero;
 
     use super::*;
+    use crate::runtime::hostname_fixtures::{
+        Node, Reader, SHOP, claimed, claimed_answers, given, given_answers, graph, hostnames,
+        running_domains,
+    };
+
+    /// The admitted state of `revision`: one domain whose one relay is named after the revision,
+    /// so a view's Models say which revision built them.
+    pub(super) fn admitted_state(revision: u64) -> nervix_consensus::ConsensusRuntimeState {
+        admitted_state_of(revision, &["orders"])
+    }
+
+    /// The admitted state of `revision` in which each of `domains` holds the Models of
+    /// [`admitted_state`]'s domain.
+    fn admitted_state_of(
+        revision: u64,
+        domains: &[&str],
+    ) -> nervix_consensus::ConsensusRuntimeState {
+        let mut scheduled = Vec::with_capacity(domains.len());
+        for domain in domains {
+            let domain = nervix_models::DomainName::parse(domain)
+                .assured("the model domain names are valid literals");
+            scheduled.push(nervix_models::ScheduledDomain::new(
+                domain,
+                revision_nodes(revision),
+                Vec::new(),
+            ));
+        }
+        nervix_consensus::ConsensusRuntimeState {
+            parameters: None,
+            revision,
+            schedule: nervix_models::ClusterSchedule::from_iter(scheduled),
+            checkpoint_lineages: BTreeMap::new(),
+            domains: std::collections::BTreeMap::new(),
+            domain_clock_authorities: std::collections::BTreeMap::new(),
+            mqtt_session_retirements: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// The scheduled Models of one domain at `revision`: a schema and one relay named after the
+    /// revision.
+    fn revision_nodes(revision: u64) -> impl Iterator<Item = nervix_models::NodeSchedule> {
+        let schema = nervix_models::Model::Schema(nervix_models::CreateSchema {
+            labels: Default::default(),
+            name: nervix_models::SchemaName::parse("event")
+                .assured("the model schema name is a valid literal"),
+            fields: vec![nervix_models::SchemaField {
+                name: nervix_models::FieldName::parse("value")
+                    .assured("the model field name is a valid literal"),
+                ty: nervix_models::ParseAsType::U32,
+                optional: false,
+                sensitive: false,
+            }],
+        });
+        let relay = nervix_models::Model::Relay(nervix_models::CreateRelay {
+            labels: Default::default(),
+            name: nervix_models::RelayName::parse(&format!("revision_{revision}"))
+                .assured("the model relay name is a valid literal"),
+            schema: nervix_models::SchemaName::parse("event")
+                .assured("the model schema name is a valid literal"),
+            buffer: nonzero_ext::nonzero!(2usize),
+            parametrization: nervix_models::RelayParametrization::unparametrized(),
+            materialized_state: None,
+        });
+        [schema, relay].into_iter().map(|model| {
+            nervix_models::NodeSchedule::new(
+                model,
+                nervix_models::SchemaFingerprint::from_digest([1; 32]),
+            )
+        })
+    }
+
+    /// The revision a view's Models name, which must be the revision the view says it describes.
+    pub(super) fn revision_its_models_name(view: &crate::registry::RegistryView) -> u64 {
+        let domain = nervix_models::DomainName::parse("orders")
+            .assured("the model domain name is a valid literal");
+        let models = view.domain_models(&domain);
+        let mut named = None;
+        for model in models.models() {
+            if let nervix_models::Model::Relay(relay) = model {
+                let Some(revision) = relay.name.as_str().strip_prefix("revision_") else {
+                    continue;
+                };
+                named = Some(
+                    revision
+                        .parse::<u64>()
+                        .assured("every model relay name ends in its revision"),
+                );
+            }
+        }
+        named.assured("every view of the model holds the relay of its revision")
+    }
+
+    /// An admission for the node the tests install views on.
+    fn admission() -> RuntimeAdmission {
+        RuntimeAdmission::new(
+            nervix_models::ClusterNodeIdentity::new(
+                ClusterNodeName::parse("node-1").assured("the fixture node name is valid"),
+                nervix_models::ClusterNodeIncarnation::new(1),
+            ),
+            Duration::from_millis(500),
+            Arc::new(Registry::new()),
+            crate::ConfiguredFaultInjection::default(),
+        )
+    }
+
+    /// The committed parameters every installation of these tests carries.
+    fn parameters() -> ClusterParameterRecord {
+        ClusterParameterRecord {
+            revision: std::num::NonZeroU64::MIN,
+            values: nervix_models::ClusterParameterValues::default(),
+        }
+    }
+
+    /// An installation of an older or of the same revision leaves the newer view published, and
+    /// says which view stays.
+    #[nervix_primitives::test]
+    async fn an_installation_of_an_older_or_the_same_revision_keeps_the_newer_view() {
+        let admission = admission();
+        let published = admission
+            .install_registry_view(&admitted_state(2), &parameters())
+            .await
+            .assured("the fixture state builds");
+        assert_eq!(published, ViewPublication::Published);
+        for revision in [1, 2] {
+            let outcome = admission
+                .install_registry_view(&admitted_state(revision), &parameters())
+                .await
+                .assured("the fixture state builds");
+            let ViewPublication::Superseded { published } = outcome else {
+                panic!("revision {revision} replaced the view of revision 2: {outcome:?}");
+            };
+            assert_eq!(published.runtime(), 2);
+        }
+        let view = admission
+            .registry_view()
+            .assured("the first installation published a view");
+        assert_eq!(view.revision().runtime(), 2);
+        assert_eq!(revision_its_models_name(&view), 2);
+    }
+
+    /// A reader that waits for the node's first view reads the view published next.
+    #[nervix_primitives::test]
+    async fn a_reader_waiting_for_the_first_view_reads_the_one_published_next() {
+        use std::future::Future as _;
+
+        let admission = admission();
+        let mut reader = std::pin::pin!(admission.admitted_registry_view());
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        // Its first poll subscribes to the publications and finds no view, so it waits for one.
+        assert!(
+            reader.as_mut().poll(&mut context).is_pending(),
+            "a reader read a view before any was published"
+        );
+        admission
+            .install_registry_view(&admitted_state(3), &parameters())
+            .await
+            .assured("the fixture state builds");
+        let view = reader.await;
+        assert_eq!(revision_its_models_name(&view), 3);
+    }
+
+    /// A subscriber learns of every view this node publishes, with its revision, and of nothing
+    /// from an installation that a newer view superseded.
+    #[nervix_primitives::test]
+    async fn a_subscriber_learns_of_each_published_view_and_of_no_superseded_one() {
+        let admission = admission();
+        let mut views = admission.subscribe_registry_views();
+        assert_eq!(*views.borrow_and_update(), None);
+        admission
+            .install_registry_view(&admitted_state(2), &parameters())
+            .await
+            .assured("the fixture state builds");
+        assert!(
+            views
+                .has_changed()
+                .assured("the admission keeps its sender")
+        );
+        let published = (*views.borrow_and_update()).assured("the installation published a view");
+        assert_eq!(published.runtime(), 2);
+        admission
+            .install_registry_view(&admitted_state(1), &parameters())
+            .await
+            .assured("the fixture state builds");
+        assert!(
+            !views
+                .has_changed()
+                .assured("the admission keeps its sender"),
+            "an installation that a newer view superseded announced a publication"
+        );
+    }
+
+    /// A build held after one of its revision's two domains publishes no view until it goes on,
+    /// so a node that ends there leaves no view of half a revision, and once it goes on it
+    /// publishes both domains together.
+    #[cfg(feature = "testing")]
+    #[nervix_primitives::test]
+    async fn a_build_held_between_two_domains_publishes_no_view_until_it_goes_on() {
+        let node = ClusterNodeName::parse("node-1").assured("the fixture node name is valid");
+        let faults = crate::ConfiguredFaultInjection::default();
+        let admission = RuntimeAdmission::new(
+            nervix_models::ClusterNodeIdentity::new(
+                node.clone(),
+                nervix_models::ClusterNodeIncarnation::new(1),
+            ),
+            Duration::from_millis(500),
+            Arc::new(Registry::new()),
+            faults.clone(),
+        );
+        faults.pause_registry_view_build_on(node.clone());
+        let state = admitted_state_of(3, &["billing", "orders"]);
+        let parameters = parameters();
+        let mut installation = std::pin::pin!(admission.install_registry_view(&state, &parameters));
+        nervix_primitives::select! {
+            outcome = &mut installation => {
+                panic!("the held build ended before the test let it go on: {outcome:?}");
+            }
+            () = faults.wait_for_registry_view_build_pause(&node) => {}
+        }
+        assert!(
+            admission.registry_view().is_none(),
+            "a build held between two domains published a view"
+        );
+        faults.release_registry_view_build_pause(&node);
+        let outcome = installation.await.assured("the fixture state builds");
+        assert_eq!(outcome, ViewPublication::Published);
+        let view = admission
+            .registry_view()
+            .assured("the build published its view once it went on");
+        assert_eq!(view.revision().runtime(), 3);
+        assert_eq!(view.domain_count(), 2);
+        assert_eq!(revision_its_models_name(&view), 3);
+    }
+
+    /// The committed state of `revision`, which runs every domain of `graphs`.
+    fn running_state(revision: u64, graphs: &[ScheduledDomain]) -> ConsensusRuntimeState {
+        ConsensusRuntimeState {
+            parameters: None,
+            revision,
+            schedule: ClusterSchedule::from_iter(graphs.iter().cloned()),
+            checkpoint_lineages: BTreeMap::new(),
+            domains: running_domains(graphs),
+            domain_clock_authorities: BTreeMap::new(),
+            mqtt_session_retirements: BTreeMap::new(),
+        }
+    }
+
+    /// A revision that gives a hostname to another domain is complete only once the hostname passed
+    /// on. Every application until then leaves the hostname with its previous owner and something
+    /// to apply after the switch.
+    #[nervix_primitives::test]
+    async fn a_revision_that_passes_a_hostname_on_is_applied_again_after_the_switch() {
+        let admission = admission();
+        let node = Node::start().await;
+        let apply = async |state: &ConsensusRuntimeState| {
+            admission
+                .apply_planned_cluster_state(&node.runtime, &node.name, state)
+                .await
+                .assured("nothing in the revision can fail on this node");
+            node.runtime.held_hostnames()
+        };
+        let switch = async |revision| {
+            admission
+                .switch_held_hostnames(&node.runtime, revision)
+                .await
+                .assured("the endpoint ingestors of the next owner start")
+        };
+        let applied_revision = async || admission.applied_schedule.lock().await.revision;
+
+        let before = running_state(1, &[graph("orders", &given(SHOP)), graph("billing", &[])]);
+        assert_eq!(apply(&before).await, hostnames(&[]));
+        assert_eq!(applied_revision().await, Some(1));
+        node.runtime
+            .start_running_domain_ingestors()
+            .await
+            .assured("the endpoint ingestors of the first revision start");
+
+        let after = running_state(
+            2,
+            &[
+                graph("orders", &[]),
+                graph("billing", &claimed(SHOP, Reader::Here)),
+            ],
+        );
+        for _ in 0..2 {
+            assert_eq!(apply(&after).await, hostnames(&[SHOP]));
+            assert_eq!(applied_revision().await, Some(1));
+        }
+        assert_eq!(node.answers(SHOP), given_answers("orders"));
+
+        assert_eq!(
+            switch(2).await,
+            HostnameSwitch::Switched(hostnames(&[SHOP]))
+        );
+        assert_eq!(node.answers(SHOP), claimed_answers("billing"));
+        assert_eq!(applied_revision().await, Some(1));
+
+        assert_eq!(apply(&after).await, hostnames(&[]));
+        assert_eq!(applied_revision().await, Some(2));
+        assert_eq!(switch(2).await, HostnameSwitch::Settled);
+        assert_eq!(apply(&after).await, hostnames(&[]));
+        assert_eq!(node.answers(SHOP), claimed_answers("billing"));
+        node.runtime.shutdown().await;
+    }
 
     #[nervix_primitives::test]
     async fn stale_state_keeps_the_last_applied_schedule_as_the_next_predecessor() {
@@ -354,6 +803,8 @@ mod tests {
             nervix_models::NodeOperationalCapabilities::default()
                 .control_plane
                 .runtime_state_retry_interval(),
+            Arc::new(Registry::new()),
+            crate::ConfiguredFaultInjection::default(),
         );
         let runtime = Runtime::new();
         let local = ClusterNodeName::parse("node-1").assured("the fixture node name is valid");
@@ -361,6 +812,7 @@ mod tests {
             parameters: None,
             revision: 2,
             schedule: ClusterSchedule::default(),
+            checkpoint_lineages: BTreeMap::new(),
             domains: BTreeMap::new(),
             domain_clock_authorities: BTreeMap::new(),
             mqtt_session_retirements: BTreeMap::new(),
@@ -373,6 +825,7 @@ mod tests {
         let stale = ConsensusRuntimeState {
             parameters: None,
             revision: 1,
+            checkpoint_lineages: BTreeMap::new(),
             schedule: ClusterSchedule::from_iter([ScheduledDomain::new(
                 nervix_models::DomainName::parse("testing")
                     .assured("the fixture domain name is valid"),
@@ -403,9 +856,10 @@ mod tests {
         assert_eq!(applied.revision, Some(2));
     }
 
-    /// A section runs in a task of its own, where a panic would end only that task. The caller
-    /// that waits for it panics with the section's own payload, as it did when the section ran
-    /// inline, and the section gives the turn back as it unwinds, so the next one can begin.
+    /// A section runs in a task of its own, where the runtime would contain a panic. Where no panic
+    /// endpoint ends the process first, the caller that waits for it panics with the section's own
+    /// payload, as it did when the section ran inline, and the section gives the turn back as it
+    /// unwinds, so the next one can begin. The catch below is the test's own.
     #[nervix_primitives::test]
     async fn a_section_that_panics_panics_its_caller_and_gives_the_turn_back() {
         let admission = RuntimeAdmission::new(
@@ -414,6 +868,8 @@ mod tests {
                 nervix_models::ClusterNodeIncarnation::new(1),
             ),
             Duration::from_millis(500),
+            Arc::new(Registry::new()),
+            crate::ConfiguredFaultInjection::default(),
         );
         let shutdown = CancellationToken::new();
         let Some(turn) = admission.begin_installation(&shutdown).await else {
@@ -423,13 +879,11 @@ mod tests {
         let caller = nervix_primitives::task::spawn(turn.run(async {
             std::panic::panic_any("the section's own panic");
         }));
-        let Err(ended) = caller.await else {
+        let rejoined =
+            futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(caller)).await;
+        let Err(payload) = rejoined else {
             panic!("the caller returned although the section it waited for panicked");
         };
-        let payload = ended.try_into_panic().assured(
-            "nothing aborts the caller's task and the runtime outlives it, so it ended by \
-             panicking",
-        );
         assert_eq!(
             payload.downcast_ref::<&str>(),
             Some(&"the section's own panic"),

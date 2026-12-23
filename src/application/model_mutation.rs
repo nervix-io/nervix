@@ -26,14 +26,14 @@ use nervix_consensus::{
 };
 use nervix_interconnect::EntityGatePurpose;
 use nervix_models::{
-    CanonicalPlexusError, ChangeDependencies, DomainName, DomainStatus, DropReport,
+    CanonicalPlexusError, ChangeDependencies, DomainName, DomainSchedule, DomainStatus, DropReport,
     ExecutionStepImpactReport, ImpactDiagnosticKind, ModelKind, ModelName, NodeRef,
     OperationImpactReason, OperationImpactReport, PauseRequirement, QuiesceLevel,
     RequestedResourceVersion, ResourceBindingImpact, ScheduledDomain, Statement,
     TransactionOperation, TransactionOperationNumber, TransactionStatus,
 };
 use nervix_plexus::client_statement::ClientStatement;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use super::{
     cluster_description::describe_cluster,
@@ -50,13 +50,15 @@ use super::{
     schedule_planning::DomainSchedulePlanningSnapshot,
     scheduling::ScheduleTransition,
     session_service::{SessionServiceImpl, create_registry_error_response, find_identifier_span},
-    statement_routing::{requires_existing_domain, requires_leader, requires_request_domain},
+    statement_routing::{
+        requires_existing_domain, requires_leader, requires_request_domain, waits_for_admitted_view,
+    },
     transaction::{
         InspectingSession, TransactionCommitError, TransactionModelStepContext,
         transaction_planning_error_message,
     },
 };
-use crate::registry::{EntityGatePlan, RegistryError, RegistryMutation, ScheduleDelta};
+use crate::registry::{EntityGatePlan, RegistryMutation, ScheduleDelta};
 
 struct TransactionModelDecision {
     planned: crate::registry::PlannedMutations,
@@ -626,6 +628,7 @@ impl SessionServiceImpl {
         &self,
         statements: Vec<Statement>,
         domain: &DomainName,
+        committed_schedule: Option<&DomainSchedule>,
         no_op_operations: Option<&BTreeSet<TransactionOperationNumber>>,
         operation_impacts: Option<&[OperationImpactReport]>,
         first_operation_index: usize,
@@ -693,17 +696,13 @@ impl SessionServiceImpl {
                         Some(no_op_operations) => no_op_operations.contains(&operation),
                         None => false,
                     };
-                    let existing_noop = if no_op_operations.is_none() {
-                        match self.inner.registry.contains(domain, model_kind, &model_id) {
-                            Ok(exists) => exists && if_not_exists,
-                            Err(error) => {
-                                results[index] = Some(command_error(format!("{error:#}")));
-                                continue;
-                            }
-                        }
-                    } else {
-                        false
+                    let committed = match committed_schedule {
+                        Some(schedule) => schedule
+                            .nodes
+                            .contains_key(&NodeRef::new(model_kind, model_id.clone())),
+                        None => false,
                     };
+                    let existing_noop = if_not_exists && committed;
                     if planned_noop || existing_noop {
                         results[index] = Some(command_ok_already_existed(format!(
                             "model '{}' already exists in domain '{}'",
@@ -957,6 +956,16 @@ impl SessionServiceImpl {
                 },
                 None => None,
             };
+            // Without a plan that names its no-op creates, `CREATE ... IF NOT EXISTS` asks the
+            // committed schedule whether the name is taken, as the plan's own base is captured.
+            let committed = match no_op_operations {
+                Some(_) => None,
+                None => Some(Box::pin(self.inner.consensus.domain_planning_inputs(&domain)).await),
+            };
+            let committed_schedule = match &committed {
+                Some(inputs) => inputs.schedule(),
+                None => None,
+            };
             let first_operation_index = match transaction_step.as_ref() {
                 Some(step) => step.first_statement,
                 None => 0,
@@ -969,6 +978,7 @@ impl SessionServiceImpl {
             self.collect_model_mutations(
                 statements,
                 &domain,
+                committed_schedule,
                 no_op_operations,
                 operation_impacts,
                 first_operation_index,
@@ -1160,6 +1170,9 @@ impl SessionServiceImpl {
                 .filter(|change| change.level.requires_entity_pause())
                 .map(|change| change.node.clone())
                 .collect::<Vec<_>>();
+            // The reorderers whose ordering key the change replaces release what they hold during
+            // its domain pause's drain, while the rest of the domain still carries it on.
+            let ending_orderings = planned.quiesce().ending_orderings();
             let is_noop = planned.is_noop();
             let changes_vhosts = planned.changes_vhosts();
             let mut cluster_entity_gate = None;
@@ -1387,6 +1400,7 @@ impl SessionServiceImpl {
                     &domain,
                     domain_mutation.as_ref(),
                     transaction_step.as_ref().map(|step| step.actual),
+                    &ending_orderings,
                 ))
                 .await;
                 let attempt = match pause {
@@ -1416,7 +1430,8 @@ impl SessionServiceImpl {
             if !is_noop
                 && requires_domain_pause
                 && adopted_domain_pause
-                && let Err(error) = Box::pin(self.drain_adopted_domain_pause(&domain)).await
+                && let Err(error) =
+                    Box::pin(self.drain_adopted_domain_pause(&domain, &ending_orderings)).await
             {
                 // The step records this failure, and its application completion releases the
                 // adopted pause under the transaction's lease before the outcome is recorded.
@@ -1457,6 +1472,7 @@ impl SessionServiceImpl {
                     + self.inner.runtime.entity_gate_deadline();
                 let hold_order = model_gate.hold_order(expected_schedule.as_ref());
                 let carriers = model_gate.record_carriers(expected_schedule.as_ref());
+                let engagement_order = model_gate.engagement_order(expected_schedule.as_ref());
                 let gate = match Box::pin(self.engage_cluster_entity_gates_in_order(
                     ClusterEntityGateScope {
                         domain: &domain,
@@ -1465,6 +1481,7 @@ impl SessionServiceImpl {
                         purpose: gate_purpose,
                         participants: EntityGateParticipants::EveryAvailableNode,
                         carriers: &carriers,
+                        engagement_order: &engagement_order,
                     },
                     &hold_order,
                     deadline,
@@ -1551,68 +1568,9 @@ impl SessionServiceImpl {
             let mut listener_revision = None;
             let committed_drops = planned.drops().clone();
             if !is_noop {
-                rollback_plan = Some(planned.clone());
-                let _runtime_changes = match self.inner.registry.commit_planned(planned) {
-                    Ok(changes) => changes,
-                    Err(err) => {
-                        if let Some(step) = transaction_step.as_ref()
-                            && let Some(attempt) = cluster_entity_gate
-                                .as_ref()
-                                .and_then(|gate| gate.impact_attempt())
-                        {
-                            step.actual.fail(
-                                attempt,
-                                ImpactDiagnosticKind::Application,
-                                err.to_string(),
-                            );
-                        }
-                        if let Some(handoff) = ownership_handoff.take() {
-                            Box::pin(self.abort_planned_ownership_handoff(
-                                handoff,
-                                transaction_step.as_ref().map(|step| step.actual),
-                                PlannedMoveCommit::NotRecorded,
-                            ))
-                            .await;
-                        }
-                        if let Some(gate) = cluster_entity_gate.take() {
-                            Box::pin(self.release_cluster_entity_gates_recording(
-                                gate,
-                                transaction_step.as_ref().map(|step| step.actual),
-                            ))
-                            .await;
-                        }
-                        if let RegistryError::ConcurrentMutation { .. } = err.current_context() {
-                            error!(
-                                domain = domain.as_str(),
-                                error = %format_args!("{err:#}"),
-                                "registry base-model CAS fired while the exclusive domain ALTER \
-                                 lock was held"
-                            );
-                        }
-                        let resume_error = if requires_domain_pause {
-                            Box::pin(self.resume_domain_after_alter_with_impact(
-                                &domain,
-                                domain_mutation.as_ref(),
-                                domain_pause_impact(),
-                            ))
-                            .await
-                            .err()
-                        } else {
-                            None
-                        };
-                        warn!(
-                            domain = domain.as_str(),
-                            error = %format_args!("{err:#}"),
-                            "failed to apply model mutation batch"
-                        );
-                        if let Some(resume_error) = resume_error {
-                            return command_error(format!(
-                                "failed to apply model mutation batch: {err}; {resume_error:#}"
-                            ));
-                        }
-                        return create_registry_error_response(query, &domain, &error_target, &err);
-                    }
-                };
+                // Nothing of the change exists before its Raft publication commits it: the
+                // registry changes only when this node installs the committed revision.
+                rollback_plan = Some(planned);
                 if let Some(prepared_udfs) = prepared_udfs {
                     self.inner
                         .runtime
@@ -1738,14 +1696,6 @@ impl SessionServiceImpl {
                                 ))
                                 .await;
                             }
-                            let rollback_error = if let Some(plan) = rollback_plan.take() {
-                                match self.inner.registry.rollback_committed(plan) {
-                                    Ok(_) => None,
-                                    Err(rollback) => Some(rollback.to_string()),
-                                }
-                            } else {
-                                None
-                            };
                             let resume_error = if requires_domain_pause {
                                 Box::pin(self.resume_domain_after_alter_with_impact(
                                     &domain,
@@ -1756,12 +1706,6 @@ impl SessionServiceImpl {
                                 .err()
                             } else {
                                 None
-                            };
-                            let error = match rollback_error {
-                                Some(rollback) => error.attach(format!(
-                                    "local registry rollback also failed: {rollback}"
-                                )),
-                                None => error,
                             };
                             let error = match resume_error {
                                 Some(resume) => error
@@ -2279,6 +2223,12 @@ impl SessionServiceImpl {
                 .pause_command_admission_if_armed(self.inner.consensus.local_node_id())
                 .await;
         }
+        // A read this node answers itself never answers from graph definitions or domains the
+        // cluster has not confirmed to it: until this node has caught up with a majority since it
+        // started, it waits for that.
+        if waits_for_admitted_view(&statement) {
+            self.read_view().await;
+        }
 
         if requires_existing_domain(&statement) {
             let domain = domain
@@ -2388,7 +2338,7 @@ impl SessionServiceImpl {
                 let domain = domain
                     .as_ref()
                     .verified("this statement requires a request domain, which was resolved above");
-                self.describe_client(domain, describe)
+                self.describe_client(domain, describe).await
             }
             Statement::DescribeIngestor(describe) => {
                 let domain = domain
@@ -2467,7 +2417,7 @@ impl SessionServiceImpl {
                 let domain = domain
                     .as_ref()
                     .verified("this statement requires a request domain, which was resolved above");
-                self.describe_udf(domain, describe)
+                self.describe_udf(domain, describe).await
             }
             Statement::DescribePlacement(describe) => {
                 let domain = domain
@@ -2499,12 +2449,12 @@ impl SessionServiceImpl {
                     .as_ref()
                     .verified("this statement requires a request domain, which was resolved above");
                 let model = match self
-                    .inner
-                    .registry
+                    .read_view()
+                    .await
                     .get_of_kind(domain, show.kind, &show.name)
                 {
-                    Ok(Some(model)) => model,
-                    Ok(None) => {
+                    Some(model) => model,
+                    None => {
                         let diagnostic = CommandDiagnostic {
                             message: format!(
                                 "{} '{}' not found",
@@ -2523,11 +2473,6 @@ impl SessionServiceImpl {
                             diagnostics: vec![diagnostic],
                             ..CommandResult::new(CommandDisposition::Failed, message)
                         };
-                    }
-                    Err(error) => {
-                        return command_error(format!(
-                            "failed to read stored model for SHOW CREATE: {error:#}"
-                        ));
                     }
                 };
 
@@ -2572,7 +2517,7 @@ impl SessionServiceImpl {
                 let domain = domain
                     .as_ref()
                     .verified("this statement requires a request domain, which was resolved above");
-                self.show_udfs(domain)
+                self.show_udfs(domain).await
             }
             Statement::ShowPlacements(_) => {
                 let domain = domain

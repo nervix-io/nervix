@@ -33,6 +33,7 @@ use crate::{
             ClaimProgress, ClaimedKey, ProcessorPartitionMoves, ReleasedProcessorBranch,
         },
         processor_template::RetainedStateOpening,
+        test_fixtures::schedule_parametrizer,
         window_state::{
             WindowSnapshotSchemas, decode_window_processor_snapshot,
             encode_window_processor_snapshot,
@@ -660,35 +661,6 @@ impl RunningProcessor {
     }
 }
 
-/// Schedules the parametrizer `by_tenant` in `domain`, through which a unit finds the partition
-/// that decides about a key's branch.
-fn schedule_parametrizer(runtime: &Runtime, domain: &DomainName) {
-    let key_schema = nervix_models::Model::Schema(nervix_models::CreateSchema {
-        labels: Default::default(),
-        name: named("tenant_key"),
-        fields: vec![nervix_models::SchemaField {
-            name: named("tenant"),
-            ty: ParseAsType::String,
-            optional: false,
-            sensitive: false,
-        }],
-    });
-    let parametrizer = nervix_models::Model::Parametrizer(nervix_models::CreateParametrizer {
-        labels: Default::default(),
-        name: named("by_tenant"),
-        schema: named("tenant_key"),
-        ttl: "5m".to_string(),
-        partitions: nervix_models::ParametrizerPartitions::ONE,
-        max_branches: nonzero_ext::nonzero!(1024u64),
-    });
-    install_test_domain_execution(
-        runtime,
-        domain,
-        vec![scheduled_model(key_schema), scheduled_model(parametrizer)],
-        DomainRoutingSnapshot::default(),
-    );
-}
-
 /// Every byte of `executor`'s bulk memory but one, held until the test releases it, so the next
 /// charge that needs more waits, and takes the one byte left as it starts waiting.
 struct HeldBulkMemory {
@@ -726,14 +698,15 @@ impl HeldBulkMemory {
 }
 
 /// Run one attempt of `restore` to its end and install what it built, as the processor task does
-/// when nothing it opens waits for capacity.
+/// when nothing it opens waits for capacity. Returns whether the partition's list of branches
+/// decides about any copy the installed branches continued from.
 async fn attempt_once(
     restore: &mut PendingProcessorBranchRestore,
     context: &ProcessorRuntimeContext,
     template: &BranchTemplate,
     instances: &mut ProcessorParts,
     last_persisted_lru_lsm: &mut u64,
-) -> error_stack::Result<WindowRecoveries, ProcessorBranchTaskError> {
+) -> error_stack::Result<bool, ProcessorBranchTaskError> {
     let mut attempt = restore.begin(context, template);
     while let AttemptProgress::Waiting = attempt.run_until_waiting().await {
         attempt.until_no_longer_waiting().await;
@@ -820,6 +793,7 @@ async fn a_retired_transition_runs_the_input_its_processor_unit_parked() {
             unit,
         ),
         ScheduledStateAssignment {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
             identity: ScheduledStateIdentity {
                 schema_fingerprint: nervix_models::SchemaFingerprint::from_digest([7; 32]),
                 inferencer_model: None,
@@ -923,6 +897,7 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
             unit,
         ),
         ScheduledStateAssignment {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
             identity: ScheduledStateIdentity {
                 schema_fingerprint: nervix_models::SchemaFingerprint::from_digest([7; 32]),
                 inferencer_model: None,
@@ -1061,13 +1036,18 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
         vec![(beta.clone(), 4)],
         "the claimed branch resumes with the lifetime its holder gave it"
     );
-    assert_eq!(
-        fixture
+    // The input its key parked runs once a stored lifecycle names the key.
+    timeout(WAIT, async {
+        while fixture
             .published_latencies(&runtime, &domain, &beta, 4)
-            .await,
-        Some(vec![100, 20]),
-        "the claimed branch keeps the window the claim brought and runs the input its key parked"
-    );
+            .await
+            != Some(vec![100, 20])
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the claimed branch keeps the claimed window and runs the input its key parked");
     processor.stop().await;
 }
 
@@ -1105,6 +1085,7 @@ async fn a_resumed_branch_is_installed_only_while_its_released_slot_holds_its_li
             unit,
         ),
         ScheduledStateAssignment {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
             identity: ScheduledStateIdentity {
                 schema_fingerprint: nervix_models::SchemaFingerprint::from_digest([7; 32]),
                 inferencer_model: None,
@@ -2518,7 +2499,7 @@ async fn a_handoff_during_restore_processes_queued_input_in_the_restored_branche
 
 /// Handed-over branches resume only under the lifecycle they belong to. Without that lifecycle,
 /// or when a branch began after the lifecycle revision this node holds, the restore installs
-/// nothing and keeps every handed-over branch for a later attempt.
+/// nothing and keeps every handed-over branch for the attempt that the lifecycle's arrival starts.
 #[nervix_primitives::test]
 async fn handed_over_branches_resume_only_under_the_lifecycle_they_belong_to() {
     let fixture = OpenWindowFixture::new();
@@ -2536,11 +2517,7 @@ async fn handed_over_branches_resume_only_under_the_lifecycle_they_belong_to() {
         pending_materialized: VecDeque::new(),
     };
 
-    let mut without_lifecycle = PendingProcessorBranchRestore::new(
-        vec![handoff()],
-        nervix_models::DataPlaneSettings::default(),
-        nervix_connector::RetryBackoffSettings::default(),
-    );
+    let mut without_lifecycle = PendingProcessorBranchRestore::new(vec![handoff()]);
     let unavailable = attempt_once(
         &mut without_lifecycle,
         &context,
@@ -2555,8 +2532,8 @@ async fn handed_over_branches_resume_only_under_the_lifecycle_they_belong_to() {
         ProcessorBranchTaskError::HandedOffLifecycleUnavailable
     ));
     assert!(
-        without_lifecycle.retry_at() > Instant::now(),
-        "a failed attempt waits for its backoff"
+        !without_lifecycle.attempt_due() && !without_lifecycle.has_failed(),
+        "a restore whose lifecycle has not arrived waits for the lifecycle, with no timer"
     );
     assert_eq!(without_lifecycle.into_handoffs().len(), 1);
 
@@ -2572,11 +2549,7 @@ async fn handed_over_branches_resume_only_under_the_lifecycle_they_belong_to() {
             }],
         )
         .await;
-    let mut after_lifecycle = PendingProcessorBranchRestore::new(
-        vec![handoff()],
-        nervix_models::DataPlaneSettings::default(),
-        nervix_connector::RetryBackoffSettings::default(),
-    );
+    let mut after_lifecycle = PendingProcessorBranchRestore::new(vec![handoff()]);
     let after = attempt_once(
         &mut after_lifecycle,
         &context,
@@ -2620,11 +2593,7 @@ async fn a_lifecycle_that_names_no_branch_restores_at_once_and_installs_nothing(
     let mut instances =
         ProcessorParts::over_test_partition(&runtime, &domain, &fixture.template.owner);
     let mut last_persisted_lru_lsm = 0;
-    let mut restore = PendingProcessorBranchRestore::new(
-        Vec::new(),
-        nervix_models::DataPlaneSettings::default(),
-        nervix_connector::RetryBackoffSettings::default(),
-    );
+    let mut restore = PendingProcessorBranchRestore::new(Vec::new());
 
     let mut attempt = restore.begin(&context, &fixture.template);
     let progress = attempt.run_until_waiting().await;
@@ -2744,8 +2713,34 @@ async fn a_processor_restoring_its_branches_refuses_to_name_the_branches_an_insp
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
+#[path = "processor_claim_settlement_tests.rs"]
+mod claim_settlement;
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_branch_restore_wait_tests.rs"]
+mod restore_waits;
+#[cfg(feature = "shuttle")]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_branch_restore_shuttle_tests.rs"]
+mod shuttle_checks;
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
 #[path = "processor_unit_steps_loop_tests.rs"]
 mod unit_steps;
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_unit_teardown_tests.rs"]
+mod unit_teardown;
 
 /// Give the fixture's processor, which runs on `node-1`, the replicas `replicas`.
 fn assign_replicas(
@@ -2762,6 +2757,7 @@ fn assign_replicas(
             fixture.processor.clone(),
         ),
         ScheduledStateAssignment {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
             identity: ScheduledStateIdentity {
                 schema_fingerprint: nervix_models::SchemaFingerprint::from_digest([7; 32]),
                 inferencer_model: None,

@@ -20,6 +20,13 @@ use crate::{
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
 
+#[path = "route_teardown_tests.rs"]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod route_teardown;
+
 #[nervix_primitives::test]
 async fn a_grouped_new_branch_waits_with_one_record_and_one_acknowledgement() {
     let tracker = Arc::new(AckRootTracker::default());
@@ -105,7 +112,9 @@ async fn runtime_report_chain_branch_routing_logs() {
         branch.processors.insert(named("calculate"), calculate);
         branch.retry_materialized_waiters(&named("profiles")).await;
         branch.tick(&snapshot).await;
-        branch.force_flush(&snapshot).await;
+        branch
+            .force_flush(HeldRowOrdering::Continues, &snapshot)
+            .await;
     })
     .await;
     for message in [
@@ -639,7 +648,7 @@ async fn ownership_handoff_flushes_the_route_before_freezing_its_state() {
     let force_flush = runtime.force_flush_participant(&domain, counters.clone());
     let (branch_sender, mut branch_output) = mpsc::channel(TWO_ITEM_TEST_CHANNEL_CAPACITY);
     let (_route_sender, route_input) = mpsc::channel(TWO_ITEM_TEST_CHANNEL_CAPACITY);
-    let (stop, stop_rx) = watch::channel(None);
+    let (ending, ending_rx) = watch::channel(RouteEnding::Running);
     let mut route_task = IngestorRouteTask {
         remote_ack_timing: runtime.remote_ack_timing().clone(),
         held: super::held_batches::HeldBatchLine::detached(
@@ -687,7 +696,7 @@ async fn ownership_handoff_flushes_the_route_before_freezing_its_state() {
             )
             .expect("route input batch should build"),
             &domain_clock,
-            None,
+            &ending_rx,
         )
         .await;
     assert_eq!(counters.admitted_work(), 1);
@@ -721,7 +730,7 @@ async fn ownership_handoff_flushes_the_route_before_freezing_its_state() {
     })
     .await
     .expect("handoff should publish the flush before waiting for the route");
-    let task = nervix_primitives::task::spawn(route_task.run(route_input, stop_rx, force_flush));
+    let task = nervix_primitives::task::spawn(route_task.run(route_input, ending_rx, force_flush));
     let BranchHandOver {
         batch: forced,
         work,
@@ -778,29 +787,40 @@ async fn ownership_handoff_flushes_the_route_before_freezing_its_state() {
         .release_entity_gate_operation(&coordination, &domain)
         .await
         .expect("handoff releases its exact hold");
-    stop.send_replace(Some(RouteStop::Finish));
+    ending.send_replace(RouteEnding::Ending(RouteStop::Finish));
     timeout(Duration::from_secs(1), task)
         .await
         .expect("route stops")
         .expect("route does not panic");
 }
 
-/// A domain force flush releases route buffers that a long logical cadence still holds, and
-/// the route's obligation clears only after its output has been published.
+/// A planned move freezes an ingestor's unit once its routes hold nothing, and keeps it frozen while
+/// later steps of the same move drain. A frozen route that holds nothing answers each force flush at
+/// once, so the domain can start the next one, which a later step can need. One that holds output,
+/// which a frozen route still takes in, owes the flush until it thaws, since it publishes nothing
+/// into a branch whose state may be captured.
 #[nervix_primitives::test]
-async fn force_flush_releases_held_ingestor_route_buffers() {
+async fn a_frozen_ingestor_route_answers_a_force_flush_at_once_only_while_it_holds_nothing() {
     let runtime = Runtime::default();
     let domain = domain("default");
     install_unpaced_test_domain(&runtime, &domain);
     let ingestor = named::<IngestorName>("orders_source");
     let relay = named::<RelayName>("orders");
     let schema = test_schema(&[("user_id", ParseAsType::U32)]);
-    let counters =
-        runtime.node_quiesce_counters(&domain, NodeRef::new(ModelKind::Ingestor, ingestor.clone()));
+    let entity = NodeRef::new(ModelKind::Ingestor, ingestor.clone());
+    let counters = runtime.node_quiesce_counters(&domain, entity.clone());
     let force_flush = runtime.force_flush_participant(&domain, counters.clone());
+    let freeze = runtime
+        .inner
+        .frozen_ownership_handoff_entities
+        .entry(DomainNodeUnitRef::single(entity.in_domain(&domain)))
+        .or_default()
+        .clone();
+    let gate = nervix_models::CoordinationIdentity::new(named("coordinator"), 1, 1);
+    freeze.insert(gate.clone());
     let (branch_sender, mut branch_output) = mpsc::channel(TWO_ITEM_TEST_CHANNEL_CAPACITY);
     let (route_sender, route_input) = mpsc::channel(TWO_ITEM_TEST_CHANNEL_CAPACITY);
-    let (stop, stop_rx) = watch::channel(None);
+    let (ending, ending_rx) = watch::channel(RouteEnding::Running);
     let route_task = IngestorRouteTask {
         remote_ack_timing: runtime.remote_ack_timing().clone(),
         held: super::held_batches::HeldBatchLine::detached(
@@ -835,7 +855,130 @@ async fn force_flush_releases_held_ingestor_route_buffers() {
         pending: HashMap::default(),
         quiesce: OutputBufferQuiesceGauge::new(counters.clone()),
     };
-    let task = nervix_primitives::task::spawn(route_task.run(route_input, stop_rx, force_flush));
+    let task = nervix_primitives::task::spawn(route_task.run(route_input, ending_rx, force_flush));
+    let answered = async || {
+        timeout(Duration::from_secs(1), async {
+            while counters.force_flush_obligations() != 0 {
+                nervix_primitives::task::consume_budget().await;
+                nervix_primitives::task::yield_now().await;
+            }
+        })
+        .await
+    };
+
+    runtime.force_flush_domain(&domain);
+    assert_eq!(counters.force_flush_obligations(), 1);
+    answered()
+        .await
+        .expect("a frozen route that holds nothing answers the flush at once");
+    assert!(freeze.is_frozen(), "answering leaves the route frozen");
+
+    route_sender
+        .send(
+            RelayRecordBatch::single(
+                schema,
+                None,
+                test_runtime_row([("user_id".to_string(), RuntimeValue::U32(11))]),
+                AckSet::empty(),
+            )
+            .expect("route input batch should build"),
+        )
+        .await
+        .expect("the route task should accept input");
+    timeout(Duration::from_secs(1), async {
+        while counters.admitted_work() != 1 {
+            nervix_primitives::task::consume_budget().await;
+            nervix_primitives::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the frozen route buffers what it takes in");
+    runtime.force_flush_domain(&domain);
+    assert!(
+        timeout(Duration::from_millis(50), branch_output.recv())
+            .await
+            .is_err(),
+        "a frozen route publishes nothing"
+    );
+    assert_eq!(
+        counters.force_flush_obligations(),
+        1,
+        "a frozen route that holds output owes the flush"
+    );
+
+    freeze.remove(&gate);
+    let BranchHandOver {
+        batch: forced,
+        work,
+    } = timeout(Duration::from_secs(1), branch_output.recv())
+        .await
+        .expect("the thawed route flushes what it held")
+        .expect("the branch entrypoint channel should remain open");
+    assert_eq!(forced.message_count(), 1);
+    answered()
+        .await
+        .expect("the thawed route answers the flush it owed");
+    // The hand-over counts the batch until its branch dispatched it.
+    drop(work);
+
+    ending.send_replace(RouteEnding::Ending(RouteStop::Finish));
+    timeout(Duration::from_secs(1), task)
+        .await
+        .expect("route stops")
+        .expect("route does not panic");
+}
+
+/// A domain force flush releases route buffers that a long logical cadence still holds, and
+/// the route's obligation clears only after its output has been published.
+#[nervix_primitives::test]
+async fn force_flush_releases_held_ingestor_route_buffers() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    install_unpaced_test_domain(&runtime, &domain);
+    let ingestor = named::<IngestorName>("orders_source");
+    let relay = named::<RelayName>("orders");
+    let schema = test_schema(&[("user_id", ParseAsType::U32)]);
+    let counters =
+        runtime.node_quiesce_counters(&domain, NodeRef::new(ModelKind::Ingestor, ingestor.clone()));
+    let force_flush = runtime.force_flush_participant(&domain, counters.clone());
+    let (branch_sender, mut branch_output) = mpsc::channel(TWO_ITEM_TEST_CHANNEL_CAPACITY);
+    let (route_sender, route_input) = mpsc::channel(TWO_ITEM_TEST_CHANNEL_CAPACITY);
+    let (ending, ending_rx) = watch::channel(RouteEnding::Running);
+    let route_task = IngestorRouteTask {
+        remote_ack_timing: runtime.remote_ack_timing().clone(),
+        held: super::held_batches::HeldBatchLine::detached(
+            nervix_models::HeldMemoryHolder::Buffers,
+        ),
+        runtime_handle: runtime.clone(),
+        domain: domain.clone(),
+        ingestor: ingestor.clone(),
+        template: IngestorRouteTemplate {
+            branch: BranchTemplate {
+                revision: ProcessorPlanRevision::new(),
+                owner: NodeUnitRef::new(
+                    NodeRef::new(ModelKind::Ingestor, named::<ModelName>("orders_source")),
+                    Unit::SINGLE,
+                ),
+                root_relay: relay.clone(),
+                parametrizer: None,
+                branch_ttl: None,
+                branch_max_branches: None,
+                relays: HashMap::default(),
+                processors: HashMap::default(),
+                wasm_state_reset: None,
+                partition_transition: None,
+            },
+            ack_boundary: BranchAckBoundary::Preserve,
+            flush_policy: RuntimeFlushPolicy::Each {
+                interval: Duration::from_secs(3600),
+                max_batch_size: u64::from(u32::MAX),
+            },
+        },
+        branch_sender,
+        pending: HashMap::default(),
+        quiesce: OutputBufferQuiesceGauge::new(counters.clone()),
+    };
+    let task = nervix_primitives::task::spawn(route_task.run(route_input, ending_rx, force_flush));
 
     route_sender
         .send(
@@ -906,7 +1049,7 @@ async fn force_flush_releases_held_ingestor_route_buffers() {
     drop(work);
     assert_eq!(counters.admitted_work(), 0);
 
-    stop.send_replace(Some(RouteStop::Finish));
+    ending.send_replace(RouteEnding::Ending(RouteStop::Finish));
     timeout(Duration::from_secs(1), task)
         .await
         .expect("the route task should stop")

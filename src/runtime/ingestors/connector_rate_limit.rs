@@ -134,15 +134,19 @@ impl RuntimeIngestorHost {
 
     /// Holds this intake back until `until`, when the unit's allowance has room for the payload
     /// it holds back again, and counts the hold. The open ingest group is flushed whenever its
-    /// cadence falls due meanwhile. A stop ends the hold and the intake: nothing the host had not
-    /// yet taken in is dispatched.
+    /// cadence falls due meanwhile, and at once when the unit is quiesced. A stop ends the hold and
+    /// the intake: nothing the host had not yet taken in is dispatched.
+    ///
+    /// No operation that suspends the ingestor waits for the allowance, so the loop's read is not
+    /// underway while the hold lasts. It is again once the allowance has room, because what the hold
+    /// kept back then enters the graph.
     pub(super) async fn hold_intake(
         &mut self,
         until: Instant,
         mut maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<()> {
         enum HoldWake {
-            FlushOrStopChanged,
+            FlushOrSignalChanged,
             Stopped,
             TransportFailed(Report<IngestorError>),
         }
@@ -151,8 +155,11 @@ impl RuntimeIngestorHost {
         if let Some(allowance) = &self.allowance {
             allowance.record_hold_started();
         }
+        self.loop_read.end();
         let mut retry = self.retry.clone();
         let mut retry_after = None;
+        // Observed before the group's flush is read, so a quiesce that makes it due wakes the hold.
+        let mut decided = self.quiesce.observation();
         let ended = 'hold: loop {
             let transport = reborrow_maintenance(&mut maintenance);
             let mut servicing = pin!(async move {
@@ -172,7 +179,7 @@ impl RuntimeIngestorHost {
                 if *self.delivery_stop.borrow() {
                     break 'hold Err(Report::new(IngestorIntakeError::Stopped));
                 }
-                let next_flush = self.collector.next_flush();
+                let next_flush = self.next_flush();
                 let delivery_stop = &mut self.delivery_stop;
                 let interrupted = async {
                     nervix_primitives::select! {
@@ -180,10 +187,13 @@ impl RuntimeIngestorHost {
                             if changed.is_err() {
                                 HoldWake::Stopped
                             } else {
-                                HoldWake::FlushOrStopChanged
+                                HoldWake::FlushOrSignalChanged
                             }
                         }
-                        () = wait_for_flush(next_flush) => HoldWake::FlushOrStopChanged,
+                        () = self.quiesce.wait_for_change_since(&mut decided) => {
+                            HoldWake::FlushOrSignalChanged
+                        }
+                        () = wait_for_flush(next_flush) => HoldWake::FlushOrSignalChanged,
                         error = &mut servicing => HoldWake::TransportFailed(error),
                     }
                 };
@@ -202,7 +212,7 @@ impl RuntimeIngestorHost {
                     HoldWake::Stopped => {
                         break 'hold Err(Report::new(IngestorIntakeError::Stopped));
                     }
-                    HoldWake::FlushOrStopChanged => {}
+                    HoldWake::FlushOrSignalChanged => {}
                     HoldWake::TransportFailed(error) => {
                         // A control failure judged none of this batch's records. Retry the
                         // control work while the records keep their ordinary allowance and
@@ -214,11 +224,9 @@ impl RuntimeIngestorHost {
                         break;
                     }
                 }
-                // The stop signal changed, which the next turn reads, or a flush fell due.
-                if self
-                    .collector
-                    .next_flush()
-                    .is_some_and(|due| due <= Instant::now())
+                // The stop signal changed, which the next turn reads, the quiesce state changed, or
+                // a flush fell due.
+                if self.next_flush().is_some_and(|due| due <= Instant::now())
                     && let Err(error) = self.flush().await
                 {
                     break 'hold Err(error);
@@ -227,6 +235,9 @@ impl RuntimeIngestorHost {
         };
         if let Some(allowance) = &self.allowance {
             allowance.record_hold_ended(started.elapsed());
+        }
+        if ended.is_ok() {
+            self.loop_read.count();
         }
         ended
     }

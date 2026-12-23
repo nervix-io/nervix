@@ -24,6 +24,7 @@ STABLE_VALUES: tuple[tuple[SupportsInt, int], ...] = (
     (nx.InspectionColumnScope.PARTITION, 1),
     (nx.InspectionColumnScope.BRANCH, 2),
     (nx.InspectionColumnScope.STATE, 3),
+    (nx.InspectionColumnScope.ORDERING_KEY, 4),
     (nx.InspectionStage.LIVE, 1),
     (nx.InspectionStage.STORED, 2),
     (nx.InspectionUnitKind.SINGLE, 1),
@@ -68,6 +69,7 @@ STABLE_VALUES: tuple[tuple[SupportsInt, int], ...] = (
     (nx.FailureKind.CLOSED, 11),
     (nx.FailureKind.INTERRUPTED, 12),
     (nx.FailureKind.REOPEN_REQUIRED, 13),
+    (nx.FailureKind.FATAL, 14),
     (nx.Disposition.COMPLETED, 1),
     (nx.Disposition.FAILED, 2),
     (nx.Disposition.NOT_LEADER, 3),
@@ -123,6 +125,7 @@ STABLE_VALUES: tuple[tuple[SupportsInt, int], ...] = (
     (nx.FieldType.FIXED_LIST, 15),
     (nx.FieldType.LIST, 16),
     (nx.FieldType.DURATION, 17),
+    (nx.FieldType.DECIMAL, 18),
     (nx.Part.ROWS, 1),
     (nx.Part.BRANCH_KEY, 2),
     (nx.ClockEventKind.STATE, 1),
@@ -242,8 +245,9 @@ def test_every_failure_kind_has_its_exception_class_under_client_error() -> None
         nx.ClosedError,
         nx.ConsumerInterruptedError,
         nx.ReopenRequiredError,
+        nx.FatalError,
     )
     assert issubclass(nx.ClientError, Exception)
     for exception in classes:
         assert issubclass(exception, nx.ClientError), exception
-    assert len(set(classes)) == 13
+    assert len(set(classes)) == 14

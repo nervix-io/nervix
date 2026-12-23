@@ -37,8 +37,8 @@ use crate::{
     },
     runtime_ack::{AckOutcome, AckProgress, AckRootTracker, AckSet},
     runtime_schema::{
-        CodecContractError, DecodingStopped, RECORD_BUILDER_SETS_OPENED, RECORD_COLUMN_SETS_BUILT,
-        RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeValue, compile_codec, test_runtime_row,
+        DecodingStopped, RECORD_BUILDER_SETS_OPENED, RECORD_COLUMN_SETS_BUILT, RuntimeRecordBatch,
+        RuntimeRecordMetadata, RuntimeValue, compile_codec, test_runtime_row,
     },
 };
 
@@ -1353,6 +1353,118 @@ async fn ingest_collector_flush_reports_missing_route_dependencies() {
     ));
 }
 
+/// A flush whose open group cannot execute hands on the rows the collector had routed before it, and
+/// returns that group's failure. Taking the group ended its idle close, so no later flush would be
+/// due for those rows, and a stop would wait for them for good.
+#[nervix_primitives::test]
+async fn ingest_collector_flush_hands_on_what_it_routed_before_its_open_group_failed() {
+    let runtime = Runtime::default();
+    let test_domain = domain("default");
+    install_unpaced_test_domain(&runtime, &test_domain);
+    let ingestor: IngestorName = named("grouped_event_ingestor");
+    let relay: RelayName = named("grouped_events");
+    runtime
+        .inner
+        .domain_routings
+        .get(&test_domain)
+        .expect("the test domain routing must remain installed")
+        .store(StdArc::new(DomainRoutingSnapshot {
+            relay_schemas: [(relay.clone(), grouped_event_schema())]
+                .into_iter()
+                .collect(),
+            ..DomainRoutingSnapshot::default()
+        }));
+    let (entrypoint, mut handed_on) = mpsc::channel(1);
+    let mut senders = HashMap::default();
+    senders.insert(relay.clone(), entrypoint);
+    let mut collector = IngestRouteCollector::new(
+        IngestMetadataProjection::none(),
+        8,
+        grouped_event_ingestor_metrics(),
+        nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
+    );
+    let counters = Arc::new(NodeQuiesceCounters::default());
+
+    // One row is routed, a second one waits decoded in the open group, and the input counts.
+    collector.push(
+        &relay,
+        RelayMessage {
+            key: None,
+            record: test_runtime_row([("user_id".to_string(), RuntimeValue::I64(1))]),
+            acks: AckSet::empty(),
+        },
+    );
+    let events = decode_batch(
+        &runtime,
+        &mut collector,
+        &grouped_event_codec(),
+        &[br#"{"user_id":2}"#],
+    )
+    .await;
+    assert_eq!(decoded_runs(&events), [(0, 1)]);
+    let handles = runtime
+        .ingest_task_handles(&test_domain, &ingestor, nervix_models::Unit::SINGLE)
+        .expect("a running domain hands an ingestor its clock");
+    collector
+        .collect(IngestGroupContribution {
+            handles: &handles,
+            domain: &test_domain,
+            ingestor: &ingestor,
+            timestamp_source: None,
+            output_routes: &Arc::new(BoundIngestorRoutes {
+                routes: Vec::new(),
+                metadata: IngestMetadataProjection::none(),
+            }),
+            filter_where: None,
+            runs: vec![IngestRun {
+                metadata: IngestMetadataRow::headers(
+                    &NoIngestHeaders,
+                    &nervix_connector::NoIngestMetadata(0),
+                ),
+                acks: AckSet::empty(),
+                messages: 1,
+            }],
+            ingested_at: Timestamp::from_unix_nanos(1),
+        })
+        .expect("the decoded run is accepted");
+    collector.count_until_flushed(NodeQuiesceWorkGuard::begin(counters.clone()));
+    assert_eq!(counters.admitted_work(), 1);
+
+    // The domain's clock ends before the flush, so the open group has no time to execute at.
+    runtime
+        .domain_clock_lifecycle(&test_domain)
+        .expect("the installed domain keeps its clock")
+        .stop(unpaced_domain_state(test_domain.as_str()).start_version);
+    let failure = expect_failure(
+        runtime
+            .flush_ingest_collector(&test_domain, &ingestor, &senders, &mut collector)
+            .await,
+        "the open group needs its domain's time to execute",
+    );
+
+    assert!(
+        matches!(
+            failure.current_context(),
+            IngestGroupError::IngestionTime { .. }
+        ),
+        "{failure:?}"
+    );
+    let routed = handed_on
+        .try_recv()
+        .expect("the row routed before the failure goes on to its relay");
+    assert_eq!(routed.batch.batch().num_rows(), 1);
+    assert_eq!(
+        routed.batch.value(0, "user_id").expect("readable"),
+        Some(RuntimeValue::I64(1))
+    );
+    assert!(collector.is_empty());
+    assert_eq!(
+        counters.admitted_work(),
+        0,
+        "nothing the input brought in waits here any more"
+    );
+}
+
 #[test]
 fn parametrized_entrypoint_batch_reports_structural_input_errors() {
     let empty = expect_failure(
@@ -2084,6 +2196,132 @@ async fn a_checkpoint_waits_only_for_the_hand_overs_accepted_before_it() {
         .expect("relay owner should stop");
 }
 
+/// Hands `route` one row of `key` carrying `user_id`, and returns its acknowledgement completion. A
+/// route that stops taking input fails the test instead of holding it forever.
+async fn send_keyed_row(
+    route: &mpsc::Sender<BranchHandOver>,
+    key: &Option<BranchKey>,
+    user_id: u32,
+) -> AckCompletion {
+    let (acks, completion) = AckSet::root();
+    let batch = RelayRecordBatch::single(
+        user_schema(),
+        key.clone(),
+        test_runtime_row([("user_id".to_string(), RuntimeValue::U32(user_id))]),
+        acks.attached(),
+    )
+    .expect("ingestor output batch should build");
+    let sent = timeout(
+        Duration::from_secs(60),
+        route.send(BranchHandOver::counted_apart(batch)),
+    )
+    .await
+    .expect("the route takes each row within a minute");
+    assert!(sent.is_ok(), "the route takes input while it runs");
+    acks.ack_success();
+    completion
+}
+
+/// A branch whose lifetime its parametrizer's partition ends while the entry point's deliveries of
+/// it wait for room keeps delivering: the row in hand, the rows queued behind it and a row of the
+/// key's next lifetime arrive once, in order, and none is refused. The partition ends a lifetime as
+/// its limit retires the least recently used branch, and creates the key anew for a later record.
+/// A refusal fails the row's acknowledgement, and an acknowledging source then sends its whole
+/// batch again, so every path that took that batch the first time takes it twice.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_branch_its_partition_replaces_while_its_deliveries_wait_delivers_every_row_once() {
+    let UnreadRelay {
+        runtime,
+        domain,
+        mut fan_in,
+        owner_task,
+        mut template,
+    } = UnreadRelay::start();
+    let parametrizer = named::<nervix_models::ParametrizerName>("test_branch");
+    template.parametrizer = Some(parametrizer.clone());
+    let acme = string_branch_key("tenant", "acme");
+    let acme_key = acme.clone().expect("one string field forms a key");
+    let partition = runtime.install_test_branch_partition(
+        &domain,
+        &parametrizer,
+        Unit::SINGLE,
+        named("node-1"),
+        [(acme_key.clone(), 1)],
+    );
+    install_test_domain_execution(
+        &runtime,
+        &domain,
+        tenant_parametrizer_schedule(),
+        DomainRoutingSnapshot::default(),
+    );
+    let route = BranchExecutionRuntime::new(
+        runtime,
+        domain,
+        named("notifications_ingestor"),
+        template,
+        Duration::from_secs(30),
+    );
+    let sender = route.sender();
+    let mut completions = Vec::new();
+    for user_id in 1..=ROWS_PAST_THE_RELAY_BUFFERS {
+        completions.push(send_keyed_row(&sender, &acme, user_id).await);
+    }
+    // Every task is idle before the paused clock advances, so the route has taken every row and
+    // its delivery of acme waits for room.
+    nervix_primitives::time::sleep(Duration::from_secs(1)).await;
+    // The partition ends acme's first lifetime and creates acme anew in one publication, so acme's
+    // later rows find their branch in the table.
+    partition.publish(
+        2,
+        [
+            (
+                acme_key.clone(),
+                1,
+                nervix_interconnect::BranchDecisionKind::Remove,
+            ),
+            (acme_key, 3, nervix_interconnect::BranchDecisionKind::Create),
+        ],
+    );
+    nervix_primitives::time::sleep(Duration::from_secs(1)).await;
+    let last_row = ROWS_PAST_THE_RELAY_BUFFERS + 1;
+    completions.push(send_keyed_row(&sender, &acme, last_row).await);
+
+    // A refused row never arrives, so the read ends when the relay stays quiet.
+    let mut delivered = Vec::new();
+    while delivered.len() < completions.len() {
+        let Ok(Some(batch)) = timeout(Duration::from_secs(60), fan_in.recv()).await else {
+            break;
+        };
+        for index in 0..batch.record_batch().num_rows() {
+            let row = batch.runtime_row(index).expect("one Arrow row");
+            delivered.push(row_value(&row, "user_id").expect("every row carries its user id"));
+        }
+        batch.ack_success();
+    }
+    let mut refused = Vec::new();
+    for (user_id, completion) in (1..=last_row).zip(completions) {
+        let outcome = timeout(Duration::from_secs(60), completion.wait())
+            .await
+            .expect("each acknowledgement resolves");
+        if outcome != AckOutcome::Ack {
+            refused.push((user_id, outcome));
+        }
+    }
+    assert!(
+        refused.is_empty(),
+        "no row is refused while its branch still delivers, got {refused:?}"
+    );
+    let expected = (1..=last_row).map(RuntimeValue::U32).collect::<Vec<_>>();
+    assert_eq!(delivered, expected, "every row arrives once, in order");
+    route.stop(RouteStop::Finish).await;
+    owner_task
+        .stop(TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
+        })
+        .await
+        .expect("relay owner should stop");
+}
+
 /// An enforced stop refuses, with its reason, both what an ingestor's route still buffers for its
 /// flush and what it had not taken yet, and none of it reaches the relay.
 #[nervix_primitives::test(start_paused = true)]
@@ -2404,34 +2642,16 @@ async fn an_unfolding_payload_runs_behind_the_data_path_semaphore() {
 }
 
 #[test]
-fn an_unfolding_that_panicked_fails_its_payload_and_a_refused_one_judges_nothing() {
-    let codec = unfolding_event_codec(".[]");
-
-    let panicked = stopped_decoding(
-        &codec,
-        DecodingStopped::Execution(Report::new(ExecutionError::JobPanicked {
-            class: "data_path",
-        })),
-    )
-    .expect("a panicked unfolding judged its payload");
+fn a_refused_unfolding_judges_nothing() {
+    let refused = stopped_decoding(DecodingStopped::Execution(Report::new(
+        ExecutionError::PoolClosed { class: "data_path" },
+    )));
     assert!(
         matches!(
-            panicked.downcast_ref::<CodecContractError>(),
-            Some(CodecContractError::UnfoldingPanicked)
+            refused.current_context(),
+            crate::runtime::ingest_decoding::UnfoldingNotAdmitted
         ),
-        "{panicked:?}"
-    );
-    assert!(panicked.contains::<ExecutionError>(), "{panicked:?}");
-
-    let refused = stopped_decoding(
-        &codec,
-        DecodingStopped::Execution(Report::new(ExecutionError::PoolClosed {
-            class: "data_path",
-        })),
-    );
-    assert!(
-        refused.is_err(),
-        "an unfolding the stopping node no longer admits must not be judged: {refused:?}"
+        "an unfolding the stopping node no longer admits is never judged: {refused:?}"
     );
 }
 

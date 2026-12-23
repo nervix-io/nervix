@@ -78,6 +78,7 @@ fn assign(
             ModelName::from(&subject.parametrizer),
         ),
         ScheduledStateAssignment {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
             identity: ScheduledStateIdentity {
                 inferencer_model: None,
                 schema_fingerprint: nervix_models::SchemaFingerprint::from_digest([7; 32]),

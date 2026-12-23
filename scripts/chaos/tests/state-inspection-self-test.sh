@@ -48,8 +48,8 @@ jq -nc --arg run_id self --arg batch recovered -f "${chaos_dir}/fixtures/generat
 [[ "$(wc -l <"${tmp_dir}/held.ndjson")" -eq 8 && "$(wc -l <"${tmp_dir}/recovered.ndjson")" -eq 4 ]] \
     || fail 'the inspection batches did not hold eight and four records'
 
-# The state each family holds at a stage of a passing run: exact at the milestone, durable state
-# kept after the fault, and the reorderer and correlator holding what their owner was sent.
+# The state each family holds at a stage of a passing run: exact at the milestone, durable state and
+# the reorderer's rows kept after the fault, and the correlator holding what its owner was sent.
 rows_for() {
     local family="$1"
     local stage="$2"
@@ -69,8 +69,7 @@ rows_for() {
             [branches as $branch | (if $stage == "milestone" then [49, 51] else [] end)[]
              | {section: "rows", branch: $branch, fields: {branch_name: $branch, sequence: .}}]
         elif $family == "reorderer" then
-            if $stage == "milestone" then held_rows("pending"; $held)
-            elif $stage == "failover" then [] else held_rows("pending"; $recovered) end
+            held_rows("pending"; if $stage == "recovered" then $held + $recovered else $held end)
         elif $family == "correlator" then
             if $stage == "milestone" then held_rows("left"; $held)
             elif $stage == "failover" then [] else held_rows("left"; $recovered) end
@@ -117,6 +116,10 @@ observe milestone "$(spec_for reorderer milestone node-3 13 '["node-2"]')" "${tm
 jq -e '.status == "table" and .table == "pending" and .rows_count == 8
        and ([.rows[] | select(.section == "pending")] | length) == 8' "${tmp_dir}/normalized-table.json" >/dev/null \
     || fail 'the normalizer did not keep the flat state table and its rows'
+# The table ends with each row's ordering key, whose sequence field shares the name of the row's
+# own sequence and holds its negation: a row keeps the value it arrived with.
+jq -e '[.rows[].fields.sequence] | sort == [1, 1, 2, 2, 3, 3, 4, 4]' "${tmp_dir}/normalized-table.json" >/dev/null \
+    || fail 'the normalizer reported a key field in place of the held row field of the same name'
 observe milestone "$(spec_for wasm milestone node-3 13 '["node-2"]')" "${tmp_dir}/normalized-page"
 jq -e '.status == "page" and .units[0].owner == "node-3" and .units[0].origin.incarnation == 13' "${tmp_dir}/normalized-page.json" >/dev/null \
     || fail 'the normalizer did not keep the WASM page and its owner'
@@ -259,6 +262,25 @@ expect_failure 'a relay profile regressed below the milestone' 'holds no profile
     failover "${old_profile}" "${evidence}/failover/reads/relay-2"
 expect_failure 'a reorderer that lost the rows produced after recovery' 'does not hold alpha/5, alpha/6' recovered \
     "$(spec_for reorderer failover node-2 12 '["node-3"]')" "${evidence}/recovered/reads/reorderer"
+released="$(spec_for reorderer failover node-2 12 '["node-1"]' | jq -c '.units[0].rows = []')"
+expect_failure 'a reorderer whose rows were lost with the killed owner' \
+    'the failover read of reorderer does not hold alpha/1, alpha/2, alpha/3, alpha/4, beta/1' failover \
+    "${released}" "${evidence}/failover/reads/reorderer-2"
+new_rows="$(spec_for reorderer recovered node-2 12 '["node-3"]' | jq -c '.units[0].rows |= map(select(.fields.sequence > 4))')"
+expect_failure 'a reorderer that lost the rows of the milestone after the failover' \
+    'the recovered read of reorderer does not hold alpha/1, alpha/2, alpha/3, alpha/4, beta/1' recovered \
+    "${new_rows}" "${evidence}/recovered/reads/reorderer"
+
+# A planned move after the failover cuts the rows a reorderer holds, so they are not required of the
+# owner it moved to.
+cp "${evidence}/recovered/placement.json" "${tmp_dir}/placement.json"
+cp "${evidence}/recovered/reads/reorderer.json" "${tmp_dir}/reorderer.json"
+jq '."REORDERER chaos_reorderer".owner = "node-1"' "${tmp_dir}/placement.json" >"${evidence}/recovered/placement.json"
+observe recovered "${new_rows}" "${evidence}/recovered/reads/reorderer"
+expect_pass 'the rows of a reorderer moved after the failover'
+cp "${tmp_dir}/placement.json" "${evidence}/recovered/placement.json"
+cp "${tmp_dir}/reorderer.json" "${evidence}/recovered/reads/reorderer.json"
+
 foreign="$(spec_for correlator recovered node-2 12 '["node-3"]' \
     | jq -c '.units[0].rows += [{section: "left", branch: "beta", fields: {event_id: "x", branch_name: "beta", sequence: 99, received_at: 1}}]')"
 expect_failure 'a correlator holding a row its input never carried' 'holds beta/99 in left' recovered \

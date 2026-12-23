@@ -14,7 +14,8 @@
 
 use super::*;
 use crate::runtime::{
-    branch_runtime::handoff_branch_lru_snapshot, lifecycle_offers::LifecycleOffers,
+    branch_lru_state::BranchLruSnapshotError, branch_runtime::handoff_branch_lru_snapshot,
+    lifecycle_offers::LifecycleOffers,
 };
 
 /// Run one processor unit, whose parts follow the partition its template names.
@@ -47,6 +48,64 @@ pub(in crate::runtime) struct ProcessorUnitStart {
     pub(in crate::runtime) parts: ProcessorParts,
 }
 
+/// Where an ending unit stores its lifecycle, and what its placement already holds of it.
+struct FinalLifecycle {
+    /// The placement the unit began under, when a handoff ends it. The lifecycle stays there for a
+    /// rollback, and goes to the placement the unit has now when that is another one.
+    handed_over_from: Option<RuntimeStatePlacement>,
+    last_persisted_lru_lsm: u64,
+}
+
+impl FinalLifecycle {
+    /// Stores the lifecycle `live_branches` form, or, for a unit that ends before it restored its
+    /// branches, leaves the one it began from to its successor.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a unit stores the lifecycle it leaves as it ends, and once more before it \
+                      settles the claims that wait for one"
+        )
+    )]
+    fn store(
+        &mut self,
+        context: &ProcessorRuntimeContext,
+        template: &BranchTemplate,
+        live_branches: Option<&ProcessorParts>,
+    ) -> error_stack::Result<(), BranchLruSnapshotError> {
+        let runtime = &context.runtime_handle;
+        if let Some(previous) = &self.handed_over_from
+            && let Ok(placement) = branch_lru_placement(runtime, &context.domain, template)
+            && *previous != placement
+        {
+            return handoff_branch_lru_snapshot(
+                runtime,
+                previous.clone(),
+                placement,
+                live_branches,
+            );
+        }
+        let Some(parts) = live_branches else {
+            return Ok(());
+        };
+        persist_branch_lru_snapshot(
+            runtime,
+            &context.domain,
+            template,
+            parts,
+            &mut self.last_persisted_lru_lsm,
+        )
+    }
+}
+
+/// Refuses input whose key's claim did not settle before its unit ended: its source sends it again.
+fn refuse_unsettled_input(input: ProcessorBranchInput) {
+    for ack in input.batch.acks.iter() {
+        ack.no_ack("the processor unit stopped before its key's claim settled");
+    }
+    drop(input.work);
+}
+
 /// Run one processor unit from `start`.
 #[cfg_attr(
     nervix_lint,
@@ -72,6 +131,7 @@ pub(in crate::runtime) async fn run_processor_unit(
     let ProcessorRuntimeContext {
         runtime_handle,
         domain,
+        held_rows,
     } = context;
     let ProcessorUnitStart {
         template,
@@ -120,12 +180,14 @@ pub(in crate::runtime) async fn run_processor_unit(
     // the restore would resume. An attempt that makes progress keeps every command waiting behind
     // it; one that waits for a CPU permit, or for room in a memory class, keeps
     // its place in line while the task answers its commands as unrestored.
-    let restore_context = ProcessorRuntimeContext::new(runtime_handle.clone(), domain.clone());
-    let mut pending_restore = Some(PendingProcessorBranchRestore::new(
-        restored_handoffs,
-        runtime_handle.inner.data_plane,
-        runtime_handle.inner.connector_host.retry,
-    ));
+    // Every branch this unit starts reads the unit's own publication of whether the key its held
+    // rows were admitted under ends with the unit.
+    let restore_context = ProcessorRuntimeContext {
+        runtime_handle: runtime_handle.clone(),
+        domain: domain.clone(),
+        held_rows,
+    };
+    let mut pending_restore = Some(PendingProcessorBranchRestore::new(restored_handoffs));
     let mut restore_attempt = None::<ProcessorBranchRestoreAttempt>;
     let quiesce_counters = nervix_primitives::expect_lint!(
         nervix::lifecycle_call,
@@ -138,6 +200,9 @@ pub(in crate::runtime) async fn run_processor_unit(
         // interaction therefore delivers each dequeued batch unchanged.
         .map(|(relay, receiver)| RelayInteractionInput::immediate(relay, receiver))
         .collect();
+    // The dispatch of a batch waits for the partition's owner outside the interaction, and the stop
+    // ends that wait too.
+    let stop = shutdown_rx.clone();
     let mut interaction = RelayInteraction::with_commands(
         interaction_inputs,
         shutdown_rx,
@@ -169,15 +234,17 @@ pub(in crate::runtime) async fn run_processor_unit(
     // event waits.
     let mut ending = None::<UnitEnding>;
     let mut owner_removal_due = false;
-    // Whether the unit brought windows back from running copies and has yet to compare their
-    // branches with its partition's list. A node recovers that list apart from the copies, so the
-    // list can lack a branch whose window came back: the unit ends that branch, and reports the
-    // rows its copy held as lost.
-    let mut windows_await_list = false;
+    // Whether the unit brought windows back from running copies, or a reorderer's branches back
+    // with the rows of theirs, and has yet to compare those branches with its partition's list. A
+    // node recovers that list apart from the copies, so the list can lack a branch whose copy came
+    // back: the unit ends that branch, and reports the rows its copy held as lost.
+    let mut copies_await_list = false;
     let mut reads_open = true;
     // The offers of the unit's lifecycle that its new branches ask for. A WASM branch is offered as
     // it is installed instead, because it acknowledges nothing before its replicas know it.
     let mut lifecycle_offers = LifecycleOffers::new();
+    // The save of the unit's lifecycle that its installed claims wait for, beside this loop.
+    let mut claimed_lifecycle_save = ClaimedLifecycleSave::default();
     loop {
         nervix_primitives::task::consume_budget().await;
         // The observation registers for the freeze's next change before it is read, so a frozen
@@ -208,14 +275,14 @@ pub(in crate::runtime) async fn run_processor_unit(
             break;
         }
         let mut did_scheduled_work = false;
-        if let Some(restore) = pending_restore.as_ref()
+        if let Some(restore) = pending_restore.as_mut()
             && restore_attempt.is_none()
-            && Instant::now() >= restore.retry_at()
+            && restore.attempt_due()
         {
             restore_attempt = Some(nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "the processor task begins an attempt to restore its branch lifetimes at start \
-                 and again only after a failed attempt's backoff",
+                 and again only once what a failed attempt waited for arrived",
                 restore.begin(&restore_context, &template)
             ));
         }
@@ -241,7 +308,7 @@ pub(in crate::runtime) async fn run_processor_unit(
             let installed = nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "the processor task installs the branch lifetimes it restored before it accepts \
-                 input, and a failed attempt retries only after its backoff",
+                 input, and a failed attempt waits for what can end its cause",
                 restore.finish(
                     attempt,
                     &restore_context,
@@ -251,23 +318,24 @@ pub(in crate::runtime) async fn run_processor_unit(
                 )
             );
             match installed {
-                Ok(recoveries) => {
+                Ok(continued_copies) => {
                     pending_restore = None;
                     lifecycle_offers.resumed(parts.appearances());
-                    if recoveries.any() && template.parametrizer.is_some() {
-                        windows_await_list = true;
+                    if continued_copies && template.parametrizer.is_some() {
+                        copies_await_list = true;
                         owner_removal_due = true;
                     }
                     if let (Some(transition), Some(reports)) =
                         (template.partition_transition.clone(), claim_reports.clone())
                     {
-                        // Each claim parks one batch of its key's input; a unit parks no more than
-                        // its input relay's owner buffers.
+                        // The template resolves only the relays the unit writes to, never the one
+                        // it reads, so a unit parks one batch of keys it still locates or claims,
+                        // and one more of keys whose installed claims wait for a stored lifecycle.
                         let capacity = match template.relays.get(&template.root_relay) {
                             Some(relay) => relay.services.owner_capacity(),
                             None => 1,
                         };
-                        moves = Some(nervix_primitives::expect_lint!(
+                        let begun = nervix_primitives::expect_lint!(
                             nervix::lifecycle_call,
                             "a unit in a partition transition begins its moves once, after its \
                              restore installed its branches",
@@ -280,16 +348,37 @@ pub(in crate::runtime) async fn run_processor_unit(
                                 reports,
                                 capacity,
                             )
-                        ));
+                        );
+                        // A key the unit brought back may live on in the unit that took it over
+                        // since. The unit ends such a copy, which its partition's table does not
+                        // name, before it takes the key's next input.
+                        if begun.may_owe_forgets() {
+                            owner_removal_due = true;
+                        }
+                        moves = Some(begun);
                     }
                 }
                 Err(error) => {
-                    warn!(
-                        domain = domain.as_str(),
-                        processor = processor.as_str(),
-                        error = %format_args!("{error:#}"),
-                        "failed to restore processor branches; their input waits for the next attempt"
-                    );
+                    if restore.has_failed() {
+                        // Nothing this node announces ends the failure, so it fails the same way
+                        // however often it is tried.
+                        tracing::error!(
+                            domain = domain.as_str(),
+                            processor = processor.as_str(),
+                            error = %format_args!("{error:#}"),
+                            "failed to restore processor branches; this node makes no further \
+                             attempt, and their input waits until the processor moves or this \
+                             node restarts"
+                        );
+                    } else {
+                        debug!(
+                            domain = domain.as_str(),
+                            processor = processor.as_str(),
+                            error = %format_args!("{error:#}"),
+                            "processor branches wait to restore until what they read arrives on \
+                             this node"
+                        );
+                    }
                 }
             }
             did_scheduled_work = true;
@@ -327,66 +416,63 @@ pub(in crate::runtime) async fn run_processor_unit(
             if let Some(parametrizer) = template.parametrizer.as_ref() {
                 let read = parts.read();
                 let node = parts.node().clone();
+                let lists = UnitBranchLists {
+                    runtime: &runtime_handle,
+                    domain: &domain,
+                    parametrizer,
+                    transition: template.partition_transition.as_ref(),
+                };
                 // Whether this node knew, for every branch, the table that decides about it.
                 let mut every_branch_compared = true;
                 let stale = read.held(&node).filter_map(|held| {
                     let key = held.key;
-                    let branch_key = key.as_ref()?;
-                    let Ok(current) = runtime_handle.entrypoint_branch_incarnation(
-                        &domain,
-                        parametrizer,
-                        branch_key,
-                    ) else {
-                        every_branch_compared = false;
-                        return None;
-                    };
-                    // The owner can move the lifetime to another partition before that
-                    // partition's processor claims the state. Retain the old handle while any
-                    // published owner view still holds this incarnation, including a draining
-                    // old view. An eviction has no such owner and can be removed here.
-                    if current.is_none()
-                        && let Some(transition) = template.partition_transition.as_ref()
-                        && transition.misplaces(&key)
-                    {
-                        let held_by_view = runtime_handle.branch_partition_views_hold_incarnation(
-                            &domain,
-                            parametrizer,
-                            transition,
-                            branch_key,
-                            held.incarnation,
-                        );
-                        if held_by_view.is_none() {
+                    match lists.find(&key, held.incarnation) {
+                        ListedLifetime::Named => return None,
+                        ListedLifetime::Unknown => {
                             every_branch_compared = false;
-                        }
-                        if held_by_view != Some(false) {
                             return None;
                         }
+                        ListedLifetime::Unnamed => {}
                     }
-                    (current != Some(held.incarnation)).then_some(key)
+                    // While a claim waits for its stored lifecycle, none of its key's input ran
+                    // yet, and ending its branch would lose the state it brought. A table that
+                    // does not name the key can have missed a publication: the key's first input
+                    // reads it again from the partition's owner, and the unit then compares the
+                    // branch once more.
+                    if let Some(moves) = moves.as_ref()
+                        && moves.holds_input_of(&key)
+                    {
+                        return None;
+                    }
+                    Some(key)
                 });
-                let lost_windows = begin_owner_removals(
+                let lost_copies = begin_owner_removals(
                     &restore_context,
                     &template,
                     stale,
                     &mut parts,
                     &mut steps,
                 );
-                if windows_await_list {
+                // A branch that holds back the rows it continued with learns here that the list
+                // names it, and passes them on.
+                let branches_wait = nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "a unit tells the branches its restore brought back what its partition's list \
+                     says when the list changes and at its maintenance cadence",
+                    lists.confirm(&parts)
+                );
+                if copies_await_list {
                     nervix_primitives::expect_lint!(
                         nervix::lifecycle_call,
-                        "a unit compares the windows its restore brought back with its \
-                         partition's list once",
-                        WindowRecoveries::report_lost_branches(
-                            &runtime_handle,
-                            &domain,
-                            &ModelName::from(&processor),
-                            lost_windows,
-                        )
+                        "a unit compares the copies its restore brought back with its partition's \
+                         list once",
+                        report_lost_copies(&restore_context, &template, lost_copies)
                     );
-                    windows_await_list = !every_branch_compared;
+                    copies_await_list = !every_branch_compared || branches_wait;
                 }
                 if let Some(moves) = moves.as_mut() {
                     moves.retain_held(&parts);
+                    moves.settle_owed_forgets(&runtime_handle, &domain, &mut parts);
                 }
             }
             owner_removal_due = false;
@@ -407,14 +493,6 @@ pub(in crate::runtime) async fn run_processor_unit(
         {
             owner_removal_due = true;
             next_expiration_scan = Instant::now() + expiration_scan_interval;
-            did_scheduled_work = true;
-        }
-        if let Some(moves) = moves.as_mut()
-            && moves
-                .next_retry()
-                .is_some_and(|retry_at| Instant::now() >= retry_at)
-        {
-            moves.retry_due(&runtime_handle, &domain, &template);
             did_scheduled_work = true;
         }
         // A reset offers and confirms the branch lifecycle it changes itself, from its preparation
@@ -464,6 +542,20 @@ pub(in crate::runtime) async fn run_processor_unit(
         {
             did_scheduled_work = true;
         }
+        // Whatever stored the lifecycle settles the installed claims it names. Claims that installed
+        // since the last save for them ask for another, which a reset holds back as it does the
+        // snapshots.
+        if let Some(moves) = moves.as_mut() {
+            moves.observe_stored_lifecycle(last_persisted_lru_lsm);
+            if snapshots_lifecycle && ending.is_none() {
+                moves.store_owed_lifecycle(
+                    &mut claimed_lifecycle_save,
+                    &restore_context,
+                    &template,
+                    &parts,
+                );
+            }
+        }
         if did_scheduled_work {
             continue;
         }
@@ -481,9 +573,6 @@ pub(in crate::runtime) async fn run_processor_unit(
             // build, a step, a reset or the unit wakes the task for the rest: the expiry scan
             // waits for a build, a step that changes single branches or visits every branch, and
             // the unit's end, and the lifecycle snapshot and offers wait for a reset.
-            let restore_retry = pending_restore
-                .as_ref()
-                .map(PendingProcessorBranchRestore::retry_at);
             let expiry_scan = (template.parametrizer.is_some()
                 && pending_restore.is_none()
                 && pending_build.is_none()
@@ -497,26 +586,20 @@ pub(in crate::runtime) async fn run_processor_unit(
             } else {
                 None
             };
-            let claim_retry = moves.as_ref().and_then(ProcessorPartitionMoves::next_retry);
-            [
-                restore_retry,
-                expiry_scan,
-                lifecycle_snapshot,
-                lifecycle_offer,
-                claim_retry,
-            ]
-            .into_iter()
-            .flatten()
-            .min()
-            .map(|due| {
-                due.checked_duration_since(Instant::now())
-                    .unwrap_or(Duration::ZERO)
-            })
+            [expiry_scan, lifecycle_snapshot, lifecycle_offer]
+                .into_iter()
+                .flatten()
+                .min()
+                .map(|due| {
+                    due.checked_duration_since(Instant::now())
+                        .unwrap_or(Duration::ZERO)
+                })
         };
         let wake = match maintenance_timeout {
-            Some(timeout) => match nervix_primitives::expect_lint!(
-                nervix::undeclared_timer,
-                "Rechecks a failed branch restore or partition claim alongside branch maintenance. https://app.clickup.com/t/86bd9guq8",
+            Some(timeout) => match nervix_primitives::declare_timer!(
+                deadline,
+                "Wakes the unit when its branch expiry scan, its next lifecycle snapshot or its \
+                 next lifecycle offer falls due",
                 RuntimeWake::after(timeout)
             ) {
                 Ok(wake) => wake,
@@ -569,10 +652,16 @@ pub(in crate::runtime) async fn run_processor_unit(
                     }
                     () = until_restore_progresses(&mut restore_attempt),
                         if restore_attempt.is_some() => UnitEvent::Progressed,
+                    () = until_restore_due(&mut pending_restore),
+                        if restore_attempt.is_none()
+                            && pending_restore.as_ref().is_some_and(|restore| !restore.attempt_due())
+                        => UnitEvent::Progressed,
                     () = freeze.changed(), if ownership_frozen => UnitEvent::Progressed,
                     () = parts.changed() => UnitEvent::BranchTable,
                     () = lifecycle_offers.until_replicated(),
                         if lifecycle_offers.awaits_replica() => UnitEvent::Progressed,
+                    saved = claimed_lifecycle_save.until_ended(),
+                        if claimed_lifecycle_save.runs() => UnitEvent::LifecycleSaved(saved),
                     built = until_built(&mut pending_build), if pending_build.is_some() => {
                         UnitEvent::Built(built.map(Box::new))
                     }
@@ -709,6 +798,15 @@ pub(in crate::runtime) async fn run_processor_unit(
                     || reset_fence.is_some();
                 continue;
             }
+            UnitEvent::LifecycleSaved(saved) => {
+                // A save that outlived the unit's moves has no claim left to settle.
+                if let Some(moves) = moves.as_mut()
+                    && moves.lifecycle_saved(&domain, saved)
+                {
+                    next_lru_snapshot = Instant::now();
+                }
+                continue;
+            }
             UnitEvent::Built(built) => {
                 progress = progress
                     .checked_add(1)
@@ -721,6 +819,8 @@ pub(in crate::runtime) async fn run_processor_unit(
                     domain: &domain,
                     template: &template,
                     domain_clock: &domain_clock,
+                    held_rows: &restore_context.held_rows,
+                    stop: &stop,
                 };
                 nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
@@ -851,6 +951,8 @@ pub(in crate::runtime) async fn run_processor_unit(
                         domain: &domain,
                         template: &template,
                         domain_clock: &domain_clock,
+                        held_rows: &restore_context.held_rows,
+                        stop: &stop,
                     },
                     &mut parts,
                     input.relay,
@@ -1221,6 +1323,8 @@ pub(in crate::runtime) async fn run_processor_unit(
                     domain: &domain,
                     template: &template,
                     domain_clock: &domain_clock,
+                    held_rows: &restore_context.held_rows,
+                    stop: &stop,
                 },
                 &mut parts,
                 input.relay,
@@ -1245,6 +1349,11 @@ pub(in crate::runtime) async fn run_processor_unit(
         Some(UnitEnding::Handoff(response)) => handoff_response = Some(response),
         Some(UnitEnding::Discard(response)) => discard_response = Some(response),
         Some(UnitEnding::Stopped) | None => {}
+    }
+    // Nothing of the unit is stored once it has ended, so its end waits for a save that writes.
+    let saved = claimed_lifecycle_save.finish().await;
+    if let Some(moves) = moves.as_mut() {
+        moves.lifecycle_saved(&domain, saved);
     }
 
     // A drop destroys the unit at once: nothing it took in is processed or published, and every
@@ -1296,6 +1405,8 @@ pub(in crate::runtime) async fn run_processor_unit(
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
+            held_rows: &restore_context.held_rows,
+            stop: &stop,
         };
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
@@ -1307,45 +1418,69 @@ pub(in crate::runtime) async fn run_processor_unit(
     // An attempt still in progress ends here: its build gives up its place in line and drops the
     // branches it built unstarted, so the task's successor, or its next start, restores them.
     drop(restore_attempt);
+    let mut final_lifecycle = FinalLifecycle {
+        handed_over_from: match initial_lru_placement {
+            Ok(initial) if handoff_response.is_some() => Some(initial),
+            Ok(_) | Err(_) => None,
+        },
+        last_persisted_lru_lsm,
+    };
     if let Some(moves) = moves.as_mut() {
+        // The branch of an installed claim runs here, and only the stored lifecycle its input
+        // waits for is missing. The unit's end stores one, so that input is delivered with the
+        // rest of the unit's work in motion, unless this node's table no longer names the branch.
+        if moves.awaits_stored_lifecycle(&parts) {
+            let stored = nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "a unit that ends stores the lifecycle its installed claims wait for once",
+                final_lifecycle.store(&restore_context, &template, Some(&parts))
+            );
+            match stored {
+                Ok(()) => {
+                    for input in moves.settle_installed(&runtime_handle, &domain, &parts) {
+                        nervix_primitives::task::consume_budget().await;
+                        let undelivered = deliver_processor_node_input_at_unit_end(
+                            ProcessorNodeDispatchContext {
+                                runtime_handle: &runtime_handle,
+                                domain: &domain,
+                                template: &template,
+                                domain_clock: &domain_clock,
+                                held_rows: &restore_context.held_rows,
+                                stop: &stop,
+                            },
+                            &mut parts,
+                            input,
+                        )
+                        .await;
+                        if let Some(input) = undelivered {
+                            refuse_unsettled_input(input);
+                        }
+                    }
+                }
+                Err(error) => warn!(
+                    domain = domain.as_str(),
+                    processor = processor.as_str(),
+                    error = %format_args!("{error:#}"),
+                    "failed to store the branch lifecycle that names claimed keys as their unit \
+                     ended; their input is refused"
+                ),
+            }
+        }
         // Input still waiting for its key's claim cannot be handed over with the key's state,
         // which stays in its holder: it is refused, and its source sends it again.
         for input in moves.drain_parked() {
-            for ack in input.batch.acks.iter() {
-                ack.no_ack("the processor unit stopped before its key's claim settled");
-            }
-            drop(input.work);
+            refuse_unsettled_input(input);
         }
     }
-    let final_lifecycle = if handoff_response.is_some()
-        && let Ok(initial) = initial_lru_placement
-        && let Ok(placement) = branch_lru_placement(&runtime_handle, &domain, &template)
-        && initial != placement
-    {
-        nervix_primitives::expect_lint!(
-            nervix::lifecycle_call,
-            "a processor handoff checkpoints the lifecycle for rollback and the replacement",
-            handoff_branch_lru_snapshot(
-                &runtime_handle,
-                initial,
-                placement,
-                pending_restore.is_none().then_some(&parts),
-            )
+    let final_lifecycle = nervix_primitives::expect_lint!(
+        nervix::lifecycle_call,
+        "terminal teardown or a handoff stores the lifecycle the unit leaves once",
+        final_lifecycle.store(
+            &restore_context,
+            &template,
+            pending_restore.is_none().then_some(&parts),
         )
-    } else {
-        nervix_primitives::expect_lint!(
-            nervix::lifecycle_call,
-            "explicit checkpoint cadence or terminal teardown captures one branch lifecycle \
-             generation; the record path does not invoke it",
-            persist_branch_lru_snapshot(
-                &runtime_handle,
-                &domain,
-                &template,
-                &parts,
-                &mut last_persisted_lru_lsm,
-            )
-        )
-    };
+    );
     if let Err(error) = final_lifecycle {
         warn!(
             domain = domain.as_str(),
@@ -1359,6 +1494,22 @@ pub(in crate::runtime) async fn run_processor_unit(
             // The successor restores the branches this task never installed.
             Some(restore) => restore.into_handoffs(),
             None => {
+                // A branch that still holds back the rows it continued with learns here whether
+                // its partition lists it, so an order key that ends with this unit releases them.
+                if copies_await_list && let Some(parametrizer) = template.parametrizer.as_ref() {
+                    nervix_primitives::expect_lint!(
+                        nervix::lifecycle_call,
+                        "a unit compares the copies its restore brought back with its partition's \
+                         list once more before it hands its branches over",
+                        UnitBranchLists {
+                            runtime: &runtime_handle,
+                            domain: &domain,
+                            parametrizer,
+                            transition: template.partition_transition.as_ref(),
+                        }
+                        .confirm(&parts)
+                    );
+                }
                 nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
                     "the ownership transfer transition captures and detaches its retained branch \

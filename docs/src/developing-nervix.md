@@ -312,13 +312,14 @@ or a certificate identity that disagrees with their protocol identity are reject
 resource transfer, and relay traffic use independent connection pools on this listener; bounded
 rkyv is the internal control encoding, while relay batches remain Arrow IPC.
 The server reads all three interconnect PEM files again only when SIGHUP asks it to [reload its
-files](node-settings.md#reloading-node-files). It applies a changed bundle only when the complete
+files](node-file-reload.md). It applies a changed bundle only when the complete
 replacement passes certificate, identity, and lifetime validation and every other file the reload
 reads passes too; an incomplete or invalid update leaves the active bundle in service until a later
 SIGHUP reads a corrected one.
 
 `RUST_LOG` selects what the node logs to standard output, `info` for every target when it is unset.
-Whatever it selects, the node never logs a dependency event that carries a record's payload; see
+Whatever it selects, the node never logs a dependency event that carries a record's payload, or a
+connector driver's event that repeats what a client's TLS file holds; see
 [The Node's Log](./errors-and-diagnostics.md#the-nodes-log).
 
 OpenTelemetry trace export is optional and uses the existing `tracing` instrumentation:
@@ -913,7 +914,12 @@ contracts. Classify a semantic outcome or modeled library contract with a reason
 contract. These classifications do not inherit module defaults. Standard-error hooks retain a
 complete report carrier. [Errors And Diagnostics](errors-and-diagnostics.md) owns the classification
 rules and the current carriers. `just validate-typed-errors` separately guards textual
-`Result<_, String>` source, including inactive forms.
+`Result<_, String>` source, including inactive forms. `nervix::caught_panic` refuses a panic catch,
+rethrow, hook, task join error panic accessor or binding panic adapter outside a function that
+declares the `nervix::panic_boundary(process|client|guest|join, reason = "...")` kind allowed to
+use it, and `just validate-panic-boundaries` applies the same rule to source text, inactive `cfg`
+code and macro bodies included
+([Panics End The Process](errors-and-diagnostics.md#panics-end-the-process)).
 
 The JSON output records resolved APIs, spans, owner variants, expansions, source contracts,
 compiled configurations and generated/external exclusions. It is generated evidence under
@@ -955,6 +961,7 @@ its semantic fixtures and the structural scanner tests with:
 
 ```bash
 just validate-typed-errors
+just validate-panic-boundaries
 just ratchet
 just test-typed-ratchet-compiler
 just test-typed-ratchet-contracts
@@ -1410,8 +1417,8 @@ request without the label still checks the book's structure and its tooling.
 
 ### Credential Storage Release Note
 
-This revision requires the `raft_4382140c511c2408_*` consensus namespace
-and `ClusterState` encoding 109. A stored state with a different namespace or encoding fails with
+This revision requires the `raft_2bb43c701b924e71_*` consensus namespace
+and `ClusterState` encoding 112. A stored state with a different namespace or encoding fails with
 `invalid consensus record storage; recreate the node's stored state` before user records or log
 entries are decoded. Recreate the node's stored state; no credential conversion is performed.
 User backup records require version 3 and contain the complete typed credential and the user's

@@ -123,6 +123,7 @@ impl Fixture {
         let mut states = Vec::new();
         for index in 0..instances {
             let placement = RuntimeStatePlacement {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
                 domain: domain.clone(),
                 state: RuntimeState::KafkaOffset,
                 kind: ModelKind::Ingestor,
@@ -398,6 +399,7 @@ async fn a_failed_swap_refuses_no_commit_of_a_unit_it_kept_running() {
         unit_ref.clone(),
         IngestorRuntime {
             shutdown: StdArc::new(shutdown),
+            cut: CancellationToken::new(),
             parametrized: Vec::new(),
             tasks: Vec::new(),
             endpoint_intake: None,

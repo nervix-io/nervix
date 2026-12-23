@@ -573,7 +573,13 @@ pub(super) async fn flush_generator_rows(
     batch.claim_once(&held.pool);
     let _output = held.line.hold_shared(batch.held_bytes());
     let admitted = match runtime
-        .ingest_stream_boundary_message(domain, output_relay, output_services, &batch)
+        .ingest_stream_boundary_message(
+            domain,
+            output_relay,
+            output_services,
+            &batch,
+            OwnerEntry::Produced,
+        )
         .await
     {
         Ok(()) => batch.acks.len(),

@@ -168,34 +168,44 @@ A `STOP` is graceful and has no time limit of its own. It runs in this order:
 
 1. **Intake stops.** On every node the domain's ingestors stop taking input, whatever their
    `ON QUIESCE` mode, its generators stop producing, and its client producers stay attached with
-   admission suspended. The domain's endpoints are withdrawn, so a request that arrives later is
-   answered `404`; one that reached an endpoint without being admitted is answered `503`, and a
-   request admitted before the stop gets its real answer. The domain shows `status: stopping`.
+   admission suspended. What an ingestor had already read when the stop reached it still comes in.
+   The domain's endpoints are withdrawn, so a request that arrives later is answered `404`; one that
+   reached an endpoint without being admitted is answered `503`, and a request admitted before the
+   stop gets its real answer. The domain shows `status: stopping`.
 2. **Messages in motion finish.** The domain's graph keeps running, and so does its clock. Every
    collector, route buffer and emitter buffer is flushed whatever its cadence, and a publish attempt
    already on the wire runs to its outcome. The stop waits, with no limit, until nothing is in
-   motion: no step in hand, no batch queued for a consumer that takes it, no publish on the wire.
+   motion: no ingestor still finishing a read, no admitted request or client batch still on its way
+   to a relay, no step in hand, no batch queued for a consumer that takes it, no publish on the
+   wire.
 3. **Held work is cut and reported.** Work that cannot move on does not hold the stop open: messages
    a `REQUIRED WAIT` retains, records an emitter holds for a retry, rows a reorderer or correlator
    holds until their time or their partner, and work queued behind any of them. Until each kind
    has a saved form, the stop cuts it as stopping always has: its sources hear "not processed", so
    an acknowledged source delivers it again after `START` and a `MODE NO ACK` source loses it. The
    rows a window retains are not held work: the window confirmed each as it admitted it, so they
-   stay in its saved state, nothing about them is cut and no source sends them again. An
+   stay in its saved state, nothing about them is cut and no source sends them again. A reorderer
+   saves the rows it holds only so that a crash does not lose them: the stop cuts them, and its last
+   copy is an empty one, so no row returns beside the one its source sends again. An
    ingestor's pause buffer, retained for a pause still open at the stop, is discarded.
 4. **The domain's tasks end** and the final snapshot is written. Apart from what step 3 cuts, a
    graceful stop negatively acknowledges nothing and drops nothing.
 
 `STOP ENFORCE AFTER <duration>;` ends the domain's tasks at once once its time has passed: work
 still in motion is answered "not processed", the last snapshot of every processor's branch state is
-left as it was, and the answer says the stop was enforced and lists what it cut. A window branch
-continues from that snapshot after `START`, without the rows it confirmed after it ([Window
-Acknowledgements And Recovery](processors.md#window-acknowledgements-and-recovery)). A zero duration
-enforces at once. `STOP CANCEL AFTER <duration>;` withdraws its request once its time has passed: a
-domain left with no request runs on, intake resumes, its endpoints are published again, and nothing
-is cut. The answer of a cancelled request fails, says it was cancelled and names what the stop was
-waiting for. A statement carries at most one of the two clauses; each counts from when its command
-was admitted.
+left as it was, and the answer says the stop was enforced and lists what it cut. A request or a
+client batch that an ingestor still has in hand is cut too, and its client hears that the outcome is
+unknown, because some of its records can have reached the graph already. A window branch continues
+from that snapshot after `START`, without the rows it confirmed after it ([Window Acknowledgements
+And Recovery](processors.md#window-acknowledgements-and-recovery)). A reorderer branch continues
+with the rows it held at its last snapshot, although the answer lists them as cut: their sources
+were told that they were not processed, so a source that sends them again has them passed on twice,
+and the rows of a `MODE NO ACK` source are not lost ([Held Rows When A Node Is
+Lost](processors.md#held-rows-when-a-node-is-lost)). A zero duration enforces at once. `STOP CANCEL
+AFTER <duration>;` withdraws its request once its time has passed: a domain left with no request
+runs on, intake resumes, its endpoints are published again, and nothing is cut. The answer of a
+cancelled request fails, says it was cancelled and names what the stop was waiting for. A statement
+carries at most one of the two clauses; each counts from when its command was admitted.
 
 A `STOP` that finds the domain stopping joins its stop as a request of its own. The earliest
 `ENFORCE` of any request ends the stop for all of them, and a `CANCEL` withdraws only its own
@@ -245,7 +255,7 @@ stop waits. Each count has its own unit:
 
 | In the answer | What it counts |
 | --- | --- |
-| `steps and batches in hand` | Steps a node was running, and batches it had queued, collected or buffered for a route |
+| `steps and batches in hand` | Steps a node was running, requests and client batches an ingestor had admitted and not yet handed to its routes, and batches a node had queued, collected or buffered for a route |
 | `batches being delivered` | Batches a relay held for consumers that take them; a batch waiting for attached and for detached consumers counts once for each of the two |
 | `a relay admitting a batch` | The relay itself, once, when it took a batch while its node looked at what the domain held |
 | `records still to publish` | Records an emitter held to publish and its connector had not confirmed, the records of a publish on the wire included |

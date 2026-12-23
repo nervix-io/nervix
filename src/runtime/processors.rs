@@ -8,6 +8,7 @@
 use std::{collections::VecDeque, num::NonZeroUsize, time::Duration};
 
 use ahash::HashMap;
+use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
@@ -15,7 +16,7 @@ use nervix_models::{
     CorrelatorMatchPolicy, FieldName, FieldPath, InferencerExecutionMode,
     InferencerTensorDeclaration, MessageErrorClass, MessageErrorOperation, ModelKind, ModelName,
     NodeUnitRef, ParametrizerName, RaisedMessageError, RelayName, ResourceName, RouteConstruction,
-    Timestamp,
+    Timestamp, i256,
 };
 use nervix_primitives::sync::{Arc, StdArc};
 use nervix_roto::UdfExecutor;
@@ -32,14 +33,14 @@ use ordered_float::OrderedFloat;
 use sorted_vec::SortedSet;
 
 use super::{
-    BranchBufferDeadline, BranchBufferTimer, BranchBufferTimingResult, BranchRuntime, BranchScope,
-    CompiledDeduplicatorKeyProgram, CompiledProgramWithMaterializedInterest, CorrelatorBranchState,
-    DeduplicatorKeyspace, DomainClock, DomainExecutionSnapshot, HeldReordererBatch,
-    HeldRowsJournal, HeldRowsSnapshot, KeyPartErrors, PendingMaterializedBatch,
-    RelayBoundaryServices, RelayMessage, RelayRecordBatch, ReplicatedWasmProcessorState,
-    ReplicatedWindowProcessorState, RuntimeFlushPolicy, RuntimeInputCollectPolicy,
-    RuntimeInputCollector, SharedRemoteAckTiming, WasmGuestStateResetFence, WasmLiveInstance,
-    WindowAccumulatorPlan, WindowProcessorState,
+    BranchBufferDeadline, BranchBufferTimer, BranchBufferTimingResult, BranchKey, BranchRuntime,
+    BranchScope, CompiledDeduplicatorKeyProgram, CompiledProgramWithMaterializedInterest,
+    CorrelatorBranchState, DeduplicatorKeyspace, DomainClock, DomainExecutionSnapshot,
+    HeldReordererBatch, HeldRowSchemas, HeldRowsCopy, HeldRowsJournal, HeldRowsSnapshot,
+    KeyPartErrors, PendingMaterializedBatch, RelayBoundaryServices, RelayMessage, RelayRecordBatch,
+    ReplicatedWasmProcessorState, ReplicatedWindowProcessorState, RuntimeFlushPolicy,
+    RuntimeInputCollectPolicy, RuntimeInputCollector, SharedRemoteAckTiming,
+    WasmGuestStateResetFence, WasmLiveInstance, WindowAccumulatorPlan, WindowProcessorState,
     inferencer::{InferenceSession, PreparedInference},
 };
 use crate::{
@@ -239,6 +240,29 @@ pub(super) struct BranchTemplate {
     pub(super) partition_transition: Option<super::partition_claims::UnitPartitionTransition>,
 }
 
+impl BranchTemplate {
+    /// Whether `key` left this processor unit for good, so that a stored lifecycle which still
+    /// names it is outdated.
+    ///
+    /// The unit forgets a moved key in memory, and the next lifecycle it stores records that, so a
+    /// crash in between leaves a lifecycle that names the key. A partition transition ends only
+    /// once no unit holds a key its partition count places in another one. Outside a transition
+    /// such a key therefore goes on in that unit, or has ended there. An inherited parametrizer's
+    /// keys are placed by their external producer, so its partition count tells nothing about them.
+    pub(super) fn has_moved_away(&self, key: &Option<BranchKey>) -> bool {
+        if self.partition_transition.is_some() {
+            return false;
+        }
+        // Every relay the processor feeds has its exact parametrizer, and the unit's plan binds the
+        // services of those relays under the partition count the unit runs with.
+        let Some(relay) = self.relays.values().next() else {
+            return false;
+        };
+        let partitioning = relay.services.partitioning;
+        !partitioning.is_inherited() && partitioning.places_outside(self.owner.unit, key)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct IngestorRouteTemplate {
     pub(super) branch: BranchTemplate,
@@ -290,7 +314,9 @@ pub(super) enum RelayProcessorOperationTemplate {
     },
     Reorderer {
         output_routes: RelayProcessorOutputsTemplate,
-        order_by: Vec<nervix_models::Expression>,
+        order_by: crate::registry::ProcessorKeyPlan,
+        /// What the rows a branch holds are, for the copy it keeps of them.
+        held_schemas: Arc<HeldRowSchemas>,
         max_time: Duration,
         compiled_program: Option<CompiledReordererProgram>,
     },
@@ -402,11 +428,16 @@ pub(super) enum RelayProcessorOperationNode {
     },
     Reorderer {
         output_routes: RelayProcessorOutputsNode,
-        order_by: Vec<nervix_models::Expression>,
+        order_by: crate::registry::ProcessorKeyPlan,
         max_time: Duration,
         compiled_program: Option<Box<CompiledReordererProgram>>,
+        /// What each route holds. Every batch the branch takes reaches every route, and a route
+        /// releases everything it holds at once, so each route holds the newest batches of the
+        /// route that holds the most.
         output_buffers: Vec<ReordererOutputBuffer>,
         arrival_sequence: u64,
+        /// The copy of what the routes hold that outlives this branch task.
+        held_copy: HeldRowsCopy,
     },
     Correlator {
         output_routes: RelayProcessorOutputsNode,
@@ -927,7 +958,7 @@ pub(super) struct CompiledReordererProgram {
     pub(super) program: Arc<VmCompiledProgram>,
     pub(super) key_column_offset: usize,
     pub(super) key_count: usize,
-    /// What each `BY` part reports when it cannot be computed for a row.
+    /// What each `SET` assignment of the key reports when it cannot be computed for a row.
     pub(super) part_errors: KeyPartErrors,
 }
 
@@ -1090,6 +1121,11 @@ impl ReordererOutputBuffer {
 
     pub(super) fn is_empty(&self) -> bool {
         self.pending.is_empty()
+    }
+
+    /// How many batches this route holds.
+    pub(super) fn held_batches(&self) -> usize {
+        self.pending.len()
     }
 
     pub(super) fn first_received_at(&self) -> Option<Timestamp> {
@@ -1268,6 +1304,10 @@ pub(super) enum ReorderKeyPart {
     /// A `DURATION`, as its signed count of nanoseconds.
     Duration(i64),
     List(Vec<ReorderKeyPart>),
+    /// A `DECIMAL`, as its unscaled integer, boxed so every other part keeps its size. A key column
+    /// has one decimal type, so its scale is the column's, and equal numbers are equal integers
+    /// that order as the numbers do.
+    Decimal(Box<i256>),
 }
 
 impl ReorderKeyPart {
@@ -1276,6 +1316,7 @@ impl ReorderKeyPart {
         let capacity = match self {
             Self::Utf8(value) => value.capacity(),
             Self::Bytes(value) => value.capacity(),
+            Self::Decimal(_) => return super::state_memory::slots::<i256>(1),
             Self::List(values) => {
                 let slots = super::state_memory::slots::<Self>(values.capacity());
                 return values
@@ -1308,7 +1349,8 @@ impl ReorderKeyPart {
             | Self::Float32(_)
             | Self::Float64(_)
             | Self::Datetime(_)
-            | Self::Duration(_) => 0,
+            | Self::Duration(_)
+            | Self::Decimal(_) => 0,
         }
     }
 
@@ -1323,10 +1365,17 @@ impl ReorderKeyPart {
         }
     }
 
+    /// What a present decimal adds to the estimated Arrow payload of archived keys. A part does not
+    /// know its column's digits, so the wider column's bytes bound the narrower one's.
+    pub(super) fn projected_decimal_bytes() -> u64 {
+        nervix_models::DecimalWidth::Bits256.bytes().arch_into()
+    }
+
     /// A field's contribution to the estimated Arrow payload when grouping archived keys.
     pub(super) fn projected_bytes(&self) -> u64 {
         match self {
             Self::Utf8(_) | Self::Bytes(_) => self.value_bytes(),
+            Self::Decimal(_) => Self::projected_decimal_bytes(),
             Self::List(values) => values
                 .iter()
                 .map(Self::projected_bytes)
@@ -1654,12 +1703,12 @@ mod tests {
                 Expression::JsonValue {
                     document: Box::new(input_field(document)),
                     path: path.clone(),
-                    target: ParseAsType::F32,
+                    target: None,
                 },
                 Expression::TryJsonValue {
                     document: Box::new(input_field(document)),
                     path: path.clone(),
-                    target: ParseAsType::F32,
+                    target: Some(ParseAsType::F32),
                 },
                 Expression::JsonExists {
                     document: Box::new(input_field(document)),

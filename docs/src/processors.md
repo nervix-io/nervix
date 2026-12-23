@@ -24,15 +24,22 @@ Ordinary multi-source processors require every `FROM` relay to reference the sam
 Model. Merely having structurally equal schemas is not enough. The relays must also use the same
 exact parametrizer, or all be unparametrized.
 
-A domain's graph has no loops. Data never comes back to a relay it already passed: no chain of
-routes, `SEND TO` actions of error arms, a route's and the node's own alike, `ON CORRELATION TIMEOUT
-SEND TO` actions and reads of a relay's materialized state, a generator's `USING MATERIALIZED STATE`
-source included, leads from a relay back to itself. A node never writes into a relay it reads or
-whose state it reads, and two
-nodes never feed each other. Nervix refuses a statement, a transaction or a restore that would
-close a loop before any of it applies. The refusal names the loop in the order data would travel
-it, starting at the relay whose name sorts first, and names every hop that is not an ordinary
-route as `[error route]`, `[correlation timeout]` or `[state read]`:
+A domain's graph has no loops. Nervix refuses a graph in which data could return to a relay it
+already passed. If a junction reads `orders` and its own error arm sends to `orders`, a failed row
+would reach the same junction again. That write counts just as a normal route does.
+
+One place in the Model vocabulary, `Model::relay_access`, declares the relay connections for
+every kind of Model. It lists the relays a node reads rows from, the relays whose materialized
+state it reads (including a generator's `USING MATERIALIZED STATE` source), and each way the node
+writes rows. Writes include ordinary routes, `SEND TO` in a route's, node's or emitter's error
+arms, and `ON CORRELATION TIMEOUT SEND TO`. Graph validation and the
+[plans for changing a running graph](execution-plans.md#incremental-changes-and-rebuilds) read
+those same connections.
+
+A standalone change, each [transaction model run](transaction-quiescence.md#from-accepted-operations-to-execution-steps),
+and a restore must leave a loop-free graph. The refusal names the loop in the order data would
+travel it, starting at the relay whose name sorts first. It labels special hops as `[error route]`,
+`[correlation timeout]` or `[state read]`.
 
 ```text
 the graph of domain 'shop' would contain a loop: RELAY 'orders' → JUNCTION 'enrich' →[error route] RELAY 'orders'
@@ -208,6 +215,14 @@ constant record; `REQUIRED SKIP` suppresses the input successfully; and `REQUIRE
 message in memory, keeps its acknowledgement open, and applies backpressure. When state arrives,
 resolution restarts at the first declaration. Whole-branch eviction drops both state and suspended
 work.
+
+A retained message is released when the row it waits for arrives, whether the relay's unit runs on
+the processor's node or on another, with no polling interval. Its node learns of a row on another
+node from that node, which it asks once for all the units its retained messages wait on there.
+Until each branch keeps its own row, a key's first row in a relay unit also lets the messages
+retained for the unit's other keys read their own rows again; they stay retained while theirs are
+missing. A newer row of a key that already has one, or any row of another relay, wakes no retained
+message.
 
 `REQUIRED SKIP` and `REQUIRED WAIT` gate a node's input. Dependencies resolve once per batch, and
 every output route of that batch reads the same resolved values, including the constants bound by
@@ -409,10 +424,19 @@ each key expires `MAX TIME` after its archived first sighting.
 
 ## Reorderer
 
+Name the fields a reorderer orders its held rows by in a schema. The reorderer constructs one key in
+that schema for each input row, holds the row, and releases the rows it holds in the order of their
+keys. For example, events of one branch leave ordered by when they occurred, then by their sequence
+number:
+
 ```plexus
+CREATE SCHEMA event_order (occurred_at DATETIME, sequence U64);
+
 CREATE REORDERER ordered_notifications
   FROM notifications
-  BY input.occurred_at, input.sequence
+  BY SCHEMA event_order
+    INHERIT occurred_at
+    SET sequence = input.source_sequence
   MAX TIME 30s
   PARAMETRIZED BY by_tenant
   TO ordered_events
@@ -422,36 +446,63 @@ CREATE REORDERER ordered_notifications
 
 Ordering buffers and maximum-time release are independent per branch.
 
-A row's order key is the list of values its `BY` expressions compute, in written order. A part that
-evaluates to null is a value, which orders before every other value of its part. A part that cannot
-be computed, such as a division by zero, is not a value. Its row fails alone with an `evaluation`
-error of operation `reorder`, whose `error.operation_index` is the failing part's zero-based position
-and whose `error.fields` are the fields that part reads. The row never enters an ordering buffer, and
-the rows around it are held and released in key order as if it were absent. The error comes before
-any route, as [Message errors](#message-errors) describes.
+The key is constructed exactly as a deduplicator's key is: `INHERIT` copies fields of the same name
+from the input row before any `SET` assignment runs, `INHERIT ALL` and `INHERIT ALL EXCEPT` follow
+the transforming-route rules, and `SET` assigns fields in written order and may replace an inherited
+value or an earlier assignment. Bare names and `input.field` read the input row; `output.field`
+reads a key field initialized earlier. The key must have every required field assigned, with the
+exact declared type and sensitivity, and an unassigned optional field holds a typed null. A key
+needs `INHERIT`, `SET` or both.
+
+Keys compare field by field in the order the schema declares its fields, whatever order `INHERIT`
+and `SET` write them in: the first field whose values differ decides. A null orders before every
+other value of its field. Floats order as numbers, with equal signed zeros and the existing treatment
+of NaNs, and bytes compare byte by byte. Lists compare element by element, including nested lists:
+the first unequal element decides, a list that is a proper prefix of another orders first, and a
+present empty list is a value of its own, after a missing optional list. Rows with equal keys leave
+in the order they arrived, across batches too.
+
+A `SET` assignment that cannot be computed for a row, such as a division by zero, is not a value.
+Its row fails alone with an `evaluation` error of operation `reorder`, whose
+`error.operation_index` is the failing assignment's zero-based position among the written `SET`
+assignments and whose `error.fields` are the fields that assignment reads. The row never enters an
+ordering buffer, and the rows around it are held and released in key order as if it were absent. The
+error comes before any route, as [Message errors](#message-errors) describes.
+
+The registry refuses a key before the change commits when its schema does not exist or declares no
+field, when the construction leaves a required field unassigned or assigns a value of another type,
+or when it would lower a field's sensitivity; the refusal names the reorderer and the schema, as in
+`reorderer 'ordered_notifications' in domain 'production' BY compile failed for schema
+'event_order'`. A schema a reorderer orders by cannot be dropped, and an edit of its fields is
+validated against every reorderer that uses it, in the same transaction.
 
 ### Altering Reorderers
 
-`ALTER REORDERER` uses the same ordered common processor operations, plus `SET BY` and
+`ALTER REORDERER` uses the same ordered common processor operations, plus `SET BY SCHEMA` and
 `SET MAX TIME`:
 
 ```plexus
 ALTER REORDERER ordered_notifications
-  SET BY input.priority, input.occurred_at, input.sequence,
+  SET BY SCHEMA event_order INHERIT occurred_at SET sequence = input.sequence,
   SET MAX TIME 10s,
   SET COLLECT FOR 25ms MAX BATCH SIZE 1MiB,
   SET ATTACHED;
 ```
 
-`SET BY <expr>, ...` replaces the complete ordering expression list. `SET MAX TIME <duration>`
-changes only the maximum holding time. The shared input, filter, route, error arm,
+`SET BY SCHEMA <schema>`, followed by the new construction, replaces the complete key. `SET MAX TIME
+<duration>` changes only the maximum holding time. The shared input, filter, route, error arm,
 materialized-state, attachment, and parametrization operations have the same validation and ordering
 semantics as deduplicators and junctions.
 
-`MAX TIME` and the shared expression/configuration-only aspects are dynamic. Changing `BY` uses
-entity pause: the old ordering buffers are force-flushed while the input relays are gated, then the
-node task is replaced with the new ordering program. Structural shared operations also use entity
-pause.
+`MAX TIME` and the shared expression/configuration-only aspects are dynamic. Changing the key uses
+entity pause: the input relays are gated, every branch releases the rows it holds in the order of
+the key that admitted them, and then the node task is replaced with the new key program, which
+orders every later row. An edit of the key schema's fields changes the key too: it is a schema
+change, so it pauses the domain, and during the pause's drain every branch releases the rows it
+holds under the old key in the same way, while the rest of the domain still carries them on, before
+the domain resumes with the new key. A change that does not happen, such as one whose drain runs
+out, leaves the rows held. Changing only the labels of the key schema
+changes nothing the reorderer holds. Structural shared operations also use entity pause.
 
 ### Inspect Held Rows
 
@@ -459,21 +510,39 @@ pause.
 SHOW REORDERER ordered_notifications STATE pending
   LIMIT 100 FORMAT JSON;
 SHOW REORDERER ordered_notifications STATE pending
-  WHERE branch.tenant = 'alpha' FORMAT TEXT;
+  WHERE branch.tenant = 'alpha' AND ordering_key.sequence > 100 FORMAT TEXT;
 ```
 
 `SHOW REORDERER <name> STATE pending` reads the rows the reorderer holds back as one flat table. It
 takes the same ordered `WHERE`, `LIMIT ... AFTER` and `FORMAT` clauses, typed envelope, redaction,
 continuation and refusals as
-[`SHOW RELAY ... MATERIALIZED STATE`](relay.md#inspect-materialized-state). A row holds the input
-relay's fields, then `output`, the route it waits on numbered from `0` in declaration order as
-`DESCRIBE REORDERER` numbers its outputs; `order_key_1` onwards, one column per `BY` expression in
-the type that expression produces; `received_at`, when the batch holding the row arrived; and
-`release_at`, when the route releases what it holds: `MAX TIME` after its first held row arrived,
-or the route's `FLUSH EACH` deadline when that comes first. Every route holds its own rows, so a row
-waiting on two routes is listed once for each. An order key computed from a sensitive input or
-branch field is redacted like the field. Each branch lists its routes in order and, within a route,
-the rows in the order they arrived; rows are released in key order regardless.
+[`SHOW RELAY ... MATERIALIZED STATE`](relay.md#inspect-materialized-state). A row's `state.<column>`
+columns hold the input relay's fields, then `output`, the route it waits on numbered from `0` in
+declaration order as `DESCRIBE REORDERER` numbers its outputs; `received_at`, when the batch holding
+the row arrived; and `release_at`, when the route releases what it holds: `MAX TIME` after its first
+held row arrived, or the route's `FLUSH EACH` deadline when that comes first. The appended `output`,
+`received_at` and `release_at` take the first `<name>_<n>` no field of the input row holds when one
+of them already has their name. Every route holds its own rows, so a row waiting on two routes is
+listed once for each. Each branch lists its routes in order and, within a route, the rows in the
+order they arrived; rows are released in key order regardless.
+
+The key a row is ordered by follows as the table's `ordering_key.<field>` columns, one per field of
+the key schema, in its declaration order, with the field's declared name, type, nullability and
+sensitivity. A key field keeps its name even when a field of the input row has the same name, as an
+`INHERIT`ed field always does and a `SET` field often does: the scope keeps the two apart, so
+`state.priority` is the value the row arrived with and `ordering_key.priority` the value it is
+ordered by. `WHERE` reads a key field the same way, and a key field the key schema declares
+`SENSITIVE` is redacted like any sensitive field. Text writes each row with every column under its
+display name:
+
+```text
+{"partition":0,"branch.tenant":"east","state.priority":5,"state.sequence":2,"state.output":0,"state.received_at":"…","state.release_at":"…","ordering_key.priority":-5,"ordering_key.sequence":2}
+```
+
+JSON gives each column its `scope` (`ordering_key` for the key's fields), `name` and `display_name`.
+A client reads a key field by its scope, never by a column name, as [State
+Inspection](state-inspection.md#the-envelope) describes. No other table has `ordering_key` columns,
+and a `WHERE` that reads one on another table is refused as `unknown_column`.
 
 Each branch task answers the read at once with what it held at the end of its last batch, also while
 a batch of it waits for a worker or for memory, and the read copies a bounded selection of those
@@ -491,6 +560,10 @@ branches. A page read through another node also sets each row's body aside. A pa
 the bulk memory left cannot hold, with complete counts and a continuation, as a [window
 page](#inspect-retained-window-state) does. A page always returns its first row: when the owner's
 bulk memory cannot hold even that row now, the read waits for room for it rather than being refused.
+
+`DESCRIBE REORDERER` names the key in one line, `order by: SCHEMA event_order INHERIT occurred_at SET
+sequence = input.source_sequence`, the schema and construction as `SHOW CREATE REORDERER` writes
+them.
 
 `DESCRIBE REORDERER` reports, for each execution unit, the branches the reorderer runs and
 the rows and bytes they hold, after its placement lines:
@@ -514,10 +587,61 @@ rows: unavailable (owner_unavailable)
 state bytes: unavailable (owner_unavailable)
 ```
 
-`DESCRIBE REORDERER` also reports `persistent state: false` and `replicated state: false`: the rows
-a reorderer holds live only in its running branch tasks. No snapshot saves them and no replica
-copies them, so they are lost with their owner node, and a node's shutdown cuts them, as [Saving
-What The Node Holds](shutdown.md#saving-what-the-node-holds) describes.
+`DESCRIBE REORDERER` also reports `persistent state: true` and `replicated state: true`: the node
+saves the rows a reorderer holds, and its replicas keep a copy of them, as [Held Rows When A Node Is
+Lost](#held-rows-when-a-node-is-lost) describes.
+
+### Held Rows When A Node Is Lost
+
+Nervix keeps a copy of the rows a reorderer holds, on the disk of the node that runs it and on every
+replica. Suppose `ordered_notifications` holds 500 notifications of a `MODE NO ACK` source when its
+node is lost. With one replica, the node that takes over continues with the notifications of the
+last copy and releases them in the order of their keys. Without a replica, only the disk of the lost
+node has the copy: the node continues from it when it comes back before another node has taken over.
+
+A branch whose held rows changed publishes a new copy at most once per
+`--runtime-state-publication-interval`, one second by default. A replica receives it as soon as the
+node has saved it, and a node without replicas saves the newest one on the runtime state snapshot
+interval. The branch copies no row to publish and waits for no disk and no replica, so the copies
+hold up neither its input nor its output. They cost no write and no message for each row either: a
+reorderer that releases every row before the next publication writes nothing.
+
+After the loss of a node, a crash of the whole cluster, a power loss, or a stop that was enforced,
+every branch continues from its newest surviving copy:
+
+- **What it holds again.** Every row of the copy, with its key, its time of arrival and the route
+  that held it. A route releases its rows in key order at the deadline it had, in the domain's time,
+  and at once when that deadline has passed. A domain can start again at an earlier time than the
+  one it stopped at. A row that arrived later than that counts as arrived at the start, so neither
+  it nor a row behind it waits longer than `MAX TIME` and the route's `FLUSH` allow.
+- **What it lost.** The rows the branch took in after the copy. A source that waits for an
+  acknowledgement sends them again; a `MODE NO ACK` source does not.
+- **What can leave twice.** A row the copy holds that its source sends again too, because nobody had
+  acknowledged it, and a row its route released after the copy was taken.
+- **Who hears of it.** A restored row carries an acknowledgement of its own, as a generated row
+  does. Its source was answered already or sends the row again, so nothing about the restored one
+  reaches it. A pause, a stop and a backup treat the row like any other held row.
+
+A branch continues only while it still exists. Its parametrizer's partition keeps the list of
+branches, and that list reaches a replica apart from the copies, so either can be the older one. A
+restored branch therefore releases nothing until its node has found it in that list, or until a new
+row for it arrives, which only a branch in the list receives. A branch the list does not name has
+ended, and no row of its copy leaves, so the rows of an evicted branch never return.
+
+Each restore that continues any branch with rows is reported once at `info`:
+`reorderer branches continued with the rows of their last copies; a row a branch took in after its copy is lost unless its source sends it again`,
+with the `domain`, the `reorderer` and the number of `branches`. Branches that ended because the
+list does not name them are reported the same way:
+`reorderer branches ended because their parametrizer's list of branches does not name them; every row their copies held is lost`.
+No branch key appears.
+
+Planned operations carry no held row. A graceful `STOP`, a node's shutdown, `RELOCATE`,
+`DRAIN NODE`, a change of the partition count and an alteration that replaces the reorderer cut the
+rows it still holds and report them, and their sources hear that they were not processed. Before
+that, each branch publishes that it holds nothing, so no row is both sent again by its source and
+restored. After a stop that is enforced no branch publishes anything more: its answer lists the rows
+as cut, but their last copy stays, and the rows of that copy continue after `START`. A backup
+contains no row a reorderer holds.
 
 ## Window processor
 
@@ -784,29 +908,31 @@ model; see [Versioning](resources.md#versioning).
 ### Working memory
 
 Every `CREATE INFERENCER` states its working memory right after `FILE`: `WORKING MEMORY RELEASED` or
-`WORKING MEMORY RETAINED`. The clause has no default. It decides what a branch's model
-keeps, from one run to the next, of the memory a run computes in: the intermediate tensors between
-the model's operators and the tensors it answers with. Every branch runs its own copy of
-the model, so the choice applies once per branch.
+`WORKING MEMORY RETAINED`. The clause has no default. It decides what a model's session keeps,
+from one run to the next, of the memory a run computes in: the intermediate tensors between the
+model's operators and the tensors it answers with. A node loads one session of a model for every
+branch on it that runs the model with the same working memory, so the choice applies once per model
+on each node; branches that keep different working memory run sessions of their own.
 
 - `RELEASED` keeps nothing between runs. A run allocates each intermediate tensor when it needs it
-  and frees it when the run ends, so between runs a branch holds only its model: the weights and
+  and frees it when the run ends, so between runs the session holds only the model: the weights and
   the graph ONNX Runtime optimized from them. Memory a run frees goes back to the process, where
-  another branch's run can use it.
-- `RETAINED` keeps a run's working memory for the branch's next run, in a memory pool of the
-  branch's own and a memory plan for each set of input shapes it has run. A later run then
-  allocates almost nothing. The pool grows in steps that double and never shrinks, so until the
-  branch ends it keeps at least the largest working memory any of its runs needed and often more,
-  and a batched model keeps a plan for every batch size it runs.
+  any other run can use it.
+- `RETAINED` keeps a run's working memory for the session's next run, whichever branch's it is, in
+  one memory pool and one memory plan for each set of input shapes the session has run. A later run
+  then allocates almost nothing. The pool grows in steps that double and never shrinks, so until the
+  last branch that runs the session ends it keeps at least the most working memory its runs needed
+  at once and often more, and a batched model keeps a plan for every batch size it runs. The state
+  tensors the session's runs return to branches that carry `STATE` live in the pool too.
 
 `RELEASED` costs one allocation and one release per intermediate tensor in every run. That is
 noticeable only for a model made of many small operations, run on small batches: a model of 120
 small operations, run one message at a time, measured about 9% slower per run released than
 retained. A model whose operators do substantial work, or whose batch sizes vary, gains nothing
 measurable from `RETAINED` and keeps the most memory with it. No executor budget limits the memory
-`RETAINED` keeps, and it is kept once per branch, so choose `RETAINED` only for a model you have
-measured. `DESCRIBE INFERENCER` reports what the loaded models hold, retained working memory
-included, as `session bytes`; see [What A Model Session
+`RETAINED` keeps, so choose `RETAINED` only for a model you have measured. `DESCRIBE INFERENCER`
+reports the retained working memory with the model, as `session bytes`, and the working memory of
+runs in progress, as `run bytes`; see [What A Model Session
 Holds](capacity-planning.md#what-a-model-session-holds).
 
 `SHOW CREATE INFERENCER` renders the clause after `FILE`, and `DESCRIBE INFERENCER` reports it as
@@ -1017,8 +1143,9 @@ snapshot framing and ONNX session memory are outside that count. A stateless inf
 zero.
 
 For a running inferencer, the summary reports each execution unit's owner and replicas, the branches
-in its published state and their bytes, the model sessions its branches have loaded and the native
-memory those hold, and publication, persistence and replica progress:
+in its published state and their bytes, the loaded model sessions its branches run, each once, and
+the native memory those hold, the working memory of their runs in progress, and publication,
+persistence and replica progress:
 
 ```text
 owner: node-1
@@ -1026,8 +1153,9 @@ replicas: node-2
 branches: 2
 state bytes: 16
 private state bytes: 16
-sessions: 2
-session bytes: 8576512
+sessions: 1
+session bytes: 4325376
+run bytes: 0
 published revision: 7
 persisted revision: 7
 replica node-2 replicated revision: 7
@@ -1035,8 +1163,8 @@ replica node-2 replicated revision: 7
 
 `branches` counts the branches that publish carried state, so it is zero for a stateless inferencer
 whatever `sessions` reports. [What A Model Session
-Holds](capacity-planning.md#what-a-model-session-holds) says what `session bytes` covers and how it
-is measured.
+Holds](capacity-planning.md#what-a-model-session-holds) says what `session bytes` and `run bytes`
+cover and how they are measured.
 
 These are observations of immutable publications, not a synchronized state cut. Revisions
 are branch-local: a unit's revision at each stage is the highest branch revision observed at that
@@ -1292,9 +1420,11 @@ alive, so the byte count is the logical Arrow bytes of the batches the held reco
 batch counted once however many of its records are pending.
 
 `DESCRIBE CORRELATOR` reports the same `branches:`, `rows:` and `state bytes:` lines as
-`DESCRIBE REORDERER`, counting the records of both sides, and the same `persistent state: false` and
-`replicated state: false` lines: the records a correlator holds live only in its running branch
-tasks too, and no snapshot or replica keeps them.
+`DESCRIBE REORDERER`, counting the records of both sides. It also reports `persistent state: false`
+and `replicated state: false`: the records a correlator holds live only in its running branch tasks.
+No snapshot saves them and no replica copies them, so they are lost with their owner node, and a
+node's shutdown cuts them, as [Saving What The Node
+Holds](shutdown.md#saving-what-the-node-holds) describes.
 
 ## Reingestor
 

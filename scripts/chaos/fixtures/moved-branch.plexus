@@ -1,0 +1,90 @@
+BEGIN;
+
+CREATE SCHEMA moved_reading (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  value I64
+);
+CREATE SCHEMA moved_key (
+  branch_name STRING
+);
+CREATE SCHEMA moved_total (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING,
+  samples I64,
+  total I64,
+  readings VEC<STRING>
+);
+
+CREATE WIRE JSON SCHEMA moved_reading_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  value INTEGER
+);
+CREATE WIRE JSON SCHEMA moved_total_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING,
+  samples INTEGER,
+  total INTEGER,
+  readings ARRAY
+);
+CREATE WIRE JSON CODEC moved_reading_json
+  FROM WIRE SCHEMA moved_reading_wire
+  TO SCHEMA moved_reading;
+CREATE WIRE JSON CODEC moved_total_json
+  FROM WIRE SCHEMA moved_total_wire
+  TO SCHEMA moved_total;
+
+CREATE PARAMETRIZER by_moved_key SCHEMA moved_key TTL 1h PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
+CREATE RELAY moved_input SCHEMA moved_reading PARAMETRIZED BY by_moved_key CAPACITY 16;
+CREATE RELAY moved_totals SCHEMA moved_total PARAMETRIZED BY by_moved_key CAPACITY 16;
+
+CREATE KAFKA CLIENT moved_source
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+CREATE KAFKA CLIENT moved_destination
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+CREATE KAFKA TOPIC INGESTOR moved_ack
+  FROM moved_source TOPIC 'chaos_moved_input' OFFSET BY CONSUMER GROUP 'chaos_moved' START AT EARLIEST MODE ACK PARALLEL MAX 16 BATCH TIMEOUT 100ms ACK TIMEOUT 1h RETRY POLICY BACKOFF 200ms MAX 1s ON QUIESCE SUSPEND
+  DECODE USING moved_reading_json
+  TO moved_input
+    INHERIT ALL
+    PARAMETRIZED BY by_moved_key SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE WINDOW PROCESSOR moved_window
+  FROM moved_input
+  ATTACHED
+  WIDTH 3 MESSAGES
+  STEP 3 MESSAGES
+  PARAMETRIZED BY by_moved_key
+  TO moved_totals
+    SET event_id = last(input.event_id),
+        branch_name = last(input.branch_name),
+        sequence = last(input.sequence),
+        content = first(input.event_id),
+        samples = count(input.value),
+        total = sum(input.value),
+        readings = collect_vec(input.event_id);
+
+CREATE KAFKA TOPIC EMITTER moved_totals_out
+  FROM moved_totals
+  ATTACHED
+  TO moved_destination TOPIC 'chaos_moved_totals'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING moved_total_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;

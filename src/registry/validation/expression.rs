@@ -153,8 +153,8 @@ pub(in crate::registry) fn visit_model_expressions(
         Model::Reorderer(model) => {
             visit_inputs(&model.from, visitor);
             visit_filter(&model.filter_where, visitor);
-            for expression in &model.order_by {
-                visitor(expression);
+            for assignment in &model.order_by.assignments {
+                visitor(&assignment.value);
             }
             visit_outputs(&model.output_routes, visitor);
         }
@@ -659,7 +659,6 @@ pub(in crate::registry) fn add_udf_dependency_edges(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
 
     use meticulous::ResultExt as _;
     use nervix_models::{JsonPath, ModelName};
@@ -670,9 +669,7 @@ mod tests {
 
     use super::{collect_expr_field_refs, expr_uses_header_read};
     use crate::registry::{
-        error::RegistryError,
-        storage::Registry,
-        test_fixtures::{example_graph_models, temp_db_path},
+        error::RegistryError, test_fixtures::example_graph_models, view::Registry,
     };
 
     fn spanned(inner: Expr) -> SpannedExpr {
@@ -749,8 +746,7 @@ mod tests {
                     "#
                 ),
             );
-            let path = temp_db_path();
-            let registry = Registry::open(&path).expect("registry should open");
+            let registry = Registry::new();
 
             let err = registry
                 .apply_batch(&domain, models)
@@ -764,8 +760,6 @@ mod tests {
                     argument,
                 }
             );
-
-            let _ = fs::remove_dir_all(path);
         }
     }
 }

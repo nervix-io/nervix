@@ -15,7 +15,6 @@ use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use ahash::RandomState;
 use clap::Parser;
-use fjall::Database;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{CommandRequest, SuggestRequest};
 #[cfg(feature = "testing")]
@@ -379,7 +378,6 @@ fn test_session_service(
         .cluster_parameters()
         .expect("the fixture committed its initial parameter record before building its service");
     runtime.install_cluster_parameters(parameters.values);
-    registry.install_cluster_parameters(parameters.values);
     runtime.set_construction_parameters(parameters);
     let subscription_interests = SubscriptionInterests::new(cluster.clone(), runtime.metrics());
     let client_links = super::client_link_bounds::ClientLinkBounds::new(
@@ -423,7 +421,6 @@ fn test_session_service(
             cluster: cluster.clone(),
             consensus: consensus.proposer(),
             consensus_administrator: consensus.administrator(),
-            registry,
             resource_store,
             https_certificates,
             runtime,
@@ -435,6 +432,8 @@ fn test_session_service(
                 nervix_models::NodeOperationalCapabilities::default()
                     .control_plane
                     .runtime_state_retry_interval(),
+                registry,
+                crate::ConfiguredFaultInjection::default(),
             )),
             initialization: {
                 let state = Arc::new(super::node_initialization::NodeInitialization::default());
@@ -810,12 +809,7 @@ pub(in crate::application) async fn build_test_service_inner(
     let path = test_db_path();
     let _ = std::fs::remove_dir_all(&path);
     std::fs::create_dir_all(&path).expect("test db directory should exist");
-    let db = Database::builder(&path)
-        .open()
-        .expect("database should open");
-    let registry = Arc::new(
-        Registry::from_database(db.clone(), Some(path.as_path())).expect("registry should open"),
-    );
+    let registry = Arc::new(Registry::new());
     let id = u16::try_from(NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed))
         .verified("this suite reserves far fewer than u16::MAX test identifiers");
     let grpc_addr = test_addr(
@@ -839,6 +833,9 @@ pub(in crate::application) async fn build_test_service_inner(
         raft_timings: RaftTimings::resolve(Some(Duration::from_millis(25)))
             .expect("the fixture's Raft heartbeat is valid"),
         raft_retention: RaftRetentionSettings::default(),
+        database_failures: nervix_models::LocalDatabaseFailures::unowned(
+            nervix_models::LocalDatabase::Consensus,
+        ),
         largest_membership: crate::cluster::LARGEST_MEMBERSHIP,
     };
     #[cfg(feature = "testing")]
@@ -1013,6 +1010,19 @@ pub(in crate::application) async fn build_test_service_inner(
         application_progress.clone(),
         runtime,
     );
+    // The fixture's node leads its one-voter cluster and has applied all it committed, so it
+    // publishes the registry view of that state, as runtime admission does at a node's first
+    // installation; a read before the test's first change would otherwise wait for one.
+    let observer = consensus.observer();
+    let parameters = observer
+        .cluster_parameters()
+        .assured("the fixture committed its initial parameter record before building its service");
+    service
+        .inner
+        .runtime_admission
+        .install_registry_view(&observer.current_runtime_state().await, &parameters)
+        .await
+        .assured("the fixture's committed state holds no Models that fail to build");
     // The node's authoritative writer: the service's barriers read this incarnation's applied
     // revision from its progress record.
     service

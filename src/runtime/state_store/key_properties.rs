@@ -18,7 +18,7 @@ use nervix_arbitrary::{Arbitrary, Domain};
 use super::{
     generation::{
         CheckpointChunkSet, CheckpointMetadata, StateNamespace, chunk_prefix, domain_prefix,
-        index_key, indexed_revision, physical_namespace,
+        index_key, indexed_revision, physical_namespace, revision_index_key,
     },
     *,
 };
@@ -27,7 +27,7 @@ use super::{
 /// names.
 fn runtime_state(arbitrary: &mut Arbitrary<'_>) -> RuntimeState {
     let schema = arbitrary.schema_fingerprint();
-    match arbitrary.entropy().byte() % 9 {
+    match arbitrary.entropy().byte() % 10 {
         0 => RuntimeState::BranchAggregated,
         1 => RuntimeState::Correlator { schema },
         2 => RuntimeState::Deduplicator { schema },
@@ -45,6 +45,7 @@ fn runtime_state(arbitrary: &mut Arbitrary<'_>) -> RuntimeState {
                 arbitrary.entropy().byte()
             })),
         },
+        8 => RuntimeState::Reorderer { schema },
         _ => RuntimeState::BranchLru { schema },
     }
 }
@@ -53,6 +54,7 @@ fn runtime_state(arbitrary: &mut Arbitrary<'_>) -> RuntimeState {
 /// absent or branch.
 pub(super) fn generated_placement(arbitrary: &mut Arbitrary<'_>) -> RuntimeStatePlacement {
     RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: arbitrary.rule_name(),
         state: runtime_state(arbitrary),
         kind: arbitrary.model_kind(),
@@ -145,22 +147,25 @@ fn bolero_runtime_state_keys_decode_their_placement_and_stay_apart() {
             assert!(key.starts_with(&domain_prefix(&placement.domain)));
 
             let lsm = arbitrary.entropy().any_u64();
-            let index = index_key(&key, lsm);
+            let lineage = nervix_models::CheckpointLineage::new(arbitrary.entropy().any_u64());
+            let revision = nervix_models::CheckpointRevision::new(lineage, lsm);
+            let index = revision_index_key(&key, revision);
             let mut expected_index = key.clone();
             expected_index.push(0);
+            expected_index.extend_from_slice(&lineage.raft_index().to_be_bytes());
             expected_index.extend_from_slice(&lsm.to_be_bytes());
             assert_eq!(index, expected_index);
             assert_eq!(
                 indexed_revision(&key, &index).expect("the current index decodes"),
-                lsm
+                revision
             );
             let mut damaged_index = index.clone();
             damage_repeatedly(&mut arbitrary, &mut damaged_index);
             if let Ok(decoded) = indexed_revision(&key, &damaged_index) {
-                assert_eq!(index_key(&key, decoded), damaged_index);
+                assert_eq!(revision_index_key(&key, decoded), damaged_index);
             }
             let metadata = generated_metadata(&mut arbitrary, lsm);
-            let mut expected_chunks = index.clone();
+            let mut expected_chunks = index_key(&key, lsm);
             expected_chunks.push(0);
             expected_chunks.extend_from_slice(&metadata.digest);
             expected_chunks.push(0);
@@ -177,7 +182,13 @@ fn bolero_runtime_state_keys_decode_their_placement_and_stay_apart() {
             let mut scan = key.clone();
             scan.push(0);
             let other_lsm = arbitrary.entropy().any_u64();
-            assert!(!index_key(&other_key, other_lsm).starts_with(&scan));
+            assert!(
+                !revision_index_key(
+                    &other_key,
+                    nervix_models::CheckpointRevision::new(lineage, other_lsm)
+                )
+                .starts_with(&scan)
+            );
             let other_metadata = generated_metadata(&mut arbitrary, other_lsm);
             assert!(!chunk_prefix(&other_key, &other_metadata).starts_with(&scan));
             if other.domain != placement.domain || other_namespace != namespace {
@@ -235,6 +246,7 @@ fn generated_metadata(arbitrary: &mut Arbitrary<'_>, lsm: u64) -> CheckpointMeta
         *byte = arbitrary.entropy().byte();
     }
     CheckpointMetadata {
+        lineage: nervix_models::CheckpointLineage::new(0),
         lsm,
         length: arbitrary.entropy().any_u64(),
         digest,
@@ -271,6 +283,7 @@ fn assert_canonical_placement_key(key: &[u8], namespace: StateNamespace, stored:
         std::str::from_utf8(&key[..domain_end]).assured("an accepted key holds its domain as text");
     let domain = DomainName::decode(domain).assured("an accepted key holds a canonical domain");
     let unparametrized = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain,
         state: stored.state,
         kind: stored.kind,
@@ -383,6 +396,7 @@ fn bolero_malformed_chunk_keys_fail_typed_or_decode_canonically() {
 /// `readings`, in the initial namespace.
 fn fixture_key() -> Vec<u8> {
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: DomainName::parse("readings").assured("the fixture domain follows the name rule"),
         state: RuntimeState::BranchAggregated,
         kind: ModelKind::Relay,

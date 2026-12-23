@@ -5,8 +5,8 @@
 //! - **Owns.** The wait of relay work for room in the relay budget, how often it reads the budget
 //!   while it waits, how the wait ends when its work is cancelled, and the bound it waits within.
 //! - **Depends on.** The execution budgets and the primitive boundary's timers.
-//! - **Must not know.** What the charge pays for: acknowledgement watches, record storage, relays,
-//!   deliveries or the interconnect protocol.
+//! - **Must not know.** What the charge pays for: record storage, relays, deliveries or the
+//!   interconnect protocol.
 
 #![cfg_attr(
     nervix_lint,
@@ -16,7 +16,7 @@
     nervix_lint,
     nervix::context(
         recurring,
-        reason = "remote deliveries charge their acknowledgement watches and record storage \
+        reason = "deliveries to other nodes charge the storage of their acknowledgement records \
                   through this hold"
     )
 )]

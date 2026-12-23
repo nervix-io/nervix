@@ -240,9 +240,11 @@ after the freeze ends. The leader's backup coordinator runs it in this order:
    cluster's own revision budget allows.
 5. **Drain.** The coordinator asks every live node and every node the schedule assigns the domain's
    work to, all at once, for each of three steps.
-   A node reads the admitted work it still holds: admitting ingestors and generators, outstanding
-   ingestor acknowledgement roots, relays that admitted a batch while the node read its view, relay
-   and node buffers, and emitter buffers and publishes. That is the view the shutdown drain uses.
+   A node reads the admitted work it still holds: ingestors still admitting or [finishing the read
+   they were in](./data-plane-concurrency.md#when-an-ingestor-has-stopped-admitting), admitting
+   generators, outstanding ingestor acknowledgement roots, relays that admitted a batch while the
+   node read its view, relay and node buffers, and emitter buffers and publishes. That is the view
+   the shutdown drain uses.
    The node registers with the owners of that work before it reads it, and reads again whenever one
    of them announces that work left, so it answers within one read of the moment it reaches the
    step, and a slow node delays only its own answer. A question installs no runtime state: the
@@ -346,7 +348,11 @@ stored as a second source of truth.
 The coordinator sends one capture request, naming the domain, the cut revision and whether the cut
 is quiesced, to every node the committed schedule names as the primary of a placement whose state
 the archive captures: a WASM guest save, Kafka domain offsets, the branch lifecycle of an ingestor,
-a reingestor or a processor, a materialized relay, a deduplicator keyspace or a window. A live cut
+a reingestor or a processor, a materialized relay, a deduplicator keyspace or a window. The rows a
+reorderer holds are the one state of a branch task that is replicated and not captured: after a
+restore their source sends again every row it was not answered for, so an archived row would come
+out twice. [Graceful Lifecycle 05](https://app.clickup.com/t/86bd1jrzn) archives them together with
+their acknowledgements. A live cut
 holds no lease, so the schedule can move a placement while it runs; it sends the request to every
 other live node as well, and each owner stages what its own applied schedule assigns it. A cut
 whose scheduled state owner the cluster does not report live fails, naming the domain, the entity
@@ -670,10 +676,11 @@ description and the room its conversions can take, opens the archive again and g
 
 So another operation that waits for the class, or another restore, is never held up by a restore that
 waits for it. The room is what the archive says the largest keyspace concerned can take: each key's
-entry, parts and resolver, the bytes of its groups, which bound its values, and the encoding of its
-largest entry. It is at most what the class holds beside the description. Keys that need more than
-that can never fit, so they refuse the restore at once while it is planned, before anything changes,
-with the bytes they need and the bytes the node has.
+entry, parts and resolver, the 32 bytes each of its decimal parts holds its value in, which a decimal
+column of up to 38 digits does not cover, the bytes of its groups, which bound its other values, and
+the encoding of its largest entry. It is at most what the class holds beside the description. Keys
+that need more than that can never fit, so they refuse the restore at once while it is planned,
+before anything changes, with the bytes they need and the bytes the node has.
 
 ## Planning
 
@@ -1156,6 +1163,7 @@ A retained archive's read failure is reported before its download sends the fixe
 | Distributed staging or publication | A node fails or a request is refused | Each node keeps its complete previously selected set, possibly at different generations; the gate stays closed | A resumed restore admits a new generation and installs it again. |
 | Leader change while a restore applies | The archive's holder is no longer the leader | The restore stays applying; a delayed request of the earlier coordinator cannot mutate storage | Send the archive again under the same reference before retry validity ends; otherwise the restore ends as failed after its recorded steps. |
 | Unpublished attempt | A terminal, expired or superseded attempt left staged data | Its namespace stays unpublished and the gate stays closed | Maintenance reclaims it once the node applied its generation. |
+| Node-owned staging storage | The storage under the node's snapshot staging area fails while it writes, syncs, reads or maps a staged section, received snapshot, sealed checkpoint, retained backup or restore archive, including a disk that fills during the write | The node ends its process at once with status `1` and saves nothing further, as [Storage Faults In Node-Owned Files](./shutdown.md#storage-faults-in-node-owned-files) describes. Staged files are lost with the process; a retained backup archive can no longer be downloaded | Restart the node on healthy storage. Peers recover its work under the usual rules; send the backup or the restore archive again. A staging quota reached before a write stays an ordinary refusal on a healthy disk. |
 
 No failure message carries archive contents, password hashes, resource bytes or branch-key values;
 [Errors And Diagnostics](./errors-and-diagnostics.md) owns the typed errors of each boundary and how

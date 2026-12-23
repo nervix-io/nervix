@@ -24,7 +24,7 @@ use crate::application::{domain_lifecycle::DomainAlterError, transaction::Transa
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::application) enum FatalCause {
     /// Nervix broke one of its own invariants. The same inputs fail the same way, so a retry
-    /// cannot succeed; the node is to stop instead (Fatal Stops 04).
+    /// cannot succeed: the node ends at once, naming the work.
     BrokenInvariant,
     /// The consensus store failed and accepts no later write in this process.
     Storage,
@@ -40,16 +40,13 @@ pub(in crate::application) enum StepFailure {
     Leadership,
     /// The retained log is full; room in it clears the failure.
     LogRoom,
-    /// The registry could not be synchronized with the committed schedule; its declared retry or a
-    /// newly committed schedule clears the failure.
-    RegistrySync,
     /// Only a change can alter the outcome: a committed change, a new tenure or this node's
     /// application progress.
     Inputs,
     /// The step spent its own operation budget waiting, so it starts again at once.
     Again,
-    /// Never retried by this tenure: reported once, and the work stays where it stopped until a
-    /// later tenure or a restart takes it up.
+    /// Never retried by this tenure. A broken invariant ends the node at once; a failed consensus
+    /// store leaves the work where it stopped until a later tenure or a restart takes it up.
     Fatal(FatalCause),
 }
 
@@ -78,14 +75,15 @@ impl StepFailure {
         }
     }
 
-    /// The failure of a resumed commit. Progress that contradicts its own plan and a panicked
-    /// commit task are broken invariants; a drain that spent its budget starts again at once.
+    /// The failure of a resumed commit. Progress that contradicts its own plan, or that a completed
+    /// step did not record, is a broken invariant; a drain that spent its budget starts again at
+    /// once.
     pub(in crate::application) fn of_recovery(report: &Report<TransactionCommitError>) -> Self {
         match report.current_context() {
             TransactionCommitError::InvalidProgress { .. }
-            | TransactionCommitError::MissingProgress { .. }
-            | TransactionCommitError::TaskJoin { .. } => Self::Fatal(FatalCause::BrokenInvariant),
-            TransactionCommitError::SynchronizeRegistry { .. } => Self::RegistrySync,
+            | TransactionCommitError::MissingProgress { .. } => {
+                Self::Fatal(FatalCause::BrokenInvariant)
+            }
             TransactionCommitError::RecoverQuiescence { .. }
                 if matches!(
                     report.downcast_ref::<DomainAlterError>(),
@@ -124,7 +122,6 @@ impl ApplyingRefusal {
             StepFailure::Fatal(cause) => Some(Self::Fatal(cause)),
             StepFailure::Refused { .. }
             | StepFailure::Leadership
-            | StepFailure::RegistrySync
             | StepFailure::Inputs
             | StepFailure::Again => None,
         }

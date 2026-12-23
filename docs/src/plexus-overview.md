@@ -197,7 +197,7 @@ ALTER DEDUPLICATOR <name>
   [, ...];
 
 ALTER REORDERER <name>
-  SET BY <expr> [, <expr> ...] |
+  SET BY SCHEMA <schema> [INHERIT ...] [SET <field> = <expr> [, ...]] |
   SET MAX TIME <duration> |
   ADD|DROP|ALTER FROM ... |
   SET|DROP COLLECT ... |
@@ -680,9 +680,11 @@ Supported expression surface:
 - `CAST` converts a value and `PARSE` reads a value from text. Their `TRY_` forms yield a typed
   null on conversion failure. See [Conversions](filter-map-functions.md#conversions).
 - [JSON extraction](filter-map-functions.md#json-documents) from `STRING` values holding JSON:
-  `JSON_VALUE(doc, '$.path' AS TYPE)`, which fails a message whose document or value does not read
-  as `TYPE`, `TRY_JSON_VALUE(doc, '$.path' AS TYPE)`, which yields a typed null for it instead, and
-  `JSON_EXISTS(doc, '$.path')`; `TYPE` may be a scalar, `VEC<...>`, or `ARRAY<..., n>` type
+  `JSON_VALUE(doc, '$.path')`, which fails a message whose document or value does not read as its
+  type, `TRY_JSON_VALUE(doc, '$.path')`, which yields a typed null for it instead, and
+  `JSON_EXISTS(doc, '$.path')`. As for a conversion, the type comes from the field the read is
+  assigned to, or is written as `JSON_VALUE::<TYPE>(doc, '$.path')`, and may be a scalar,
+  `VEC<...>`, or `ARRAY<..., n>` type
 
 [Expression Functions](filter-map-functions.md) owns the semantics of every form above, including
 conditional typing, the [reserved words](filter-map-functions.md#reserved-words), and the rules for
@@ -693,6 +695,8 @@ Expression types match the full Nervix internal schema type set:
 - integers: `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`
 - floating point: `F32`, `F64`
 - other scalars: `BOOL`, `STRING`, `BYTES`, `DATETIME`, `DURATION`
+- exact decimal numbers: `DECIMAL<p, s>`, which take [comparisons and the functions of any
+  type](schemas-and-codecs.md#decimals)
 - lists: `ARRAY<...>` and `VEC<...>`
 
 A conversion that is the whole value assigned to a declared field can use the field's type. For
@@ -1112,7 +1116,8 @@ RELOCATE <selection> ONTO NODE <node_id>
 ```
 
 `<state table clauses>` are, in this order, an optional `WHERE <condition>` over `partition`,
-`branch.<field>` and `state.<column>`, an optional `LIMIT <n> [AFTER '<continuation>']` and an
+`branch.<field>`, `state.<column>` and, on a reorderer's `pending` table, `ordering_key.<field>`, an
+optional `LIMIT <n> [AFTER '<continuation>']` and an
 optional `FORMAT TEXT | JSON`. `<wasm state clauses>` keep the optional `FOR ALL BRANCHES`,
 `FOR UNPARAMETRIZED` or `FOR BRANCH KEY { <field> = <literal>, ... }` selector, `LIMIT` and
 `FORMAT TEXT | JSONL`. Every state read returns one typed envelope; see

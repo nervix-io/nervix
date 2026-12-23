@@ -268,7 +268,19 @@ async fn a_replaced_service_hands_its_parts_to_the_next() {
         .assured("the replaced service wakes its follower at once");
     assert!(unit.parts(&acme).is_some_and(|parts| parts.same(&held)));
 
-    next.replace_view_after_handoff(test_table_view(named("node-2"), 1, [(acme.clone(), 3)]));
+    let table = test_table_view(named("node-2"), 1, [(acme.clone(), 3)]);
+    let held_table = next
+        .take_news(
+            &named("node-2"),
+            BranchPublicationRequest::ReplaceTable {
+                subject: next.subject.clone(),
+                version: 1,
+            },
+            |_| std::future::ready(Ok(table.clone())),
+        )
+        .await
+        .assured("the scheduled owner's complete table installs");
+    assert_eq!(held_table.version, Some(1));
     assert!(
         unit.parts(&acme).is_some_and(|parts| parts.same(&held)),
         "the new owner's table keeps the part"

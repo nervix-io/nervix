@@ -19,12 +19,14 @@ use error_stack::{Report, ResultExt as _};
 use fjall::PersistMode;
 use meticulous::OptionExt as _;
 use nervix_execution::MemoryClass;
+use nervix_models::LocalDatabaseOperation;
 use nervix_primitives::sync::{
     Arc, Notify,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use super::{RuntimePersistenceError, RuntimeStateStore};
+use crate::local_database::{LocalDatabaseResultExt as _, StoreFailures};
 
 /// Makes the writes a store already applied durable, sharing one synchronization among every
 /// writer that asks while it runs or before it starts.
@@ -137,6 +139,28 @@ impl DurabilityRound {
         self.covered = None;
         self.barrier.failed.store(true, Ordering::SeqCst);
     }
+
+    /// Records the outcome of the flush this round ran. A flush the database failed is reported
+    /// through `failures`, which stops the node, before the round refuses its writers: the job
+    /// that owns the round reports it, also when no writer waits for the round any more, and no
+    /// writer is ever told that the failed flush covered its write.
+    fn finish(
+        self,
+        flushed: fjall::Result<()>,
+        failures: &StoreFailures,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
+        match flushed.stop_on_failure(failures, LocalDatabaseOperation::Sync) {
+            Ok(()) => {
+                self.succeeded();
+                Ok(())
+            }
+            Err(error) => {
+                self.failed();
+                Err(Report::new(RuntimePersistenceError::Synchronize)
+                    .attach_printable(error.to_string()))
+            }
+        }
+    }
 }
 
 impl Drop for DurabilityRound {
@@ -210,6 +234,16 @@ impl RuntimeStateStore {
             .await
     }
 
+    /// Puts every write this store applied on stable storage within the calling blocking job,
+    /// without sharing the synchronization: for a write its caller may not answer before it is
+    /// durable. A failure is the runtime state's failed sync, which stops the node.
+    pub(super) fn sync_now(&self) -> error_stack::Result<(), RuntimePersistenceError> {
+        self.db
+            .persist(PersistMode::SyncAll)
+            .stop_on_failure(&self.failures, LocalDatabaseOperation::Sync)
+            .change_context(RuntimePersistenceError::WriteValue)
+    }
+
     /// Synchronize the database in an ordinary blocking call as `round`, which the storage job owns
     /// and records its outcome in, also when the caller stops waiting for it.
     async fn synchronize_storage(
@@ -217,6 +251,7 @@ impl RuntimeStateStore {
         round: DurabilityRound,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
         let db = self.db.clone();
+        let failures = self.failures.clone();
         let reservation = self
             .executor
             .reserve_admission(MemoryClass::Bulk)
@@ -229,17 +264,7 @@ impl RuntimeStateStore {
                 // issued, so starting the round just before the flush is what lets it cover
                 // them.
                 round.start();
-                match db.persist(PersistMode::SyncAll) {
-                    Ok(()) => {
-                        round.succeeded();
-                        Ok(())
-                    }
-                    Err(error) => {
-                        round.failed();
-                        Err(Report::new(RuntimePersistenceError::Synchronize)
-                            .attach_printable(error.to_string()))
-                    }
-                }
+                round.finish(db.persist(PersistMode::SyncAll), &failures)
             })
             .await
             .change_context(RuntimePersistenceError::StorageExecution)?
@@ -386,6 +411,112 @@ mod tests {
             store.durability.synchronized.load(Ordering::SeqCst),
             WRITERS
         );
+    }
+
+    /// Once armed, holds the storage job that flushes the database inside its owner's check, then
+    /// fails the flush, so a test can stop waiting for the synchronization while its job still
+    /// runs. Opening a store flushes too, so the test arms it only after the store has opened.
+    #[cfg(not(feature = "shuttle"))]
+    struct HeldFlushFailure {
+        entered: nervix_primitives::sync::blocking::Mutex<Option<oneshot::Sender<()>>>,
+        release: nervix_primitives::sync::blocking::Mutex<
+            Option<nervix_primitives::sync::blocking::mpsc::Receiver<()>>,
+        >,
+        failures:
+            nervix_primitives::sync::blocking::Mutex<Vec<nervix_models::LocalDatabaseFailure>>,
+    }
+
+    #[cfg(not(feature = "shuttle"))]
+    impl nervix_models::LocalDatabaseFailureOwner for HeldFlushFailure {
+        fn record(&self, failure: nervix_models::LocalDatabaseFailure) {
+            self.failures.lock().push(failure);
+        }
+
+        fn hold(&self) {}
+
+        fn injects(
+            &self,
+            _: nervix_models::LocalDatabase,
+            _: nervix_models::LocalDatabaseStore,
+            operation: LocalDatabaseOperation,
+        ) -> bool {
+            if operation != LocalDatabaseOperation::Sync {
+                return false;
+            }
+            let Some(entered) = self.entered.lock().take() else {
+                return false;
+            };
+            entered
+                .send(())
+                .expect("the test waits for the flush to finish");
+            self.release
+                .lock()
+                .take()
+                .expect("the test holds the flush once")
+                .recv()
+                .expect("the test releases the flush");
+            true
+        }
+    }
+
+    /// The storage job reports a failed flush itself, so the node stops for it even when the
+    /// writer that asked for the synchronization stopped waiting before the flush completed.
+    #[nervix_primitives::test]
+    #[cfg(not(feature = "shuttle"))]
+    async fn a_flush_that_fails_after_its_writer_stopped_waiting_is_still_reported() {
+        let dir = tempfile::tempdir().expect("temporary runtime state directory should open");
+        let (entered, flushing) = oneshot::channel();
+        let (release, released) = nervix_primitives::sync::blocking::mpsc::channel();
+        let owner = nervix_primitives::sync::StdArc::new(HeldFlushFailure {
+            entered: nervix_primitives::sync::blocking::Mutex::new(None),
+            release: nervix_primitives::sync::blocking::Mutex::new(Some(released)),
+            failures: nervix_primitives::sync::blocking::Mutex::new(Vec::new()),
+        });
+        let store = Arc::new(
+            super::super::tests::open_reporting_store(
+                &dir,
+                Executor::default(),
+                nervix_models::LocalDatabaseFailures::owned(
+                    nervix_models::LocalDatabase::Node,
+                    owner.clone(),
+                ),
+            )
+            .expect("state store should open"),
+        );
+        *owner.entered.lock() = Some(entered);
+        let writer = nervix_primitives::task::spawn({
+            let store = store.clone();
+            async move { store.synchronize().await }
+        });
+        flushing.await.expect("the flush reaches its owner's check");
+        writer.abort();
+        assert_eq!(
+            writer.await.err(),
+            Some(nervix_primitives::task::Cancelled),
+            "the writer stopped waiting before its flush completed"
+        );
+        release
+            .send(())
+            .expect("the held flush waits for its release");
+
+        // The next writer waits for the abandoned round, and is refused by its failure.
+        let refused = store
+            .synchronize()
+            .await
+            .expect_err("the failed flush refuses every later durability promise");
+        assert!(matches!(
+            refused.current_context(),
+            RuntimePersistenceError::Synchronize
+        ));
+        let failures = owner.failures.lock().clone();
+        let [failure] = failures[..] else {
+            panic!("the abandoned flush reports one failure: {failures:?}");
+        };
+        assert_eq!(
+            failure.store,
+            nervix_models::LocalDatabaseStore::RuntimeState
+        );
+        assert_eq!(failure.operation, LocalDatabaseOperation::Sync);
     }
 
     /// A synchronization that fails leaves every write it covered, and every later one, without a

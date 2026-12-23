@@ -45,11 +45,12 @@ impl Runtime {
             let Some(published) = state.graph_state_revision() else {
                 continue;
             };
-            // The store can replace a checkpoint independently of the live publication. Check
-            // its selected revision without reading the payload. A missing, unreadable or
-            // older checkpoint leaves this native copy available.
+            // A former owner keeps its original placement history after a successor takes the
+            // unit. Compare with the history of these actual bytes, not the route's newly
+            // committed assignment. The store can replace a checkpoint independently of the
+            // live publication, so read its selected revision before retiring the copy.
             let durable = store
-                .latest_revision(placement)
+                .latest_checkpoint_revision(placement)
                 .is_ok_and(|stored| stored.is_some_and(|revision| revision >= published));
             if !durable {
                 continue;
@@ -76,12 +77,12 @@ impl Runtime {
         }
     }
 
-    /// Drop the published state of a deduplicator, inferencer or window branch that has left its unit:
-    /// its entry on this node, its replication route and its registration in the checkpoint catalog.
-    /// The branch's task wrote an empty last checkpoint before it ended. That checkpoint stays, so a
-    /// later appearance of the same key publishes after it, but a branch that left no longer occupies
-    /// the owner's in-memory state map. An inferencer branch has no entry, and its task retired its
-    /// route. Guest state stays for the branch key's return.
+    /// Drop the published state of a deduplicator, inferencer, window or reorderer branch that has
+    /// left its unit: its entry on this node, its replication route and its registration in the
+    /// checkpoint catalog. The branch's task wrote an empty last checkpoint before it ended. That
+    /// checkpoint stays, so a later appearance of the same key publishes after it, but a branch that
+    /// left no longer occupies the owner's in-memory state map. An inferencer or reorderer branch has
+    /// no entry, and its task retired its route. Guest state stays for the branch key's return.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -102,7 +103,7 @@ impl Runtime {
                     .replicated_window_processor_states
                     .remove(placement);
             }
-            ModelKind::Inferencer => {}
+            ModelKind::Inferencer | ModelKind::Reorderer => {}
             _ => return,
         }
         self.inner.state_replication_routing.retire(placement);
@@ -137,6 +138,11 @@ impl Runtime {
                 .state_replication_routing
                 .inferencer(placement)
                 .map(PublishedBranchState::Inferencer),
+            ModelKind::Reorderer => self
+                .inner
+                .state_replication_routing
+                .reorderer(placement)
+                .map(PublishedBranchState::Reorderer),
             ModelKind::WindowProcessor => self
                 .inner
                 .replicated_window_processor_states
@@ -305,13 +311,37 @@ impl Runtime {
 }
 
 impl ReplicatedState {
-    fn graph_state_revision(&self) -> Option<u64> {
+    fn graph_state_revision(&self) -> Option<nervix_models::CheckpointRevision> {
+        let published = |state: &RuntimeStatePlacement, lsm| {
+            nervix_models::CheckpointRevision::new(state.checkpoint_lineage.current(), lsm)
+        };
         match self {
-            Self::Deduplicator(state) => Some(state.generations.load().revision),
-            Self::Inferencer(state) => Some(state.generations.load().revision),
-            Self::WindowProcessor(state) => Some(state.generations.load().revision),
+            Self::Deduplicator(state) => Some(published(
+                &state.placement,
+                state.generations.load().revision,
+            )),
+            Self::Inferencer(state) => Some(published(
+                &state.placement,
+                state.generations.load().revision,
+            )),
+            Self::Reorderer(state) => Some(published(
+                &state.placement,
+                state.generations.load().revision,
+            )),
+            Self::WindowProcessor(state) => Some(published(
+                &state.placement,
+                state.generations.load().revision,
+            )),
             Self::MaterializedRelay(state) => {
-                Some(ReplicatedMaterializedRelayState::read(state).current_lsm())
+                let read = ReplicatedMaterializedRelayState::read(state);
+                let installed = read.current_revision();
+                Some(nervix_models::CheckpointRevision::new(
+                    read.placement()
+                        .checkpoint_lineage
+                        .current()
+                        .max(installed.lineage),
+                    installed.lsm,
+                ))
             }
             Self::BranchAggregated(_)
             | Self::BranchLru(_)

@@ -26,8 +26,8 @@ use nervix_models::{
     CoordinationIdentity, DomainClockProgress, DomainName, EmitterName, FieldName, IngestorName,
     LookupName, ModelKind, ModelName, NodeEndpoint, NodePrerequisites, NodeRef,
     OwnershipStateRecoveryOutcome, OwnershipStateReset, PrerequisiteMismatch, RelayName,
-    RemoteAckRegistration, RemoteAckResolution, RemoteRuntimeRecordMetadata, ReportedError,
-    ResourceName, SHORTEST_POSITIVE_DURATION, SubscriptionBinding, Timestamp, Unit,
+    RemoteAckRegistration, RemoteAckResolution, RemoteRuntimeRecordMetadata, ReordererName,
+    ReportedError, ResourceName, SHORTEST_POSITIVE_DURATION, SubscriptionBinding, Timestamp, Unit,
     WasmStateResetScope,
 };
 use nervix_primitives::sync::{mpsc, watch};
@@ -40,7 +40,8 @@ mod branch_ownership;
 pub use branch_ownership::{
     BranchActivitySource, BranchDecisionChange, BranchDecisionKind, BranchOwnershipAnswer,
     BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject, BranchPlaceMode,
-    BranchTableEntryWire, BranchTablePageRequest, BranchTablePublication,
+    BranchPublicationRequest, BranchPublicationResponse, BranchTableEntryWire,
+    BranchTablePageRequest, BranchTablePublication, HeldBranchTable,
 };
 pub mod backup;
 mod capability_publication;
@@ -49,9 +50,11 @@ pub mod domain_stop;
 pub mod entity_drop;
 mod relay_message_span;
 mod relay_slicing;
+mod remote_ack_watch_charge;
 pub use relay_message_span::{RelayMessagePosition, RelayMessageSpan};
 #[doc(hidden)]
 pub use relay_slicing::RelaySliceCursor;
+pub use remote_ack_watch_charge::RemoteAckWatchCharge;
 mod connection;
 mod entropy;
 mod health;
@@ -113,11 +116,13 @@ pub use observation::{
 };
 pub use operation::{RemoteOperationFailure, RemoteOperationFailureKind, RemoteOperationSubject};
 pub use partition_transition::{
-    PartitionCatalogKey, PartitionCatalogShard, PartitionClaimOutcome, PartitionClaimStep,
-    PartitionClaimSubject, PartitionKeyLocation, PartitionTransitionAnswer,
+    AwaitedUnitHoldings, BranchClaimRequest, ChangedUnitHoldings, PartitionCatalogKey,
+    PartitionCatalogShard, PartitionClaimOutcome, PartitionClaimStep, PartitionClaimSubject,
+    PartitionHoldingsAwaitedRequest, PartitionHoldingsAwaitedResponse, PartitionHoldingsRequest,
+    PartitionHoldingsResponse, PartitionKeyLocation, PartitionTransitionAnswer,
     PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PartitionTransitionRequest,
     PartitionTransitionResponse, ReleasedBranch, ReleasedCheckpoint, ReleasedKey, ReleasedRow,
-    UnitPartitionHoldings,
+    StateClaimRequest, UnitHoldingsRevision, UnitPartitionHoldings,
 };
 pub use peer_resolver::PeerResolver;
 pub use peer_target::PeerTarget;
@@ -138,13 +143,15 @@ pub use request::{
 use request::{RequestEnvelope, RequestState, ResponseEnvelope};
 pub use retry::{LinkState, PeerRetry, PeerRunChanges, RetryEnd, Undelivered};
 pub use runtime_state::{
-    BranchCheckpointCursor, BranchCheckpointListing, BranchCheckpointListingRequest,
-    BranchCheckpointListingResponse, BranchCheckpointPage, BranchCheckpointRevision,
-    BranchCheckpointsChanged, DescribeKafkaOffsets, FetchStateCheckpoint, KafkaOffsetRevision,
-    OfferedCheckpoint, OwnershipHandoffCheckpoint, ReplicaReadiness, RuntimeState,
-    RuntimeStateKind, StateCheckpointAvailable, StateCheckpointRead, StatePlacementEnvelope,
-    StateReplicaReadiness, StateReplicationAck, StateSchema, StateSnapshotEnvelope,
-    StateSyncRequest, StateSyncResponse, SyncKafkaOffsets,
+    AwaitedMaterializedUnit, BranchCheckpointCursor, BranchCheckpointListing,
+    BranchCheckpointListingRequest, BranchCheckpointListingResponse, BranchCheckpointPage,
+    BranchCheckpointRevision, BranchCheckpointsChanged, ChangedMaterializedUnit,
+    DescribeKafkaOffsets, FetchStateCheckpoint, KafkaOffsetRevision, MaterializedUnitBranches,
+    MaterializedUnitsAwaitedRequest, MaterializedUnitsAwaitedResponse, OfferedCheckpoint,
+    OwnershipHandoffCheckpoint, ReplicaReadiness, RuntimeState, RuntimeStateKind,
+    StateCheckpointAvailable, StateCheckpointRead, StatePlacementEnvelope, StateReplicaReadiness,
+    StateReplicationAck, StateSchema, StateSnapshotEnvelope, StateSyncRequest, StateSyncResponse,
+    SyncKafkaOffsets,
 };
 pub use settings::{
     BulkChunkBytes, BulkReceiveWindow, BulkReceiveWindowError, ConcurrentHandshakes,
@@ -368,8 +375,10 @@ impl RelayAdmissionStatus {
 #[strum(serialize_all = "snake_case")]
 pub enum RelayGrantRefusal {
     /// The receiver had no room for the grant within the wait its sender declared: relay memory for
-    /// the request, the body, the largest decoded batch and the decode scratch a grant reserves, or a
-    /// worker to decode the request. A grant larger than the whole budget is refused this way too.
+    /// the request, or for the body, the largest decoded batch, the decode scratch and the
+    /// acknowledgement watches a grant reserves together, or a worker to decode the request. A grant
+    /// the whole budget could never hold is refused this way only when its batch decodes into too
+    /// little to be asked for in parts.
     Memory,
     /// The application queue has no item left for another delivery, or the application that reads it
     /// has ended, as a stopping node's does before its transport.
@@ -380,7 +389,9 @@ pub enum RelayGrantRefusal {
     ChannelBusy,
     /// The grant names a sender process epoch other than its authenticated connection's.
     SenderEpoch,
-    /// The grant names a body longer than the relay body limit.
+    /// The grant names a body or a decoded batch beyond the receiver's bounds, or rows whose
+    /// acknowledgement watches the receiver's whole relay budget could never hold beside them. The
+    /// receiver answers with the bounds it asks for the batch's parts within.
     ReceiveBounds,
     /// The grant carries no admission registration.
     MissingAdmission,
@@ -955,10 +966,31 @@ impl EntityDrainStatusEnvelope {
     }
 }
 
+/// One step of the drain of an entity gate's hold, which the coordinator asks every participant.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum EntityDrainStep {
+    /// The relays the hold closed handed on every batch they had accepted. What the units that read
+    /// them hold does not count.
+    EmptyRelays,
+    /// The node's share of the hold handed on everything it held. The acknowledgements its ingestors
+    /// still wait for do not count, since other nodes settle them. Nothing freezes: until every
+    /// participant answered this step, another one can still hand a batch on to the share.
+    HandOn,
+    /// The share holds nothing and no acknowledgement of its ingestors is outstanding. The units a
+    /// planned move takes from the node freeze with that reading, and no deadline ends the hold from
+    /// then on.
+    Settle,
+}
+
+/// Asks a participant of an entity gate's hold to drain its share of it, up to one step.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EntityDrainRequest {
+    /// This question's own identity.
     pub coordination: CoordinationIdentity,
+    /// The identity the hold was engaged under, by the same coordinator.
+    pub gate: CoordinationIdentity,
     pub domain: DomainName,
+    pub step: EntityDrainStep,
 }
 
 /// Asks a node to drain its part of a paused domain under a state that includes the pause, and to
@@ -970,6 +1002,11 @@ pub struct PausedDomainDrainRequest {
     /// The runtime revision whose application paused the domain on the asking node. The node
     /// announces a reading only once it applied this revision itself.
     pub revision: u64,
+    /// The reorderers whose ordering key the change that paused the domain replaces, each named
+    /// once. Every branch of theirs on the node releases the rows it holds, in the order of the key
+    /// that admitted them, before the node's part drains, and every row that reaches it during the
+    /// pause at once.
+    pub ending_orderings: Vec<ReordererName>,
 }
 
 /// Asks a node to deliver the rows the named graph nodes hold on it, and those that reach them
@@ -991,7 +1028,7 @@ pub struct RecordDeliveryRequest {
 /// part drained still releases work that reaches it later.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub enum DrainWatch {
-    /// Settles once the node's part of an entity gate's hold drained.
+    /// Settles once the node's part of an entity gate's hold reached the asked step of its drain.
     Entity(EntityDrainRequest),
     /// Stands: the node's part of a paused domain.
     PausedDomain(PausedDomainDrainRequest),
@@ -1011,6 +1048,20 @@ pub enum DrainWatch {
 }
 
 impl DrainWatch {
+    /// The identity of the hold the question asks about, when it names one beside its own.
+    pub fn gate(&self) -> Option<&CoordinationIdentity> {
+        match self {
+            Self::Entity(request) => Some(&request.gate),
+            Self::PausedDomain(_)
+            | Self::BackupCut(_)
+            | Self::DropReport(_)
+            | Self::StopDrain(_)
+            | Self::StopReport(_)
+            | Self::PartitionTransition(_)
+            | Self::RecordDelivery(_) => None,
+        }
+    }
+
     pub fn coordination(&self) -> &CoordinationIdentity {
         match self {
             Self::Entity(request) => &request.coordination,
@@ -1111,6 +1162,8 @@ pub struct DescribeMetricsEnvelope {
     pub checkpoints: Vec<nervix_models::WasmCheckpointInspection>,
     /// The recovery attempts the branches of a WASM processor's units on the answering node spent.
     pub recoveries: Vec<WasmUnitBranchRecovery>,
+    /// What the guests of each unit the answering node executes hold, for a WASM processor.
+    pub guests: Vec<nervix_models::WasmUnitGuests>,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]

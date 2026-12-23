@@ -3,14 +3,24 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** Installing every branch a processor's branch lifecycle checkpoint or its previous
-//!   task's handoff names, all of them or none, releasing that lifecycle only once they are
-//!   installed; building them on executor work that waits for capacity instead of being refused,
-//!   while telling the task when it waits so that the task answers its commands meanwhile; and the
-//!   backoff between attempts that fail.
+//!   task's handoff names, all of them or none, except a branch the checkpoint names although its
+//!   key moved to another unit for good; releasing that lifecycle only once they are installed;
+//!   building them on executor work that waits for capacity instead of being refused, while telling
+//!   the task when it waits so that the task answers its commands meanwhile; and what a failed
+//!   attempt waits for before the next one.
 //! - **Depends on.** Planned processor templates, processor branch startup, the runtime's
-//!   restorable branch lifecycle, the bounded executor's capacity waits and the runtime's retry
-//!   backoff.
+//!   restorable branch lifecycle, the bounded executor's capacity waits and the runtime's
+//!   announcements of published state assignments and installed branch lifecycles.
 //! - **Must not know.** Plexus text, control-plane transactions, consensus, or connector protocols.
+//!
+//! An attempt that fails because what it reads has not arrived on this node yet waits for it: a
+//! state identity for the next published state assignment, the lifecycle of handed-over branches
+//! for the next lifecycle this node installs. Each attempt subscribes to both before it reads
+//! anything, so one that arrives while the attempt runs starts the next one. Any other failure,
+//! such as a checkpoint that does not decode or a window larger than its whole memory class, fails
+//! the same way however often it is tried: the restore makes no further attempt on this node, and
+//! its branches stay pending for a successor to restore. A node database that cannot be read stops
+//! the node where the read fails, so no attempt sees that failure.
 
 #![cfg_attr(
     nervix_lint,
@@ -28,7 +38,11 @@
 use error_stack::ResultExt as _;
 use nervix_execution::CapacityWaits;
 
-use super::{capacity_attempt::CapacityAttempt, *};
+use super::{
+    capacity_attempt::CapacityAttempt,
+    reorderer::held_copy::{report_continued_branches, report_lost_branches},
+    *,
+};
 
 /// Where the branches a processor task restores come from.
 enum ProcessorBranchRestoreSource {
@@ -44,8 +58,27 @@ enum ProcessorBranchRestoreSource {
 /// runs so that a failed attempt loses none of them.
 pub(super) struct PendingProcessorBranchRestore {
     source: ProcessorBranchRestoreSource,
-    backoff: RuntimeReconnectBackoff,
-    retry_at: Instant,
+    next: NextAttempt,
+}
+
+/// When a pending restore makes its next attempt.
+enum NextAttempt {
+    /// At once: no attempt ran yet, or what the last one waited for arrived.
+    Due,
+    /// An attempt runs, subscribed before it read anything to what ends a cause it may fail on.
+    Running(RestoreAnnouncements),
+    /// Once this announcement, which ends the cause the last attempt failed on, changes.
+    Awaiting(watch::Receiver<u64>),
+    /// Never on this node: the last attempt failed on a cause nothing announces the end of.
+    Failed,
+}
+
+/// The announcements an attempt takes before it reads what it restores from.
+struct RestoreAnnouncements {
+    /// State assignments published on this node, which publish the identities of its states.
+    assignments: watch::Receiver<u64>,
+    /// Branch lifecycles that become readable on this node.
+    lifecycles: watch::Receiver<u64>,
 }
 
 /// One attempt of a pending restore. It builds every branch the restore names, opening their
@@ -61,12 +94,16 @@ pub(super) type RestoreBuilt = error_stack::Result<Option<BuiltBranches>, Proces
 struct RestorePlan {
     lifecycle: RestorableBranchLifecycle,
     lifetimes: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
+    /// How many branches the lifecycle names although their keys moved to another unit for good.
+    moved_away: usize,
 }
 
 /// Every branch one attempt built and has not started yet, with the lifecycle that names them.
 pub(super) struct BuiltBranches {
     lifecycle: RestorableBranchLifecycle,
     branches: Vec<BuiltBranch>,
+    /// How many branches of the lifecycle the restore leaves out, since they moved away.
+    moved_away: usize,
 }
 
 /// One branch an attempt built, with the lifetime it resumes.
@@ -79,18 +116,15 @@ struct BuiltBranch {
 struct InstalledBranches {
     /// The revision of the lifecycle the branches resumed.
     lsm: u64,
-    /// The window branches among them that continued from running copies.
-    recoveries: WindowRecoveries,
+    /// Whether any of them continued from a copy whose rows the partition's list of branches
+    /// decides about: a window's running copy, or the rows a reorderer held.
+    copies_await_list: bool,
 }
 
 impl PendingProcessorBranchRestore {
     /// The restore a new processor task performs first: the branches its previous task handed
     /// over, or the branches its lifecycle checkpoint names when there are none.
-    pub(super) fn new(
-        handoffs: Vec<ProcessorBranchHandoff>,
-        settings: nervix_models::DataPlaneSettings,
-        retry: nervix_connector::RetryBackoffSettings,
-    ) -> Self {
+    pub(super) fn new(handoffs: Vec<ProcessorBranchHandoff>) -> Self {
         let source = if handoffs.is_empty() {
             ProcessorBranchRestoreSource::Lifecycle
         } else {
@@ -98,14 +132,32 @@ impl PendingProcessorBranchRestore {
         };
         Self {
             source,
-            backoff: RuntimeReconnectBackoff::from_settings(settings, retry),
-            retry_at: Instant::now(),
+            next: NextAttempt::Due,
         }
     }
 
-    /// When the next attempt is due.
-    pub(super) fn retry_at(&self) -> Instant {
-        self.retry_at
+    /// Whether the next attempt may begin now.
+    pub(super) fn attempt_due(&self) -> bool {
+        matches!(self.next, NextAttempt::Due)
+    }
+
+    /// Whether the restore makes no further attempt on this node.
+    pub(super) fn has_failed(&self) -> bool {
+        matches!(self.next, NextAttempt::Failed)
+    }
+
+    /// Resolves once what the last failed attempt waits for arrived, so the next attempt is due.
+    /// Never resolves while an attempt is due or runs, or once the restore failed for good.
+    pub(super) async fn until_due(&mut self) {
+        let NextAttempt::Awaiting(announcement) = &mut self.next else {
+            std::future::pending::<()>().await;
+            return;
+        };
+        if announcement.changed().await.is_err() {
+            // The runtime that announces is gone with its node, which ends this task.
+            std::future::pending::<()>().await;
+        }
+        self.next = NextAttempt::Due;
     }
 
     /// The branches a processor whose restore is still pending hands to its successor, which
@@ -132,10 +184,11 @@ impl PendingProcessorBranchRestore {
         )
     )]
     pub(super) fn begin(
-        &self,
+        &mut self,
         context: &ProcessorRuntimeContext,
         template: &BranchTemplate,
     ) -> ProcessorBranchRestoreAttempt {
+        self.subscribe(&context.runtime_handle);
         match self.plan(context, template) {
             Err(error) => ProcessorBranchRestoreAttempt::ended(Err(error)),
             // The processor has never formed a branch lifecycle, so it has no branch to restore.
@@ -144,6 +197,7 @@ impl PendingProcessorBranchRestore {
                 ProcessorBranchRestoreAttempt::ended(Ok(Some(BuiltBranches {
                     lifecycle: plan.lifecycle,
                     branches: Vec::new(),
+                    moved_away: plan.moved_away,
                 })))
             }
             Ok(Some(plan)) => {
@@ -157,6 +211,9 @@ impl PendingProcessorBranchRestore {
 
     /// The lifecycle this restore's branches belong to, with the lifetime each resumes, or nothing
     /// when the processor never formed a lifecycle and the restore names no handed-over branch.
+    ///
+    /// A key the lifecycle names although it moved to another unit for good is left out, as if the
+    /// unit had stored a lifecycle after it forgot the key.
     fn plan(
         &self,
         context: &ProcessorRuntimeContext,
@@ -173,12 +230,18 @@ impl PendingProcessorBranchRestore {
                 let Some(lifecycle) = lifecycle else {
                     return Ok(None);
                 };
-                let lifetimes = lifecycle
+                let mut lifetimes = lifecycle
                     .branches()
                     .change_context(ProcessorBranchTaskError::DecodeLruSnapshot)?;
+                let named = lifetimes.len();
+                lifetimes.retain(|lifetime| !template.has_moved_away(&lifetime.key));
+                let moved_away = named
+                    .checked_sub(lifetimes.len())
+                    .assured("retaining some of the branches leaves no more than there were");
                 Ok(Some(RestorePlan {
                     lifecycle,
                     lifetimes,
+                    moved_away,
                 }))
             }
             ProcessorBranchRestoreSource::Handoffs(handoffs) => {
@@ -208,14 +271,15 @@ impl PendingProcessorBranchRestore {
                 Ok(Some(RestorePlan {
                     lifecycle,
                     lifetimes,
+                    moved_away: 0,
                 }))
             }
         }
     }
 
     /// Install every branch `attempt` built into `parts` and release the lifecycle that names
-    /// them, all of them or none. Returns the window branches among them that continued from
-    /// running copies.
+    /// them, all of them or none. Returns whether any of them continued from a copy whose rows the
+    /// partition's list of branches decides about.
     ///
     /// A failed attempt leaves `parts`, the lifecycle and the handed-over input as they were,
     /// and schedules the next attempt after the backoff.
@@ -234,26 +298,97 @@ impl PendingProcessorBranchRestore {
         template: &BranchTemplate,
         parts: &mut ProcessorParts,
         last_persisted_lru_lsm: &mut u64,
-    ) -> error_stack::Result<WindowRecoveries, ProcessorBranchTaskError> {
+    ) -> error_stack::Result<bool, ProcessorBranchTaskError> {
         let built = attempt
             .into_outcome()
             .verified("the task finishes an attempt only once its build has ended");
         let built = match built {
-            Ok(built) => built,
+            Ok(built) => {
+                self.next = NextAttempt::Due;
+                built
+            }
             Err(error) => {
-                self.retry_at = Instant::now() + self.backoff.take_next_delay();
+                self.failed(&error);
                 return Err(error);
             }
         };
         let Some(built) = built else {
-            return Ok(WindowRecoveries::default());
+            return Ok(false);
         };
-        let InstalledBranches { lsm, recoveries } =
-            built.start(context, template, parts, &mut self.source);
+        let InstalledBranches {
+            lsm,
+            copies_await_list,
+        } = built.start(context, template, parts, &mut self.source);
         // The restored lifecycle is the revision this node last persisted or had transferred to
         // it, so the task writes it again only once it changes.
         *last_persisted_lru_lsm = lsm;
-        Ok(recoveries)
+        Ok(copies_await_list)
+    }
+}
+
+/// Report the `branches` branches of a unit that a restore brought back from their copies and that
+/// ended because the partition's list of branches does not name them.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "a unit compares the copies its restore brought back with its partition's list \
+                  once"
+    )
+)]
+pub(super) fn report_lost_copies(
+    context: &ProcessorRuntimeContext,
+    template: &BranchTemplate,
+    branches: usize,
+) {
+    let processor = ModelName::from(&template.owner.node.identifier);
+    match template.owner.node.kind {
+        ModelKind::Reorderer => report_lost_branches(&context.domain, &processor, branches),
+        _ => WindowRecoveries::report_lost_branches(
+            &context.runtime_handle,
+            &context.domain,
+            &processor,
+            branches,
+        ),
+    }
+}
+
+impl PendingProcessorBranchRestore {
+    /// Subscribes, as an attempt begins and before it reads anything, to what ends a cause it may
+    /// fail on, so what arrives while it runs ends the wait of a failure it meets.
+    fn subscribe(&mut self, runtime: &Runtime) {
+        self.next = NextAttempt::Running(RestoreAnnouncements {
+            assignments: runtime.state_assignment_publications(),
+            lifecycles: runtime.branch_lifecycle_installs(),
+        });
+    }
+
+    /// Makes the next attempt wait for what ends the cause the running one failed on, or fails the
+    /// restore for good when nothing announces its end.
+    fn failed(&mut self, error: &Report<ProcessorBranchTaskError>) {
+        self.next = match std::mem::replace(&mut self.next, NextAttempt::Failed) {
+            NextAttempt::Running(announcements) => announcements.awaited_after(error),
+            NextAttempt::Due | NextAttempt::Awaiting(_) | NextAttempt::Failed => {
+                NextAttempt::Failed
+            }
+        };
+    }
+}
+
+impl RestoreAnnouncements {
+    /// What the next attempt waits for after one failed with `error`: the announcement that ends
+    /// its cause, or nothing when none does.
+    fn awaited_after(self, error: &Report<ProcessorBranchTaskError>) -> NextAttempt {
+        if error.contains::<StateIdentityError>() {
+            return NextAttempt::Awaiting(self.assignments);
+        }
+        match error.current_context() {
+            ProcessorBranchTaskError::HandedOffLifecycleUnavailable
+            | ProcessorBranchTaskError::HandedOffLifetimeAfterLifecycle { .. } => {
+                NextAttempt::Awaiting(self.lifecycles)
+            }
+            _ => NextAttempt::Failed,
+        }
     }
 }
 
@@ -270,6 +405,7 @@ impl RestorePlan {
         let Self {
             lifecycle,
             lifetimes,
+            moved_away,
         } = self;
         context
             .runtime_handle
@@ -296,6 +432,7 @@ impl RestorePlan {
         Ok(Some(BuiltBranches {
             lifecycle,
             branches,
+            moved_away,
         }))
     }
 }
@@ -313,6 +450,7 @@ impl BuiltBranches {
         let Self {
             lifecycle,
             branches,
+            moved_away,
         } = self;
         let runtime = &context.runtime_handle;
         let mut handed_over = match source {
@@ -321,8 +459,10 @@ impl BuiltBranches {
                 Some(std::mem::take(handoffs).into_iter())
             }
         };
-        // A window reports once for the restore every branch that continued from a running copy.
+        // A window reports once for the restore every branch that continued from a running copy,
+        // and a reorderer every branch that continued with the rows of its copy.
         let mut recoveries = WindowRecoveries::default();
+        let mut continued_with_rows = 0_usize;
         for mut built in branches {
             let continued_from = built.branch.take_window_recovery(template);
             if let Some(published_at) = continued_from {
@@ -339,7 +479,13 @@ impl BuiltBranches {
                 None => VecDeque::new(),
             };
             let mut task = built.branch.start(pending_materialized);
-            task.continued_window = continued_from.is_some();
+            if continued_from.is_some() {
+                task.continued_copy = Some(ContinuedCopy::Window);
+            } else if task.continued_copy.is_some() {
+                continued_with_rows = continued_with_rows
+                    .checked_add(1)
+                    .verified("a restore builds far fewer branches than usize::MAX");
+            }
             runtime.observe_branch_created(
                 &context.domain,
                 template.parametrizer.as_ref(),
@@ -352,15 +498,27 @@ impl BuiltBranches {
                 ProcessorBranchSlot::Live(task),
             );
         }
-        recoveries.report(
-            runtime,
-            &context.domain,
-            &ModelName::from(&template.owner.node.identifier),
-        );
+        let processor = ModelName::from(&template.owner.node.identifier);
+        recoveries.report(runtime, &context.domain, &processor);
+        report_continued_branches(&context.domain, &processor, continued_with_rows);
         let lsm = lifecycle.lsm();
         parts.set_version(lsm);
         runtime.release_restored_branch_lru_snapshot(lifecycle);
-        InstalledBranches { lsm, recoveries }
+        if moved_away > 0 {
+            // The unit's next snapshot stores a lifecycle that names them no longer.
+            parts.set_version(parts.next_lifetime());
+            info!(
+                domain = context.domain.as_str(),
+                processor = template.owner.node.identifier.as_str(),
+                unit = ?template.owner.unit,
+                branches = moved_away,
+                "left out branches that had moved to other partitions before the node stopped"
+            );
+        }
+        InstalledBranches {
+            lsm,
+            copies_await_list: recoveries.any() || continued_with_rows > 0,
+        }
     }
 }
 

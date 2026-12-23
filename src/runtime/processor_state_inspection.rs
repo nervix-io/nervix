@@ -30,8 +30,8 @@ use nervix_models::{ProcessorStateSection, StateInspectionBranchSelection, State
 
 use super::{
     state_table_filter::{
-        CompiledStateTableFilter, STATE_TABLE_FILTER_CHUNK_ROWS, StateTableFilterError,
-        project_runtime_rows_column, typed_array_from_arrow,
+        ChunkColumns, CompiledStateTableFilter, STATE_TABLE_FILTER_CHUNK_ROWS,
+        StateTableFilterError, project_runtime_rows_column, typed_array_from_arrow,
     },
     *,
 };
@@ -90,7 +90,7 @@ pub(super) struct HeldBranchRows {
 #[derive(Debug)]
 pub(super) enum HeldRowsKind {
     Reorderer {
-        /// The order-key fields the reorderer's key program produces, in `BY` order.
+        /// The fields of the reorderer's key, in the order its schema declares them.
         key_fields: Vec<FieldRef>,
         rows: Vec<HeldReordererRow>,
     },
@@ -228,14 +228,15 @@ pub(super) fn held_row_bytes(row: &RuntimeRow) -> u64 {
     batch_payload_bytes(&row.batch().batch().slice(row.row_index(), 1))
 }
 
-/// One batch a reorderer route holds, as an inspection reads it: a view of the batch's rows and
-/// their order keys, without the acknowledgements the route holds them with.
+/// One batch a reorderer route holds, as an inspection and the branch's published copy read it: a
+/// view of the batch's rows and their order keys, without the acknowledgements the route holds them
+/// with.
 #[derive(Debug, Clone)]
 pub(super) struct HeldReordererBatch {
-    received_at: Timestamp,
-    row_order: Arc<super::ReordererOrdering>,
-    batch: Arc<RuntimeRecordBatch>,
-    metadata: RecordMetadataColumns,
+    pub(super) received_at: Timestamp,
+    pub(super) row_order: Arc<super::ReordererOrdering>,
+    pub(super) batch: Arc<RuntimeRecordBatch>,
+    pub(super) metadata: RecordMetadataColumns,
 }
 
 impl HeldReordererBatch {
@@ -297,7 +298,7 @@ struct ReordererRouteHeld {
 
 /// When a reorderer route's own flush releases what the route holds, apart from `MAX TIME`.
 #[derive(Debug, Clone, Copy)]
-enum RouteFlush {
+pub(super) enum RouteFlush {
     /// The route has no flush deadline armed.
     Unarmed,
     /// At this domain time.
@@ -307,11 +308,21 @@ enum RouteFlush {
 }
 
 impl RouteFlush {
-    fn of(route: &RelayProcessorOutputNode) -> Self {
+    pub(super) fn of(route: &RelayProcessorOutputNode) -> Self {
         match route.flush_timer.deadline() {
             Some(BranchBufferDeadline::Logical(deadline)) => Self::At(deadline.due_at()),
             Some(BranchBufferDeadline::Physical(_)) => Self::Immediate,
             None => Self::Unarmed,
+        }
+    }
+
+    /// When the flush is due in the domain's time, for a view taken at `taken_at`, or nothing while
+    /// no flush is armed.
+    pub(super) fn due_at(self, taken_at: Timestamp) -> Option<Timestamp> {
+        match self {
+            Self::At(deadline) => Some(deadline),
+            Self::Immediate => Some(taken_at),
+            Self::Unarmed => None,
         }
     }
 
@@ -324,10 +335,9 @@ impl RouteFlush {
         taken_at: Timestamp,
     ) -> Timestamp {
         let by_max_time = checked_add_duration_to_timestamp(first_received_at, max_time);
-        match self {
-            Self::At(deadline) => by_max_time.min(deadline),
-            Self::Immediate => by_max_time.min(taken_at),
-            Self::Unarmed => by_max_time,
+        match self.due_at(taken_at) {
+            Some(deadline) => by_max_time.min(deadline),
+            None => by_max_time,
         }
     }
 }
@@ -1797,7 +1807,8 @@ fn reorderer_sections(
         }
     }
     let payload = payload_columns(rows.iter().map(|row| &row.row))?;
-    // The output route, every order key, the received time and the release deadline.
+    // The output route, the received time, the release deadline, then every field of the key,
+    // which the table names in its `ordering_key` scope after every `state` column.
     let appended_columns = key_fields
         .len()
         .checked_add(3)
@@ -1808,17 +1819,21 @@ fn reorderer_sections(
             rows.iter().map(|row| row.output),
         ));
         appended.push(output);
+        appended.push(timestamp_column(rows.iter().map(|row| row.received_at)));
+        appended.push(timestamp_column(rows.iter().map(|row| row.release_at)));
         if rows.iter().any(|row| row.key.len() != key_fields.len()) {
             return Err(Report::new(ProcessorStatePageError::Columns));
         }
         for (index, field) in key_fields.iter().enumerate() {
             let parts = rows.iter().map(|row| &row.key[index]);
-            let column = ReorderKeyPart::typed_column(field.data_type(), parts, rows.len())
-                .change_context(ProcessorStatePageError::Columns)?;
+            let column = super::processor_key_columns::named_key_column(
+                field.data_type(),
+                parts,
+                rows.len(),
+            )
+            .change_context(ProcessorStatePageError::Columns)?;
             appended.push(column);
         }
-        appended.push(timestamp_column(rows.iter().map(|row| row.received_at)));
-        appended.push(timestamp_column(rows.iter().map(|row| row.release_at)));
     }
     Ok(GatheredSections {
         runs,
@@ -1925,7 +1940,8 @@ fn reorderer_row_cost(
     for (field, part) in key_fields.iter().zip(&row.key) {
         if remote {
             let values = memory::add(memory::slots::<u64>(1)?, part.value_bytes())?;
-            body = memory::add(body, values)?;
+            // A decimal's column is wider than the one slot any other scalar takes.
+            body = memory::add(body, values.max(part.projected_bytes()))?;
         }
         columns = memory::add(columns, memory::key_part(part, field.data_type(), first)?)?;
     }
@@ -1979,12 +1995,11 @@ async fn evaluate_reorderer_chunk(
         .filter
         .project_single_branch_columns(branch, chunk.len())
         .map_err(map_processor_filter_error)?;
+    // The `state` columns are the row's own, then its route, received time and release deadline;
+    // the key's fields are the `ordering_key` columns.
     let output_col = payload_cols;
-    let first_key_col = payload_cols
+    let received_col = payload_cols
         .checked_add(1)
-        .ok_or_else(|| Report::new(ProcessorStatePageError::Filter))?;
-    let received_col = first_key_col
-        .checked_add(key_fields.len())
         .ok_or_else(|| Report::new(ProcessorStatePageError::Filter))?;
     let release_col = received_col
         .checked_add(1)
@@ -1997,16 +2012,6 @@ async fn evaluate_reorderer_chunk(
             nervix_vm::TypedArray::UInt32(UInt32Array::from_iter_values(
                 chunk.iter().map(|(row, _)| row.output),
             ))
-        } else if col_idx >= first_key_col && col_idx < received_col {
-            let key_pos = col_idx - first_key_col;
-            let field = &key_fields[key_pos];
-            let array = ReorderKeyPart::typed_column(
-                field.data_type(),
-                chunk.iter().map(|(row, _)| &row.key[key_pos]),
-                chunk.len(),
-            )
-            .change_context(ProcessorStatePageError::Columns)?;
-            typed_array_from_arrow(array).map_err(map_processor_filter_error)?
         } else if col_idx == received_col {
             typed_array_from_arrow(timestamp_column(
                 chunk.iter().map(|(row, _)| row.received_at),
@@ -2022,13 +2027,35 @@ async fn evaluate_reorderer_chunk(
         };
         state_columns.push(column);
     }
+    let mut key_columns = Vec::with_capacity(where_filter.filter.key_columns().len());
+    for &key_pos in where_filter.filter.key_columns() {
+        let field = key_fields
+            .get(key_pos)
+            .ok_or_else(|| Report::new(ProcessorStatePageError::Filter))?;
+        if chunk
+            .iter()
+            .any(|(row, _)| row.key.len() != key_fields.len())
+        {
+            return Err(Report::new(ProcessorStatePageError::Columns));
+        }
+        let array = super::processor_key_columns::named_key_column(
+            field.data_type(),
+            chunk.iter().map(|(row, _)| &row.key[key_pos]),
+            chunk.len(),
+        )
+        .change_context(ProcessorStatePageError::Columns)?;
+        key_columns.push(typed_array_from_arrow(array).map_err(map_processor_filter_error)?);
+    }
     where_filter
         .filter
         .evaluate_chunk(
             executor,
             where_filter.partition,
-            branch_columns,
-            state_columns,
+            ChunkColumns {
+                branch: branch_columns,
+                state: state_columns,
+                ordering_key: key_columns,
+            },
             chunk.len(),
             where_filter.now,
         )
@@ -2702,8 +2729,11 @@ async fn evaluate_correlator_chunk(
         .evaluate_chunk(
             executor,
             where_filter.partition,
-            branch_columns,
-            state_columns,
+            ChunkColumns {
+                branch: branch_columns,
+                state: state_columns,
+                ordering_key: Vec::new(),
+            },
             chunk.len(),
             where_filter.now,
         )

@@ -84,32 +84,49 @@ pub(crate) struct CheckpointSource(Held);
 
 enum Held {
     /// A checkpoint this node's store selects or holds, read through one database view that keeps
-    /// it readable whatever is selected later.
-    Stored(SelectedCopy),
+    /// it readable whatever is selected later. Boxed: its reader holds that view, its chunk cursor
+    /// and the store's failure report, far more than the guest save beside it.
+    Stored(Box<SelectedCopy>),
     /// A guest save the WASM state holds in memory, already on this node's stable storage.
-    Saved(StdArc<WasmGuestState>),
+    Saved {
+        save: StdArc<WasmGuestState>,
+        lineage: nervix_models::CheckpointLineage,
+    },
 }
 
 impl CheckpointSource {
+    fn lineage(&self) -> nervix_models::CheckpointLineage {
+        match &self.0 {
+            Held::Stored(copy) => copy.metadata.lineage,
+            Held::Saved { lineage, .. } => *lineage,
+        }
+    }
     pub(super) fn stored(copy: SelectedCopy) -> Self {
-        Self(Held::Stored(copy))
+        Self(Held::Stored(Box::new(copy)))
     }
 
-    pub(super) fn saved(save: StdArc<WasmGuestState>) -> Self {
-        Self(Held::Saved(save))
+    pub(super) fn saved(
+        save: StdArc<WasmGuestState>,
+        lineage: nervix_models::CheckpointLineage,
+    ) -> Self {
+        Self(Held::Saved { save, lineage })
     }
 
     pub(crate) fn lsm(&self) -> u64 {
         match &self.0 {
             Held::Stored(copy) => copy.metadata.lsm,
-            Held::Saved(save) => save.revision(),
+            Held::Saved { save, .. } => save.revision(),
         }
+    }
+
+    fn revision(&self) -> nervix_models::CheckpointRevision {
+        nervix_models::CheckpointRevision::new(self.lineage(), self.lsm())
     }
 
     pub(crate) fn length(&self) -> u64 {
         match &self.0 {
             Held::Stored(copy) => copy.metadata.length,
-            Held::Saved(save) => {
+            Held::Saved { save, .. } => {
                 u64::try_from(save.stored().len()).verified("a guest save length fits u64")
             }
         }
@@ -147,9 +164,9 @@ impl CheckpointSource {
                     )
                     .await
                     .change_context(RuntimePersistenceError::StorageExecution)??;
-                Ok((buffer, Self::stored(copy)))
+                Ok((buffer, Self(Held::Stored(copy))))
             }
-            Held::Saved(save) => {
+            Held::Saved { save, lineage } => {
                 let start = usize::try_from(offset).verified("a guest save offset fits usize");
                 let end = start
                     .checked_add(size)
@@ -159,7 +176,7 @@ impl CheckpointSource {
                     .get(start..end)
                     .verified("a read lies within the save it reads");
                 buffer.extend_from_slice(bytes);
-                Ok((buffer, Self::saved(save)))
+                Ok((buffer, Self::saved(save, lineage)))
             }
         }
     }
@@ -182,6 +199,7 @@ impl CheckpointSource {
 /// The description of a stored or held copy.
 pub(crate) fn envelope_of(metadata: CheckpointMetadata) -> StateSnapshotEnvelope {
     StateSnapshotEnvelope {
+        lineage: metadata.lineage,
         lsm: metadata.lsm,
         length: metadata.length,
         digest: metadata.digest,
@@ -190,6 +208,7 @@ pub(crate) fn envelope_of(metadata: CheckpointMetadata) -> StateSnapshotEnvelope
 
 fn metadata_of(descriptor: &StateSnapshotEnvelope) -> CheckpointMetadata {
     CheckpointMetadata {
+        lineage: descriptor.lineage,
         lsm: descriptor.lsm,
         length: descriptor.length,
         digest: descriptor.digest,
@@ -208,7 +227,7 @@ impl Runtime {
     ) -> StateSnapshotEnvelope {
         let save = match &source.0 {
             Held::Stored(copy) => return envelope_of(copy.metadata),
-            Held::Saved(save) => save.clone(),
+            Held::Saved { save, .. } => save.clone(),
         };
         // Hashing runs on this task in units of one cooperative unit each, yielding between them,
         // so a large save never keeps the async worker from its other tasks.
@@ -219,6 +238,7 @@ impl Runtime {
             nervix_execution::yield_unit().await;
         }
         StateSnapshotEnvelope {
+            lineage: source.lineage(),
             lsm: save.revision(),
             length: u64::try_from(save.stored().len()).verified("a guest save length fits u64"),
             digest: *hasher.finalize().as_bytes(),
@@ -266,7 +286,12 @@ impl Runtime {
                 )))
             })?;
         let source = self
-            .owned_checkpoint_source(&self.inner.executor, admitted, request.read, request.lsm)
+            .owned_checkpoint_source(
+                &self.inner.executor,
+                admitted,
+                request.read,
+                nervix_models::CheckpointRevision::new(request.lineage, request.lsm),
+            )
             .await
             .map_err(StreamHandlerError::with_cause)?;
         let Some(source) = source else {
@@ -275,6 +300,11 @@ impl Runtime {
                 request.lsm
             ))));
         };
+        if source.lineage() != request.lineage {
+            return Err(Report::new(StreamHandlerError::new(format!(
+                "{placement} no longer holds the requested checkpoint history"
+            ))));
+        }
         tracing::debug!(%placement, lsm = request.lsm, length = source.length(), "streaming runtime checkpoint");
         Ok(self.stream_checkpoint_source(source))
     }
@@ -287,9 +317,10 @@ impl Runtime {
         executor: &Executor,
         admitted: StateReplicationRequest,
         read: StateCheckpointRead,
-        lsm: u64,
+        revision: nervix_models::CheckpointRevision,
     ) -> error_stack::Result<Option<CheckpointSource>, StateReplicationError> {
         let placement = admitted.placement.clone();
+        let lsm = revision.lsm;
         match read {
             StateCheckpointRead::KafkaStartOffer => {
                 let offer = self.offered_kafka_start_copy(&placement, lsm)?;
@@ -318,7 +349,8 @@ impl Runtime {
             && let ReplicatedState::WasmProcessor(state) = state.as_ref()
             && let Some(save) = state.committed_save_at(lsm)
         {
-            return Ok(Some(CheckpointSource::saved(save)));
+            return Ok((placement.checkpoint_lineage.current() == revision.lineage)
+                .then(|| CheckpointSource::saved(save, placement.checkpoint_lineage.current())));
         }
         // The description stored the revision it described, so a fetch of it reads the store
         // without encoding the live state again; the receiver still checks the digest.
@@ -329,7 +361,7 @@ impl Runtime {
                     .change_context(StateReplicationError::Capture {
                         placement: placement.clone(),
                     })?
-            && copy.metadata.lsm == lsm
+            && copy.metadata.revision() == revision
         {
             return Ok(Some(CheckpointSource::stored(copy)));
         }
@@ -337,13 +369,18 @@ impl Runtime {
             StateCheckpointRead::HandoffCapture => StateReplicationRequest {
                 placement: admitted.placement,
                 state: None,
+                owner: false,
             },
             _ => admitted,
         };
         let source = self
-            .answer_state_sync_request(request, lsm.checked_sub(1))
+            .answer_state_sync_request(
+                request,
+                lsm.checked_sub(1)
+                    .map(|before| nervix_models::CheckpointRevision::new(revision.lineage, before)),
+            )
             .await?;
-        Ok(source.filter(|source| source.lsm() == lsm))
+        Ok(source.filter(|source| source.revision() == revision))
     }
 
     /// Send `source` in chunks of the bulk chunk size. Each chunk is read where it is held only as
@@ -408,9 +445,10 @@ impl Runtime {
             .unwrap_or_else(|| StateReplicationRequest {
                 placement: placement.clone(),
                 state: None,
+                owner: false,
             });
         let source = self
-            .owned_checkpoint_source(executor, admitted, read, descriptor.lsm)
+            .owned_checkpoint_source(executor, admitted, read, descriptor.revision())
             .await?
             .ok_or_else(|| {
                 Report::new(CheckpointTransferError::Truncated {
@@ -421,7 +459,10 @@ impl Runtime {
                 .change_context(failure())
             })?;
         let described = self.describe_checkpoint_source(&source).await;
-        if described.length != descriptor.length || described.digest != descriptor.digest {
+        if described.revision() != descriptor.revision()
+            || described.length != descriptor.length
+            || described.digest != descriptor.digest
+        {
             return Err(Report::new(CheckpointTransferError::DigestMismatch {
                 lsm: descriptor.lsm,
             })
@@ -497,7 +538,7 @@ impl Runtime {
                     &self.inner.executor,
                     admitted,
                     StateCheckpointRead::Published,
-                    descriptor.lsm,
+                    descriptor.revision(),
                 )
                 .await?;
         }
@@ -552,6 +593,7 @@ impl Runtime {
                 .request_stream(
                     target,
                     FetchStateCheckpoint {
+                        lineage: descriptor.lineage,
                         placement: placement.to_remote(),
                         lsm: descriptor.lsm,
                         read,
@@ -707,7 +749,7 @@ impl Runtime {
         (PersistedRuntimeStateEntry, nervix_execution::Reservation),
         RuntimePersistenceError,
     > {
-        let lsm = source.lsm();
+        let revision = source.revision();
         let length = source.length();
         let mut source = source;
         let mut payload = Vec::new();
@@ -737,7 +779,11 @@ impl Runtime {
             offset = offset.checked_add(size).assured("chunks end within u64");
         }
         Ok((
-            PersistedRuntimeStateEntry { lsm, payload },
+            PersistedRuntimeStateEntry {
+                lineage: revision.lineage,
+                lsm: revision.lsm,
+                payload,
+            },
             self.inner
                 .executor
                 .charge_nothing(MemoryClass::RestoreMetadata),
@@ -831,6 +877,7 @@ impl Runtime {
                 .request_stream(
                     target,
                     FetchStateCheckpoint {
+                        lineage: descriptor.lineage,
                         placement: placement.to_remote(),
                         lsm: descriptor.lsm,
                         read,
@@ -879,6 +926,7 @@ impl Runtime {
         tracing::debug!(%placement, target = %target, lsm = descriptor.lsm, length = descriptor.length, "verified runtime checkpoint stream");
         Ok((
             PersistedRuntimeStateEntry {
+                lineage: descriptor.lineage,
                 lsm: descriptor.lsm,
                 payload,
             },

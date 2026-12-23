@@ -1,9 +1,11 @@
-//! The owner's announcements a replica keeps for one branch-keyed entity, explored under Shuttle.
+//! The owner's announcements a replica keeps for one branch-keyed entity, and the lifecycle a node
+//! holds for it, explored under Shuttle.
 //!
 //! Layer: test harness.
 //! - **Owns.** The ordering invariant of an entity's pending announcements: an announcement that
 //!   lands while the replica task takes the pending ones, or between that and its wait, is taken in
-//!   the task's next round rather than lost.
+//!   the task's next round rather than lost. Also that a lifecycle its unit saves is held even as a
+//!   later owner history of the unit begins.
 //! - **Depends on.** The production branch lifecycle handle and the server Shuttle runner.
 //! - **Must not know.** What a checkpoint holds, the interconnect, or stable storage.
 
@@ -12,13 +14,16 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_interconnect::RuntimeState;
 use nervix_model_harness::shuttle::check_interleavings;
-use nervix_models::SchemaFingerprint;
+use nervix_models::{CheckpointLineage, CheckpointRevision, SchemaFingerprint};
 use nervix_primitives::sync::StdArc;
 
-use super::{AnnouncedCheckpoint, ReplicatedBranchLifecycle};
+use super::{
+    AnnouncedCheckpoint, BranchLifecycleCheckpoint, CheckpointLineageHandle,
+    PersistedRuntimeStateEntry, ReplicatedBranchLifecycle,
+};
 use crate::runtime::test_fixtures::string_branch_key;
 
 const MODEL_TASK_JOINS: &str =
@@ -29,7 +34,7 @@ fn announced(lsm: u64) -> AnnouncedCheckpoint {
         state: RuntimeState::Deduplicator {
             schema: SchemaFingerprint::from_digest([7; 32]),
         },
-        lsm,
+        revision: CheckpointRevision::new(CheckpointLineage::new(0), lsm),
     }
 }
 
@@ -48,7 +53,7 @@ fn an_announced_branch_racing_the_replica_round() {
                 loop {
                     let taken = lifecycle.take_announcements();
                     if let Some(checkpoint) = taken.branches.get(&branch) {
-                        return checkpoint.lsm;
+                        return checkpoint.revision.lsm;
                     }
                     lifecycle.replication().next_announcement().await;
                 }
@@ -91,9 +96,9 @@ fn announcements_of_one_branch_in_either_order() {
             let taken = lifecycle.take_announcements();
             if let Some(checkpoint) = taken.branches.get(&branch) {
                 if newest_taken == 2 {
-                    taken_after_newest.push(checkpoint.lsm);
+                    taken_after_newest.push(checkpoint.revision.lsm);
                 }
-                newest_taken = newest_taken.max(checkpoint.lsm);
+                newest_taken = newest_taken.max(checkpoint.revision.lsm);
             }
             nervix_primitives::task::yield_now().await;
         }
@@ -101,7 +106,7 @@ fn announcements_of_one_branch_in_either_order() {
         newer.await.assured(MODEL_TASK_JOINS);
         let taken = lifecycle.take_announcements();
         if let Some(checkpoint) = taken.branches.get(&branch) {
-            newest_taken = newest_taken.max(checkpoint.lsm);
+            newest_taken = newest_taken.max(checkpoint.revision.lsm);
         }
         assert_eq!(newest_taken, 2, "the newest announcement was lost");
         for lsm in taken_after_newest {
@@ -116,4 +121,59 @@ fn announcements_of_one_branch_in_either_order() {
 #[test]
 fn shuttle_announcements_of_one_branch_keep_the_newest_pending() {
     check_interleavings(announcements_of_one_branch_in_either_order);
+}
+
+/// A lifecycle at `revision`. No order depends on the bytes it carries.
+fn lifecycle_at(revision: CheckpointRevision) -> PersistedRuntimeStateEntry {
+    PersistedRuntimeStateEntry {
+        lineage: revision.lineage,
+        lsm: revision.lsm,
+        payload: Vec::new(),
+    }
+}
+
+/// A unit's save holds the lifecycle it formed while the node installs a later history of the same
+/// owner, as a committed schedule brings it: the unit's history first, and then the lifecycle held
+/// so far into it. Whichever comes first, the node ends up holding the saved lifecycle in the later
+/// history. Were it left with the one before, a unit started again in this process would go on
+/// without the keys whose holders the save lets forget them.
+fn a_saved_lifecycle_held_as_a_later_owner_history_begins() {
+    shuttle::future::block_on(async {
+        let first = CheckpointLineage::new(1);
+        let later = CheckpointLineage::new(2);
+        let history = CheckpointLineageHandle::from(first);
+        let lifecycle = StdArc::new(ReplicatedBranchLifecycle::default());
+        lifecycle.publish(lifecycle_at(CheckpointRevision::new(first, 6)));
+        let saved = StdArc::new(BranchLifecycleCheckpoint::new(lifecycle_at(
+            CheckpointRevision::new(first, 7),
+        )));
+        let installing = nervix_primitives::task::spawn({
+            let history = history.clone();
+            let lifecycle = lifecycle.clone();
+            async move {
+                history.store(later);
+                lifecycle.advance_lineage(later);
+            }
+        });
+        let saving = nervix_primitives::task::spawn({
+            let history = history.clone();
+            let lifecycle = lifecycle.clone();
+            async move { lifecycle.install_own(&saved, &history) }
+        });
+        installing.await.assured(MODEL_TASK_JOINS);
+        saving.await.assured(MODEL_TASK_JOINS);
+        let held = lifecycle
+            .latest()
+            .verified("the node held a lifecycle before either task ran");
+        assert_eq!(
+            held.revision(),
+            CheckpointRevision::new(later, 7),
+            "the node lost the saved lifecycle to the one before it"
+        );
+    });
+}
+
+#[test]
+fn shuttle_a_saved_lifecycle_is_held_as_a_later_owner_history_begins() {
+    check_interleavings(a_saved_lifecycle_held_as_a_later_owner_history_begins);
 }

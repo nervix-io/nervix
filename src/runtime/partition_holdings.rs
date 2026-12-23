@@ -30,26 +30,33 @@
 use imbl::{GenericOrdMap, shared_ptr::DefaultSharedPtr};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_interconnect::{
-    PartitionCatalogKey, PartitionCatalogShard, PartitionClaimOutcome, PartitionClaimStep,
-    PartitionClaimSubject, PartitionTransitionAnswer, PartitionTransitionDrainStatus,
-    PartitionTransitionRequest, RemoteOperationFailure, RemoteOperationSubject,
-    UnitPartitionHoldings,
+    AwaitedUnitHoldings, ChangedUnitHoldings, PartitionCatalogKey, PartitionCatalogShard,
+    PartitionClaimOutcome, PartitionClaimStep, PartitionClaimSubject,
+    PartitionHoldingsAwaitedRequest, PartitionHoldingsAwaitedResponse, PartitionTransitionAnswer,
+    PartitionTransitionDrainStatus, PartitionTransitionRequest, RemoteOperationFailure,
+    RemoteOperationSubject, UnitHoldingsRevision, UnitPartitionHoldings,
 };
 use nervix_models::{
-    BranchKeyFingerprint, DomainName, DomainNodeRef, DomainNodeUnitRef, ModelKind, NodeUnitRef,
-    ParametrizerName, PartitionEpochNumber, RelayName, Unit, UnitPartitionCounts,
+    BranchKeyFingerprint, DomainName, DomainNodeUnitRef, ModelKind, NodeUnitRef, ParametrizerName,
+    PartitionEpochNumber, RelayName, Unit, UnitPartitionCounts,
 };
 use nervix_primitives::{
     collections::DashMap,
     publication::ArcSwap,
-    sync::{Arc, StdArc, watch},
+    sync::{
+        Arc, StdArc,
+        atomic::{AtomicU64, Ordering},
+        watch,
+    },
 };
 use tracing::debug;
 
 use super::{
     BranchKey, ProcessorNodeCommand, RelayUnitRef, Runtime, WeakRuntime,
+    local_save::NodeSave,
     partition_claims::{KeyPartitionTarget, UnitPartitionTransition},
     processor_partition_moves::HolderKeyRequest,
+    remote_unit_watch::{RemoteUnitQuestion, RemoteUnitWatches},
 };
 
 #[cfg(all(test, feature = "shuttle"))]
@@ -101,6 +108,10 @@ pub(super) struct UnitHoldings {
     /// reads the unit's state, and finds it unchanged after reading the other units, read every
     /// unit before or after each move between them.
     pub(super) moves: u64,
+    /// What the registry stamped this publication with: every registration and publication of a
+    /// unit's holdings on this node takes a newer revision, so a claimant waiting for a holder's
+    /// part of the transition can name what it last learned.
+    pub(super) revision: u64,
 }
 
 impl UnitHoldings {
@@ -132,6 +143,8 @@ pub(in crate::runtime) struct PartitionHoldingsRegistry {
     /// Advances after every registration, publication and withdrawal. A question that waits for
     /// what units publish marks it seen before it reads them, so a change after that read wakes it.
     changes: watch::Sender<()>,
+    /// The revision the last registration or publication took.
+    revisions: AtomicU64,
 }
 
 impl Default for PartitionHoldingsRegistry {
@@ -140,6 +153,7 @@ impl Default for PartitionHoldingsRegistry {
         Self {
             units: DashMap::default(),
             changes,
+            revisions: AtomicU64::new(0),
         }
     }
 }
@@ -150,8 +164,9 @@ impl PartitionHoldingsRegistry {
     fn register(
         &self,
         unit: DomainNodeUnitRef,
-        holdings: UnitHoldings,
+        mut holdings: UnitHoldings,
     ) -> Arc<ArcSwap<UnitHoldings>> {
+        holdings.revision = self.next_revision();
         let published = Arc::new(ArcSwap::from_pointee(holdings));
         self.units.insert(unit, published.clone());
         self.changes.send_replace(());
@@ -159,9 +174,35 @@ impl PartitionHoldingsRegistry {
     }
 
     /// Replaces what `published`, a unit's registration, publishes with `holdings`.
-    fn publish(&self, published: &ArcSwap<UnitHoldings>, holdings: UnitHoldings) {
+    fn publish(&self, published: &ArcSwap<UnitHoldings>, mut holdings: UnitHoldings) {
+        holdings.revision = self.next_revision();
         published.store(StdArc::new(holdings));
         self.changes.send_replace(());
+    }
+
+    /// A revision newer than every one a publication took before.
+    fn next_revision(&self) -> u64 {
+        self.revisions
+            .fetch_add(1, Ordering::Relaxed)
+            .checked_add(1)
+            .assured("a node publishes fewer than 2^64 unit holdings")
+    }
+
+    /// What `unit` publishes on this node, as one value that changes with every registration,
+    /// publication and withdrawal of its holdings.
+    pub(super) fn revision_of(&self, unit: &DomainNodeUnitRef) -> UnitHoldingsRevision {
+        match self.get(unit) {
+            Some(holdings) => UnitHoldingsRevision::Published {
+                revision: holdings.revision,
+            },
+            None => UnitHoldingsRevision::Unpublished,
+        }
+    }
+
+    /// The announcements of every change to what this node's units publish. A waiter marks them
+    /// seen before it reads what it waits for.
+    pub(super) fn subscribe(&self) -> watch::Receiver<()> {
+        self.changes.subscribe()
     }
 
     /// Withdraws `published` from `unit`, unless a successor owner of the unit replaced it.
@@ -498,6 +539,7 @@ impl HoldingsTracker {
                 waiting: 0,
                 released: 0,
                 moves: 0,
+                revision: 0,
             },
         );
         Self {
@@ -641,6 +683,7 @@ impl HoldingsTracker {
             waiting,
             released: self.released,
             moves: self.moves,
+            revision: 0,
         });
     }
 }
@@ -728,25 +771,17 @@ impl Runtime {
             .holdings_in(domain, parametrizer, epoch)
     }
 
-    /// One page of the keys `holder` holds in `epoch` that the current count places in
-    /// `claimant`, after `after`, with at most `limit` keys. `None` when this node publishes no
-    /// holdings of `holder` in that epoch.
-    pub(crate) fn partition_catalog_page(
+    /// One page of the keys `published` holds that the current count places in `claimant`, after
+    /// `after`, with at most `limit` keys.
+    fn partition_catalog_page(
         &self,
-        holder: &DomainNodeUnitRef,
-        epoch: PartitionEpochNumber,
+        published: &UnitHoldings,
         claimant: Unit,
         after: Option<BranchKeyFingerprint>,
         limit: usize,
-    ) -> Option<PartitionCatalogShard> {
-        let published = self.inner.partition_holdings.get(holder)?;
-        if published.epoch != epoch {
-            return None;
-        }
+    ) -> PartitionCatalogShard {
         let mut keys = Vec::new();
-        let frame_bytes =
-            <PartitionTransitionRequest as nervix_interconnect::InterconnectRequest>::CLASS
-                .payload_limit(self.executor());
+        let frame_bytes = PartitionTransitionRequest::CLASS.payload_limit(self.executor());
         let mut budget = super::branch_key::BranchKeyPageBudget::new(
             frame_bytes,
             std::mem::size_of::<PartitionCatalogKey>(),
@@ -775,12 +810,37 @@ impl Runtime {
                 key: fields,
             });
         }
-        Some(PartitionCatalogShard { keys, next })
+        PartitionCatalogShard { keys, next }
+    }
+
+    /// What the unit `claim` asks publishes here in the claimant's epoch, or nothing once the unit
+    /// is a partition whose owner left that epoch's transition, which holds no key for any claimant.
+    async fn holdings_for_claimant(
+        &self,
+        claim: &PartitionClaimSubject,
+    ) -> Result<Option<StdArc<UnitHoldings>>, RemoteOperationFailure> {
+        let unit =
+            DomainNodeUnitRef::new(claim.entity.clone().in_domain(&claim.domain), claim.holder);
+        match self.inner.partition_holdings.get(&unit) {
+            Some(published) if published.epoch == claim.epoch => return Ok(Some(published)),
+            Some(_) => {}
+            None => {
+                if self.partition_owner_left_transition(claim).await {
+                    return Ok(None);
+                }
+            }
+        }
+        Err(RemoteOperationFailure::not_ready(
+            RemoteOperationSubject::Entity {
+                domain: claim.domain.clone(),
+                entity: claim.entity.clone(),
+            },
+        ))
     }
 }
 
 impl Runtime {
-    /// Answers one partition-transition request a claimant or an observer sent this node.
+    /// Answers one partition-transition request a claimant sent this node.
     pub(crate) async fn answer_partition_transition(
         &self,
         request: PartitionTransitionRequest,
@@ -790,26 +850,9 @@ impl Runtime {
                 subject,
                 fingerprint,
             } => {
-                let unit = DomainNodeUnitRef::new(
-                    subject.entity.clone().in_domain(&subject.domain),
-                    subject.holder,
-                );
-                let Some(holdings) = self.inner.partition_holdings.get(&unit) else {
-                    return Err(RemoteOperationFailure::not_ready(
-                        RemoteOperationSubject::Entity {
-                            domain: subject.domain,
-                            entity: subject.entity,
-                        },
-                    ));
+                let Some(holdings) = self.holdings_for_claimant(&subject).await? else {
+                    return Ok(PartitionTransitionAnswer::Located(None));
                 };
-                if holdings.epoch != subject.epoch {
-                    return Err(RemoteOperationFailure::not_ready(
-                        RemoteOperationSubject::Entity {
-                            domain: subject.domain,
-                            entity: subject.entity,
-                        },
-                    ));
-                }
                 Ok(PartitionTransitionAnswer::Located(
                     holdings.misplaced.get(&fingerprint).map(|held| {
                         nervix_interconnect::PartitionKeyLocation {
@@ -818,46 +861,25 @@ impl Runtime {
                     }),
                 ))
             }
-            PartitionTransitionRequest::Holdings {
-                domain,
-                parametrizer,
-                epoch,
-            } => Ok(PartitionTransitionAnswer::Holdings(
-                self.partition_transition_holdings(&domain, &parametrizer, epoch),
-            )),
             PartitionTransitionRequest::CatalogShard { subject, after } => {
-                let holder = DomainNodeUnitRef::new(
-                    DomainNodeRef::node_in(
-                        subject.domain.clone(),
-                        subject.entity.kind,
-                        subject.entity.identifier.clone(),
-                    ),
-                    subject.holder,
-                );
-                let bytes =
-                    <PartitionTransitionRequest as nervix_interconnect::InterconnectRequest>::CLASS
-                        .payload_limit(self.executor());
+                let Some(holdings) = self.holdings_for_claimant(&subject).await? else {
+                    return Ok(PartitionTransitionAnswer::CatalogShard(
+                        PartitionCatalogShard {
+                            keys: Vec::new(),
+                            next: None,
+                        },
+                    ));
+                };
+                let bytes = PartitionTransitionRequest::CLASS.payload_limit(self.executor());
                 let page = super::branch_key::BranchKeyPageBudget::new(
                     bytes,
                     std::mem::size_of::<PartitionCatalogKey>(),
                 )
                 .entries()
                 .get();
-                match self.partition_catalog_page(
-                    &holder,
-                    subject.epoch,
-                    subject.claimant,
-                    after,
-                    page,
-                ) {
-                    Some(shard) => Ok(PartitionTransitionAnswer::CatalogShard(shard)),
-                    None => Err(RemoteOperationFailure::not_ready(
-                        RemoteOperationSubject::Entity {
-                            domain: subject.domain,
-                            entity: subject.entity,
-                        },
-                    )),
-                }
+                Ok(PartitionTransitionAnswer::CatalogShard(
+                    self.partition_catalog_page(&holdings, subject.claimant, after, page),
+                ))
             }
             PartitionTransitionRequest::Claim { subject, key, step } => {
                 let outcome = self.answer_partition_claim(subject, key, step).await?;
@@ -950,6 +972,109 @@ impl Runtime {
     }
 }
 
+/// The question a claimant's node asks the owner of a holding unit whose part of a partition
+/// transition a claim step waits for: what the unit publishes about it there.
+pub(in crate::runtime) struct PartitionHoldingsQuestion;
+
+impl RemoteUnitQuestion for PartitionHoldingsQuestion {
+    type Answer = UnitHoldingsRevision;
+    type Named = DomainNodeUnitRef;
+    type Request = PartitionHoldingsAwaitedRequest;
+
+    const ABOUT: &'static str = "the holdings of partition transition units";
+
+    fn request(units: Vec<(Self::Named, Option<Self::Answer>)>) -> Self::Request {
+        PartitionHoldingsAwaitedRequest {
+            units: units
+                .into_iter()
+                .map(|(unit, known)| AwaitedUnitHoldings {
+                    domain: unit.entity.domain,
+                    entity: unit.entity.node,
+                    unit: unit.unit,
+                    known,
+                })
+                .collect(),
+        }
+    }
+
+    fn changed(
+        response: PartitionHoldingsAwaitedResponse,
+    ) -> Vec<(DomainNodeUnitRef, Self::Answer)> {
+        response
+            .changed
+            .into_iter()
+            .map(|change| {
+                (
+                    DomainNodeUnitRef::new(change.entity.in_domain(&change.domain), change.unit),
+                    change.holdings,
+                )
+            })
+            .collect()
+    }
+
+    fn watches(runtime: &Runtime) -> &RemoteUnitWatches<Self> {
+        &runtime.inner.partition_holdings_watches
+    }
+}
+
+impl Runtime {
+    /// Answers another node's `partition_holdings_awaited` request: once what one of its units
+    /// publishes here differs from what it names, at once when it does now. A request answered
+    /// while this node stops names no unit, so the asking node asks this node's next run instead.
+    pub(crate) async fn partition_holdings_changed(
+        &self,
+        request: PartitionHoldingsAwaitedRequest,
+    ) -> PartitionHoldingsAwaitedResponse {
+        let registry = &self.inner.partition_holdings;
+        let mut changes = registry.subscribe();
+        let mut saves = self.inner.node_save.subscribe();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            // Marked seen before the units are read, so a change after the read wakes the wait.
+            changes.mark_unchanged();
+            if *saves.borrow_and_update() != NodeSave::Serving {
+                return PartitionHoldingsAwaitedResponse {
+                    changed: Vec::new(),
+                };
+            }
+            let changed = request
+                .units
+                .iter()
+                .filter_map(|awaited| {
+                    let unit = DomainNodeUnitRef::new(
+                        awaited.entity.clone().in_domain(&awaited.domain),
+                        awaited.unit,
+                    );
+                    let holdings = registry.revision_of(&unit);
+                    (awaited.known != Some(holdings)).then(|| ChangedUnitHoldings {
+                        domain: awaited.domain.clone(),
+                        entity: awaited.entity.clone(),
+                        unit: awaited.unit,
+                        holdings,
+                    })
+                })
+                .collect::<Vec<_>>();
+            if !changed.is_empty() {
+                return PartitionHoldingsAwaitedResponse { changed };
+            }
+            nervix_primitives::select! {
+                biased;
+                change = changes.changed() => change.verified(
+                    "the waiting question borrows the registry, which keeps the sender it \
+                     subscribed to",
+                ),
+                save = saves.changed() => {
+                    if save.is_err() {
+                        // The runtime that announces is gone with its node, whose stop ends the
+                        // request that waits here.
+                        std::future::pending::<()>().await;
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(all(test, not(any(feature = "shuttle", feature = "turmoil"))))]
 mod tests {
     use meticulous::ResultExt as _;
@@ -999,6 +1124,7 @@ mod tests {
                 waiting: 0,
                 released: u64::try_from(released.len()).assured("a fixture count fits u64"),
                 moves: 3,
+                revision: 0,
             }),
         }
     }
@@ -1059,6 +1185,7 @@ mod tests {
                 waiting: 0,
                 released: 0,
                 moves: 0,
+                revision: 0,
             },
         );
         drop(runtime);

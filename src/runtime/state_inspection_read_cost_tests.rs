@@ -67,6 +67,7 @@ async fn measure() {
     publish_state_identity(&runtime, &domain, ModelKind::Relay, relay.clone());
     let schema = test_schema(&[("payload", nervix_models::ParseAsType::String)]);
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain.clone(),
         state: RuntimeState::MaterializedRelay {
             schema: SchemaFingerprint::from_digest([7; 32]),
@@ -278,7 +279,7 @@ async fn measure_filtered() {
     use nervix_models::{ParseAsType, SchemaField};
 
     use super::MaterializedStateTableFilter;
-    use crate::runtime::state_table_filter::CompiledStateTableFilter;
+    use crate::runtime::state_table_filter::{CompiledStateTableFilter, StateTableScopes};
 
     let runtime = Runtime::default();
     let domain = domain("inspection_cost_filtered");
@@ -290,6 +291,7 @@ async fn measure_filtered() {
         ("payload", ParseAsType::String),
     ]);
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain.clone(),
         state: RuntimeState::MaterializedRelay {
             schema: SchemaFingerprint::from_digest([7; 32]),
@@ -401,9 +403,17 @@ async fn measure_filtered() {
         ),
     ] {
         let expr = nervix_plexus::parse_expression(expr_text).assured("valid filter expression");
-        let compiled =
-            CompiledStateTableFilter::compile(&expr, true, &branch_fields, &state_fields, None)
-                .assured("filter compiles");
+        let compiled = CompiledStateTableFilter::compile(
+            &expr,
+            StateTableScopes {
+                parametrized: true,
+                branch: &branch_fields,
+                state: &state_fields,
+                ordering_key: &[],
+            },
+            None,
+        )
+        .assured("filter compiles");
         for sample in 0..SAMPLES {
             let mut timings = Vec::with_capacity(reads);
             let whole = Instant::now();

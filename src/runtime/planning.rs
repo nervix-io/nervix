@@ -496,18 +496,36 @@ fn materialize_nodes(
                     output_routes,
                     order_by,
                     max_time,
-                } => RelayProcessorOperationTemplate::Reorderer {
-                    output_routes: materialize_outputs(
-                        node.kind,
-                        &node.processor,
-                        output_routes,
-                        FlushPolicyRequirement::Required,
-                        immediate_minimum,
-                    )?,
-                    order_by: order_by.clone(),
-                    max_time: parse_max_time(node.kind, &node.processor, max_time)?,
-                    compiled_program: None,
-                },
+                } => {
+                    // Every input relay has this schema, so the rows a branch holds and the copy
+                    // it keeps of them do.
+                    let input_relay = node.input_relays.first().ok_or_else(|| {
+                        Report::new(PlanningError::MissingInputRelay {
+                            kind: node.kind,
+                            node: node.processor.clone(),
+                        })
+                    })?;
+                    let input_schema = relay_schemas.get(input_relay).ok_or_else(|| {
+                        Report::new(PlanningError::MissingInputSchema {
+                            kind: node.kind,
+                            node: node.processor.clone(),
+                            relay: input_relay.clone(),
+                        })
+                    })?;
+                    RelayProcessorOperationTemplate::Reorderer {
+                        output_routes: materialize_outputs(
+                            node.kind,
+                            &node.processor,
+                            output_routes,
+                            FlushPolicyRequirement::Required,
+                            immediate_minimum,
+                        )?,
+                        order_by: order_by.clone(),
+                        held_schemas: Arc::new(HeldRowSchemas::new(input_schema.clone(), order_by)),
+                        max_time: parse_max_time(node.kind, &node.processor, max_time)?,
+                        compiled_program: None,
+                    }
+                }
                 ParametrizedProcessorOperationSpec::Correlator {
                     output_routes,
                     left_relays,
@@ -1030,9 +1048,8 @@ fn bind_processor_template_programs(
                 *compiled_program = Some(
                     compile_reorderer_program(
                         &processor.processor,
-                        &processor.input_relays,
                         order_by,
-                        primary_schema.arrow_schema(),
+                        primary_schema,
                         udfs,
                         vm_settings,
                     )

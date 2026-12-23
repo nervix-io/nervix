@@ -268,7 +268,10 @@ impl Runtime {
             // Describe and release each committed guest save before reading the next branch.
             // A handoff with many large branches keeps its inventory, not all save allocations.
             let descriptor = self
-                .describe_checkpoint_source(&CheckpointSource::saved(state.latest_save()))
+                .describe_checkpoint_source(&CheckpointSource::saved(
+                    state.latest_save(),
+                    placement.checkpoint_lineage.current(),
+                ))
                 .await;
             described.push((placement, descriptor));
         }
@@ -315,9 +318,11 @@ impl Runtime {
                     .iter()
                     .any(|(placement, _)| placement == &branch_lru)
             {
+                let lineage = branch_lru.checkpoint_lineage.current();
                 checkpoints.push((
                     branch_lru,
                     PersistedRuntimeStateEntry {
+                        lineage,
                         lsm: 0,
                         payload: encode_branch_lru_snapshot(&[]).map_err(|error| {
                             OwnershipHandoffError::checkpoint(error.to_string())
@@ -373,19 +378,23 @@ impl Runtime {
                         .cmp(&right.branch_key.as_ref().map(BranchKey::as_str))
                 })
         });
-        for (placement, snapshot) in &checkpoints {
+        for (placement, snapshot) in &mut checkpoints {
             if placement.state.kind() == RuntimeStateKind::WasmProcessor {
                 // A WASM branch's handoff checkpoint is its committed checkpoint, which already
                 // reached stable storage and every replica before it was committed. Writing it again
                 // could replace a newer checkpoint this node holds with an older revision.
                 continue;
             }
-            if placement.state.kind() == RuntimeStateKind::BranchLru {
+            if placement.state.kind() == RuntimeStateKind::BranchLru && !source_is_passive {
+                // A retained empty lifecycle can predate this owner's committed run. The live
+                // owner is handing off that lifecycle now; the by-value capture and the stored
+                // copy must name the same current history.
+                snapshot.lineage = placement.checkpoint_lineage.current();
                 self.persist_branch_lru_snapshot(placement.clone(), snapshot.clone())
                     .change_context(OwnershipHandoffError::Persistence)?;
             } else if let Some(store) = self.inner.state_store.as_ref() {
                 store
-                    .persist_latest_snapshot(placement, snapshot.lsm, &snapshot.payload)
+                    .persist_captured_snapshot(placement, snapshot)
                     .change_context(OwnershipHandoffError::Persistence)?;
                 self.announce_stored_checkpoint(placement, snapshot.lsm);
             }
@@ -393,7 +402,7 @@ impl Runtime {
         // Each checkpoint is now on this node's store, which describes it without holding its
         // payload; the capture's own copy is released here.
         for (placement, snapshot) in checkpoints {
-            let lsm = snapshot.lsm;
+            let revision = snapshot.revision();
             drop(snapshot);
             let store = self.inner.state_store.as_ref().ok_or_else(|| {
                 OwnershipHandoffError::checkpoint("this node has no state store to hand off from")
@@ -402,10 +411,12 @@ impl Runtime {
                 .selected_copy(&placement)
                 .change_context(OwnershipHandoffError::Persistence)?;
             let stored = match selected {
-                Some(copy) if copy.metadata.lsm == lsm => copy,
-                _ => {
+                Some(copy) if copy.metadata.revision() == revision => copy,
+                selected => {
                     return Err(OwnershipHandoffError::checkpoint(format!(
-                        "{placement} no longer holds its captured revision {lsm}"
+                        "{placement} no longer holds its captured revision {revision:?}; selected \
+                         revision is {:?}",
+                        selected.map(|copy| copy.metadata.revision())
                     )));
                 }
             };
@@ -442,7 +453,8 @@ impl Runtime {
     /// freeze has just made current: it reflects every input the source admitted before the hold,
     /// while the store holds at most the last periodic snapshot. The capture encodes that
     /// publication, and falls back to the store only for a branch without a routed state, as in a
-    /// stopped domain. Every other placement carries the newest checkpoint on this node's storage.
+    /// stopped domain. A reorderer branch keeps its held rows the same way, and stores its newest
+    /// publication first. Every other placement carries the newest checkpoint on this node's storage.
     pub(super) async fn uncaptured_handoff_checkpoint(
         &self,
         placement: &RuntimeStatePlacement,
@@ -465,6 +477,9 @@ impl Runtime {
         let Some(store) = self.inner.state_store.as_ref() else {
             return Ok(None);
         };
+        if placement.state.kind() == RuntimeStateKind::Reorderer {
+            return self.held_rows_handoff_checkpoint(placement, store).await;
+        }
         store
             .latest_snapshot(placement)
             .change_context(OwnershipHandoffError::Persistence)

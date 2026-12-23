@@ -31,7 +31,7 @@ use nervix_models::{
     BranchKeyFingerprint, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName,
     ClusterSchedule, CreateCorrelator, CreateDeduplicator, CreateRelay, CreateReorderer,
     CreateSchema, CreateWindowProcessor, DomainName, DomainNodeRef, DomainSchedule, Expression,
-    FieldName, FieldScope, ModelKind, NodeRef, NodeSchedule, ParseAsType, ProcessorStateSection,
+    FieldName, ModelKind, NodeRef, NodeSchedule, ParseAsType, ProcessorStateSection,
     ResolvedParametrization, ScheduledDomain, ScheduledNode, SchemaField, ShowProcessorState,
     StateInspectedProcessor, StateInspectionBranchSelection, StateInspectionCounts,
     StateInspectionOrigin, StateInspectionPosition, StateInspectionRejection, StateInspectionStage,
@@ -61,7 +61,7 @@ use crate::{
             ProcessorPageSection, ReceivedProcessorPage, receive_processor_page,
             stream_processor_page,
         },
-        state_table_filter::CompiledStateTableFilter,
+        state_table_filter::{CompiledStateTableFilter, StateTableScopes},
     },
     state_inspection_cursor::{ContinuationScope, InspectedState, StateInspectionCursor},
 };
@@ -70,15 +70,42 @@ mod inferencer;
 pub(super) mod partition;
 
 /// One section of a processor's state before the owner appends its own columns: which section it
-/// is, the payload fields its rows carry, the complete disambiguated columns for `WHERE` and
-/// flat-table presentation, and, for a reorderer or window, whether each derived key/argument
-/// carries sensitive input.
+/// is, the payload fields its rows carry, the complete disambiguated `state` columns for `WHERE`
+/// and flat-table presentation, for a reorderer the fields of its ordering key, which its rows
+/// carry after every `state` column, and for a window whether each evaluated argument carries
+/// sensitive input.
 #[derive(Debug, Clone)]
 struct SectionLayout {
     section: ProcessorStateSection,
     payload: Vec<SchemaField>,
     complete_fields: Vec<SchemaField>,
+    /// The fields of a reorderer's key, as its key schema declares them: the table's
+    /// `ordering_key` columns, under their declared names.
+    key: Vec<SchemaField>,
     sensitive_keys: Vec<bool>,
+}
+
+impl SectionLayout {
+    /// Every column a page of a reorderer's `pending` section carries, in the owner's order: its
+    /// `state` columns, then its ordering key's. The owner's key columns, `key_types`, must have
+    /// the declared key's types and optionality field by field: a key of another shape is not the
+    /// key the layout names, and the read is not ready for it.
+    fn pending_fields(
+        &self,
+        key_types: &[(ParseAsType, bool)],
+    ) -> Result<Vec<SchemaField>, StateInspectionRejection> {
+        let declared = key_types.len() == self.key.len()
+            && key_types
+                .iter()
+                .zip(&self.key)
+                .all(|((ty, optional), field)| ty == &field.ty && *optional == field.optional);
+        if !declared {
+            return Err(StateInspectionRejection::NotReady);
+        }
+        let mut fields = self.complete_fields.clone();
+        fields.extend(self.key.iter().cloned());
+        Ok(fields)
+    }
 }
 
 /// The configuration an inspection of one processor reads at one committed control cut.
@@ -99,24 +126,9 @@ fn section_fields(
     let mut appended = Vec::new();
     match layout.section {
         ProcessorStateSection::Pending => {
+            // The route and timing columns; the key's fields are the table's `ordering_key`
+            // columns, which keep their declared names apart from these.
             appended.push(("output".to_string(), ParseAsType::U32, false, false));
-            if key_types.len() != layout.sensitive_keys.len() {
-                return Err(StateInspectionRejection::NotReady);
-            }
-            for (index, ((ty, optional), sensitive)) in
-                key_types.iter().zip(&layout.sensitive_keys).enumerate()
-            {
-                // Keys are numbered from one in `BY` order.
-                let position = index
-                    .checked_add(1)
-                    .assured("a reorderer's keys are far fewer than usize::MAX");
-                appended.push((
-                    format!("order_key_{position}"),
-                    ty.clone(),
-                    *optional,
-                    *sensitive,
-                ));
-            }
             appended.push((
                 "received_at".to_string(),
                 ParseAsType::Datetime,
@@ -195,28 +207,6 @@ fn section_fields(
     Ok(fields)
 }
 
-/// Whether evaluating `expression` reads a field that `payload` or the branch schema declares
-/// sensitive. A key derived from sensitive input is redacted exactly as that input is.
-fn reads_sensitive_field(
-    expression: &Expression,
-    payload: &[SchemaField],
-    branch: &[SchemaField],
-) -> bool {
-    let mut sensitive = false;
-    expression.visit_fields(&mut |reference| {
-        let declared = match reference.scope {
-            FieldScope::Branch => branch,
-            _ => payload,
-        };
-        for field in declared {
-            if field.name == reference.field && field.sensitive {
-                sensitive = true;
-            }
-        }
-    });
-    sensitive
-}
-
 fn relay_schema_fields(
     schedule: &DomainSchedule,
     relays: &[nervix_models::RelayName],
@@ -229,55 +219,6 @@ fn relay_schema_fields(
         .configured::<CreateSchema>(&relay.schema)
         .ok_or(StateInspectionRejection::NotReady)?;
     Ok(schema.fields.clone())
-}
-
-fn branch_fields(node: &ScheduledNode) -> Vec<SchemaField> {
-    match &node.resolved_parametrization {
-        Some(
-            ResolvedParametrization::Parametrized { schema, .. }
-            | ResolvedParametrization::AwaitingTopology { schema, .. },
-        ) => schema.fields.clone(),
-        Some(ResolvedParametrization::Unparametrized) | None => Vec::new(),
-    }
-}
-
-fn infer_reorderer_key_types(
-    schedule: &DomainSchedule,
-    payload: &[SchemaField],
-    order_by: &[Expression],
-) -> Result<Vec<(ParseAsType, bool)>, StateInspectionRejection> {
-    let assignments = order_by
-        .iter()
-        .enumerate()
-        .map(|(index, expression)| nervix_models::Assignment {
-            target: nervix_models::AssignmentTarget::bare(
-                FieldName::parse(&format!("key_{index}"))
-                    .assured("key targets contain a fixed alphabet and one usize"),
-            ),
-            value: expression.clone(),
-        })
-        .collect::<Vec<_>>();
-    let parsed = nervix_vm::lower_route_construction(
-        &nervix_models::RouteConstruction {
-            assignments,
-            ..nervix_models::RouteConstruction::default()
-        },
-        nervix_vm::SemanticScopePolicy::read_write("input", "input"),
-    )
-    .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?;
-    let input_schema = nervix_primitives::sync::StdArc::new(SchemaField::arrow_schema(payload));
-    let bindings = vec![nervix_vm::CompileBinding::writable("input", input_schema)];
-    let signatures = domain_udf_signatures(schedule);
-    let inferred =
-        nervix_vm::infer_set_expr_types_for_bindings_with_udfs(&parsed, bindings, signatures)
-            .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?;
-    let mut key_types = Vec::with_capacity(inferred.len());
-    for field in inferred {
-        let ty = crate::runtime_schema::parse_as_type_from_arrow(&field.data_type)
-            .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?;
-        key_types.push((ty, field.nullable));
-    }
-    Ok(key_types)
 }
 
 /// The scheduled processor an inspection names, with the sections its state is read as.
@@ -293,22 +234,17 @@ fn processor_layout(
                 .scheduled::<CreateReorderer>(processor.identifier.clone())
                 .ok_or(StateInspectionRejection::UnknownEntity)?;
             let payload = relay_schema_fields(schedule, reorderer.config.from.relays())?;
-            let branch = branch_fields(reorderer.placed.node);
-            let sensitive_keys: Vec<bool> = reorderer
-                .config
-                .order_by
-                .iter()
-                .map(|expression| reads_sensitive_field(expression, &payload, &branch))
-                .collect();
-            let key_types =
-                infer_reorderer_key_types(schedule, &payload, &reorderer.config.order_by)?;
+            let key_schema = schedule
+                .configured::<CreateSchema>(&reorderer.config.order_by.schema)
+                .ok_or(StateInspectionRejection::NotReady)?;
             let mut section = SectionLayout {
                 section: ProcessorStateSection::Pending,
                 payload,
                 complete_fields: Vec::new(),
-                sensitive_keys,
+                key: key_schema.fields.clone(),
+                sensitive_keys: Vec::new(),
             };
-            section.complete_fields = section_fields(&section, &key_types, &cancellation)?;
+            section.complete_fields = section_fields(&section, &[], &cancellation)?;
             Ok(ProcessorLayout {
                 scheduled: reorderer.placed.cloned(),
                 moving_partitions: None,
@@ -326,6 +262,7 @@ fn processor_layout(
                 section: ProcessorStateSection::Left,
                 payload: left,
                 complete_fields: Vec::new(),
+                key: Vec::new(),
                 sensitive_keys: Vec::new(),
             };
             left_section.complete_fields = section_fields(&left_section, &[], &cancellation)?;
@@ -333,6 +270,7 @@ fn processor_layout(
                 section: ProcessorStateSection::Right,
                 payload: right,
                 complete_fields: Vec::new(),
+                key: Vec::new(),
                 sensitive_keys: Vec::new(),
             };
             right_section.complete_fields = section_fields(&right_section, &[], &cancellation)?;
@@ -359,6 +297,7 @@ fn processor_layout(
                 section: ProcessorStateSection::Keys,
                 payload: key_schema.fields.clone(),
                 complete_fields: Vec::new(),
+                key: Vec::new(),
                 sensitive_keys: Vec::new(),
             };
             section.complete_fields = section_fields(&section, &key_types, &cancellation)?;
@@ -433,6 +372,7 @@ fn window_layout(
         section: ProcessorStateSection::Rows,
         payload,
         complete_fields: Vec::new(),
+        key: Vec::new(),
         sensitive_keys,
     };
     rows_section.complete_fields = section_fields(&rows_section, &arg_types, &cancellation)?;
@@ -446,6 +386,7 @@ fn window_layout(
             section,
             complete_fields: fields.clone(),
             payload: fields,
+            key: Vec::new(),
             sensitive_keys: Vec::new(),
         });
     }
@@ -835,9 +776,12 @@ impl SessionServiceImpl {
         if let Some(where_clause) = &show.where_clause {
             validate_state_table_where(
                 where_clause,
-                parametrized,
-                &branch_fields,
-                &section_layout.complete_fields,
+                StateTableScopes {
+                    parametrized,
+                    branch: &branch_fields,
+                    state: &section_layout.complete_fields,
+                    ordering_key: &section_layout.key,
+                },
                 udf_signatures,
             )?;
         }
@@ -851,6 +795,7 @@ impl SessionServiceImpl {
             parametrized,
             &branch_fields,
             &section_layout.complete_fields,
+            &section_layout.key,
         );
         let limits = self.inner.session_limits;
         let settings = self.inner.runtime.state_inspection_settings();
@@ -1368,9 +1313,12 @@ impl SessionServiceImpl {
             let udfs = self.inner.runtime.udf_executor(&request.domain);
             let filter = CompiledStateTableFilter::compile(
                 where_clause,
-                parametrized,
-                &branch_fields,
-                &single.complete_fields,
+                StateTableScopes {
+                    parametrized,
+                    branch: &branch_fields,
+                    state: &single.complete_fields,
+                    ordering_key: &single.key,
+                },
                 udfs.as_ref(),
             )
             .map_err(|error| {
@@ -1744,7 +1692,13 @@ fn project_sections(
                 .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?;
             key_types.push((ty, field.is_nullable()));
         }
-        let fields = section_fields(layout, &key_types, cancellation)?;
+        let fields = if layout.section == ProcessorStateSection::Pending {
+            // The owner appends a reorderer's key last, field by field as its key schema
+            // declares them, so its columns are the table's `ordering_key` columns.
+            layout.pending_fields(&key_types)?
+        } else {
+            section_fields(layout, &key_types, cancellation)?
+        };
         let mut columns = section.payload;
         columns.extend(section.appended);
         let schema = nervix_primitives::sync::StdArc::new(SchemaField::arrow_schema(&fields));

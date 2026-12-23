@@ -1047,6 +1047,7 @@ tags = [
   "@node_capability_unfit",
   "@backup_holder_download",
   "@snapshot_receive_admission",
+  "@reorderer_rows_persistence",
   "@stateful_inferencer_persistence",
   "@inferencer_handoff_capture",
   "@inferencer_promoted_acknowledgement",
@@ -5026,6 +5027,14 @@ workloads = [
 ]
 
 [[owner]]
+gap = "The tracked lock exists only in a testing build. It guards the short list of injected storage faults a scenario armed: every node-owned file operation takes it once to look for a matching entry, and the trigger task takes it once to arm one, each taking no other lock under it. The upload workload installs a version through the resource store, so each of its storage operations takes the lock with nothing armed. A scenario arming a fault while an operation looks is not forced; the injected-fault process scenarios in node_file_faults.feature arm before the operation they fail."
+path = "src/node_files.rs"
+workloads = [
+  "scenario.resource-upload-publication",
+  "stress.resource-upload-publication",
+]
+
+[[owner]]
 path = "src/application/session/consumers.rs"
 workloads = [
   "paced.reopen-generation",
@@ -5282,34 +5291,6 @@ selections = ["deloxide-stress-restore"]
 [[owner]]
 path = "src/metrics/interconnection.rs"
 workloads = [
-  "scenario.diagnostic-nodes",
-  "scenario.diagnostic-server-processes",
-  "stress.diagnostic-nodes",
-  "stress.diagnostic-server-processes",
-]
-
-[[owner]]
-path = "src/registry/storage.rs"
-workloads = [
-  "scenario.inherited-kafka-readers",
-  "stress.inherited-kafka-readers",
-  "scenario.inherited-pulsar-readers",
-  "stress.inherited-pulsar-readers",
-  "scenario.inherited-growth",
-  "stress.inherited-growth",
-  "scenario.inherited-regroup",
-  "stress.inherited-regroup",
-  "scenario.inherited-shared-readers",
-  "stress.inherited-shared-readers",
-  "scenario.inherited-count-agreement",
-  "stress.inherited-count-agreement",
-  "scenario.inherited-topology-restore",
-  "stress.inherited-topology-restore",
-
-  "parameters.request-header-cap",
-  "parameters.live",
-  "parameters.restart",
-  "parameters.return",
   "scenario.diagnostic-nodes",
   "scenario.diagnostic-server-processes",
   "stress.diagnostic-nodes",
@@ -5711,6 +5692,15 @@ workloads = [
 ]
 
 [[owner]]
+path = "src/runtime/ingestor_quiesce_endpoint.rs"
+workloads = [
+  "scenario.endpoint-pause-websocket",
+  "stress.endpoint-pause-websocket",
+  "scenario.endpoint-metadata-buffer",
+  "stress.endpoint-metadata-buffer",
+]
+
+[[owner]]
 path = "src/runtime/materialized_state.rs"
 workloads = [
   "scenario.runtime-settings-materialized-capacity",
@@ -5776,6 +5766,8 @@ workloads = [
   "stress.client-alter-drain",
   "scenario.backup-parked-wait-slow-reads",
   "stress.backup-parked-wait-slow-reads",
+  "scenario.held-rows-planned",
+  "stress.held-rows-planned",
 ]
 
 [[owner]]
@@ -5881,6 +5873,12 @@ workloads = [
   "scenario.inferencer-backup-branch",
   "stress.inferencer-backup-branch",
   "stress.inferencer-backup-branch-restore",
+  "scenario.held-rows-replica",
+  "stress.held-rows-replica",
+  "scenario.held-rows-planned",
+  "stress.held-rows-planned",
+  "scenario.held-rows-enforced-stop",
+  "stress.held-rows-enforced-stop",
   "scenario.inferencer-restart",
   "stress.inferencer-restart",
   "scenario.inferencer-stop-start",
@@ -6248,6 +6246,15 @@ path = "src/runtime/endpoint_pause.rs"
 workloads = [
   "scenario.endpoint-pause-websocket",
   "stress.endpoint-pause-websocket",
+]
+
+[[owner]]
+path = "src/runtime/endpoint_route_table.rs"
+workloads = [
+  "scenario.endpoint-pause-websocket",
+  "stress.endpoint-pause-websocket",
+  "scenario.endpoint-metadata-buffer",
+  "stress.endpoint-metadata-buffer",
 ]
 
 [[workload]]
@@ -7613,6 +7620,66 @@ scenario = "A returning former owner is fenced and receives its successor's sums
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
+coverage = "The checkpoints of the rows a reorderer holds, their installation on a replica and the promoted replica's restore reach the state store's tracked installation locks. Encoding the rows, pointer publication, async admission and transport waits are outside Deloxide; the reorderer's Shuttle checks and Turmoil scenario cover their declared boundaries."
+examples = 1
+feature = "tests/features/cluster/reorderer_rows_recovery.feature"
+id = "scenario.held-rows-replica"
+invariant = "A promoted replica releases in each branch's order every row its lost owner held."
+invocation = "scenarios"
+scenario = "A promoted replica releases in each branch's order every row its lost owner held"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: The checkpoints of the rows a reorderer holds, their installation on a replica and the promoted replica's restore reach the state store's tracked installation locks. Encoding the rows, pointer publication, async admission and transport waits are outside Deloxide; the reorderer's Shuttle checks and Turmoil scenario cover their declared boundaries."
+examples = 1
+feature = "tests/features/cluster/reorderer_rows_recovery.feature"
+id = "stress.held-rows-replica"
+invariant = "A promoted replica releases in each branch's order every row its lost owner held."
+invocation = "stress-restore-scenarios"
+scenario = "A promoted replica releases in each branch's order every row its lost owner held"
+selections = ["deloxide-stress-restore"]
+
+[[workload]]
+coverage = "The empty final checkpoint a STOP and a planned move leave of the rows a reorderer holds, and the units that start from it, reach the state store's tracked installation locks and the tracked lock by which a stop takes a branch's task. Encoding the rows, pointer publication, async admission and transport waits are outside Deloxide; the reorderer's Shuttle checks and Turmoil scenario cover their declared boundaries."
+examples = 2
+feature = "tests/features/cluster/reorderer_rows_recovery.feature"
+id = "scenario.held-rows-planned"
+invariant = "A stop and start or a planned move cuts the held rows, their source sends them again, and each leaves once."
+invocation = "scenarios"
+scenario = "A planned <operation> cuts the held rows, their source sends them again, and each leaves once"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: The empty final checkpoint a STOP and a planned move leave of the rows a reorderer holds, and the units that start from it, reach the state store's tracked installation locks and the tracked lock by which a stop takes a branch's task. Encoding the rows, pointer publication, async admission and transport waits are outside Deloxide; the reorderer's Shuttle checks and Turmoil scenario cover their declared boundaries."
+examples = 2
+feature = "tests/features/cluster/reorderer_rows_recovery.feature"
+id = "stress.held-rows-planned"
+invariant = "A stop and start or a planned move cuts the held rows, their source sends them again, and each leaves once."
+invocation = "stress-restore-scenarios"
+scenario = "A planned <operation> cuts the held rows, their source sends them again, and each leaves once"
+selections = ["deloxide-stress-restore"]
+
+[[workload]]
+coverage = "The periodic checkpoints of the rows a reorderer holds, an enforced stop that writes no last one, and the restore after START reach the state store's tracked installation locks on one and three nodes. Encoding the rows, pointer publication, async admission and transport waits are outside Deloxide; the reorderer's Shuttle checks and Turmoil scenario cover their declared boundaries."
+examples = 2
+feature = "tests/features/cluster/reorderer_rows_recovery.feature"
+id = "scenario.held-rows-enforced-stop"
+invariant = "An enforced STOP leaves the rows of the last copy, which continue after START."
+invocation = "scenarios"
+scenario = "An enforced STOP leaves the rows of the last copy, which continue after START on <cluster_size> nodes"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: The periodic checkpoints of the rows a reorderer holds, an enforced stop that writes no last one, and the restore after START reach the state store's tracked installation locks on one and three nodes. Encoding the rows, pointer publication, async admission and transport waits are outside Deloxide; the reorderer's Shuttle checks and Turmoil scenario cover their declared boundaries."
+examples = 2
+feature = "tests/features/cluster/reorderer_rows_recovery.feature"
+id = "stress.held-rows-enforced-stop"
+invariant = "An enforced STOP leaves the rows of the last copy, which continue after START."
+invocation = "stress-restore-scenarios"
+scenario = "An enforced STOP leaves the rows of the last copy, which continue after START on <cluster_size> nodes"
+selections = ["deloxide-stress-restore"]
+
+[[workload]]
 coverage = "A stateful inferencer resolving the acknowledgement share of each row it forwards, before and after a promoted replica takes over, reaches the acknowledgement root's tracked completion lock, and the promotion reaches the state store's tracked installation locks. Kafka transport waits, native tensor execution and async admission are outside Deloxide."
 examples = 1
 feature = "tests/features/cluster/inferencer_state_acknowledgement.feature"
@@ -7745,6 +7812,11 @@ gap = "No diagnostic workload leases a scripted pool. The wait log its leases pu
 path = "crates/connector-fake/src/pooled_client.rs"
 workloads = []
 
+[[owner]]
+gap = "The WebSocket signaling unit tests instantiate this fake host. It takes its frame log lock once per append or snapshot. The diagnostic scenarios drive the server endpoint or the outbound WebSocket client through their production signaling services."
+path = "crates/connector-fake/src/websocket_signaling.rs"
+workloads = []
+
 [[workload]]
 coverage = "Archive capture and streamed restore reach the state store installation barrier and checkpoint publication locks. Tensor execution, immutable pointer publication, async admission and transport waits are outside Deloxide; the cut Shuttle check and descriptor properties cover those boundaries."
 examples = 12
@@ -7866,9 +7938,9 @@ coverage = "The cluster policy commit, committed node capability reads, and tear
 examples = 2
 feature = "tests/features/cluster/runtime_settings.feature"
 id = "scenario.runtime-settings-independent-cadences"
-invariant = "Changing the delivery deadline and replication poll leaves the independent relay and replica cadences at their defaults."
+invariant = "Changing the delivery deadline leaves the relay and replica cadences at their defaults."
 invocation = "scenarios"
-scenario = "Relay and replica rechecks have independent defaults on <cluster_size> nodes"
+scenario = "Relay and replica cadences keep their defaults beside a changed delivery deadline on <cluster_size> nodes"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -7876,9 +7948,9 @@ coverage = "Under scheduling stress: The policy commit, capability reads, and te
 examples = 2
 feature = "tests/features/cluster/runtime_settings.feature"
 id = "stress.runtime-settings-independent-cadences"
-invariant = "Changing the delivery deadline and replication poll leaves the independent relay and replica cadences at their defaults."
+invariant = "Changing the delivery deadline leaves the relay and replica cadences at their defaults."
 invocation = "stress-scenarios"
-scenario = "Relay and replica rechecks have independent defaults on <cluster_size> nodes"
+scenario = "Relay and replica cadences keep their defaults beside a changed delivery deadline on <cluster_size> nodes"
 selections = ["deloxide-stress"]
 
 [[workload]]

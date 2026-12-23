@@ -37,7 +37,7 @@ pub(crate) use self::error::StateReplicationError;
 #[derive(Debug)]
 pub(crate) struct StateSyncAck {
     pub(crate) placement: RuntimeStatePlacement,
-    pub(crate) lsm: u64,
+    pub(crate) revision: nervix_models::CheckpointRevision,
 }
 
 /// A branch lifecycle checkpoint a task restores its branches from, read and not yet released.
@@ -89,6 +89,7 @@ impl RestorableBranchLifecycle {
 mod forced_recovery;
 mod handoff;
 mod handoff_capture;
+mod held_rows_state;
 mod ingestor_unit_layout;
 mod preparation;
 mod published_branch_state;
@@ -141,11 +142,12 @@ impl Runtime {
     pub(super) fn persist_branch_lru_snapshot(
         &self,
         placement: RuntimeStatePlacement,
-        snapshot: PersistedRuntimeStateEntry,
+        mut snapshot: PersistedRuntimeStateEntry,
     ) -> Result<(), Report<RuntimePersistenceError>> {
+        snapshot.lineage = placement.checkpoint_lineage.current();
         let lsm = snapshot.lsm;
         if let Some(store) = self.inner.state_store.as_ref() {
-            store.persist_latest_snapshot(&placement, lsm, &snapshot.payload)?;
+            store.persist_captured_snapshot(&placement, &snapshot)?;
         }
         let lifecycle = nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
@@ -154,6 +156,7 @@ impl Runtime {
             self.replicated_branch_lifecycle(&placement),
         );
         lifecycle.publish(snapshot);
+        self.announce_branch_lifecycles();
         self.announce_checkpoint(&placement, lifecycle.replication(), lsm);
         Ok(())
     }
@@ -163,12 +166,31 @@ impl Runtime {
     pub(super) fn publish_branch_lru_snapshot(
         &self,
         placement: RuntimeStatePlacement,
-        snapshot: PersistedRuntimeStateEntry,
+        mut snapshot: PersistedRuntimeStateEntry,
     ) {
+        snapshot.lineage = placement.checkpoint_lineage.current();
         let lsm = snapshot.lsm;
         let lifecycle = self.replicated_branch_lifecycle(&placement);
         lifecycle.publish(snapshot);
+        self.announce_branch_lifecycles();
         self.announce_checkpoint(&placement, lifecycle.replication(), lsm);
+    }
+
+    /// Announces that a branch lifecycle became readable on this node, once it is.
+    pub(super) fn announce_branch_lifecycles(&self) {
+        self.inner
+            .branch_lifecycle_installs
+            .send_modify(|installed| {
+                *installed = installed
+                    .checked_add(1)
+                    .assured("a node installs fewer than 2^64 branch lifecycles");
+            });
+    }
+
+    /// The announcements of every branch lifecycle that becomes readable on this node. A waiter
+    /// subscribes before it reads the lifecycle it waits for.
+    pub(super) fn branch_lifecycle_installs(&self) -> watch::Receiver<u64> {
+        self.inner.branch_lifecycle_installs.subscribe()
     }
 
     /// The branch lifecycle a task restoring `placement` installs: the checkpoint an ownership
@@ -250,7 +272,7 @@ impl Runtime {
         self.inner
             .prepared_runtime_state_snapshots
             .remove_if(&placement, |_, prepared| {
-                prepared.copy.lsm == restored.snapshot.lsm
+                prepared.copy.revision() == restored.snapshot.revision()
             });
     }
 
@@ -389,8 +411,8 @@ impl Runtime {
         placement: &RuntimeStatePlacement,
         lifecycle: &ReplicatedBranchLifecycle,
     ) -> Result<Held, Report<RuntimePersistenceError>> {
-        if let Some(lsm) = lifecycle.passive_checkpoint(placement) {
-            return Ok(Held::Revision(lsm));
+        if let Some(revision) = lifecycle.passive_checkpoint(placement) {
+            return Ok(Held::Revision(revision));
         }
         self.stored_replica_checkpoint(placement)
     }
@@ -403,8 +425,8 @@ impl Runtime {
         let Some(store) = self.inner.state_store.as_ref() else {
             return Ok(Held::Nothing);
         };
-        Ok(match store.latest_revision(placement)? {
-            Some(lsm) => Held::Revision(lsm),
+        Ok(match store.latest_checkpoint_revision(placement)? {
+            Some(revision) => Held::Revision(revision),
             None => Held::Nothing,
         })
     }
@@ -426,6 +448,7 @@ impl Runtime {
             return Ok(());
         };
         lifecycle.install(StdArc::new(BranchLifecycleCheckpoint::new(snapshot)));
+        self.announce_branch_lifecycles();
         Ok(())
     }
 
@@ -544,14 +567,14 @@ impl Runtime {
                 ));
             }
         }
-        let lsm = received.metadata().lsm;
-        if let Held::Revision(held_lsm) = held
-            && held_lsm >= lsm
+        let revision = received.metadata().revision();
+        if let Held::Revision(held_revision) = held
+            && held_revision >= revision
         {
             // This node already holds the checkpoint, or a newer one, and its earlier
             // acknowledgement may have been lost: the owner keeps announcing a checkpoint until
             // this node acknowledges it.
-            self.acknowledge_durable_state_replica(owner, placement, held_lsm)
+            self.acknowledge_durable_state_replica(owner, placement, held_revision)
                 .await?;
             return Ok(held);
         }
@@ -559,21 +582,21 @@ impl Runtime {
             .install_if_newer()
             .await
             .change_context(RuntimeStateOperationError::Persistence)?;
-        let Some(lsm) = installed else {
+        let Some(revision) = installed else {
             // The storage already holds this revision or a newer one.
             let stored = self
                 .stored_replica_checkpoint(placement)
                 .change_context(RuntimeStateOperationError::Persistence)?;
-            if let Held::Revision(stored_lsm) = stored {
-                self.acknowledge_durable_state_replica(owner, placement, stored_lsm)
+            if let Held::Revision(stored_revision) = stored {
+                self.acknowledge_durable_state_replica(owner, placement, stored_revision)
                     .await?;
             }
             return Ok(stored);
         };
         self.require_replica_assignment(owner, placement, lifecycle)?;
-        lifecycle.hold_passive_checkpoint(placement, lsm);
-        self.acknowledge_state_replica_install(owner, placement, lsm);
-        Ok(Held::Revision(lsm))
+        lifecycle.hold_passive_checkpoint(placement, revision);
+        self.acknowledge_state_replica_install(owner, placement, revision);
+        Ok(Held::Revision(revision))
     }
 
     /// Install `snapshot`, the owner's branch lifecycle checkpoint of `placement`, into
@@ -595,10 +618,10 @@ impl Runtime {
     ) -> RuntimeStateResult<()> {
         self.verify_replica_checkpoint(owner, placement, &snapshot, lifecycle)?;
         if let Some(held) = lifecycle.latest()
-            && held.lsm() >= snapshot.lsm
+            && held.revision() >= snapshot.revision()
         {
             return self
-                .acknowledge_durable_state_replica(owner, placement, held.lsm())
+                .acknowledge_durable_state_replica(owner, placement, held.revision())
                 .await;
         }
         let snapshot = match self.inner.state_store.as_ref() {
@@ -616,10 +639,10 @@ impl Runtime {
                         return Ok(());
                     };
                     self.require_replica_assignment(owner, placement, lifecycle)?;
-                    let stored_lsm = stored.lsm;
+                    let stored_revision = stored.revision();
                     self.install_replica_branch_lru_snapshot(placement, lifecycle, stored)?;
                     return self
-                        .acknowledge_durable_state_replica(owner, placement, stored_lsm)
+                        .acknowledge_durable_state_replica(owner, placement, stored_revision)
                         .await;
                 };
                 installed
@@ -627,10 +650,10 @@ impl Runtime {
             None => snapshot,
         };
         self.require_replica_assignment(owner, placement, lifecycle)?;
-        let lsm = snapshot.lsm;
+        let revision = snapshot.revision();
         self.install_replica_branch_lru_snapshot(placement, lifecycle, snapshot)?;
         if self.inner.state_store.is_some() {
-            self.acknowledge_state_replica_install(owner, placement, lsm);
+            self.acknowledge_state_replica_install(owner, placement, revision);
         }
         Ok(())
     }
@@ -652,7 +675,7 @@ impl Runtime {
         &self,
         source: &ClusterNodeName,
         placement: &RuntimeStatePlacement,
-        lsm: u64,
+        revision: nervix_models::CheckpointRevision,
     ) -> RuntimeStateResult<()> {
         let Some(store) = self.inner.state_store.as_ref() else {
             return Ok(());
@@ -661,7 +684,7 @@ impl Runtime {
             .synchronize()
             .await
             .change_context(RuntimeStateOperationError::Persistence)?;
-        self.acknowledge_state_replica_install(source, placement, lsm);
+        self.acknowledge_state_replica_install(source, placement, revision);
         Ok(())
     }
 
@@ -691,6 +714,7 @@ impl Runtime {
             .branches()
             .map_err(|error| RuntimeStateOperationError::replication(error.to_string()))?;
         let held = lifecycle.install(checkpoint);
+        self.announce_branch_lifecycles();
         let branches = held
             .branches()
             .map_err(|error| RuntimeStateOperationError::replication(error.to_string()))?;
@@ -702,7 +726,7 @@ impl Runtime {
         &self,
         source: &ClusterNodeName,
         placement: &RuntimeStatePlacement,
-        lsm: u64,
+        revision: nervix_models::CheckpointRevision,
     ) {
         let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
             return;
@@ -714,7 +738,11 @@ impl Runtime {
                 .dispatch(
                     &source,
                     Envelope::Control(nervix_interconnect::ControlEnvelope::StateReplicationAck(
-                        nervix_interconnect::StateReplicationAck { placement, lsm },
+                        nervix_interconnect::StateReplicationAck {
+                            placement,
+                            lineage: revision.lineage,
+                            lsm: revision.lsm,
+                        },
                     )),
                 )
                 .await
@@ -782,7 +810,8 @@ impl Runtime {
             | RuntimeStateKind::Deduplicator
             | RuntimeStateKind::WasmProcessor
             | RuntimeStateKind::WindowProcessor
-            | RuntimeStateKind::Inferencer => {
+            | RuntimeStateKind::Inferencer
+            | RuntimeStateKind::Reorderer => {
                 return Err(OwnershipHandoffError::state(format!(
                     "cannot synthesize empty branch-local {:?} state without a branch lifecycle \
                      checkpoint",
@@ -790,7 +819,11 @@ impl Runtime {
                 )));
             }
         };
-        Ok(PersistedRuntimeStateEntry { lsm: 0, payload })
+        Ok(PersistedRuntimeStateEntry {
+            lineage: placement.checkpoint_lineage.current(),
+            lsm: 0,
+            payload,
+        })
     }
 
     #[cfg(test)]
@@ -896,8 +929,17 @@ impl Runtime {
             nervix_primitives::task::consume_budget().await;
             snapshots.push(runtime.checkpoint().await?);
         }
+        let unit_key = DomainNodeUnitRef::new(entity.in_domain(domain), unit);
+        let lineage = match self.inner.checkpoint_lineages.get(&unit_key) {
+            Some(lineage) => lineage.current(),
+            None => CheckpointLineage::new(0),
+        };
         if snapshots.len() == 1 {
-            return Ok(snapshots.pop());
+            let Some(mut snapshot) = snapshots.pop() else {
+                return Ok(None);
+            };
+            snapshot.lineage = lineage;
+            return Ok(Some(snapshot));
         }
         #[cfg_attr(
             nervix_lint,
@@ -934,6 +976,7 @@ impl Runtime {
                 .cmp(&right.key.as_ref().map(BranchKey::as_str))
         });
         Ok(Some(PersistedRuntimeStateEntry {
+            lineage,
             lsm: lsm.checked_add(1).ok_or_else(|| {
                 OwnershipHandoffError::checkpoint("branch lifecycle checkpoint revision overflowed")
             })?,
@@ -1293,8 +1336,10 @@ impl Runtime {
                 )
                 .map_err(|error| OwnershipHandoffError::state(error.to_string()))?;
             }
-            // A sealed window snapshot is opened only when its branch restores the window.
-            RuntimeStateKind::WasmProcessor | RuntimeStateKind::WindowProcessor => {}
+            // A sealed window or held-rows snapshot is opened only when its branch restores it.
+            RuntimeStateKind::WasmProcessor
+            | RuntimeStateKind::WindowProcessor
+            | RuntimeStateKind::Reorderer => {}
             // Native frames travel opaquely after transport length/digest verification. Their
             // bounded decoder and exact tensor-plan check run when the branch restores.
             RuntimeStateKind::Inferencer => {}
@@ -1403,15 +1448,19 @@ impl Runtime {
                         copy: copy.metadata(),
                     },
                 );
+                if placement.state.kind() == RuntimeStateKind::BranchLru {
+                    self.announce_branch_lifecycles();
+                }
             } else if placement.state.kind() == RuntimeStateKind::BranchLru {
                 // A lifecycle is decoded into the branches it names, so this node holds it.
                 if let Some(snapshot) = self.stored_runtime_state_snapshot(placement)? {
                     self.replicated_branch_lifecycle(placement)
                         .publish(snapshot);
+                    self.announce_branch_lifecycles();
                 }
             } else if let Some(entity) = placement.branch_lifecycle() {
                 self.replicated_branch_lifecycle(&entity)
-                    .hold_passive_checkpoint(placement, copy.lsm());
+                    .hold_passive_checkpoint(placement, copy.metadata().revision());
             } else {
                 self.inner
                     .passive_runtime_state_snapshots
@@ -1564,15 +1613,19 @@ impl Runtime {
                         copy: *copy,
                     },
                 );
+                if placement.state.kind() == RuntimeStateKind::BranchLru {
+                    self.announce_branch_lifecycles();
+                }
             } else if placement.state.kind() == RuntimeStateKind::BranchLru {
                 // A lifecycle is decoded into the branches it names, so this node holds it.
                 if let Some(snapshot) = self.stored_runtime_state_snapshot(placement)? {
                     self.replicated_branch_lifecycle(placement)
                         .publish(snapshot);
+                    self.announce_branch_lifecycles();
                 }
             } else if let Some(entity) = placement.branch_lifecycle() {
                 self.replicated_branch_lifecycle(&entity)
-                    .hold_passive_checkpoint(placement, copy.lsm);
+                    .hold_passive_checkpoint(placement, copy.revision());
             } else {
                 self.inner
                     .passive_runtime_state_snapshots
@@ -1877,6 +1930,15 @@ impl Runtime {
         if !self.holds_transferred_copy(placement) {
             return Ok(None);
         }
+        self.read_selected_copy(placement).await
+    }
+
+    /// The copy of `placement` this node's store selects, whoever left it there, read as
+    /// [`Self::read_transferred_copy`] reads one. `None` when the store holds none.
+    async fn read_selected_copy(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> error_stack::Result<Option<ResumedCopy>, RuntimePersistenceError> {
         let Some(store) = self.inner.state_store.as_ref() else {
             return Ok(None);
         };
@@ -2029,6 +2091,7 @@ impl Runtime {
     ///
     /// The checkpoint comes from the state handle published at installation. Only a
     /// placement this node holds no state for is answered from its storage.
+    #[cfg(any(test, feature = "benchmarks"))]
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -2050,94 +2113,19 @@ impl Runtime {
             StateReplicationRequest {
                 placement: placement.clone(),
                 state,
+                owner: true,
             },
-            after_lsm,
+            after_lsm.map(|lsm| {
+                nervix_models::CheckpointRevision::new(placement.checkpoint_lineage.current(), lsm)
+            }),
         )
         .await
     }
 
-    /// Complete the request through the exact handle selected at admission: with the newest
-    /// checkpoint after `after_lsm` that this node holds, read from where it is already held.
-    ///
-    /// A guest save is the save the WASM state holds, which is on stable storage before it is
-    /// published. Every other kind is answered from this node's store: when the live state the
-    /// handle publishes is newer than what the store holds, that revision is stored first, so no
-    /// revision is offered to another node before it is stored.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            recurring,
-            reason = "state synchronization frames capture through their admitted state handle"
-        )
-    )]
-    pub(crate) async fn answer_state_sync_request(
-        &self,
-        request: StateReplicationRequest,
-        after_lsm: Option<u64>,
-    ) -> error_stack::Result<Option<CheckpointSource>, StateReplicationError> {
-        let placement = &request.placement;
-        let capture = || StateReplicationError::Capture {
-            placement: placement.clone(),
-        };
-        if let Some(state) = request.state.as_ref()
-            && let ReplicatedState::WasmProcessor(state) = state.as_ref()
-        {
-            return Ok(state
-                .published_save_after(after_lsm)
-                .map(CheckpointSource::saved));
-        }
-        let Some(store) = self.inner.state_store.as_ref() else {
-            return Ok(None);
-        };
-        // A placement with live state is answered with that state's revision only, never with
-        // another revision the store happens to hold; the revision is stored first when the store
-        // does not hold it yet.
-        if let Some(state) = request.state.as_ref()
-            && !matches!(state.as_ref(), ReplicatedState::MaterializedRelay(_))
-        {
-            let Some(live) = self
-                .live_state_snapshot(placement, state, after_lsm)
-                .await?
-            else {
-                return Ok(None);
-            };
-            let lsm = live.lsm;
-            if store
-                .latest_revision(placement)
-                .change_context_lazy(capture)?
-                != Some(lsm)
-            {
-                store
-                    .persist_latest_snapshot(placement, lsm, &live.payload)
-                    .change_context_lazy(capture)?;
-            }
-            drop(live);
-            // Only the revision the live state holds answers the request.
-            let selected = store
-                .selected_copy(placement)
-                .change_context_lazy(capture)?;
-            return match selected {
-                Some(copy) if copy.metadata.lsm == lsm => Ok(Some(CheckpointSource::stored(copy))),
-                _ => Ok(None),
-            };
-        }
-        let selected = store
-            .selected_copy(placement)
-            .change_context_lazy(capture)?;
-        let Some(copy) = selected else {
-            return Ok(None);
-        };
-        if let Some(after) = after_lsm
-            && copy.metadata.lsm <= after
-        {
-            return Ok(None);
-        }
-        Ok(Some(CheckpointSource::stored(copy)))
-    }
-
     /// What the live state `state` publishes for `placement` when its revision is after
     /// `after_lsm`, encoded from its current generation. Materialized state travels as a sealed
-    /// stream and guest saves are already held, so neither has one.
+    /// stream, guest saves are already held, and a reorderer's held rows are read from the store,
+    /// so none of them has one.
     async fn live_state_snapshot(
         &self,
         placement: &RuntimeStatePlacement,
@@ -2181,7 +2169,11 @@ impl Runtime {
                 };
                 Ok(held.snapshot().clone().after(after_lsm))
             }
-            ReplicatedState::WasmProcessor(_) | ReplicatedState::MaterializedRelay(_) => Ok(None),
+            // Held rows can exceed what one memory class holds, so they are stored in pieces and
+            // never encoded here.
+            ReplicatedState::WasmProcessor(_)
+            | ReplicatedState::MaterializedRelay(_)
+            | ReplicatedState::Reorderer(_) => Ok(None),
         }
     }
 
@@ -2269,11 +2261,11 @@ impl Runtime {
         &self,
         target_node_id: &ClusterNodeName,
         placement: &RuntimeStatePlacement,
-        after_lsm: Option<u64>,
+        after: Option<nervix_models::CheckpointRevision>,
         ceiling: Option<nervix_interconnect::ExchangeDeadline>,
     ) -> error_stack::Result<Option<ReceivedCopy>, StateReplicationError> {
         let Some(descriptor) = self
-            .request_state_description_with_deadline(target_node_id, placement, after_lsm, ceiling)
+            .request_state_description_with_deadline(target_node_id, placement, after, ceiling)
             .await?
         else {
             return Ok(None);
@@ -2294,14 +2286,14 @@ impl Runtime {
         &self,
         target_node_id: &ClusterNodeName,
         placement: &RuntimeStatePlacement,
-        after_lsm: Option<u64>,
+        after: Option<nervix_models::CheckpointRevision>,
         ceiling: Option<nervix_interconnect::ExchangeDeadline>,
     ) -> error_stack::Result<
         Option<(PersistedRuntimeStateEntry, nervix_execution::Reservation)>,
         StateReplicationError,
     > {
         let Some(descriptor) = self
-            .request_state_description_with_deadline(target_node_id, placement, after_lsm, ceiling)
+            .request_state_description_with_deadline(target_node_id, placement, after, ceiling)
             .await?
         else {
             return Ok(None);
@@ -2323,7 +2315,7 @@ impl Runtime {
         &self,
         target_node_id: &ClusterNodeName,
         placement: &RuntimeStatePlacement,
-        after_lsm: Option<u64>,
+        after: Option<nervix_models::CheckpointRevision>,
         ceiling: Option<nervix_interconnect::ExchangeDeadline>,
     ) -> error_stack::Result<Option<StateSnapshotEnvelope>, StateReplicationError> {
         let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
@@ -2334,7 +2326,7 @@ impl Runtime {
         };
         let request = nervix_interconnect::StateSyncRequest {
             placement: placement.to_remote(),
-            after_lsm,
+            after,
         };
         let response = match ceiling {
             Some(ceiling) => {
@@ -2360,21 +2352,20 @@ impl Runtime {
     pub(in crate::runtime) async fn persist_kafka_offset_snapshot(
         &self,
         state: &KafkaOffsetStatePersistence,
-        lsm: u64,
-        payload: &[u8],
+        snapshot: &PersistedRuntimeStateEntry,
     ) -> error_stack::Result<(), StateReplicationError> {
         let offsets = state.read();
         if let Some(store) = &self.inner.state_store {
             store
-                .persist_latest_snapshot(offsets.placement(), lsm, payload)
+                .persist_captured_snapshot(offsets.placement(), snapshot)
                 .change_context(StateReplicationError::Persist {
                     placement: offsets.placement().clone(),
-                    lsm,
+                    lsm: snapshot.lsm,
                 })?;
-            state.record_persisted(lsm);
-            self.announce_checkpoint(offsets.placement(), offsets.replication(), lsm);
+            state.record_persisted(snapshot.revision());
+            self.announce_checkpoint(offsets.placement(), offsets.replication(), snapshot.lsm);
         }
-        offsets.wait_for_replica_quorum(lsm).await;
+        offsets.wait_for_replica_quorum(snapshot.lsm).await;
         Ok(())
     }
 
@@ -2429,14 +2420,20 @@ impl Runtime {
             applied.change_context_lazy(|| StateReplicationError::ReplaceKafkaOffsets {
                 placement: state.placement().clone(),
             })?;
-        self.persist_kafka_offset_snapshot(&state.persistence(), lsm, &payload)
+        let snapshot = PersistedRuntimeStateEntry {
+            lineage: state.placement().checkpoint_lineage.current(),
+            lsm,
+            payload,
+        };
+        self.persist_kafka_offset_snapshot(&state.persistence(), &snapshot)
             .await
     }
 
     /// Apply one branch's records to materialized relay state, keeping that branch's latest record
-    /// by timestamp, and wake the readers waiting on materialized state once for all of them.
+    /// by timestamp. A branch's first record announces itself to the readers waiting on the
+    /// relay unit; a newer record of a branch that holds one wakes nobody.
     ///
-    /// The records applied before an assignment refusal still wake those readers.
+    /// The records applied before an assignment refusal stay applied and announced.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(reason = "the decoded checkpoint supplies iteration over the records \
@@ -2448,23 +2445,11 @@ impl Runtime {
         key: &Option<BranchKey>,
         records: impl IntoIterator<Item = RuntimeRow>,
     ) -> Result<(), error_stack::Report<StateAuthorityError>> {
-        let mut changed = false;
-        let mut outcome = Ok(());
         for record in records {
             nervix_primitives::task::consume_budget().await;
-            match state.update_last_by_timestamp(key, record) {
-                Ok(Some(_)) => changed = true,
-                Ok(None) => {}
-                Err(error) => {
-                    outcome = Err(error);
-                    break;
-                }
-            }
+            state.update_last_by_timestamp(key, record)?;
         }
-        if changed {
-            self.inner.materialized_state_changed.notify_waiters();
-        }
-        outcome
+        Ok(())
     }
 
     pub(in crate::runtime) fn delete_materialized_stream_key(
@@ -2472,9 +2457,7 @@ impl Runtime {
         state: &mut MaterializedRelayStateOriginator,
         key: &Option<BranchKey>,
     ) -> Result<(), error_stack::Report<StateAuthorityError>> {
-        if state.remove_key(key)?.is_some() {
-            self.inner.materialized_state_changed.notify_waiters();
-        }
+        state.remove_key(key)?;
         Ok(())
     }
 
@@ -2629,23 +2612,26 @@ impl Runtime {
             )
             .await
             .change_context(RuntimePersistenceError::StorageAdmission)?;
-        let reader = self
+        let selected = self
             .inner
             .executor
             .run_blocking(charge, move |_charge, cancellation| {
                 cancellation
                     .check()
                     .change_context(RuntimePersistenceError::Cancelled)?;
-                store.checkpoint_reader(&opening)
+                store.selected_copy(&opening)
             })
             .await
             .change_context(RuntimePersistenceError::StorageExecution)??;
-        let Some(reader) = reader else {
+        let Some(selected) = selected else {
             return Ok(());
         };
-        let source =
-            RelayContainerSource::Sealed(SealedSource::stored(self.inner.executor.clone(), reader));
-        self.install_materialized_stream_restore(placement, schema, source)
+        let lineage = selected.metadata.lineage;
+        let source = RelayContainerSource::Sealed(SealedSource::stored(
+            self.inner.executor.clone(),
+            selected.reader,
+        ));
+        self.install_materialized_stream_restore(placement, schema, lineage, source)
             .await
     }
 
@@ -2656,12 +2642,16 @@ impl Runtime {
         &self,
         placement: &RuntimeStatePlacement,
         schema: &StdArc<arrow_schema::Schema>,
+        lineage: nervix_models::CheckpointLineage,
         source: RelayContainerSource<'_>,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
         let opened =
             RestoredMaterializedSnapshot::open_relay(&self.inner.executor, schema, source).await;
         let restored = match opened {
-            Ok(restored) => restored,
+            Ok(mut restored) => {
+                restored.lineage = lineage;
+                restored
+            }
             Err(error) => {
                 // A refusal of the work that reads the snapshot judged nothing about its bytes.
                 let failure = match error.current_context() {
@@ -2886,6 +2876,7 @@ impl Runtime {
         &self,
         placement: RuntimeStatePlacement,
         primary_node: Option<ClusterNodeName>,
+        active_owner: bool,
     ) -> error_stack::Result<Arc<ReplicatedBranchAggregatedState>, RuntimePersistenceError> {
         let transferred = self.take_transferred_runtime_state_snapshot(&placement)?;
         if transferred.is_none()
@@ -2895,6 +2886,9 @@ impl Runtime {
                 .get(&placement)
         {
             existing.rebind_roles(StateReplicationRoles::owned_by(primary_node.clone()));
+            if active_owner {
+                existing.begin_owner_run();
+            }
             if let Some(snapshot) = self
                 .inner
                 .state_store
@@ -2917,6 +2911,9 @@ impl Runtime {
             &self.inner.metrics,
             initial,
         )?);
+        if active_owner {
+            state.begin_owner_run();
+        }
         self.inner
             .replicated_branch_aggregated_states
             .insert(placement.clone(), state.clone());
@@ -2940,6 +2937,7 @@ mod replica_catch_up;
 mod replica_readiness;
 pub(in crate::runtime) mod routing;
 mod schedule_installation;
+mod state_sync_answer;
 mod tasks;
 mod wasm_processor_state;
 
@@ -2959,6 +2957,13 @@ mod tests;
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod inferencer_handoff_tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod held_rows_handoff_tests;
 
 #[cfg(all(test, not(feature = "loom")))]
 mod schedule_installation_tests;

@@ -28,6 +28,11 @@ const PAUSE_WAITING_BYTES: &str = "nervix_ingestor_endpoint_pause_waiting_bytes"
 const PAUSE_REFUSALS: &str = "nervix_ingestor_endpoint_pause_refusals_total";
 
 impl IngestorQuiesceMetrics {
+    /// The entity of the ingestor whose quiesce these series count.
+    pub(crate) fn entity(&self) -> IngestorEntityKind {
+        self.series.entity
+    }
+
     pub(crate) fn endpoint(&self) -> Option<&IngestorEndpointMetrics> {
         self.series.endpoint.as_ref()
     }

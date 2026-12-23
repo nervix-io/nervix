@@ -48,6 +48,7 @@ impl WasmCheckpointBenchmark {
                 database,
                 executor.clone(),
                 RestoreStagingMaxBytes::default_value(&()).as_u64(),
+                nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
             )
             .assured("a fresh database opens as a runtime state store"),
         );
@@ -62,6 +63,7 @@ impl WasmCheckpointBenchmark {
                 )])
                 .assured("a benchmark branch key names one field");
                 let placement = RuntimeStatePlacement {
+                    checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
                     domain: domain.clone(),
                     state: RuntimeState::WasmProcessor {
                         schema: SchemaFingerprint::from_digest([0; 32]),

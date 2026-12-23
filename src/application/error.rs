@@ -133,8 +133,8 @@ pub enum AppError {
         "--web-console-tls-cert and --web-console-tls-key require --web-console-https-listen-addr"
     )]
     MissingWebConsoleHttpsListenAddress,
-    #[error("failed to open registry")]
-    OpenRegistry,
+    #[error("failed to open the node database")]
+    OpenNodeDatabase,
     #[error("failed to open resource store")]
     OpenResourceStore,
     #[error("failed to start consensus")]
@@ -228,6 +228,9 @@ pub enum AppError {
     #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
     #[error("failed to start process fatal shutdown supervision")]
     SuperviseFatalShutdown,
+    #[cfg(not(any(feature = "loom", feature = "shuttle", feature = "turmoil")))]
+    #[error("failed to install the process's panic endpoint")]
+    InstallPanicEndpoint,
     #[error("the AWS-LC module this executable runs failed its verification")]
     CryptoModule,
     #[error("the task running the public listeners failed")]

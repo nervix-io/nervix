@@ -109,6 +109,7 @@ reads for lists.
 | `DATETIME` | `string` under `RFC3339` | `text` under `RFC3339` | `string` under `RFC3339` |
 | `BYTES` | `string` under `BASE64` | `bytes`, no rule | `bytes`, no rule; `string` under `BASE64` |
 | `DURATION` | `string` under `ISO8601`; `integer` or `number` under `NANOS`, `MICROS`, `MILLIS` or `SECONDS` | `text` under `ISO8601`; `integer` or `float` under `NANOS`, `MICROS`, `MILLIS` or `SECONDS` | `string` under `ISO8601`; `long` or `double` under `NANOS`, `MICROS`, `MILLIS` or `SECONDS` |
+| `DECIMAL<p, s>` | none | none | none |
 | `ARRAY` and `VEC`, any nesting | `array` | `array` | `array<item>` nested exactly as deep, with `item` binding the innermost element by this table |
 
 JSON and CBOR `integer` bind every integer width, and the decoder checks each value against the
@@ -121,8 +122,14 @@ count of nanoseconds, so it binds the text type of each format under `ISO8601` a
 the float type under a unit rule, and in AVRO only the 64-bit ones, `long` and `double`: `int` and
 `float` would narrow it.
 
-Validation reports a refusal as `RegistryError::IncompatibleSchema`, naming the codec and the
-field, with one of four typed reasons:
+No wire type binds a `DECIMAL` yet, alone or as a list element, and no JAQ or protobuf program's
+JSON view shows one: a codec whose internal schema holds one is refused before any binding is
+checked, with `RegistryError::CodecDecimalField` naming the codec and the field, `codec 'quotes'
+in domain 'trading' cannot carry DECIMAL field 'price': no codec reads or writes a DECIMAL`. The
+Arrow decimal column a client ingestor submits and a client emitter delivers carries it instead.
+
+Validation reports any other refusal as `RegistryError::IncompatibleSchema`, naming the codec and
+the field, with one of four typed reasons:
 
 - `Type`: the wire type holds another kind of value than the internal type.
 - `Depth`: an AVRO array nests to another depth than the internal `ARRAY` and `VEC` levels.
@@ -310,14 +317,13 @@ promise, which [Value Fidelity](./schemas-and-codecs.md#value-fidelity) states f
 
 ## Stored Shapes And Canonical Text
 
-Wire schemas and codecs are Models, so the registry and consensus store them as rkyv archives.
-`MODEL_ARCHIVE_HEADER` in the registry's storage identifies the persisted Model shape before an
-archive is decoded, and consensus's keyspace namespace identifies the Model shape its state and log
-records hold. A change to a wire type enum, `CodecEncoding`, `CodecWireFormat` or the wire schema
-Models changes the archived layout, so it changes both fences in the same change. A store written
-in another shape then fails to load with `RegistryError::InvalidModelArchive` or as invalid
-consensus record storage and is recreated; nothing reinterprets the discriminants of an earlier
-shape ([Typed States And Validation Boundaries](./typed-states.md),
+Wire schemas and codecs are Models, so consensus stores them as rkyv archives, and its keyspace
+namespace identifies the Model shape its state and log records hold. The registry keeps no copy of
+its own: it builds each node's view from one admitted revision. A change to a wire type enum,
+`CodecEncoding`, `CodecWireFormat` or the wire schema Models changes the archived layout, so it
+changes that fence in the same change. A store written in another shape then fails to load as
+invalid consensus record storage and is recreated; nothing reinterprets the discriminants of an
+earlier shape ([Typed States And Validation Boundaries](./typed-states.md),
 [Consensus Storage And Replication](./consensus-storage-and-replication.md)). Nodes exchange the
 statements a transaction keeps in that archived layout, so the change takes a fresh interconnect
 `WIRE_CONTRACT` fingerprint as well
@@ -386,7 +392,7 @@ keeps the report beneath the record it rejects or the encoding it could not star
 | Kani `bounded-write-*` ([Kani Proofs](./kani-proofs.md)) | The bounded writer keeps every accepted chunk whole, keeps the prefix after a refusal, refuses every later write and reports the limit before the encoder's own error, for every sequence of up to three writes under limits of one to twelve bytes. |
 | Bolero `codec-schemaful-payload-groups` | Damaged payloads in a group are accepted or refused exactly as alone, with a typed failure of their own bytes. |
 | Bolero `codec-json-non-finite-floats`, `codec-bounded-encodings`, `emitter-batch-packing`, `columnar-json-rows` | The JSON projection of non-finite floats, exact bounded encodings and containers, packed batches, and the JSON writer against an independent rendering, durations in every form, alone and inside lists, included. |
-| Bolero Model and stored-shape targets | `plexus-model`, `plexus-statement`, `plexus-statement-text`, `plexus-archive-model`, `plexus-format-document`, `plexus-format-text`, `models-archived-models`, `registry-archived-models`, `registry-stored-models` and its corruption target, `consensus-state-records` and its corruption target, `consensus-raft-records` and its malformed target, and `backup-complete-archives` round trip the Models that hold wire types. |
+| Bolero Model and stored-shape targets | `plexus-model`, `plexus-statement`, `plexus-statement-text`, `plexus-archive-model`, `plexus-format-document`, `plexus-format-text`, `models-archived-models`, `consensus-state-records` and its corruption target, `consensus-raft-records` and its malformed target, and `backup-complete-archives` round trip the Models that hold wire types. |
 
 The generators live in `crates/arbitrary/src/schema.rs`, which draws every current wire type of
 each format, AVRO arrays to a bounded depth, in `crates/arbitrary/src/codec.rs`, which draws every
@@ -400,8 +406,7 @@ Loom, Turmoil and Deloxide evidence does not apply to them.
 1. Name a representation the format has, and at least one internal type whose every value it
    carries exactly. A type no internal type binds is not declared.
 2. Add the variant to the format's enum in `crates/models/src/schema.rs`, or to `CodecEncoding`, and
-   to the canonical renderer; change `MODEL_ARCHIVE_HEADER`, the consensus keyspace namespace (its
-   [stored-shape
+   to the canonical renderer; change the consensus keyspace namespace (its [stored-shape
    marker](./consensus-storage-and-replication.md#keyspace-names-and-the-stored-shape-marker)) and
    the interconnect's `WIRE_CONTRACT` fingerprint in the same change, and advance the domain version
    of every Bolero target whose values hold it, with the register and its pins.

@@ -230,8 +230,9 @@ struct MaterializedRecordLayout {
 pub(in crate::runtime) enum RestoredRows {
     /// A relay's materialized records, within the resolved relay memory budget.
     Relay,
-    /// A window's retained rows, which the window's own model bounds: as many as the state-read memory
-    /// class holds while the window reopens.
+    /// The rows a processor branch keeps, which its processor's own model bounds: a window's retained
+    /// rows, or the rows a reorderer holds and their order. As many as the state-read memory class
+    /// holds while the branch reopens.
     Window,
 }
 
@@ -321,6 +322,7 @@ pub(in crate::runtime) struct SealedMaterializedSnapshot {
 pub(in crate::runtime) struct SealedSnapshotDescriptor {
     pub(in crate::runtime) length: u64,
     pub(in crate::runtime) digest: [u8; 32],
+    pub(in crate::runtime) lineage: nervix_models::CheckpointLineage,
     pub(in crate::runtime) revision: u64,
     pub(in crate::runtime) fence: u64,
     pub(in crate::runtime) branch_generation: u64,
@@ -531,6 +533,7 @@ impl SealedMaterializedSnapshot {
             payload.extend_from_slice(&chunk);
         }
         Ok(super::PersistedRuntimeStateEntry {
+            lineage: self.descriptor.lineage,
             lsm: self.descriptor.revision,
             payload,
         })
@@ -619,6 +622,7 @@ impl MaterializedGeneration {
             descriptor: SealedSnapshotDescriptor {
                 length: artifact.length(),
                 digest: artifact.digest(),
+                lineage: nervix_models::CheckpointLineage::new(0),
                 revision: self.revision,
                 fence: self.fence,
                 branch_generation: self.branch_generation,
@@ -1194,6 +1198,7 @@ pub(in crate::runtime) struct RestoredMaterializedRecord {
 /// generation they belong to.
 #[derive(Debug, Clone)]
 pub(in crate::runtime) struct RestoredMaterializedSnapshot {
+    pub(in crate::runtime) lineage: nervix_models::CheckpointLineage,
     pub(in crate::runtime) revision: u64,
     pub(in crate::runtime) fence: u64,
     pub(in crate::runtime) branch_generation: u64,
@@ -1259,6 +1264,7 @@ impl RestoredMaterializedSnapshot {
             )
             .assured("a bounded test generation is admitted");
         Self {
+            lineage: nervix_models::CheckpointLineage::new(0),
             revision: generation.revision,
             fence: generation.fence,
             branch_generation: generation.branch_generation,
@@ -1388,8 +1394,9 @@ impl RestoredMaterializedSnapshot {
         .await
     }
 
-    /// Opens one of a window checkpoint's two containers, held in memory by its owner, within
-    /// `share`, the state-read memory its owner admitted for what `opening` says its rows keep.
+    /// Opens one of the two containers of a window's or a reorderer's checkpoint, held in memory by
+    /// its owner, within `share`, the state-read memory its owner admitted for what `opening` says
+    /// its rows keep.
     ///
     /// Each section's bytes and its decoder's scratch are one bulk charge, which the opening takes
     /// while it holds nothing else of the bulk class. So it never waits for state-read memory, and
@@ -1617,6 +1624,7 @@ impl RestoredMaterializedSnapshot {
         // What the share held beyond the snapshot's own charges goes back to the class now.
         drop(retained);
         Ok(OpenAttempt::Opened(Self {
+            lineage: nervix_models::CheckpointLineage::new(0),
             revision: header.revision,
             fence: header.fence,
             branch_generation: header.branch_generation,

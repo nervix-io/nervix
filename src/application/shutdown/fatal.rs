@@ -53,9 +53,22 @@ pub(in crate::application) enum FatalCause {
     },
     #[error("node property detection did not finish")]
     NodePropertyDetection,
+    /// The leader's resumed work found that Nervix broke one of its own invariants, expressed as a
+    /// typed impossibility rather than a panic. The work is logged in full before the exit.
+    #[error("broken invariant in {0}")]
+    BrokenInvariant(crate::application::maintenance::LeaderWorkKind),
+    /// One of the node's local databases could not open, read, write or sync, or its storage
+    /// engine failed in the background. What it holds on disk is uncertain until the next start
+    /// recovers it, so nothing may save, drain or hand off work first.
+    #[error("{0}")]
+    LocalDatabase(nervix_models::LocalDatabaseFailure),
     #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
     #[error("secure random generation failed")]
     SecureRandomness,
+    /// The storage under a file the node owns failed an operation. The node must not touch that
+    /// storage again, so nothing more is saved on it.
+    #[error("node-owned file failed: {0}")]
+    NodeFile(crate::node_files::NodeFileFault),
 }
 
 /// Whether the node can safely continue to save work and tear itself down.
@@ -122,6 +135,12 @@ impl FatalShutdown {
             .set(sender)
             .assured("the entry point installs one fatal watchdog before starting the node");
         receiver
+    }
+
+    /// Whether a native watchdog ends this process on an immediate report.
+    #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
+    pub(super) fn supervises_process(&self) -> bool {
+        self.process.get().is_some()
     }
 
     pub(super) fn present(&self) -> Option<FatalReport> {

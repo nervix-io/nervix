@@ -14,7 +14,7 @@
 use std::{future::pending, os::fd::OwnedFd, path::PathBuf, time::Duration};
 
 use futures_util::{Stream, StreamExt as _};
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::sync::Arc;
 use nix::{
     errno::Errno,
@@ -22,7 +22,10 @@ use nix::{
     unistd::{dup2_stderr, dup2_stdout, pipe2, write},
 };
 
-use crate::cluster::{ClusterHandle, GossipServerEnd};
+use crate::{
+    cluster::{ClusterHandle, GossipServerEnd},
+    node_files::{NodeFile, NodeFileOperation, NodeFiles},
+};
 
 #[cfg_attr(
     nervix_lint,
@@ -33,7 +36,12 @@ use crate::cluster::{ClusterHandle, GossipServerEnd};
 )]
 const TRIGGER_POLL: Duration = Duration::from_millis(10);
 
-async fn wait_for_trigger(variable: &str) {
+pub(super) async fn wait_for_trigger(variable: &str) {
+    take_trigger(variable).await;
+}
+
+/// Waits for the private marker `variable` names, and returns what the test wrote into it.
+async fn take_trigger(variable: &str) -> String {
     let Some(location) = std::env::var_os(variable) else {
         return pending().await;
     };
@@ -46,7 +54,28 @@ async fn wait_for_trigger(variable: &str) {
         )
         .await;
     }
+    let request = std::fs::read_to_string(&trigger).assured("the test writes its trigger whole");
     std::fs::remove_file(trigger).assured("the test's service-ending trigger is used once");
+    request
+}
+
+/// Arms one injected storage fault each time the test writes `<file> <operation>`, for example
+/// `resource-manifest read`, into the process's private marker.
+pub(super) async fn fail_node_files_when_asked(files: NodeFiles) {
+    loop {
+        let request = take_trigger("NERVIX_TEST_NODE_FILE_FAULT_TRIGGER").await;
+        let mut words = request.split_whitespace();
+        let file = words
+            .next()
+            .and_then(|file| file.parse::<NodeFile>().ok())
+            .assured("the test names a node-owned file family");
+        let operation = words
+            .next()
+            .and_then(|operation| operation.parse::<NodeFileOperation>().ok())
+            .assured("the test names a storage operation");
+        tracing::info!(%file, %operation, "node file fault test armed an I/O error");
+        files.fail_next(file, operation);
+    }
 }
 
 pub(super) fn public_connections<T>(connections: impl Stream<Item = T>) -> impl Stream<Item = T> {
@@ -86,7 +115,7 @@ pub(super) async fn report_immediate_failure() {
     super::process_exit::fatal::inject_generator_failure();
 }
 
-fn block_log_sink() {
+pub(super) fn block_log_sink() {
     let (reader, writer) = pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK)
         .assured("the isolated process can create a diagnostic pipe");
     fill_pipe(&writer);

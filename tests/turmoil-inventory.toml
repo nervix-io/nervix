@@ -120,12 +120,15 @@ tests = [
   "transport::materialized::materialized_branch_state_transfers_reconnect_to_the_replacement_owner",
   "transport::materialized::inferencer_branch_state_transfers_reconnect_to_the_replacement_owner",
   "transport::materialized::collected_window_sequences_survive_partition_and_owner_replacement",
+  "transport::materialized::rows_a_reorderer_holds_survive_partition_and_owner_replacement",
   "transport::materialized::materialized_inspection_pages_recover_after_partition_and_lost_stream_chunks",
 ]
 
 [[invocation]]
 name = "whole-nodes"
 tests = [
+  "whole_nodes_answer_a_returning_node_from_one_committed_revision_after_a_leader_change",
+  "whole_nodes_answer_a_returning_node_from_one_committed_revision_after_snapshot_catch_up",
   "whole_nodes_admit_a_learner_when_its_replication_link_returns",
   "whole_nodes_attach_a_receiver_registered_while_its_clock_authority_catches_up",
   "whole_nodes_commit_statements_while_the_leader_cannot_reach_a_relay_owner",
@@ -137,13 +140,17 @@ tests = [
   "whole_nodes_end_drain_questions_through_membership_leadership_or_the_ceiling",
   "whole_nodes_finish_an_ingestors_move_once_the_node_holding_its_row_is_reachable_again",
   "whole_nodes_forward_consumers_both_ways_between_two_full_nodes",
+  "whole_nodes_hand_a_hostname_over_whole_on_a_node_that_returns",
   "whole_nodes_hold_domain_drain_questions_across_partitions_restarts_and_departures",
   "whole_nodes_hold_stop_questions_across_partitions_restarts_and_leader_changes",
+  "whole_nodes_ignore_a_partitioned_former_owners_higher_checkpoint",
   "whole_nodes_join_after_resource_upload_fetches_the_committed_version",
   "whole_nodes_keep_a_branch_on_another_node_until_its_delayed_removal_arrives",
+  "whole_nodes_keep_restarted_owner_checkpoints_across_a_partition_and_failover",
   "whole_nodes_name_the_state_no_replica_keeps_when_its_owner_is_lost",
   "whole_nodes_read_filtered_state_table_from_remote_owner",
   "whole_nodes_reassign_a_clock_when_a_lease_recovers_or_a_new_leader_wins",
+  "whole_nodes_release_a_parked_message_through_its_held_question_across_link_loss_failover_and_moves",
   "whole_nodes_replay_partition_restart_and_leader_loss_during_relocation",
   "whole_nodes_replicate_a_resource_after_source_loss_leader_change_and_rejoin",
   "whole_nodes_replace_admission_verdicts_when_leadership_moves",

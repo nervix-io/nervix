@@ -45,8 +45,8 @@ use thiserror::Error;
 
 use super::{
     BranchBufferTimingResult, DomainClock, DomainForceFlushCompletion, DomainForceFlushParticipant,
-    NodeQuiesceCounters, NodeQuiesceWorkGuard, RelayRecordBatch, RelayRuntimeFanIn, RelayTryRecv,
-    RuntimeInputCollectPolicy, RuntimeInputCollector,
+    NodeQuiesceCounters, NodeQuiesceInputs, NodeQuiesceWorkGuard, RelayRecordBatch,
+    RelayRuntimeFanIn, RelayTryRecv, RuntimeInputCollectPolicy, RuntimeInputCollector,
     branch_buffering::{BranchBufferDeadline, RuntimeWake, wait_for_branch_buffer_deadline},
     entity_drop,
 };
@@ -644,6 +644,9 @@ impl Drop for RelayInteractionSource {
 }
 
 struct RelayInteractionInputs {
+    /// Shows the backlog of every source to the drain of the graph node that reads them. It keeps
+    /// their queues, so it is declared, and dropped, before they are.
+    _queued: Option<NodeQuiesceInputs>,
     sources: Vec<RelayInteractionSource>,
     receive_cursor: usize,
     collection_cursor: usize,
@@ -681,7 +684,23 @@ impl RelayInteractionInputs {
                 closed: false,
             });
         }
+        let queued = match quiesce_counters.as_ref() {
+            Some(counters) => {
+                let mut queues = Vec::with_capacity(sources.len());
+                for source in &sources {
+                    queues.push((source.relay.clone(), source.receiver.backlog()));
+                }
+                Some(nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "a relay interaction registers the queues of its inputs once, as its task is \
+                     built and before it reads any of them",
+                    NodeQuiesceInputs::register(counters.clone(), queues)
+                ))
+            }
+            None => None,
+        };
         Ok(Self {
+            _queued: queued,
             sources,
             receive_cursor: 0,
             collection_cursor: 0,
@@ -1339,7 +1358,8 @@ async fn recv_optional_command<C>(commands: &mut Option<mpsc::Receiver<C>>) -> O
     }
 }
 
-async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
+/// Waits until `shutdown` tells its receiver to stop, or nobody is left to tell it.
+pub(super) async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
     // A closed watch also calls for the terminal drain and holds no guard.
     if let Ok(stopped) = shutdown.wait_for(|stopped| *stopped).await {
         drop(stopped);

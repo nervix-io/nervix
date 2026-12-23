@@ -29,7 +29,7 @@ use crate::{
     application::completion::{
         ApplicationRevisionParticipants, ApplicationRevisionPhase, wait_for_application_revision,
     },
-    runtime::ApplicationWait,
+    runtime::{ApplicationWait, HostnameSwitch},
 };
 
 /// What ends the waits of one application of the committed runtime state, beside the budget the
@@ -312,10 +312,10 @@ impl SessionServiceImpl {
     }
 
     /// One installation section, run under the installation turn its application took: it reads
-    /// the newest admitted state, installs its cluster parameters, registry schedule, runtime
-    /// revision and listener certificates, and records the revision prepared. It owns its service
-    /// handle, so the runtime admission's task runs it to its end whatever happens to the
-    /// application that began it.
+    /// the newest admitted state, installs its cluster parameters, publishes its registry view,
+    /// installs its runtime revision and listener certificates, and records the revision prepared.
+    /// It owns its service handle, so the runtime admission's task runs it to its end whatever
+    /// happens to the application that began it.
     async fn install_admitted_state(
         self,
     ) -> error_stack::Result<Installation, crate::runtime::RuntimeError> {
@@ -362,7 +362,6 @@ impl SessionServiceImpl {
             .interconnect
             .install_cluster_parameters(parameters.values);
         runtime.install_cluster_parameters(parameters.values);
-        inner.registry.install_cluster_parameters(parameters.values);
         #[cfg(feature = "testing")]
         if runtime.take_runtime_installation_refusal(local_node_id) {
             return Err(Report::new(
@@ -376,10 +375,13 @@ impl SessionServiceImpl {
             revision = state.revision,
             "installing admitted cluster runtime state"
         );
+        // The registry view is the whole admitted revision, built before any of it runs: every
+        // graph decision this node makes from now on reads this revision or a newer one.
         inner
-            .registry
-            .synchronize_cluster_schedule(&state.schedule)
-            .change_context(crate::runtime::RuntimeError::SynchronizeRegistry {
+            .runtime_admission
+            .install_registry_view(&state, &parameters)
+            .await
+            .change_context(crate::runtime::RuntimeError::InstallRegistryView {
                 revision: state.revision,
             })?;
         let runtime_application = inner
@@ -387,14 +389,15 @@ impl SessionServiceImpl {
             .apply_planned_cluster_state(runtime, local_node_id, &state)
             .await;
         // The listener presents the certificates of the same revision before this node reports it
-        // prepared. A failed installation keeps the certificates already presented and is reported
-        // to the command that changed them through its installation barrier, which reads the
-        // listener's latest installation in this node's progress record. It is recorded in the
-        // same change as the revision prepared, or as the failure to prepare it, so one report to
-        // the leader carries both.
+        // prepared, except for the hostnames that the domains which give them up still answer. A
+        // failed installation keeps the certificates already presented and is reported to the
+        // command that changed them through its installation barrier, which reads the listener's
+        // latest installation in this node's progress record. It is recorded in the same change as
+        // the revision prepared, or as the failure to prepare it, so one report to the leader
+        // carries both.
         if let Err(error) = inner
             .https_certificates
-            .install(state.revision, &state.schedule)
+            .install(state.revision, &state.schedule, &runtime.held_hostnames())
             .await
         {
             warn!(
@@ -440,25 +443,50 @@ impl SessionServiceImpl {
     }
 
     /// One activation section, run under the installation turn its application took once the
-    /// cluster prepared `state`: unless a newer revision was committed meanwhile, it starts the
-    /// ingestors of the running domains and records the revision ready. Like an installation
-    /// section, it runs to its end whatever happens to the application that began it.
+    /// cluster prepared `state`: unless a newer revision was committed meanwhile, it switches the
+    /// hostnames the revision moves between domains and applies what is left of the revision,
+    /// starts the ingestors of the running domains and records the revision ready. Like an
+    /// installation section, it runs to its end whatever happens to the application that began it.
     async fn activate_prepared_state(
         self,
         state: ConsensusRuntimeState,
     ) -> error_stack::Result<Activation, crate::runtime::RuntimeError> {
         let inner = &self.inner;
         let local_node_id = inner.consensus.local_node_id();
-        let current_revision = inner.consensus.current_runtime_revision().await;
-        if current_revision > state.revision {
-            debug!(
-                %local_node_id,
-                revision = state.revision,
-                newer_revision = current_revision,
-                "superseding runtime revision before source activation"
-            );
-            return Ok(Activation::Superseded);
+        // Every pass that succeeds leaves fewer hostnames to switch, so this ends once the node has
+        // nothing left to do for the revision.
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            // A state reset applies a newer revision outside the installation turn, and this one is
+            // not applied again after it.
+            let current_revision = inner.consensus.current_runtime_revision().await;
+            if current_revision > state.revision {
+                debug!(
+                    %local_node_id,
+                    revision = state.revision,
+                    newer_revision = current_revision,
+                    "superseding runtime revision before source activation"
+                );
+                return Ok(Activation::Superseded);
+            }
+            let switch = inner
+                .runtime_admission
+                .switch_held_hostnames(&inner.runtime, state.revision)
+                .await?;
+            match switch {
+                HostnameSwitch::Settled | HostnameSwitch::Waiting => break,
+                HostnameSwitch::Switched(_) | HostnameSwitch::Unfinished => {
+                    self.apply_prepared_state_again(&state).await?;
+                }
+            }
         }
+        // A test build can hold this node after the revision that runs a domain ended the domain's
+        // pause here and before the domain's ingestors start, as slower peers would.
+        #[cfg(feature = "testing")]
+        inner
+            .runtime
+            .pause_runtime_activation_if_armed(local_node_id, &state.domains)
+            .await;
         inner
             .runtime
             .start_running_domain_ingestors()
@@ -486,6 +514,35 @@ impl SessionServiceImpl {
             .application_progress
             .advance(ApplicationProgressPhase::RuntimeReady, state.revision);
         Ok(Activation::Ready(Box::new(state)))
+    }
+
+    /// Applies what this node has left of the prepared `state`: what the domains that gave hostnames
+    /// up kept running until those switched, and what a pass that failed since did not reach.
+    ///
+    /// The certificates follow the routes, so no connection that was offered the next owner's
+    /// certificate is answered by the previous one.
+    async fn apply_prepared_state_again(
+        &self,
+        state: &ConsensusRuntimeState,
+    ) -> error_stack::Result<(), crate::runtime::RuntimeError> {
+        let inner = &self.inner;
+        inner
+            .https_certificates
+            .present(&inner.runtime.held_hostnames())
+            .await;
+        let local_node_id = inner.consensus.local_node_id();
+        let runtime_application = inner
+            .runtime_admission
+            .apply_planned_cluster_state(&inner.runtime, local_node_id, state)
+            .await;
+        inner
+            .https_certificates
+            .present(&inner.runtime.held_hostnames())
+            .await;
+        runtime_application.change_context(crate::runtime::RuntimeError::ApplyRevision {
+            node: local_node_id.clone(),
+            revision: state.revision,
+        })
     }
 
     /// Holds this node's background reconciliation before its next attempt while a scenario holds

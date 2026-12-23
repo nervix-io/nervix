@@ -223,7 +223,7 @@ async fn a_branch_task_ends_with_the_handle_its_processor_task_holds() {
         commands,
         delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
         task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
-        continued_window: false,
+        continued_copy: None,
         wasm_generation: None,
     };
 
@@ -273,7 +273,7 @@ async fn waiting_branch_task_for_test(
             commands,
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
-            continued_window: false,
+            continued_copy: None,
             wasm_generation: None,
         },
         has_ended,
@@ -513,6 +513,66 @@ fn dedup_users_fixture() -> (Arc<CompiledSchema>, Arc<BranchTemplate>) {
     (schema, template)
 }
 
+/// A branch the unit builds for a key's first batch follows the unit's held-row ordering, as a
+/// restored branch does, so a change that ends the key its rows were admitted under reaches it.
+#[nervix_primitives::test]
+async fn a_branch_built_for_a_first_batch_follows_its_units_held_row_ordering() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    install_unpaced_test_domain(&runtime, &domain);
+    publish_state_identity(
+        &runtime,
+        &domain,
+        ModelKind::Deduplicator,
+        named::<ModelName>("dedup_users"),
+    );
+    let (schema, template) = dedup_users_fixture();
+    let mut instances = ProcessorParts::over_test_partition(&runtime, &domain, &template.owner);
+    let domain_clock = runtime
+        .bind_domain_clock(&domain)
+        .expect("the fixture installs a running unpaced clock");
+    let (unit, held_rows) = watch::channel(HeldRowOrdering::Continues);
+    let (_domain, stop) = watch::channel(false);
+    let batch = RelayRecordBatch::from_messages(
+        schema,
+        vec![RelayMessage {
+            key: string_branch_key("tenant", "acme"),
+            record: test_runtime_row([("user_id".to_string(), RuntimeValue::I64(42))]),
+            acks: AckSet::empty(),
+        }],
+    )
+    .expect("branch batch should build");
+
+    dispatch_processor_node_input(
+        ProcessorNodeDispatchContext {
+            runtime_handle: &runtime,
+            domain: &domain,
+            template: &template,
+            domain_clock: &domain_clock,
+            held_rows: &held_rows,
+            stop: &stop,
+        },
+        &mut instances,
+        named("orders"),
+        batch,
+        NodeQuiesceWorkGuard::begin(runtime.node_quiesce_counters(
+            &domain,
+            NodeRef::new(ModelKind::Deduplicator, named::<ModelName>("dedup_users")),
+        )),
+    )
+    .await;
+
+    assert_eq!(
+        instances.slots().len(),
+        1,
+        "the first batch built its branch"
+    );
+    assert!(
+        unit.receiver_count() > 1,
+        "the new branch watches the unit's own publication of its held-row ordering"
+    );
+}
+
 #[nervix_primitives::test]
 async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
     let runtime = Runtime::default();
@@ -529,6 +589,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
     let domain_clock = runtime
         .bind_domain_clock(&domain)
         .expect("the fixture installs a running unpaced clock");
+    let (_domain, stop) = watch::channel(false);
     let dequeued_work = || {
         NodeQuiesceWorkGuard::begin(runtime.node_quiesce_counters(
             &domain,
@@ -553,6 +614,8 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
+            held_rows: &continuing_held_rows(),
+            stop: &stop,
         },
         &mut instances,
         named("orders"),
@@ -570,6 +633,8 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
+            held_rows: &continuing_held_rows(),
+            stop: &stop,
         },
         &mut instances,
         named("orders"),
@@ -590,6 +655,8 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
+            held_rows: &continuing_held_rows(),
+            stop: &stop,
         },
         &mut instances,
         named("orders"),
@@ -641,6 +708,7 @@ async fn an_unparametrized_processor_offers_its_lifecycle_as_its_branch_appears(
     let domain_clock = runtime
         .bind_domain_clock(&domain)
         .expect("the fixture installs a running unpaced clock");
+    let (_domain, stop) = watch::channel(false);
     let first_record = RelayRecordBatch::from_messages(
         schema,
         vec![RelayMessage {
@@ -657,6 +725,8 @@ async fn an_unparametrized_processor_offers_its_lifecycle_as_its_branch_appears(
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
+            held_rows: &continuing_held_rows(),
+            stop: &stop,
         },
         &mut instances,
         named("orders"),
@@ -716,6 +786,7 @@ async fn processor_dispatch_hands_dequeued_work_into_branch_mailbox() {
     ));
     let counters =
         runtime.node_quiesce_counters(&domain, NodeRef::new(ModelKind::Junction, &processor));
+    let (_domain, stop) = watch::channel(false);
     let (input_tx, mut input_rx) = mpsc::channel(1);
     let (commands, _command_rx) = mpsc::channel(1);
     let task = nervix_primitives::task::spawn(std::future::pending::<()>());
@@ -729,7 +800,7 @@ async fn processor_dispatch_hands_dequeued_work_into_branch_mailbox() {
             commands,
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
-            continued_window: false,
+            continued_copy: None,
             wasm_generation: None,
         }),
     );
@@ -742,6 +813,8 @@ async fn processor_dispatch_hands_dequeued_work_into_branch_mailbox() {
             domain_clock: &runtime
                 .bind_domain_clock(&domain)
                 .expect("the fixture installs a running unpaced clock"),
+            held_rows: &continuing_held_rows(),
+            stop: &stop,
         },
         &mut instances,
         input_relay.clone(),
@@ -787,6 +860,7 @@ async fn accepted_processor_input_records_branch_activity_at_its_own_domain_time
     ));
     let counters =
         runtime.node_quiesce_counters(&domain, NodeRef::new(ModelKind::Junction, &processor));
+    let (_domain, stop) = watch::channel(false);
     let (input_tx, mut input_rx) = mpsc::channel(1);
     let (commands, _command_rx) = mpsc::channel(1);
     let task = nervix_primitives::task::spawn(std::future::pending::<()>());
@@ -803,7 +877,7 @@ async fn accepted_processor_input_records_branch_activity_at_its_own_domain_time
             commands,
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
-            continued_window: false,
+            continued_copy: None,
             wasm_generation: None,
         }),
     );
@@ -821,6 +895,8 @@ async fn accepted_processor_input_records_branch_activity_at_its_own_domain_time
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
+            held_rows: &continuing_held_rows(),
+            stop: &stop,
         },
         &mut instances,
         input_relay.clone(),
@@ -995,9 +1071,19 @@ async fn junction_branch_holding(
     domain: &DomainName,
     buffered: usize,
 ) -> (BranchRuntime, RelayOwnerTask) {
+    let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(2));
+    junction_branch_into(runtime, domain, fanout, buffered).await
+}
+
+/// The branch [`junction_branch_holding`] builds, publishing through `fanout`.
+async fn junction_branch_into(
+    runtime: &Runtime,
+    domain: &DomainName,
+    fanout: RelayBoundaryFanout,
+    buffered: usize,
+) -> (BranchRuntime, RelayOwnerTask) {
     let processor = named::<ModelName>("route_orders");
     let output = named::<RelayName>("routed_orders");
-    let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(2));
     let services = Arc::new(RelayBoundaryServices::new(
         fanout,
         1,
@@ -1069,6 +1155,123 @@ async fn junction_branch_holding(
             .expect("an hour-long cadence arms its route deadline");
     }
     (branch, owner)
+}
+
+/// A planned move freezes a unit once it holds nothing, and keeps it frozen while later steps of the
+/// same move drain. A frozen branch that still holds output owes a force flush until it thaws, since
+/// it publishes nothing while its state may be captured. One that holds nothing answers each force
+/// flush at once, so the domain can start the next one, which a later step can need.
+#[nervix_primitives::test]
+async fn a_frozen_branch_answers_a_force_flush_at_once_only_once_it_holds_nothing() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    install_unpaced_test_domain(&runtime, &domain);
+    let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(2));
+    let mut downstream =
+        RelayRuntimeFanIn::new(fanout.runtime_consumer_receiver_for_mode(AckMode::Attached));
+    let (branch, owner) = junction_branch_into(&runtime, &domain, fanout, 1).await;
+    let processor = named::<ModelName>("route_orders");
+    let junction = NodeRef::new(ModelKind::Junction, &processor);
+    let counters = runtime.node_quiesce_counters(&domain, junction.clone());
+    let freeze = runtime
+        .inner
+        .frozen_ownership_handoff_entities
+        .entry(DomainNodeUnitRef::single(junction.in_domain(&domain)))
+        .or_default()
+        .clone();
+    let gate = nervix_models::CoordinationIdentity::new(named("coordinator"), 1, 1);
+    freeze.insert(gate.clone());
+    let (_input_sender, input) = mpsc::channel(1);
+    let (commands, command_rx) = mpsc::channel(1);
+    let (snapshot_shutdown, _) = watch::channel(false);
+    let task = nervix_primitives::task::spawn(run_processor_branch_task(
+        ProcessorRuntimeContext::new(runtime.clone(), domain.clone()),
+        ProcessorBranchRunIdentity {
+            processor: processor.clone(),
+            incarnation: 1,
+        },
+        branch,
+        input,
+        command_rx,
+        counters.clone(),
+        ProcessorSnapshotTask {
+            shutdown_tx: snapshot_shutdown,
+            task: None,
+            requests: None,
+        },
+    ));
+    // An inspection is answered from the branch's loop, which has taken part in force flushes and
+    // seen its freeze by then.
+    let inspect = async |commands: &mpsc::Sender<ProcessorBranchCommand>| {
+        let (response, answer) = oneshot::channel();
+        commands
+            .send(ProcessorBranchCommand::Inspect { response })
+            .await
+            .assured("the running branch takes commands");
+        answer
+            .await
+            .assured("the running branch answers an inspection");
+    };
+    inspect(&commands).await;
+
+    runtime.force_flush_domain(&domain);
+    assert_eq!(counters.force_flush_obligations(), 1);
+    assert!(
+        timeout(Duration::from_millis(50), downstream.recv())
+            .await
+            .is_err(),
+        "a frozen branch publishes nothing"
+    );
+    assert_eq!(
+        counters.force_flush_obligations(),
+        1,
+        "a frozen branch that holds output owes the flush"
+    );
+
+    freeze.remove(&gate);
+    let published = timeout(Duration::from_secs(1), downstream.recv())
+        .await
+        .expect("the thawed branch flushes the output it held")
+        .expect("the relay owner keeps the output relay open");
+    assert_eq!(published.message_count(), 1);
+    timeout(Duration::from_secs(1), async {
+        while counters.force_flush_obligations() != 0 {
+            nervix_primitives::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the thawed branch answers the flush it owed");
+
+    freeze.insert(gate.clone());
+    inspect(&commands).await;
+    runtime.force_flush_domain(&domain);
+    assert_eq!(counters.force_flush_obligations(), 1);
+    timeout(Duration::from_secs(1), async {
+        while counters.force_flush_obligations() != 0 {
+            nervix_primitives::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("a frozen branch that holds nothing answers the flush at once");
+    assert!(freeze.is_frozen(), "answering leaves the branch frozen");
+
+    freeze.remove(&gate);
+    commands
+        .send(ProcessorBranchCommand::Stop(
+            ProcessorBranchStopMode::Detach,
+        ))
+        .await
+        .assured("the running branch takes commands");
+    timeout(Duration::from_secs(2), task)
+        .await
+        .expect("a detached branch task stops")
+        .expect("the branch task does not panic");
+    owner
+        .stop(TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
+        })
+        .await
+        .expect("the fixture relay owner stops");
 }
 
 /// Runs `branch` until a detach stop ends it, as a domain's teardown ends each branch.
@@ -1334,31 +1537,6 @@ async fn scheduled_processor_handoff_reports_an_unavailable_command_receiver() {
     ));
 }
 
-#[nervix_primitives::test]
-async fn scheduled_processor_handoff_reports_a_failed_task_join() {
-    let (commands, mut command_rx) = mpsc::channel(1);
-    let task = nervix_primitives::task::spawn(async move {
-        let Some(ProcessorNodeCommand::Handoff { response }) = command_rx.recv().await else {
-            panic!("scheduled processor must receive its handoff command")
-        };
-        response
-            .send(Vec::new())
-            .expect("handoff receiver must remain while the task responds");
-        panic!("test processor task failure");
-    });
-    let scheduled = scheduled_unit_without_reads(commands, task);
-
-    let error = scheduled
-        .handoff()
-        .await
-        .expect_err("a failed processor task must fail handoff");
-
-    assert!(matches!(
-        error.current_context(),
-        ScheduledNodeHandoffError::TaskJoin
-    ));
-}
-
 mod beside_a_waiting_batch {
     //! A real processor branch answering its commands while one of its batches waits for a
     //! data-path permit: the semaphore the batch's program runs behind is held full, so the batch
@@ -1462,11 +1640,11 @@ mod beside_a_waiting_batch {
     }
 
     /// A reorderer branch whose batch waits for a data-path permit still answers an inspection, with the
-    /// whole batches it held before that batch, and both checkpoints, which publish nothing for a
-    /// reorderer. A planned stop sent meanwhile waits for the batch, and the branch keeps
+    /// whole batches it held before that batch, and a backup's checkpoint, which publishes nothing
+    /// for a reorderer. A planned stop sent meanwhile waits for the batch, and the branch keeps
     /// answering inspections until the batch has finished.
     #[nervix_primitives::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_reorderer_answers_inspections_and_checkpoints_while_its_batch_waits_for_a_permit() {
+    async fn a_reorderer_answers_inspections_and_a_backup_while_its_batch_waits_for_a_permit() {
         let (fixture, executor) = branch_on_one_permit(FixtureProcessor::Reorderer {
             max_time: "1h",
             flush: FixtureFlush::Hourly,
@@ -1495,17 +1673,12 @@ mod beside_a_waiting_batch {
             copy.held.rows, 2,
             "the copy holds the first batch whole, nothing of the second"
         );
-        for purpose in [
-            ProcessorCheckpointPurpose::BackupCut,
-            ProcessorCheckpointPurpose::OwnershipHandoff,
-        ] {
-            let answer = checkpoint(&fixture, purpose).await;
-            timeout(PROMPTLY, answer)
-                .await
-                .expect("a reorderer's checkpoint does not wait for the batch's permit")
-                .expect("the branch answers its checkpoint")
-                .expect("a reorderer's checkpoint publishes nothing and succeeds");
-        }
+        let answer = checkpoint(&fixture, ProcessorCheckpointPurpose::BackupCut).await;
+        timeout(PROMPTLY, answer)
+            .await
+            .expect("a backup's checkpoint does not wait for the batch's permit")
+            .expect("the branch answers its checkpoint")
+            .expect("a backup's checkpoint publishes nothing of a reorderer and succeeds");
 
         timeout(
             PROMPTLY,
@@ -1541,6 +1714,68 @@ mod beside_a_waiting_batch {
             .expect("the stop ends the branch once its batch finished")
             .expect("the branch ends without a panic");
         fixture.end().await;
+    }
+
+    /// The checkpoint of a planned move publishes that a reorderer hands over no row. It is
+    /// answered once the waiting batch has finished, and the branch keeps the rows it holds, which
+    /// it cuts only when the move is committed.
+    #[nervix_primitives::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reorderer_hands_over_no_row_once_its_batch_finished() {
+        let (fixture, executor) = branch_on_one_permit(FixtureProcessor::Reorderer {
+            max_time: "1h",
+            flush: FixtureFlush::Hourly,
+        })
+        .await;
+        let filled = hand_a_batch_that_waits(
+            &fixture,
+            &executor,
+            fixture.batch(0, 2, |row| 10 - row, AckSet::empty),
+        )
+        .await;
+        let mut answer = checkpoint(&fixture, ProcessorCheckpointPurpose::OwnershipHandoff).await;
+        timeout(MEANWHILE, &mut answer)
+            .await
+            .expect_err("a move's checkpoint waits for the batch in hand");
+        filled.release().await;
+        timeout(PROMPTLY, answer)
+            .await
+            .expect("the checkpoint is answered once the batch finished")
+            .expect("the branch answers its checkpoint")
+            .expect("a reorderer hands over without an effect that can fail");
+
+        let copy = timeout(PROMPTLY, read_branch_state(&fixture.task, every_row()))
+            .await
+            .expect("an idle branch answers an inspection")
+            .expect("a reorderer branch answers an inspection");
+        assert_eq!(copy.held.rows, 2, "the branch still holds the batch");
+        let placement = fixture
+            .runtime
+            .state_placement(
+                &fixture.domain,
+                RuntimeStateKind::Reorderer,
+                ModelKind::Reorderer,
+                fixture.processor.clone(),
+                None,
+            )
+            .expect("the fixture publishes its reorderer's state identity");
+        let published = fixture
+            .runtime
+            .inner
+            .state_replication_routing
+            .reorderer(&placement)
+            .expect("a running branch routes its held rows")
+            .generations
+            .load();
+        assert_ne!(published.revision, 0, "the checkpoint publishes");
+        assert!(published.value.is_none(), "the move carries no row");
+        fixture
+            .stop(
+                ProcessorBranchStopMode::Evict,
+                TaskStopWait::Finish {
+                    report_after: PROMPTLY,
+                },
+            )
+            .await;
     }
 
     /// A deduplicator's checkpoint publishes its keyspace, which holds part of a batch while one
@@ -1777,8 +2012,8 @@ mod waiting_for_required_state {
         }
     }
 
-    /// A branch reads the state its parked messages wait for again as state changes, one message at
-    /// a time, and a read can wait for the node that holds the state. The message still waits while
+    /// A branch reads the state its parked messages wait for again as what it waits on changes, one
+    /// message at a time, and a read can wait for the node that holds the state. The message still waits while
     /// it is read for, so a drop that arrives then releases it as done and counts it, exactly as it
     /// does the message behind it.
     #[nervix_primitives::test]
@@ -1794,17 +2029,14 @@ mod waiting_for_required_state {
         .await
         .expect("both messages park on the absent setting");
         branch.slow_reads(NEVER);
-        branch
-            .runtime
-            .inner
-            .materialized_state_changed
-            .notify_waiters();
+        // A revision the domain installs can move the state the messages wait for.
+        branch.runtime.announce_installed_revision(&branch.domain);
         timeout(
             PROMPTLY,
             faults.wait_for_materialized_reads(&branch.node(), 1),
         )
         .await
-        .expect("a change of state makes the branch read for its first message again");
+        .expect("an installed revision makes the branch read for its first message again");
 
         let (response, answer) = oneshot::channel();
         timeout(

@@ -29,8 +29,8 @@ use super::{
     RuntimeStateKind, Timestamp,
     materialized_snapshot::ResidentEncodingPlan,
     state_table_filter::{
-        CompiledStateTableFilter, STATE_TABLE_FILTER_CHUNK_ROWS, StateTableFilterError,
-        project_runtime_rows_column, typed_array_from_arrow,
+        ChunkColumns, CompiledStateTableFilter, STATE_TABLE_FILTER_CHUNK_ROWS,
+        StateTableFilterError, project_runtime_rows_column, typed_array_from_arrow,
     },
 };
 use crate::runtime_schema::batch_payload_bytes;
@@ -969,8 +969,11 @@ async fn evaluate_materialized_chunk(
         .evaluate_chunk(
             executor,
             where_filter.partition,
-            branch_columns,
-            state_columns,
+            ChunkColumns {
+                branch: branch_columns,
+                state: state_columns,
+                ordering_key: Vec::new(),
+            },
             chunk.len(),
             where_filter.now,
         )

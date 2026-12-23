@@ -43,10 +43,12 @@
 mod arrow;
 mod batch;
 mod batch_builder;
+mod boundary;
 mod cancel;
 mod clock_event;
 mod command_reports;
 mod consumer;
+mod decimal;
 mod delivery;
 mod domain_clock;
 mod endpoint;
@@ -73,9 +75,11 @@ mod suggestions;
 pub use arrow::ExportedArray;
 pub use batch::Batch;
 pub use batch_builder::BatchBuilder;
+pub use boundary::{SessionBoundary, enter, enter_infallible};
 pub use cancel::Cancel;
 pub use clock_event::{ClockEndReason, ClockEvent, ClockEventKind, ClockState};
 pub use consumer::Consumer;
+pub use decimal::HostDecimal;
 pub use delivery::{Delivery, Settlement};
 pub use domain_clock::DomainClock;
 pub use endpoint::{

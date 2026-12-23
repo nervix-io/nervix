@@ -241,10 +241,10 @@ protocols.
 Every connector component reaches its node only through its host handle: `IngestorHost` on the
 ingestor side, `EmitterHost` on the emitter side, `PooledClientHost` for the pooled client the host
 opens before any emitter of its client exists, and `PartitionInspectorHost` for a partition
-inspector. A plan carries configuration and nothing else. No resolver, executor, TLS policy, pooled
-client, recorder, offset store or compiled protocol travels in a plan or a connector
-configuration, or as an argument of a function the host calls, and no connector crate defines an
-interface for the host to implement.
+inspector. A WebSocket signaling session takes a `WebsocketSignalingHost`. A plan carries
+configuration and nothing else. No resolver, executor, TLS policy, pooled client, recorder, offset
+store or compiled protocol travels in a plan or a connector configuration, or as an argument of a
+function the host calls, and no connector crate defines an interface for the host to implement.
 
 The host builds an ingestor's handle for the exact unit before anything of its connector runs. It
 hands that one handle to `open`, to every `resume`, and to every read: a broker ingestor's
@@ -267,6 +267,12 @@ resolves broker names itself, as [Residual Resolution](./name-resolution.md#resi
 lists, and neither publishes a status, an event or a measurement: the leader always reports a failed
 observation, as `ingestor '<name>' partition observation failure in domain '<domain>': <cause>`.
 
+A WebSocket signaling session borrows its host handle for the handshake. Once `ACCEPT DATA` opens
+delivery, it hands off each accepted frame and waits for delivery before reading the next one. A
+server endpoint delivers it through the route it selected at upgrade and sends any graph
+acknowledgement on the same socket. An outbound connection puts accepted frames in its bounded
+handoff for the ingestor to read once the handshake completes.
+
 Every public method of a handle hands over one service:
 
 | Service | Handle methods | Side | What it is |
@@ -285,6 +291,7 @@ Every public method of a handle hands over one service:
 | `session_retirement` | `session_retirement` | Ingestor | The retirement an instance owes the broker session it resumes, which the cluster committed with the alteration that left the session holding a subscription the replacement does not declare. An MQTT topic ingestor takes it once when it opens, retires the session unless the handle says the host already did, records the retirement through `SessionRetirement` and only then subscribes, as [MQTT session retirement](#mqtt-session-retirement) describes. |
 | `listener` | `listener_bind_addr` | Ingestor | The address a listener of this node binds for the one its client configures. Only the test harness gives a node another address than the configured one; `SYSLOG LISTENER` takes it when it opens and binds it on every resume. |
 | `signaling` | `signaling_protocol::<P>` | Ingestor | The signaling protocol the host compiled for an ingestor that names one, as the shared value its connector reads. |
+| `signaling` | `deliver_data` | WebSocket signaling session | Delivery of one accepted text or binary frame, including any reply the host owes on that socket. |
 
 `PooledClientHost` hands over `dns`, `executor` and `tls_policy`, and `PartitionInspectorHost`
 `executor` and `tls_policy`, through methods of the same names and with the same meaning.
@@ -396,6 +403,13 @@ connection through row isolation and then returns it. The connector supplies the
 work for a positive minimum, and the host runs it once for the shared pool. See
 [Database Client Connection Pools](database-client-pools.md) for startup, waiting and maintenance.
 
+Both drivers read the client's TLS files themselves, for each connection they open, and put their
+PEM parser's error, which repeats what a damaged file holds, into their own. Each pool therefore
+keeps the executor of its `PooledClientHost`. A checkout whose failure can repeat a file drops the
+driver's error, looks at the files on that executor and fails with [what is wrong with
+them](./errors-and-diagnostics.md#tls-files). A checkout that succeeds or fails otherwise reads no
+file.
+
 The host registers an emitter's interest before waiting for the pool to open. A cancelled startup
 or a failed open releases that emitter's interest. An open failure keeps the connector's typed
 cause beneath `failed to open client '<name>'`, and a waiting or later emitter can attempt the open
@@ -428,6 +442,11 @@ lease publishes. The fake connectors keep the handle they were opened with, and 
 publishes its failed resumes and reads through the handle it is driven with when a test scripts it
 to report its own connection. A test builds a `PooledClientHost` or a `PartitionInspectorHost`
 itself from the services it gives the handle, because neither handle hides a host type behind it.
+
+`DamagedKeyFile` is a made-up private key in a file a copy mistake damaged, in each way that makes
+the PEM parser's own error repeat what it read. A connector's test names such a file where a client
+names a TLS file, and holds the refusal to naming the damage and to showing nothing of the key: in
+any rendering, in any cause or attachment, as text or as the numbers of its bytes.
 
 Finite publish scripts fail on an unexpected extra call. Repeating answers are explicit.
 Scripts distinguish accepted, rejected and unanswered members, infrastructure failures and
@@ -944,8 +963,11 @@ only when `addr` uses `amqps`; authored and rendered configuration cross this sh
 before file inspection and commit. Its typed refusal names the key and required scheme without the
 address or path. The certificate/key pairing rule also applies. An ingestor instance reads those
 files for every TLS connection before it dials, and an emitter once, when it opens, for every
-connection it opens later. Either refuses a file that holds no PEM certificate or private key there
-rather than in the handshake. The connector then hands the established transport to Lapin through
+connection it opens later. Either refuses a damaged identity file, or one that holds no PEM
+certificate or private key, there rather than in the handshake. A CA file the handshake's TLS stack
+refuses is parsed after that refusal, to name [its damage](./errors-and-diagnostics.md#tls-files):
+the stack reads some files the parser does not. The connector then hands the established transport
+to Lapin through
 `Connection::connector`. Lapin's own reconnection stays off, so it asks that hook for a transport
 exactly once and runs the AMQP handshake over it, within what remains of the same budget. The
 ingestor then opens its channel, sets its prefetch window and starts its consumer, and the emitter
@@ -1175,21 +1197,21 @@ that CA alone with it, and no proxy. The client declares no proxy key, so it nev
 `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` or their lowercase forms, with or without a
 custom CA. Smithy parses a CA chain only when it builds a connector, and panics on a section that is
 not base64 or on a certificate rustls does not take as a trust anchor, so the connector parses
-`tls_ca_file` first, with the same parser and root store. A section it cannot parse is
-`TlsClientConfigError::ParseCaCertificate`, a certificate rustls refuses is `AddCaCertificate`, and
-a file without a certificate, which would trust no service, is `EmptyCaFile`, each beneath
-`InvalidSqsClientKey` naming `tls_ca_file`. The report retains the original parser or trust-store
-error by type without exposing certificate file contents. The same parse runs offline when
-`CREATE SQS CLIENT` admits the client. The SDK signs each request with SigV4 for the configured
-endpoint before the connector resolves its host, so the signature, the `Host` header and the
-certificate check all name that host, whichever address accepted the connection. The SDK's default 3.1-second connect timeout,
-and the operation and attempt timeouts `timeout_ms` sets for every request of both directions,
-include the lookup; a receive's start after the long poll of at most one second it asks the service
-to hold it for. The client names static credentials, with `session_token` where they are temporary ones, and its
-region, so `aws-config` never consults the default credential or region chains that could reach
-IMDS, ECS, STS or SSO over HTTP. It still builds its SSO token chain, which SQS never asks for a
-token, because it signs with SigV4; the loader receives the same HTTP client, so that chain would
-use the node resolver too.
+`tls_ca_file` first, with the same parser and root store. A damaged file, or one without a
+certificate, which would trust no service, is the contract's
+[`DamagedTlsFile`](./errors-and-diagnostics.md#tls-files) beneath
+`TlsClientConfigError::ParseCaCertificate`, and a certificate rustls refuses is `AddCaCertificate`
+above rustls's error, each beneath `InvalidSqsClientKey` naming `tls_ca_file`. The same parse runs
+offline when `CREATE SQS CLIENT` admits the client. The SDK signs each request with SigV4 for the
+configured endpoint before the connector resolves its host, so the signature, the `Host` header and
+the certificate check all name that host, whichever address accepted the connection. The SDK's
+default 3.1-second connect timeout, and the operation and attempt timeouts `timeout_ms` sets for
+every request of both directions, include the lookup; a receive's start after the long poll of at
+most one second it asks the service to hold it for. The client names static credentials, with
+`session_token` where they are temporary ones, and its region, so `aws-config` never consults the
+default credential or region chains that could reach IMDS, ECS, STS or SSO over HTTP. It still
+builds its SSO token chain, which SQS never asks for a token, because it signs with SigV4; the
+loader receives the same HTTP client, so that chain would use the node resolver too.
 
 Both hooks give a lookup at most 30 seconds, like the Reqwest hooks; the client's own deadline
 cancels it sooner, and a lookup cut short that way fails as that deadline's timeout rather than as a
@@ -1538,6 +1560,17 @@ leaves the key out, until [its follow-up](https://app.clickup.com/t/1k5v1m77bp3)
 `handshake_timeout_ms`. A connection that runs out of its deadline is reported naming the key and
 its bound.
 
+An entity reads exactly the deadline keys its waits name. A client declares each key's readers, so
+an entity none of whose waits ends at a key is left out of them, and the registry refuses, at
+`CREATE` and `ALTER`, to bind it to a client that sets the key. An operator's limit is then either
+used or refused, never ignored. Readers are entities rather than directions, because the entities of
+one direction can differ: a NATS client's `timeout_ms` bounds the write of a `NATS SUBJECT` emitter
+and the release of a `NATS STREAM` ingestor's pull, while a `NATS SUBJECT` ingestor and a
+`NATS STREAM` emitter refuse it. Four pairs still accept a limit they ignore, until
+[their follow-up](https://app.clickup.com/t/1k5v1m796e1) closes them: `timeout_ms` on a
+`RABBITMQ QUEUE` ingestor, `timeout_ms` and `connect_timeout_ms` on a `ZEROMQ PULL` ingestor, and
+`idle_timeout_ms` on a `REDIS PUBSUB` emitter.
+
 A connector that dials for itself spends one `OperationBudget` from `nervix-dns` on an operation. The
 caller declares how much of it the name lookup may take: whatever is left for an operation that is
 only a connection, or at most a fixed share for one that sends a request after connecting, as the
@@ -1578,6 +1611,8 @@ A change that adds or alters a connector's buffers or network waits checks that:
 - every node setting its declaration names is a setting the node declares, by its definition's
   name;
 - every deadline key it reads keeps the meaning above and is read through `ConfiguredDeadline`;
+- every deadline key its client declares has as its readers exactly the entities whose waits name
+  the key;
 - no driver call parks an asynchronous worker;
 - every deadline key its declaration names has its stalled-peer scenario in the inventory.
 
@@ -2233,8 +2268,8 @@ Values are text, a `STRING`, on every side but one whose transport types its hea
 the model lists each exact type a value may have and the transport type it travels as. `SQS QUEUE`
 emitters declare `STRING` as `String`, `U8` to `I64` as `Number` and `BYTES` as `Binary`, the data
 types of an SQS message attribute. The registry and the VM accept a `write_header` value only of a
-declared type, so a float, a `BOOL`, a `DATETIME` or a `DURATION` is refused on `SQS QUEUE` and
-anything but a `STRING` on every other emitter.
+declared type, so a float, a `BOOL`, a `DATETIME`, a `DURATION` or a `DECIMAL` is refused on
+`SQS QUEUE` and anything but a `STRING` on every other emitter.
 On the ingest side the model is what `read_header` and `read_headers` find: `read_headers` returns
 a name's values in the order the model keeps them, at most one of them under `last_wins` and
 `sorted_by_name`, and a `lowercase` entity's names are read in lowercase. On the emit side it is what
@@ -2290,8 +2325,9 @@ Typed field adapters bind declarations to draft storage; they do not define anot
 Each ingestor and emitter entity declares its accepted modes, quiesce forms, client kinds, payload
 form, codec and header support, and batching legality in the vocabulary. Direct-value entities
 also declare their mapped-value types there, including [row-store encodings](#row-store-encodings).
-OTEL protocol fields require their declared exact types and refuse `DURATION`. The OTEL connector
-verifies its prepared input schema against that same type table as an internal plan guarantee.
+OTEL protocol fields require their declared exact types and refuse `DURATION` and `DECIMAL`. The
+OTEL connector verifies its prepared input schema against that same type table as an internal plan
+guarantee.
 The registry refuses an impossible mapped type before the connector starts.
 
 The registry checks these declarations against the candidate graph before accepting `CREATE` or
@@ -2325,10 +2361,10 @@ representation and the values that fit, or declares a refusal.
 The generated per-entity tables show the declaration.
 
 The registry refuses a mapping whose type the store cannot hold at `CREATE` or `ALTER`, such as
-`DURATION` in a row store or `U64` in Iceberg. The host checks the actual values in its row
-projection before a write. A value that falls outside its representation, such as a NaN in a JSON
-array or a `DATETIME` finer than a BSON Date, rejects that row with a `validation` error naming the
-field. Other rows keep their own outcomes. Operators can request an explicit conversion in
+`DURATION` or `DECIMAL` in a row store or `U64` in Iceberg. The host checks the actual values in its
+row projection before a write. A value that falls outside its representation, such as a NaN in a
+JSON array or a `DATETIME` finer than a BSON Date, rejects that row with a `validation` error naming
+the field. Other rows keep their own outcomes. Operators can request an explicit conversion in
 `VALUES`. The store then holds the converted value exactly.
 
 ## Ingestor boundary
@@ -2554,7 +2590,7 @@ row outcomes and an exact generation identity. Admission refusal or cancellation
 returns the share negatively; admitted records remain pending through keepalives and required
 waits until their terminal outcome, or until the receiving node leaves the cluster or the run of it
 that admitted them ends. A delivery that finds no relay memory for
-it, on the receiving node for its grant or its acknowledgement watches, or on the sending node for
+it, on the receiving node for its grant, or on the sending node for
 its acknowledgement records, is held back rather than refused, within one five-minute bound;
 [Ingestor loops while a delivery is held](#ingestor-loops-while-a-delivery-is-held) describes what that
 means for the ingestor. Relay construction retains the domain's
@@ -2577,7 +2613,10 @@ Retirement is final, so late polling or teardown cannot mark a replacement ready
 Readiness, transient status, ACK roots and quiesce controls are registered under `DomainNodeUnitRef`.
 Every host retains one scalar readiness handle and one intake buffer. Whole-entity operations
 select every current unit; ownership handoffs select only the units they transfer. Retiring a
-handle or buffer cannot modify a successor's lifetime.
+handle or buffer cannot modify a successor's lifetime. A quiesce control belongs to the connector and
+entity it was made for, since the metadata a retained payload keeps is that entity's. An ingestor
+created as another entity under a dropped one's name therefore gets a control of its own, and what
+the former control still retained is dropped and counted.
 
 The host runs three ingestor loop families, with an external transport listener using the broker
 loop:
@@ -2599,8 +2638,10 @@ entries.
 The broker, paced and request-scoped loops each drain what their instance's quiesce buffer
 retained once the ingestor resumes, oldest first. A retained payload stays in its buffer, counted
 with its bytes, until its messages enter their ingest group, and the buffer hands out nothing
-behind it until then. The host waits for a data-path permit to unfold retained work. A shutdown or a new quiesce interrupts unfolding and returns the payload to the
-front. A payload its codec refuses leaves the buffer as a decode rejection.
+behind it until then. The host waits for a data-path permit to unfold retained work. A shutdown or a
+new quiesce interrupts unfolding and returns the payload to the front. Once it leaves the buffer,
+the payload counts as work its execution unit admitted, as a live one does. A payload its codec
+refuses leaves the buffer as a decode rejection.
 
 HTTP and WebSocket endpoint declarations list their pause-buffer response timings per delivery
 mode. `RESPOND IMMEDIATE` completes admission while retaining the body. `RESPOND AFTER RESUME`
@@ -2610,13 +2651,14 @@ occupies a slot of its existing response window while it waits. A client departu
 the buffer delivers its oldest request first and keeps later live intake behind it.
 
 At the start of a graceful stop, the host closes intake on the stopping node before the control
-plane moves scheduled ingestors or emitters. The shutdown quiesce suspends broker polling and listener
-admission regardless of the ingestor's declared `ON QUIESCE` mode; already admitted payloads and
-ACK roots continue through the graph. The connector does not choose the move or finish its own
-acknowledgements early. A batch's work stays outstanding until its ingestor has confirmed the
-batch's positions on the transport, so both the move and the in-place drain wait for that
-confirmation; see [Confirmed acknowledgements](#confirmed-acknowledgements). An ingestor started on
-the destination node after handoff uses that node's open intake.
+plane moves scheduled ingestors or emitters. The shutdown quiesce suspends broker polling and
+listener admission regardless of the ingestor's declared `ON QUIESCE` mode; what a [read already
+underway](#interrupted-reads) returns, already admitted payloads and ACK roots continue through the
+graph. The connector does not choose the move or finish its own acknowledgements early. A batch's
+work stays outstanding until its ingestor has confirmed the batch's positions on the transport, so
+both the move and the in-place drain wait for that confirmation; see [Confirmed
+acknowledgements](#confirmed-acknowledgements). An ingestor started on the destination node after
+handoff uses that node's open intake.
 
 Every other payload an ingestor hands over waits for a permit too, whatever its delivery mode: a
 live batch read in `MODE NO ACK`, a paced poll, and an acknowledged batch, which is never rejected
@@ -2626,8 +2668,11 @@ so the ingestor takes nothing further from its transport, and the host keeps dri
 transport's `IngestorReadHold` session control, without a deadline, for as long as the payload
 waits; see [Read budgets and holds](#read-budgets-and-rate-limit-holds). The waiting payload counts
 as work its execution unit admitted, so a drain, an ownership handoff and a graceful stop wait for
-it. An acknowledged batch's `ACK TIMEOUT` starts only once it is dispatched. What each transport
-does meanwhile:
+it. Once dispatched, an acknowledged batch stays outstanding through its ACK roots, while the rows
+of input nothing acknowledges stay counted until a flush of their ingest group handed them to their
+routes; see [Node quiesce accounting](./data-plane-concurrency.md#node-quiesce-accounting). An
+acknowledged batch's `ACK TIMEOUT` starts only once it is dispatched. What each transport does
+meanwhile:
 
 | Ingestor | The transport while a payload waits |
 | --- | --- |
@@ -2651,6 +2696,19 @@ to the control as input that arrived under that decision: `BUFFER` retains it, `
 counts it, and a suspension lets it dispatch, so it waits on. An ingestor whose input bypasses the
 control waits on whatever the decision. A wait ends in a refusal only once the node's executor
 admits no more work, which the host treats as the ingestor's stop.
+
+A payload the pause buffer kept races them only until its first messages are decoded, and the
+buffer has it back when it loses. Then it leaves the buffer and nothing else holds it, so neither the
+stop nor a new decision ends it: the stop waits until the host has delivered all of it, in however
+many pieces the codec decodes it.
+
+An enforced stop of the domain ends more than that wait, because the operator no longer lets the
+work finish. Right after the stop signal the host ends whatever its loop has under way for a
+payload: an intake, wherever it is on its way to the routes, the delivery of a payload the pause
+buffer retained, or a flush. Each ends as stopped, so the positions stay unconfirmed in the same
+way. The cut never reaches a call into the connector: a cancelled read still returns what it took, a
+confirmation or a rejection under way runs to its outcome, and `close` ends the instance as at any
+other stop.
 
 For broker ingestors, `None` admits without an ACK root; `Sequential` requests one message and
 waits for its ACK tree; `Parallel` requests up to the declared in-flight limit within its batch
@@ -2728,7 +2786,8 @@ misconfiguration follows the same growing waits. A successful connection alone d
 cadence: the next accepted batch, or a paced ingestor's next successful poll, resets it and clears
 the transient failure. This prevents a peer that accepts and immediately closes from keeping every reconnect at
 the shortest wait. Stop and quiesce changes interrupt the wait, including the change that cancelled
-the read the wait follows; see [Interrupted reads](#interrupted-reads).
+the read the wait follows; see [Interrupted reads](#interrupted-reads). The host flushes the open
+ingest group before it waits, so rows already taken in never wait for their transport to recover.
 
 Each wait publishes its failure and its length as it starts, so `reconnect wait:` in
 `DESCRIBE INGESTOR` is the wait that runs. A failure met while a batch settles is published at once
@@ -2740,7 +2799,8 @@ starts with the hold, so the hold's own end neither advances nor resets the loop
 
 A paced ingestor's polls keep their `EVERY` beats: a failed poll is followed by the next beat, or by
 the instant of a [back-off hint](#back-off-hints). A misconfigured poll follows the same growing
-wait from `BACKOFF` to `MAX`, and the beats missed meanwhile coalesce.
+wait from `BACKOFF` to `MAX`, and the beats missed meanwhile coalesce. So do the beats that fall due
+while a pause suspends the ingestor: it polls for the newest of them once the pause ends.
 `IngestorResume::Waiting` is no failure, and no timer ends it. The connector waits for something
 only its host can tell it, such as the partitions the cluster commits for a unit, so it answers
 with the `HostAnnouncement` it registered with its host before it read what it waits for. The host
@@ -2759,12 +2819,12 @@ ZeroMQ entities state how often the driver retries a refused connection.
 
 ### Ingestor loops while a delivery is held
 
-A remote delivery waits, instead of failing, while relay memory has no room for it. The receiving
-node holds an unadmitted delivery back while its relay memory has no room for the delivery's
-acknowledgement watches; the sending node holds a delivery back while the receiver refuses its
-grant for capacity; and the sending node waits for room in its own relay memory to store the
-delivery's acknowledgement records. The host's dispatch waits through each of these within the
-delivery's five-minute bound, as [Held Deliveries](./interconnect.md#held-deliveries) describes.
+A remote delivery waits, instead of failing, while relay memory has no room for it. The sending node
+holds a delivery back while the receiver refuses its grant for capacity, and it waits for room in
+its own relay memory to store the delivery's acknowledgement records. A delivery the receiver has
+granted holds all the relay memory it needs there. The host's dispatch waits through each of these
+within the delivery's five-minute bound, as [Held Deliveries](./interconnect.md#held-deliveries)
+describes.
 
 A held delivery is relay backpressure like any other. An ingestor in `MODE NO ACK` stops reading while
 its delivery is held, and its output is delivered once the room returns rather than lost; only a
@@ -2853,10 +2913,15 @@ once, before decoding, and admits each in order, dispatching what it admitted be
 payload that does not fit yet. Admission happens inside `intake_unacknowledged` and
 `intake_acknowledged`, so an acknowledged batch's `ACK TIMEOUT` starts only once its last payload
 was admitted. A payload no allowance can ever admit, or whose measure fails, is consumed as a
-`rate_limit` rejection, like a decode rejection. A stop that meets an intake hold ends the intake
-with `IngestorIntakeError::Stopped`: nothing the host had not yet taken in was dispatched, and the
-loop leaves the batch's positions unconfirmed, records them as an unconfirmed stop and ends, so the
-transport presents them again by its own redelivery contract.
+`rate_limit` rejection, like a decode rejection. A quiesce that meets an intake hold flushes the
+open ingest group at once and leaves the payload held. No drain waits for the allowance: the read
+that returned the payload does not count as [underway](#interrupted-reads) while the hold lasts. A
+stop that meets an intake hold ends the intake with `IngestorIntakeError::Stopped`: nothing the host
+had not yet taken in was dispatched, and the loop leaves the batch's positions unconfirmed, records
+them as an unconfirmed stop and ends, so the transport presents them again by its own redelivery
+contract. RabbitMQ counts a payload of `MODE NO ACK` as delivered and presents it to nobody again,
+so a stop loses it. [Deliver a record that a rate limit holds back when a STOP, a move or an
+alteration begins](https://app.clickup.com/t/1k5v1m796xp) records that loss.
 
 ### Interrupted reads
 
@@ -2871,7 +2936,7 @@ Three events reach the loop while a read waits:
 | Event | What the host does |
 | --- | --- |
 | The ingest group falls due for a flush | It flushes the group and keeps waiting for the same read, because a flush needs nothing from the ingestor. |
-| The ingestor's quiesce state changes | It cancels the read, waits for it to return, and takes in what the read returned. Its next turn then follows the new state: it suspends the ingestor, passes what the ingestor reads to the quiesce control, or reads on. |
+| The ingestor's quiesce state changes | It cancels the read, waits for it to return, and takes in what the read returned. Its next turn then follows the new state: it suspends the ingestor, passes what the ingestor reads to the quiesce control, or reads on. A quiesce also makes the open ingest group due for a flush at once, because what quiesced the ingestor waits for the group's rows. |
 | The ingestor stops | It cancels the read, waits for it to return, and takes in what the read returned. It then ends the loop and closes the ingestor. |
 
 `next_batch` receives a `IngestorReadCancellation` for each read. Once the host cancels it, the read
@@ -2884,8 +2949,12 @@ takes in the messages it returned.
 
 A taken-in batch follows the same intake as any other: under a quiesce that passes intake through
 the quiesce control, the control decides on each of its messages, and under a shutdown or an
-ownership handoff a payload already received still dispatches. Each ingestor meets the cancellation
-in one of these ways:
+ownership handoff a payload already received still dispatches. Whatever suspends the ingestor waits
+for the interrupted read and for the intake of what it returned before it takes the [ingestor for
+stopped](./data-plane-concurrency.md#when-an-ingestor-has-stopped-admitting). A read that answers
+its cancellation late therefore holds up every stop, move and suspending pause of its ingestor by as
+much. The host drops the poll of a paced ingestor instead of waiting for it. Each ingestor meets the
+cancellation in one of these ways:
 
 | Entities | A cancelled read |
 | --- | --- |
@@ -4279,7 +4348,9 @@ owner merges explicit CA and identity paths into native URL TLS options without 
 options, and refuses explicit files with `tls=false`. Runtime preparation streams the identity parts
 into a private combined PEM as an ordinary blocking call through the node's bounded executor,
 preserving typed I/O causes. Native client construction is another such call: the driver
-synchronously reads TLS files and parses PEM there, before its asynchronous validation ping. Each
+synchronously reads TLS files and parses PEM there, before its asynchronous validation ping. Its
+refusal of the combined file can repeat what that file holds, so the report names the [client's own
+file](./errors-and-diagnostics.md#tls-files) and its damage in its place. Each
 job is charged before it runs, the construction for its prepared envelope. Driver-owned TLS, client
 and pool allocations retain their driver contract. The shared client owns the file through its last
 clone. The final drop releases it for an ordinary blocking deletion through the executor. The
@@ -4792,12 +4863,12 @@ scheduled, so a capped hint reads shorter there.
   order. Each plan carries configuration only. An ingestor's is its client's resolved entries with
   its subject and queue group, or with its stream and durable consumer. An emitter's is its client's
   resolved entries with its subject, or with its stream, its subject and the ACK window and
-  `ACK TIMEOUT` of its mode, and the pacing of its `RETRY POLICY`. Each declares the one service it
-  reaches, its node's bounded executor, which reads a mounted credentials file: an ingestor takes it
-  when it opens and reads its credentials in every `resume` that connects, and an emitter reads them
-  once, in `open`. None takes the node's resolver. The driver resolves each server name itself, as
-  [Residual Resolution](./name-resolution.md#residual-resolution) records, and both ingestors' host
-  policy declares the resolver unused.
+  `ACK TIMEOUT` of its mode, and the pacing of its `RETRY POLICY`. Each reaches its node's bounded
+  executor, which reads a mounted credentials file and looks at TLS files the driver refused: an
+  ingestor takes it when it opens and reads its credentials in every `resume` that connects, and an
+  emitter reads them once, in `open`. None takes the node's resolver. The driver resolves each
+  server name itself, as [Residual Resolution](./name-resolution.md#residual-resolution) records,
+  and both ingestors' host policy declares the resolver unused.
 
   The two ingestors connect their clients one way, and the two emitters another. An ingestor's
   client reports the loss of its connection instead of reconnecting in the background: the driver
@@ -4813,7 +4884,11 @@ scheduled, so a capped hint reads shorter there.
   I/O on the asynchronous task that connects, where [Blocking work and the node's
   executor](#blocking-work-and-the-nodes-executor) gives such work to the node's bounded executor.
   That configuration is the driver's own rather than the node's outward TLS policy, a known gap that
-  [Outward TLS Policy](./cryptography.md#outward-tls-policy) lists.
+  [Outward TLS Policy](./cryptography.md#outward-tls-policy) lists. An error the driver gives for
+  those files, or for a trust store it cannot read whole, can repeat what they hold. The connector
+  drops it and reports [what is wrong with them](./errors-and-diagnostics.md#tls-files), which it
+  finds on the node's bounded executor, and the node's log leaves out the driver's own line about
+  the attempt.
 
   Both ingestors implement `BrokerIngestorConnector`, and neither connects in `open`. The
   `NATS SUBJECT` ingestor reads nothing there either, so a client it cannot read fails its resumes,
@@ -5043,10 +5118,14 @@ scheduled, so a capped hint reads shorter there.
   twice. A failed commit keeps its staged rows, their acknowledgements, its catalog client and the
   data files it finished writing, so the host's retry on the emitter's backoff writes only the
   groups it had not. A commit that publishes reports the rows and staged bytes it published and
-  their latest domain time, with what an earlier attempt published before it failed, and removes
-  each staging file once no staged batch holds it. That removal goes through Tokio's file system,
-  on the runtime's blocking pool outside the executor, and the staging directory, with any staging
-  file still in it, is removed by whichever thread drops the emitter.
+  their latest domain time, with what an earlier attempt published before it failed or before the
+  host ended it, and removes each staging file once no staged batch holds it. Before it waits for
+  the first removal, it acknowledges the rows it published, forgets them as staged and keeps their
+  report, because the host can end the commit at that wait, as a drop or a stop deadline does. A
+  drop that ends it there finds none of those rows staged, so it neither releases nor counts them as
+  undelivered, and after a stop deadline the next commit reports them. That removal goes through
+  Tokio's file system, on the runtime's blocking pool outside the executor, and the staging
+  directory, with any staging file still in it, is removed by whichever thread drops the emitter.
 
   The entity declares `MODE ACK` with its `RETRY POLICY` as its only mode, a single instance,
   because one writer stages the rows and commits each snapshot of the table, an optional `BATCH`
@@ -5169,9 +5248,10 @@ scheduled, so a capped hint reads shorter there.
   their round-robin admission into the execution's one acknowledgement window, and every batch's
   outcome. The execution's admission worker validates a batch as one canonical Arrow IPC stream of
   the input schema, checking bounded IPC message and buffer declarations before Arrow decoding.
-  It then tracks a new ACK root with the ingestor's drain accounting, reads the quiesce
-  state, and only then dispatches the batch through the ingestor's filter and routes, so a quiesce
-  either counts the batch or refuses it with nothing dispatched. The batch's outcome is its ACK
+  It then tracks a new ACK root with the ingestor's drain accounting, counts the batch among the
+  ingestor's admitted work until its rows are handed to the routes, reads the quiesce state, and
+  only then dispatches the batch through the ingestor's filter and routes, so a quiesce either
+  counts the batch or refuses it with nothing dispatched. The batch's outcome is its ACK
   root's resolution under the declared ACK timeout, which counts time without acknowledgement
   progress. An alteration that keeps the endpoint contract finds the same producers attached once
   the new execution is installed; a changed contract, a new domain generation, removal,
@@ -5197,9 +5277,9 @@ scheduled, so a capped hint reads shorter there.
   as the [pooled-client service](#the-pooled-client-service) describes. The emitter declares the
   three services its code reaches: the lease on that client, which it takes in `open`, the host's
   measures of each write it prepares and of each write it halves, and the node's executor, which
-  the shared client opens through. It declares neither the resolver nor the outward TLS policy:
-  the MongoDB driver resolves the hosts it connects to itself, as [Residual
-  Resolution](./name-resolution.md#residual-resolution) lists, and builds its own TLS
+  the shared client opens through and looks at refused TLS files on. It declares neither the
+  resolver nor the outward TLS policy: the MongoDB driver resolves the hosts it connects to itself,
+  as [Residual Resolution](./name-resolution.md#residual-resolution) lists, and builds its own TLS
   configuration, one of the driver-owned gaps of the [outward TLS
   policy](./cryptography.md#outward-tls-policy).
 
@@ -5214,7 +5294,9 @@ scheduled, so a capped hint reads shorter there.
   file and the driver's constructor, which reads and parses the TLS files, are ordinary blocking
   calls through the node's executor, each charged before it runs. Entries the check refuses, and
   TLS files the driver's constructor cannot use, fail the open as
-  `EmitterOpenError::InvalidConfiguration`, which the host does not try again. A failure to write
+  `EmitterOpenError::InvalidConfiguration`, which the host does not try again. Beneath it, a refusal
+  of the identity file's content names the client's certificate or key file and [its
+  damage](./errors-and-diagnostics.md#tls-files), never the driver's error. A failure to write
   the identity file, to run on the executor or to have the `ping` answered fails it beneath
   `EmitterOpenError::Initialize`, which the host retries on the emitter's `RETRY POLICY`. A
   ping that reaches an authentication or authorization refusal instead fails beneath
@@ -5428,9 +5510,10 @@ scheduled, so a capped hint reads shorter there.
   store. An entry it cannot use fails the start as `EmitterOpenError::InvalidConfiguration`, with
   the entry's typed refusal beneath it: `ClientConfigError` for a required key it leaves out,
   `ClientConfigSchemaError` for a value its declaration refuses, and `TlsClientConfigError` for a
-  TLS file it cannot read or parse, with the file's own `ClientConfigError` beneath where reading
-  it failed. That refusal's description, which names the key or the file and never what a file
-  holds, is how the start describes its failure to the host. It
+  TLS file it cannot read or parse, with the file's own `ClientConfigError` beneath. That refusal's
+  description, or the contract's [description of the file](./errors-and-diagnostics.md#tls-files),
+  is how the start describes its failure to the host. Either names the key or the file and never
+  what a file holds. It
   makes no lookup and no connection. The emitter keeps that client, whose Hyper pool holds the
   connections, for as long as it lives. It therefore has no transport to acquire, end or repair,
   and keeps the contract's defaults for `resume`, `suspend` and `close`. It verifies its table
@@ -5660,14 +5743,13 @@ scheduled, so a capped hint reads shorter there.
   endpoint listener. A number keeps its value between a frame and the programs that read and
   write it: a protobuf `double` to its bits.
   A domain's execution compiles each planned protocol once, when it is built, and every endpoint and
-  ingestor of the domain shares it. Declaring or dropping a protocol changes nothing a running
-  domain executes, so the execution may lack the protocol an ingestor's client names by now, or hold
-  what an earlier declaration of that name compiled to. An ingestor's start therefore takes the
-  shared protocol only when it was compiled from exactly the plan the start carries, and compiles
-  that plan otherwise.
-  The accepted-data callback is currently the crate's own `SignalingDataEmitter` interface. Its
-  host service belongs in the shared connector contract; the signaling module's header names
-  this host-interface ownership violation.
+  ingestor of the domain shares it. Declaring a protocol by itself changes nothing a running domain
+  executes. A revision that the execution takes in place keeps each protocol it compiled from the
+  same plan, drops the others, and compiles one that only an endpoint declared since names. That
+  revision is committed, so an endpoint whose protocol a node cannot compile is reported there and
+  not published. The execution may still lack the protocol an ingestor's client names by now. An
+  ingestor's start therefore takes the shared protocol only when it was compiled from exactly the
+  plan the start carries, and compiles that plan otherwise.
   A registered property plans generated declarations in every wire format and requires their
   conversion to the connector's plan to preserve the complete handshake.
   Registered conversion properties exercise complete messages with explicit scalar presence:
@@ -5679,13 +5761,28 @@ scheduled, so a capped hint reads shorter there.
 - **Server endpoint intake.** `HTTP ENDPOINT` and `WEBSOCKETS ENDPOINT` ingestors share one
   server-owned intake; each head names the protocol its endpoint serves, and the registry refuses an
   endpoint of another `TYPE` before activation. The endpoint ingestor binds one prepared intake
-  lifetime to all of its configured routes before reporting readiness. Domain definitions and bound lifetimes share one
-  immutable publication. HTTP resolves it once per request; a WebSocket retains its route and
-  signaling protocol for the connection, including data accepted during signaling. Close or drop
-  ends that exact lifetime before withdrawing it, so a retained route cannot attach to a replacement
-  ingestor. A request already holding an intake may finish. Configured routes without a live intake
-  reject with HTTP 503, and after signaling an established WebSocket closes with 1013 on its next
-  refused payload.
+  lifetime to its seat on each of its configured routes before reporting readiness. Domain
+  definitions and seats share one immutable publication. An installed revision publishes the
+  definitions of every domain in one step. A hostname that the revision gives to another domain
+  keeps the definitions and seats of its previous owner until the next owner's ingestors are bound,
+  and then changes whole, as [Hostnames That Pass Between
+  Domains](./execution-plans.md#hostnames-that-pass-between-domains) describes. A lifetime bound for
+  the next owner is on no route of the hostname before that, and one of the previous owner is on none
+  after it. HTTP resolves the publication once per request; a WebSocket retains its route, the seats
+  on it and its signaling protocol for the connection, including data accepted during signaling. The
+  lifetimes of one ingestor take its seat in turn, so a connection goes on with the next one. A
+  lifetime that stops leaves a stand-in in its seat until the ingestor's next one starts. The
+  stand-in admits only into the ingestor's quiesce, which outlives both: a request on the route, a
+  connection's next frame, or whatever still holds the ended intake follows `ON QUIESCE`, during a
+  pause and outside one, and the next lifetime delivers what the quiesce kept. The seat ends with the
+  ingestor, when a statement drops it or replaces it with another entity, when its node no longer
+  runs it, or when its domain stops, so a retained route cannot attach to a replacement ingestor. A
+  request already holding an intake may finish. Configured routes without a live intake reject with
+  HTTP 503, and an established WebSocket closes with 1013 on its next payload that no ingestor takes
+  and no acknowledgement reports, during signaling too. Where other ingestors of the endpoint are
+  left, they alone decide what the client is told. An ingestor whose next lifetime replies to frames
+  otherwise, or whose route changed its signaling protocol, takes another seat, and the connections
+  of the first close the same way, as do those that lose their last ingestor in `MODE ACK`.
   Domain teardown removes only that domain's definitions and ends its bound lifetimes, preserving
   other domains publishing the same host and path. The host continues to own quiesce, buffering,
   decoding, routing, flush cadence, and error reporting.
@@ -5699,9 +5796,10 @@ scheduled, so a capped hint reads shorter there.
   `MODE ACK MAX <n> ACK TIMEOUT <duration>` gives each node's intake an explicit 1–65,535-response
   window. Immediate permit admission holds one response through the payload's existing ACK root;
   codec or local route refusal yields HTTP 400, successful graph completion 200, and downstream
-  NACK, timeout, full capacity or intake ending 503 with the declared `RETRY AFTER`. ACK requires
-  reject-only quiesce. Intake stop observes the quiesce owner's publication; exact ingestor ending
-  cancels the lifetime before publishing absence. A resumable quiesce preserves admitted work.
+  NACK, timeout, full capacity or intake ending 503 with the declared `RETRY AFTER`. ACK requires a
+  quiesce that rejects or that buffers and responds after resume. Intake stop observes the quiesce
+  owner's publication; exact ingestor ending cancels the lifetime before vacating its seat. A
+  resumable quiesce preserves admitted work.
   The host projects only the existing client outcome class and cause into the public object;
   diagnostics retain their ordinary error owner. WebSocket ACK requires an explicit signaling
   protocol whose outbound encoder can represent every fixed outcome. Its optional data-emitter reply
@@ -5934,8 +6032,8 @@ intact. The owner reports the attempt and its duration under `destination:`.
 
 Each entity's vocabulary declaration names its native payload format; codec formats and their
 batch container selection remain with the codec Model. Inspection projects the emitter and codec
-from one registry storage snapshot or schedule publication, so an ALTER cannot combine unrelated
-versions of the policy and container.
+from one registry view of an admitted revision or one schedule publication, so an ALTER cannot
+combine unrelated versions of the policy and container.
 
 Payload preparation uses those same retained children. The host observes codec, HTTP, client IPC
 and prepared row-request content; a native row connector reports its already measured request or
@@ -6003,7 +6101,9 @@ state, leaving external redelivery to each ingestor's contract.
 
 Connector-owned fallible helpers return contextual reports. Syslog TLS material and frame
 decoding create a report at the failed read or framing check; the ingestor adds its connection
-or lifecycle context before the host receives it. WebSocket signaling keeps its jaq,
+or lifecycle context before the host receives it. The Syslog collector's address attempts and
+frame writes keep the socket's error with the address or the step that failed. WebSocket signaling
+keeps its jaq,
 frame encoding, and transport causes beneath the compiled protocol or session failure, and reads its
 connect timeout through the vocabulary's guarded duration parser, keeping its `DurationTextError`
 beneath the invalid-timeout failure. The server
@@ -6013,6 +6113,12 @@ the typed cause and rendering only non-sensitive configuration or transport deta
 
 Client template compilation and rendering keep the template engine's typed error beneath
 `ClientConfigError`; the resource resolver adds `RuntimeResourceError` above that same report.
+A TLS file the node cannot read keeps the filesystem's error the same way, beneath
+`ClientConfigError::ReadTlsFile`, which names the file. A damaged one is
+`ClientConfigError::DamagedTlsFile`, which names the file and the kind of its damage above no cause,
+because the PEM parser's error repeats what it read. [TLS
+Files](./errors-and-diagnostics.md#tls-files) states that rule and what a connector does with a
+driver's error that carries the parser's.
 NATS subject subscription, flush and connection failures likewise keep the actual driver error
 as a context, with the ingestor operation above it. Printable attachments do not replace these
 causes. An unadmitted ingest batch, a closed channel and a refused permit are ownership or
@@ -6031,7 +6137,8 @@ one row of which needs more placeholders than one statement binds fails the writ
 carry the row. The task
 that keeps a MySQL pool at `POOL SIZE MIN` reports a pass that ends below it as
 `PoolMinimumError::NotRestored`, naming the minimum, above the failed checkout's `CheckOut` and the
-driver's error, before its next pass retries; a later writer's failure remains a separate
+driver's error, or the failure of the TLS file the driver refused, before its next pass retries; a
+later writer's failure remains a separate
 diagnostic. MySQL retains its effective `pool_acquire_timeout_ms` checkout budget, defaulted by
 its client schema to 30 seconds, and optional `timeout_ms` operation budget through
 `ConfiguredDeadline`. Every checkout, including the minimum keeper's, takes the shorter applicable

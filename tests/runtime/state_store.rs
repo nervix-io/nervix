@@ -55,6 +55,7 @@ fn ownership_handoff_preparation_retains_exact_coordination_identity_across_reop
             db,
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should open");
         store
@@ -69,6 +70,7 @@ fn ownership_handoff_preparation_retains_exact_coordination_identity_across_reop
         db,
         Executor::default(),
         RestoreStagingMaxBytes::default_value(&()).as_u64(),
+        nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
     )
     .expect("state store should reopen");
     let preparations = store
@@ -150,6 +152,7 @@ fn forced_recovery_preparation_survives_reopen_and_activation_is_idempotent() {
     let destination = ClusterNodeName::parse("node-2").expect("valid cluster node name");
     let destination_incarnation = ClusterNodeIncarnation::new(42);
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain.clone(),
         state: RuntimeState::MaterializedRelay {
             schema: SchemaFingerprint::from_digest([7; 32]),
@@ -162,6 +165,7 @@ fn forced_recovery_preparation_survives_reopen_and_activation_is_idempotent() {
     let payload = crate::runtime::empty_sealed_container()
         .expect("an empty materialized generation should seal");
     let prepared = PersistedRuntimeStateEntry {
+        lineage: nervix_models::CheckpointLineage::new(0),
         lsm: 5,
         payload: payload.clone(),
     };
@@ -186,6 +190,7 @@ fn forced_recovery_preparation_survives_reopen_and_activation_is_idempotent() {
             db,
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should open");
         store
@@ -212,6 +217,7 @@ fn forced_recovery_preparation_survives_reopen_and_activation_is_idempotent() {
             db,
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should reopen");
         let activated = store
@@ -252,6 +258,7 @@ fn forced_recovery_preparation_survives_reopen_and_activation_is_idempotent() {
             db,
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should reopen");
         let activated = store
@@ -279,6 +286,7 @@ fn forced_recovery_preserves_checkpoint_after_incarnation_change() {
     let destination = ClusterNodeName::parse("node-2").expect("valid cluster node name");
     let destination_incarnation = ClusterNodeIncarnation::new(42);
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain.clone(),
         state: RuntimeState::MaterializedRelay {
             schema: SchemaFingerprint::from_digest([7; 32]),
@@ -291,6 +299,7 @@ fn forced_recovery_preserves_checkpoint_after_incarnation_change() {
     let payload = crate::runtime::empty_sealed_container()
         .expect("an empty materialized generation should seal");
     let prepared = PersistedRuntimeStateEntry {
+        lineage: nervix_models::CheckpointLineage::new(0),
         lsm: 5,
         payload: payload.clone(),
     };
@@ -315,6 +324,7 @@ fn forced_recovery_preserves_checkpoint_after_incarnation_change() {
             db,
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should open");
         store
@@ -341,6 +351,7 @@ fn forced_recovery_preserves_checkpoint_after_incarnation_change() {
             db,
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should reopen");
         let activated = store
@@ -381,6 +392,7 @@ fn forced_recovery_preserves_checkpoint_after_incarnation_change() {
             db,
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should reopen");
         let transition = ForcedRuntimeStateRecoveryTransition {
@@ -411,6 +423,7 @@ fn forced_recovery_preserves_checkpoint_after_fingerprint_change() {
     let destination = ClusterNodeName::parse("node-2").expect("valid cluster node name");
     let destination_incarnation = ClusterNodeIncarnation::new(42);
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain.clone(),
         state: RuntimeState::MaterializedRelay {
             schema: SchemaFingerprint::from_digest([7; 32]),
@@ -423,6 +436,7 @@ fn forced_recovery_preserves_checkpoint_after_fingerprint_change() {
     let payload = crate::runtime::empty_sealed_container()
         .expect("an empty materialized generation should seal");
     let prepared = PersistedRuntimeStateEntry {
+        lineage: nervix_models::CheckpointLineage::new(0),
         lsm: 5,
         payload: payload.clone(),
     };
@@ -447,6 +461,7 @@ fn forced_recovery_preserves_checkpoint_after_fingerprint_change() {
             db,
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should open");
         store
@@ -473,6 +488,7 @@ fn forced_recovery_preserves_checkpoint_after_fingerprint_change() {
             db,
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should reopen");
         let activated = store
@@ -513,6 +529,7 @@ fn forced_recovery_preserves_checkpoint_after_fingerprint_change() {
             db,
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should reopen");
         let transition = ForcedRuntimeStateRecoveryTransition {
@@ -552,6 +569,7 @@ fn guest_schema() -> SchemaFingerprint {
 
 fn wasm_guest_placement(tenant: &str, value: u64) -> RuntimeStatePlacement {
     RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: DomainName::parse("testing").expect("valid domain name"),
         state: RuntimeState::WasmProcessor {
             schema: guest_schema(),
@@ -570,6 +588,20 @@ pub(super) fn open_store(dir: &tempfile::TempDir) -> RuntimeStateStore {
 
 /// Opens a store whose storage work runs on `executor`.
 pub(super) fn open_store_on(dir: &tempfile::TempDir, executor: Executor) -> RuntimeStateStore {
+    open_reporting_store(
+        dir,
+        executor,
+        nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
+    )
+    .expect("state store should open")
+}
+
+/// Opens a store whose genuine database failures `failures` reports.
+pub(super) fn open_reporting_store(
+    dir: &tempfile::TempDir,
+    executor: Executor,
+    failures: nervix_models::LocalDatabaseFailures,
+) -> error_stack::Result<RuntimeStateStore, RuntimePersistenceError> {
     let db = Database::builder(dir.path())
         .open()
         .expect("database should open");
@@ -577,8 +609,132 @@ pub(super) fn open_store_on(dir: &tempfile::TempDir, executor: Executor) -> Runt
         db,
         executor,
         RestoreStagingMaxBytes::default_value(&()).as_u64(),
+        failures,
     )
-    .expect("state store should open")
+}
+
+/// The one failure `recorded` heard, as the store, operation and cause it names.
+fn reported_once(
+    recorded: &crate::local_database::testing::RecordedFailures,
+) -> nervix_models::LocalDatabaseFailure {
+    let failures = recorded.failures();
+    let [failure] = failures[..] else {
+        panic!("the store reports exactly one failure: {failures:?}");
+    };
+    assert_eq!(failure.database, nervix_models::LocalDatabase::Node);
+    assert_eq!(
+        failure.store,
+        nervix_models::LocalDatabaseStore::RuntimeState
+    );
+    failure
+}
+
+/// A checkpoint write the database fails is reported with its store and operation where it
+/// happens, and its caller still gets the write's error: whether it reached the disk is unknown.
+#[test]
+fn a_failed_checkpoint_write_is_reported_where_it_happens() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let recorded = crate::local_database::testing::RecordedFailures::new();
+    let store = open_reporting_store(
+        &dir,
+        Executor::default(),
+        recorded.handle(nervix_models::LocalDatabase::Node),
+    )
+    .expect("state store should open");
+    recorded.fail_next(
+        nervix_models::LocalDatabase::Node,
+        nervix_models::LocalDatabaseStore::RuntimeState,
+        nervix_models::LocalDatabaseOperation::Write,
+    );
+
+    let error = store
+        .persist_latest_snapshot(&wasm_guest_placement("acme", 1), 4, b"state")
+        .expect_err("the failed write fails the checkpoint");
+    assert!(matches!(
+        error.current_context(),
+        RuntimePersistenceError::WriteValue
+    ));
+    let failure = reported_once(&recorded);
+    assert_eq!(
+        failure.operation,
+        nervix_models::LocalDatabaseOperation::Write
+    );
+    assert_eq!(
+        failure.fault,
+        nervix_models::LocalDatabaseFault::Io {
+            kind: std::io::ErrorKind::StorageFull,
+            code: Some(libc::ENOSPC),
+        }
+    );
+}
+
+/// A read that finds no checkpoint is an answer; a read the database fails is a failure.
+#[test]
+fn a_failed_read_is_reported_and_a_missing_checkpoint_is_not() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let recorded = crate::local_database::testing::RecordedFailures::new();
+    let store = open_reporting_store(
+        &dir,
+        Executor::default(),
+        recorded.handle(nervix_models::LocalDatabase::Node),
+    )
+    .expect("state store should open");
+    let placement = wasm_guest_placement("acme", 1);
+    store
+        .persist_latest_snapshot(&placement, 4, b"state")
+        .expect("the checkpoint persists");
+
+    assert!(
+        store
+            .latest_snapshot(&wasm_guest_placement("absent", 1))
+            .expect("a missing checkpoint is an ordinary read")
+            .is_none()
+    );
+    assert_eq!(recorded.failures(), []);
+
+    recorded.fail_next(
+        nervix_models::LocalDatabase::Node,
+        nervix_models::LocalDatabaseStore::RuntimeState,
+        nervix_models::LocalDatabaseOperation::Read,
+    );
+    let error = store
+        .latest_snapshot(&placement)
+        .expect_err("the failed read fails the lookup");
+    assert!(matches!(
+        error.current_context(),
+        RuntimePersistenceError::ReadValue
+    ));
+    assert_eq!(
+        reported_once(&recorded).operation,
+        nervix_models::LocalDatabaseOperation::Read
+    );
+}
+
+/// A store whose database fails as it opens reports the failure before the runtime sees it.
+#[test]
+fn a_failed_open_of_runtime_state_is_reported() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let recorded = crate::local_database::testing::RecordedFailures::new();
+    recorded.fail_next(
+        nervix_models::LocalDatabase::Node,
+        nervix_models::LocalDatabaseStore::RuntimeState,
+        nervix_models::LocalDatabaseOperation::Open,
+    );
+    let error = open_reporting_store(
+        &dir,
+        Executor::default(),
+        recorded.handle(nervix_models::LocalDatabase::Node),
+    )
+    .err()
+    .expect("the failed open fails the store");
+    assert!(matches!(
+        error.current_context(),
+        RuntimePersistenceError::OpenKeyspace
+    ));
+    assert_eq!(
+        reported_once(&recorded).operation,
+        nervix_models::LocalDatabaseOperation::Open
+    );
 }
 
 fn current_identity(
@@ -685,6 +841,7 @@ fn purging_removes_only_guest_state_of_superseded_generations() {
 #[test]
 fn checkpoint_header_decodes_from_unaligned_storage() {
     let expected = StoredCheckpoint::Inline(PersistedRuntimeStateEntry {
+        lineage: nervix_models::CheckpointLineage::new(0),
         lsm: 7,
         payload: vec![1, 2, 3],
     });
@@ -736,6 +893,7 @@ async fn guest_checkpoints_and_replica_installs_return_once_synchronized() {
     assert_eq!((stored.lsm, stored.payload), (1, sealed));
 
     let older = PersistedRuntimeStateEntry {
+        lineage: nervix_models::CheckpointLineage::new(0),
         lsm: 1,
         payload: vec![9],
     };
@@ -747,6 +905,7 @@ async fn guest_checkpoints_and_replica_installs_return_once_synchronized() {
         None
     );
     let newer = PersistedRuntimeStateEntry {
+        lineage: nervix_models::CheckpointLineage::new(0),
         lsm: 5,
         payload: vec![7],
     };
@@ -762,6 +921,104 @@ async fn guest_checkpoints_and_replica_installs_return_once_synchronized() {
     );
 }
 
+#[nervix_primitives::test]
+async fn a_new_owner_run_replaces_a_higher_numbered_old_checkpoint() {
+    let dir = tempfile::tempdir().expect("temporary runtime state directory should open");
+    let store = open_store(&dir);
+    let placement = wasm_guest_placement("acme", 1);
+    let former = PersistedRuntimeStateEntry {
+        lineage: nervix_models::CheckpointLineage::new(10),
+        lsm: 50,
+        payload: vec![1],
+    };
+    store
+        .persist_replica_snapshot_if_newer(&placement, former)
+        .await
+        .expect("the former owner copy is stored");
+    let current = PersistedRuntimeStateEntry {
+        lineage: nervix_models::CheckpointLineage::new(11),
+        lsm: 2,
+        payload: vec![2],
+    };
+    assert_eq!(
+        store
+            .persist_replica_snapshot_if_newer(&placement, current.clone())
+            .await
+            .expect("the new owner copy can replace the former one"),
+        Some(current.clone()),
+    );
+    assert_eq!(
+        store
+            .latest_snapshot(&placement)
+            .expect("the selected copy loads"),
+        Some(current),
+    );
+    let late_former = PersistedRuntimeStateEntry {
+        lineage: nervix_models::CheckpointLineage::new(10),
+        lsm: 100,
+        payload: vec![3],
+    };
+    assert_eq!(
+        store
+            .persist_replica_snapshot_if_newer(&placement, late_former)
+            .await
+            .expect("the late former owner copy is compared"),
+        None,
+    );
+}
+
+#[test]
+fn a_delayed_storage_write_keeps_the_lineage_captured_with_its_bytes() {
+    let dir = tempfile::tempdir().expect("temporary runtime state directory should open");
+    let store = open_store(&dir);
+    let placement = wasm_guest_placement("acme", 1);
+    let former = nervix_models::CheckpointLineage::new(10);
+    let current = nervix_models::CheckpointLineage::new(11);
+    placement.checkpoint_lineage.store(former);
+    let captured = PersistedRuntimeStateEntry {
+        lineage: former,
+        lsm: 50,
+        payload: vec![1],
+    };
+
+    // The schedule can advance while a blocking storage job still holds the captured bytes.
+    placement.checkpoint_lineage.store(current);
+    store
+        .persist_captured_snapshot(&placement, &captured)
+        .expect("the delayed former owner write completes");
+    assert_eq!(
+        store
+            .latest_snapshot(&placement)
+            .expect("the delayed snapshot loads"),
+        Some(captured)
+    );
+
+    let next = PersistedRuntimeStateEntry {
+        lineage: current,
+        lsm: 1,
+        payload: vec![2],
+    };
+    store
+        .persist_captured_snapshot(&placement, &next)
+        .expect("the new owner write completes");
+    store
+        .persist_captured_snapshot(
+            &placement,
+            &PersistedRuntimeStateEntry {
+                lineage: former,
+                lsm: 51,
+                payload: vec![3],
+            },
+        )
+        .expect("the late former owner write is ignored");
+    assert_eq!(
+        store
+            .latest_snapshot(&placement)
+            .expect("the current snapshot loads"),
+        Some(next)
+    );
+}
+
 /// Activating a forced recovery publishes the checkpoints it staged in the generation the
 /// committed schedule names, and replaying the same recovery publishes nothing again.
 #[test]
@@ -770,6 +1027,7 @@ fn forced_recovery_publishes_staged_guest_state_in_the_committed_generation() {
     let store = open_store(&dir);
     let staged = wasm_guest_placement("acme", 1);
     let snapshot = PersistedRuntimeStateEntry {
+        lineage: nervix_models::CheckpointLineage::new(0),
         lsm: 6,
         payload: vec![2],
     };
@@ -875,6 +1133,7 @@ fn assert_truncated_key_names(key: &[u8], missing: StoredStateIssue) {
 
 fn orders_placement(state: RuntimeState, branch_key: Option<BranchKey>) -> RuntimeStatePlacement {
     RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: DomainName::parse("testing").expect("valid domain name"),
         state,
         kind: ModelKind::Deduplicator,
@@ -906,6 +1165,7 @@ fn every_runtime_state_round_trips_through_its_storage_key() {
         },
         RuntimeState::WindowProcessor { schema },
         RuntimeState::BranchLru { schema },
+        RuntimeState::Reorderer { schema },
     ];
     for state in states {
         for branch_key in [None, Some(tenant_branch("acme"))] {
@@ -983,6 +1243,7 @@ fn a_schema_change_replaces_only_schema_bound_state() {
         assert_eq!(
             loaded(&orders_placement(state, None)),
             Some(PersistedRuntimeStateEntry {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 lsm: 3,
                 payload: b"kept".to_vec(),
             })
@@ -992,6 +1253,7 @@ fn a_schema_change_replaces_only_schema_bound_state() {
     assert_eq!(
         loaded(&current_branch),
         Some(PersistedRuntimeStateEntry {
+            lineage: nervix_models::CheckpointLineage::new(0),
             lsm: 5,
             payload: b"current".to_vec(),
         })
@@ -1183,7 +1445,11 @@ async fn inferencer_checkpoint_selects_the_newest_complete_bounded_generation() 
     placement.kind = ModelKind::Inferencer;
     let limit = executor.limits().snapshot_section_bytes.as_u64();
     let payload = vec![0xA5; usize::try_from(limit).expect("a section fits usize")];
-    let snapshot = PersistedRuntimeStateEntry { lsm: 7, payload };
+    let snapshot = PersistedRuntimeStateEntry {
+        lineage: nervix_models::CheckpointLineage::new(0),
+        lsm: 7,
+        payload,
+    };
     {
         let store = open_store_on(&dir, executor.clone());
         let charge = executor
@@ -1213,6 +1479,7 @@ async fn inferencer_checkpoint_selects_the_newest_complete_bounded_generation() 
                 .persist_owned_snapshot(
                     &placement,
                     PersistedRuntimeStateEntry {
+                        lineage: nervix_models::CheckpointLineage::new(0),
                         lsm: 6,
                         payload: vec![1]
                     },

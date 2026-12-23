@@ -164,11 +164,14 @@ impl DeduplicatorUnit {
 
     /// Dispatches `input`, and returns it when a step of the unit is changing its branch.
     async fn dispatch(&mut self, input: ProcessorBranchInput) -> Option<ProcessorBranchInput> {
+        let (_domain, stop) = watch::channel(false);
         let context = ProcessorNodeDispatchContext {
             runtime_handle: &self.context.runtime_handle,
             domain: &self.context.domain,
             template: &self.template,
             domain_clock: &self.domain_clock,
+            held_rows: &self.context.held_rows,
+            stop: &stop,
         };
         dispatch_processor_node_input(
             context,

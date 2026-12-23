@@ -93,7 +93,7 @@ codes!(open_refusal(host::OpenRefusal) {
 });
 codes!(field_kind(host::FieldType) {
     U8=1,I8=2,U16=3,I16=4,U32=5,I32=6,U64=7,I64=8,F32=9,F64=10,Bool=11,String=12,
-    Bytes=13,Datetime=14,FixedList=15,List=16,Duration=17,
+    Bytes=13,Datetime=14,FixedList=15,List=16,Duration=17,Decimal=18,
 });
 codes!(disposition(host::Disposition) {
     Completed=1,Failed=2,NotLeader=3,TransactionDetached=4,TransactionTakenOver=5,OutcomeUnknown=6,
@@ -108,7 +108,7 @@ codes!(inspection_rejection(host::InspectionRejection) {
     OwnerUnavailable=6,NotReady=7,Deadline=8,ReplyTooLarge=9,UnknownTable=10,UnknownColumn=11,
     InvalidCondition=12,
 });
-codes!(inspection_column_scope(host::InspectionColumnScope) {Partition=1,Branch=2,State=3});
+codes!(inspection_column_scope(host::InspectionColumnScope) {Partition=1,Branch=2,State=3,OrderingKey=4});
 codes!(inspection_stage(host::InspectionStage) {Live=1,Stored=2});
 codes!(inspection_unit_kind(host::InspectionUnitKind) {Single=1,Partition=2,Instance=3});
 codes!(discarded_work_kind(host::DiscardedWorkKind) {
@@ -161,6 +161,9 @@ pub(crate) fn fields<'local>(
         let levels = host::TypeLevels::of(&field.ty);
         let mut kinds = Vec::with_capacity(levels.count());
         let mut lengths = Vec::with_capacity(levels.count());
+        // A decimal level's digits, and zero for every other level, whose kind says it has none.
+        let mut precisions = Vec::with_capacity(levels.count());
+        let mut scales = Vec::with_capacity(levels.count());
         for index in 0..levels.count() {
             let ty = levels.level(index)?;
             kinds.push(field_kind(host::FieldType::from(ty)));
@@ -169,17 +172,31 @@ pub(crate) fn fields<'local>(
                 _ => 0,
             };
             lengths.push(length);
+            let (precision, scale) = match ty {
+                nervix_models::ParseAsType::Decimal(decimal) => {
+                    (jint::from(decimal.precision()), jint::from(decimal.scale()))
+                }
+                _ => (0, 0),
+            };
+            precisions.push(precision);
+            scales.push(scale);
         }
         let java_kinds = Auto::new(env.new_int_array(kinds.len())?);
         java_kinds.set_region(env, 0, &kinds)?;
         let java_lengths = Auto::new(longs(env, &lengths)?);
+        let java_precisions = Auto::new(env.new_int_array(precisions.len())?);
+        java_precisions.set_region(env, 0, &precisions)?;
+        let java_scales = Auto::new(env.new_int_array(scales.len())?);
+        java_scales.set_region(env, 0, &scales)?;
         let value = Auto::new(env.new_object(
             jni_str!("io/nervix/client/Nervix$Field"),
-            jni_sig!("(Ljava/lang/String;[I[JZZ)V"),
+            jni_sig!("(Ljava/lang/String;[I[J[I[IZZ)V"),
             &[
                 JValue::Object(name.as_ref()),
                 JValue::Object(java_kinds.as_ref()),
                 JValue::Object(java_lengths.as_ref()),
+                JValue::Object(java_precisions.as_ref()),
+                JValue::Object(java_scales.as_ref()),
                 JValue::Bool(field.optional),
                 JValue::Bool(field.sensitive),
             ],

@@ -1179,18 +1179,17 @@ impl SessionServiceImpl {
     }
 
     /// Applies `domain`'s models as one batch, unless an earlier attempt of the restore already
-    /// applied exactly them. The restore holds the domain's mutation lease from its admission, so
-    /// no other command changed the domain's models since.
+    /// applied exactly them, as the committed Models show. The restore holds the domain's mutation
+    /// lease from its admission, so no other command changed the domain's models since.
     async fn apply_restored_models(
         &self,
         execution: &CommandExecution,
         domain: &PlannedDomain,
         archive: &VerifiedArchive,
     ) -> Result<(), StepFailure> {
-        let current = self
-            .inner
-            .registry
-            .transaction_planning_models(&domain.target);
+        let current = Box::pin(self.inner.consensus.domain_planning_inputs(&domain.target))
+            .await
+            .committed_models();
         if !current.is_empty() {
             let mut applied = current.len() == domain.models.len();
             for model in &domain.models {

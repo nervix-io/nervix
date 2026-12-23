@@ -695,6 +695,7 @@ mod tests {
     /// One branch's saved guest state, as the store keeps it.
     fn saved_copy() -> PersistedRuntimeStateEntry {
         PersistedRuntimeStateEntry {
+            lineage: nervix_models::CheckpointLineage::new(0),
             lsm: 3,
             payload: crate::runtime::wasm_guest_save::GuestSave::new(
                 nervix_branches::BranchLifetime::new(None),

@@ -4,7 +4,8 @@
 //!
 //! Layer: control plane.
 //!
-//! - **Owns.** The interconnect handler for partition-transition requests, the gathering of each
+//! - **Owns.** The interconnect handlers for partition-transition requests and for a peer's held
+//!   question about the holdings of units this node owns, the gathering of each
 //!   unit's move counts from every node owning a unit of a parametrizer's keyed entities,
 //!   `DESCRIBE PARAMETRIZER` with those counts, and the leader's retirement of a transition once
 //!   every node that runs its units answered that they hold nothing outside their partition.
@@ -31,8 +32,9 @@ use error_stack::{Report, ResultExt as _};
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use meticulous::OptionExt as _;
 use nervix_interconnect::{
-    PartitionTransitionAnswer, PartitionTransitionRequest, PartitionTransitionResponse,
-    UnitPartitionHoldings,
+    BranchClaimRequest, PartitionHoldingsAwaitedRequest, PartitionHoldingsRequest,
+    PartitionHoldingsResponse, PartitionTransitionRequest, PartitionTransitionResponse,
+    StateClaimRequest, UnitPartitionHoldings,
 };
 use nervix_models::{
     BranchShares, ClusterNodeName, CreateParametrizer, DescribeParametrizer, DomainName,
@@ -359,27 +361,23 @@ impl SessionServiceImpl {
         parametrizer: &ParametrizerName,
         epoch: PartitionEpochNumber,
     ) -> error_stack::Result<Vec<UnitPartitionHoldings>, TransitionHoldingsError> {
-        let unanswered = || TransitionHoldingsError::Unanswered {
-            node: owner.clone(),
-            parametrizer: parametrizer.clone(),
-        };
         let response = self
             .inner
             .interconnect
             .request(
                 owner,
-                PartitionTransitionRequest::Holdings {
+                PartitionHoldingsRequest {
                     domain: domain.clone(),
                     parametrizer: parametrizer.clone(),
                     epoch,
                 },
             )
             .await
-            .change_context_lazy(unanswered)?;
-        match response.result {
-            Ok(PartitionTransitionAnswer::Holdings(holdings)) => Ok(holdings),
-            Ok(_) | Err(_) => Err(Report::new(unanswered())),
-        }
+            .change_context_lazy(|| TransitionHoldingsError::Unanswered {
+                node: owner.clone(),
+                parametrizer: parametrizer.clone(),
+            })?;
+        Ok(response.units)
     }
 }
 
@@ -411,21 +409,14 @@ impl SessionServiceImpl {
         output: &mut CommandRecordOutput<'_>,
     ) -> CommandResult {
         let declaration = match self
-            .inner
-            .registry
+            .read_view()
+            .await
             .get::<CreateParametrizer>(domain, &describe.parametrizer)
         {
-            Ok(Some(declaration)) => declaration,
-            Ok(None) => {
+            Some(declaration) => declaration,
+            None => {
                 return command_error(format!(
                     "parametrizer '{}' does not exist in domain '{}'",
-                    describe.parametrizer.as_str(),
-                    domain.as_str()
-                ));
-            }
-            Err(error) => {
-                return command_error(format!(
-                    "failed to read parametrizer '{}' in domain '{}': {error:#}",
                     describe.parametrizer.as_str(),
                     domain.as_str()
                 ));
@@ -534,27 +525,72 @@ impl SessionServiceImpl {
 
 impl SessionServiceImpl {
     /// Answers a peer's partition-transition requests from this node's runtime: a holder's
-    /// release or forget of one key, a catalog page of the keys one unit holds for a claimant, and
-    /// the holdings of every unit of a parametrizer this node owns.
+    /// release or forget of one key and a catalog page of the keys one unit holds for a claimant,
+    /// both for a parametrizer's keys and for the state processors and relays keep for them, and
+    /// the holdings of every unit of a parametrizer this node owns. A peer's held question about
+    /// the holdings of units this node owns is answered once one of them changes.
     pub(super) fn register_partition_transition_handler(
         &self,
     ) -> error_stack::Result<(), AppError> {
         let service = self.clone();
         self.inner
             .interconnect
-            .register_handler::<PartitionTransitionRequest, _, _>(move |_context, request| {
+            .register_handler::<BranchClaimRequest, _, _>(move |_context, request| {
+                let service = service.clone();
+                async move { service.answer_partition_claim_request(request.0).await }
+            })
+            .change_context(AppError::RegisterInterconnectRequestHandler)?;
+        let service = self.clone();
+        self.inner
+            .interconnect
+            .register_handler::<StateClaimRequest, _, _>(move |_context, request| {
+                let service = service.clone();
+                async move { service.answer_partition_claim_request(request.0).await }
+            })
+            .change_context(AppError::RegisterInterconnectRequestHandler)?;
+        let service = self.clone();
+        self.inner
+            .interconnect
+            .register_handler::<PartitionHoldingsRequest, _, _>(move |_context, request| {
                 let service = service.clone();
                 async move {
-                    PartitionTransitionResponse {
-                        result: service
-                            .inner
-                            .runtime
-                            .answer_partition_transition(request)
-                            .await,
+                    PartitionHoldingsResponse {
+                        units: service.inner.runtime.partition_transition_holdings(
+                            &request.domain,
+                            &request.parametrizer,
+                            request.epoch,
+                        ),
                     }
                 }
             })
+            .change_context(AppError::RegisterInterconnectRequestHandler)?;
+        let holdings_awaited_service = self.clone();
+        self.inner
+            .interconnect
+            .register_handler::<PartitionHoldingsAwaitedRequest, _, _>(move |_context, request| {
+                let service = holdings_awaited_service.clone();
+                async move {
+                    service
+                        .inner
+                        .runtime
+                        .partition_holdings_changed(request)
+                        .await
+                }
+            })
             .change_context(AppError::RegisterInterconnectRequestHandler)
+    }
+
+    async fn answer_partition_claim_request(
+        &self,
+        request: PartitionTransitionRequest,
+    ) -> PartitionTransitionResponse {
+        PartitionTransitionResponse {
+            result: self
+                .inner
+                .runtime
+                .answer_partition_transition(request)
+                .await,
+        }
     }
 }
 

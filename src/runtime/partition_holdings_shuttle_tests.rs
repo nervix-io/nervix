@@ -89,6 +89,7 @@ fn holdings(claimed: u64) -> UnitHoldings {
         waiting: 0,
         released: 0,
         moves: 0,
+        revision: 0,
     }
 }
 

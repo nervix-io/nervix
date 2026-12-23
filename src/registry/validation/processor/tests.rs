@@ -7,8 +7,6 @@
     nervix::layer(harness, reason = "owns processor validation regression tests")
 )]
 
-use std::fs;
-
 use nervix_models::{
     AckMode, CreateJunction, CreateReingestor, CreateWireSchema, ErrorArms,
     InferencerTensorSchemaError, InputCollectPolicy, JsonType, Model, NodeParametrization,
@@ -17,15 +15,15 @@ use nervix_models::{
 
 use super::*;
 use crate::registry::{
-    storage::Registry,
     test_fixtures::{
         branch_schema, client_model, codec, deduplicator, example_graph_models,
         explicitly_unparametrized_relay, ingestor_with_params, junction, named,
         parametrizer_for_relay, parametrizer_name_for_relay, processor, relay,
-        relay_parametrized_by_relay_parametrizer, relay_parametrized_like, schema, temp_db_path,
+        relay_parametrized_by_relay_parametrizer, relay_parametrized_like, schema,
         unparametrized_transforming_outputs, window_processor, with_inherit_all,
         with_output_parametrization,
     },
+    view::Registry,
 };
 
 #[test]
@@ -58,14 +56,11 @@ fn apply_batch_accepts_inferencer_generated_output() {
           TO scored SET score = score FLUSH IMMEDIATE;
         "#,
     );
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
 
     registry
         .apply_batch(&domain, models)
         .expect("inferencer should construct output from immutable generated state");
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
@@ -86,8 +81,7 @@ fn apply_batch_rejects_mixed_inferencer_execution_modes() {
           TO scored SET score = score FLUSH IMMEDIATE;
         "#,
     );
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
 
     let error = registry
         .apply_batch(&domain, models)
@@ -98,8 +92,6 @@ fn apply_batch_rejects_mixed_inferencer_execution_modes() {
         "{error:#}"
     );
     assert!(format!("{error:#}").contains("mixes batched and per-message"));
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
@@ -120,8 +112,7 @@ fn apply_batch_rejects_multiple_batch_axes_in_one_tensor() {
           TO scored SET score = score FLUSH IMMEDIATE;
         "#,
     );
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
 
     let error = registry
         .apply_batch(&domain, models)
@@ -134,8 +125,6 @@ fn apply_batch_rejects_multiple_batch_axes_in_one_tensor() {
         "{error:#}"
     );
     assert!(format!("{error:#}").contains("contains more than one BATCH axis"));
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
@@ -169,14 +158,11 @@ fn apply_batch_accepts_window_processor_generated_output_schema() {
                 sample_count = COUNT(input.latency);
         "#,
     );
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
 
     registry
         .apply_batch(&domain, models)
         .expect("window aggregate outputs should define non-input output fields");
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
@@ -209,8 +195,7 @@ fn apply_batch_rejects_window_processor_unassigned_output_field() {
             SET total_latency = SUM(input.latency);
         "#,
     );
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
 
     let err = registry
         .apply_batch(&domain, models)
@@ -221,8 +206,6 @@ fn apply_batch_rejects_window_processor_unassigned_output_field() {
         ),
         "unexpected error: {err}"
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
@@ -264,14 +247,11 @@ fn apply_batch_accepts_window_output_route_filter_on_generated_output() {
                 total_latency = SUM(input.latency);
         "#,
     );
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
 
     registry
         .apply_batch(&domain, models)
         .expect("window output route predicates should read generated output fields");
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
@@ -303,8 +283,7 @@ fn apply_batch_rejects_window_output_route_filter_on_live_input() {
             WHERE input.latency > 0;
         "#,
     );
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
 
     let error = registry
         .apply_batch(&domain, models)
@@ -313,8 +292,6 @@ fn apply_batch_rejects_window_output_route_filter_on_live_input() {
         format!("{error}").contains("input is unavailable after set-only output finalization"),
         "unexpected error: {error}"
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
@@ -353,14 +330,11 @@ fn apply_batch_accepts_wasm_output_routes_on_generated_output() {
                 bucket = lower(bucket);
         "#,
     );
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
 
     registry
         .apply_batch(&domain, models)
         .expect("wasm output routes should read guest output fields");
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
@@ -385,14 +359,11 @@ fn apply_batch_accepts_processor_from_where() {
           TO deduped_metrics INHERIT ALL FLUSH IMMEDIATE;
         "#,
     );
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
 
     registry
         .apply_batch(&domain, models)
         .expect("source WHERE should validate against the input relay");
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
@@ -417,8 +388,7 @@ fn apply_batch_rejects_non_boolean_processor_from_where() {
           TO deduped_metrics INHERIT ALL FLUSH IMMEDIATE;
         "#,
     );
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
 
     let err = registry
         .apply_batch(&domain, models)
@@ -432,8 +402,6 @@ fn apply_batch_rejects_non_boolean_processor_from_where() {
         format!("{err:#}").contains("FROM WHERE compile failed"),
         "unexpected error: {err:#}"
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
@@ -458,8 +426,7 @@ fn apply_batch_rejects_processor_from_where_unavailable_scope() {
           TO deduped_metrics INHERIT ALL FLUSH IMMEDIATE;
         "#,
     );
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
 
     let err = registry
         .apply_batch(&domain, models)
@@ -474,8 +441,6 @@ fn apply_batch_rejects_processor_from_where_unavailable_scope() {
         rendered.contains("FROM WHERE") && rendered.contains("branch"),
         "unexpected error: {rendered}"
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
@@ -500,8 +465,7 @@ fn apply_batch_rejects_duplicate_wasm_output_route() {
           TO projected_metrics SET value = value WHERE value >= 0;
         "#,
     );
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
 
     let err = registry
         .apply_batch(&domain, models)
@@ -511,14 +475,11 @@ fn apply_batch_rejects_duplicate_wasm_output_route() {
             .contains("WASM processor output relay 'projected_metrics' is declared more than once"),
         "unexpected error: {err}"
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn apply_batch_accepts_unconditional_processor_output_route() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain =
         DomainName::parse("unconditional_processor_output_route").expect("domain should parse");
 
@@ -552,8 +513,6 @@ fn apply_batch_accepts_unconditional_processor_output_route() {
             ],
         )
         .expect("unconditional output route should be accepted");
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
@@ -576,8 +535,7 @@ fn apply_batch_rejects_zero_input_collection_boundaries() {
     ];
 
     for (index, (collect_policy, expected)) in cases.into_iter().enumerate() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse(&format!("invalid_input_collection_{index}"))
             .expect("domain should parse");
         let mut inputs = ProcessorInputs::single(named("raw_events"));
@@ -609,15 +567,12 @@ fn apply_batch_rejects_zero_input_collection_boundaries() {
             format!("{error:#}").contains(expected),
             "unexpected validation error: {error:#}"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 }
 
 #[test]
 fn apply_batch_rejects_incompatible_deduplicator_stream_schemas() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
 
     let err = registry
@@ -656,14 +611,11 @@ fn apply_batch_rejects_incompatible_deduplicator_stream_schemas() {
         err.current_context(),
         RegistryError::InvalidModel { .. }
     ));
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn apply_batch_rejects_multiple_deduplicator_inputs_with_different_schemas() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
 
     let err = registry
@@ -722,14 +674,11 @@ fn apply_batch_rejects_multiple_deduplicator_inputs_with_different_schemas() {
         message.contains("deduplicator input"),
         "unexpected error: {message}"
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn apply_batch_rejects_incompatible_junction_stream_schemas() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
 
     let err = registry
@@ -773,8 +722,6 @@ fn apply_batch_rejects_incompatible_junction_stream_schemas() {
         err.current_context(),
         RegistryError::IncompatibleSchema { .. }
     ));
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
@@ -814,22 +761,19 @@ fn named_keys_validate_construction_before_the_graph_is_committed() {
                {construction} MAX TIME 1m UNPARAMETRIZED TO outgoing INHERIT ALL FLUSH IMMEDIATE;"
         );
         let (domain, models) = example_graph_models("named key construction", &graph);
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let result = registry.apply_batch(&domain, models);
         assert_eq!(
             result.is_ok(),
             accepted,
             "{key_schema} {construction}: {result:?}"
         );
-        let _ = fs::remove_dir_all(path);
     }
 }
 
 #[test]
 fn apply_batch_rejects_deduplicator_field_missing_from_schema() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
 
     let err = registry
@@ -854,11 +798,12 @@ fn apply_batch_rejects_deduplicator_field_missing_from_schema() {
 
     assert!(matches!(
         err.current_context(),
-        RegistryError::DeduplicatorKey { .. }
+        RegistryError::ProcessorKey {
+            kind: crate::registry::error::KeyedProcessorKind::Deduplicator,
+            ..
+        }
     ));
     assert!(format!("{err}").contains("DEDUPLICATE ON compile failed"));
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
@@ -891,8 +836,7 @@ fn apply_batch_rejects_correlate_where_non_boolean_predicate() {
             FLUSH IMMEDIATE;
         "#,
     );
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
 
     let err = registry
         .apply_batch(&domain, models)
@@ -906,8 +850,6 @@ fn apply_batch_rejects_correlate_where_non_boolean_predicate() {
         format!("{err:#}").contains("CORRELATE WHERE compile failed"),
         "unexpected error: {err:#}"
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
@@ -946,14 +888,11 @@ fn apply_batch_accepts_correlator_side_scoped_from_where() {
             FLUSH IMMEDIATE;
         "#,
     );
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
 
     registry
         .apply_batch(&domain, models)
         .expect("side source predicates should use their correlator side scope");
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
@@ -993,8 +932,7 @@ fn apply_batch_rejects_correlate_where_non_input_namespace() {
             FLUSH IMMEDIATE;
         "#,
     );
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
 
     let err = registry
         .apply_batch(&domain, models)
@@ -1009,8 +947,6 @@ fn apply_batch_rejects_correlate_where_non_input_namespace() {
         rendered.contains("CORRELATE WHERE compile failed") && rendered.contains("input"),
         "unexpected error: {rendered}"
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
@@ -1051,8 +987,7 @@ fn apply_batch_validates_each_correlator_output_against_its_destination_schema()
             FLUSH IMMEDIATE;
         "#,
     );
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
 
     let err = registry
         .apply_batch(&domain, models)
@@ -1063,8 +998,6 @@ fn apply_batch_validates_each_correlator_output_against_its_destination_schema()
         rendered.contains("correlator TO output 'correlation_counts' compile failed"),
         "unexpected error: {rendered}"
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
@@ -1106,8 +1039,7 @@ fn apply_batch_rejects_correlator_left_side_schema_mismatch() {
             FLUSH IMMEDIATE;
         "#,
     );
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
 
     let err = registry
         .apply_batch(&domain, models)
@@ -1121,14 +1053,11 @@ fn apply_batch_rejects_correlator_left_side_schema_mismatch() {
         format!("{err:#}").contains("correlator left input requires equal internal schemas"),
         "unexpected error: {err:#}"
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn apply_batch_rejects_window_message_target() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
 
     let err = registry
@@ -1159,14 +1088,11 @@ fn apply_batch_rejects_window_message_target() {
         format!("{err:#}").contains("window SET targets must be bare or output.<field>"),
         "unexpected error: {err:#}"
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn apply_batch_rejects_window_aggregate_argument_outside_input() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
 
     let err = registry
@@ -1197,14 +1123,11 @@ fn apply_batch_rejects_window_aggregate_argument_outside_input() {
         format!("{err:#}").contains("window aggregate arguments may read only input fields"),
         "unexpected error: {err:#}"
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn apply_batch_rejects_output_predicate_missing_from_schema() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
 
     let err = registry
@@ -1305,6 +1228,4 @@ fn apply_batch_rejects_output_predicate_missing_from_schema() {
         format!("{err}").contains("unknown input field 'missing'"),
         "unexpected error: {err}"
     );
-
-    let _ = fs::remove_dir_all(path);
 }

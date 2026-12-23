@@ -44,6 +44,7 @@ pub(in super::super) fn segmented_replacement_reclaims_incomplete_revisions_in_e
         );
         let writer = store.checkpoint_stream_writer();
         let metadata = CheckpointMetadata {
+            lineage: nervix_models::CheckpointLineage::new(0),
             lsm: 5,
             length: u64::try_from(selected.len()).verified("payload fits"),
             digest: [0; 32],
@@ -70,6 +71,7 @@ pub(in super::super) fn segmented_replacement_reclaims_incomplete_revisions_in_e
             .publish_checkpoint_stream(
                 &checkpoint,
                 CheckpointMetadata {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     lsm: 4,
                     length: u64::try_from(selected.len()).verified("payload fits"),
                     digest: *blake3::hash(&selected).as_bytes(),
@@ -88,9 +90,15 @@ pub(in super::super) fn segmented_replacement_reclaims_incomplete_revisions_in_e
             3
         );
         assert_eq!(
-            read_checkpoint(&reader, &store.checkpoint_chunks, &key, &header)
-                .assured("the retained reader has the preceding complete revision")
-                .payload,
+            read_checkpoint(
+                &store.failures,
+                &reader,
+                &store.checkpoint_chunks,
+                &key,
+                &header,
+            )
+            .assured("the retained reader has the preceding complete revision")
+            .payload,
             previous
         );
         assert_eq!(
@@ -160,6 +168,7 @@ fn publish_periodic(
         .publish_checkpoint_stream(
             placement,
             CheckpointMetadata {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 lsm,
                 length: u64::try_from(payload.len()).verified("payload length fits u64"),
                 digest: *blake3::hash(payload).as_bytes(),
@@ -201,6 +210,7 @@ pub(in super::super) fn selected_segmented_revisions_are_retained_while_other_ch
     let mut stale_chunk = chunk_prefix(
         &key,
         &CheckpointMetadata {
+            lineage: nervix_models::CheckpointLineage::new(0),
             lsm: 2,
             length: 0,
             digest: [0; 32],
@@ -326,6 +336,7 @@ pub(in super::super) fn malformed_active_chunks_and_headers_fail_before_deletion
             let mut malformed_chunk = chunk_prefix(
                 &key,
                 &CheckpointMetadata {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     lsm: 3,
                     length: 0,
                     digest: [0; 32],

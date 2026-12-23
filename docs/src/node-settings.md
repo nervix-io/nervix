@@ -80,7 +80,7 @@ that HTTP connectors may use.
 | `--public-listener-http1-buffer-bytes` | 408 KiB | HTTP/1 read buffer, and the largest body copy made on the connection; minimum 8 KiB |
 | `--public-listener-http1-request-head-timeout` | 30 s | Complete HTTP/1 request head |
 | `--public-listener-tls-handshake-timeout` | 10 s | HTTPS, console TLS and gRPC TLS handshake |
-| `--public-listener-io-idle-timeout` | 60 s | Accepted public I/O without read or write byte progress, except while an HTTP endpoint prepares a request's answer |
+| `--public-listener-io-idle-timeout` | 60 s | Accepted public I/O without read or write byte progress, except while an endpoint decides a request or a WebSocket frame |
 | `--listener-accept-retry-delay` | 100 ms | Public, interconnect and ZeroMQ listening socket accepts after a node-local failure |
 | `--public-listener-http1-keepalive` | true | HTTP/1 connection reuse |
 | `--endpoint-http-max-request-body-bytes` | 32 MiB | Complete HTTP endpoint payload, including chunked input |
@@ -175,17 +175,17 @@ read scratch and collection metadata. An explicit inconsistent pair refuses star
 or listeners open.
 
 Read and write byte progress both renew idle time. The idle deadline ends a connection whose client
-stopped talking, never one whose client waits for an answer the node still owes: from an HTTP
-endpoint request's complete body until its answer is ready, while the endpoint waits for the
-graph's acknowledgement or for its paused ingestor to resume, the deadline holds, and the idle time
-starts again once the answer is ready. That wait ends as the ingestor's mode declares, at its
-`ACK TIMEOUT`, the client's disconnect or the intake's end ([endpoint
-manual](ingestors.md#http-endpoint)). A WebSocket upgrade retains the accepted
-socket's lease and deadline, so a silent peer waiting for its next frame eventually loses its
-connection. The frame size setting caps each frame's payload. The message size setting caps the
-assembled message across its frames. See the [endpoint manual](ingestors.md#websockets-endpoint)
-for what a client observes on expiry or overflow.
-Connection tasks are reaped while the listener runs; shutdown retains its
+stopped talking, never one whose client waits for the node: from an HTTP endpoint request's complete
+body until its answer is ready, and from a WebSocket data frame's arrival until the endpoint's
+ingestors took or refused it, the deadline holds while the endpoint waits for the graph's
+acknowledgement or for a paused or restarting ingestor. The idle time starts again once the answer
+is ready. That wait ends as the ingestor's mode declares, at its `ACK TIMEOUT`, the client's
+disconnect or the intake's end ([endpoint manual](ingestors.md#http-endpoint)). A WebSocket upgrade
+retains the accepted socket's lease and deadline, so a silent peer eventually loses its connection
+while the node waits for its next frame. The frame size setting caps each frame's payload. The
+message size setting caps the assembled message across its frames. See the
+[endpoint manual](ingestors.md#websockets-endpoint) for what a client observes on expiry or
+overflow. Connection tasks are reaped while the listener runs; shutdown retains its
 existing admission, grace and terminal-cut order. HTTP listeners keep one bounded refusal
 slot alongside accepts, in addition to admitted connections. At capacity, cleartext HTTP returns 503 with reason
 `listener_connection_capacity` through the same bounded HTTP parser. Receiving its request and
@@ -467,21 +467,18 @@ Each runs when an input it reads changes and at the exact instant something it k
 [The Leader's Maintenance](control-plane.md#the-leaders-maintenance), [Archive
 Retention](backup-and-restore-architecture.md#archive-retention) and [Restore Staging
 Maintenance](backup-and-restore-architecture.md#restore-staging-maintenance) describe, so none of
-them works on a node where nothing changes and nothing is due. Two failures whose end nothing
-announces keep a retry of their own, armed only while one is owed. A node that could not synchronize
-its registry with the committed schedule after its leadership changed tries again after
-`--control-plane-leadership-sync-retry`, 250ms by default, or as soon as a new schedule commits. A
-restore staging round is skipped while the executor's `bulk` memory class has no room for its fixed
-working set: it never waits in that class's queue, because a queued charge would hold every other
-bulk charge on the node behind it. Nothing announces that room returned, so the skipped round runs
-again after `--control-plane-restore-staging-memory-retry-interval`, one second by default. [Node
-Memory 07](https://app.clickup.com/t/86bd821tg) removes the bulk pool and this setting with it.
+them works on a node where nothing changes and nothing is due. A failure whose end nothing announces
+keeps a retry of its own, armed only while one is owed. A restore staging round is skipped while the
+executor's `bulk` memory class has no room for its fixed working set: it never waits in that class's
+queue, because a queued charge would hold every other bulk charge on the node behind it. Nothing
+announces that room returned, so the skipped round runs again after
+`--control-plane-restore-staging-memory-retry-interval`, one second by default. [Node Memory
+07](https://app.clickup.com/t/86bd821tg) removes the bulk pool and this setting with it.
 
 | Capability | Default |
 | --- | --- |
 | Scheduling and application-health rounds | 1s |
 | Retry after a resource fetch or local installation failed | 1s |
-| Registry synchronization retry after a leadership change | 250ms |
 | Runtime-state admission, installation and capability-announcement retry | 500ms |
 | Restore staging retry after bulk memory had no room | 1s |
 | Leader's Kafka partition watch | 1s |
@@ -1256,7 +1253,6 @@ environment variable, formed by uppercasing the option and replacing hyphens wit
 | `--connector-reconnect-initial-delay` | 250ms | First wait of host-owned retry: of an ingestor whose mode declares no `RETRY POLICY`, on its [retry cadence](ingestors.md#retry-cadence) |
 | `--connector-reconnect-max-delay` | 30s | Longest wait of host-owned retry, at least the first |
 | `--runtime-branch-expiration-scan` | 30s | Cadence of branch lifetime expiration scans |
-| `--runtime-replication-poll` | 1s | Cadence of the `REQUIRED WAIT` rechecks of held batches |
 | `--runtime-relay-memory-recheck` | 10ms | Delay before a held relay delivery checks for room again |
 | `--runtime-state-publication-interval` | 1s | How often a changed runtime state's newest version reaches its replicas: the most often a branch publishes its state, a processor or parametrizer partition offers the lifecycle that names its new branches and a node's metric totals are offered |
 | `--runtime-stop-report-after` | 2s | How long a stop waits for a part of the graph before it reports, once, that the part is still finishing its work; it never ends the stop |
@@ -1279,8 +1275,10 @@ a waiting WASM checkpoint or reset. The publication interval is a declared pacin
 a branch's next publication, an entity's next offer of its changed branches, a processor's or
 parametrizer partition's next offer of the lifecycle that names its new branches and the next offer
 of a node's changed metric totals follow no sooner than one interval after the previous one, and a
-state that is not changing holds no timer. The replication poll paces only the `REQUIRED WAIT` rechecks
-of held batches, until their own event-driven waits replace them.
+state that is not changing holds no timer. A message that `REQUIRED WAIT` holds is released when
+the row it waits for arrives, and a branch restore or a partition claim step that failed waits for
+what ends its failure; none of them takes a cadence from the node's settings
+([Materialized relay entries](data-plane-concurrency.md#materialized-relay-entries)).
 
 Counts are positive and fit the unsigned 32-bit collection bound. Byte capacities are positive
 and fit signed 64-bit accounting. Reconnect initial delay cannot exceed its maximum. A snapshot
@@ -1617,7 +1615,7 @@ the physical clock of node 'node-1' is beyond this node's clock-skew-tolerance o
 the cluster already has its largest membership of 316 members
 ```
 
-The trust root follows the credentials a node holds. A [file reload](#reloading-node-files) that
+The trust root follows the credentials a node holds. A [file reload](node-file-reload.md) that
 changes the trust anchors republishes the record, and the node's later handshakes carry the new
 fingerprint. Two nodes that hold different anchors cannot open a connection between them: during a
 rotation that has reached some nodes and not others, the connections a reload replaces are refused
@@ -1649,50 +1647,12 @@ archive limits continue to bound allocation. See [Entity Labels](entity-labels.m
 
 ## Reloading Node Files
 
-A node reads the files it was started with again only when it receives SIGHUP. Nothing else starts
-a reload: not a changed file, not elapsed time, and not an earlier attempt that failed. Finish
-installing every file, then send SIGHUP to the one server process that should read them; a signal
-reaches only its own process.
-
-A reload reads every applicable input, whatever its timestamps say:
-
-| Input | Files |
-| --- | --- |
-| Interconnect credentials | `--interconnect-tls-ca`, `--interconnect-tls-cert`, `--interconnect-tls-key` |
-| Client session certificate, when the listener speaks HTTPS | `--client-session-grpc-server-tls-cert`, `--client-session-grpc-server-tls-key` |
-| Web console certificate, when the console listens on HTTPS | `--web-console-tls-cert`, `--web-console-tls-key` |
-| Name resolution | `--dns-resolver-config`, `--dns-hosts-file`; an explicit `--dns-name-server` list still replaces the file's name servers |
-| Storage keys | `--storage-keys-file` and every secret file the document names, also when the document is given inline |
-
-The node checks every input in one round before it changes anything, with the checks it makes as it
-starts: the interconnect credentials as [Peer Identity And
-Authentication](interconnect.md#peer-identity-and-authentication) lists them, a listener's
-certificate chain and the key that matches its leaf under the [outward TLS
-policy](cryptography.md), the resolver configuration with the node's resolver grammar and limits,
-and the storage-key document and every secret it names, each present and valid. Then it applies the
-whole set from what it read, without opening any file again, or, when any input failed, applies
-nothing: one failed input keeps every other input as it was too. The interconnect checks its
-credentials once more as it publishes them, against the clock, so a reload applies them first and a
-refusal there still leaves everything as it was.
-
-What a reload changes takes effect for new handshakes and lookups. Established client sessions and
-console connections keep running on the certificate they authenticated with, and a lookup under way
-finishes with the configuration it began with. A new interconnect certificate retires the
-connections between nodes gracefully, as [Cluster Interconnect](interconnect.md) describes, and new
-trust anchors republish the node's trust root. Files that hold what the node uses already change
-nothing at all: the connections, the resolver's answer cache and the adopted keys stay as they are.
-
-Each attempt logs one outcome at `info` or `warn`, naming the node: `node file reload applied` with
-the inputs it changed, `node file reload found no change`, `node file reload refused; the node keeps
-every file it had` with each input that failed and its reason, or `node file reload abandoned
-because the node is stopping`. A reason names an input by its role and never shows the bytes read,
-a secret, an inline document or a path to a secret. Signals that arrive while an attempt runs are
-served together by one more attempt; a signal that arrives while the node starts is held until it
-can serve it; and once the node's stop was requested, a signal reloads nothing. A stop never waits
-for an attempt that is still reading: the node abandons it, and a read the operating system keeps
-blocked, such as one of a named pipe or of an unresponsive network file system, ends with the
-process, which exits within its task grace period as [Process Exit](shutdown.md#process-exit)
-describes.
+A node reads the files its options name, its interconnect credentials, its listener certificates,
+its resolver files and its storage-key source, as it starts and again only when its process
+receives SIGHUP; nothing else starts a reload. A reload checks every file in one round and applies
+the whole set or none of it. [Node File Reload](node-file-reload.md) owns the contract: the options
+that take part, the checks and the apply, the outcomes the node logs, and the checklist for an
+option that adds a file a node reads.
 
 ## Typed Definitions And Defaults
 
@@ -1740,8 +1700,10 @@ The session listener's `--client-session-grpc-server-tls-cert` and `--client-ses
 group, with `NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_CERT` and `NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_KEY` as their environment variables. They
 have no default and are both required in HTTPS mode; HTTP mode refuses them. Resolution produces
 an HTTP transport or an HTTPS transport carrying both paths. Material is validated and loaded
-once before startup opens listeners; changing it requires a node restart. Console TLS paths have
-the same startup lifetime. TLS algorithm policy remains separate from these node-specific files.
+before startup opens listeners, and read again only when SIGHUP asks the node to [reload its
+files](node-file-reload.md), which presents a renewed pair to every later handshake without a
+restart. Console TLS paths follow the same lifetime. TLS algorithm policy remains separate from
+these node-specific files.
 
 The edge converts each group once, and the application carries the result: a `NodeIdentity` and a
 `NodeSettings` holding every group. The shutdown coordinator is derived from the shutdown timeout

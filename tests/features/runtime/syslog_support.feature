@@ -319,7 +319,7 @@ Feature: Syslog support
     Then within "30s" DESCRIBE EMITTER "invalid_syslog_forward" on the leader node contains
       """
       status: ERROR
-      detail: invalid Syslog TLS configuration: failed to parse TLS client private key
+      detail: invalid SYSLOG TLS configuration: failed to parse TLS client private key: TLS private key '
       """
 
     Examples:

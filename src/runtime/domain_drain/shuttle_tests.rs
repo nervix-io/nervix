@@ -107,7 +107,7 @@ fn shuttle_a_paused_domain_question_announces_its_part_drained_once_its_last_wor
         shuttle::future::block_on(async {
             let runtime = Runtime::default();
             let domain = domain();
-            runtime.record_applied_runtime_revision(PAUSING_REVISION);
+            runtime.record_applied_runtime_revision(PAUSING_REVISION, []);
             let buffer = emitter_buffer(&runtime, &domain);
             buffer.hold_for_test(HELD_MESSAGES);
             let mut generator =
@@ -119,7 +119,7 @@ fn shuttle_a_paused_domain_question_announces_its_part_drained_once_its_last_wor
             let asked = domain.clone();
             let question = nervix_primitives::task::spawn(async move {
                 asking
-                    .drain_paused_domain(&asked, PAUSING_REVISION, |status| {
+                    .drain_paused_domain(&asked, PAUSING_REVISION, &[], |status| {
                         announced.send_replace(Some(status));
                     })
                     .await
@@ -149,7 +149,7 @@ fn shuttle_a_paused_domain_question_waits_for_the_pausing_revision() {
         shuttle::future::block_on(async {
             let runtime = Runtime::default();
             let domain = domain();
-            runtime.record_applied_runtime_revision(PAUSING_REVISION - 1);
+            runtime.record_applied_runtime_revision(PAUSING_REVISION - 1, []);
             let applied = Arc::new(AtomicUsize::new(0));
             let (announced, mut readings) = watch::channel(None);
 
@@ -158,7 +158,7 @@ fn shuttle_a_paused_domain_question_waits_for_the_pausing_revision() {
             let observed = applied.clone();
             let question = nervix_primitives::task::spawn(async move {
                 asking
-                    .drain_paused_domain(&asked, PAUSING_REVISION, |status| {
+                    .drain_paused_domain(&asked, PAUSING_REVISION, &[], |status| {
                         assert_eq!(
                             observed.load(Ordering::SeqCst),
                             1,
@@ -173,7 +173,7 @@ fn shuttle_a_paused_domain_question_waits_for_the_pausing_revision() {
             let application = nervix_primitives::task::spawn(async move {
                 nervix_primitives::task::yield_now().await;
                 applied.store(1, Ordering::SeqCst);
-                applying.record_applied_runtime_revision(PAUSING_REVISION);
+                applying.record_applied_runtime_revision(PAUSING_REVISION, []);
             });
             application.await.assured(CHECK_TASK_JOINS);
             wait_for_drained_reading(&mut readings).await;
@@ -190,7 +190,7 @@ fn shuttle_a_cancelled_paused_domain_question_leaves_no_registration() {
         shuttle::future::block_on(async {
             let runtime = Runtime::default();
             let domain = domain();
-            runtime.record_applied_runtime_revision(PAUSING_REVISION);
+            runtime.record_applied_runtime_revision(PAUSING_REVISION, []);
             let buffer = emitter_buffer(&runtime, &domain);
             buffer.hold_for_test(1);
             let tracker = runtime.generator_activity_tracker(&domain);
@@ -199,7 +199,7 @@ fn shuttle_a_cancelled_paused_domain_question_leaves_no_registration() {
             let asked = domain.clone();
             let question = nervix_primitives::task::spawn(async move {
                 asking
-                    .drain_paused_domain(&asked, PAUSING_REVISION, |_| {})
+                    .drain_paused_domain(&asked, PAUSING_REVISION, &[], |_| {})
                     .await
             });
             nervix_primitives::task::yield_now().await;

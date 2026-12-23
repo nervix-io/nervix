@@ -107,13 +107,6 @@ fn capacity_eviction_and_creation_are_one_partition_table_revision() {
     assert!(after.entry(&b).is_none());
     assert!(after.entry(&c).is_some());
     assert_eq!(after.version, publication.version);
-    assert_eq!(
-        after
-            .apply(&publication)
-            .expect("duplicate is idempotent")
-            .version,
-        publication.version
-    );
 }
 
 #[test]
@@ -290,47 +283,6 @@ fn a_delayed_older_report_does_not_change_lru_order() {
     owner.place(tenant("C"), at(3));
     assert!(!owner.registry.contains_key(&a));
     assert!(owner.registry.contains_key(&b));
-}
-
-#[test]
-fn a_released_key_survives_expiry_until_the_claimant_forgets_it() {
-    let mut owner = ParametrizerPartition::new(
-        subject(),
-        NonZeroUsize::new(2).expect("positive limit"),
-        std::time::Duration::from_millis(5),
-        Vec::new(),
-        BranchRegistry::new(),
-    );
-    let a = tenant("A");
-    let created = owner.place(a.clone(), at(1));
-    let incarnation = created.incarnation;
-    let (released, draining) = owner.release(&a);
-    assert!(matches!(
-        released,
-        PartitionClaimOutcome::Released(ReleasedKey::Branch(_))
-    ));
-    let draining = draining.expect("first release publishes a drain");
-    assert_eq!(draining.changes[0].kind, BranchDecisionKind::Drain);
-    assert!(
-        owner.release(&a).1.is_none(),
-        "retry must keep the same lifetime"
-    );
-    assert!(
-        owner.expire(at(20)).is_none(),
-        "a claim cannot lose the held key"
-    );
-    assert_eq!(owner.registry.incarnation_of(&a), Some(incarnation));
-    let removed = owner.forget(&a).expect("forget publishes removal");
-    assert_eq!(removed.changes[0].kind, BranchDecisionKind::Remove);
-    assert!(owner.forget(&a).is_none(), "forget is idempotent");
-    let after = BranchTableView::default()
-        .apply(&created.publication.expect("creation was published"))
-        .expect("create")
-        .apply(&draining)
-        .expect("drain")
-        .apply(&removed)
-        .expect("remove");
-    assert!(after.entry(&a).is_none());
 }
 
 #[test]
@@ -542,7 +494,8 @@ fn a_lifetimes_wasm_record_changes_only_for_that_lifetime_and_ends_with_it() {
 }
 
 /// A processor that left the schedule takes its records with it; the records of the processors
-/// that remain stay, and the owner resynchronizes its followers with the changed entries.
+/// that remain stay, and the owner's table moves to a revision no follower confirmed, so each one
+/// gets the changed entries.
 #[test]
 fn a_processor_that_left_the_schedule_leaves_no_record_in_any_lifetime() {
     let mut owner = ParametrizerPartition::new(
@@ -562,7 +515,7 @@ fn a_processor_that_left_the_schedule_leaves_no_record_in_any_lifetime() {
             record.begin_generation(dropped.clone(), wasm_generation(3));
         })
         .expect("the owner holds the lifetime");
-    owner.needs_resync = false;
+    let before = owner.table.version;
 
     owner.forget_wasm_records_except(&BTreeSet::from([kept.clone()]));
 
@@ -573,12 +526,13 @@ fn a_processor_that_left_the_schedule_leaves_no_record_in_any_lifetime() {
         owner.table.branches.get(&a).map(|entry| entry.wasm.clone()),
         Some(BranchWasmStates::clone(&record))
     );
-    assert!(owner.needs_resync);
+    assert!(owner.table.version > before);
+    assert_eq!(owner.table.version, owner.registry.version());
 
-    owner.needs_resync = false;
+    let settled = owner.table.version;
     owner.forget_wasm_records_except(&BTreeSet::from([kept]));
-    assert!(
-        !owner.needs_resync,
+    assert_eq!(
+        owner.table.version, settled,
         "nothing left to forget changes nothing"
     );
 }
