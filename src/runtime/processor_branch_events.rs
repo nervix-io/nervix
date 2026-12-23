@@ -168,9 +168,8 @@ pub(super) enum EventEnd<T> {
 /// checkpoint its processor needs no live state for is answered at once. A handoff at rest is
 /// declined at once, because the branch is at work. Every other checkpoint, every other stop and the
 /// end of the channel are kept for the event's end, in the order they arrived: a planned stop still
-/// lets the event finish the work in hand. The drop that destroys the
-/// processor waits for nothing: the event is dropped where it waits, and what it was doing is
-/// thrown away.
+/// lets the event finish the work in hand. The drop that destroys the processor waits for nothing:
+/// the event is dropped where it waits, and what it was doing is thrown away.
 #[cfg_attr(
     nervix_lint,
     nervix::context(

@@ -31,8 +31,9 @@ use error_stack::{Report, ResultExt as _};
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use meticulous::OptionExt as _;
 use nervix_interconnect::{
-    PartitionKeyOfferRequest, PartitionKeyOfferResponse, PartitionTransitionAnswer,
-    PartitionTransitionRequest, PartitionTransitionResponse, UnitPartitionHoldings,
+    BranchClaimRequest, PartitionHoldingsRequest, PartitionHoldingsResponse,
+    PartitionKeyOfferRequest, PartitionKeyOfferResponse, PartitionTransitionRequest,
+    PartitionTransitionResponse, StateClaimRequest, UnitPartitionHoldings,
 };
 use nervix_models::{
     BranchShares, ClusterNodeName, CreateParametrizer, DescribeParametrizer, DomainName,
@@ -359,27 +360,23 @@ impl SessionServiceImpl {
         parametrizer: &ParametrizerName,
         epoch: PartitionEpochNumber,
     ) -> error_stack::Result<Vec<UnitPartitionHoldings>, TransitionHoldingsError> {
-        let unanswered = || TransitionHoldingsError::Unanswered {
-            node: owner.clone(),
-            parametrizer: parametrizer.clone(),
-        };
         let response = self
             .inner
             .interconnect
             .request(
                 owner,
-                PartitionTransitionRequest::Holdings {
+                PartitionHoldingsRequest {
                     domain: domain.clone(),
                     parametrizer: parametrizer.clone(),
                     epoch,
                 },
             )
             .await
-            .change_context_lazy(unanswered)?;
-        match response.result {
-            Ok(PartitionTransitionAnswer::Holdings(holdings)) => Ok(holdings),
-            Ok(_) | Err(_) => Err(Report::new(unanswered())),
-        }
+            .change_context_lazy(|| TransitionHoldingsError::Unanswered {
+                node: owner.clone(),
+                parametrizer: parametrizer.clone(),
+            })?;
+        Ok(response.units)
     }
 }
 
@@ -527,7 +524,8 @@ impl SessionServiceImpl {
 
 impl SessionServiceImpl {
     /// Answers a peer's partition-transition requests from this node's runtime: a holder's
-    /// release or forget of one key, a catalog page of the keys one unit holds for a claimant, the
+    /// release or forget of one key and a catalog page of the keys one unit holds for a claimant,
+    /// both for a parametrizer's keys and for the state processors and relays keep for them, the
     /// holdings of every unit of a parametrizer this node owns, and a key a holder offers a unit of
     /// this node.
     pub(super) fn register_partition_transition_handler(
@@ -536,15 +534,31 @@ impl SessionServiceImpl {
         let service = self.clone();
         self.inner
             .interconnect
-            .register_handler::<PartitionTransitionRequest, _, _>(move |_context, request| {
+            .register_handler::<BranchClaimRequest, _, _>(move |_context, request| {
+                let service = service.clone();
+                async move { service.answer_partition_claim_request(request.0).await }
+            })
+            .change_context(AppError::RegisterInterconnectRequestHandler)?;
+        let service = self.clone();
+        self.inner
+            .interconnect
+            .register_handler::<StateClaimRequest, _, _>(move |_context, request| {
+                let service = service.clone();
+                async move { service.answer_partition_claim_request(request.0).await }
+            })
+            .change_context(AppError::RegisterInterconnectRequestHandler)?;
+        let service = self.clone();
+        self.inner
+            .interconnect
+            .register_handler::<PartitionHoldingsRequest, _, _>(move |_context, request| {
                 let service = service.clone();
                 async move {
-                    PartitionTransitionResponse {
-                        result: service
-                            .inner
-                            .runtime
-                            .answer_partition_transition(request)
-                            .await,
+                    PartitionHoldingsResponse {
+                        units: service.inner.runtime.partition_transition_holdings(
+                            &request.domain,
+                            &request.parametrizer,
+                            request.epoch,
+                        ),
                     }
                 }
             })
@@ -565,6 +579,19 @@ impl SessionServiceImpl {
                 }
             })
             .change_context(AppError::RegisterInterconnectRequestHandler)
+    }
+
+    async fn answer_partition_claim_request(
+        &self,
+        request: PartitionTransitionRequest,
+    ) -> PartitionTransitionResponse {
+        PartitionTransitionResponse {
+            result: self
+                .inner
+                .runtime
+                .answer_partition_transition(request)
+                .await,
+        }
     }
 }
 

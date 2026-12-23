@@ -122,6 +122,14 @@ impl ProcessorPartitionMoves {
     /// Takes up `offered`, a key its holder still holds, as the unit's own work, which `work`
     /// counts. The key is claimed with the ordinary steps, unless this unit holds it already or
     /// its claim is in flight.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a holder offers a key it holds outside its partition at most twice per \
+                      expiry scan"
+        )
+    )]
     pub(in crate::runtime) fn take_offer(
         &mut self,
         context: &ProcessorRuntimeContext,
@@ -208,6 +216,13 @@ impl ProcessorPartitionMoves {
     /// Ends the offered claim that `claim` reports on when a running step of the unit would hold the
     /// report, and all the unit's input behind it, and no input waits for the claim. Returns every
     /// other report, which waits for the step.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "an offered claim gives way to the unit's step once"
+        )
+    )]
     pub(in crate::runtime) fn give_way(
         &mut self,
         context: &ProcessorRuntimeContext,

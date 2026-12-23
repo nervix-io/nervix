@@ -285,8 +285,9 @@ impl ClaimedLifecycleSave {
 /// lifecycle the node holds.
 ///
 /// The write takes no part in a backup's publication fence. The cut of a quiesced domain waits for
-/// the input this save holds back, and every cut reads all lifecycles and checkpoints from one view
-/// of the store, where a claimed key's checkpoint is stored before a lifecycle names the key.
+/// the claims this save settles, with the input they hold back, and every cut reads all lifecycles
+/// and checkpoints from one view of the store, where a claimed key's checkpoint is stored before a
+/// lifecycle names the key.
 ///
 /// The save can wait for its place while its unit's owner history goes on, so the lifecycle takes
 /// the history the unit is in once it is encoded, and not the one the save began in.

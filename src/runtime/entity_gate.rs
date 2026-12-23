@@ -1900,7 +1900,13 @@ impl Runtime {
     /// drains, so a unit that counts its work first and reads this afterwards starts nothing the
     /// drain does not see.
     pub(super) fn gates_unit(&self, domain: &DomainName, unit: &NodeUnitRef) -> bool {
-        self.inner.entity_gate_holds.iter().any(|entry| {
+        let mut holds = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one offered key reads the operations that keep a gate on this node, at most twice \
+             per expiry scan, and releases the map before it goes on",
+            self.inner.entity_gate_holds.iter()
+        );
+        holds.any(|entry| {
             let scope = entry.value().scope();
             scope.domain == *domain && scope.targets.contains(unit)
         })

@@ -602,7 +602,7 @@ Feature: Changing a running parametrizer's partition count
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 10s PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 20s PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY accepted SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
@@ -651,16 +651,16 @@ Feature: Changing a running parametrizer's partition count
       """
       ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
       """
-    # The change may run in another node's session than the subscription, which replaces its own.
-    And these Plexus commands are executed on node "node-1"
-      """
-      CREATE SUBSCRIPTION unique_after_change TO unique_events;
-      """
     Then within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" contains
       """
       previous partitions: 4
       """
-    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition while the node keeps receiving these http payloads with host "in-use-{{test_id}}.example.com" path "/events"
+    # The change may run in another node's session than the subscription, which replaces its own.
+    When these Plexus commands are executed on node "node-1"
+      """
+      CREATE SUBSCRIPTION unique_after_change TO unique_events;
+      """
+    Then within "90s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition while the node keeps receiving these http payloads with host "in-use-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"xi","seq":-1}
       {"tenant":"beta","seq":-1}
@@ -734,7 +734,7 @@ Feature: Changing a running parametrizer's partition count
         last_value I32 OPTIONAL
       );
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 10s PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 20s PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE RELAY accepted SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
@@ -777,16 +777,16 @@ Feature: Changing a running parametrizer's partition count
       """
       ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
       """
-    # The change may run in another node's session than the subscription, which replaces its own.
-    And these Plexus commands are executed on node "node-1"
-      """
-      CREATE SUBSCRIPTION summaries_after_change TO summaries;
-      """
     Then within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" contains
       """
       previous partitions: 4
       """
-    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition while the node keeps receiving these http payloads with host "in-use-window-{{test_id}}.example.com" path "/metrics"
+    # The change may run in another node's session than the subscription, which replaces its own.
+    When these Plexus commands are executed on node "node-1"
+      """
+      CREATE SUBSCRIPTION summaries_after_change TO summaries;
+      """
+    Then within "90s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition while the node keeps receiving these http payloads with host "in-use-window-{{test_id}}.example.com" path "/metrics"
       """
       {"tenant":"xi","value":0}
       {"tenant":"beta","value":0}

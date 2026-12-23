@@ -1,0 +1,4 @@
+services:
+  nervix-3:
+    environment:
+      NERVIX_NODE_MEMORY_LIMIT: 1GiB

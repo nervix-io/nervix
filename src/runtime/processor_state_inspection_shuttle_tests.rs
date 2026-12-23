@@ -230,6 +230,9 @@ async fn branch_task(
                 Some(ProcessorBranchCommand::Checkpoint { .. }) => {
                     panic!("the model never asks its branch for a checkpoint between batches");
                 }
+                Some(ProcessorBranchCommand::HandOffAtRest(_)) => {
+                    panic!("the model never offers its branch to another unit");
+                }
             },
             changed = held_rows.changed(), if watching_ordering => {
                 if changed.is_err() {

@@ -104,6 +104,14 @@ impl PartitionKeyOffers {
     /// Under an inherited count nobody knows the partition of a key before a record shows it, and a
     /// table that names the key under the current count proves such a record. No idle key looks like
     /// that, so the unit offers from its first scan on.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a unit in a partition transition begins its offers once and offers after \
+                      expiry scans only"
+        )
+    )]
     pub(super) fn begin(
         runtime: &Runtime,
         domain: &DomainName,
