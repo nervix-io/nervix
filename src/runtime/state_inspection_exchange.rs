@@ -151,8 +151,8 @@ fn page_stream(
 
 /// The page stream of a `reply` without bodies, such as an owner's typed refusal. It holds nothing
 /// else while it waits for the room its descriptor and the descriptor's length take. The reply is
-/// the owner's answer to a read it already served, so a full bulk queue holds its encoding back;
-/// the caller's reset of the page stream ends the wait.
+/// the owner's answer to a read it already served, so a busy semaphore holds its encoding back; the
+/// caller's reset of the page stream ends the wait.
 async fn stream_without_bodies<R: RkyvMessage>(
     executor: &Executor,
     reply: R,
@@ -204,8 +204,8 @@ impl BodyCharges {
     ) -> Result<PartBody, Report<StreamHandlerError>> {
         let wanted = body_charge(payload, self.framing, limit);
         let charge = take_body_charge(executor, &mut self.remaining, wanted).await?;
-        // The part holds rows the owner already read, so a full bulk queue holds its encoding
-        // back; the caller's reset of the page stream ends the wait.
+        // The part holds rows the owner already read, so a busy semaphore holds its encoding back;
+        // the caller's reset of the page stream ends the wait.
         let encoded = part
             .encode_arrow_snapshot_section_within(executor, INSPECTION_SEMAPHORE, charge)
             .await;
@@ -312,7 +312,7 @@ async fn section_bodies(
 
 /// Checks `body` against the digest its descriptor names, on the calling task in cooperative units
 /// before anything decodes it, holding `charge`, memory the caller already holds for the check, and
-/// gives that charge back with the body. The caller's own read deadline ends the check between two
+/// gives that charge back with the body. A caller that gives the read up ends the check between two
 /// of its units.
 async fn verified_body_within(
     body: ChargedBytes,
@@ -476,9 +476,8 @@ async fn read_descriptor<R: RkyvMessage>(
         .split(header_length)
         .change_context(StatePageExchangeError::Admission)?;
     let header = read_admitted(stream, bytes_charge, header_length).await?;
-    // The reply is the owner's answer to a read it already served, so a full bulk queue holds its
-    // decoding back rather than discarding that answer; the caller's own read deadline bounds the
-    // wait.
+    // The reply is the owner's answer to a read it already served, so a busy semaphore holds its
+    // decoding back rather than discarding that answer, also past `deadline`.
     let (reply, decoded_charge) = R::decode_rkyv_charged_within(
         executor.clone(),
         INSPECTION_SEMAPHORE,
@@ -535,8 +534,8 @@ impl ReceivedBodies<'_> {
             self.offset = end;
             let charge = self.decoding_charge(schema, identity.bytes)?;
             let (body, charge) = verified_body_within(body, identity.clone(), charge).await?;
-            // The body holds rows the owner already read, so a full bulk queue holds its decoding
-            // back; the caller's own read deadline bounds the wait.
+            // The body holds rows the owner already read, so a busy semaphore holds its decoding
+            // back, also past the reader's deadline.
             let (decoded, charge) = RuntimeRecordBatch::decode_arrow_snapshot_section_within(
                 executor,
                 INSPECTION_SEMAPHORE,

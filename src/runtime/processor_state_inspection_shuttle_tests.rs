@@ -3,17 +3,17 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** The protocol invariants of a branch-state inspection: a request the branch task
-//!   takes is answered once, with a copy of whole batches in the order they arrived; a request the
-//!   task takes while a batch waits for capacity is answered without waiting for that batch; a
-//!   request the task no longer takes is refused rather than left waiting; a task that has ended
-//!   answers nothing; a drop throws away a batch that waits, while a planned stop waits for it; a
-//!   key the unit ends releases every held row once, in that key's order, whether the branch sees
-//!   the end before its handoff or only at the handoff's finalizing flush, and every row that
-//!   reaches the branch after the end leaves with its own batch.
+//!   takes is answered once, with a view of the whole batches the branch had finished, in the order
+//!   they arrived; a request the task takes while a batch waits for capacity is answered without
+//!   waiting for that batch; a request the task no longer takes is refused rather than left
+//!   waiting; a task that has ended answers nothing; a drop throws away a batch that waits, while a
+//!   planned stop waits for it; a key the unit ends releases every held row once, in that key's
+//!   order, whether the branch sees the end before its handoff or only at the handoff's finalizing
+//!   flush, and every row that reaches the branch after the end leaves with its own batch.
 //! - **Depends on.** The production inspection request and answer, the production reorderer buffer
-//!   and its ready copy, the production driver that answers commands beside a batch, the
-//!   production signal a unit ends its held rows' key with, the boundary's channels and the server
-//!   Shuttle runner.
+//!   and its snapshot, the production driver that answers commands beside a batch, the production
+//!   signal a unit ends its held rows' key with, the boundary's channels and the server Shuttle
+//!   runner.
 //! - **Must not know.** Owner pages, Row frames, sessions or the interconnect.
 
 #![cfg_attr(
@@ -21,11 +21,9 @@
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 
-// Unmodeled atomics are not Shuttle scheduling points, so the end the branch task records changes in
-// the same scheduling step as the loop exit it records.
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_models::{ModelKind, ParseAsType, Timestamp};
-use nervix_primitives::unmodeled::sync::atomic::{AtomicBool, Ordering};
+use nervix_primitives::unmodeled::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::*;
 use crate::{
@@ -44,7 +42,7 @@ const MODEL_TASK_JOINS: &str =
     "Shuttle fails the whole execution when a model task panics, so no join observes one";
 /// Batches the source hands the branch task while inspections race them.
 const BATCHES: u64 = 2;
-/// Rows in every batch, so a copy that holds a partial batch is detectable.
+/// Rows in every batch, so a view that holds a partial batch is detectable.
 const ROWS_PER_BATCH: u64 = 2;
 /// Inspections the reader makes while the batches arrive and the task ends.
 const INSPECTIONS: usize = 2;
@@ -102,6 +100,15 @@ fn keyed_batch(
         batch,
         Arc::new(super::super::ReordererOrdering::new(order, None)),
     )
+}
+
+/// What a model branch task recorded of its own progress. These atomics are not Shuttle scheduling
+/// points, so a record changes in the same scheduling step as what it records.
+#[derive(Default)]
+struct BranchProgress {
+    /// The batches the branch has finished.
+    finished: AtomicU64,
+    ended: AtomicBool,
 }
 
 /// What a reorderer branch whose one route holds what `buffer` holds answers an inspection with.
@@ -186,9 +193,9 @@ fn release_held(buffer: &mut ReordererOutputBuffer, released: &mut Vec<RelayReco
 }
 
 /// A reorderer branch task served the way the production one serves its channels: between batches
-/// it prefers its commands to its next batch and answers an inspection from the ready copy of its
+/// it prefers its commands to its next batch and answers an inspection from a snapshot of its
 /// buffer; it runs each batch through the production driver beside its commands, answering an
-/// inspection from the copy it took as the batch began and keeping every stop but a drop for the
+/// inspection from the view it took as the batch began and keeping every stop but a drop for the
 /// batch's end, and tells `taken`, when given, that it holds the batch; and it ends on a stop or a
 /// drop. It follows the unit's `held_rows` as the production one does: when the key ends it
 /// releases every row it holds in that key's order, and every batch that reaches it afterwards
@@ -200,11 +207,10 @@ async fn branch_task(
     mut capacity: Capacity,
     mut held_rows: watch::Receiver<HeldRowOrdering>,
     taken: Option<mpsc::Sender<()>>,
-    ended: StdArc<AtomicBool>,
+    progress: StdArc<BranchProgress>,
 ) -> ModelBranchEnd {
     let mut buffer = ReordererOutputBuffer::default();
     let mut released = Vec::new();
-    let mut events = HandledEvents::default();
     let mut deferred = DeferredCommands::new();
     let mut receiving = true;
     let mut ordering = HeldRowOrdering::observe(&mut held_rows);
@@ -224,7 +230,7 @@ async fn branch_task(
             biased;
             command = commands.recv() => match command {
                 Some(ProcessorBranchCommand::Inspect { response }) => {
-                    answer_branch_state(response, 1, events, held_view(&mut buffer));
+                    answer_branch_state(response, held_view(&mut buffer));
                 }
                 Some(ProcessorBranchCommand::Stop(_)) | None => break BranchEnd::Stopped,
                 Some(ProcessorBranchCommand::Checkpoint { .. }) => {
@@ -244,12 +250,9 @@ async fn branch_task(
             received = input.recv(), if receiving => match received {
                 Some((batch, order)) => {
                     let boundary = EventBoundary {
-                        incarnation: 1,
-                        events,
                         held: held_view(&mut buffer),
                         checkpoints,
                     };
-                    events.record();
                     let end = {
                         let event = std::pin::pin!(async {
                             capacity.wait().await;
@@ -263,6 +266,7 @@ async fn branch_task(
                             .means_peer_left("model drop requester");
                         break BranchEnd::Dropped;
                     }
+                    progress.finished.fetch_add(1, Ordering::Relaxed);
                     if ordering == HeldRowOrdering::Ends {
                         release_held(&mut buffer, &mut released);
                     }
@@ -276,7 +280,7 @@ async fn branch_task(
             },
         }
     };
-    ended.store(true, Ordering::Relaxed);
+    progress.ended.store(true, Ordering::Relaxed);
     if end == BranchEnd::Stopped && HeldRowOrdering::current(&held_rows) == HeldRowOrdering::Ends {
         release_held(&mut buffer, &mut released);
     }
@@ -287,39 +291,80 @@ async fn branch_task(
     }
 }
 
-/// A read of every row a branch holds.
-fn unbounded_read() -> BranchStateRead {
-    BranchStateRead {
-        skip: 0,
-        max_rows: usize::MAX,
-        max_bytes: u64::MAX,
-    }
+/// What one inspection showed, and the batches the branch had finished around it.
+struct Inspected {
+    /// The order keys of the rows in the view, in the order the view lists them.
+    keys: Vec<u64>,
+    /// The batches the branch had finished before the request was made.
+    finished_before: u64,
+    /// The batches the branch had finished once the answer had arrived.
+    finished_after: u64,
 }
 
-/// Asserts that `copy` holds exactly the whole batches the branch had handled when it took the
-/// copy, every row in the order the batches arrived.
-fn assert_whole_batches_in_arrival_order(copy: BranchStateCopy) {
-    let HeldRowsKind::Reorderer { rows, .. } = copy.held.kind else {
-        panic!("a reorderer answers with reorderer rows");
-    };
-    let copied = u64::try_from(rows.len()).assured("bounded rows fit u64");
-    assert_eq!(copied, copy.held.rows, "an unbounded copy holds every row");
-    assert_eq!(
-        copied,
-        copy.events * ROWS_PER_BATCH,
-        "the copy holds exactly the whole batches the task had handled"
-    );
-    for (position, row) in rows.iter().enumerate() {
-        let arrival = u64::try_from(position).assured("bounded rows fit u64");
-        assert_eq!(
-            row.key,
-            vec![ReorderKeyPart::UInt64(arrival)],
-            "the copy keeps the arrival order of the batches it holds"
+impl Inspected {
+    /// Asks the branch `task` what it holds, or why it answers nothing.
+    async fn of(
+        task: &ProcessorBranchTask,
+        progress: &BranchProgress,
+    ) -> error_stack::Result<Self, BranchStateReadError> {
+        let finished_before = progress.finished.load(Ordering::Relaxed);
+        let view = inspect_branch_view(task).await?;
+        let finished_after = progress.finished.load(Ordering::Relaxed);
+        let HeldRowsView::Reorderer(held) = view else {
+            panic!("a reorderer answers with reorderer rows");
+        };
+        let mut keys = Vec::new();
+        for route in held.routes.as_deref().unwrap_or_default() {
+            for batch in route.batches.entries() {
+                for row in batch.row_order.iter() {
+                    let [ReorderKeyPart::UInt64(key)] = row.key.as_slice() else {
+                        panic!("every model row has one number for its order key");
+                    };
+                    keys.push(*key);
+                }
+            }
+        }
+        Ok(Self {
+            keys,
+            finished_before,
+            finished_after,
+        })
+    }
+
+    /// Asserts that the view holds the whole batches the branch had finished when it answered:
+    /// every batch it had finished when it was asked, none it finished after its answer, and every
+    /// row in the order the batches arrived, with the key `keys` gave it.
+    fn assert_whole_batches(&self, keys: KeyOrder) {
+        let rows = u64::try_from(self.keys.len()).assured("bounded rows fit u64");
+        assert_eq!(rows % ROWS_PER_BATCH, 0, "the view holds whole batches");
+        let batches = rows / ROWS_PER_BATCH;
+        assert!(
+            (self.finished_before..=self.finished_after).contains(&batches),
+            "the view holds {batches} batches, though the branch had finished {} when it was \
+             asked and {} when its answer arrived",
+            self.finished_before,
+            self.finished_after,
         );
+        for (arrival, key) in (0..).zip(&self.keys) {
+            assert_eq!(
+                *key,
+                keys.key(arrival),
+                "the view keeps the arrival order of the batches it holds"
+            );
+        }
     }
 }
 
-/// The branch handle a reader inspects through, the model task it reaches, and the task's end.
+/// Asserts that `answer` is the refusal of a branch that takes no request any more.
+fn assert_refused_as_ended(error: &Report<BranchStateReadError>) {
+    assert!(
+        matches!(error.current_context(), BranchStateReadError::Ended),
+        "a request the task no longer takes is refused as ended: {error:?}"
+    );
+}
+
+/// The branch handle a reader inspects through, the model task it reaches, and what the task
+/// recorded of its progress.
 struct ModelBranch {
     task: StdArc<ProcessorBranchTask>,
     commands: mpsc::Sender<ProcessorBranchCommand>,
@@ -327,7 +372,7 @@ struct ModelBranch {
     /// The unit's side of the signal its branches read at their finalizing flush.
     held_rows: watch::Sender<HeldRowOrdering>,
     branch: nervix_primitives::task::JoinHandle<ModelBranchEnd>,
-    ended: StdArc<AtomicBool>,
+    progress: StdArc<BranchProgress>,
 }
 
 impl ModelBranch {
@@ -348,14 +393,14 @@ impl ModelBranch {
         });
         let (batches, batch_requests) = mpsc::channel(1);
         let (held_rows, held_rows_receiver) = watch::channel(HeldRowOrdering::Continues);
-        let ended = StdArc::new(AtomicBool::new(false));
+        let progress = StdArc::new(BranchProgress::default());
         let branch = nervix_primitives::task::spawn(branch_task(
             command_requests,
             batch_requests,
             capacity,
             held_rows_receiver,
             taken,
-            ended.clone(),
+            progress.clone(),
         ));
         Self {
             task,
@@ -363,7 +408,7 @@ impl ModelBranch {
             batches,
             held_rows,
             branch,
-            ended,
+            progress,
         }
     }
 }
@@ -380,7 +425,7 @@ fn inspections_racing_batches_and_the_end() {
             batches,
             held_rows: _unit,
             branch,
-            ended,
+            progress,
         } = model;
         let source = nervix_primitives::task::spawn(async move {
             for index in 0..BATCHES {
@@ -392,22 +437,19 @@ fn inspections_racing_batches_and_the_end() {
         });
         let inspector = {
             let task = task.clone();
-            let ended = ended.clone();
+            let progress = progress.clone();
             nervix_primitives::task::spawn(async move {
                 for _ in 0..INSPECTIONS {
-                    let ended_before = ended.load(Ordering::Relaxed);
-                    match read_branch_state(&task, unbounded_read()).await {
-                        Ok(copy) => {
+                    let ended_before = progress.ended.load(Ordering::Relaxed);
+                    match Inspected::of(&task, &progress).await {
+                        Ok(inspected) => {
                             assert!(
                                 !ended_before,
                                 "a branch task that ended before the request answered it"
                             );
-                            assert_whole_batches_in_arrival_order(copy);
+                            inspected.assert_whole_batches(KeyOrder::Arrival);
                         }
-                        Err(error) => assert!(
-                            matches!(error.current_context(), BranchStateReadError::Ended),
-                            "a request the task no longer takes is refused as ended: {error:?}"
-                        ),
+                        Err(error) => assert_refused_as_ended(&error),
                     }
                 }
             })
@@ -425,23 +467,11 @@ fn inspections_racing_batches_and_the_end() {
             ended_branch.released.is_empty(),
             "a key that continues releases nothing"
         );
-        assert!(ended.load(Ordering::Relaxed));
+        assert!(progress.ended.load(Ordering::Relaxed));
         inspector.await.assured(MODEL_TASK_JOINS);
-        let late = read_branch_state(
-            &task,
-            BranchStateRead {
-                skip: 0,
-                max_rows: 1,
-                max_bytes: u64::MAX,
-            },
-        )
-        .await;
-        match late {
+        match Inspected::of(&task, &progress).await {
             Ok(_) => panic!("an inspection after the task ended is refused, never answered"),
-            Err(error) => assert!(
-                matches!(error.current_context(), BranchStateReadError::Ended),
-                "an inspection after the task ended is refused as ended: {error:?}"
-            ),
+            Err(error) => assert_refused_as_ended(&error),
         }
     });
 }
@@ -482,14 +512,14 @@ fn an_inspection_and_a_stop_while_a_batch_waits_for_room(while_waiting: WhileWai
             .await
             .assured("the branch takes its first batch");
         is_waiting.await.assured("the first batch waits for room");
-        let copy = read_branch_state(&model.task, unbounded_read())
+        let inspected = Inspected::of(&model.task, &model.progress)
             .await
             .assured("a branch answers an inspection while its batch waits for room");
         assert_eq!(
-            copy.events, 0,
-            "the copy names the state before the waiting batch"
+            inspected.finished_after, 0,
+            "the answer waited for no room the batch waits for"
         );
-        assert_whole_batches_in_arrival_order(copy);
+        inspected.assert_whole_batches(KeyOrder::Arrival);
         match while_waiting {
             WhileWaiting::Inspection => {
                 room.send(())
@@ -512,12 +542,15 @@ fn an_inspection_and_a_stop_while_a_batch_waits_for_room(while_waiting: WhileWai
                     .await
                     .assured("the branch takes a stop while its batch waits");
                 // The stop is kept for the batch's end, and the branch still answers inspections.
-                let copy = read_branch_state(&model.task, unbounded_read())
+                let inspected = Inspected::of(&model.task, &model.progress)
                     .await
                     .assured("a branch keeping a stop for its batch's end still answers");
-                assert_eq!(copy.events, 0);
                 assert!(
-                    !model.ended.load(Ordering::Relaxed),
+                    inspected.keys.is_empty(),
+                    "the view holds nothing of the batch that waits"
+                );
+                assert!(
+                    !model.progress.ended.load(Ordering::Relaxed),
                     "a planned stop waits for the batch in hand"
                 );
                 room.send(())
@@ -579,59 +612,43 @@ fn sequences(batch: &RelayRecordBatch) -> Vec<u64> {
     values.values().to_vec()
 }
 
-/// Asserts that `copy` holds exactly the whole batches the branch had handled when it took the
-/// copy, in the order they arrived, each row with the reversed key it arrived with.
-fn assert_whole_reversed_batches(copy: BranchStateCopy) {
-    let HeldRowsKind::Reorderer { rows, .. } = copy.held.kind else {
-        panic!("a reorderer answers with reorderer rows");
-    };
-    let copied = u64::try_from(rows.len()).assured("bounded rows fit u64");
-    assert_eq!(
-        copied,
-        copy.events * ROWS_PER_BATCH,
-        "the copy holds exactly the whole batches the task had handled"
-    );
-    for (position, row) in rows.iter().enumerate() {
-        let arrival = u64::try_from(position).assured("bounded rows fit u64");
-        assert_eq!(
-            row.key,
-            vec![ReorderKeyPart::UInt64(KeyOrder::Reversed.key(arrival))],
-            "the copy keeps the arrival order of the batches it holds"
-        );
-    }
-}
-
-/// Asserts what an inspection of a branch whose key may end answers. A copy holds the whole batches
-/// the branch had handled, in arrival order, until the branch sees the end of the key; then it
-/// releases them all at once, and every batch it takes afterwards with that batch.
+/// Asserts what an inspection of a branch whose key may end answers. A view holds the whole batches
+/// the branch had finished, in arrival order, until the branch sees the end of the key; then the
+/// branch releases them all at once, and every batch it takes afterwards with that batch.
 ///
 /// The branch sees the end at its next turn, so a batch it took in the turn the end arrived waits
-/// for that turn: with the key ended before any row, a copy holds nothing or that first batch
+/// for that turn: with the key ended before any row, a view holds nothing or that first batch
 /// alone, because the source sends the second only once the branch holds the first. With the key
-/// ended before the handoff, the end follows every batch, so a copy taken after the release has
-/// handled every batch and holds nothing. `key_ended` is the unit's signal as the inspector read it
-/// after the answer arrived: the end the branch saw had changed it before the branch answered, so
-/// a copy that lost its rows while the signal still continued fails.
-fn assert_copy_under_key(copy: BranchStateCopy, key_ends: KeyEnds, key_ended: bool) {
-    let HeldRowsKind::Reorderer { rows, .. } = &copy.held.kind else {
-        panic!("a reorderer answers with reorderer rows");
-    };
+/// ended before the handoff, the end follows every batch, so a branch that has released its rows
+/// had finished every batch and holds nothing. `key_ended` is the unit's signal as the inspector
+/// read it after the answer arrived: the end the branch saw had changed it before the branch
+/// answered, so a view that lost its rows while the signal still continued fails.
+fn assert_view_under_key(inspected: &Inspected, key_ends: KeyEnds, key_ended: bool) {
     match key_ends {
-        KeyEnds::Never => assert_whole_reversed_batches(copy),
+        KeyEnds::Never => inspected.assert_whole_batches(KeyOrder::Reversed),
         KeyEnds::BeforeRows => {
-            if !rows.is_empty() {
-                assert_eq!(
-                    copy.events, 1,
-                    "only the first batch can reach the branch before it sees a key that ended \
-                     before any row"
-                );
-                assert_whole_reversed_batches(copy);
+            if inspected.keys.is_empty() {
+                return;
             }
+            let mut first_batch = Vec::new();
+            for arrival in 0..ROWS_PER_BATCH {
+                first_batch.push(KeyOrder::Reversed.key(arrival));
+            }
+            assert_eq!(
+                inspected.keys, first_batch,
+                "only the first batch can reach the branch before it sees a key that ended before \
+                 any row"
+            );
+            assert!(
+                inspected.finished_after > 0,
+                "a branch shows a batch only once it has finished it"
+            );
         }
         KeyEnds::BeforeHandoff => {
-            let released = key_ended && rows.is_empty() && copy.events == BATCHES;
+            let released =
+                key_ended && inspected.keys.is_empty() && inspected.finished_after == BATCHES;
             if !released {
-                assert_whole_reversed_batches(copy);
+                inspected.assert_whole_batches(KeyOrder::Reversed);
             }
         }
     }
@@ -667,7 +684,7 @@ fn a_branch_releases_its_held_rows_once_when_its_key_ends(key_ends: KeyEnds) {
             batches,
             held_rows,
             branch,
-            ended,
+            progress,
         } = model;
         if key_ends == KeyEnds::BeforeRows {
             HeldRowOrdering::end(&held_rows);
@@ -686,25 +703,20 @@ fn a_branch_releases_its_held_rows_once_when_its_key_ends(key_ends: KeyEnds) {
             }
         });
         let inspector = {
-            let task = task.clone();
-            let ended = ended.clone();
             let key = held_rows.subscribe();
             nervix_primitives::task::spawn(async move {
                 for _ in 0..INSPECTIONS {
-                    let ended_before = ended.load(Ordering::Relaxed);
-                    match read_branch_state(&task, unbounded_read()).await {
-                        Ok(copy) => {
+                    let ended_before = progress.ended.load(Ordering::Relaxed);
+                    match Inspected::of(&task, &progress).await {
+                        Ok(inspected) => {
                             assert!(
                                 !ended_before,
                                 "a branch task that ended before the request answered it"
                             );
                             let key_ended = HeldRowOrdering::current(&key) == HeldRowOrdering::Ends;
-                            assert_copy_under_key(copy, key_ends, key_ended);
+                            assert_view_under_key(&inspected, key_ends, key_ended);
                         }
-                        Err(error) => assert!(
-                            matches!(error.current_context(), BranchStateReadError::Ended),
-                            "a request the task no longer takes is refused as ended: {error:?}"
-                        ),
+                        Err(error) => assert_refused_as_ended(&error),
                     }
                 }
             })

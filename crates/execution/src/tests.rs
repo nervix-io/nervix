@@ -1472,6 +1472,23 @@ async fn a_job_runs_inline_or_behind_its_semaphore_as_its_form_says() {
     assert_eq!((control.admitted, control.completed), (1, 1));
 }
 
+/// A job whose time follows the items it visits runs inline for as many as one cooperative unit
+/// holds, and behind its semaphore for one more.
+#[test]
+fn a_job_of_items_runs_inline_for_one_cooperative_unit() {
+    let form = |items| crate::CpuForm::for_items(items, CpuSemaphore::Control);
+    for items in [0, 1, crate::COOPERATIVE_UNIT_ITEMS] {
+        assert_eq!(form(items), crate::CpuForm::Inline, "{items} items");
+    }
+    for items in [crate::COOPERATIVE_UNIT_ITEMS + 1, usize::MAX] {
+        assert_eq!(
+            form(items),
+            crate::CpuForm::Behind(CpuSemaphore::Control),
+            "{items} items"
+        );
+    }
+}
+
 #[cfg(not(feature = "turmoil"))]
 async fn connector_blocking_isolation() {
     let executor = small_executor();

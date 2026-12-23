@@ -32,6 +32,8 @@ mod page;
 mod restored;
 
 #[cfg(test)]
+mod cost_tests;
+#[cfg(test)]
 pub(in crate::runtime) mod fixtures;
 #[cfg(test)]
 mod tests;

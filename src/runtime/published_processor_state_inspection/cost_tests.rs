@@ -12,7 +12,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use nervix_execution::{ExecutionOverrides, ExecutionSettings, Executor};
+use nervix_execution::Executor;
 use nervix_models::{SessionBounds, StateInspectionSettings, StateTableRef};
 use nervix_primitives::{
     sync::atomic::{AtomicBool, Ordering},
@@ -22,7 +22,10 @@ use nervix_primitives::{
 use super::{fixtures::LatencyWindows, *};
 use crate::runtime::{
     WindowCopy, WindowSavePace,
-    state_table_read::{StateTablePage, StateTableRead, fixtures::layout},
+    state_table_read::{
+        StateTablePage, StateTableRead,
+        fixtures::{executor_for_whole_pages, layout},
+    },
 };
 
 /// Retained rows, each with its own input record. At the default row bound a page returns all.
@@ -34,9 +37,6 @@ const PAYLOAD_BYTES: usize = 63 * 1024;
 const PUBLICATIONS: usize = 512;
 /// Samples of each configuration.
 const SAMPLES: usize = 5;
-/// The node whose executor the measurement uses. Its bulk class, a thirty-second of 8 GiB,
-/// holds the gathered columns, selection views and run records for a page at the transfer bound.
-const NODE_MEMORY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 #[test]
 #[ignore = "same-host window inspection cost beside the branch task's publications"]
@@ -81,15 +81,7 @@ impl MeasuredWindow {
 }
 
 async fn measure() {
-    let config = ExecutionSettings::resolve(
-        ExecutionOverrides::default(),
-        None,
-        std::num::NonZeroU64::new(NODE_MEMORY_BYTES),
-    )
-    .assured("the declared defaults resolve for an 8 GiB node")
-    .config();
-    let executor = Executor::new(config).assured("the resolved budgets hold their operations");
-    let measured = StdArc::new(MeasuredWindow::new(executor));
+    let measured = StdArc::new(MeasuredWindow::new(executor_for_whole_pages()));
     let windows = &measured.windows;
     let window = windows.window(None, 0..ROWS, PAYLOAD_BYTES);
     // A page measures each row as the owner does: its input and argument payload and 16 bytes.

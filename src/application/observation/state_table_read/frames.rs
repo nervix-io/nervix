@@ -370,3 +370,512 @@ impl<'a> PageRows<'a> {
         Some((&batch.columns, row))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU16;
+
+    use arrow_array::{ArrayRef, Int64Array};
+    use arrow_schema::Schema;
+    use meticulous::ResultExt as _;
+    use nervix_client_wire::{CellWriter, WireEncodeError};
+    use nervix_interconnect::StateTableCopies;
+    use nervix_models::{
+        ExternalPartition, FieldName, InheritedPartitionOrigin, ParametrizerName, ParseAsType,
+        ResolvedParametrizerPartitions, SchemaField, StateTableRowPosition, StateTableRowPositions,
+        Unit,
+    };
+    use nervix_primitives::sync::StdArc;
+    use nonzero_ext::nonzero;
+
+    use super::*;
+    use crate::{
+        application::observation::state_table_read::lanes::KeyMovement,
+        runtime_schema::RuntimeValue,
+    };
+
+    /// The unit the pages of these tests come from.
+    const SOURCE: LaneSource = LaneSource {
+        unit: Unit::partition(3),
+        copies: StateTableCopies::Held,
+    };
+
+    const UNBOUNDED: PageBounds = PageBounds {
+        after: None,
+        until: None,
+        bytes: usize::MAX,
+    };
+
+    fn name(text: &str) -> FieldName {
+        FieldName::parse(text).assured("the test's field names are valid")
+    }
+
+    fn field(text: &str, ty: ParseAsType) -> SchemaField {
+        SchemaField {
+            name: name(text),
+            ty,
+            optional: false,
+            sensitive: false,
+        }
+    }
+
+    /// The key of the test's parametrizer: a tenant, and a customer no reader may see.
+    fn key_fields() -> Vec<SchemaField> {
+        let customer = SchemaField {
+            sensitive: true,
+            ..field("customer", ParseAsType::String)
+        };
+        vec![field("tenant", ParseAsType::String), customer]
+    }
+
+    fn columns() -> Vec<SchemaField> {
+        vec![field("latency", ParseAsType::I64)]
+    }
+
+    /// The layout of a table with one column and no branches.
+    fn unparametrized() -> FrameLayout {
+        FrameLayout {
+            columns: RowSchema {
+                fields: columns(),
+                parametrization: None,
+            },
+            key: None,
+            partitions: TablePartitions {
+                epoch: PartitionEpochNumber::FIRST,
+                keys: KeyMovement::Settled,
+            },
+            limits: SessionLimits::DEFAULT,
+        }
+    }
+
+    /// The layout of such a table that is divided by [`key_fields`].
+    fn parametrized() -> FrameLayout {
+        let parametrizer =
+            ParametrizerName::parse("by_customer").assured("the test's parametrizer name is valid");
+        FrameLayout {
+            key: Some(KeyLayout {
+                order: BranchKeyOrder::of(&key_fields()),
+                parametrization: RowParametrization::new(parametrizer, key_fields())
+                    .assured("the test's key has two fields"),
+            }),
+            ..unparametrized()
+        }
+    }
+
+    fn key_values(tenant: &str) -> [(FieldName, RuntimeValue); 2] {
+        [
+            (name("tenant"), RuntimeValue::String(tenant.to_owned())),
+            (
+                name("customer"),
+                RuntimeValue::String("customer-of-the-secret-service".to_owned()),
+            ),
+        ]
+    }
+
+    fn key(tenant: &str) -> BranchKey {
+        BranchKey::from_fields(key_values(tenant)).assured("two texts form a branch key")
+    }
+
+    /// Where the branch of `tenant` stands among the table's keys.
+    fn place(tenant: &str) -> Option<BranchKeyPosition> {
+        BranchKeyOrder::of(&key_fields()).position(&key(tenant))
+    }
+
+    /// A page of `branches`, each with rows of these numbers, which are their sequence numbers too.
+    fn page_of(branches: Vec<(Option<BranchKey>, &[i64])>) -> StateTablePage {
+        let mut runs = Vec::new();
+        let mut numbers = Vec::new();
+        for (branch, rows) in branches {
+            runs.push(StateTableRun {
+                branch,
+                rows: rows.len(),
+            });
+            numbers.extend_from_slice(rows);
+        }
+        let sequences = numbers.iter().map(|number| number.cast_unsigned());
+        StateTablePage {
+            runs,
+            positions: StateTableRowPositions::Sequences(sequences.collect()),
+            reached: None,
+            batches: vec![batch(&columns(), numbers)],
+            memory: None,
+        }
+    }
+
+    fn batch(columns: &[SchemaField], numbers: Vec<i64>) -> RecordBatch {
+        let schema: StdArc<Schema> = StdArc::new(SchemaField::arrow_schema(columns));
+        let numbers: ArrayRef = StdArc::new(Int64Array::from(numbers));
+        RecordBatch::try_new(schema, vec![numbers]).assured("the column has the declared type")
+    }
+
+    /// A page of the branches of these tenants.
+    fn page(tenants: &[(&str, &[i64])]) -> StateTablePage {
+        let branches = tenants.iter().map(|(name, rows)| (Some(key(name)), *rows));
+        page_of(branches.collect())
+    }
+
+    fn write(
+        table: &FrameLayout,
+        page: StateTablePage,
+        reached: StateTableReach,
+        bounds: &PageBounds,
+    ) -> WriteResult<WrittenPage> {
+        table.written(page, reached, SOURCE, bounds, &Cancellation::cooperative())
+    }
+
+    /// The Row frame of one row whose cells `write` writes.
+    fn row(
+        write: impl FnOnce(&mut CellWriter<'_, 'static>) -> Result<(), Report<WireEncodeError>>,
+    ) -> StateRowFrame {
+        let limits = SessionLimits::DEFAULT;
+        let mut encoder = StateRowsEncoder::unparametrized(&limits);
+        encoder
+            .push_row(write)
+            .assured("a row of a few cells is within every limit");
+        encoder
+            .finish(&limits)
+            .assured("a row of a few cells is within every limit")
+    }
+
+    /// The rows `numbers` of the branch of `tenant` in partition 3, as a client gets them.
+    fn frames(tenant: &str, numbers: &[i64]) -> Vec<StateRowFrame> {
+        let mut frames = Vec::new();
+        for number in numbers {
+            frames.push(row(|cells| {
+                cells.push_u32(3)?;
+                cells.push_string(tenant)?;
+                cells.push_redacted()?;
+                cells.push_i64(*number)
+            }));
+        }
+        frames
+    }
+
+    /// The branch of `tenant` as a written page holds it.
+    fn branch(tenant: &str, first_row: usize, numbers: &[i64]) -> FramedBranch {
+        FramedBranch {
+            key: place(tenant),
+            rank: CopyRank::Waiting {
+                epoch: PartitionEpochNumber::FIRST,
+                belongs: Some(SOURCE.unit),
+            },
+            first_row,
+            frames: frames(tenant, numbers),
+        }
+    }
+
+    fn bytes(branches: &[FramedBranch]) -> usize {
+        let frames = branches.iter().flat_map(|branch| &branch.frames);
+        frames.map(|frame| frame.bytes().len()).sum()
+    }
+
+    fn all_of(tenant: &str) -> StateTableBranchPosition {
+        StateTableBranchPosition {
+            branch: place(tenant),
+            rows: StateTableBranchRows::All,
+        }
+    }
+
+    fn through(tenant: &str, sequence: u64) -> StateTableBranchPosition {
+        StateTableBranchPosition {
+            branch: place(tenant),
+            rows: StateTableBranchRows::Through(StateTableRowPosition::Sequence(sequence)),
+        }
+    }
+
+    /// Asserts that `table` refuses `page` as `expected`.
+    fn assert_refused(table: &FrameLayout, page: StateTablePage, expected: PageWriteError) {
+        let refusal = write(table, page, StateTableReach::End, &UNBOUNDED)
+            .err()
+            .assured("the page does not follow its table");
+        assert_eq!(*refusal.current_context(), expected, "{refusal:?}");
+    }
+
+    #[test]
+    fn a_row_begins_with_its_partition_and_its_key() {
+        let rows: [(&str, &[i64]); 3] = [("acme", &[4, 9]), ("beta", &[]), ("cobalt", &[1])];
+        let written = write(
+            &parametrized(),
+            page(&rows),
+            StateTableReach::End,
+            &UNBOUNDED,
+        )
+        .assured("the page follows its table");
+        let branches = vec![
+            branch("acme", 0, &[4, 9]),
+            branch("beta", 2, &[]),
+            branch("cobalt", 2, &[1]),
+        ];
+        assert_eq!(written.bytes, bytes(&branches));
+        assert_eq!(
+            written.page,
+            FramedPage {
+                branches,
+                positions: StateTableRowPositions::Sequences(vec![4, 9, 1]),
+                reached: StateTableReach::End,
+            }
+        );
+    }
+
+    #[test]
+    fn a_row_without_a_branch_is_its_columns_alone() {
+        let page = page_of(vec![(None, &[4, 9])]);
+        let written = write(&unparametrized(), page, StateTableReach::End, &UNBOUNDED)
+            .assured("the page follows its table");
+        let row = |number| row(|cells| cells.push_i64(number));
+        assert_eq!(
+            written.page.branches,
+            vec![FramedBranch {
+                key: None,
+                rank: CopyRank::Claimed { unit: SOURCE.unit },
+                first_row: 0,
+                frames: vec![row(4), row(9)],
+            }]
+        );
+    }
+
+    #[test]
+    fn a_page_is_written_up_to_the_last_row_that_fits() {
+        let rows: [(&str, &[i64]); 3] = [("acme", &[4, 9]), ("beta", &[]), ("cobalt", &[1, 2])];
+        let within = |bytes| {
+            let bounds = PageBounds { bytes, ..UNBOUNDED };
+            write(&parametrized(), page(&rows), StateTableReach::End, &bounds)
+        };
+        let endings = [
+            (vec![branch("acme", 0, &[4])], through("acme", 4)),
+            // The branch without a row lies in front of the row that does not fit.
+            (
+                vec![branch("acme", 0, &[4, 9]), branch("beta", 2, &[])],
+                all_of("beta"),
+            ),
+            (
+                vec![
+                    branch("acme", 0, &[4, 9]),
+                    branch("beta", 2, &[]),
+                    branch("cobalt", 2, &[1]),
+                ],
+                through("cobalt", 1),
+            ),
+        ];
+        for (branches, end) in endings {
+            let taken = bytes(&branches);
+            // The page ends in the same place when a part of the next row would still fit.
+            for spare in [0, 1] {
+                let written = within(taken + spare).assured("the first row fits");
+                assert_eq!(written.bytes, taken);
+                assert_eq!(written.page.branches, branches);
+                assert_eq!(written.page.reached, StateTableReach::Branch(end.clone()));
+            }
+        }
+
+        let too_little = bytes(&[branch("acme", 0, &[4])]) - 1;
+        let refusal = within(too_little)
+            .err()
+            .assured("no row fits, and the page has come past nothing");
+        assert_eq!(*refusal.current_context(), PageWriteError::TooLarge);
+    }
+
+    #[test]
+    fn a_branch_without_a_row_is_behind_a_page_that_no_row_fits() {
+        let bounds = PageBounds {
+            bytes: 0,
+            ..UNBOUNDED
+        };
+        let page = page(&[("acme", &[]), ("beta", &[1])]);
+        let written = write(&parametrized(), page, StateTableReach::End, &bounds)
+            .assured("the page has come past its first branch");
+        assert_eq!(written.bytes, 0);
+        assert_eq!(written.page.branches, vec![branch("acme", 0, &[])]);
+        assert_eq!(
+            written.page.reached,
+            StateTableReach::Branch(all_of("acme"))
+        );
+    }
+
+    #[test]
+    fn a_row_beyond_one_frame_is_refused() {
+        let table = FrameLayout {
+            limits: SessionLimits::OPENING,
+            ..parametrized()
+        };
+        let short = page(&[("acme", &[1])]);
+        write(&table, short, StateTableReach::End, &UNBOUNDED).assured("a short row is one frame");
+        let long = "a".repeat(SessionLimits::OPENING.transfer_bytes());
+        let long = page(&[(long.as_str(), &[1])]);
+        assert_refused(&table, long, PageWriteError::Row);
+    }
+
+    /// A page a unit answered with, and what it was asked for.
+    struct Answer {
+        /// What there is to say about the page.
+        case: &'static str,
+        page: StateTablePage,
+        bounds: PageBounds,
+        reached: StateTableReach,
+    }
+
+    impl Answer {
+        /// A page of one row for each of `tenants`, which is the whole table.
+        fn whole(case: &'static str, tenants: &[&str]) -> Self {
+            let branches = tenants.iter().map(|tenant| (Some(key(tenant)), &[1][..]));
+            Self {
+                case,
+                page: page_of(branches.collect()),
+                bounds: UNBOUNDED,
+                reached: StateTableReach::End,
+            }
+        }
+
+        /// The page of a read that goes on after `position`.
+        fn after(self, position: StateTableBranchPosition) -> Self {
+            let bounds = PageBounds {
+                after: Some(position),
+                ..self.bounds
+            };
+            Self { bounds, ..self }
+        }
+
+        /// The page of a read that goes no further than the branch of `tenant`.
+        fn until(self, tenant: &str) -> Self {
+            let bounds = PageBounds {
+                until: place(tenant),
+                ..self.bounds
+            };
+            Self { bounds, ..self }
+        }
+
+        /// The page of a table that goes on behind `position`.
+        fn reaching(self, position: StateTableBranchPosition) -> Self {
+            Self {
+                reached: StateTableReach::Branch(position),
+                ..self
+            }
+        }
+
+        fn written(self) -> WriteResult<WrittenPage> {
+            write(&parametrized(), self.page, self.reached, &self.bounds)
+        }
+    }
+
+    #[test]
+    fn a_page_goes_on_in_key_order_from_where_it_was_asked_to() {
+        let both = ["acme", "beta"];
+        let in_order = [
+            Answer::whole("after a part of its first branch", &both).after(through("acme", 0)),
+            Answer::whole("after a branch in front of it", &both).after(all_of("aardvark")),
+            Answer::whole("up to its last branch", &both).until("beta"),
+            Answer::whole("as far as its last row", &both).reaching(through("beta", 1)),
+            Answer::whole("further than its last row", &both).reaching(all_of("cobalt")),
+        ];
+        for answer in in_order {
+            let case = answer.case;
+            let reached = answer.reached.clone();
+            let written = answer.written().assured(case);
+            assert_eq!(written.page.branches.len(), both.len(), "a page {case}");
+            assert_eq!(written.page.reached, reached, "a page {case}");
+        }
+
+        let disorder = [
+            Answer::whole("whose keys turn back", &["beta", "acme"]),
+            Answer::whole("with one branch twice", &["acme", "acme"]),
+            Answer::whole("with a branch the read has all of", &both).after(all_of("acme")),
+            Answer::whole("from before its position", &both).after(through("beta", 0)),
+            Answer::whole("beyond the last branch it may read", &both).until("acme"),
+            Answer::whole("less far than its last branch", &both).reaching(all_of("acme")),
+        ];
+        for answer in disorder {
+            let case = answer.case;
+            let refusal = answer.written().err().assured(case);
+            assert_eq!(
+                *refusal.current_context(),
+                PageWriteError::Order,
+                "a page {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_page_that_does_not_follow_its_table_is_refused() {
+        let numbered = BranchKey::from_fields([(name("tenant"), RuntimeValue::I64(4))])
+            .assured("one number forms a branch key");
+        let keys = [
+            (parametrized(), Some(numbered)),
+            (parametrized(), None),
+            (unparametrized(), Some(key("acme"))),
+        ];
+        for (table, branch) in keys {
+            assert_refused(&table, page_of(vec![(branch, &[1])]), PageWriteError::Key);
+        }
+
+        let mut fewer = page(&[("acme", &[1, 2])]);
+        fewer.batches = vec![batch(&columns(), vec![1])];
+        let mut more = page(&[("acme", &[1, 2])]);
+        more.batches.push(batch(&columns(), vec![3]));
+        let mut other = page(&[("acme", &[1])]);
+        other.batches = vec![batch(&[field("throughput", ParseAsType::I64)], vec![1])];
+        for page in [fewer, more, other] {
+            assert_refused(&parametrized(), page, PageWriteError::Columns);
+        }
+    }
+
+    #[test]
+    fn the_rows_of_a_page_may_arrive_in_several_batches() {
+        let mut split = page(&[("acme", &[4, 9]), ("beta", &[1])]);
+        split.batches = vec![
+            batch(&columns(), vec![4]),
+            batch(&columns(), Vec::new()),
+            batch(&columns(), vec![9, 1]),
+        ];
+        let written = write(&parametrized(), split, StateTableReach::End, &UNBOUNDED)
+            .assured("the page follows its table");
+        assert_eq!(
+            written.page.branches,
+            vec![branch("acme", 0, &[4, 9]), branch("beta", 2, &[1])]
+        );
+    }
+
+    #[test]
+    fn a_copy_counts_by_where_its_key_says_it_began() {
+        let inherited = |count: NonZeroU16| ResolvedParametrizerPartitions::Inherited(count);
+        let second = PartitionEpochNumber::FIRST.next();
+        let table = FrameLayout {
+            partitions: TablePartitions {
+                epoch: second,
+                keys: KeyMovement::Moving {
+                    previous: inherited(nonzero!(4_u16)),
+                    current: inherited(nonzero!(8_u16)),
+                    running: true,
+                },
+            },
+            ..parametrized()
+        };
+        let from = |tenant, partition, epoch| {
+            let origin = InheritedPartitionOrigin {
+                partition: ExternalPartition::new(partition),
+                epoch,
+                unit: SOURCE.unit,
+            };
+            let key = BranchKey::from_inherited_fields(key_values(tenant), origin);
+            Some(key.assured("two texts form a branch key"))
+        };
+        // Eight partitions leave the external partition 11 in unit 3 and move 7 to unit 7.
+        let rows: &[i64] = &[];
+        let page = page_of(vec![
+            (from("acme", 11, PartitionEpochNumber::FIRST), rows),
+            (from("beta", 7, PartitionEpochNumber::FIRST), rows),
+            (from("cobalt", 11, second), rows),
+        ]);
+        let written = write(&table, page, StateTableReach::End, &UNBOUNDED)
+            .assured("the page follows its table");
+        let ranks = written.page.branches.iter().map(|branch| branch.rank);
+        let waiting = |epoch, belongs| CopyRank::Waiting { epoch, belongs };
+        assert_eq!(
+            ranks.collect::<Vec<_>>(),
+            vec![
+                waiting(PartitionEpochNumber::FIRST, Some(SOURCE.unit)),
+                waiting(PartitionEpochNumber::FIRST, None),
+                waiting(second, Some(SOURCE.unit)),
+            ]
+        );
+    }
+}

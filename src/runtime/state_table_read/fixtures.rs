@@ -13,7 +13,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::{ops::Bound, path::Path, time::Duration};
+use std::{num::NonZeroU64, ops::Bound, path::Path, time::Duration};
 
 use ahash::HashMap;
 use arrow_array::RecordBatch;
@@ -21,7 +21,7 @@ use arrow_schema::Schema;
 use error_stack::Report;
 use indexmap::IndexMap;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Executor, MemoryClass, Reservation};
+use nervix_execution::{ExecutionOverrides, ExecutionSettings, Executor, MemoryClass, Reservation};
 use nervix_interconnect::StateTableCopies;
 use nervix_models::{
     AckMode, CheckpointLineage, ClusterNodeName, DomainName, ModelKind, ModelName, NodeRef,
@@ -123,6 +123,21 @@ pub(in crate::runtime) fn persistent_runtime(directory: &Path) -> Runtime {
         .assured("a test's own directory opens as a database");
     Runtime::with_persistence(Some(database), StateSnapshotInterval::DEFAULT)
         .assured("the runtime opens its state store")
+}
+
+/// The executor of a node with 8 GiB of memory and the declared defaults. Its bulk class, a
+/// thirty-second of that, holds the gathered columns, selection views and run records of a page at
+/// the session's transfer bound.
+pub(in crate::runtime) fn executor_for_whole_pages() -> Executor {
+    let settings = ExecutionSettings::resolve(
+        ExecutionOverrides::default(),
+        None,
+        NonZeroU64::new(8 * 1024 * 1024 * 1024),
+    );
+    let config = settings
+        .assured("the declared defaults resolve for an 8 GiB node")
+        .config();
+    Executor::new(config).assured("the resolved budgets hold their operations")
 }
 
 /// Holds every free byte of `class` but `room`.
