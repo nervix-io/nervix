@@ -97,7 +97,7 @@ fn assign(
 fn registry_placement(runtime: &Runtime, partition: &TestBranchPartition) -> RuntimeStatePlacement {
     let subject = &partition.service.subject;
     runtime
-        .state_placement_for_unit(
+        .owner_state_placement_for_unit(
             &subject.domain,
             RuntimeStateKind::BranchLru,
             ModelKind::Parametrizer,

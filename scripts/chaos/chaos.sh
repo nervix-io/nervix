@@ -45,6 +45,7 @@ Usage:
   just chaos run window-terminal --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run returning-branch --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-branch --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run replaced-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run reverted-schema --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run held-rows --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run relocated-chain --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -55,6 +56,7 @@ Usage:
   just chaos run stopped-requests --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-confirmations --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run iceberg-commit-drop --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run paused-subscriber --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run kept-connections --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run crowded-relays --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run hostname-handover --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -253,6 +255,9 @@ returning-branch  A window branch that returns after its key's former branch end
 moved-branch  Window branches that a partition count change moves to new partitions, and a crash of
               every node before those partitions' next regular save of their lists of branches,
               judged by an exact result ledger (one-node, three-node by default)
+replaced-owner  A window whose node is paused until another one replaces it, which returns as the
+                replica of its successor and takes over again once that one is lost, judged by an
+                exact result ledger (three-node)
 reverted-schema  A window whose readings get a field and lose it again while the domain runs, and
                  whose node is killed after that, so its copy goes on, judged by an exact result
                  ledger (three-node)
@@ -289,6 +294,10 @@ iceberg-commit-drop  Drops an Iceberg emitter while the filesystem of its stagin
                      by the answer to every post that waited for the commit: each must be 200, the
                      table must hold each record once and the drop must discard nothing
                      (one-node, three-node by default)
+paused-subscriber  A freeze of the node a client subscribes through, longer than gossip takes to give
+                   a silent node up and shorter than the cluster's node-unavailability timeout,
+                   while the relay it follows runs on another node, judged by an exact ledger of the
+                   rows the client received (three-node)
 kept-connections  WebSocket and HTTP clients that send through every node while alterations replace the
                  ingestors they use and outlast their pause, on three nodes, and while thirty
                  statements pause and rebuild their domain or drop some of the ingestors that answer
@@ -354,7 +363,7 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | reverted-schema | observed-handoff | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | stopped-confirmations | iceberg-commit-drop | acknowledgements | inferencer-errors | crowded-relays)
+            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | replaced-owner | reverted-schema | observed-handoff | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | stopped-confirmations | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | crowded-relays)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             hostname-handover)

@@ -104,6 +104,7 @@ pub(in crate::runtime) use handoff::{
     OwnershipHandoffActivationAuthorization, PreparedRuntimeStateHandoff,
 };
 pub(in crate::runtime) use ingestor_unit_layout::ProjectedIngestorUnitSlice;
+pub(in crate::runtime) use lifecycle_saves::require_later_own_lifecycle;
 use preparation::{ForcedRecoveryCheckpoint, RecoveryCandidate, RuntimeStatePreparationIdentity};
 pub(in crate::runtime) use preparation::{
     PreparedForcedRuntimeStateRecovery, PreparedRuntimeStateSnapshot,
@@ -115,6 +116,8 @@ pub(in crate::runtime) use replica_readiness::ReplicaReadinessLedger;
 use routing::ReplicatedState;
 pub(crate) use routing::StateReplicationRequest;
 pub(in crate::runtime) use tasks::{CheckpointWriter, StateSnapshotTasks};
+use unit_lineages::UnitHistory;
+pub(in crate::runtime) use unit_lineages::UnitLineages;
 
 impl Runtime {
     /// One process-local lifetime per constructed state, without changing record publication.
@@ -135,45 +138,6 @@ impl Runtime {
                 Err(observed) => current = observed,
             }
         }
-    }
-
-    /// Persist the branch lifecycle an owner formed, hold it as the lifecycle replicas
-    /// synchronize, and offer it to them.
-    pub(super) fn persist_branch_lru_snapshot(
-        &self,
-        placement: RuntimeStatePlacement,
-        mut snapshot: PersistedRuntimeStateEntry,
-    ) -> Result<(), Report<RuntimePersistenceError>> {
-        snapshot.lineage = placement.checkpoint_lineage.current();
-        let lsm = snapshot.lsm;
-        if let Some(store) = self.inner.state_store.as_ref() {
-            store.persist_captured_snapshot(&placement, &snapshot)?;
-        }
-        let lifecycle = nervix_primitives::expect_lint!(
-            nervix::lifecycle_call,
-            "a changed partition registry publishes one lifecycle checkpoint to its retained \
-             replicas",
-            self.replicated_branch_lifecycle(&placement),
-        );
-        lifecycle.publish(snapshot);
-        self.announce_branch_lifecycles();
-        self.announce_checkpoint(&placement, lifecycle.replication(), lsm);
-        Ok(())
-    }
-
-    /// Offer a branch lifecycle to this node's replicas at once, without writing it to storage:
-    /// the periodic lifecycle snapshot persists it.
-    pub(super) fn publish_branch_lru_snapshot(
-        &self,
-        placement: RuntimeStatePlacement,
-        mut snapshot: PersistedRuntimeStateEntry,
-    ) {
-        snapshot.lineage = placement.checkpoint_lineage.current();
-        let lsm = snapshot.lsm;
-        let lifecycle = self.replicated_branch_lifecycle(&placement);
-        lifecycle.publish(snapshot);
-        self.announce_branch_lifecycles();
-        self.announce_checkpoint(&placement, lifecycle.replication(), lsm);
     }
 
     /// Announces that a branch lifecycle became readable on this node, once it is.
@@ -233,26 +197,6 @@ impl Runtime {
             snapshot: stored,
             transferred: None,
         }))
-    }
-
-    /// Carries an unrestored lifecycle to a same-node replacement whose schema identity changed.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "an outgoing processor copies its unread lifecycle once for its replacement"
-        )
-    )]
-    pub(super) fn copy_branch_lru_snapshot(
-        &self,
-        source: &RuntimeStatePlacement,
-        destination: RuntimeStatePlacement,
-    ) -> error_stack::Result<(), RuntimePersistenceError> {
-        let _publication = self.backup_publication(&destination.domain);
-        if let Some(lifecycle) = self.restorable_branch_lru_snapshot(source)? {
-            self.persist_branch_lru_snapshot(destination, lifecycle.snapshot)?;
-        }
-        Ok(())
     }
 
     /// Release `restored` once its task has installed every branch it names. A checkpoint a
@@ -929,8 +873,9 @@ impl Runtime {
             snapshots.push(runtime.checkpoint().await?);
         }
         let unit_key = DomainNodeUnitRef::new(entity.in_domain(domain), unit);
+        // The record is what this node's own entry point formed, whoever owns the unit by now.
         let lineage = match self.inner.checkpoint_lineages.get(&unit_key) {
-            Some(lineage) => lineage.current(),
+            Some(histories) => histories.of(UnitHistory::LocalRun).current(),
             None => CheckpointLineage::new(0),
         };
         if snapshots.len() == 1 {
@@ -997,7 +942,7 @@ impl Runtime {
         unit: Unit,
     ) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {
         let placement = self
-            .state_placement_for_unit(
+            .run_state_placement_for_unit(
                 domain,
                 RuntimeStateKind::BranchLru,
                 entity.kind,
@@ -1090,7 +1035,7 @@ impl Runtime {
         let mut expected = HashSet::default();
         for (_, state) in Self::global_recovery_state_components(node) {
             let placement = self
-                .state_placement_for_unit(
+                .owner_state_placement_for_unit(
                     domain,
                     state,
                     node.kind(),
@@ -1105,7 +1050,7 @@ impl Runtime {
             return Ok(expected);
         }
         let branch_lru = self
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 domain,
                 RuntimeStateKind::BranchLru,
                 node.kind(),
@@ -1127,7 +1072,7 @@ impl Runtime {
                 .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?
             {
                 let placement = self
-                    .state_placement_for_unit(
+                    .owner_state_placement_for_unit(
                         domain,
                         state_kind,
                         node.kind(),
@@ -2930,6 +2875,7 @@ mod branch_offers;
 mod checkpoint_announcement;
 mod checkpoint_listing;
 mod lifecycle;
+mod lifecycle_saves;
 mod owner_requests;
 mod replica_branch_checkpoints;
 mod replica_catch_up;
@@ -2938,6 +2884,7 @@ pub(in crate::runtime) mod routing;
 mod schedule_installation;
 mod state_sync_answer;
 mod tasks;
+mod unit_lineages;
 mod wasm_processor_state;
 
 #[cfg(test)]
