@@ -1517,6 +1517,16 @@ impl Runtime {
                 let engagement = operation.clone();
                 let stopping = self.inner.entity_gate_tasks.stopping();
                 drop(self.inner.entity_gate_tasks.spawn(async move {
+                    // What the domain runs on only for a hostname it gave up ends before a relay
+                    // closes for a statement that rewires the domain. It ends whole, also when this
+                    // runtime stops meanwhile.
+                    match scope.purpose {
+                        EntityGatePurpose::ModelAlteration | EntityGatePurpose::PartitionChange => {
+                            runtime.end_released_ingestors(&scope.domain).await;
+                        }
+                        EntityGatePurpose::OwnershipHandoff
+                        | EntityGatePurpose::WasmStateReset(_) => {}
+                    }
                     let completion = runtime.clone().complete_entity_gate_engagement(
                         coordination.clone(),
                         scope,

@@ -229,7 +229,9 @@ key is handed over from the first scan after such a record on, without the wait 
 
 A materialized read of a
 key that may still lie in its old partition reads the old partition when the new one has no row, so
-`REQUIRED SKIP` and defaults apply only to a row that exists in neither.
+`REQUIRED SKIP` and defaults apply only to a row that exists in neither. The rows a reorderer holds
+do not move with their key: the change cuts them, as [Held Rows When A Node Is
+Lost](processors.md#held-rows-when-a-node-is-lost) describes.
 
 Inherited transitions locate retained keys and materialized rows on demand by their admitted
 origins and epochs. They retain holding units across subsequent topology changes and select the

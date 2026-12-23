@@ -609,6 +609,7 @@ impl BranchRuntime {
             }
             processor.evict_deduplicator_state();
             processor.evict_inferencer_state();
+            processor.evict_reorderer_state();
         }
     }
 
@@ -793,12 +794,50 @@ impl BranchRuntime {
     /// Whether `processor_id` takes the domain's next force flush: always while its unit is not
     /// frozen by a planned move, and, while it is, only once it holds no output it has not
     /// published, since it then has nothing to release and answers the flush at once.
+    ///
+    /// Under a key that ended, `held`, the flush releases the rows a reorderer holds, so a branch
+    /// that may not pass them on yet takes the flush once it may.
     pub(super) fn processor_takes_force_flush(
         &self,
         processor_id: &ModelName,
         ownership_frozen: bool,
+        held: HeldRowOrdering,
     ) -> bool {
-        !ownership_frozen || !self.processor_holds_unpublished_output(processor_id)
+        if ownership_frozen {
+            return !self.processor_holds_unpublished_output(processor_id);
+        }
+        match held {
+            HeldRowOrdering::Continues => true,
+            HeldRowOrdering::Ends => self
+                .processors
+                .get(processor_id)
+                .is_none_or(RelayProcessorNode::may_release_held_rows),
+        }
+    }
+
+    /// The signal that lets `processor_id` pass on the rows it holds, while it waits for it.
+    pub(super) fn awaited_listing(
+        &self,
+        processor_id: &ModelName,
+    ) -> Option<branch_listing::BranchListing> {
+        self.processors
+            .get(processor_id)
+            .and_then(RelayProcessorNode::awaited_listing)
+    }
+
+    /// The partition lists this branch: `processor_id` may pass on the rows it holds.
+    pub(super) fn open_held_rows(&mut self, processor_id: &ModelName) {
+        if let Some(processor) = self.processors.get_mut(processor_id) {
+            processor.open_held_rows();
+        }
+    }
+
+    /// The unit is not frozen for a planned move: `processor_id` publishes the rows it holds again
+    /// if it had handed them over for one.
+    pub(super) fn take_back_held_rows(&mut self, processor_id: &ModelName) {
+        if let Some(processor) = self.processors.get_mut(processor_id) {
+            processor.take_back_held_rows();
+        }
     }
 
     /// Whether `processor_id` still holds output it accepted and has not published: input its
@@ -2694,6 +2733,9 @@ fn checkpoint_branch_lru_snapshot<V>(
     Ok(snapshot)
 }
 
+/// Stores the branch lifecycle of a unit where it changed since `last_persisted_lsm`, for the
+/// unit's next start to restore. A released ingestor has no next start: it only answers its hostname
+/// until the next owner does, so it stores nothing.
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -2710,7 +2752,7 @@ pub(super) fn persist_branch_lru_snapshot<V>(
     last_persisted_lsm: &mut u64,
 ) -> error_stack::Result<(), BranchLruSnapshotError> {
     let lsm = instances.version();
-    if lsm <= *last_persisted_lsm {
+    if lsm <= *last_persisted_lsm || runtime.is_released_ingestor(domain, &template.owner.node) {
         return Ok(());
     }
     let placement = branch_lru_placement(runtime, domain, template)

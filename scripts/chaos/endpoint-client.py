@@ -1,6 +1,7 @@
-"""The external endpoint client of the endpoints, paused-endpoint and stopped-requests scenarios.
+"""The external endpoint client of the endpoints, paused-endpoint, stopped-requests and
+hostname-handover scenarios.
 
-Runs inside the pinned Python tool image and uses only the standard library. Three modes share one
+Runs inside the pinned Python tool image and uses only the standard library. Four modes share one
 ledger format, one NDJSON object per line on standard output, flushed as it is written, so the
 runner reads the ledger from the container's log and the client writes nothing into the run's
 directories:
@@ -18,10 +19,16 @@ posts      Posts every record of the input file once to an HTTP endpoint route, 
            turn. Nothing is attempted again: the one answer a post gets is the endpoint's verdict on
            its record. Every post is one ledger line, with its status, retry delay and the length
            of its body, or the error that ended it.
+routes     Posts every record of the input file once, like posts, to the node, hostname and path the
+           record itself names in its target, host and path. The records of the input take turns
+           over the workers, so an input whose records take turns over as many routes gives every
+           route a worker of its own. The ledger line names the route too, and when the answer was
+           complete.
 
 Hold and stop files follow the continuous load's contract: while the hold file exists and names a
 count of records the client has already sent, it waits, and the runner releases it by removing the
-file. An empty hold file holds the client where it stands. The posts mode reads only the stop file.
+file. An empty hold file holds the client where it stands. The posts and routes modes read only the
+stop file.
 """
 
 from __future__ import annotations
@@ -38,6 +45,8 @@ import struct
 import sys
 import threading
 import time
+from collections.abc import Callable
+from typing import NamedTuple
 
 WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 # The HTTP status of an acknowledged endpoint request whose graph acknowledgement completed.
@@ -197,11 +206,18 @@ def run_http(arguments: argparse.Namespace) -> int:
     return 0
 
 
-def run_posts(arguments: argparse.Namespace) -> int:
-    """Posts each record once. Worker w takes every workers-th record from record w on, so every
-    record has exactly one post, and a record the endpoint did not take is never sent again: the
-    runner judges every answer."""
-    targets = arguments.targets.split(",")
+class Route(NamedTuple):
+    """Where one record is posted: a node's HOST:PORT listener, the Host header and the path."""
+
+    target: str
+    host: str
+    path: str
+
+
+def post_each_once(arguments: argparse.Namespace, post: Callable[[int, str], dict]) -> int:
+    """Posts each record once through POST, which returns the record's ledger line. Worker w takes
+    every workers-th record from record w on, so every record has exactly one post, and a record the
+    endpoint did not take is never sent again: the runner judges every answer."""
     records = read_records(pathlib.Path(arguments.input))
     ledger = Ledger()
     control = Control(pathlib.Path(arguments.control), arguments.hold_file, arguments.stop_file)
@@ -217,13 +233,7 @@ def run_posts(arguments: argparse.Namespace) -> int:
                 time.sleep((due_ms - now) / 1000)
             if control.stopped():
                 break
-            sequence = json.loads(record)["sequence"]
-            target = targets[sequence % len(targets)]
-            started_ms = wall_ms()
-            attempt = post_once(target, arguments.host, arguments.path, record.encode("utf-8"),
-                                arguments.attempt_timeout_seconds)
-            ledger.write({"kind": "post", "sequence": sequence, "worker": worker, "target": target,
-                          "started_ms": started_ms, **attempt})
+            ledger.write(post(worker, record))
             posted += 1
             now = monotonic_ms()
             if now - due_ms <= catch_up_ms:
@@ -238,6 +248,37 @@ def run_posts(arguments: argparse.Namespace) -> int:
     for worker in workers:
         worker.join()
     return 0
+
+
+def run_posts(arguments: argparse.Namespace) -> int:
+    """Posts each record once to the one route of the arguments, through the nodes in turn."""
+    targets = arguments.targets.split(",")
+
+    def post(worker: int, record: str) -> dict:
+        sequence = json.loads(record)["sequence"]
+        target = targets[sequence % len(targets)]
+        started_ms = wall_ms()
+        attempt = post_once(target, arguments.host, arguments.path, record.encode("utf-8"),
+                            arguments.attempt_timeout_seconds)
+        return {"kind": "post", "sequence": sequence, "worker": worker, "target": target,
+                "started_ms": started_ms, **attempt}
+
+    return post_each_once(arguments, post)
+
+
+def run_routes(arguments: argparse.Namespace) -> int:
+    """Posts each record once to the route it names."""
+
+    def post(worker: int, record: str) -> dict:
+        fields = json.loads(record)
+        route = Route(fields["target"], fields["host"], fields["path"])
+        started_ms = wall_ms()
+        attempt = post_once(route.target, route.host, route.path, record.encode("utf-8"),
+                            arguments.attempt_timeout_seconds)
+        return {"kind": "post", "sequence": fields["sequence"], "worker": worker, **route._asdict(),
+                "started_ms": started_ms, "ended_ms": wall_ms(), **attempt}
+
+    return post_each_once(arguments, post)
 
 
 class WebSocket:
@@ -382,10 +423,11 @@ def run_websocket(arguments: argparse.Namespace) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     modes = parser.add_subparsers(dest="mode", required=True)
-    for mode in ("http", "websocket", "posts"):
+    for mode in ("http", "websocket", "posts", "routes"):
         subparser = modes.add_parser(mode)
-        subparser.add_argument("--host", required=True, help="the Host header naming the endpoint's VHOST")
-        subparser.add_argument("--path", required=True)
+        if mode != "routes":
+            subparser.add_argument("--host", required=True, help="the Host header naming the endpoint's VHOST")
+            subparser.add_argument("--path", required=True)
         subparser.add_argument("--input", required=True, help="NDJSON records, one JSON object with a sequence each")
         subparser.add_argument("--control", required=True, help="the directory holding the runner's control files")
         subparser.add_argument("--hold-file", default="hold-endpoint")
@@ -397,7 +439,8 @@ def main() -> int:
     http_mode.add_argument("--record-deadline-seconds", type=int, default=240)
     posts_mode = modes.choices["posts"]
     posts_mode.add_argument("--targets", required=True, help="comma-separated HOST:PORT node listeners")
-    posts_mode.add_argument("--workers", type=int, default=2, help="the workers posting at once")
+    for mode in ("posts", "routes"):
+        modes.choices[mode].add_argument("--workers", type=int, default=2, help="the workers posting at once")
     websocket_mode = modes.choices["websocket"]
     websocket_mode.add_argument("--target", required=True, help="the HOST:PORT node listener to connect to")
     websocket_mode.add_argument("--retained-records", type=int, required=True)
@@ -407,10 +450,10 @@ def main() -> int:
     arguments = parser.parse_args()
     if arguments.mode == "http":
         return run_http(arguments)
-    if arguments.mode == "posts":
+    if arguments.mode in ("posts", "routes"):
         if arguments.workers < 1:
             raise SystemExit("endpoint client: --workers must be at least 1")
-        return run_posts(arguments)
+        return run_posts(arguments) if arguments.mode == "posts" else run_routes(arguments)
     return run_websocket(arguments)
 
 
