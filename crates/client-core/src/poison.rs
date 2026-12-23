@@ -135,25 +135,29 @@ impl<F: Future> Future for Guarded<F> {
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let unwinding = PoisonOnUnwind {
+        let mut unwinding = PoisonOnUnwind {
             poison: &this.poison,
             work: this.work,
+            armed: true,
         };
         let polled = this.future.as_mut().poll(context);
-        drop(unwinding);
+        // The poll returned, so no panic unwound through it.
+        unwinding.armed = false;
         polled
     }
 }
 
-/// Poisons the session when it is dropped by a panic that unwinds through the poll holding it.
+/// Poisons the session when the poll holding it unwinds instead of returning: the poll disarms it
+/// once it returns.
 struct PoisonOnUnwind<'a> {
     poison: &'a Poison,
     work: &'static str,
+    armed: bool,
 }
 
 impl Drop for PoisonOnUnwind<'_> {
     fn drop(&mut self) {
-        if std::thread::panicking() {
+        if self.armed {
             self.poison.poison(self.work);
         }
     }
