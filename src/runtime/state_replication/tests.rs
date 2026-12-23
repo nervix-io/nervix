@@ -1521,6 +1521,89 @@ async fn materialized_relay_snapshot_task_owns_persistence() {
     );
 }
 
+/// How long a test watches work that must not end while the staging room it needs is held. The
+/// room is released only afterwards, so a loaded host can never fail the watch.
+const HELD_BACK: Duration = Duration::from_millis(250);
+
+/// How long a test waits for work nothing holds back any more.
+const PROGRESS: Duration = Duration::from_secs(20);
+
+/// A relay is saved once more as its domain stops. While the staging area is full that save waits,
+/// and the stop waits for it: giving it up would lose rows whose senders were told they are kept.
+#[nervix_primitives::test]
+async fn a_stop_waits_until_its_relays_last_save_has_staging_room() {
+    use meticulous::{OptionExt as _, ResultExt as _};
+
+    let dir = tempdir().assured("the state directory opens");
+    let db = Database::builder(dir.path())
+        .open()
+        .assured("the state database opens");
+    let runtime = Runtime::with_staging_area(1, Some(db));
+    let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
+        domain: domain("default"),
+        state: RuntimeState::MaterializedRelay {
+            schema: unchanged_schema_fingerprint(),
+        },
+        kind: ModelKind::Relay,
+        identifier: named("latest_orders"),
+        unit: nervix_models::Unit::SINGLE,
+        branch_key: None,
+    };
+    let schema = test_schema(&[("status", ParseAsType::String)]);
+    let mut assignment = runtime.replicated_materialized_stream_state(
+        placement.clone(),
+        schema.arrow_schema(),
+        None,
+        Vec::new(),
+        None,
+    );
+    let mut state = assignment
+        .originator
+        .take()
+        .assured("a relay without an assignment originates locally");
+    let writer = runtime
+        .spawn_materialized_stream_snapshot_task(assignment.persistence)
+        .assured("a runtime with a database saves its relays");
+    let record = test_runtime_row([(
+        "status".to_string(),
+        RuntimeValue::String("ready".to_string()),
+    )]);
+    runtime
+        .apply_materialized_stream_records(&mut state, &None, [record])
+        .await
+        .assured("the relay takes the row");
+    let held = runtime
+        .stage_artifact(1)
+        .await
+        .assured("an empty staging area has room for one file");
+
+    writer.write_last();
+    let mut stopped = Box::pin(
+        runtime
+            .inner
+            .state_snapshot_tasks
+            .wait_for_domain(&placement.domain),
+    );
+    assert!(
+        timeout(HELD_BACK, &mut stopped).await.is_err(),
+        "the stop waits for the last save while the staging area is full"
+    );
+    drop(held);
+    timeout(PROGRESS, stopped)
+        .await
+        .expect("the stop ends once the staging area has room for the last save");
+    let stored = runtime
+        .inner
+        .state_store
+        .as_ref()
+        .assured("the runtime was given a database")
+        .latest_snapshot(&placement)
+        .assured("the stored checkpoint reads")
+        .assured("the last save stored the relay's newest row");
+    assert_eq!(stored.lsm, 1);
+}
+
 #[nervix_primitives::test]
 async fn kafka_offset_snapshot_task_owns_persistence() {
     let dir = tempdir().expect("temp dir should open");

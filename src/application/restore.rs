@@ -37,6 +37,8 @@ mod prepare;
 mod runner;
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_tests;
+#[cfg(all(test, feature = "testing"))]
+mod staging_tests;
 mod steps;
 
 use std::collections::{BTreeMap, BTreeSet};

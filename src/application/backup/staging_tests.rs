@@ -2,7 +2,7 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** Copying a staged section into an archive while bulk memory is full but for one
-//!   chunk.
+//!   chunk, and assembling an archive the staging area holds only once.
 //! - **Depends on.** The archive's staging emitter and the executor's memory classes.
 //! - **Must not know.** Cuts, the interconnect or how a client downloads an archive.
 
@@ -16,7 +16,12 @@ use nervix_primitives::time::timeout;
 use nervix_recovery::Discarded as _;
 
 use super::*;
-use crate::application::test_fixtures::{TestService, build_test_service_with_executor};
+use crate::{
+    application::test_fixtures::{
+        TestService, build_test_service_inner, build_test_service_with_executor,
+    },
+    runtime::Runtime,
+};
 
 /// How long a test waits for work that nothing it left held can keep from finishing.
 const PROGRESS: Duration = Duration::from_secs(20);
@@ -107,6 +112,96 @@ async fn a_section_is_copied_behind_buffered_bytes_with_room_for_one_chunk() {
     );
     drop((held, archive, section));
     assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+    drop(service);
+    std::fs::remove_dir_all(&path).discarded("the throwaway test database may already be gone");
+}
+
+/// The layout of a cluster archive that holds `sections`.
+fn archive_of(sections: &[MeasuredSection]) -> ArchiveLayout {
+    ArchiveLayout::new(BackupManifest {
+        producer_version: env!("CARGO_PKG_VERSION").to_string(),
+        language_version: PLEXUS_LANGUAGE_VERSION.to_string(),
+        cluster_id: "test".to_string(),
+        cluster_uid: uuid::Builder::from_random_bytes([0x17; 16]).into_uuid(),
+        captured_at: Timestamp::from_unix_nanos(1),
+        scope: ArchiveScope::Cluster,
+        resources: BackupResources::Omitted,
+        domains: Vec::new(),
+        sections: sections
+            .iter()
+            .map(|section| section.entry.clone())
+            .collect(),
+    })
+    .assured("the test sections form an archive")
+}
+
+/// The sections a backup captured hold staging room while its archive is assembled. An archive
+/// that fits the staging area, but not twice, is assembled from them all the same.
+#[nervix_primitives::test]
+async fn an_archive_larger_than_half_the_staging_area_is_assembled() {
+    // Two captured sections take two of the area's three mebibytes, and the archive needs two.
+    let runtime = Runtime::with_staging_area(3, None);
+    let (test_service, _consensus) = build_test_service_inner(false, None, runtime.clone()).await;
+    let TestService {
+        service,
+        registry: _registry,
+        path,
+    } = test_service;
+    let mut sections = Vec::new();
+    let mut expected = Vec::new();
+    let domain = DomainName::parse("prod").assured("the test domain is a valid literal name");
+    for (index, section_path) in [SectionPath::users(), SectionPath::domain_models(&domain)]
+        .into_iter()
+        .enumerate()
+    {
+        let fill = u8::try_from(index).assured("the test has two sections");
+        let captured = vec![fill; 700 * 1024];
+        let mut writer = runtime
+            .stage_artifact(captured.len().arch_into())
+            .await
+            .assured("the staging area has room for both sections");
+        let charged = runtime
+            .executor()
+            .charge_owned(MemoryClass::Bulk, captured.clone())
+            .await
+            .assured("an untouched class charges one section");
+        writer
+            .write_chunk(charged)
+            .await
+            .assured("the section is staged");
+        let artifact = writer
+            .finish_artifact()
+            .await
+            .assured("the section is complete");
+        sections.push(MeasuredSection {
+            entry: SectionEntry {
+                path: section_path,
+                content: SectionContent::ResourceArchive,
+                length: artifact.length(),
+                digest: SectionDigester::digest_of(&captured),
+            },
+            domain: None,
+            source: SectionSource::Captured(Arc::new(artifact)),
+        });
+        expected.push(captured);
+    }
+    let layout = archive_of(&sections);
+
+    let archive = timeout(PROGRESS, service.stage_archive(&layout, &sections))
+        .await
+        .expect("the archive never waits for the room its own sections hold")
+        .assured("the archive fits the staging area");
+    let bytes = std::fs::read(archive.path()).assured("the staged archive reads");
+    assert_eq!(archive.length(), layout.total_bytes());
+    for captured in expected {
+        assert!(
+            bytes
+                .windows(captured.len())
+                .any(|window| window == captured.as_slice()),
+            "the archive holds every byte each section captured"
+        );
+    }
+    drop((archive, sections));
     drop(service);
     std::fs::remove_dir_all(&path).discarded("the throwaway test database may already be gone");
 }

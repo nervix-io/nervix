@@ -122,6 +122,29 @@ impl Runtime {
             .verified("the None persistence path has no fallible step")
     }
 
+    /// A runtime that stages at most `mebibytes` at once and keeps its state in `db`, so a test can
+    /// fill the area every staged file shares.
+    #[cfg(test)]
+    pub(crate) fn with_staging_area(mebibytes: u64, db: Option<Database>) -> Self {
+        let mut settings = RuntimeSettings::resolve(Some(Duration::from_secs(3_600)), None)
+            .assured("an hour is a valid snapshot interval");
+        settings.data_plane =
+            nervix_models::DataPlaneSettings::resolve(nervix_models::DataPlaneSettingOverrides {
+                snapshot_staging_bytes: Some(
+                    mebibytes
+                        .checked_mul(1024 * 1024)
+                        .assured("a test names a small staging area"),
+                ),
+                ..Default::default()
+            })
+            .assured("any positive staging area resolves");
+        let environment = RuntimeEnvironment {
+            db,
+            ..RuntimeEnvironment::transient(Executor::default())
+        };
+        Self::with_environment(environment, settings).assured("a fresh test database opens")
+    }
+
     pub(in crate::runtime) fn with_persistence(
         db: Option<Database>,
         state_snapshot_interval: Duration,

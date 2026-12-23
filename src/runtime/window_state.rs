@@ -2608,6 +2608,51 @@ mod tests {
         );
     }
 
+    /// A window too large to be encoded in memory waits while the staging area is full. It then
+    /// needs the room of the one file it leaves, however many sections it is sealed in.
+    #[nervix_primitives::test]
+    async fn a_large_window_waits_for_staging_room_and_takes_it_once() {
+        use meticulous::ResultExt as _;
+
+        let fixture = WindowSnapshotFixture::new();
+        let executor = narrow_executor();
+        let directory = tempfile::tempdir().assured("the staging directory opens");
+        let staging = SnapshotStaging::new(
+            directory.path().to_path_buf(),
+            executor.clone(),
+            crate::runtime::snapshot_staging::SnapshotStagingLimits {
+                staging_bytes: 1024 * 1024,
+            },
+        );
+        let window = fixture.window_of(300, 9);
+        let held = staging
+            .stage(1)
+            .await
+            .assured("an empty staging area has room for one file");
+        let mut save = Box::pin(seal_window_processor_snapshot(
+            &window, 4, &executor, &staging,
+        ));
+        let watched =
+            nervix_primitives::time::timeout(std::time::Duration::from_millis(250), &mut save)
+                .await;
+        assert!(
+            watched.is_err(),
+            "the save waits while the staging area is full"
+        );
+        drop(held);
+        let sealed = nervix_primitives::time::timeout(std::time::Duration::from_secs(20), save)
+            .await
+            .expect("the save ends once the staging area has room")
+            .assured("the window fits the staging area once");
+        assert_eq!(
+            std::fs::read(sealed.path()).assured("the sealed window reads"),
+            encode_window_processor_snapshot(&window, 4, &executor)
+                .await
+                .assured("the window encodes in memory"),
+            "the window sealed in several sections is its resident container"
+        );
+    }
+
     /// Delayed removals that need several typed sections are sealed one section at a time into
     /// the container the resident encoding writes, and the window opens with every one of them.
     #[nervix_primitives::test]
