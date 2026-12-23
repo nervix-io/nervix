@@ -422,6 +422,17 @@ Feature: SYNC saves and copies what a domain remembers on request, and answers o
       parametrizer tenants: cancelled, <cluster_size> asked, waiting for more servers to keep copies (<assigned> assigned)
       relay payments: cancelled, <cluster_size> asked, waiting for more servers to keep copies (<assigned> assigned)
       """
+    # The statement belongs to the session that sent it, and ends with that session.
+    When this Plexus command request begins executing in the background on the leader node
+      """
+      SYNC DURABLE TO ALL REPLICAS;
+      """
+    Then the only waiting operation id is eventually saved as placeholder "abandoned"
+    When the background command request connection is dropped
+    Then within "60s" client "operator" eventually reads "SHOW OPERATIONS;" with
+      """
+      no operation waits
+      """
     # Running it again is safe, and what the servers at hand can do still succeeds.
     When client "operator" executes these Plexus commands
       """
@@ -436,6 +447,103 @@ Feature: SYNC saves and copies what a domain remembers on request, and answers o
       | cluster_size | assigned |
       | 1            | 0        |
       | 3            | 2        |
+
+  # The CLI prints the id while its own statement waits, and Ctrl-C calls that statement off.
+  @domain_sync_repl_interrupt
+  Scenario Outline: The CLI prints a waiting SYNC's id, and Ctrl-C calls it off on <cluster_size> nodes
+    Given runtime replication is configured with replica count <cluster_size> and snapshot interval "10h"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA payment ( tenant STRING, payment_id I64 );
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY payments SCHEMA payment PARAMETRIZED BY tenants
+        WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE CLIENT PRODUCER INGESTOR intake FROM SCHEMA payment
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO payments INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      START;
+      """
+    Then the current leader node is saved as placeholder "leader"
+    When the CLI REPL is started on node "{{leader}}"
+    And the CLI REPL runs "USE {{domain}};"
+    And the CLI REPL runs "SYNC DURABLE TO ALL REPLICAS;"
+    Then the CLI REPL eventually displays "SYNC waits since"
+    And the only waiting operation id is eventually saved as placeholder "operation"
+    And the CLI REPL eventually displays "under id '{{operation}}'"
+    When the CLI REPL receives Ctrl-C
+    Then the CLI REPL eventually displays "interrupted: CANCEL '{{operation}}'"
+    And the CLI REPL eventually displays "the SYNC DURABLE TO ALL REPLICAS of domain '{{domain}}' was cancelled; 0 of 3 partitions had reached it"
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW OPERATIONS;
+      """
+    Then the last command output contains
+      """
+      no operation waits
+      """
+    When the CLI REPL runs "SYNC DURABLE TO OWNER;"
+    Then the CLI REPL eventually displays "synced domain '{{domain}}' DURABLE TO OWNER: 3 partitions reached it"
+    When the CLI REPL runs "exit"
+    Then the CLI REPL ends successfully
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # A cluster can begin to keep more copies while a domain runs. The domain's partitions get the
+  # ones they lack then, so the statement can be sent at once and waits for them.
+  @domain_sync_raised_count
+  Scenario: A SYNC waits for the copies that a running domain gets once the cluster keeps more of them
+    Given runtime replication is configured with replica count 0 and snapshot interval "10h"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA payment ( tenant STRING, payment_id I64 );
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY payments SCHEMA payment PARAMETRIZED BY tenants
+        WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE CLIENT PRODUCER INGESTOR intake FROM SCHEMA payment
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO payments INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      START;
+      """
+    And client "operator" is connected to the leader node
+    When client "operator" opens producer "payments" on ingestor "intake" expecting fields "tenant STRING, payment_id I64"
+    And producer "payments" submits batch "first" with rows
+      | tenant | payment_id |
+      | alpha  | 1          |
+      | beta   | 1          |
+    Then batch "first" completes
+    When these Plexus commands fail with "SYNC asks for 2 replicas of every partition, and the cluster keeps 0 (RUNTIME_STATE_REPLICA_COUNT)"
+      """
+      SYNC IN MEMORY TO 2 REPLICAS;
+      """
+    And client "operator" executes these Plexus commands
+      """
+      ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 2;
+      SYNC IN MEMORY TO 2 REPLICAS;
+      """
+    Then the typed sync report is
+      """
+      domain: {{domain}}
+      level: IN MEMORY TO 2 REPLICAS
+      ending: reached
+      ingestor intake: reached, 2 asked
+      parametrizer tenants: reached, 2 asked
+      relay payments: reached, 2 asked
+      """
 
   # The statement takes no lock, so nothing here waits for it and nothing here calls it off. It
   # covers what the domain had when it was asked: a node dropped meanwhile needs no copy, and one
