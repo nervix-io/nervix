@@ -2003,8 +2003,9 @@ mod tests {
         assert_eq!(
             EntityGateEngagementOrder::of(&beside, std::slice::from_ref(&aside))
                 .arrange(&all, std::slice::from_ref(&aside)),
-            engaged(&["node-1", "node-2", "node-3"]),
-            "each partition of `changed` writes into the partition of `aside` beside it"
+            engaged(&["node-3", "node-1", "node-2"]),
+            "node-3 runs no partition of `aside`, and each partition of `changed` writes into the \
+             partition of `aside` beside it"
         );
         assert_eq!(
             EntityGateEngagementOrder::of(&away, std::slice::from_ref(&aside))
