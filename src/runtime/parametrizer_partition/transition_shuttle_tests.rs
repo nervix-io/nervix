@@ -334,6 +334,14 @@ fn keys_moving_around_a_pause_are_in_a_copy(takeover: Takeover) {
                 unit,
                 named("node-1"),
             );
+            {
+                let mut guard = partition.service.owner.lock().await;
+                let owner = guard.as_mut().assured(OWNED);
+                // The owner walks its table in the order of the table's hash seed. A random seed
+                // would have two runs of one schedule come to gamma and beta in different orders.
+                owner.table.branches =
+                    BranchMap::with_hasher(ahash::RandomState::with_seeds(0, 0, 0, 0));
+            }
             if unit == Unit::SINGLE {
                 partition.place(&gamma, at(1)).await;
                 partition.place(&beta, at(1)).await;

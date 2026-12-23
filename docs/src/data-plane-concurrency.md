@@ -3133,7 +3133,9 @@ mark until that next pause ends. Holding longer than needed delays a forget and 
 maintenance or by a record, against the pause and the copies of both partitions. They copy the
 former partition once more after the takeover went as far as the hold lets it, which is what a slow
 node does. Either copy of it and the copy of the claimant have two keys between them: the one the
-takeover moves, and one whose forget the claimant still owes since before it restarted.
+takeover moves, and one whose forget the claimant still owes since before it restarted. A claimant
+goes through its table in the order of the table's hash seed. The model fixes that seed, so that two
+runs of one schedule go the same way.
 `shuttle_a_row_taken_over_around_a_pause_is_in_one_of_the_two_copies` does the same with two rows of
 a materialized relay, one of which a record waits for.
 
