@@ -237,10 +237,11 @@ pub(super) enum ReadAttempt<T> {
 /// A page this node serves may need state-read memory of its own, which it must not wait for while
 /// the read holds part of that class. So a read that keeps a census admits it together with one
 /// share of the class, which those pages draw from, while it holds nothing. The share starts empty
-/// and grows into the room the class has beside the census, which grows without waiting. A charge that outgrows the share, or a census the class has no room for now, ends the
-/// attempt: the read gives everything back, and runs again once it was granted what the attempt
-/// needed. Any other read keeps nothing its pages could wait behind, and runs once, each page within
-/// shares of its own.
+/// and grows into the room the class has beside the census, which grows without waiting. A charge
+/// that outgrows the share, or a census the class has no room for now, ends the attempt: the read
+/// gives everything back, and runs again once it was granted what the attempt needed. Any other
+/// read keeps nothing its pages could wait behind, and runs once, each page within shares of its
+/// own.
 pub(super) async fn within_read_memory<T, F, Fut>(
     executor: &Executor,
     read: F,

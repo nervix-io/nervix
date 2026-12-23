@@ -3,27 +3,29 @@
 //! Layer: test harness, outside the product layer order.
 //! - **Owns.** What a page read asks the runtime for beside the state itself: the node in the
 //!   installed revision, the branch table of its partition, the plan its unit runs by, and a unit
-//!   task that has restored.
+//!   task that has restored. Also a materialized relay with its records, whose table, counts and
+//!   transfer several modules test.
 //! - **Depends on.** The page reader, the runtime and its test fixtures.
-//! - **Must not know.** What each kind of state keeps.
+//! - **Must not know.** What a processor keeps.
 
 #![cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::{ops::Bound, time::Duration};
+use std::{ops::Bound, path::Path, time::Duration};
 
 use ahash::HashMap;
 use arrow_schema::Schema;
 use indexmap::IndexMap;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::Executor;
+use nervix_execution::{Executor, MemoryClass, Reservation};
 use nervix_interconnect::StateTableCopies;
 use nervix_models::{
-    AckMode, ClusterNodeName, DomainName, ModelKind, ModelName, NodeRef, NodeUnitRef, ParseAsType,
-    PartitionEpochNumber, ProcessorStateSection, ResolvedParametrization, SchemaField,
-    SchemaFingerprint, StateTableReach, StateTableRef, Timestamp, Unit,
+    AckMode, CheckpointLineage, ClusterNodeName, DomainName, ModelKind, ModelName, NodeRef,
+    NodeUnitRef, ParseAsType, PartitionEpochNumber, ProcessorStateSection, RelayName,
+    ResolvedParametrization, SchemaField, SchemaFingerprint, StateSnapshotInterval,
+    StateTableReach, StateTableRef, Timestamp, Unit,
 };
 use nervix_primitives::{
     sync::{Arc, StdArc, mpsc, watch},
@@ -40,18 +42,23 @@ use crate::{
         ParametrizedProcessorOutputsSpec, ParametrizedProcessorSpec,
     },
     runtime::{
-        BranchKey, DomainRoutingSnapshot, HeldRowOrdering, ProcessorUnitRead,
+        BranchKey, CompiledSchema, DomainRoutingSnapshot, HeldRowOrdering,
+        MaterializedRelayStateAssignment, MaterializedRelayStateOriginator, ProcessorUnitRead,
         ProcessorUnitRevision, PublishedProcessorPlan, RelayProcessorOperationTemplate, Runtime,
-        RuntimeStateKind, RuntimeStatePlacement, ScheduledNodeTask, UnitRestore, domain,
-        expression, install_test_domain_revision, install_unpaced_test_domain,
-        junction_branch_template, named,
+        RuntimeMaterializedRelaySpec, RuntimeStateKind, RuntimeStatePlacement, ScheduledNodeTask,
+        UnitRestore, VmSchemaSensitivity, domain, expression, install_test_domain_revision,
+        install_unpaced_test_domain, junction_branch_template,
+        materialized_snapshot::{MaterializedGeneration, MaterializedGenerationRecord},
+        named,
         parametrizer_partition::TestBranchPartition,
         processor_branch_task::PROCESSOR_UNIT_READ_CAPACITY,
         processor_state_inspection::ProcessorStateTableFilter,
         publish_state_identity,
+        state_store::generation::CheckpointMetadata,
         state_table_filter::{CompiledStateTableFilter, StateTableScopes},
-        string_branch_key, test_execution_revision, test_parametrization,
+        string_branch_key, test_execution_revision, test_parametrization, test_schema,
     },
+    runtime_schema::{RuntimeRow, RuntimeValue, test_runtime_row},
 };
 
 /// How long a page has that is not to run out of time. No test waits for it to pass.
@@ -63,6 +70,17 @@ const SCHEMA: [u8; 32] = [7; 32];
 /// The key of the branch whose `tenant` is `name`, as a test partition lists it.
 pub(in crate::runtime) fn tenant(name: &str) -> BranchKey {
     string_branch_key("tenant", name).assured("one field forms a branch key")
+}
+
+/// The `tenant` of the branch `key` names, or no text for state without branches.
+pub(in crate::runtime) fn tenant_of(key: Option<&BranchKey>) -> String {
+    let Some(key) = key else {
+        return String::new();
+    };
+    match key.field_value("tenant") {
+        Some(RuntimeValue::String(tenant)) => tenant.clone(),
+        other => panic!("a test branch has a text for its tenant, not {other:?}"),
+    }
 }
 
 /// One column of a state table.
@@ -78,6 +96,26 @@ pub(in crate::runtime) fn column(name: &str, ty: ParseAsType) -> SchemaField {
 /// The layout of a state table with these columns, as a read's coordinator gives it to an owner.
 pub(in crate::runtime) fn layout(columns: &[SchemaField]) -> StdArc<Schema> {
     StdArc::new(SchemaField::arrow_schema(columns))
+}
+
+/// A runtime that keeps its state in a store under `directory`.
+pub(in crate::runtime) fn persistent_runtime(directory: &Path) -> Runtime {
+    let database = fjall::Database::builder(directory)
+        .open()
+        .assured("a test's own directory opens as a database");
+    Runtime::with_persistence(Some(database), StateSnapshotInterval::DEFAULT)
+        .assured("the runtime opens its state store")
+}
+
+/// Holds every free byte of `executor`'s bulk memory but `room`.
+pub(in crate::runtime) fn hold_bulk_but(executor: &Executor, room: u64) -> Reservation {
+    let free = executor.memory(MemoryClass::Bulk).available_bytes();
+    let held = free
+        .checked_sub(room)
+        .assured("the class has more room than the test leaves");
+    executor
+        .try_reserve(MemoryClass::Bulk, held)
+        .assured("the class has the room it reported")
 }
 
 /// A graph node that one test runtime runs as a single unit.
@@ -115,8 +153,7 @@ impl TableNode {
         name: &str,
         tenants: impl IntoIterator<Item = &'a str>,
     ) -> Self {
-        let parametrization = test_parametrization(&[("tenant", ParseAsType::String)]);
-        let mut node = Self::install(runtime, kind, name, parametrization);
+        let mut node = Self::without_partition(runtime, kind, name);
         node.partition = Some(node.runtime.install_test_branch_partition(
             &node.domain,
             &named("test_branch"),
@@ -125,6 +162,16 @@ impl TableNode {
             tenants.into_iter().map(|name| (tenant(name), 1)),
         ));
         node
+    }
+
+    /// Installs a node parametrized by `tenant` as a stopped domain has it, without a partition.
+    pub(in crate::runtime) fn without_partition(
+        runtime: Runtime,
+        kind: ModelKind,
+        name: &str,
+    ) -> Self {
+        let parametrization = test_parametrization(&[("tenant", ParseAsType::String)]);
+        Self::install(runtime, kind, name, parametrization)
     }
 
     fn install(
@@ -236,6 +283,109 @@ impl TableNode {
         let mut changed = DomainRoutingSnapshot::clone(&routing.load());
         change(&mut changed);
         routing.store(StdArc::new(changed));
+    }
+
+    /// Installs the state that keeps the relay's records of `schema`: those of the whole unit, or
+    /// of the one branch `key` names.
+    pub(in crate::runtime) fn install_records(
+        &self,
+        schema: &CompiledSchema,
+        key: Option<BranchKey>,
+    ) -> InstalledRecords {
+        let mut assignment = self.runtime.replicated_materialized_stream_state(
+            self.placement(RuntimeStateKind::MaterializedRelay, key),
+            schema.arrow_schema(),
+            None,
+            Vec::new(),
+            None,
+        );
+        let state = assignment
+            .originator
+            .take()
+            .assured("a local assignment originates its state");
+        InstalledRecords {
+            state,
+            _assignment: assignment,
+        }
+    }
+
+    /// Routes reads of the relay to the states installed for it.
+    pub(in crate::runtime) fn route_installed_records(&self, schema: &CompiledSchema) {
+        self.route_records(schema);
+        self.route(|routing| {
+            routing.materialized_stream_reads = self.runtime.materialized_relay_publications(
+                &self.domain,
+                &routing.materialized_stream_specs,
+                &HashMap::default(),
+            );
+        });
+    }
+
+    /// Tells the domain's routing that the node is a relay whose records have `schema`.
+    fn route_records(&self, schema: &CompiledSchema) {
+        let execution = self
+            .runtime
+            .inner
+            .executions
+            .get(&self.domain)
+            .assured("the fixture installed the domain");
+        let parametrization = execution
+            .revision
+            .nodes
+            .get(&self.node)
+            .and_then(|node| node.resolved_parametrization.clone())
+            .assured("the fixture installed the node with its parametrization");
+        drop(execution);
+        let spec = RuntimeMaterializedRelaySpec::new(
+            schema.arrow_schema(),
+            VmSchemaSensitivity::default(),
+            parametrization,
+        );
+        let relay = RelayName::from(&self.node.identifier);
+        self.route(|routing| {
+            routing.materialized_stream_specs.insert(relay, spec);
+        });
+    }
+
+    /// Stores `records` as the last copy this node kept of a relay it has no state installed of.
+    pub(in crate::runtime) async fn store_records<'a>(
+        &self,
+        schema: &CompiledSchema,
+        records: impl IntoIterator<Item = (Option<&'a str>, RuntimeRow)>,
+    ) {
+        self.route_records(schema);
+        let records = records
+            .into_iter()
+            .map(|(branch, row)| MaterializedGenerationRecord {
+                _identity: None,
+                branch: branch.map(tenant),
+                row,
+            })
+            .collect::<Vec<_>>();
+        let generation = MaterializedGeneration::new(1, 0, 1, schema.arrow_schema(), records);
+        let sealed = generation
+            .seal(
+                self.runtime.inspection_executor(),
+                &self.runtime.inner.snapshot_staging,
+            )
+            .await
+            .assured("a handful of records seals");
+        let store = self.runtime.inner.state_store.as_ref();
+        store
+            .assured("the test's runtime persists its state")
+            .checkpoint_stream_writer()
+            .publish_checkpoint_stream(
+                &self.placement(RuntimeStateKind::MaterializedRelay, None),
+                CheckpointMetadata {
+                    lineage: CheckpointLineage::new(0),
+                    lsm: sealed.descriptor.revision,
+                    length: sealed.descriptor.length,
+                    digest: sealed.descriptor.digest,
+                },
+                std::fs::File::open(sealed.artifact.path()).assured("the sealed copy is a file"),
+                || Ok(()),
+            )
+            .assured("the test's store takes the copy");
     }
 
     /// Publishes `operation` as what the node's unit runs.
@@ -354,19 +504,25 @@ impl TableNode {
         }
     }
 
+    /// The page `read` asks for, as its owner answers it.
+    pub(in crate::runtime) async fn page(
+        &self,
+        executor: &Executor,
+        read: &StateTableRead<'_>,
+    ) -> StateTablePage {
+        self.runtime
+            .read_state_table_page(executor, read, &ReadProgress::default())
+            .await
+            .assured("the fixture's owner answers a page")
+    }
+
     /// Reads the table from `read` on, page after page as its owner answers them.
     pub(in crate::runtime) async fn pages(
         &self,
         executor: &Executor,
         read: StateTableRead<'_>,
     ) -> Vec<StateTablePage> {
-        read_to_end(read, async |read| {
-            self.runtime
-                .read_state_table_page(executor, read, &ReadProgress::default())
-                .await
-                .assured("the fixture's owner answers a page")
-        })
-        .await
+        read_to_end(read, async |read| self.page(executor, read).await).await
     }
 }
 
@@ -393,5 +549,79 @@ pub(in crate::runtime) async fn read_to_end(
                 read.after = Some(reached);
             }
         }
+    }
+}
+
+/// The record `text`, which a relay with one text column ingested at `at`.
+pub(in crate::runtime) fn text_record(text: impl Into<String>, at: i64) -> RuntimeRow {
+    test_runtime_row([("payload".to_owned(), RuntimeValue::String(text.into()))])
+        .with_ingested_at_watermarks(Timestamp::from_unix_nanos(at))
+}
+
+/// The schema of [`text_record`]s.
+pub(in crate::runtime) fn text_schema() -> Arc<CompiledSchema> {
+    test_schema(&[("payload", ParseAsType::String)])
+}
+
+/// An installed state of a relay, with the right to change it.
+pub(in crate::runtime) struct InstalledRecords {
+    pub(in crate::runtime) state: MaterializedRelayStateOriginator,
+    _assignment: MaterializedRelayStateAssignment,
+}
+
+/// A materialized relay whose one unit this node owns, with the state that keeps its records.
+pub(in crate::runtime) struct RecordedRelay {
+    pub(in crate::runtime) node: TableNode,
+    pub(in crate::runtime) relay: RelayName,
+    pub(in crate::runtime) table: StateTableRef,
+    pub(in crate::runtime) records: InstalledRecords,
+}
+
+impl RecordedRelay {
+    /// Installs the state of the relay `node`, whose records have `schema`, and routes its reads.
+    pub(in crate::runtime) fn of(node: TableNode, schema: &CompiledSchema) -> Self {
+        let records = node.install_records(schema, None);
+        node.route_installed_records(schema);
+        let relay = RelayName::from(&node.node.identifier);
+        Self {
+            node,
+            table: StateTableRef::Relay(relay.clone()),
+            relay,
+            records,
+        }
+    }
+
+    /// A relay parametrized by `tenant` that keeps a text of `bytes` bytes for each of `tenants`.
+    pub(in crate::runtime) async fn of_texts<'a>(
+        runtime: Runtime,
+        tenants: impl IntoIterator<Item = &'a str> + Clone,
+        bytes: usize,
+    ) -> Self {
+        let node = TableNode::of_tenants(runtime, ModelKind::Relay, "events", tenants.clone());
+        let mut relay = Self::of(node, &text_schema());
+        for (at, tenant) in (1..).zip(tenants) {
+            nervix_primitives::task::consume_budget().await;
+            relay
+                .record(Some(tenant), text_record("p".repeat(bytes), at))
+                .await;
+        }
+        relay
+    }
+
+    /// Applies `row` as the record of `branch`, which it replaces when it was ingested later.
+    pub(in crate::runtime) async fn record(&mut self, branch: Option<&str>, row: RuntimeRow) {
+        let runtime = &self.node.runtime;
+        runtime
+            .apply_materialized_stream_records(&mut self.records.state, &branch.map(tenant), [row])
+            .await
+            .assured("this node owns the relay's state");
+    }
+
+    /// Removes the record of the branch `name`, as the end of the branch does.
+    pub(in crate::runtime) fn forget(&mut self, name: &str) {
+        let runtime = &self.node.runtime;
+        runtime
+            .delete_materialized_stream_key(&mut self.records.state, &Some(tenant(name)))
+            .assured("this node owns the relay's state");
     }
 }

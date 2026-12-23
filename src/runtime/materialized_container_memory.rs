@@ -30,7 +30,7 @@ use arch_into::ArchInto as _;
 use arrow_schema::Schema as ArrowSchema;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_execution::{Executor, MemoryClass};
+use nervix_execution::{Executor, MemoryClass, Reservation};
 use nervix_models::{InheritedRemoteBranchKey, RemoteRuntimeElementValue, RemoteRuntimeField};
 
 use super::{

@@ -31,6 +31,11 @@ mod materialized;
 mod page;
 mod restored;
 
+#[cfg(test)]
+pub(in crate::runtime) mod fixtures;
+#[cfg(test)]
+mod tests;
+
 use arrow_schema::Schema;
 use error_stack::Report;
 use nervix_execution::Executor;

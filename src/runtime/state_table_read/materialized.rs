@@ -12,6 +12,9 @@
     nervix::layer(data_plane, reason = "owns the boundary declared above")
 )]
 
+#[cfg(test)]
+mod tests;
+
 use arrow_array::ArrayRef;
 use error_stack::{Report, ResultExt as _};
 use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation};
