@@ -697,12 +697,17 @@ carries both the schema fingerprint and an `InferencerModelFingerprint`; checkpo
 catalog pages, fetches and acknowledgements retain that exact identity. The native frame records
 the revision, branch incarnation, tensor shapes and float bits. The interconnect moves the opaque
 bounded frame through the existing snapshot bulk quota; the inferencer codec validates its shape.
+The rows a reorderer branch holds use branch-local runtime-state kind tag `9`. Their placement
+carries the fingerprint of the reorderer's input schema and order key, so a reorderer that orders by
+another key never opens them, and their bulk snapshot codec validates the `NVXREO64` frame signature
+before it reads the route table, the rows and their order.
 A deduplicator checkpoint records the incarnation of the branch its keys belong to, which the
 deduplicator codec reads, so nodes that exchange one also agree on that shape.
 The fingerprint also covers how the nodes tell the owner of a parametrizer partition what a branch
-[has in motion](#parametrizer-partition-decisions): the `ReadWork` and `Finished` requests with
-their answers, the drain decision and the draining standing of a branch in the owner's table, and
-the branch incarnation and origin that a relay payload carries.
+[has in motion](#parametrizer-partition-decisions): the `ReadWork` request with the units whose held
+rows have to be back, the `Finished` request, the answers to both, the drain decision and the
+draining standing of a branch in the owner's table, and the branch incarnation and origin that a
+relay payload carries.
 Checkpoint descriptions, branch catalogs and announcements, fetch requests, replication
 acknowledgements, and Kafka offset stream headers carry the committed owner history with the local
 revision. Receivers compare the pair in that order and reject a fetch or acknowledgement from a
@@ -2229,7 +2234,10 @@ from what the nodes tell it:
 - `ReadWork` asks a node about a page of branches, each named by its key and incarnation. The node
   answers for each whether it has heard that the branch drains, whether something the branch accepted
   or made by itself is in motion there, how many holds it has taken, and when the last accepted one
-  ended. A node that does not follow the owner's table yet refuses as not ready.
+  ended. A node that does not follow the owner's table yet refuses as not ready, and the refusal
+  names the parametrizer. The request also lists the partition's reorderer units on that node. One
+  that starts again gets back [the rows it held](processors.md#held-rows-when-a-node-is-lost), so the
+  node refuses as not ready, and names the reorderer, until all of them have restored their branches.
 - a `Drain` decision in a table publication tells every node that a branch starts nothing new. It is
   distinct from `Release`, with which a partition gives a key up to the partition that claims it.
 - `Finished` tells the owner of draining branches whose last work on the sending node has ended. The
@@ -2666,7 +2674,7 @@ Unicode paths, and capture, drain and inventory success and refusal answers. The
 remains an opaque byte stream. `backup-capture-wire-malformed` separately
 checks typed refusal or complete stable re-encoding of damaged and arbitrary message bytes, and
 release of management and bulk reservations. `restore-installation-wire` covers every installation
-action and response, with all eight runtime state kinds parametrized and unparametrized. The server's
+action and response, with all ten runtime state kinds parametrized and unparametrized. The server's
 `backup-section-mapping` property checks the total, injective content mapping and distinct validated
 archive paths. These properties supply wire and mapping evidence; the transport simulations and
 public scenarios retain the authentication, fencing and recovery evidence described above. See

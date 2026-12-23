@@ -11,8 +11,8 @@
 )]
 
 use nervix_models::{
-    ClusterNodeName, DomainName, ParametrizerName, PartitionEpochNumber, RemoteBranchKey,
-    Timestamp, Unit,
+    ClusterNodeName, DomainName, NodeUnitRef, ParametrizerName, PartitionEpochNumber,
+    RemoteBranchKey, Timestamp, Unit,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -134,6 +134,10 @@ pub enum BranchOwnershipRequest {
     /// for each, in this order.
     ReadWork {
         subject: BranchPartitionSubject,
+        /// The units of the partition that run on the node and start with the rows they held
+        /// before. Those rows are in motion in the branches, so the node cannot tell what is until
+        /// each of these units has its rows back, and refuses.
+        row_holders: Vec<NodeUnitRef>,
         branches: Vec<BranchReference>,
     },
     /// A node has finished the last thing it had in motion of these draining branches, so the owner
@@ -375,15 +379,28 @@ mod properties {
                 incarnation: self.incarnation,
                 accepted_at: Timestamp::from_unix_nanos(self.time),
             });
-            requests.push(BranchOwnershipRequest::ReadWork {
-                subject: self.subject(),
-                branches: self.branches(),
-            });
+            for row_holders in [Vec::new(), vec![self.row_holder()]] {
+                requests.push(BranchOwnershipRequest::ReadWork {
+                    subject: self.subject(),
+                    row_holders,
+                    branches: self.branches(),
+                });
+            }
             requests.push(BranchOwnershipRequest::Finished {
                 subject: self.subject(),
                 branches: self.branches(),
             });
             requests
+        }
+
+        fn row_holder(&self) -> NodeUnitRef {
+            NodeUnitRef::new(
+                NodeRef::new(
+                    ModelKind::Reorderer,
+                    ModelName::parse("ordered").assured("valid reorderer"),
+                ),
+                self.subject().unit,
+            )
         }
 
         fn publications(&self) -> Vec<BranchPublicationRequest> {

@@ -1054,3 +1054,85 @@ Feature: A branch's TTL counts from the moment the branch is drained
       | cluster_size | restarted_node |
       | 1            | node-1         |
       | 3            | node-3         |
+
+  # After a crash a reorderer has its rows only from the copy it saved. The servers return after the
+  # TTL has passed, so a branch would end, and its rows with it, if the rows of that copy did not
+  # count, or if a server looked for quiet branches before the reorderer had them back. In a cluster
+  # the reorderer runs on another server than the relays, whose server decides about the branches.
+  Scenario Outline: The rows a reorderer had saved before a crash keep their branches until they are through on <cluster_size> nodes
+    Given a mock Kafka broker serves topic "crashed_released_{{test_id}}"
+    And mock Kafka topic "crashed_released_{{test_id}}" is observed
+    And a <cluster_size> node nervix-server process cluster is started with state snapshot interval "100ms" and branch expiration scan interval "100ms"
+    And the server process cluster is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA parcel (tenant STRING, seq I64);
+      CREATE WIRE JSON SCHEMA parcel_wire MODE STRICT (tenant string, seq integer);
+      CREATE WIRE JSON CODEC parcel_codec FROM WIRE SCHEMA parcel_wire TO SCHEMA parcel;
+      CREATE SCHEMA parcel_order (seq I64);
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 3s MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY parcels SCHEMA parcel PARAMETRIZED BY by_tenant;
+      CREATE RELAY released SCHEMA parcel PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge crashed-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/parcels';
+      CREATE HTTP ENDPOINT INGESTOR parcel_ingestor FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING parcel_codec
+        TO parcels INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE REORDERER hold FROM parcels BY SCHEMA parcel_order INHERIT seq MAX TIME 30s
+        PARAMETRIZED BY by_tenant
+        TO released INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
+      CREATE KAFKA CLIENT released_kafka CONFIG { 'bootstrap.servers' = '{{mock_kafka_addr}}' };
+      CREATE KAFKA TOPIC EMITTER released_parcels FROM released
+        TO released_kafka TOPIC 'crashed_released_{{test_id}}'
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+          ENCODE USING parcel_codec
+        INHERIT ALL FLUSH IMMEDIATE;
+      CREATE PLACEMENT parcels_home FOR parcels REQUIRE NODES WHERE node.name = 'node-1';
+      CREATE PLACEMENT released_home FOR released REQUIRE NODES WHERE node.name = 'node-1';
+      CREATE PLACEMENT hold_home FOR hold REQUIRE NODES WHERE node.name = '<holder_node>';
+      START;
+      """
+    When http payload is posted to server process node "node-1" with host "crashed-{{test_id}}.example.com" path "/parcels"
+      """
+      {"tenant":"acme","seq":3}
+      """
+    And http payload is posted to server process node "node-1" with host "crashed-{{test_id}}.example.com" path "/parcels"
+      """
+      {"tenant":"beta","seq":6}
+      """
+    And http payload is posted to server process node "node-1" with host "crashed-{{test_id}}.example.com" path "/parcels"
+      """
+      {"tenant":"acme","seq":1}
+      """
+    And http payload is posted to server process node "node-1" with host "crashed-{{test_id}}.example.com" path "/parcels"
+      """
+      {"tenant":"beta","seq":4}
+      """
+    # The reorderer saves what it holds within little more than a second.
+    And physical time passes for "4s"
+    And all server processes receive SIGKILL
+    And all server processes restart from their existing databases
+    Then within "90s" the observed broker receives payloads keeping the order of each key
+      """
+      "tenant":"acme" | "seq":1
+      "tenant":"acme" | "seq":3
+      "tenant":"beta" | "seq":4
+      "tenant":"beta" | "seq":6
+      """
+    # The rows are through, and now the TTL counts.
+    And within "60s" the server process cluster describes the relay "parcels WHERE (tenant = 'acme')" with
+      """
+      not exists
+      """
+    And within "60s" the server process cluster describes the relay "parcels WHERE (tenant = 'beta')" with
+      """
+      not exists
+      """
+    And the observed broker does not receive a payload within "3s"
+
+    Examples:
+      | cluster_size | holder_node |
+      | 1            | node-1      |
+      | 3            | node-3      |

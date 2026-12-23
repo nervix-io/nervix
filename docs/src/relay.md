@@ -216,7 +216,9 @@ is read far more often than it is written. A record that a `REQUIRED WAIT` depen
 when the key moved is refused, and its source sends it again to the key's new partition. A key that
 never reappears expires by the branch's TTL, and everything a partition holds for it leaves with it. A materialized read of a
 key that may still lie in its old partition reads the old partition when the new one has no row, so
-`REQUIRED SKIP` and defaults apply only to a row that exists in neither.
+`REQUIRED SKIP` and defaults apply only to a row that exists in neither. The rows a reorderer holds
+do not move with their key: the change cuts them, as [Held Rows When A Node Is
+Lost](processors.md#held-rows-when-a-node-is-lost) describes.
 
 Inherited transitions locate retained keys and materialized rows on demand by their admitted
 origins and epochs. They retain holding units across subsequent topology changes and select the
@@ -510,6 +512,10 @@ Expiration semantics:
 - the parametrizer partition asks every node that runs a part of the domain's graph what it still
   holds of a branch whose TTL seems to have passed. While one of them cannot answer, the partition
   removes no branch, so an unreachable node delays expiry and never loses a record to it
+- after a crash, the rows a reorderer
+  [continues with](processors.md#held-rows-when-a-node-is-lost) are in motion again and keep their
+  branches. The partition removes no branch before its reorderers have those rows back, however long
+  the cluster was down
 - the parametrizer partition makes one expiry and capacity decision for every part of its branch.
   Entry points, processors, generators, relay owners and materialized relays follow its table and
   release their parts when it removes the branch. A relay owner that releases a branch's part

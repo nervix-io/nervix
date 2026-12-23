@@ -3,11 +3,24 @@
 use std::{num::NonZeroU16, slice};
 
 use futures_util::FutureExt as _;
-use nervix_models::ResolvedParametrizerPartitions;
+use nervix_models::{
+    AckMode, CreateDeduplicator, CreateRelay, CreateReorderer, CreateSchema, ErrorArms, Model,
+    NodeParametrization, NodeSchedule, ParseAsType, ProcessorInputs, ProcessorOutputs,
+    RelayParametrization, ResolvedParametrizerPartitions, SchemaField, SchemaFingerprint,
+};
+use nervix_primitives::sync::mpsc;
+use nonzero_ext::nonzero;
 
 use super::{
     super::tests::{clock_at, subject, tenant},
     *,
+};
+use crate::runtime::{
+    DomainRoutingSnapshot, UnitRestore,
+    test_fixtures::{
+        install_test_domain_execution, named, scheduled_model, scheduled_unit_without_reads,
+        test_execution_revision, test_key_declaration,
+    },
 };
 
 const TTL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -427,16 +440,250 @@ fn a_scan_asks_about_its_branches_in_lists_that_each_fit_into_one_command() {
 
 #[test]
 fn a_scan_asks_about_every_draining_branch_when_an_answer_is_missing_or_a_node_ran_again() {
-    let run = |incarnation| NodeRun {
-        node: ClusterNodeName::parse("node-2").expect("a valid node"),
-        incarnation: ClusterNodeIncarnation::new(incarnation),
+    let run = |incarnation| AskedNodes {
+        others: vec![NodeRun {
+            node: named("node-2"),
+            incarnation: ClusterNodeIncarnation::new(incarnation),
+            row_holders: Vec::new(),
+        }],
+        own_row_holders: Vec::new(),
     };
     let mut expiry = BranchExpiry::new(&[]);
-    assert!(!expiry.asks_about_every_draining_branch(&[]));
-    assert!(expiry.asks_about_every_draining_branch(&[run(1)]));
-    assert!(!expiry.asks_about_every_draining_branch(&[run(1)]));
-    assert!(expiry.asks_about_every_draining_branch(&[run(2)]));
+    assert!(!expiry.asks_about_every_draining_branch(&AskedNodes::default()));
+    assert!(expiry.asks_about_every_draining_branch(&run(1)));
+    assert!(!expiry.asks_about_every_draining_branch(&run(1)));
+    assert!(expiry.asks_about_every_draining_branch(&run(2)));
     expiry.ask_again();
-    assert!(expiry.asks_about_every_draining_branch(&[run(2)]));
-    assert!(!expiry.asks_about_every_draining_branch(&[run(2)]));
+    assert!(expiry.asks_about_every_draining_branch(&run(2)));
+    assert!(!expiry.asks_about_every_draining_branch(&run(2)));
+
+    let with_a_reorderer = AskedNodes {
+        own_row_holders: vec![reorderer("ordered", Unit::SINGLE)],
+        ..run(2)
+    };
+    assert!(expiry.asks_about_every_draining_branch(&with_a_reorderer));
+}
+
+fn reorderer(name: &str, unit: Unit) -> NodeUnitRef {
+    NodeUnitRef::new(
+        NodeRef::new(ModelKind::Reorderer, named::<ModelName>(name)),
+        unit,
+    )
+}
+
+fn schema_of(name: &str, field: &str, ty: ParseAsType) -> CreateSchema {
+    CreateSchema {
+        labels: Default::default(),
+        name: named(name),
+        fields: vec![SchemaField {
+            name: named(field),
+            ty,
+            optional: false,
+            sensitive: false,
+        }],
+    }
+}
+
+/// The schedule of `processors`, which all read the relay `incoming` and send to `outgoing`.
+fn revision_with(processors: Vec<NodeSchedule>) -> Arc<ExecutionRevision> {
+    let parcel = schema_of("parcel", "rank", ParseAsType::I64);
+    let mut nodes = Vec::new();
+    for relay in ["incoming", "outgoing"] {
+        nodes.push(scheduled_model(Model::Relay(CreateRelay {
+            labels: Default::default(),
+            name: named(relay),
+            schema: parcel.name.clone(),
+            buffer: nonzero!(1usize),
+            parametrization: RelayParametrization::unparametrized(),
+            materialized_state: None,
+        })));
+    }
+    nodes.push(scheduled_model(Model::Schema(parcel)));
+    nodes.extend(processors);
+    test_execution_revision(&subject().domain, nodes)
+}
+
+/// The schedule entry of `model`, whose unit for each of the two partitions of `parametrizer` runs
+/// on the node of `placed` at the partition's place.
+fn scheduled_by(model: Model, parametrizer: &str, placed: [&str; 2]) -> NodeSchedule {
+    let mut scheduled = NodeSchedule::new(model, SchemaFingerprint::from_digest([1; 32]))
+        .with_resolved_parametrization(Some(ResolvedParametrization::parametrized(
+            named(parametrizer),
+            schema_of("tenant_key", "tenant", ParseAsType::String),
+            ResolvedParametrizerPartitions::Direct(nonzero!(2u16)),
+        )));
+    for (unit, node) in scheduled.placement.units.values_mut().zip(placed) {
+        unit.primary_node = Some(named(node));
+        unit.assigned_nodes = vec![named(node)];
+    }
+    scheduled
+}
+
+fn reorderer_model(name: &str) -> Model {
+    Model::Reorderer(CreateReorderer {
+        labels: Default::default(),
+        name: named(name),
+        from: ProcessorInputs::single(named("incoming")),
+        output_routes: ProcessorOutputs::single(named("outgoing")),
+        parametrized_by: NodeParametrization::unparametrized(),
+        order_by: test_key_declaration("order", "INHERIT rank"),
+        max_time: "1h".to_string(),
+        mode: AckMode::Attached,
+        filter_where: None,
+        materialized_state: Vec::new(),
+        error_arms: ErrorArms::NONE,
+    })
+}
+
+fn deduplicator_model(name: &str) -> Model {
+    Model::Deduplicator(CreateDeduplicator {
+        labels: Default::default(),
+        name: named(name),
+        from: ProcessorInputs::single(named("incoming")),
+        output_routes: ProcessorOutputs::single(named("outgoing")),
+        parametrized_by: NodeParametrization::unparametrized(),
+        deduplicate_on: test_key_declaration("identity", "INHERIT id"),
+        max_time: "1h".to_string(),
+        mode: AckMode::Attached,
+        filter_where: None,
+        materialized_state: Vec::new(),
+        error_arms: ErrorArms::NONE,
+    })
+}
+
+/// Only a reorderer comes back with rows that are in motion, and only its unit for the partition can
+/// hold rows of the partition's branches.
+#[test]
+fn an_owner_names_the_units_that_come_back_with_rows_of_its_partition() {
+    let revision = revision_with(vec![
+        scheduled_by(reorderer_model("ordered"), "tenants", ["node-1", "node-2"]),
+        scheduled_by(
+            deduplicator_model("distinct"),
+            "tenants",
+            ["node-2", "node-2"],
+        ),
+        scheduled_by(reorderer_model("foreign"), "regions", ["node-2", "node-2"]),
+    ]);
+    let partition = |index| BranchPartitionSubject {
+        unit: Unit::partition(index),
+        ..subject()
+    };
+    let holders =
+        |index| RowHolders::scheduled(&revision, &partition(index)).expect("every unit has a node");
+    let (first, second) = (named("node-1"), named("node-2"));
+    assert_eq!(
+        holders(0).on(&first),
+        [reorderer("ordered", Unit::partition(0))]
+    );
+    assert!(holders(0).on(&second).is_empty());
+    assert!(holders(1).on(&first).is_empty());
+    assert_eq!(
+        holders(1).on(&second),
+        [reorderer("ordered", Unit::partition(1))]
+    );
+    assert!(
+        holders(2).0.is_empty(),
+        "a partition of the count before has no unit of the reorderer"
+    );
+
+    let mut nowhere = scheduled_by(reorderer_model("ordered"), "tenants", ["node-1", "node-2"]);
+    for unit in nowhere.placement.units.values_mut() {
+        unit.primary_node = None;
+        unit.assigned_nodes.clear();
+    }
+    let revision = revision_with(vec![nowhere]);
+    assert!(
+        RowHolders::scheduled(&revision, &partition(0)).is_none(),
+        "nobody can tell which rows a unit without a node comes back with"
+    );
+}
+
+/// The rows a reorderer comes back with count only once it has them, so until then its node would
+/// call a branch finished that still holds some.
+#[nervix_primitives::test]
+async fn a_node_answers_about_branches_once_its_reorderers_have_their_rows_back() {
+    let runtime = Runtime::default();
+    let subject = subject();
+    let owner = named::<ClusterNodeName>("node-2");
+    let branch = NamedBranch {
+        key: tenant("acme"),
+        incarnation: 7,
+    };
+    runtime.install_test_branch_partition(
+        &subject.domain,
+        &subject.parametrizer,
+        subject.unit,
+        owner.clone(),
+        [(branch.key.clone(), branch.incarnation)],
+    );
+    let ordered = reorderer("ordered", subject.unit);
+    let ask = |row_holders: &[NodeUnitRef]| {
+        runtime.answer_branch_work(&owner, &subject, row_holders, vec![branch.reference()])
+    };
+    let nothing_in_motion = Ok(BranchOwnershipAnswer::Work {
+        reports: vec![report_of(NodeWork::UNKNOWN)],
+    });
+    let still_without_rows = Err(RemoteOperationFailure::not_ready(
+        RemoteOperationSubject::Entity {
+            domain: subject.domain.clone(),
+            entity: ordered.node.clone(),
+        },
+    ));
+    let holders = slice::from_ref(&ordered);
+    assert_eq!(ask(&[]), nothing_in_motion, "no reorderer runs here");
+    assert_eq!(
+        ask(holders),
+        still_without_rows,
+        "the node has not installed the domain"
+    );
+
+    install_test_domain_execution(
+        &runtime,
+        &subject.domain,
+        Vec::new(),
+        DomainRoutingSnapshot::default(),
+    );
+    assert_eq!(
+        ask(holders),
+        still_without_rows,
+        "the node does not run the unit yet"
+    );
+    assert_eq!(ask(&[]), nothing_in_motion);
+
+    let (restore, unit_restore) = watch::channel(UnitRestore::Pending);
+    let (commands, _unread) = mpsc::channel(1);
+    let task = nervix_primitives::task::spawn(std::future::ready(()));
+    let unit = ScheduledNodeTask {
+        restore: unit_restore,
+        ..scheduled_unit_without_reads(commands, task)
+    };
+    runtime
+        .inner
+        .executions
+        .get_mut(&subject.domain)
+        .expect("the domain was installed")
+        .node_tasks
+        .insert(ordered.clone(), unit);
+    assert_eq!(ask(holders), still_without_rows);
+    restore.send_replace(UnitRestore::Done);
+    assert_eq!(ask(holders), nothing_in_motion);
+}
+
+/// The owner makes good for a node that lost the partition's table, and for nothing else: the table
+/// would not bring a reorderer's rows back.
+#[test]
+fn only_a_node_that_lost_the_partitions_table_gets_it_again() {
+    let node = named::<ClusterNodeName>("node-2");
+    let refused = |about| BranchWorkError::Refused {
+        node: node.clone(),
+        failure: RemoteOperationFailure::not_ready(about),
+    };
+    let lost_table = refused(subject_failure(&subject()));
+    assert_eq!(lost_table.follower_without_table(&subject()), Some(&node));
+    let lacks_rows = refused(RemoteOperationSubject::entity(
+        &subject().domain,
+        ModelKind::Reorderer,
+        named::<ModelName>("ordered"),
+    ));
+    assert_eq!(lacks_rows.follower_without_table(&subject()), None);
 }

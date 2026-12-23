@@ -132,6 +132,8 @@ pub(super) struct ScheduledNodeTask {
     /// Whether the key the unit's held rows were admitted under ends with the unit, which its
     /// branches read as they stop.
     pub(super) held_rows: watch::Sender<HeldRowOrdering>,
+    /// How far the unit is with the branches it continues, as it says itself.
+    pub(super) restore: watch::Receiver<UnitRestore>,
     pub(super) task: JoinHandle<()>,
 }
 
@@ -147,6 +149,14 @@ impl ScheduledNodeTask {
     /// without the change that announced it: they hold their rows again.
     pub(super) fn continue_held_row_ordering(&self) {
         HeldRowOrdering::resume(&self.held_rows);
+    }
+
+    /// Whether every branch the unit continues is back, so that the rows it held count on this node.
+    pub(super) fn has_its_branches_back(&self) -> bool {
+        match *self.restore.borrow() {
+            UnitRestore::Pending => false,
+            UnitRestore::Done => true,
+        }
     }
 
     pub(super) async fn abort_and_join(&mut self) {

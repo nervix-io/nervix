@@ -419,8 +419,9 @@ impl TestNode {
         let service = self.service(unit);
         let mut guard = service.owner.lock().await;
         let owner = guard.as_mut().expect("this node owns the partition");
+        let former = self.runtime.former_views(&service);
         service
-            .publish_table(owner, None, &self.runtime)
+            .publish_table(owner, None, &former, &self.runtime)
             .await
             .expect("every follower takes the owner's table");
     }

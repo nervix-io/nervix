@@ -6,7 +6,8 @@
 //!   questions, what the answers change in the registry and the table, this node's own answers, and
 //!   its reports of the draining branches that finished here.
 //! - **Depends on.** The registry's order, the choices about a quiet and about a draining branch,
-//!   this node's counts, and typed interconnect requests.
+//!   this node's counts, where the installed schedule runs the units that hold rows, whether those
+//!   on this node have their rows back, and typed interconnect requests.
 //! - **Must not know.** What a count's holds travel with, Plexus text, message payloads or another
 //!   partition's registry.
 //!
@@ -17,6 +18,10 @@
 //! Any other one drains, which every node hears, and is removed once nothing of it is in motion on
 //! any node. A draining branch that is not that far stays, and the node that finishes the last of
 //! it says so.
+//!
+//! A reorderer that starts again continues with the rows of its last copies, and those rows are in
+//! motion too. So the owner names the reorderers it knows on each node, and a node answers for its
+//! branches only once every one of them runs there and has its rows back.
 
 #![cfg_attr(
     nervix_lint,
@@ -28,19 +33,21 @@ use nervix_branches::{
     DrainingBranch, NodeRounds, NodeWork, QuietBranch, decide_draining_branch, decide_quiet_branch,
 };
 use nervix_interconnect::{BranchWorkReport, RetryEnd};
-use nervix_models::ClusterNodeIncarnation;
+use nervix_models::{
+    ClusterNodeIncarnation, NodeUnitRef, OwnershipStateComponent, ResolvedParametrization,
+};
 
 use super::*;
-use crate::runtime::remote_dispatch::RemoteDispatcher;
+use crate::runtime::{ScheduledNodeTask, remote_dispatch::RemoteDispatcher};
 
 /// What an owner keeps from one expiry scan to the next about the nodes it asks.
 pub(super) struct BranchExpiry {
     /// The other nodes that run a part of the domain's graph. Each can hold something of any
     /// branch, so the owner decides nothing while one of them cannot answer.
     scheduled: Vec<ClusterNodeName>,
-    /// The runs of the nodes that last said what they have in motion of the draining branches. A
-    /// node that still finishes one of them says when it is done, for as long as its run lasts.
-    heard: Vec<NodeRun>,
+    /// Those who last said what they have in motion of the draining branches. A node that still
+    /// finishes one of them says when it is done, for as long as its run lasts.
+    heard: AskedNodes,
     /// Whether a node's word about a draining branch is missing, so that the next look asks about
     /// every draining branch.
     asks_again: bool,
@@ -53,17 +60,32 @@ struct NamedBranch {
     incarnation: u64,
 }
 
-/// One run of a node: its name, and the incarnation of its process.
+/// One run of a node, which the owner asks about branches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NodeRun {
     node: ClusterNodeName,
+    /// The incarnation of the node's process.
     incarnation: ClusterNodeIncarnation,
+    /// The units of the partition there that start with the rows they held before.
+    row_holders: Vec<NodeUnitRef>,
 }
+
+/// Everyone a scan asks: the other nodes, and this one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct AskedNodes {
+    others: Vec<NodeRun>,
+    /// The units of the partition on this node that start with the rows they held before.
+    own_row_holders: Vec<NodeUnitRef>,
+}
+
+/// The units that hold rows of one partition's branches, and start with the rows of their last
+/// copies when they start again, each with the node it runs on.
+struct RowHolders(Vec<(ClusterNodeName, NodeUnitRef)>);
 
 /// The branches one scan looks at, and the nodes it asks about them.
 struct ExpiryScan {
     dispatcher: StdArc<RemoteDispatcher>,
-    nodes: Vec<NodeRun>,
+    nodes: AskedNodes,
     /// The living branches that took no input for their `TTL`.
     quiet: Vec<NamedBranch>,
     draining: Vec<NamedBranch>,
@@ -99,23 +121,31 @@ enum BranchWorkError {
     UnexpectedAnswer { node: ClusterNodeName },
     #[error("this node does not follow the owner's table yet")]
     NoTable,
+    #[error(
+        "{} '{}' has yet to get back the rows it held",
+        .holder.kind.as_str(),
+        .holder.identifier.as_str()
+    )]
+    RowsAwaited { holder: NodeRef },
     #[error("a node missed one of the owner's decisions")]
     Unheard,
 }
 
 impl BranchWorkError {
-    /// The follower that cannot say it because it holds no table of the partition, as when it
-    /// started again. Only the owner gives it one.
-    fn follower_without_table(&self) -> Option<&ClusterNodeName> {
+    /// The follower that cannot say it because it holds no table of the partition `asked`, as when
+    /// it started again. Only the owner gives it one. A node whose reorderer has yet to get its
+    /// rows back names the reorderer instead, and needs nothing of the owner.
+    fn follower_without_table(&self, asked: &BranchPartitionSubject) -> Option<&ClusterNodeName> {
         match self {
             Self::Refused {
                 node,
-                failure: RemoteOperationFailure::NotReady { .. },
-            } => Some(node),
+                failure: RemoteOperationFailure::NotReady { subject },
+            } if *subject == subject_failure(asked) => Some(node),
             Self::Refused { .. }
             | Self::Unanswered { .. }
             | Self::UnexpectedAnswer { .. }
             | Self::NoTable
+            | Self::RowsAwaited { .. }
             | Self::Unheard => None,
         }
     }
@@ -125,7 +155,7 @@ impl BranchExpiry {
     pub(super) fn new(scheduled: &[ClusterNodeName]) -> Self {
         Self {
             scheduled: scheduled.to_vec(),
-            heard: Vec::new(),
+            heard: AskedNodes::default(),
             asks_again: false,
         }
     }
@@ -143,12 +173,50 @@ impl BranchExpiry {
     /// Whether a scan that asks `nodes` has to ask about every draining branch, because a node that
     /// would have said when it is done with one of them cannot be relied on. The scan makes good for
     /// it, unless it calls [`Self::ask_again`].
-    fn asks_about_every_draining_branch(&mut self, nodes: &[NodeRun]) -> bool {
-        let asks_again = std::mem::take(&mut self.asks_again) || self.heard != nodes;
+    fn asks_about_every_draining_branch(&mut self, nodes: &AskedNodes) -> bool {
+        let asks_again = std::mem::take(&mut self.asks_again) || self.heard != *nodes;
         if asks_again {
-            self.heard = nodes.to_vec();
+            self.heard = nodes.clone();
         }
         asks_again
+    }
+}
+
+impl RowHolders {
+    /// Those that `revision` schedules for the partition `subject`, whose keys each processor has in
+    /// its unit of the same number. `None` while one of them runs nowhere: nobody can tell then
+    /// which rows it comes back with.
+    fn scheduled(revision: &ExecutionRevision, subject: &BranchPartitionSubject) -> Option<Self> {
+        let mut holders = Vec::new();
+        for node in revision.nodes.values() {
+            let parametrizer = node
+                .resolved_parametrization
+                .as_ref()
+                .and_then(ResolvedParametrization::parametrizer);
+            if parametrizer != Some(&subject.parametrizer)
+                || !node.keeps(OwnershipStateComponent::ReordererRows)
+                || !node.units.contains_key(&subject.unit)
+            {
+                continue;
+            }
+            let runs_on = node.unit_execution_node(subject.unit)?;
+            holders.push((
+                runs_on.clone(),
+                NodeUnitRef::new(node.identity(), subject.unit),
+            ));
+        }
+        Some(Self(holders))
+    }
+
+    /// Those that run on `node`.
+    fn on(&self, node: &ClusterNodeName) -> Vec<NodeUnitRef> {
+        let mut units = Vec::new();
+        for (runs_on, unit) in &self.0 {
+            if runs_on == node {
+                units.push(unit.clone());
+            }
+        }
+        units
     }
 }
 
@@ -461,10 +529,58 @@ impl Runtime {
             owner.expiry.ask_again();
             // The owner's next decision would show that the node lost the table it had confirmed,
             // but a partition that takes no input decides nothing until its branches expire.
-            if let Some(follower) = error.current_context().follower_without_table() {
+            if let Some(follower) = error
+                .current_context()
+                .follower_without_table(&service.subject)
+            {
                 owner.followers.tell_again(follower);
             }
         }
+    }
+
+    /// The units that hold rows of the partition `subject`, as the installed schedule places them.
+    /// `None` while that cannot be told: a domain that starts has its partitions before its
+    /// schedule, and a unit can be without a node.
+    fn row_holders(&self, subject: &BranchPartitionSubject) -> Option<RowHolders> {
+        let revision = {
+            let execution = nervix_primitives::expect_lint!(
+                nervix::sync_acquisition,
+                "one short schedule lookup per scan, and one per page of draining branches it may \
+                 remove, follows the reorderers a change creates, moves or drops",
+                self.inner.executions.get(&subject.domain),
+            )?;
+            execution.revision.clone()
+        };
+        RowHolders::scheduled(&revision, subject)
+    }
+
+    /// The first of `units` that does not run on this node yet, or has yet to get back the rows it
+    /// held before. What it comes back with counts nowhere until then.
+    fn holder_without_its_rows(
+        &self,
+        domain: &DomainName,
+        units: &[NodeUnitRef],
+    ) -> Option<NodeRef> {
+        let first = units.first()?;
+        let execution = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one short lookup per question about a partition with reorderers reads whether those \
+             on this node have their rows back",
+            self.inner.executions.get(domain),
+        );
+        let Some(execution) = execution else {
+            return Some(first.node.clone());
+        };
+        for unit in units {
+            let is_back = execution
+                .node_tasks
+                .get(unit)
+                .is_some_and(ScheduledNodeTask::has_its_branches_back);
+            if !is_back {
+                return Some(unit.node.clone());
+            }
+        }
+        None
     }
 
     /// Choose the branches a scan looks at. `None` when there is none, or while the nodes cannot
@@ -475,6 +591,7 @@ impl Runtime {
         now: Option<Timestamp>,
     ) -> Option<ExpiryScan> {
         let dispatcher = self.inner.remote_dispatcher.load_full()?;
+        let row_holders = self.row_holders(&service.subject)?;
         let mut guard = nervix_primitives::expect_lint!(
             nervix::sync_acquisition,
             "one short owner lock per scan reads the idle and the draining branches",
@@ -486,7 +603,7 @@ impl Runtime {
         if !self.is_installed(service) || !service.table_is_current(owner, self) {
             return None;
         }
-        let nodes = nodes_with_branch_parts(&dispatcher, owner)?;
+        let nodes = nodes_with_branch_parts(&dispatcher, owner, &row_holders)?;
         let mut draining = service.take_finished_branches();
         if owner.expiry.asks_about_every_draining_branch(&nodes) {
             draining = owner.draining_branches();
@@ -587,6 +704,7 @@ impl Runtime {
         }
         let branches = answered.iter().map(|asked| asked.branch.clone()).collect();
         let again = self.ask_about(service, scan, branches).await?;
+        let row_holders = self.row_holders(&service.subject);
         let mut guard = nervix_primitives::expect_lint!(
             nervix::sync_acquisition,
             "one owner lock per page of draining branches serializes their removal with placement \
@@ -597,10 +715,10 @@ impl Runtime {
             return Ok(());
         };
         // A node that joined or started again since the first round can hold something of a branch
-        // that no answer told of.
-        if !self.is_installed(service)
-            || nodes_with_branch_parts(&scan.dispatcher, owner).as_ref() != Some(&scan.nodes)
-        {
+        // that no answer told of, and so can a reorderer that another node runs by now.
+        let nodes = row_holders
+            .and_then(|holders| nodes_with_branch_parts(&scan.dispatcher, owner, &holders));
+        if !self.is_installed(service) || nodes.as_ref() != Some(&scan.nodes) {
             owner.expiry.ask_again();
             return Ok(());
         }
@@ -636,14 +754,20 @@ impl Runtime {
         scan: &ExpiryScan,
         branches: Vec<NamedBranch>,
     ) -> error_stack::Result<Vec<AskedBranch>, BranchWorkError> {
+        let awaited =
+            self.holder_without_its_rows(&service.subject.domain, &scan.nodes.own_row_holders);
+        if let Some(holder) = awaited {
+            return Err(Report::new(BranchWorkError::RowsAwaited { holder }));
+        }
         let references = branches
             .iter()
             .map(NamedBranch::reference)
             .collect::<Vec<_>>();
         let questions = scan
             .nodes
+            .others
             .iter()
-            .map(|asked| ask_node(&scan.dispatcher, &service.subject, &asked.node, &references));
+            .map(|asked| ask_node(&scan.dispatcher, &service.subject, asked, &references));
         let mut answers = try_join_all(questions).await?;
         answers.push(
             service
@@ -665,11 +789,13 @@ impl Runtime {
         Ok(asked)
     }
 
-    /// Answer the partition's owner what this node has in motion of `branches`.
+    /// Answer the partition's owner what this node has in motion of `branches`, once `row_holders`,
+    /// the units the owner knows here that start with the rows they held, have those rows back.
     pub(super) fn answer_branch_work(
         &self,
         peer: &ClusterNodeName,
         subject: &BranchPartitionSubject,
+        row_holders: &[NodeUnitRef],
         branches: Vec<BranchReference>,
     ) -> Result<BranchOwnershipAnswer, RemoteOperationFailure> {
         let service = self
@@ -677,6 +803,11 @@ impl Runtime {
             .map_err(|_| RemoteOperationFailure::unavailable(subject_failure(subject)))?;
         if &service.scheduled_owner != peer {
             return Err(RemoteOperationFailure::rejected(subject_failure(subject)));
+        }
+        if let Some(holder) = self.holder_without_its_rows(&subject.domain, row_holders) {
+            return Err(RemoteOperationFailure::not_ready(
+                RemoteOperationSubject::entity(&subject.domain, holder.kind, holder.identifier),
+            ));
         }
         let branches = named_branches(subject, branches)?;
         let work = service
@@ -757,29 +888,34 @@ impl Runtime {
     }
 }
 
-/// The other nodes that can hold something of the partition's branches: those that run a part of
-/// the domain's graph, and those that only take input for it. `None` while one of the first is not
-/// in the cluster, since nobody can tell then what it holds. A node of the second kind that left
-/// took what it held with it.
+/// The nodes that can hold something of the partition's branches: this one, the others that run a
+/// part of the domain's graph, and those that only take input for it. `None` while one of the second
+/// kind is not in the cluster, since nobody can tell then what it holds. A node of the third kind
+/// that left took what it held with it.
 fn nodes_with_branch_parts(
     dispatcher: &RemoteDispatcher,
     owner: &ParametrizerPartition,
-) -> Option<Vec<NodeRun>> {
+    row_holders: &RowHolders,
+) -> Option<AskedNodes> {
     let scheduled = &owner.expiry.scheduled;
     let run = |node: &ClusterNodeName| {
         let incarnation = dispatcher.cluster.live_node_incarnation(node)?;
         Some(NodeRun {
             node: node.clone(),
             incarnation,
+            row_holders: row_holders.on(node),
         })
     };
-    let mut nodes = scheduled.iter().map(run).collect::<Option<Vec<_>>>()?;
-    let others = owner
+    let mut others = scheduled.iter().map(run).collect::<Option<Vec<_>>>()?;
+    let entries = owner
         .followers
         .nodes()
         .filter(|node| !scheduled.contains(*node));
-    nodes.extend(others.filter_map(run));
-    Some(nodes)
+    others.extend(entries.filter_map(run));
+    Some(AskedNodes {
+        others,
+        own_row_holders: row_holders.on(dispatcher.local_node_id()),
+    })
 }
 
 /// How many bytes of branch names one command carries: half of what it can, which leaves the rest
@@ -827,11 +963,15 @@ fn branch_pages(limit: u64, branches: &[NamedBranch]) -> Vec<Vec<NamedBranch>> {
 async fn ask_node(
     dispatcher: &RemoteDispatcher,
     subject: &BranchPartitionSubject,
-    node: &ClusterNodeName,
+    asked: &NodeRun,
     references: &[BranchReference],
 ) -> error_stack::Result<Vec<NodeWork>, BranchWorkError> {
+    let NodeRun {
+        node, row_holders, ..
+    } = asked;
     let question = BranchOwnershipRequest::ReadWork {
         subject: subject.clone(),
+        row_holders: row_holders.clone(),
         branches: references.to_vec(),
     };
     let answer = dispatcher

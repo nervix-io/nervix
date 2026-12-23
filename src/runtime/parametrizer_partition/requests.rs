@@ -279,9 +279,11 @@ impl Runtime {
             report @ BranchOwnershipRequest::Report { .. } => {
                 self.answer_activity_report(report).await
             }
-            BranchOwnershipRequest::ReadWork { subject, branches } => {
-                self.answer_branch_work(peer, &subject, branches)
-            }
+            BranchOwnershipRequest::ReadWork {
+                subject,
+                row_holders,
+                branches,
+            } => self.answer_branch_work(peer, &subject, &row_holders, branches),
             BranchOwnershipRequest::Finished { subject, branches } => {
                 self.hear_finished_branches(&subject, branches)
             }

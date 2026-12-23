@@ -1797,11 +1797,29 @@ impl Runtime {
         key: &BranchKey,
         incarnation: u64,
     ) -> Option<BranchWork> {
-        let subject = self
-            .branch_partition_subject(domain, parametrizer, key)
-            .ok()?;
-        let service = self.branch_partition_service(&subject).ok()?;
+        let service = match self.branch_partition_subject(domain, parametrizer, key) {
+            Ok(subject) => self.branch_partition_service(&subject).ok()?,
+            // A domain that starts installs its schedule last, after its units began to restore
+            // their branches.
+            Err(_) => self.partition_ahead_of_the_schedule(domain, parametrizer, key)?,
+        };
         Some(service.work_of_part(key, incarnation, &self.former_views(&service)))
+    }
+
+    /// The partition that decides about `key` in a domain whose schedule is not installed yet. The
+    /// domain's partitions are, and each says how its parametrizer divides the keys.
+    fn partition_ahead_of_the_schedule(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        key: &BranchKey,
+    ) -> Option<Arc<ParametrizerPartitionService>> {
+        let installed = self.inner.parametrizer_partitions.all();
+        let partition = |unit| installed.get(&unit_key(domain, parametrizer, unit));
+        // A parametrizer that divides its keys has a first partition, and any other has the one unit.
+        let any = partition(Unit::SINGLE).or_else(|| partition(Unit::partition(0)))?;
+        let deciding = any.partitioning.unit_of(&Some(key.clone())).ok()?;
+        partition(deciding).cloned()
     }
 
     /// The count of the branch that rows received from another node belong to: `key`'s branch of

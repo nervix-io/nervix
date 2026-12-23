@@ -454,7 +454,7 @@ fn branch_channels() -> (ProcessorBranchTask, mpsc::Receiver<ProcessorBranchComm
         commands,
         delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
         task: nervix_primitives::sync::blocking::Mutex::new(None),
-        continued_window: false,
+        continued_copy: None,
     };
     (branch, received)
 }
@@ -485,10 +485,16 @@ fn selecting_unit(branch: ProcessorBranchTask, restore_pending: bool) -> Schedul
         }
     });
     let (held_rows, _unit) = watch::channel(HeldRowOrdering::Continues);
+    let (_restore, restore) = watch::channel(if restore_pending {
+        UnitRestore::Pending
+    } else {
+        UnitRestore::Done
+    });
     ScheduledNodeTask {
         commands,
         reads,
         held_rows,
+        restore,
         task,
     }
 }
