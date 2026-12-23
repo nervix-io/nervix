@@ -97,6 +97,8 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio_rustls::TlsAcceptor;
 
+use super::harness_join::{HarnessJoin, next_recording_panic, recording_panic};
+
 /// How long stopping waits for connections to end on their own before it aborts and joins them,
 /// in seconds. Every await a connection makes also waits for the receiver's cancellation, so the
 /// only thing this waits for is the scheduler reaching each connection once. A policy input.
@@ -898,8 +900,8 @@ impl ReceiverFault {
 pub(crate) enum ReceiverStartError {
     #[error("starting the receiver's runtime worker failed")]
     Runtime(#[source] io::Error),
-    #[error("the receiver's listener task failed during binding")]
-    BindTask(#[source] nervix_primitives::task::JoinError),
+    #[error("the receiver's listener task was cancelled during binding")]
+    BindTask(#[source] nervix_primitives::task::Cancelled),
     #[error("binding the receiver to {address} failed")]
     Bind {
         address: SocketAddr,
@@ -1386,7 +1388,10 @@ impl HttpReceiver {
         let handle = runtime.handle().clone();
         let runtime = ReceiverRuntime(Some(runtime));
         // Bind on the worker too, so the socket's readiness is driven by the receiver's runtime.
-        let binding = AbortOnDropHandle::new(handle.spawn(TcpListener::bind(address)));
+        let binding = AbortOnDropHandle::new(nervix_primitives::task::spawn_on(
+            &handle,
+            TcpListener::bind(address),
+        ));
         let listener = binding
             .await
             .map_err(ReceiverStartError::BindTask)?
@@ -1415,7 +1420,10 @@ impl HttpReceiver {
             tls_files,
             state,
             cancellation,
-            accept_loop: AbortOnDropHandle::new(handle.spawn(accept_loop.run())),
+            accept_loop: AbortOnDropHandle::new(nervix_primitives::task::spawn_on(
+                &handle,
+                accept_loop.run(),
+            )),
             runtime,
         })
     }
@@ -1624,16 +1632,21 @@ impl HttpReceiver {
             runtime: _runtime,
             ..
         } = self;
-        let joined = nervix_primitives::time::timeout(RECEIVER_STOP_BUDGET, &mut accept_loop).await;
+        let joined = nervix_primitives::time::timeout(
+            RECEIVER_STOP_BUDGET,
+            recording_panic(&mut accept_loop),
+        )
+        .await;
         let ending = match joined {
-            Ok(Ok(connections)) => AcceptLoopEnding::Returned(connections),
-            Ok(Err(error)) => AcceptLoopEnding::Failed(error),
+            Ok(HarnessJoin::Finished(connections)) => AcceptLoopEnding::Returned(connections),
+            Ok(HarnessJoin::Cancelled) => AcceptLoopEnding::Aborted,
+            Ok(HarnessJoin::Panicked(message)) => AcceptLoopEnding::Failed(message),
             Err(_) => {
                 accept_loop.abort();
-                match accept_loop.await {
-                    Ok(connections) => AcceptLoopEnding::Returned(connections),
-                    Err(error) if error.is_cancelled() => AcceptLoopEnding::Aborted,
-                    Err(error) => AcceptLoopEnding::Failed(error),
+                match recording_panic(accept_loop).await {
+                    HarnessJoin::Finished(connections) => AcceptLoopEnding::Returned(connections),
+                    HarnessJoin::Cancelled => AcceptLoopEnding::Aborted,
+                    HarnessJoin::Panicked(message) => AcceptLoopEnding::Failed(message),
                 }
             }
         };
@@ -1661,8 +1674,8 @@ pub(crate) enum AcceptLoopEnding {
     Returned(ConnectionSummary),
     /// The accept loop outlived the stop budget and was aborted and joined.
     Aborted,
-    /// The accept loop panicked.
-    Failed(nervix_primitives::task::JoinError),
+    /// The accept loop panicked, with this message.
+    Failed(String),
 }
 
 impl HttpReceiverStop {
@@ -1721,13 +1734,13 @@ impl ConnectionSummary {
     }
 
     /// Counts how a connection's task ended once the accept loop joined it.
-    pub(crate) fn joined(&mut self, joined: Result<(), nervix_primitives::task::JoinError>) {
+    pub(crate) fn joined(&mut self, joined: HarnessJoin<()>) {
         match joined {
-            Ok(()) => {}
-            Err(error) if error.is_panic() => {
+            HarnessJoin::Finished(()) => {}
+            HarnessJoin::Panicked(_) => {
                 self.panicked = checked_increment(self.panicked);
             }
-            Err(_) => self.forced = checked_increment(self.forced),
+            HarnessJoin::Cancelled => self.forced = checked_increment(self.forced),
         }
     }
 }
@@ -1755,7 +1768,7 @@ impl AcceptLoop {
             nervix_primitives::select! {
                 biased;
                 () = self.cancellation.cancelled() => break,
-                Some(joined) = connections.join_next(), if !connections.is_empty() => {
+                Some(joined) = next_recording_panic(&mut connections), if !connections.is_empty() => {
                     summary.joined(joined);
                 }
                 accepted = self.listener.accept() => {
@@ -1784,12 +1797,17 @@ impl AcceptLoop {
         let deadline = nervix_primitives::time::Instant::now() + RECEIVER_CONNECTION_STOP_BUDGET;
         loop {
             nervix_primitives::task::consume_budget().await;
-            match nervix_primitives::time::timeout_at(deadline, connections.join_next()).await {
+            match nervix_primitives::time::timeout_at(
+                deadline,
+                next_recording_panic(&mut connections),
+            )
+            .await
+            {
                 Ok(Some(joined)) => summary.joined(joined),
                 Ok(None) => break,
                 Err(_) => {
                     connections.abort_all();
-                    while let Some(joined) = connections.join_next().await {
+                    while let Some(joined) = next_recording_panic(&mut connections).await {
                         nervix_primitives::task::consume_budget().await;
                         summary.joined(joined);
                     }
