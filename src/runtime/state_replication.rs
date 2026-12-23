@@ -179,23 +179,6 @@ impl Runtime {
         self.announce_checkpoint(&placement, lifecycle.replication(), lsm);
     }
 
-    /// Announces that a branch lifecycle became readable on this node, once it is.
-    pub(super) fn announce_branch_lifecycles(&self) {
-        self.inner
-            .branch_lifecycle_installs
-            .send_modify(|installed| {
-                *installed = installed
-                    .checked_add(1)
-                    .assured("a node installs fewer than 2^64 branch lifecycles");
-            });
-    }
-
-    /// The announcements of every branch lifecycle that becomes readable on this node. A waiter
-    /// subscribes before it reads the lifecycle it waits for.
-    pub(super) fn branch_lifecycle_installs(&self) -> watch::Receiver<u64> {
-        self.inner.branch_lifecycle_installs.subscribe()
-    }
-
     /// The branch lifecycle a task restoring `placement` installs: the checkpoint an ownership
     /// transfer left for this node, else the lifecycle this node holds, else the one its storage
     /// keeps. Reading it releases nothing, so a restore that fails reads it again.

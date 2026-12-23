@@ -1,5 +1,6 @@
 //! Layer: data plane.
-//! Owns: lifecycle invalidation and persisted-state removal for runtime state.
+//! Owns: lifecycle invalidation and persisted-state removal for runtime state, and which branch
+//! lifecycles this node publishes and announces as readable.
 //! May depend on: runtime state carriers, the state store, and vocabulary models.
 //! Must not know: control-plane transactions, Plexus parsing, or edge protocols.
 
@@ -107,6 +108,23 @@ impl Runtime {
             _ => return,
         }
         self.inner.state_replication_routing.retire(placement);
+    }
+
+    /// Announces that a branch lifecycle became readable on this node, once it is.
+    pub(in crate::runtime) fn announce_branch_lifecycles(&self) {
+        self.inner
+            .branch_lifecycle_installs
+            .send_modify(|installed| {
+                *installed = installed
+                    .checked_add(1)
+                    .assured("a node installs fewer than 2^64 branch lifecycles");
+            });
+    }
+
+    /// The announcements of every branch lifecycle that becomes readable on this node. A waiter
+    /// subscribes before it reads the lifecycle it waits for.
+    pub(in crate::runtime) fn branch_lifecycle_installs(&self) -> watch::Receiver<u64> {
+        self.inner.branch_lifecycle_installs.subscribe()
     }
 
     /// Whether this node publishes the branch lifecycle `placement` places at `lsm` of its present
