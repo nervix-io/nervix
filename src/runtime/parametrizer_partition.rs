@@ -1317,6 +1317,21 @@ impl Runtime {
         Ok(view.entry(key).map(|entry| entry.incarnation))
     }
 
+    /// The service whose view decides, on this node, whether `key`'s branch of `parametrizer`
+    /// exists: a wait for a row that only a visible branch reveals registers on its changes
+    /// before it reads.
+    pub(super) fn branch_partition_view(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        key: &BranchKey,
+    ) -> Option<Arc<ParametrizerPartitionService>> {
+        let subject = self
+            .branch_partition_subject(domain, parametrizer, key)
+            .ok()?;
+        self.branch_partition_service(&subject).ok()
+    }
+
     /// What the partition's table says about `key`'s branch for a follower about to keep state
     /// for it. A branch's first record can reach a follower before the owner's decision reaches
     /// this node's view, so a view without the key is read again from the partition's owner before

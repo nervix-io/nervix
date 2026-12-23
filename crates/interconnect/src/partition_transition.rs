@@ -32,7 +32,7 @@ use nervix_models::{
 use rkyv::{Archive, Deserialize, Serialize};
 
 use crate::{
-    InterconnectRequest, PoolClass, RemoteOperationFailure, RequestSubquota,
+    InterconnectRequest, PoolClass, RemoteOperationFailure, RequestAnswer, RequestSubquota,
     runtime_state::{StatePlacementEnvelope, StateSnapshotEnvelope},
 };
 
@@ -271,6 +271,70 @@ impl InterconnectRequest for PartitionHoldingsRequest {
     const SUBQUOTA: RequestSubquota = RequestSubquota::Shared;
 }
 
+/// What one unit of a branch-keyed entity publishes about its part of a partition transition on
+/// the answering node.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum UnitHoldingsRevision {
+    /// The node publishes no holdings of the unit: no owner of it there runs its part yet.
+    Unpublished,
+    /// The node publishes holdings of the unit at `revision`, which every registration and
+    /// publication of a unit's holdings on that node advances.
+    Published { revision: u64 },
+}
+
+/// One holding unit a [`PartitionHoldingsAwaitedRequest`] names, with what the asking node last
+/// learned of its holdings.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AwaitedUnitHoldings {
+    pub domain: DomainName,
+    pub entity: NodeRef,
+    pub unit: Unit,
+    /// What the asking node learned of the unit's holdings; absent when it learned nothing yet,
+    /// which the node answers at once.
+    pub known: Option<UnitHoldingsRevision>,
+}
+
+/// Asks the addressed node to answer once the holdings one of `units` publishes differ from what
+/// the asking node learned of them, at once when they do now.
+///
+/// A claimant whose step a holder refused as not ready, or that found indistinguishable copies of
+/// a key among holders, waits for the holders' holdings to change before it takes the step again.
+/// Its node keeps at most one such request outstanding to each node that owns a holder, naming
+/// every such unit, so the waits hold one shared command slot per pair of nodes however many steps
+/// wait. The request has no deadline of its own: like every typed request it ends with its
+/// answer, with the asking node that withdraws it, or when liveness or membership end the peer.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PartitionHoldingsAwaitedRequest {
+    pub units: Vec<AwaitedUnitHoldings>,
+}
+
+/// One unit of a [`PartitionHoldingsAwaitedRequest`] whose holdings differ from what the request
+/// named, as the answering node publishes them.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChangedUnitHoldings {
+    pub domain: DomainName,
+    pub entity: NodeRef,
+    pub unit: Unit,
+    pub holdings: UnitHoldingsRevision,
+}
+
+/// The units of a [`PartitionHoldingsAwaitedRequest`] whose holdings changed. Empty when the
+/// answering node stops before any changed, so the asking node asks its next run instead.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PartitionHoldingsAwaitedResponse {
+    pub changed: Vec<ChangedUnitHoldings>,
+}
+
+impl InterconnectRequest for PartitionHoldingsAwaitedRequest {
+    type Response = PartitionHoldingsAwaitedResponse;
+
+    const NAME: &'static str = "partition_holdings_awaited";
+    // The answer waits for as long as the awaited holdings do not change, so it takes a shared
+    // slot and never one kept for a short exchange.
+    const SUBQUOTA: RequestSubquota = RequestSubquota::Shared;
+    const ANSWER: RequestAnswer = RequestAnswer::Held;
+}
+
 #[cfg(all(test, not(any(feature = "shuttle", feature = "turmoil"))))]
 mod properties {
     use meticulous::ResultExt as _;
@@ -475,6 +539,44 @@ mod properties {
         }
     }
 
+    impl ClaimWireCase {
+        /// The question about holding units' holdings and its answer, which an owner that stops
+        /// leaves empty.
+        fn holdings_awaited(
+            &self,
+        ) -> (
+            PartitionHoldingsAwaitedRequest,
+            PartitionHoldingsAwaitedResponse,
+        ) {
+            let subject = self.subject();
+            let published = UnitHoldingsRevision::Published { revision: self.lsm };
+            let known = match self.keys % 3 {
+                0 => None,
+                1 => Some(UnitHoldingsRevision::Unpublished),
+                _ => Some(published),
+            };
+            let request = PartitionHoldingsAwaitedRequest {
+                units: vec![AwaitedUnitHoldings {
+                    domain: subject.domain.clone(),
+                    entity: subject.entity.clone(),
+                    unit: Unit::partition(self.holder),
+                    known,
+                }],
+            };
+            let changed = if self.last_page {
+                Vec::new()
+            } else {
+                vec![ChangedUnitHoldings {
+                    domain: subject.domain,
+                    entity: subject.entity,
+                    unit: Unit::partition(self.holder),
+                    holdings: published,
+                }]
+            };
+            (request, PartitionHoldingsAwaitedResponse { changed })
+        }
+    }
+
     async fn assert_round_trip<M>(executor: &Executor, message: M)
     where
         M: RkyvMessage + Clone + std::fmt::Debug + PartialEq,
@@ -497,7 +599,8 @@ mod properties {
     /// Every request and answer of the claim exchange keeps its complete value through the
     /// production wire codec of its class: every lookup, claim step and catalog cursor under
     /// either kind of claim, every location, claim outcome and catalog page, including a refusal,
-    /// and the holdings question with its answer.
+    /// the holdings question with its answer, and the held question about holding units' holdings
+    /// with its answer.
     #[test]
     fn bolero_partition_transition_messages_round_trip() {
         let runtime = nervix_primitives::runtime::Builder::new_current_thread()
@@ -522,6 +625,9 @@ mod properties {
                     }
                     assert_round_trip(&executor, case.holdings_request()).await;
                     assert_round_trip(&executor, case.holdings()).await;
+                    let (awaited, answered) = case.holdings_awaited();
+                    assert_round_trip(&executor, awaited).await;
+                    assert_round_trip(&executor, answered).await;
                     let snapshot = executor.snapshot();
                     assert_eq!(snapshot.management_memory.reserved_bytes, 0);
                     assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);

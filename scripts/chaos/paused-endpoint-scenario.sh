@@ -20,6 +20,8 @@
 
 # shellcheck source=recovery-scenario.sh
 source "${script_dir}/recovery-scenario.sh"
+# shellcheck source=endpoint-statements.sh
+source "${script_dir}/endpoint-statements.sh"
 
 paused_endpoint_domain=chaos_paused
 paused_endpoint_parametrizer=chaos_paused_branch
@@ -52,17 +54,6 @@ paused_endpoint_cli() {
     run_cli "${paused_endpoint_domain}" "$1"
 }
 
-# The HTTP listener of every node, as the client addresses them.
-paused_endpoint_targets() {
-    local targets=()
-    local host
-    for host in "${node_hosts[@]}"; do
-        targets+=("${host}:8080")
-    done
-    local IFS=,
-    printf '%s\n' "${targets[*]}"
-}
-
 # The statement that pauses the domain for the time NUMBER.
 paused_endpoint_statement() {
     local number="$1"
@@ -75,62 +66,16 @@ paused_endpoint_ledger() {
     printf '%s\n' "${artifact_dir}/paused-endpoint/posts.ndjson"
 }
 
-# Reads what the client has written to standard output so far into its ledger, replacing it in one
-# rename. The client writes its diagnostics to standard error, which this discards.
-paused_endpoint_read_ledger() {
-    local ledger container_id
-    ledger="$(paused_endpoint_ledger)"
-    container_id="$(owned_service_container paused-endpoint-load)" || return 1
-    run_bounded 30 docker logs "${container_id}" 2>/dev/null >"${ledger}.next" || return 1
-    mv "${ledger}.next" "${ledger}"
-}
-
 # True once the endpoint took WARMUP posts, at least one through every node.
 paused_endpoint_warmed_up() {
     local ledger
     ledger="$(paused_endpoint_ledger)"
-    paused_endpoint_read_ledger || return 1
+    endpoint_statement_read_ledger paused-endpoint-load "${ledger}" || return 1
     [[ -s "${ledger}" ]] || return 1
     jq -e -s --argjson posts "${paused_endpoint_warmup_posts}" --argjson targets "${#node_hosts[@]}" '
         [.[] | select(.kind == "post" and .status == 202)] as $taken
         | ($taken | length) >= $posts and ([$taken[].target] | unique | length) == $targets
     ' "${ledger}" >/dev/null
-}
-
-# True when the client container has exited with status zero.
-paused_endpoint_client_exited() {
-    local container_id
-    container_id="$(owned_service_container paused-endpoint-load)" || return 1
-    load_exited_cleanly "${container_id}"
-}
-
-# Makes statement NUMBER through the packaged CLI and appends its record to CASE_DIR/statements.ndjson:
-# when it was requested and answered, its exit status, and whether its answer reports that it paused
-# the domain.
-paused_endpoint_pause() {
-    local case_dir="$1"
-    local number="$2"
-    local answer="${case_dir}/statement-${number}.txt"
-    local statement requested_ms answered_ms
-    statement="$(paused_endpoint_statement "${number}")"
-    local status=0
-    requested_ms="$(epoch_ms)"
-    (
-        local compose_call_timeout="${paused_endpoint_statement_bound}"
-        paused_endpoint_cli "${statement}"
-    ) >"${answer}" 2>&1 || status=$?
-    answered_ms="$(epoch_ms)"
-    local paused=false
-    if grep -Fq 'quiesce level: DOMAIN_PAUSE' "${answer}"; then
-        paused=true
-    fi
-    jq -nc --argjson statement "${number}" --arg text "${statement}" --argjson requested_ms "${requested_ms}" \
-        --argjson answered_ms "${answered_ms}" --argjson exit_code "${status}" --argjson paused "${paused}" \
-        '{statement: $statement, text: $text, requested_ms: $requested_ms, answered_ms: $answered_ms,
-          duration_ms: ($answered_ms - $requested_ms), exit_code: $exit_code, domain_pause: $paused}' \
-        >>"${case_dir}/statements.ndjson"
-    printf 'statement %s answered in %sms with exit %s: %s\n' "${number}" "$((answered_ms - requested_ms))" \
-        "${status}" "$(tr '\n' ' ' <"${answer}")"
 }
 
 # Summarizes the endpoint's answer to every post into CASE_DIR/answers.json, by status, with the
@@ -170,57 +115,6 @@ paused_endpoint_exercised() {
         "${case_dir}/statements.ndjson" >/dev/null || return 1
     jq -e '.statements_without_posts == []' "${case_dir}/answers.json" >/dev/null || return 1
     jq -e '.ingestor_stops > 0' "${case_dir}/restarts.json" >/dev/null
-}
-
-# True once the output holds at least what the endpoint took and has not moved for three
-# observations in a row, five seconds apart, or has not moved for six when it holds less. Appends
-# every observation to CASE_DIR/settle.ndjson.
-paused_endpoint_settled_ends=()
-paused_endpoint_settled() {
-    local case_dir="$1"
-    local taken="$2"
-    local end
-    end="$(topic_end_offset "${paused_endpoint_output_topic}")" || return 1
-    paused_endpoint_settled_ends+=("${end}")
-    jq -nc --argjson at_ms "$(epoch_ms)" --argjson output_end "${end}" --argjson taken "${taken}" \
-        '{at_ms: $at_ms, output_end: $output_end, taken: $taken}' >>"${case_dir}/settle.ndjson"
-    local count="${#paused_endpoint_settled_ends[@]}"
-    local needed=3
-    ((end >= taken)) || needed=6
-    local index
-    for ((index = count - needed; index < count - 1; index++)); do
-        if ((index < 0)) || [[ "${paused_endpoint_settled_ends[${index}]}" != "${end}" ]]; then
-            sleep 4
-            return 1
-        fi
-    done
-}
-
-# How many lines of the node log FILE report MESSAGE about the endpoint's ingestor, whether the node
-# writes its fields as key="value" or as JSON.
-paused_endpoint_ingestor_events() {
-    local file="$1"
-    local message="$2"
-    grep -F "${message}" "${file}" | grep -cE "ingestor[\"=:]+${paused_endpoint_ingestor}\"" || true
-}
-
-# Keeps what every node logged since the scenario began, and counts how often the rebuilds stopped
-# and started the endpoint's ingestor, into CASE_DIR/restarts.json.
-paused_endpoint_node_logs() {
-    local case_dir="$1"
-    local host container_id
-    local stops=0 starts=0 count
-    for host in "${node_hosts[@]}"; do
-        container_id="$(owned_service_container "${host}")" || return 1
-        run_bounded 30 docker logs --since "${paused_endpoint_since}" "${container_id}" \
-            >"${case_dir}/node-${host}.log" 2>&1 || return 1
-        count="$(paused_endpoint_ingestor_events "${case_dir}/node-${host}.log" 'stopped ingestor instance')"
-        stops=$((stops + count))
-        count="$(paused_endpoint_ingestor_events "${case_dir}/node-${host}.log" 'started ingestor instance')"
-        starts=$((starts + count))
-    done
-    jq -n --argjson stops "${stops}" --argjson starts "${starts}" \
-        '{ingestor_stops: $stops, ingestor_starts: $starts}' >"${case_dir}/restarts.json"
 }
 
 # Judges the run into CASE_DIR/verdict.json and records each symptom as a finding.
@@ -305,7 +199,7 @@ run_paused_endpoint() {
     [[ "$(wc -l <"${artifact_dir}/endpoints/paused-input.ndjson")" -eq "${paused_endpoint_records}" ]] \
         || paused_endpoint_fail controller 'the paused-endpoint fixture generation was incomplete'
     rm -f "${artifact_dir}/endpoints/control/stop-endpoint"
-    CHAOS_ENDPOINT_TARGETS="$(paused_endpoint_targets)" compose up --detach --no-deps paused-endpoint-load \
+    CHAOS_ENDPOINT_TARGETS="$(endpoint_statement_targets)" compose up --detach --no-deps paused-endpoint-load \
         || paused_endpoint_fail controller 'the paused-endpoint client could not be started'
     failure_category=product
     wait_for "${paused_endpoint_warmup_posts} posts taken through every node" "${paused_endpoint_warmup_bound}" \
@@ -315,7 +209,8 @@ run_paused_endpoint() {
     phase "paused endpoint: ${paused_endpoint_statements} statements pause the domain"
     local number
     for ((number = 1; number <= paused_endpoint_statements; number++)); do
-        paused_endpoint_pause "${case_dir}" "${number}"
+        endpoint_statement_make "${case_dir}" "${paused_endpoint_domain}" "${number}" \
+            "$(paused_endpoint_statement "${number}")" "${paused_endpoint_statement_bound}"
         sleep "${paused_endpoint_gap_seconds}"
     done
     sleep "${paused_endpoint_tail_seconds}"
@@ -323,9 +218,11 @@ run_paused_endpoint() {
     phase 'paused endpoint: the posts end'
     failure_category=controller
     touch "${artifact_dir}/endpoints/control/stop-endpoint"
-    wait_for 'the paused-endpoint client stopped' "${paused_endpoint_client_bound}" paused_endpoint_client_exited \
+    wait_for 'the paused-endpoint client stopped' "${paused_endpoint_client_bound}" \
+        endpoint_statement_client_exited paused-endpoint-load \
         || paused_endpoint_fail controller 'the paused-endpoint client did not stop'
-    paused_endpoint_read_ledger || paused_endpoint_fail controller 'the client ledger could not be read from its log'
+    endpoint_statement_read_ledger paused-endpoint-load "$(paused_endpoint_ledger)" \
+        || paused_endpoint_fail controller 'the client ledger could not be read from its log'
     local client_id
     client_id="$(owned_service_container paused-endpoint-load)" \
         || paused_endpoint_fail controller 'the paused-endpoint client container is gone'
@@ -338,13 +235,15 @@ run_paused_endpoint() {
     failure_category=product
     local taken
     taken="$(jq -s '[.[] | select(.kind == "post" and .status == 202)] | length' "$(paused_endpoint_ledger)")"
-    paused_endpoint_settled_ends=()
-    if wait_for 'the output settled' "${paused_endpoint_settle_bound}" paused_endpoint_settled "${case_dir}" "${taken}"; then
+    endpoint_statement_settled_ends=()
+    if wait_for 'the output settled' "${paused_endpoint_settle_bound}" endpoint_statement_settled \
+        "${case_dir}" "${paused_endpoint_output_topic}" "${taken}"; then
         paused_endpoint_settled_within_bound=true
     fi
 
     failure_category=controller
-    paused_endpoint_node_logs "${case_dir}" || paused_endpoint_fail controller 'the node logs could not be read'
+    endpoint_statement_restarts "${case_dir}" "${paused_endpoint_since}" "${paused_endpoint_ingestor}" \
+        || paused_endpoint_fail controller 'the node logs could not be read'
     check_support_containers
 
     paused_endpoint_verify "${case_dir}"

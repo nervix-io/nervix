@@ -558,14 +558,14 @@ behalf of the stop. An endpoint refuses new requests outright, without offering 
 During a pause an endpoint can keep a request waiting for resume. A stop ends the wait and
 discards the body if it is still in the pause buffer.
 
-Endpoint ingestor close and terminal table clearing end each exact intake lifetime before withdrawing
-its binding. HTTP requests and WebSocket sessions that retained a route then see absent intake on
-later admission; a replacement ingestor does not reopen that retained lifetime. Only an ingestor
-whose quiesce is engaged when it closes leaves a stand-in that admits into that quiesce, and a
-node's termination engages the quiesce of every ingestor with its shutdown cause, which refuses
-whatever the mode, so the stand-in refuses too. A request already
-holding an intake lease may finish within the listeners' grace period. Endpoint definitions and
-intake leases are volatile publications and are reconstructed from the installed revision on startup.
+The end of an endpoint ingestor and terminal table clearing end the ingestor's seats and withdraw
+them. HTTP requests and WebSocket sessions that retained a route then find no intake on later
+admission, and no replacement ingestor takes a seat that ended. An ingestor that stops leaves a
+stand-in that admits into its quiesce. A node's termination engages the quiesce of every ingestor
+with its shutdown cause, which refuses whatever the mode, so the stand-in refuses too, and an
+ingestor that the termination cuts off leaves none. A request already holding an intake lease may
+finish within the listeners' grace period. Endpoint definitions and intake leases are volatile
+publications and are reconstructed from the installed revision on startup.
 
 The HTTP and HTTPS listeners stop accepting connections and ask their existing connections to
 finish active responses. The admission token also wakes held endpoint ACK waits, before the save
@@ -2039,10 +2039,11 @@ A window reopens in the node's state-read memory, which it takes whole before it
 gives back once its rows are the running window's. The held rows of a reorderer branch reopen the
 same way. Any number of windows and held rows that reopen together therefore wait for each other and
 all reopen, as long as the pool holds the largest of them. One the pool could never hold is refused
-at once: its processor logs the bytes it needs beside the pool's size, and tries again after its
-backoff until the node is started with a larger
-[`--execution-state-read-memory-bytes`](sizing.md). A materialized relay's units start the same way,
-one after another on each node, so the pool need only hold the largest of them.
+at once: its processor logs the bytes it needs beside the pool's size and makes no further attempt
+on this node, since every attempt would be refused the same way. It reopens once the node is started
+with a larger [`--execution-state-read-memory-bytes`](sizing.md), or on a node whose pool holds it.
+A materialized relay's units start the same way, one after another on each node, so the pool need
+only hold the largest of them.
 
 The entity's branch-aggregate metric checkpoint also retains exact bytes for its revision, including
 elapsed metric fields. Capture, persistence and bulk transfer agree on those bytes while the handoff
@@ -2062,11 +2063,19 @@ permit that frees goes to the waiting restore, which continues the same attempt.
 progress, commands such as the lifecycle checkpoint of an ownership handoff wait until it has
 installed every branch.
 
-When a branch cannot be built, because storage cannot be read or a checkpoint does not decode, the
-task installs nothing and logs `failed to restore processor branches; their input waits for the
-next attempt` at `warn` with the cause. It tries again after a backoff that starts at a quarter of a
-second and doubles up to thirty seconds. Until an attempt succeeds, whether the restore waits for
-capacity or for its next attempt:
+An attempt that fails because what it reads has not arrived on this node yet waits for it, with no
+timer: an unpublished state identity waits for the node's next published state assignment, and a
+handed-over branch whose lifecycle is missing, or older than the branch, waits for the next lifecycle
+the node installs. Each attempt subscribes to both before it reads anything, so one that arrives
+while the attempt runs starts the next attempt at once. Every other failure fails the same way
+however often it is tried: a checkpoint that does not decode, a window larger than the whole
+state-read pool, or an inferencer session or domain clock that cannot be bound. The task then
+installs nothing, logs `failed to restore processor branches; this node makes no further attempt,
+and their input waits until the processor moves or this node restarts` at `error` with the cause,
+and makes no further attempt on this node. A node database that cannot be read stops the node
+where the read fails, as every [local database failure](#local-database-failures) does, so no
+attempt sees that failure. Until an attempt succeeds,
+whether the restore waits for capacity, for what it reads, or for good:
 
 - Its relays keep their records and apply backpressure upstream. Each restored branch resumes
   the lifetime and retained state recorded in its checkpoint before it handles any input.
@@ -2079,8 +2088,8 @@ capacity or for its next attempt:
 - A terminal stop can end a wait for capacity, releasing the restore's place in line and
   resolving queued work under the stop's drain policy.
 
-A failure that persists, such as a checkpoint written in a shape the node no longer reads, keeps
-the processor waiting and repeats its warning on every attempt.
+A failure that nothing ends, such as a checkpoint written in a shape the node no longer reads,
+keeps the processor waiting, unrestored, and logs its error once.
 
 ### Checkpoint Identity
 

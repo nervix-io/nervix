@@ -658,7 +658,10 @@ impl Runtime {
         }
         if materialized_restored {
             self.bump_relay_state_epoch(domain);
-            self.inner.materialized_state_changed.notify_waiters();
+            // The domain's routing is its previous published revision again: a read that waits for
+            // a materialized row follows the installed revisions, and reads where the restored
+            // routing places the row.
+            self.announce_installed_revision(domain);
         }
         !failures.any
     }
