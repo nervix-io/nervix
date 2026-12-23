@@ -453,7 +453,9 @@ for and takes their outcome. A batch beyond the grant waits for credit, so suppl
 ```
 
 After session loss an admitted submission may be `OUTCOME_UNKNOWN`. The client restores the
-producer but never resends that batch; decide your recovery using its typed uncertainty.
+producer but never resends that batch; decide your recovery using its typed uncertainty. A batch the
+client had not sent when the session ended stays with its producer. The client reopens the session
+for it without another call and sends it there.
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/endpoints_test.rb:outcome_unknown}}

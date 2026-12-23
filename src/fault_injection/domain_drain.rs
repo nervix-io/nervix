@@ -72,6 +72,8 @@ pub enum HeldDomainQuestion {
     RecordDelivery,
     /// A coordinator's question about the end of a state change the node runs for it.
     StateChange,
+    /// One step of the rehearsal of a failed partition topology publication.
+    PublicationRehearsal,
 }
 
 impl HeldDomainQuestion {
@@ -88,6 +90,7 @@ impl HeldDomainQuestion {
             DrainWatch::PartitionTransition(_) => Some(Self::PartitionTransition),
             DrainWatch::RecordDelivery(_) => Some(Self::RecordDelivery),
             DrainWatch::StateChange(_) => Some(Self::StateChange),
+            DrainWatch::PublicationRehearsal(_) => Some(Self::PublicationRehearsal),
         }
     }
 }

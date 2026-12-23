@@ -183,6 +183,7 @@ use crate::common::{
     node_trace_export::{CollectorProvisioning, NodeTraceExport, TraceExportLaunch},
     peer_addressing::{FixtureAnswer, PeerAddressing},
     phase_deadline::{BeforeDeadline, PhaseDeadline},
+    process_observation::PipeWait,
     process_program::{
         ProcessProgram, SERVER_PROGRAM, build_tools_directory, dependency_lifecycle_helper_command,
         scenario_executable, server_command,
@@ -5236,7 +5237,7 @@ async fn when_server_process_tls_read_never_returns(world: &mut ScenarioWorld) {
         .send_signal(nix::sys::signal::Signal::SIGHUP)
         .unwrap_or_else(|error| panic!("{error}"));
     process
-        .wait_for_a_thread_opening_a_fifo()
+        .wait_for_a_thread_held_by_a_pipe(PipeWait::Open)
         .await
         .unwrap_or_else(|error| panic!("{error}"));
 }
@@ -19663,8 +19664,11 @@ async fn hold_relay_batch_for_drop(world: &mut ScenarioWorld, domain: String, pl
             )
             .await
             .expect("the owner finished handing the batch to both remote nodes");
+            let admissions = faults
+                .capability_relay_admissions(&domain)
+                .verified("this step armed the pause before the grant above");
             let mut receipts = Vec::new();
-            for (node, rows, _) in faults.capability_relay_admissions(&domain) {
+            for (node, rows, _) in admissions {
                 receipts.push((node.as_str().to_owned(), rows));
             }
             receipts.sort_unstable();
@@ -33864,12 +33868,75 @@ async fn then_node_observability_metric_with_labels_is_eventually_absent(
         .expect("observability endpoint kept reporting the removed metric");
 }
 
+/// What a metric has to total over the cluster's nodes.
+#[derive(Debug, Clone, Copy)]
+enum ExpectedTotal {
+    Exactly(i64),
+    AtLeast(i64),
+}
+
+impl ExpectedTotal {
+    fn is_met_by(self, total: f64) -> bool {
+        match self {
+            Self::Exactly(expected) => {
+                let expected: f64 = expected.approx_into();
+                total == expected
+            }
+            Self::AtLeast(minimum) => {
+                let minimum: f64 = minimum.approx_into();
+                total >= minimum
+            }
+        }
+    }
+}
+
 #[then(expr = "cluster observability metric {string} with labels eventually totals {int}")]
 async fn then_cluster_observability_metric_eventually_totals(
     world: &mut ScenarioWorld,
     metric_name: String,
     expected: i64,
     #[step] step: &Step,
+) {
+    wait_for_cluster_observability_total(
+        world,
+        common::status_request::STATUS_WAIT_BUDGET,
+        &metric_name,
+        ExpectedTotal::Exactly(expected),
+        step,
+    )
+    .await;
+}
+
+/// For a counter that may go on rising before the step reads it, so that no exact total is sure to
+/// be seen.
+#[then(
+    expr = "within {string} cluster observability metric {string} with labels eventually totals \
+            at least {int}"
+)]
+async fn then_within_duration_cluster_observability_metric_eventually_totals_at_least(
+    world: &mut ScenarioWorld,
+    duration: String,
+    metric_name: String,
+    minimum: i64,
+    #[step] step: &Step,
+) {
+    let wait = parse_duration_text(&duration).assured("the scenario gives a valid wait duration");
+    wait_for_cluster_observability_total(
+        world,
+        wait,
+        &metric_name,
+        ExpectedTotal::AtLeast(minimum),
+        step,
+    )
+    .await;
+}
+
+async fn wait_for_cluster_observability_total(
+    world: &ScenarioWorld,
+    wait: Duration,
+    metric_name: &str,
+    expected: ExpectedTotal,
+    step: &Step,
 ) {
     let expanded = expand_placeholders(world, docstring(step));
     let labels = expanded
@@ -33878,45 +33945,43 @@ async fn then_cluster_observability_metric_eventually_totals(
         .filter(|line| !line.is_empty())
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    let expected: f64 = expected.approx_into();
     // A node that exposes no such family counts nothing, since it never ran an instance the family
     // counts; at least one node must expose it, so a misspelled family still fails.
     let mut observed = BTreeMap::new();
-    let outcome =
-        nervix_primitives::time::timeout(common::status_request::STATUS_WAIT_BUDGET, async {
-            loop {
+    let outcome = nervix_primitives::time::timeout(wait, async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            observed.clear();
+            let mut total = 0.0;
+            let mut exposed = false;
+            for node in world.cluster().node_ids() {
                 nervix_primitives::task::consume_budget().await;
-                observed.clear();
-                let mut total = 0.0;
-                let mut exposed = false;
-                for node in world.cluster().node_ids() {
-                    nervix_primitives::task::consume_budget().await;
-                    let value = match world
-                        .cluster()
-                        .sum_declared_observability_metric(&node, &metric_name, &labels)
-                        .await
-                    {
-                        Ok(value) => value,
-                        Err(error) => {
-                            panic!("node '{node}' did not report '{metric_name}': {error}")
-                        }
-                    };
-                    if let Some(value) = value {
-                        exposed = true;
-                        total += value;
+                let value = match world
+                    .cluster()
+                    .sum_declared_observability_metric(&node, metric_name, &labels)
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(error) => {
+                        panic!("node '{node}' did not report '{metric_name}': {error}")
                     }
-                    observed.insert(node, value);
+                };
+                if let Some(value) = value {
+                    exposed = true;
+                    total += value;
                 }
-                if exposed && total == expected {
-                    break;
-                }
-                nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+                observed.insert(node, value);
             }
-        })
-        .await;
+            if exposed && expected.is_met_by(total) {
+                break;
+            }
+            nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
     assert!(
         outcome.is_ok(),
-        "metric '{metric_name}' with labels {labels:?} did not total {expected} (a node without \
+        "metric '{metric_name}' with labels {labels:?} did not total {expected:?} (a node without \
          the family shows None): {observed:?}"
     );
 }

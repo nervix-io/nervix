@@ -213,11 +213,10 @@ async fn a_duplex_frame_waits_for_a_receiver_that_holds_its_window_and_is_writte
     let _ = driver.await;
 }
 
-/// A lost connection closes a stream in both directions. The writer only finds its stream closed,
-/// whether it still waits for capacity or was just assigned some, and the reader of the same stream
-/// has the connection's failure.
+/// A connection can go away between the moment its peer made room for a frame and the moment the
+/// frame is written. The writer reports the connection's failure then too, as the reader does.
 #[nervix_primitives::test]
-async fn a_lost_connection_closes_the_writer_and_leaves_its_cause_to_the_reader() {
+async fn a_frame_its_lost_connection_had_room_for_reports_the_connection() {
     let (client_io, server_io) = tokio::io::duplex(1024);
     let (opened, is_open) = oneshot::channel::<()>();
     let peer = spawn(async move {
@@ -261,27 +260,12 @@ async fn a_lost_connection_closes_the_writer_and_leaves_its_cause_to_the_reader(
         .discarded("the connection the peer dropped ends its driver either way");
 
     let executor = Executor::default();
-    let frame = || async {
-        let reservation = executor
-            .reserve(MemoryClass::Commands, 1)
-            .await
-            .expect("one byte fits its memory class");
-        ChargedBytes::from_owned(vec![0x5a], reservation)
-    };
     let mut writer = FrameWriter::new(stream);
-    let waiting = writer
-        .send_frame(frame().await, false)
-        .await
-        .expect_err("a closed stream assigns no capacity");
-    assert!(
-        matches!(waiting.current_context(), TransportError::SendStreamClosed),
-        "{waiting:?}"
-    );
     let assigned = writer
         .send_granted(Bytes::from_static(&[0x5a]), false)
         .expect_err("a closed stream takes no bytes");
     assert!(
-        matches!(assigned.current_context(), TransportError::SendStreamClosed),
+        matches!(assigned.current_context(), TransportError::Http2(error) if error.is_io()),
         "{assigned:?}"
     );
     let cause = FrameReader::open(&executor, MemoryClass::Commands, 1024, answers)

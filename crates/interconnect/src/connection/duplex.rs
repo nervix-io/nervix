@@ -28,13 +28,19 @@
     )
 )]
 
-use std::{future::poll_fn, marker::PhantomData, pin::Pin, time::Duration};
+use std::{
+    future::poll_fn,
+    marker::PhantomData,
+    pin::Pin,
+    task::{Context, Poll, Waker},
+    time::Duration,
+};
 
 use arch_into::ArchInto as _;
 use bytes::Bytes;
 use error_stack::Report;
 use futures_util::{Stream, StreamExt as _};
-use h2::{Reason, RecvStream, SendStream, server};
+use h2::{Reason, RecvStream, SendStream, client::ResponseFuture, server};
 use http::{Method, Request, Response, StatusCode, Version};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{ChargedBytes, Executor, MemoryClass, Reservation};
@@ -52,6 +58,8 @@ use super::{
     declared_length, read_body, send_decode_refusal, send_static_error, until_reset,
 };
 
+#[cfg(test)]
+mod ended_stream_tests;
 #[cfg(test)]
 mod small_frame_tests;
 #[cfg(test)]
@@ -333,6 +341,24 @@ impl FrameWriter {
         Ok(())
     }
 
+    /// Writes the opening of a stream and waits for the peer's answer to it. A peer can answer, or
+    /// end the stream, before it took the whole opening. What it said then is the outcome, not
+    /// that the rest of the opening went nowhere.
+    async fn send_opening(
+        &mut self,
+        opening: ChargedBytes,
+        end_stream: bool,
+        mut answer: ResponseFuture,
+    ) -> Result<Response<RecvStream>, Report<TransportError>> {
+        if let Err(unsent) = self.send_frame(opening, end_stream).await {
+            let Poll::Ready(answered) = futures_util::poll!(&mut answer) else {
+                return Err(unsent);
+            };
+            return Ok(answered.map_err(TransportError::from)?);
+        }
+        Ok(answer.await.map_err(TransportError::from)?)
+    }
+
     /// The frame's bytes moved behind its length prefix into one allocation under the frame's own
     /// charge, when the two fit one DATA frame and this writer holds the frame's only handle; the
     /// frame back, untouched, otherwise. The prefix's few bytes stay outside the charge, as a prefix
@@ -366,10 +392,11 @@ impl FrameWriter {
             // A receiver that grants no capacity is applying backpressure: the frame waits for it
             // for as long as the connection lives. Zero-capacity notifications are no grant.
             let assigned = loop {
-                let assigned = poll_fn(|context| self.stream.poll_capacity(context))
-                    .await
-                    .ok_or_else(|| Report::new(TransportError::SendStreamClosed))?
-                    .map_err(TransportError::from)?;
+                let Some(assigned) = poll_fn(|context| self.stream.poll_capacity(context)).await
+                else {
+                    return Err(self.ended());
+                };
+                let assigned = assigned.map_err(TransportError::from)?;
                 if assigned > 0 {
                     break assigned;
                 }
@@ -388,16 +415,29 @@ impl FrameWriter {
         Ok(())
     }
 
-    /// Hand the stream `data`, which fits the capacity it was assigned. Only a stream that closed
+    /// Hands the stream `data`, which fits the capacity it was assigned. Only a stream that ended
     /// after that assignment refuses it.
     fn send_granted(
         &mut self,
         data: Bytes,
         end_stream: bool,
     ) -> Result<(), Report<TransportError>> {
-        self.stream.send_data(data, end_stream).map_err(|error| {
-            Report::new(TransportError::from(error))
-                .change_context(TransportError::SendStreamClosed)
+        match self.stream.send_data(data, end_stream) {
+            Ok(()) => Ok(()),
+            Err(_) => Err(self.ended()),
+        }
+    }
+
+    /// What ended this direction before it took all of a frame. HTTP/2 only says that the direction
+    /// takes no more, and keeps the peer's reset or the connection's failure beside it.
+    fn ended(&mut self) -> Report<TransportError> {
+        let mut context = Context::from_waker(Waker::noop());
+        Report::new(match self.stream.poll_reset(&mut context) {
+            Poll::Ready(Ok(reason)) => TransportError::from(h2::Error::from(reason)),
+            Poll::Ready(Err(error)) => TransportError::from(error),
+            Poll::Pending => TransportError::Decode(
+                "HTTP/2 stream closed while assigning send capacity".to_string(),
+            ),
         })
     }
 
@@ -761,17 +801,9 @@ impl ClientConnection {
                     .map_err(TransportError::from)?
             };
             let mut writer = FrameWriter::new(stream);
-            // A stream that closed before it took the whole opening answers with what closed it:
-            // the lost connection, or the refusal of a peer that did not read the rest.
-            let sent = match writer.send_frame(opening, end_with_opening).await {
-                Err(error)
-                    if !matches!(error.current_context(), TransportError::SendStreamClosed) =>
-                {
-                    return Err(error);
-                }
-                sent => sent,
-            };
-            let response = response.await.map_err(TransportError::from)?;
+            let response = writer
+                .send_opening(opening, end_with_opening, response)
+                .await?;
             let status = response.status();
             if !status.is_success() {
                 let declared = declared_length(
@@ -790,7 +822,6 @@ impl ClientConnection {
                     message: String::from_utf8_lossy(message.as_ref()).into_owned(),
                 }));
             }
-            sent?;
             Ok(OpenedDuplexStream {
                 writer,
                 body: response.into_body(),

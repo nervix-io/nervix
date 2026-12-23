@@ -17,7 +17,7 @@
     )
 )]
 
-use std::{collections::BTreeMap, convert::Infallible, pin::pin};
+use std::{collections::BTreeMap, convert::Infallible};
 
 use futures_util::{
     future::BoxFuture,
@@ -28,7 +28,8 @@ use nervix_interconnect::{
     DrainStatus, DrainUpdate, DrainWatch, DuplexItems, DuplexReceiver, DuplexResponses,
     DuplexSender, HandlerRegistrationError, InterconnectDuplexRequest as _,
     PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PausedDomainDrainRequest,
-    RecordDeliveryRequest, RequestContext, StreamHandlerError, Transport, TransportError,
+    PublicationRehearsalRequest, RecordDeliveryRequest, RequestContext, StreamHandlerError,
+    Transport, TransportError,
     backup::{BackupCutDrainRequest, BackupDrainStatus},
     domain_stop::{StopDrainRequest, StopDrainStatus, StopReportAnswer, StopReportRequest},
     entity_drop::{DropReportAnswer, DropReportRequest},
@@ -248,6 +249,28 @@ impl AskedDrain for RecordDeliveryRequest {
     }
 }
 
+/// The answer carries nothing: the leader reads from its own clock how long the step took.
+impl AskedDrain for PublicationRehearsalRequest {
+    type Status = ();
+
+    const KIND: &'static str = "publication rehearsal";
+
+    fn domain(&self) -> &DomainName {
+        &self.domain
+    }
+
+    fn into_watch(self) -> DrainWatch {
+        DrainWatch::PublicationRehearsal(self)
+    }
+
+    fn status_of(status: DrainStatus) -> Option<Self::Status> {
+        match status {
+            DrainStatus::PublicationRehearsal => Some(()),
+            _ => None,
+        }
+    }
+}
+
 /// What a coordinator retains about one question: the latest progress until the answer, or how
 /// the connection that carried it ended.
 #[derive(Clone)]
@@ -318,7 +341,9 @@ impl Drop for RegisteredQuestion {
 
 /// When a coordinator asks a node again after the node's question ended without an answer.
 /// Nothing is asked again on a timer. An operation with a ceiling ends a wait for an event that
-/// never comes by it, and a statement that changes state ends one when it is cancelled.
+/// never comes by it, and a statement that changes state ends one when it is cancelled. The
+/// rehearsal of a failed topology publication has none, and ends once an input of that publication
+/// changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::application) enum AskAgain {
     /// At once.
@@ -679,39 +704,10 @@ async fn exchange_with_peer(
         .retry_duplex::<DrainExchange>(node)
         .until_answered(|| transport.open_duplex_stream(node, DrainExchange))
         .await?;
-    exchange_end(
-        send_questions(requests, peer),
-        receive_answers(&mut answers, peer, node),
-    )
-    .await
-}
-
-/// How an exchange ended, whose two halves are `sending` and `receiving`.
-///
-/// Both halves of a lost connection end, and the sending half finds no more than its stream closed.
-/// The receiving half knows whether the connection was lost, so that the open questions move to the
-/// next one, or the peer ended the exchange.
-#[cfg_attr(
-    nervix_lint,
-    nervix::dispatch(
-        reason = "the two halves of one exchange end with its stream, and nothing else is awaited"
-    )
-)]
-async fn exchange_end(
-    sending: impl Future<Output = Result<(), Report<RequestError>>>,
-    receiving: impl Future<Output = Result<(), Report<RequestError>>>,
-) -> Result<(), Report<RequestError>> {
-    let mut receiving = pin!(receiving);
-    let sent = nervix_primitives::select! {
-        received = &mut receiving => return received,
-        sent = sending => sent,
-    };
-    if let Err(error) = &sent
-        && let Some(TransportError::SendStreamClosed) = error.downcast_ref::<TransportError>()
-    {
-        return receiving.await;
+    nervix_primitives::select! {
+        result = send_questions(requests, peer) => result,
+        result = receive_answers(&mut answers, peer, node) => result,
     }
-    sent
 }
 
 async fn send_questions(
@@ -986,6 +982,10 @@ impl SessionServiceImpl {
             DrainWatch::StateChange(request) => Ok(DrainStatus::StateChange(
                 self.answer_state_change_run(request).await,
             )),
+            DrainWatch::PublicationRehearsal(request) => {
+                self.answer_publication_rehearsal(request).await?;
+                Ok(DrainStatus::PublicationRehearsal)
+            }
             DrainWatch::PartitionTransition(request) => {
                 // Only the leader retires a transition, so only its question is held.
                 self.wait_for_leading_coordinator(
@@ -1012,16 +1012,22 @@ impl SessionServiceImpl {
 #[cfg(test)]
 mod tests {
     use nervix_interconnect::{
-        EntityDrainRequest, EntityDrainStatusEnvelope, UnitPartitionHoldings,
+        DomainDrainStatusEnvelope, DrainStatus, EntityDrainRequest, EntityDrainStatusEnvelope,
+        PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PausedDomainDrainRequest,
+        PublicationRehearsalRequest, UnitPartitionHoldings,
+        backup::{BackupCutDrainRequest, BackupDrainStatus},
+        domain_stop::{StopDrainRequest, StopDrainStatus, StopReportAnswer, StopReportRequest},
+        entity_drop::{DropReportAnswer, DropReportRequest},
+        state_change::{StateChangeRunAnswer, StateChangeRunRequest},
     };
     use nervix_models::{ModelKind, ModelName, NodeRef, Unit, UnitPartitionCounts};
 
     use super::*;
-    use crate::application::test_fixtures::named;
 
     /// Which questions take `status` as theirs, in the order entity gate, paused domain, backup
-    /// cut, drop report, stop drain, stop report, partition transition and state change run.
-    fn takers(status: &DrainStatus) -> [bool; 8] {
+    /// cut, drop report, stop drain, stop report, partition transition, state change run and
+    /// publication rehearsal.
+    fn takers(status: &DrainStatus) -> [bool; 9] {
         [
             EntityDrainRequest::status_of(status.clone()).is_some(),
             PausedDomainDrainRequest::status_of(status.clone()).is_some(),
@@ -1031,60 +1037,8 @@ mod tests {
             StopReportRequest::status_of(status.clone()).is_some(),
             PartitionTransitionDrainRequest::status_of(status.clone()).is_some(),
             StateChangeRunRequest::status_of(status.clone()).is_some(),
+            PublicationRehearsalRequest::status_of(status.clone()).is_some(),
         ]
-    }
-
-    /// A lost connection ends both halves of an exchange, in either order. The sending half only
-    /// finds its stream closed, which says nothing of the connection, so the exchange ends with
-    /// what the receiving half read. The questions would otherwise count as refused by the peer,
-    /// and one without a deadline would wait until the peer's process ends.
-    #[nervix_primitives::test]
-    async fn an_exchange_whose_stream_closed_ends_with_what_the_receiving_half_read() {
-        let failure = |cause: TransportError| {
-            Report::new(cause).change_context(RequestError::Stream {
-                node: named("node-2"),
-                request: DrainExchange::NAME,
-                reason: "the fixture's stream ended".to_owned(),
-            })
-        };
-        let lost = || TransportError::Io(std::io::ErrorKind::ConnectionReset.into());
-        // Which of two ready halves a select looks at first is random.
-        for _ in 0..64 {
-            for polls_before_the_cause in [0, 1] {
-                let sending = std::future::ready(Err(failure(TransportError::SendStreamClosed)));
-                let receiving = async {
-                    for _ in 0..polls_before_the_cause {
-                        nervix_primitives::task::yield_now().await;
-                    }
-                    Err(failure(lost()))
-                };
-                let ended = exchange_end(sending, receiving)
-                    .await
-                    .expect_err("both halves of the stream ended");
-                assert!(
-                    matches!(
-                        ended.downcast_ref::<TransportError>(),
-                        Some(TransportError::Io(_))
-                    ),
-                    "{ended:?}"
-                );
-            }
-        }
-    }
-
-    /// A question the sending half cannot encode ends the exchange, whose stream stays open.
-    #[nervix_primitives::test]
-    async fn an_exchange_that_cannot_send_a_question_ends_without_its_receiving_half() {
-        let refused = Report::new(RequestError::Encode {
-            request: DrainExchange::NAME,
-        });
-        let ended = exchange_end(std::future::ready(Err(refused)), std::future::pending())
-            .await
-            .expect_err("the sending half failed");
-        assert!(
-            matches!(ended.current_context(), RequestError::Encode { .. }),
-            "{ended:?}"
-        );
     }
 
     /// A question takes only the status of its own kind, unchanged. A status of another kind is
@@ -1142,36 +1096,39 @@ mod tests {
 
         assert_eq!(
             takers(&DrainStatus::Entity(entity.clone())),
-            [true, false, false, false, false, false, false, false]
+            [true, false, false, false, false, false, false, false, false]
         );
         assert_eq!(
             takers(&DrainStatus::PausedDomain(paused.clone())),
-            [false, true, false, false, false, false, false, false]
+            [false, true, false, false, false, false, false, false, false]
         );
         assert_eq!(
             takers(&DrainStatus::BackupCut(cut.clone())),
-            [false, false, true, false, false, false, false, false]
+            [false, false, true, false, false, false, false, false, false]
         );
         assert_eq!(
             takers(&DrainStatus::DropReport(dropped.clone())),
-            [false, false, false, true, false, false, false, false]
+            [false, false, false, true, false, false, false, false, false]
         );
         assert_eq!(
             takers(&DrainStatus::StopDrain(stopping.clone())),
-            [false, false, false, false, true, false, false, false]
+            [false, false, false, false, true, false, false, false, false]
         );
         assert_eq!(
             takers(&DrainStatus::StopReport(stopped.clone())),
-            [false, false, false, false, false, true, false, false]
+            [false, false, false, false, false, true, false, false, false]
         );
         assert_eq!(
             takers(&DrainStatus::PartitionTransition(settled.clone())),
-            [false, false, false, false, false, false, true, false]
+            [false, false, false, false, false, false, true, false, false]
         );
-
         assert_eq!(
             takers(&DrainStatus::StateChange(changed.clone())),
-            [false, false, false, false, false, false, false, true]
+            [false, false, false, false, false, false, false, true, false]
+        );
+        assert_eq!(
+            takers(&DrainStatus::PublicationRehearsal),
+            [false, false, false, false, false, false, false, false, true]
         );
 
         assert_eq!(

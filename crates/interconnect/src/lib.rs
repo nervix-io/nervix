@@ -70,6 +70,7 @@ mod partition_transition;
 mod peer_resolver;
 mod peer_target;
 mod pool;
+mod publication_rehearsal;
 mod request;
 mod retry;
 mod runtime_state;
@@ -130,6 +131,10 @@ pub use partition_transition::{
 pub use peer_resolver::PeerResolver;
 pub use peer_target::PeerTarget;
 pub use pool::PoolClass;
+pub use publication_rehearsal::{
+    CHECKPOINT_FETCHES_PER_PEER, HANDOFF_CAPTURES_PER_PEER, PublicationRehearsalRequest,
+    PublicationRehearsalStep, RehearsedParkedRecords, RehearsedShare,
+};
 // This is already the public supertrait and response bound of the typed request contracts.
 // Keep that same bounded codec nameable by callers crossing the engine boundary.
 #[doc(hidden)]
@@ -1050,6 +1055,9 @@ pub enum DrainWatch {
     RecordDelivery(RecordDeliveryRequest),
     /// Settles once a run of a statement's state change ended on the node, with what it changed.
     StateChange(state_change::StateChangeRunRequest),
+    /// Settles once the node carried out one step of the rehearsal of a failed partition topology
+    /// publication, while its ingestors kept running.
+    PublicationRehearsal(publication_rehearsal::PublicationRehearsalRequest),
 }
 
 impl DrainWatch {
@@ -1065,7 +1073,8 @@ impl DrainWatch {
             | Self::StopDrain(_)
             | Self::StopReport(_)
             | Self::PartitionTransition(_)
-            | Self::RecordDelivery(_) => None,
+            | Self::RecordDelivery(_)
+            | Self::PublicationRehearsal(_) => None,
         }
     }
 
@@ -1080,6 +1089,7 @@ impl DrainWatch {
             Self::PartitionTransition(request) => &request.coordination,
             Self::RecordDelivery(request) => &request.coordination,
             Self::StateChange(request) => &request.coordination,
+            Self::PublicationRehearsal(request) => &request.coordination,
         }
     }
 
@@ -1094,6 +1104,7 @@ impl DrainWatch {
             Self::PartitionTransition(request) => &request.domain,
             Self::RecordDelivery(request) => &request.domain,
             Self::StateChange(request) => &request.domain,
+            Self::PublicationRehearsal(request) => &request.domain,
         }
     }
 }
@@ -1116,6 +1127,8 @@ pub enum DrainStatus {
     StopReport(domain_stop::StopReportAnswer),
     PartitionTransition(partition_transition::PartitionTransitionDrainStatus),
     StateChange(state_change::StateChangeRunAnswer),
+    /// The node carried out the step it was asked for.
+    PublicationRehearsal,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -1766,10 +1779,6 @@ pub enum TransportError {
     Encode(String),
     #[error("wire decode failed: {0}")]
     Decode(String),
-    /// A duplex stream closed before it took a frame. Its sending direction does not learn why.
-    /// Its response or, once that arrived, its receiving direction ends with the cause.
-    #[error("HTTP/2 stream closed before it took a frame")]
-    SendStreamClosed,
     #[error("HTTP/2 request construction failed: {0}")]
     Http(String),
     #[error("payload exceeds its {class:?} limit: {size} > {limit}")]
@@ -1931,7 +1940,6 @@ impl TransportError {
             | Self::Tls(_)
             | Self::Http2(_)
             | Self::Decode(_)
-            | Self::SendStreamClosed
             | Self::PoolExhausted
             | Self::ConnectionSetupTimeout { .. }
             | Self::Resolution { .. }
@@ -1966,15 +1974,19 @@ impl TransportError {
     }
 
     /// Whether this is a stream opening the peer refused in a way a later send of the same opening
-    /// may avoid: it has not registered the stream's handler yet, or its memory budget or execution
-    /// pool closed as it stops. Such a refusal, and only such a refusal, answers 503 Service
-    /// Unavailable, as [`RemoteRequestFailure`] declares.
+    /// may avoid: it has not registered the stream's handler yet, its memory budget or execution
+    /// pool closed as it stops, or its connection carries as many streams as it has places for. The
+    /// first two, and no other refusal it answers, answer 503 Service Unavailable, as
+    /// [`RemoteRequestFailure`] declares. A full connection resets the stream with `REFUSED_STREAM`
+    /// before it takes anything of the opening.
     pub fn refused_until_later(&self) -> bool {
-        matches!(
-            self,
-            Self::RemoteRejected { status, .. }
-                if *status == http::StatusCode::SERVICE_UNAVAILABLE.as_u16()
-        )
+        match self {
+            Self::RemoteRejected { status, .. } => {
+                *status == http::StatusCode::SERVICE_UNAVAILABLE.as_u16()
+            }
+            Self::Http2(error) => error.reason() == Some(h2::Reason::REFUSED_STREAM),
+            _ => false,
+        }
     }
 
     /// Preserve a typed cause while retaining the transport's existing failure wording.
