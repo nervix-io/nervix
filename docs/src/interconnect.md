@@ -1930,8 +1930,13 @@ admission bound ends it, failing the held deliveries.
 A batch routed to another node's consumers counts as held relay work there before the receiver
 acknowledges runtime admission. That count spans the admission response, local subscription fan-out
 and delivery to the attached consumers, so a concurrent alteration cannot overlook work between
-the relay owner and its consumers. Completion or cancellation releases the count once. Owner
-ingress still waits for its dispatch gate before entering the owner buffer.
+the relay owner and its consumers. Completion or cancellation releases the count once. A batch
+delivered to the relay's owner on another node counts there the same way, from before the receiver
+acknowledges admission until the owner's buffer takes it or it moves on to the owner a route change
+installed, so an alteration cannot overlook work between a producer and the relay's owner either.
+The relay already accepted that batch, so it passes a hold that waits for the relay to empty, as
+the owner's fan-out does, and only a hold that changes the relay's routes keeps it out of the owner's
+buffer.
 
 `nervix_interconnect_relay_grant_refusals_total` counts the refusals a node answered and the ones it
 received, by direction and reason; a rising count of capacity refusals received means held
