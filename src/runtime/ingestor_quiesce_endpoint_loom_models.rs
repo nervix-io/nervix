@@ -69,6 +69,7 @@ fn loom_an_endpoint_request_racing_a_quiesce_is_counted_by_its_drain_or_kept_out
             IngestMetadataRow::headers(&NoIngestHeaders, &NoIngestMetadata(5)),
             Timestamp::from_unix_nanos(1),
             None,
+            None,
         );
         // A request let in stays counted past the join, as one on its way into the graph is.
         let admitted = match intake {
