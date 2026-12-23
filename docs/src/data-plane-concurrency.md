@@ -2402,11 +2402,34 @@ bounded group conversion, even if a later publication replaces or reclaims the g
 They retain one stored chunk and one charged group at a time and publish no runtime state.
 Running and paused backup capture continues to borrow current row views under the assignment barrier.
 
-The required-wait observation creates its notification before reading dependencies. The primitive
-boundary registers a `notify_waiters` observer at future creation, so an update after the read and
-before its first poll still wakes it. Broadcast publication occurs once after each changed batch
-and after a deletion. Periodic rechecks also cover remote changes; they do not establish the local
-wake invariant.
+A message that `REQUIRED WAIT` holds waits for the inputs its read consulted, and nothing else wakes
+it. For each dependency the read consults the units that may hold the key's row: the key's unit and
+the unit its previous partition count placed it in, or every unit of the relay while the key's
+origin decides. A unit this node keeps is followed through its installed states, which its
+publication announces whenever a state is installed, ended or reclaimed, and through the branches of
+each state the read consulted, which the state announces once a branch's first row or its removal is
+published, or a snapshot of another branch generation or a later owner run is installed. A newer row
+of a branch that already holds one announces nothing. A unit another node owns is followed through
+this node's held question to that owner ([Awaited Materialized
+Units](interconnect.md#awaited-materialized-units)). A read that a dispatch fence held back waits
+for the fence to lift, one whose branch an unplaced relay's partition view did not show waits for
+the view, and every wait follows the domain's installed revisions, which move where a key's row
+lies. The node-wide wake of every parked message on any change is gone, and so is its timer.
+
+The wait registers before the read it waits after. A read that finds a required row absent takes the
+scope of what it consulted; a registration that covers that scope was made before the read, so the
+message waits on it, and otherwise the waiter registers on the scope and reads again. A message
+whose row is present takes no registration, so the read of a ready message pays nothing, and the
+update path notifies only when which branches hold a row changes: the state counts each change once
+it is published, and a waiter takes the count before it reads and waits past it. The count is the
+node's own rather than the branch generation, which a snapshot of a later owner run may set back to
+a number seen before with other branches. A burst of changes wakes the waiter once, and every wake
+reads the dependencies again from the first declaration. A branch task keeps one registration for
+all the messages it parked and drops it once none waits, which withdraws its units from the question
+to their owners. The scope is the relay unit, not the key: a branch's first row wakes the messages
+parked for the unit's other branches too, which read again and wait again. Moving the wake into each
+branch's own part narrows it to the key ([Branch Ownership
+06](https://app.clickup.com/t/86bd1z3bd)).
 
 The registered `materialized-publication-lifetimes` property exercises bounded updates, captures,
 deletes and rebinding, then restores every captured schema, logical value, watermark and branch.
@@ -3067,8 +3090,8 @@ it in. Its key is `(domain, entity, epoch, branch key)`.
    holder drops the slot or the row and the key's state.
 
 Release and forget are idempotent, and the holder keeps a released key's state until it is told to
-forget it, so a failure of either side between the steps loses nothing: a claimant that fails
-retries the claim, a claimant that restarted without the key claims it again, and a holder that
+forget it, so a failure of either side between the steps loses nothing: a claimant whose step fails
+takes it again, a claimant that restarted without the key claims it again, and a holder that
 restarted before it was asked to forget the key restores the released key as a live branch and
 releases it again. A released slot or row leaves without a forget only once no partition of the
 parametrizer holds the key's branch any more. Claim results reach the claimant's supervisor or state
@@ -3077,10 +3100,31 @@ claims are in flight and two units claiming from each other cannot deadlock. A c
 build that waits for capacity reports the same way, and the end of the unit's moves (its stop, its
 handoff or its retired transition) ends that wait. A retained branch that resumes once its origin is
 confirmed builds the same way, and a forget or the expiry of its released slot while the build waits
-drops what was built: the key's location then resolves as if the slot had never been retained. A
-failed step, other than a processor claimant's save of its lifecycle, is tried again after the
-runtime's reconnect backoff, which grows with each failure; each request waits for its answer for as
-long as the holder's node and the connection to it live.
+drops what was built: the key's location then resolves as if the slot had never been retained.
+
+A failed claim step of a processor's or a relay's unit waits for what can end its failure, with no
+timer. Each attempt subscribes, before it reads anything, to the domain's installed revisions and to
+the node's published state assignments, so what arrives while the attempt runs takes the step again.
+A topology that changed under the step, or a unit the installed revision gives no owner, waits for
+the next installed revision. A state identity not published yet waits for the next published state
+assignment. A request that fails on the way is sent again by the transport once a connection to the
+owner can carry it ([Sending A Request Again](interconnect.md#sending-a-request-again)), as is the
+fetch of a released checkpoint; one whose owner's run ended is taken again at once for the owner's
+next run, and one whose owner left waits for the revision that names the unit's next owner. Each
+attempt of a request has no deadline of its own: it waits as long as the holder and the connection
+to it live. A holder that refused the step as not ready or unknown, or holders that hold
+indistinguishable copies of the key, are waited for until what they publish about the transition
+changes: on this node's own holdings registry when this node owns the holder, and through the node's
+held question to the holder's owner otherwise ([Awaited Partition
+Holdings](interconnect.md#awaited-partition-holdings)). Every other failure fails the same way
+however often it is taken: a request this node cannot send because it has no interconnect, which a
+node attaches as it joins, before any graph runs, a refusal the holder failed, an answer of another
+kind, a key or a placement this node cannot read, a fetched checkpoint or row that does not decode
+or install, a lookup larger than its whole memory class. The step reports it once, at `error`, and
+is not taken again; the key's parked input stays parked, holding the unit's input back once its
+bound is full. A processor claimant's save of the lifecycle that names its installed claims is not
+taken again either when it fails: it is reported once, and those claims wait for the unit's next
+snapshot. The end of the unit's moves ends every step that waits.
 
 A parametrizer's own partitions move the lifetimes of their keys by the same steps, with no
 checkpoint to fetch. Each partition has one turn to claim, which a place request for a key another
@@ -3164,16 +3208,17 @@ so it cannot tell whether the key is idle:
 
 A quiesced backup copies every node's state, and each node copies its own in its own time. If a node
 copied before it took a key over, and the key's holder copied after it forgot the key, neither copy
-would have the key. So a node asks no other unit to forget a key from the moment it begins its copy
-until the domain leaves the pause. A key whose forget was sent before that moment was installed on
-the node before it, so the node's own copy has the key. Any other key is still in its holder when the
-holder copies. The coordinator resumes the domain only after every copy ended or the cut failed, so
-no copy is taken without the hold. [Keys That Move During The
-Cut](./backup-and-restore-architecture.md#keys-that-move-during-the-cut) gives the backup's side.
+would have the key. So a node begins no forget from the moment it begins its copy until the domain
+leaves the pause. A forget begun before that moment goes on, also when a failed request has to be
+sent again: its key was stored on the node before the copy began, so the node's own copy has the key.
+Any other key is still in its holder when the holder copies. The coordinator resumes the domain only
+after every copy ended or the cut failed, so no copy is taken without the hold. [Keys That Move
+During The Cut](./backup-and-restore-architecture.md#keys-that-move-during-the-cut) gives the
+backup's side.
 
 The hold is a mark in the domain clock's publication, which the node sets once per pause, before it
 saves anything for the copy. No node tells another. A unit reads the mark without a lock before it
-sends a forget:
+begins a forget:
 
 - **A partition of the parametrizer** begins no maintenance pass during the hold and ends a running
   one after the key in hand. It still takes a key over for a record that asks, as a processor's timer

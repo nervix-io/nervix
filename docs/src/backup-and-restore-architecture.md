@@ -349,10 +349,10 @@ owner the key came from can capture after it forgot the key. Neither capture wou
 a restore would begin its branch anew.
 
 A quiesced capture therefore leaves a key where it came from. From the moment a node begins its
-capture until the domain runs again, the node asks no other unit to forget a key:
+capture until the domain runs again, the node makes no new request to forget a key:
 
-- A key whose former unit was asked before that moment is already installed on this node, so this
-  node's capture holds it.
+- A key whose former unit was asked before that moment is already stored on this node, so this node's
+  capture holds it. That request goes on, and is sent again if it fails.
 - A key the node takes over later stays in its former unit as well. The capture of that unit holds
   it, however late it is taken. Where an inherited key lies in several units, the newest copy stays
   and an outdated one can go.

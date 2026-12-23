@@ -43,7 +43,7 @@ use nervix_models::{
 };
 use nervix_primitives::sync::{Arc, CancellationToken, DropGuard};
 use nervix_recovery::NoReceiver as _;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 use super::{
     BranchKey, BranchRegistry, BranchScope, BranchTemplate, DomainClock, ProcessorBranchLifetime,
@@ -54,8 +54,8 @@ use super::{
     capacity_attempt::CapacityAttempt,
     claimed_lifecycle::{ClaimedLifecycle, ClaimedLifecycleSave, LifecycleSaveEnd, StoredRevision},
     partition_claims::{
-        CatalogResolution, CatalogedKey, ClaimAdmission, ClaimRetries, ClaimStart,
-        PartitionClaimError, PartitionClaimant, ReadCatalog, RetryStep, UnitPartitionTransition,
+        CatalogResolution, CatalogedKey, ClaimAdmission, ClaimStart, PartitionClaimError,
+        PartitionClaimant, ReadCatalog, UnitPartitionTransition,
     },
     partition_holdings::HoldingsTracker,
     processor_branch_task::{
@@ -194,20 +194,19 @@ pub(super) struct ProcessorPartitionMoves {
     holdings: HoldingsTracker,
     /// The supervisor's own command channel, which claim tasks report their progress through.
     commands: nervix_primitives::sync::mpsc::Sender<ProcessorNodeCommand>,
-    /// Claims and forgets that failed and wait for their next attempt.
-    retries: ClaimRetries,
     /// The stored lifecycle installed claims wait for before their input runs.
     lifecycle: ClaimedLifecycle,
     /// Whether the unit restored a key it may have claimed before, whose holder it then never told
     /// to forget it. Such a unit reads its catalog whether or not input waits for it, and this
     /// stays set until [`Self::settle_owed_forgets`] has decided about every such key.
     may_owe_forgets: bool,
-    /// Ends with these moves, so with the unit's stop, its handoff or its retired transition. It
-    /// is the parent of every install build that waits for capacity beside the unit's commands,
-    /// and it ends the wait of every forget that a backup's copy of this node holds back.
-    ended: CancellationToken,
-    /// Cancels `ended` once these moves end.
-    _end: DropGuard,
+    /// The parent of every install build that waits for capacity beside the unit's commands, and
+    /// of every claim step that waits for what can end its failure or for the end of a backup's
+    /// copy of this node, so that the unit's stop, its handoff or its retired transition ends their
+    /// waits.
+    builds: CancellationToken,
+    /// Cancels `builds` once these moves end.
+    _builds_end: DropGuard,
 }
 
 impl ProcessorPartitionMoves {
@@ -254,19 +253,18 @@ impl ProcessorPartitionMoves {
                 !transition.misplaces(&entry.key) && transition.may_lie_elsewhere(&entry.key)
             });
         let claimant = PartitionClaimant::for_transition(capacity, &transition);
-        let ended = CancellationToken::new();
-        let end = ended.clone().drop_guard();
+        let builds = CancellationToken::new();
+        let builds_end = builds.clone().drop_guard();
         let mut moves = Self {
             transition,
             entity,
             claimant,
             holdings,
             commands,
-            retries: ClaimRetries::new(),
             lifecycle: ClaimedLifecycle::new(),
             may_owe_forgets,
-            ended,
-            _end: end,
+            builds,
+            _builds_end: builds_end,
         };
         if moves.may_owe_forgets && moves.claimant.start_catalog_read() {
             moves.spawn_catalog_read(runtime, domain);
@@ -283,11 +281,6 @@ impl ProcessorPartitionMoves {
     /// copy of each is the newest.
     pub(super) fn may_owe_forgets(&self) -> bool {
         self.may_owe_forgets
-    }
-
-    /// When the next failed step is tried again.
-    pub(super) fn next_retry(&self) -> Option<nervix_primitives::time::Instant> {
-        self.retries.next_due()
     }
 
     /// Notes that this unit's lifecycle of `revision` is stored, whatever stored it, which settles
@@ -437,13 +430,24 @@ impl ProcessorPartitionMoves {
         let entity = self.entity.clone();
         let transition = self.transition.clone();
         let commands = self.commands.clone();
+        let ended = self.builds.clone();
         nervix_primitives::task::spawn(async move {
-            let result = nervix_primitives::expect_lint!(
+            let Some(result) = nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
-                "the claimant locates this key once per epoch, again only after a failed attempt",
-                runtime.locate_partition_key(&domain, &entity, &transition, &key)
+                "the claimant waits for one key's location once per epoch",
+                runtime.until_partition_step(&domain, &entity, &ended, || {
+                    nervix_primitives::expect_lint!(
+                        nervix::lifecycle_call,
+                        "the claimant locates this key once per epoch, again only once what ended \
+                         a failed attempt arrived",
+                        runtime.locate_partition_key(&domain, &entity, &transition, &key)
+                    )
+                })
             )
-            .await;
+            .await
+            else {
+                return;
+            };
             commands
                 .send(ProcessorNodeCommand::PartitionClaim(
                     ClaimProgress::Located { key, result },
@@ -459,14 +463,24 @@ impl ProcessorPartitionMoves {
         let entity = self.entity.clone();
         let transition = self.transition.clone();
         let commands = self.commands.clone();
+        let ended = self.builds.clone();
         nervix_primitives::task::spawn(async move {
-            let result = nervix_primitives::expect_lint!(
+            let Some(result) = nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
-                "a unit reads its partition catalog once per transition, again only after a \
-                 failed read",
-                runtime.read_partition_catalog(&domain, &entity, &transition)
+                "a unit waits for its partition catalog once per transition",
+                runtime.until_partition_step(&domain, &entity, &ended, || {
+                    nervix_primitives::expect_lint!(
+                        nervix::lifecycle_call,
+                        "a unit reads its partition catalog once per transition, again only once \
+                         what ended a failed read arrived",
+                        runtime.read_partition_catalog(&domain, &entity, &transition)
+                    )
+                })
             )
-            .await;
+            .await
+            else {
+                return;
+            };
             commands
                 .send(ProcessorNodeCommand::PartitionClaim(
                     ClaimProgress::CatalogRead(result),
@@ -496,13 +510,23 @@ impl ProcessorPartitionMoves {
         };
         let state = processor_state_kind(template.owner.node.kind);
         let commands = self.commands.clone();
+        let ended = self.builds.clone();
         nervix_primitives::task::spawn(async move {
-            let result = nervix_primitives::expect_lint!(
+            let Some(result) = nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
-                "a claim moves one key's state between units once per key and epoch",
-                runtime.claim_processor_key(&subject, state, &key)
+                "a claim waits for one key's state once per key and epoch",
+                runtime.until_partition_step(&domain, &entity, &ended, || {
+                    nervix_primitives::expect_lint!(
+                        nervix::lifecycle_call,
+                        "a claim moves one key's state between units once per key and epoch",
+                        runtime.claim_processor_key(&subject, state, &key)
+                    )
+                })
             )
-            .await;
+            .await
+            else {
+                return;
+            };
             commands
                 .send(ProcessorNodeCommand::PartitionClaim(
                     ClaimProgress::Claimed { key, result },
@@ -531,9 +555,10 @@ impl ProcessorPartitionMoves {
 
     /// Tells each holder in `owed`, the keys this unit claimed before it restarted, to forget its
     /// key, one after another, after the wait `stored` for a stored lifecycle that names them, and
-    /// after a backup's copy of this node. When these moves end first, no holder is told and the
-    /// unit's successor settles the keys. Only a failed forget is reported, so that it is tried
-    /// again.
+    /// after a backup's copy of this node. A forget that fails waits for what can end its failure
+    /// and is taken again then, like every claim step. When these moves end first, no holder is told
+    /// further and the unit's successor settles the keys. Only a forget that fails for good is
+    /// reported.
     fn spawn_owed_forgets(
         &self,
         runtime: &Runtime,
@@ -547,7 +572,7 @@ impl ProcessorPartitionMoves {
         let epoch = self.transition.epoch;
         let claimant = self.transition.unit;
         let commands = self.commands.clone();
-        let ended = self.ended.clone();
+        let ended = self.builds.clone();
         nervix_primitives::task::spawn(async move {
             if !stored.reached().await {
                 return;
@@ -561,17 +586,17 @@ impl ProcessorPartitionMoves {
                     holder,
                     claimant,
                 };
-                let forgotten = nervix_primitives::expect_lint!(
+                let Some(forgotten) = nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
                     "a restored claimant tells each holder that still names one of its keys to \
                      forget it, once",
                     runtime.forget_claimed_key(&subject, &key, &ended)
                 )
-                .await;
-                let Some(result) = forgotten else {
+                .await
+                else {
                     return;
                 };
-                if let Err(error) = result {
+                if let Err(error) = forgotten {
                     commands
                         .send(ProcessorNodeCommand::PartitionClaim(
                             ClaimProgress::Forgotten {
@@ -597,20 +622,20 @@ impl ProcessorPartitionMoves {
             claimant: self.transition.unit,
         };
         let commands = self.commands.clone();
-        let ended = self.ended.clone();
+        let ended = self.builds.clone();
         nervix_primitives::task::spawn(async move {
             runtime
                 .inner
                 .fault_injection
                 .pause_processor_partition_forget_if_armed(&subject.domain, &subject.entity)
                 .await;
-            let forgotten = nervix_primitives::expect_lint!(
+            let Some(result) = nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "a holder forgets one claimed key once a stored lifecycle of its claimant names it",
                 runtime.forget_claimed_key(&subject, &key, &ended)
             )
-            .await;
-            let Some(result) = forgotten else {
+            .await
+            else {
                 return;
             };
             commands
@@ -624,41 +649,6 @@ impl ProcessorPartitionMoves {
                 .await
                 .means_shutdown("processor unit awaiting a partition forget");
         });
-    }
-
-    /// Tries every failed step whose time came again.
-    pub(super) fn retry_due(
-        &mut self,
-        runtime: &Runtime,
-        domain: &DomainName,
-        template: &BranchTemplate,
-    ) {
-        let now = nervix_primitives::time::Instant::now();
-        for step in self.retries.take_due(now) {
-            match step {
-                RetryStep::Locate { key } => self.spawn_locate(runtime, domain, key),
-                RetryStep::CatalogRead => {
-                    let starts = if self.may_owe_forgets {
-                        self.claimant.start_catalog_read()
-                    } else {
-                        self.claimant.restart_catalog_read()
-                    };
-                    if starts {
-                        self.spawn_catalog_read(runtime, domain);
-                    }
-                }
-                RetryStep::Claim { key, holder } => {
-                    self.spawn_claim(runtime, domain, template, key, holder);
-                }
-                RetryStep::Forget { key, holder } => {
-                    self.spawn_forget(runtime, domain, key, holder);
-                }
-            }
-        }
-    }
-
-    fn retry_later(&mut self, step: RetryStep) {
-        self.retries.later(step);
     }
 
     /// Applies one claim task's progress. Returns the parked inputs the progress released, in the
@@ -717,8 +707,14 @@ impl ProcessorPartitionMoves {
                 key,
                 result: Err(error),
             } => {
-                warn!(domain = domain.as_str(), processor = template.owner.node.identifier.as_str(), error = %format_args!("{error:#}"), "demanded partition key lookup failed");
-                self.retry_later(RetryStep::Locate { key });
+                // Nothing announces the end of the failure: the key's input stays parked.
+                error!(
+                    domain = domain.as_str(),
+                    processor = template.owner.node.identifier.as_str(),
+                    branch = %BranchScope::from(&Some(key)),
+                    error = %format_args!("{error:#}"),
+                    "demanded partition key lookup failed for good; the key's input stays parked"
+                );
             }
             ClaimProgress::CatalogRead(Ok(catalog)) => {
                 for resolution in self.claimant.catalog_read(catalog.holders()) {
@@ -733,14 +729,13 @@ impl ProcessorPartitionMoves {
                 self.settle_owed_forgets(runtime, domain, instances);
             }
             ClaimProgress::CatalogRead(Err(error)) => {
-                warn!(
+                error!(
                     domain = domain.as_str(),
                     processor = template.owner.node.identifier.as_str(),
                     error = %format_args!("{error:#}"),
-                    "partition catalog read failed; parked input waits for the next attempt"
+                    "partition catalog read failed for good; the input it parked stays parked"
                 );
                 self.claimant.catalog_failed();
-                self.retry_later(RetryStep::CatalogRead);
             }
             ClaimProgress::Claimed {
                 key,
@@ -773,16 +768,13 @@ impl ProcessorPartitionMoves {
                 key,
                 result: Err(error),
             } => {
-                warn!(
+                error!(
                     domain = domain.as_str(),
                     processor = template.owner.node.identifier.as_str(),
+                    branch = %BranchScope::from(&Some(key)),
                     error = %format_args!("{error:#}"),
-                    "partition claim failed; the key's input waits for the next attempt"
+                    "partition claim failed for good; the key's input stays parked"
                 );
-                // A claim that ended while this one ran leaves nothing waiting for it.
-                if let Some(holder) = self.claimant.claim_holder(&key) {
-                    self.retry_later(RetryStep::Claim { key, holder });
-                }
             }
             ClaimProgress::Built { install, built } => {
                 released = self.finish_install(context, template, instances, install, *built);
@@ -796,13 +788,14 @@ impl ProcessorPartitionMoves {
                 holder,
                 result: Err(error),
             } => {
-                debug!(
+                error!(
                     domain = domain.as_str(),
                     processor = template.owner.node.identifier.as_str(),
+                    branch = %BranchScope::from(&Some(key)),
+                    holder = ?holder,
                     error = %format_args!("{error:#}"),
-                    "partition forget failed; it is tried again"
+                    "partition forget failed for good; the holder keeps its copy of the key"
                 );
-                self.retry_later(RetryStep::Forget { key, holder });
             }
         }
         ClaimProgressOutcome {
@@ -991,8 +984,8 @@ impl ProcessorPartitionMoves {
     /// which is then claimed again, so nothing of the key may have run here. Returns the parked
     /// inputs that settled, in the order they must be dispatched.
     ///
-    /// A build that failed installs nothing: the claim or the location is tried again on the moves'
-    /// retry cadence, and the key's input stays parked meanwhile.
+    /// A build that failed installs nothing and is not taken again: it fails the same way however
+    /// often it runs, and the key's input stays parked.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1056,8 +1049,7 @@ impl ProcessorPartitionMoves {
                         let error = error.change_context(PartitionClaimError::Restore {
                             branch: BranchScope::from(&Some(key.clone())),
                         });
-                        warn!(error = %format_args!("{error:#}"), "a retained branch could not resume after origin confirmation");
-                        self.retry_later(RetryStep::Locate { key });
+                        error!(error = %format_args!("{error:#}"), "a retained branch could not resume after origin confirmation; the key's input stays parked");
                     }
                 }
             }
@@ -1081,13 +1073,12 @@ impl ProcessorPartitionMoves {
                     let error = error.change_context(PartitionClaimError::Restore {
                         branch: BranchScope::from(&Some(key.clone())),
                     });
-                    warn!(
+                    error!(
                         domain = domain.as_str(),
                         processor = template.owner.node.identifier.as_str(),
                         error = %format_args!("{error:#}"),
-                        "claimed branch could not be restored; the claim is tried again"
+                        "claimed branch could not be restored; the key's input stays parked"
                     );
-                    self.retry_later(RetryStep::Claim { key, holder });
                 }
             },
         }
@@ -1114,7 +1105,7 @@ impl ProcessorPartitionMoves {
     ) {
         let commands = self.commands.clone();
         let build = self
-            .ended
+            .builds
             .child_token()
             .run_until_cancelled_owned(async move {
                 let built = attempt.outcome().await;
@@ -1655,17 +1646,29 @@ impl Runtime {
                 .change_context_lazy(|| PartitionClaimError::Install {
                     branch: BranchScope::from(&branch),
                 })?;
-            let received = self
-                .receive_released_checkpoint_into(
+            let receive = || {
+                self.receive_released_checkpoint_into(
                     &holder_owner,
                     &holder_placement,
                     &target,
                     &checkpoint.snapshot,
                 )
-                .await
-                .change_context_lazy(|| PartitionClaimError::Fetch {
-                    branch: BranchScope::from(&branch),
-                })?;
+            };
+            // A fetch that fails on the way is requested again by the transport, once a
+            // connection to the holder can carry it; the holder keeps what it released until this
+            // unit asks it to forget.
+            let received = match self.inner.remote_dispatcher.load_full() {
+                Some(dispatcher) if !self.is_local_node(&holder_owner) => {
+                    dispatcher
+                        .retry_stream::<nervix_interconnect::FetchStateCheckpoint>(&holder_owner)
+                        .until_answered(receive)
+                        .await
+                }
+                _ => receive().await,
+            }
+            .change_context_lazy(|| PartitionClaimError::Fetch {
+                branch: BranchScope::from(&branch),
+            })?;
             self.install_claimed_checkpoint(&target, received)
                 .await
                 .change_context_lazy(|| PartitionClaimError::Install {
