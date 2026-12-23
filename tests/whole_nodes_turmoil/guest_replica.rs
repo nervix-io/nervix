@@ -4,18 +4,18 @@
 //!
 //! Outside the layer order: a harness. It may name any layer, and no product code may name it.
 //!
-//! - **Owns.** The counting graph and its producer, the reads of each branch's count and of the
-//!   copies of its guest's saves, and the plan that partitions the replica and then loses the owner.
+//! - **Owns.** The counting graph and its producer, the reads of each branch's count and of how many
+//!   of its guests' saves were copied, and the plan that partitions the replica and then loses the
+//!   owner.
 //! - **Depends on.** The whole-node fixture's hosts, faults and client sessions, and the
 //!   branch-counting guest the external chaos runner uploads.
-//! - **Must not know.** How a node saves, offers or stores a guest's state, beyond the revisions its
-//!   state inspection reports.
+//! - **Must not know.** How a node saves, offers or stores a guest's state, beyond the counts the
+//!   processor's description prints.
 
 use std::{collections::BTreeMap, fs, io, path::Path, time::Duration};
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_models::BranchKeyFingerprint;
 
 use super::{
     CellView, Client, ClientProducerLimits, ClusterNodeName, Fault, FaultRequest, Instant, NODES,
@@ -102,7 +102,7 @@ pub(super) async fn guest_replica_plan(
 
     let mut rows = CountedRows::open(client, BTreeMap::new()).await?;
     rows.count_rounds(READY).await?;
-    let placed = CounterPlacement::read(client).await?;
+    let placed = CounterDescription::read(client).await?;
     let owner = placed.owner_host()?;
     let replica = placed.replica_host()?;
     wait_for_newest_copies(client, &placed.replicas).await?;
@@ -204,7 +204,7 @@ async fn count_while_the_replica_returns(
     })
     .await?;
     rows.count_rounds(ANSWER_BOUND).await?;
-    let returned = CounterPlacement::read(rows.client).await?;
+    let returned = CounterDescription::read(rows.client).await?;
     if returned.owner_host()? != owner {
         return Err(io::Error::other(format!(
             "the counter moved from {owner} to {} although only its replica was cut off",
@@ -219,7 +219,7 @@ async fn wait_for_owner(client: &Client, replica: &str) -> io::Result<()> {
     timeout(READY, async {
         loop {
             consume_budget().await;
-            if let Ok(placed) = CounterPlacement::read(client).await
+            if let Ok(placed) = CounterDescription::read(client).await
                 && placed.owner.as_str() == replica
             {
                 return;
@@ -231,29 +231,41 @@ async fn wait_for_owner(client: &Client, replica: &str) -> io::Result<()> {
     .map_err(|_| io::Error::other(format!("{replica} never took the counter over")))
 }
 
-/// The node that runs the counter and the replicas of its state, as the schedule names them.
-struct CounterPlacement {
+/// The counter as `DESCRIBE WASM PROCESSOR` prints it: the node that runs it and the replicas of its
+/// state, as the schedule names them, and its owner's counts of the guests' saves.
+///
+/// `SHOW WASM PROCESSOR ... STATE` prints each save's revisions, but it also has every guest describe
+/// its state, for which a node starts a second scheduler on a blocking thread. A simulated host runs
+/// such a job on its only thread, where no second scheduler can start.
+#[derive(Debug)]
+struct CounterDescription {
     owner: ClusterNodeName,
     replicas: Vec<ClusterNodeName>,
+    /// The branches whose guests keep state.
+    branches: usize,
+    /// The branches whose newest save a replica does not hold yet.
+    awaiting_replicas: usize,
 }
 
-impl CounterPlacement {
+impl CounterDescription {
     async fn read(client: &Client) -> io::Result<Self> {
         let described = command(client, "DESCRIBE WASM PROCESSOR counter;").await?;
-        let incomplete = || {
+        let missing = |fact: &str| {
             io::Error::other(format!(
-                "the counter's description names no placement: {}",
+                "the counter's description lacks its {fact}: {}",
                 described.message
             ))
         };
-        let owner = described_owner(&described.message).ok_or_else(incomplete)?;
-        let listed = described
-            .message
-            .lines()
-            .find_map(|line| line.trim().strip_prefix("replicas: "))
-            .ok_or_else(incomplete)?;
+        let printed = |label: &str| {
+            described
+                .message
+                .lines()
+                .find_map(|line| line.trim().strip_prefix(label))
+                .ok_or_else(|| missing(label))
+        };
+        let owner = described_owner(&described.message).ok_or_else(|| missing("owner"))?;
         let mut replicas = Vec::new();
-        for name in listed.split(',').map(str::trim) {
+        for name in printed("replicas: ")?.split(',').map(str::trim) {
             if name != "-" {
                 replicas.push(name.parse().map_err(io::Error::other)?);
             }
@@ -261,7 +273,18 @@ impl CounterPlacement {
         Ok(Self {
             owner: owner.parse().map_err(io::Error::other)?,
             replicas,
+            branches: printed("state structures: ")?
+                .parse()
+                .map_err(io::Error::other)?,
+            awaiting_replicas: printed("checkpoints awaiting replicas: ")?
+                .parse()
+                .map_err(io::Error::other)?,
         })
+    }
+
+    /// Whether `replicas`, and no other node, hold the newest save of both branches.
+    fn is_copied_to(&self, replicas: &[ClusterNodeName]) -> bool {
+        self.replicas == replicas && self.branches == BRANCHES.len() && self.awaiting_replicas == 0
     }
 
     fn owner_host(&self) -> io::Result<&'static str> {
@@ -346,12 +369,12 @@ impl<'a> CountedRows<'a> {
     async fn count_until(
         &mut self,
         since: Instant,
-        reached: impl Fn(&CounterPlacement) -> bool,
+        reached: impl Fn(&CounterDescription) -> bool,
     ) -> io::Result<()> {
         loop {
             consume_budget().await;
             self.count_each_branch_once(ANSWER_BOUND).await?;
-            let placed = CounterPlacement::read(self.client).await?;
+            let placed = CounterDescription::read(self.client).await?;
             if reached(&placed) {
                 return Ok(());
             }
@@ -479,17 +502,15 @@ async fn newest_counts(client: &Client) -> io::Result<BTreeMap<String, i64>> {
 
 /// Waits until `replicas`, and no other node, hold the newest save of both branches.
 async fn wait_for_newest_copies(client: &Client, replicas: &[ClusterNodeName]) -> io::Result<()> {
-    let mut last = BTreeMap::new();
+    let mut last = None;
     timeout(READY, async {
         loop {
             consume_budget().await;
-            if let Ok(copies) = guest_copies(client).await {
-                let held = copies.values().all(|copy| copy.is_newest_on(replicas));
-                let complete = copies.len() == BRANCHES.len();
-                last = copies;
-                if held && complete {
+            if let Ok(counter) = CounterDescription::read(client).await {
+                if counter.is_copied_to(replicas) {
                     return;
                 }
+                last = Some(counter);
             }
             sleep(POLL).await;
         }
@@ -500,58 +521,4 @@ async fn wait_for_newest_copies(client: &Client, replicas: &[ClusterNodeName]) -
             "{replicas:?} never held the newest save of both branches: {last:?}"
         ))
     })
-}
-
-/// The newest save of one branch's guest and what each replica holds of it.
-#[derive(Debug)]
-struct GuestCopies {
-    published: Option<NonZeroU64>,
-    replicated: BTreeMap<ClusterNodeName, Option<NonZeroU64>>,
-}
-
-impl GuestCopies {
-    fn is_newest_on(&self, replicas: &[ClusterNodeName]) -> bool {
-        self.published.is_some()
-            && self.replicated.len() == replicas.len()
-            && replicas
-                .iter()
-                .all(|replica| self.replicated.get(replica) == Some(&self.published))
-    }
-}
-
-async fn guest_copies(
-    client: &Client,
-) -> io::Result<BTreeMap<Option<BranchKeyFingerprint>, GuestCopies>> {
-    let outcome = command(client, "SHOW WASM PROCESSOR counter STATE;").await?;
-    let Some(state) = outcome.state else {
-        return Err(io::Error::other("the guest state read returned no state"));
-    };
-    let StateInspectionResult::Page(page) = state.result else {
-        return Err(io::Error::other("the guest state read returned no page"));
-    };
-    let mut copies = BTreeMap::new();
-    for unit in page.units {
-        let Some(guests) = unit.wasm else {
-            return Err(io::Error::other(
-                "a unit of the counter reports no guest state",
-            ));
-        };
-        for entry in guests.branches {
-            let Some(checkpoint) = entry.checkpoint else {
-                return Err(io::Error::other("a branch of the counter reports no save"));
-            };
-            let mut replicated = BTreeMap::new();
-            for replica in checkpoint.replicas {
-                replicated.insert(replica.node, replica.replicated_revision);
-            }
-            copies.insert(
-                entry.branch,
-                GuestCopies {
-                    published: checkpoint.published_revision,
-                    replicated,
-                },
-            );
-        }
-    }
-    Ok(copies)
 }
