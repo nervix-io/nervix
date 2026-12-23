@@ -166,6 +166,15 @@ impl FaultInjection {
         hold.pause.wait_until_released().await;
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "one scenario-owned hold of an armed link is read",
+            key = "one test resolver and registrar link",
+            bound = "one keyed read; the guard ends before the caller continues"
+        )
+    )]
     fn remote_acknowledgement_hold(
         &self,
         resolver: &ClusterNodeName,

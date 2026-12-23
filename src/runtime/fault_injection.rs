@@ -294,6 +294,13 @@ impl ConfiguredFaultInjection {
     ) {
     }
 
+    pub(in crate::runtime) async fn hold_unapplied_remote_acknowledgement_if_armed(
+        &self,
+        _resolver: &ClusterNodeName,
+        _resolved: &RemoteAckRegistration,
+    ) {
+    }
+
     pub(in crate::runtime) fn registrar_live_view_override(
         &self,
         _observer: &ClusterNodeName,

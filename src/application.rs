@@ -2675,17 +2675,7 @@ impl Application {
                                 unreachable!("relay payloads are routed to their dedicated lane")
                             }
                             Envelope::Ack(ack) => {
-                                #[cfg(feature = "testing")]
-                                if !ack.outcome.is_progress() {
-                                    runtime_for_interconnect
-                                        .fault_injection()
-                                        .hold_unapplied_remote_acknowledgement_if_armed(
-                                            &message.peer_node_id,
-                                            &ack.registration,
-                                        )
-                                        .await;
-                                }
-                                runtime_for_interconnect.handle_remote_ack_resolution(ack);
+                                runtime_for_interconnect.apply_remote_ack(&message.peer_node_id, ack).await;
                             }
                             Envelope::Control(ControlEnvelope::Terminate) => {}
                             Envelope::Control(

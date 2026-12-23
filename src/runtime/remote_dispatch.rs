@@ -2230,6 +2230,22 @@ impl Runtime {
             .await
     }
 
+    /// Applies the outcome `resolver` returned for a registration of this node, for the loop that
+    /// applies what peers sent in the order it arrived. The loop takes the next envelope only once
+    /// this returns.
+    pub(crate) async fn apply_remote_ack(
+        &self,
+        resolver: &ClusterNodeName,
+        resolution: RemoteAckResolution,
+    ) {
+        if !resolution.outcome.is_progress() {
+            self.fault_injection()
+                .hold_unapplied_remote_acknowledgement_if_armed(resolver, &resolution.registration)
+                .await;
+        }
+        self.handle_remote_ack_resolution(resolution);
+    }
+
     /// Resolves the admission or record acknowledgement that `resolution` names.
     ///
     /// Only a registration this run of the node handed out is resolved. Receivers can keep
