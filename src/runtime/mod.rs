@@ -194,8 +194,8 @@ use crate::{
     },
     resource::ResourceStore,
     runtime_ack::{
-        AckCompletion, AckOutcome, AckParkGuard, AckProgress, AckRootTracker, AckSet,
-        AckWaitOutcome,
+        AckCompletion, AckConfirmationReading, AckOutcome, AckParkGuard, AckProgress,
+        AckRootTracker, AckSet, AckWaitOutcome,
     },
     runtime_schema::{
         CodecError, CompiledCodec, CompiledSchema, JsonDecoder, ProtobufCodecDescriptors,
@@ -766,13 +766,13 @@ use test_fixtures::{
     accepted_work_after_cpu_room, accepted_zero_charge_work_after_cpu_room,
     assert_no_runtime_events, attach_loopback_cluster, batch_value, bind_ingestor_route_for_test,
     branch_key, branch_lifecycle_snapshot, construction, continuing_held_rows, domain,
-    end_test_domain_stop, execute_filter_map_for_test, expression, ingest_metadata_for_test,
-    install_test_domain_execution, install_test_domain_revision, install_test_domain_status,
-    install_unpaced_test_domain, junction_branch_template, key_label, named, nonzero_capacity,
-    offloaded_route_program, offloaded_vm_settings, paced_domain_state, parametrized_by,
-    parametrizer_model, planned_entrypoints_for_test, processor_parametrized_by,
-    publish_state_identity, publish_test_relay_routing, quiesce_test_batch, row_value,
-    runtime_with_dns, scheduled_model, scheduled_unit_without_reads, single_unit_base,
+    end_test_domain_stop, execute_filter_map_for_test, expression, forwarded_row,
+    ingest_metadata_for_test, install_test_domain_execution, install_test_domain_revision,
+    install_test_domain_status, install_unpaced_test_domain, junction_branch_template, key_label,
+    named, nonzero_capacity, offloaded_route_program, offloaded_vm_settings, paced_domain_state,
+    parametrized_by, parametrizer_model, planned_entrypoints_for_test, processor_parametrized_by,
+    publish_state_identity, publish_test_relay_routing, quiesce_test_batch, receiving_relay,
+    row_value, runtime_with_dns, scheduled_model, scheduled_unit_without_reads, single_unit_base,
     single_unit_target, string_branch_key, tenant_parametrizer_schedule, test_domain_clock,
     test_domain_clock_authority, test_event_relays, test_execution_revision,
     test_ingestor_quiesce_control, test_inherited_key_plan, test_junction, test_key_declaration,
@@ -788,6 +788,8 @@ use test_fixtures::{
 };
 #[cfg(test)]
 pub(crate) use test_fixtures::{FilledCpuPlace, single_worker_executor};
+#[cfg(all(test, feature = "shuttle"))]
+pub(crate) use test_fixtures::{RowHolder, picked};
 pub(in crate::runtime) use vm_compile::{
     CompiledEmitterFilterMapProgram, CompiledParametrizationProgram, EmitterHeaders, KeyPartErrors,
     KeyProjectionKind, MaterializedFieldInterest, MaterializedLookupKeyMode,
