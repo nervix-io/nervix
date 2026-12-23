@@ -405,8 +405,10 @@ A rehearsal tests what can be tested without pausing a reader:
 - It follows the records an ingestor read by their acknowledgements. Records read in `MODE NO ACK`
   have none, so it follows them through the relays, buffers and emitters that hold them, and it can
   miss a batch that a graph node has already taken from its relay.
-- A copy that fails instead of being slow, such as one from a disk that refuses reads, ends its part
-  at once. The next try then fails for the same cause and reports it.
+- A copy that fails instead of being slow, such as one a node lacks the memory for, ends its part at
+  once. The next try then fails for the same cause and reports it. A node whose disk refuses a read
+  or a write [stops at once](./shutdown.md#local-database-failures), in a rehearsal as at any other
+  time, and the loss of its run is a change.
 - While a rehearsal runs, the graph nodes it asks deliver the rows they buffer early, for at most
   one deadline in each round, and each round reads the saved state again.
 - A node whose health probes keep failing and recovering changes an input each time, and each change

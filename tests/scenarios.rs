@@ -303,6 +303,7 @@ mod postgres_fixtures;
 mod postgres_rules;
 mod process_cluster;
 mod process_fatal_shutdown;
+mod process_local_database;
 mod process_node_files;
 mod processor_state_inspection;
 mod pulsar_delivery;
@@ -45624,6 +45625,7 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                 world.fault_injection.release_all_held_applications();
                 let backup_gates_released = world.fault_injection.release_all_backup_cut_pauses();
                 world.fault_injection.release_all_wasm_checkpoint_pauses();
+                world.fault_injection.release_all_iceberg_staging_removals();
                 // A step that failed while any semaphore was held full leaves no node's work parked
                 // behind its shutdown.
                 world.fault_injection.release_all_execution();

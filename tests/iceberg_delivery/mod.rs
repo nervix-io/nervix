@@ -3,10 +3,12 @@
 //! Layer: test harness.
 //! - **Owns.** The catalog gate a scenario stands in front of the shared REST catalog, the steps
 //!   that hold, refuse and pass one table's commits through it and measure the delay between a
-//!   refusal and the commit that retries it, and the observations of what the table, the staging
-//!   directory and DESCRIBE EMITTER show of a commit.
+//!   refusal and the commit that retries it, the steps that hold an emitter's removal of the
+//!   staging files of a commit its catalog applied, and the observations of what the table, the
+//!   staging directory and DESCRIBE EMITTER show of a commit.
 //! - **Depends on.** The scenario's dependency endpoints, the Iceberg table reads and DESCRIBE steps
-//!   of the shared scenario module, and the catalog gate.
+//!   of the shared scenario module, the catalog gate and the shared fault injector's staging file
+//!   removal holds.
 //! - **Must not know.** The Iceberg emitter's private state, its staged-file names beyond their
 //!   documented shape, or a catalog's internals.
 
@@ -20,6 +22,7 @@ use std::time::Duration;
 use cucumber::{gherkin::Step, given, then, when};
 use futures_util::TryStreamExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_models::EmitterName;
 use nervix_primitives::time::{Instant, timeout};
 
 use super::{
@@ -139,6 +142,49 @@ fn when_the_catalog_gate_passes_the_held_commit(world: &mut ScenarioWorld) {
 #[when("the Iceberg catalog gate passes every commit")]
 fn when_the_catalog_gate_passes_every_commit(world: &mut ScenarioWorld) {
     catalog_gate(world).pass_commits();
+}
+
+/// The emitter a step names, after its placeholders are expanded.
+fn scenario_emitter(world: &ScenarioWorld, emitter: &str) -> EmitterName {
+    EmitterName::parse(&expand_placeholders(world, emitter))
+        .assured("the scenario names a valid emitter")
+}
+
+/// Holds the first removal of the staging files of a commit its catalog applied that Iceberg
+/// emitter `emitter` makes, on the emitter's own task in whichever node opens it. The hold lasts
+/// until the host ends that commit at the hold, as a drop does, or teardown releases it.
+#[given(
+    expr = "Iceberg emitter {string} holds the removal of the staging files of its first applied \
+            commit"
+)]
+fn given_iceberg_staging_removal_hold(world: &mut ScenarioWorld, emitter: String) {
+    let emitter = scenario_emitter(world, &emitter);
+    world.fault_injection.hold_iceberg_staging_removal(emitter);
+}
+
+/// Waits, at most `bound`, until Iceberg emitter `emitter` reaches the hold the scenario armed on
+/// its removal of an applied commit's staging files. The emitter reaches it only after its catalog
+/// applied the commit.
+#[then(
+    expr = "within {string} Iceberg emitter {string} holds the removal of the staging files of a \
+            commit its catalog applied"
+)]
+async fn then_iceberg_staging_removal_is_held(
+    world: &mut ScenarioWorld,
+    bound: String,
+    emitter: String,
+) {
+    let bound = parse_duration_text(&bound).assured("the scenario declares a valid bound");
+    let emitter = scenario_emitter(world, &emitter);
+    let held = world
+        .fault_injection
+        .wait_until_iceberg_staging_removal_held(&emitter);
+    if timeout(bound, held).await.is_err() {
+        panic!(
+            "Iceberg emitter '{emitter}' did not reach the hold on the removal of an applied \
+             commit's staging files within {bound:?}"
+        );
+    }
 }
 
 /// How many Iceberg staging files the staging directory holds now. A commit stages what it

@@ -18,6 +18,7 @@
 
 use std::num::NonZeroUsize;
 
+use nervix_models::LocalDatabaseOperation;
 use nervix_primitives::collections::{DashMap, dash_map::Entry};
 
 use super::{generation::*, *};
@@ -175,13 +176,14 @@ impl HeldCopy {
 /// them until a header names them, and every write lands in the database's one journal before
 /// that header, so a header that survives a crash finds its chunks.
 pub(super) fn write_chunks(
+    failures: &StoreFailures,
     chunks: &Keyspace,
     prefix: &[u8],
     payload: &[u8],
 ) -> error_stack::Result<(), RuntimePersistenceError> {
     let mut offset = 0_u64;
     for chunk in payload.chunks(RESTORE_STATE_CHUNK_BYTES) {
-        write_chunk(chunks, prefix, offset, chunk)?;
+        write_chunk(failures, chunks, prefix, offset, chunk)?;
         offset = offset
             .checked_add(u64::try_from(chunk.len()).verified("one chunk fits u64"))
             .ok_or(RuntimePersistenceError::InvalidCheckpointChunks)?;
@@ -192,6 +194,7 @@ pub(super) fn write_chunks(
 /// Copy the chunk set `metadata` names from under the placement key `from` to under `to`, one
 /// chunk at a time, reading through `view`.
 pub(super) fn copy_chunks(
+    failures: &StoreFailures,
     view: &fjall::Snapshot,
     chunks: &Keyspace,
     from: &[u8],
@@ -203,6 +206,7 @@ pub(super) fn copy_chunks(
     for item in view.prefix(chunks, &source) {
         let (key, bytes) = item
             .into_inner()
+            .stop_on_failure(failures, LocalDatabaseOperation::Iterate)
             .change_context(RuntimePersistenceError::ReadValue)?;
         let Some(offset) = key.strip_prefix(source.as_slice()) else {
             return Err(Report::new(
@@ -213,12 +217,14 @@ pub(super) fn copy_chunks(
         copied.extend_from_slice(offset);
         chunks
             .insert(copied, bytes)
+            .stop_on_failure(failures, LocalDatabaseOperation::Write)
             .change_context(RuntimePersistenceError::WriteValue)?;
     }
     Ok(())
 }
 
 fn write_chunk(
+    failures: &StoreFailures,
     chunks: &Keyspace,
     prefix: &[u8],
     offset: u64,
@@ -228,6 +234,7 @@ fn write_chunk(
     key.extend_from_slice(&offset.to_be_bytes());
     chunks
         .insert(key, chunk)
+        .stop_on_failure(failures, LocalDatabaseOperation::Write)
         .change_context(RuntimePersistenceError::WriteValue)
 }
 
@@ -241,11 +248,7 @@ impl LatestSnapshotWriter {
         metadata: CheckpointMetadata,
     ) -> error_stack::Result<(HeldCopy, Vec<u8>), RuntimePersistenceError> {
         self.with_installation(|| {
-            let namespace = backup::active_namespace(
-                &self.db.snapshot(),
-                &self.restore_publications,
-                &placement.domain,
-            )?;
+            let namespace = self.active_namespace(&self.db.snapshot(), &placement.domain)?;
             let held = self.hold_in(namespace, placement, metadata)?;
             let prefix = held.hold.address.clone();
             Ok((held, prefix))
@@ -261,8 +264,7 @@ impl LatestSnapshotWriter {
     ) -> error_stack::Result<Option<HeldCopy>, RuntimePersistenceError> {
         self.with_installation(|| {
             let view = self.db.snapshot();
-            let namespace =
-                backup::active_namespace(&view, &self.restore_publications, &placement.domain)?;
+            let namespace = self.active_namespace(&view, &placement.domain)?;
             let selected = self.selected(&view, &namespace.key(placement)?)?;
             if selected.chunks != Some(metadata) {
                 return Ok(None);
@@ -303,9 +305,7 @@ impl LatestSnapshotWriter {
     ) -> error_stack::Result<bool, RuntimePersistenceError> {
         self.with_installation(|| {
             let view = self.db.snapshot();
-            if backup::active_namespace(&view, &self.restore_publications, &placement.domain)?
-                != copy.namespace
-            {
+            if self.active_namespace(&view, &placement.domain)? != copy.namespace {
                 return match when {
                     CopySelection::Replace => {
                         Err(Report::new(RuntimePersistenceError::StalePreparedCopies))
@@ -427,7 +427,12 @@ impl RuntimeStateStore {
             .executor
             .run_blocking(charge, move |_charge, _cancellation| {
                 let (held, prefix) = writer.hold_copy(&owned, metadata)?;
-                write_chunks(&writer.checkpoint_chunks, &prefix, &entry.payload)?;
+                write_chunks(
+                    &writer.failures,
+                    &writer.checkpoint_chunks,
+                    &prefix,
+                    &entry.payload,
+                )?;
                 Ok::<_, Report<RuntimePersistenceError>>(held)
             })
             .await
@@ -453,7 +458,12 @@ impl RuntimeStateStore {
         };
         let writer = self.latest_snapshot_writer();
         let (held, prefix) = writer.hold_copy(placement, metadata)?;
-        write_chunks(&self.checkpoint_chunks, &prefix, &entry.payload)?;
+        write_chunks(
+            &self.failures,
+            &self.checkpoint_chunks,
+            &prefix,
+            &entry.payload,
+        )?;
         Ok(held)
     }
 
@@ -470,6 +480,7 @@ impl RuntimeStateStore {
             self.checkpoint_chunks.clone(),
             &key,
             copy.metadata,
+            self.failures.clone(),
         ))
     }
 
@@ -663,12 +674,13 @@ impl CopyReceiver {
         let prefix = self.prefix.clone();
         let offset = self.written;
         let executor = self.store.executor.clone();
+        let failures = self.store.failures.clone();
         let mut chunk = executor
             .run_blocking(
                 executor.charge_nothing(MemoryClass::Bulk),
                 move |_charge, _cancellation| {
                     let _held = held;
-                    write_chunk(&chunks, &prefix, offset, &chunk).map(|()| chunk)
+                    write_chunk(&failures, &chunks, &prefix, offset, &chunk).map(|()| chunk)
                 },
             )
             .await
@@ -832,12 +844,13 @@ impl ReceivedCopy {
         match whole {
             Some(payload) => {
                 let chunks = store.checkpoint_chunks.clone();
+                let failures = store.failures.clone();
                 let written = held.clone();
                 store
                     .executor
                     .run_blocking(charge, move |_charge, _cancellation| {
                         let _written = written;
-                        write_chunks(&chunks, &prefix, &payload)
+                        write_chunks(&failures, &chunks, &prefix, &payload)
                     })
                     .await
                     .change_context(RuntimePersistenceError::StorageExecution)??;
@@ -872,6 +885,7 @@ mod tests {
                 db,
                 Executor::default(),
                 RestoreStagingMaxBytes::default_value(&()).as_u64(),
+                nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
             )
             .assured("the state store opens"),
         )
