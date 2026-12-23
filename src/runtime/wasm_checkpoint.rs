@@ -301,9 +301,9 @@ impl WasmCallbackCompletion<'_> {
 /// until the next save.
 ///
 /// The rows of the callback the save follows are on their way already. A quiesced backup's cut
-/// that closed between the two would archive those rows where they arrived beside the guest from
-/// before it emitted them, and the restored guest would emit them again. So the save takes part in
-/// the cut before the guest is asked for it, and a cut that closes meanwhile waits for the guest.
+/// taken between the two would archive those rows where they arrived beside the guest from before it
+/// emitted them, and the restored guest would emit them again. So the save registers with the cut
+/// before the guest is asked for it, and a cut waits for a guest that is saving.
 async fn save_wasm_instance(
     runtime: &Runtime,
     state: &ReplicatedWasmProcessorState,

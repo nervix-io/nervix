@@ -882,12 +882,17 @@ impl Runtime {
         let Some(store) = self.inner.state_store.as_ref() else {
             return Err(Report::new(BackupStateCaptureError::Unavailable));
         };
-        // Closing first waits for publishers registered before the cut. The forced Kafka and
+        // The fence closes once every publisher registered before it has left. The forced Kafka and
         // lifecycle snapshots therefore include all of their completed changes, and publishers
         // admitted into the next generation cannot alter what this cut reads.
-        let _cut = cut
-            .quiesced
-            .then(|| BackupCaptureFence::close(&self.backup_capture_fence(cut.domain)));
+        let _cut = if cut.quiesced {
+            let fence = self.backup_capture_fence(cut.domain);
+            let closed = BackupCaptureFence::close(&fence, cancellation)
+                .change_context(BackupStateCaptureError::Cancelled)?;
+            Some(closed)
+        } else {
+            None
+        };
         let read = self
             .read_stored_cut(store, cut)?
             .read_guests(self, store, cut, cancellation)?;

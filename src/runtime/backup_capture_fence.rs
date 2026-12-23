@@ -2,7 +2,8 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** Ordering branch-task state publications against the database view a backup opens.
-//! - **Depends on.** The shared atomic primitive boundary.
+//! - **Depends on.** The shared atomic primitive boundary, and the cancellation of the job that takes
+//!   a cut.
 //! - **Must not know.** Archive sections, domain mutation leases, or the interconnect.
 
 #![cfg_attr(
@@ -20,6 +21,7 @@
     )
 )]
 
+use nervix_execution::{Cancellation, Cancelled};
 use nervix_primitives::{
     sync::{
         Arc,
@@ -53,7 +55,7 @@ pub(super) struct BackupCaptureFence {
 }
 
 /// A publisher registers before it begins encoding or changing its branch-owned checkpoint.
-/// A cut that closes after registration waits for this guard to leave.
+/// No cut closes until this guard has left.
 pub(super) struct BackupPublication {
     fence: Arc<BackupCaptureFence>,
 }
@@ -89,20 +91,44 @@ impl BackupCaptureFence {
         }
     }
 
-    pub(super) fn close(fence: &Arc<Self>) -> BackupCut {
-        let previous = fence.state.fetch_or(CLOSED, Ordering::Release);
-        assert_eq!(previous & CLOSED, 0, "a domain already has a backup cut");
-        // Reading the final publisher's Release decrement with Acquire includes everything that
-        // publisher completed before leaving. Earlier decrements form the same RMW sequence.
-        while fence.state.load(Ordering::Acquire) & ACTIVE != 0 {
-            thread::yield_now();
-        }
-        BackupCut {
-            fence: fence.clone(),
+    /// Closes the fence in an instant in which nobody publishes, and leaves it open until then.
+    ///
+    /// A publisher may have to wait before it leaves: a guest that is saving gives its worker thread
+    /// up, and a partition's owner waits for its followers. If the cut kept other publishers out
+    /// meanwhile, they would hold the worker threads they wait on, and the one it waits for could
+    /// need one of those to go on.
+    ///
+    /// A cut whose backup has ended can hold the fence until it next looks at its cancellation. The
+    /// next cut waits for it as it does for a publisher.
+    ///
+    /// The wait ends without a cut once nobody awaits the job that takes it.
+    pub(super) fn close(
+        fence: &Arc<Self>,
+        cancellation: &Cancellation,
+    ) -> Result<BackupCut, Cancelled> {
+        loop {
+            let state = fence.state.load(Ordering::Relaxed);
+            if state & (CLOSED | ACTIVE) != 0 {
+                cancellation.check()?;
+                thread::yield_now();
+                continue;
+            }
+            // The acquire reads the final publisher's release decrement, and so everything that
+            // publisher completed before leaving. Earlier decrements form the same RMW sequence.
+            // The release is what a publisher of the next generation acquires.
+            if fence
+                .state
+                .compare_exchange_weak(state, state | CLOSED, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Ok(BackupCut {
+                    fence: fence.clone(),
+                });
+            }
         }
     }
 
-    /// The publications a cut that closed now would wait for.
+    /// The publications a cut would wait for now.
     #[cfg(test)]
     pub(super) fn publications(&self) -> u64 {
         self.state.load(Ordering::Acquire) & ACTIVE
@@ -125,6 +151,51 @@ impl Drop for BackupCut {
     }
 }
 
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests {
+    use meticulous::ResultExt as _;
+    use nervix_execution::{Cancelled, ExecutionConfig, Executor, MemoryClass};
+    use nervix_primitives::sync::{Arc, oneshot};
+
+    use super::BackupCaptureFence;
+
+    /// A backup can end while its cut still waits for a publisher. The wait ends with it, and the
+    /// fence stays open for whoever publishes next.
+    #[nervix_primitives::test]
+    async fn a_cut_nobody_awaits_any_more_ends_its_wait() {
+        let executor = Executor::new(ExecutionConfig::default()).assured("the limits are valid");
+        let fence = Arc::new(BackupCaptureFence::default());
+        let publication = BackupCaptureFence::publication(&fence);
+        let (began, begun) = oneshot::channel();
+        let (ended, end) = oneshot::channel();
+        let cut = executor.run_blocking(executor.charge_nothing(MemoryClass::Bulk), {
+            let fence = fence.clone();
+            move |_charge, cancellation| {
+                began
+                    .send(())
+                    .assured("the test waits for the cut to begin");
+                ended
+                    .send(BackupCaptureFence::close(&fence, cancellation).map(drop))
+                    .assured("the test waits for the cut to end");
+            }
+        });
+        nervix_primitives::select! {
+            biased;
+            _ = cut => panic!("a cut waits for the publisher that registered before it"),
+            begun = begun => begun.assured("the cut begins"),
+        }
+
+        assert_eq!(end.await.assured("the cut's job ends"), Err(Cancelled));
+        drop(BackupCaptureFence::publication(&fence));
+        assert_eq!(fence.publications(), 1);
+        drop(publication);
+    }
+}
+
 #[cfg(all(test, feature = "shuttle"))]
 #[cfg_attr(
     nervix_lint,
@@ -132,6 +203,7 @@ impl Drop for BackupCut {
 )]
 mod shuttle_tests {
     use meticulous::ResultExt as _;
+    use nervix_execution::Cancellation;
     use nervix_model_harness::shuttle::check_spinning_interleavings;
     use nervix_primitives::{
         sync::{
@@ -155,7 +227,8 @@ mod shuttle_tests {
                 saved.store(1, Ordering::Relaxed);
             }
         });
-        let cut = BackupCaptureFence::close(&fence);
+        let cut = BackupCaptureFence::close(&fence, &Cancellation::cooperative())
+            .assured("a cooperative cut is never cancelled");
         if started.load(Ordering::Relaxed) != 0 {
             assert_eq!(
                 saved.load(Ordering::Relaxed),
@@ -173,6 +246,72 @@ mod shuttle_tests {
     fn shuttle_backup_cut_includes_pre_cut_branch_publication() {
         check_spinning_interleavings(publication_and_cut);
     }
+
+    /// The first publisher leaves only once the second one has published, as a guest that gave up
+    /// its worker thread in the middle of a save goes on only once a thread is free again.
+    fn publications_that_depend_on_each_other_and_cut() {
+        let fence = Arc::new(BackupCaptureFence::default());
+        let published = Arc::new(AtomicUsize::new(0));
+        let first = BackupCaptureFence::publication(&fence);
+        let second = thread::spawn({
+            let (fence, published) = (fence.clone(), published.clone());
+            move || {
+                let _publication = BackupCaptureFence::publication(&fence);
+                published.store(1, Ordering::Release);
+            }
+        });
+        let cut = thread::spawn({
+            let fence = fence.clone();
+            move || {
+                drop(
+                    BackupCaptureFence::close(&fence, &Cancellation::cooperative())
+                        .assured("a cooperative cut is never cancelled"),
+                );
+            }
+        });
+        while published.load(Ordering::Acquire) == 0 {
+            thread::yield_now();
+        }
+        drop(first);
+        second.join().assured("the second publisher completes");
+        cut.join().assured("the cut completes after both");
+    }
+
+    /// A cut that waits for one publisher keeps no other one out, whichever of them came first.
+    #[test]
+    fn shuttle_a_cut_that_waits_for_a_publication_holds_up_no_other_one() {
+        check_spinning_interleavings(publications_that_depend_on_each_other_and_cut);
+    }
+
+    /// Two cuts of one domain, as when a backup is taken again while the job of the last one has
+    /// not seen yet that nobody awaits it.
+    fn cuts_that_overlap() {
+        let fence = Arc::new(BackupCaptureFence::default());
+        let reading = Arc::new(AtomicUsize::new(0));
+        let cut = |fence: Arc<BackupCaptureFence>, reading: Arc<AtomicUsize>| {
+            let cut = BackupCaptureFence::close(&fence, &Cancellation::cooperative())
+                .assured("a cooperative cut is never cancelled");
+            assert_eq!(
+                reading.fetch_add(1, Ordering::Relaxed),
+                0,
+                "two cuts read the domain at the same time"
+            );
+            thread::yield_now();
+            reading.fetch_sub(1, Ordering::Relaxed);
+            drop(cut);
+        };
+        let earlier = thread::spawn({
+            let (fence, reading) = (fence.clone(), reading.clone());
+            move || cut(fence, reading)
+        });
+        cut(fence, reading);
+        earlier.join().assured("the earlier cut completes");
+    }
+
+    #[test]
+    fn shuttle_a_cut_waits_for_the_one_before_it() {
+        check_spinning_interleavings(cuts_that_overlap);
+    }
 }
 
 #[cfg(all(test, feature = "loom"))]
@@ -182,6 +321,7 @@ mod shuttle_tests {
 )]
 mod loom_models {
     use meticulous::ResultExt as _;
+    use nervix_execution::Cancellation;
     use nervix_model_harness::{
         InvariantId,
         loom::{explore, spawn},
@@ -209,7 +349,8 @@ mod loom_models {
                     drop(publication);
                 }
             });
-            let cut = BackupCaptureFence::close(&fence);
+            let cut = BackupCaptureFence::close(&fence, &Cancellation::cooperative())
+                .assured("a cooperative cut is never cancelled");
             assert_eq!(
                 payload.load(Ordering::Relaxed),
                 7,
@@ -243,7 +384,8 @@ mod loom_models {
                 }
             });
             marker.store(1, Ordering::Relaxed);
-            let cut = BackupCaptureFence::close(&fence);
+            let cut = BackupCaptureFence::close(&fence, &Cancellation::cooperative())
+                .assured("a cooperative cut is never cancelled");
             drop(cut);
             publisher
                 .join()

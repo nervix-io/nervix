@@ -178,8 +178,8 @@ async fn a_cut_takes_each_guests_newest_save_from_memory_or_the_store() {
 }
 
 /// The rows of a callback are on their way before its guest saves what the callback changed. A
-/// quiesced cut that closes in between waits for the guest and archives its new save: beside the
-/// rows, the save from before the callback would have the restored guest emit them again.
+/// quiesced cut taken in between waits for the guest and archives its new save: beside the rows, the
+/// save from before the callback would have the restored guest emit them again.
 #[nervix_primitives::test]
 async fn a_quiesced_cut_waits_for_a_guest_that_is_saving() {
     let dir = tempfile::tempdir().assured("state directory opens");
@@ -231,7 +231,7 @@ async fn a_quiesced_cut_waits_for_a_guest_that_is_saving() {
     assert_eq!(
         runtime.backup_capture_fence(&domain).publications(),
         1,
-        "a cut that closes now waits for the guest"
+        "a cut waits for the guest now"
     );
 
     let closing = nervix_primitives::task::spawn({

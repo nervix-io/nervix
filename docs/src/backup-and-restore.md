@@ -101,7 +101,10 @@ runs the domain's work is not reported live, so an archive never lacks a placeme
 `WITHOUT PAUSE` capture holds no lease, so failover or a relocation can move a placement while it
 runs. Nothing it read by then counts, and it captures the domain where its placements are now. A
 domain that goes on changing until the 60 seconds end fails the backup, which names the last change;
-send it again once the domain stops changing, or without `WITHOUT PAUSE`. After a refusal over a
+send it again once the domain stops changing, or without `WITHOUT PAUSE`. It does not notice a
+branch on its way to another node because a parametrizer's [partition count
+changes](./partitioned-branches.md#repartitioning), and the archive can lack that branch: back up
+once `DESCRIBE PARAMETRIZER` reports no previous partitions. After a refusal over a
 node, send the backup again once the node is back, or once failover has moved its
 placements; with replicas, failover promotes one as soon as the failed cut has released its lease.
 

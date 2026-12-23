@@ -267,6 +267,8 @@ checks = [
   "cluster::run_probes::shuttle_tests::shuttle_a_first_answer_racing_a_retained_wait_is_never_missed",
   "cluster::run_probes::shuttle_tests::shuttle_a_first_failure_racing_an_unreachable_wait_is_never_missed",
   "cluster::subscription_interest_shuttle_tests::shuttle_a_withdrawal_racing_a_relay_owners_wait_is_never_missed",
+  "runtime::backup_capture_fence::shuttle_tests::shuttle_a_cut_that_waits_for_a_publication_holds_up_no_other_one",
+  "runtime::backup_capture_fence::shuttle_tests::shuttle_a_cut_waits_for_the_one_before_it",
   "runtime::backup_capture_fence::shuttle_tests::shuttle_backup_cut_includes_pre_cut_branch_publication",
   "runtime::backup_state::branch_state_shuttle_tests::shuttle_a_forced_deduplicator_publication_holds_every_key_acknowledged_before_the_cut",
   "runtime::backup_state::branch_state_shuttle_tests::shuttle_a_forced_window_publication_holds_every_row_confirmed_before_the_cut",
