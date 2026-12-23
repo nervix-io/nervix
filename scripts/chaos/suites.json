@@ -287,8 +287,22 @@
           "run": ["paused-endpoint", "--nodes", "3"]
         },
         {
-          "id": "crowded-relays",
+          "id": "stopped-requests-1",
+          "shard": 18,
+          "budget_minutes": 12,
+          "note": "domain STOPs while the node has acknowledged HTTP requests in hand",
+          "run": ["stopped-requests", "--nodes", "1"]
+        },
+        {
+          "id": "stopped-requests-3",
           "shard": 10,
+          "budget_minutes": 12,
+          "note": "domain STOPs while every node has an acknowledged HTTP request in hand",
+          "run": ["stopped-requests", "--nodes", "3"]
+        },
+        {
+          "id": "crowded-relays",
+          "shard": 15,
           "budget_minutes": 12,
           "note": "the chaos reproduction of Branch Ownership 15",
           "run": ["crowded-relays"]

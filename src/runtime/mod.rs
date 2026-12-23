@@ -747,7 +747,7 @@ use test_fixtures::{
     accepted_work_after_cpu_room, accepted_zero_charge_work_after_cpu_room,
     assert_no_runtime_events, attach_loopback_cluster, batch_value, bind_ingestor_route_for_test,
     branch_key, branch_lifecycle_snapshot, construction, continuing_held_rows, domain,
-    execute_filter_map_for_test, expression, ingest_metadata_for_test,
+    end_test_domain_stop, execute_filter_map_for_test, expression, ingest_metadata_for_test,
     install_test_domain_execution, install_test_domain_revision, install_unpaced_test_domain,
     junction_branch_template, key_label, named, nonzero_capacity, offloaded_route_program,
     offloaded_vm_settings, paced_domain_state, parametrized_by, parametrizer_model,

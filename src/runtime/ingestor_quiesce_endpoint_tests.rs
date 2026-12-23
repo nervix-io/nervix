@@ -8,13 +8,14 @@
 use meticulous::OptionExt as _;
 use nervix_connector::IngestMetadataRow;
 use nervix_models::{EndpointPauseResponse, IngestQuiesceMode, Timestamp};
+use nervix_primitives::sync::Arc;
 
 use super::{
     BufferedIngestMetadata, BufferedIngestPayload, EndpointPauseIntake, IngestorQuiesceCause,
     IngestorQuiesceIntake,
 };
 use crate::runtime::{
-    Runtime,
+    NodeQuiesceCounters, Runtime,
     endpoint_acknowledgement::EndpointAdmissionRefusal,
     test_fixtures::{domain, named, test_ingestor_quiesce_control},
 };
@@ -97,15 +98,79 @@ fn a_replacement_can_still_hold_replies_under_the_pauses_original_policy() {
         &nervix_connector::NoIngestHeaders,
         &nervix_connector::NoIngestMetadata(4),
     );
-    let EndpointPauseIntake::Waiting(wait) =
-        control.pause_endpoint(b"held", metadata, Timestamp::from_unix_nanos(1), None)
-    else {
+    let work = Arc::new(NodeQuiesceCounters::default());
+    let EndpointPauseIntake::Waiting(wait) = control.pause_endpoint(
+        &work,
+        b"held",
+        metadata,
+        Timestamp::from_unix_nanos(1),
+        None,
+    ) else {
         panic!("the pause still holds the response");
     };
     control.release(IngestorQuiesceCause::EntityHold);
     assert!(control.has_endpoint_pause_replies(), "replay is pending");
     drop(wait);
     assert!(!control.has_endpoint_pause_replies());
+}
+
+/// A request let in live counts among its ingestor's work until its holder lets it go, whatever
+/// engages meanwhile. One the quiesce keeps or refuses is no work in motion: it never touches the
+/// count, so it wakes no drain that observes it.
+#[test]
+fn only_a_request_let_in_live_counts_among_its_ingestors_work() {
+    let runtime = Runtime::default();
+    let control = test_ingestor_quiesce_control(
+        &runtime,
+        &domain("default"),
+        &named("paused_ingestor"),
+        IngestQuiesceMode::EndpointBuffer {
+            max_size: "5B".to_string(),
+            response: EndpointPauseResponse::Immediate,
+        },
+    );
+    let work = Arc::new(NodeQuiesceCounters::default());
+    let request = |body: &[u8]| {
+        control.pause_endpoint(
+            &work,
+            body,
+            IngestMetadataRow::headers(
+                &nervix_connector::NoIngestHeaders,
+                &nervix_connector::NoIngestMetadata(4),
+            ),
+            Timestamp::from_unix_nanos(1),
+            None,
+        )
+    };
+
+    let EndpointPauseIntake::Live(admitted) = request(b"live") else {
+        panic!("an open quiesce lets a request in");
+    };
+    assert_eq!(work.admitted_work(), 1, "the request is in hand");
+    control.engage(IngestorQuiesceCause::EntityHold);
+    assert_eq!(
+        work.admitted_work(),
+        1,
+        "a hold that follows the request finds it still in hand"
+    );
+    drop(admitted);
+    assert_eq!(work.admitted_work(), 0, "the request left the ingestor");
+
+    let drain = work.admitted_count().observe();
+    let mut woken = std::pin::pin!(drain.signal().notified());
+    assert!(matches!(request(b"kept"), EndpointPauseIntake::Buffered));
+    assert!(matches!(
+        request(b"full"),
+        EndpointPauseIntake::Refused {
+            cause: EndpointAdmissionRefusal::PauseBufferFull,
+            ..
+        }
+    ));
+    assert_eq!(work.admitted_work(), 0, "neither request moves work");
+    assert!(
+        !woken.as_mut().enable(),
+        "a request the quiesce keeps out woke the drain that waits for the ones let in"
+    );
 }
 
 /// A request that reaches an ingestor through the stand-in of a copy that stopped inside the
