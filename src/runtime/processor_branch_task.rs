@@ -451,8 +451,10 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
     }
 }
 
+mod branch_question;
 mod lifecycle_offers;
 mod node_runtime;
+use branch_question::BatchBranch;
 pub(super) use node_runtime::run_processor_node_runtime;
 
 /// An event the unit took that waits for what came before it.
@@ -582,6 +584,8 @@ pub(super) struct ProcessorNodeDispatchContext<'a> {
     /// The unit's publication of whether the key its held rows were admitted under ended, which
     /// every branch the unit builds for a key's first batch follows, as its restored branches do.
     pub(super) held_rows: &'a watch::Receiver<HeldRowOrdering>,
+    /// The domain's shutdown, which is what tells the unit to stop.
+    pub(super) stop: &'a watch::Receiver<bool>,
 }
 
 impl ProcessorNodeDispatchContext<'_> {
@@ -698,54 +702,6 @@ pub(super) async fn dispatch_processor_node_input(
     }
 }
 
-/// The lifetime of its key's branch that `batch` belongs to, or nothing once the partition has
-/// removed that branch.
-///
-/// The batch is counted in its branch on this node, so the count names the lifetime and says
-/// whether it lasts. The table is read for a batch no branch counts.
-async fn incarnation_of_input(
-    runtime_handle: &Runtime,
-    domain: &DomainName,
-    parametrizer: &ParametrizerName,
-    key: &BranchKey,
-    batch: &RelayRecordBatch,
-) -> Option<u64> {
-    if let Some(hold) = batch.acks.work() {
-        let branch = hold.branch();
-        return (!branch.is_removed()).then(|| branch.incarnation());
-    }
-    loop {
-        nervix_primitives::task::consume_budget().await;
-        if let Ok(Some(incarnation)) =
-            runtime_handle.followed_branch_incarnation(domain, parametrizer, key)
-        {
-            return Some(incarnation);
-        }
-        match runtime_handle
-            .refresh_branch_partition_view(domain, parametrizer, key)
-            .await
-        {
-            Ok(()) => {
-                if let Ok(decision) =
-                    runtime_handle.followed_branch_incarnation(domain, parametrizer, key)
-                {
-                    return decision;
-                }
-            }
-            Err(error) => runtime_handle.events().report_error(format!(
-                "processor branch table refresh in domain '{}' will retry: {error:#}",
-                domain.as_str(),
-            )),
-        }
-        nervix_primitives::declare_timer!(
-            retry,
-            "Retry the branch table refresh after an owner or transport failure",
-            setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(runtime_handle.branch_follow_retry_interval())
-        )
-        .await;
-    }
-}
-
 /// Deliver one batch to its key's branch, which runs here, for a unit that ends. Returns the batch
 /// when the branch no longer runs.
 ///
@@ -798,28 +754,36 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
     let Some(accepted_at) = context.accept(&key, &batch) else {
         return DispatchedInput::Done;
     };
-    let owned_incarnation = if let (Some(parametrizer), Some(branch_key)) =
-        (template.parametrizer.as_ref(), key.as_ref())
-    {
-        let Some(incarnation) =
-            incarnation_of_input(runtime_handle, domain, parametrizer, branch_key, &batch).await
-        else {
-            // The branch was removed while its input was in flight. The old lifetime cannot
-            // consume it.
-            runtime_handle.handle_internal_processor_error_for_acks(
-                domain,
-                template.owner.node.kind,
-                &template.owner.node.identifier,
-                batch.acks.iter(),
-                &Report::new(ProcessorBranchTaskError::OwnerDecision {
-                    branch: BranchScope::from(&key),
-                }),
-            );
-            return DispatchedInput::Done;
-        };
-        Some(incarnation)
-    } else {
-        None
+    let owned_incarnation = match (template.parametrizer.as_ref(), key.as_ref()) {
+        (Some(parametrizer), Some(branch_key)) => {
+            match context.learn_branch(parametrizer, branch_key, &batch).await {
+                BatchBranch::Held(incarnation) => Some(incarnation),
+                BatchBranch::Ended(error) => {
+                    runtime_handle.handle_internal_processor_error_for_acks(
+                        domain,
+                        template.owner.node.kind,
+                        &template.owner.node.identifier,
+                        batch.acks.iter(),
+                        &error,
+                    );
+                    return DispatchedInput::Done;
+                }
+                BatchBranch::UnnamedAtStop(error) => {
+                    tracing::debug!(
+                        domain = domain.as_str(),
+                        processor = template.owner.node.identifier.as_str(),
+                        branch = %BranchScope::from(&key),
+                        error = %format_args!("{error:#}"),
+                        "a stopping processor unit refused a batch of a branch it does not know"
+                    );
+                    for ack in batch.acks.iter() {
+                        ack.no_ack("the processor unit stopped before it knew the batch's branch");
+                    }
+                    return DispatchedInput::Done;
+                }
+            }
+        }
+        _ => None,
     };
     if let Some(incarnation) = owned_incarnation
         && instances

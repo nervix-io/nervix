@@ -461,12 +461,12 @@ fn shuttle_a_pause_decides_on_what_a_composed_unit_of_an_acknowledging_entity_re
 
 /// A unit that keeps its positions in its domain, composed through the production path, delivers
 /// and acknowledges two records while the node that keeps running it binds its offsets to one
-/// replica after another.
+/// replica after another. The unit acknowledges a record right before it commits its position, so
+/// each rebind waits for an acknowledgement and can overtake the commit behind it.
 ///
 /// A rebind that keeps the unit running refuses none of its commits, so no record is rejected, which
 /// would have the transport deliver it again, each is delivered exactly once, and the domain ends
-/// with the position after the last one. A refused commit ends the execution where the host reports
-/// it, because Shuttle does not model the runtime's event channel.
+/// with the position after the last one.
 fn rebinds_meet_a_composed_unit_that_keeps_its_positions_in_its_domain() {
     shuttle::future::block_on(async move {
         let mut node = ComposingNode::resolving().await;
@@ -502,9 +502,13 @@ fn rebinds_meet_a_composed_unit_that_keeps_its_positions_in_its_domain() {
         }
         let rebinding = nervix_primitives::task::spawn({
             let offsets = offsets.clone();
+            let observations = observations.clone();
             async move {
-                for replica in ["node-3", "node-2"] {
-                    nervix_primitives::task::yield_now().await;
+                for (acknowledged, replica) in [(1, "node-3"), (2, "node-2")] {
+                    while observations.lock().acknowledged.len() < acknowledged {
+                        nervix_primitives::task::consume_budget().await;
+                        nervix_primitives::task::yield_now().await;
+                    }
                     let bound = offsets.bind(LOCAL_NODE, replica);
                     assert!(bound.is_some(), "the node keeps originating the offsets");
                 }

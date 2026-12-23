@@ -1,0 +1,132 @@
+//! What a processor unit learns about the branch of a batch before it takes the batch in.
+//!
+//! Layer: data plane.
+//!
+//! - **Owns.** Which lifetime a batch belongs to: the one that counts it, or, for a batch no branch
+//!   counts, the unit's question to the parametrizer partition's owner, asked again until it is
+//!   answered, and how the unit's stop ends that question.
+//! - **Depends on.** The batch's count, the partition's owner, this node's table of the partition
+//!   and the domain's shutdown.
+//! - **Must not know.** Branch task lifecycles, processor state, the answers of acknowledgements,
+//!   Plexus text or placement computation.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
+)]
+
+use super::*;
+use crate::runtime::{
+    parametrizer_partition::BranchOwnershipError, relay_interaction::wait_for_shutdown,
+};
+
+/// What a unit learned about the branch of a batch.
+pub(super) enum BatchBranch {
+    /// The branch exists, in this lifetime, draining or not.
+    Held(u64),
+    /// The partition removed the branch while the batch was in flight. The ended lifetime cannot
+    /// take the batch.
+    Ended(Report<ProcessorBranchTaskError>),
+    /// The unit is stopping, and this node's table of the partition does not name the branch.
+    UnnamedAtStop(Report<BranchOwnershipError>),
+}
+
+impl BatchBranch {
+    /// What the partition's decision about `key` says: the lifetime it holds, or none.
+    fn decided(key: &BranchKey, incarnation: Option<u64>) -> Self {
+        match incarnation {
+            Some(incarnation) => Self::Held(incarnation),
+            None => Self::Ended(Report::new(ProcessorBranchTaskError::OwnerDecision {
+                branch: BranchScope::from(key),
+            })),
+        }
+    }
+}
+
+impl ProcessorNodeDispatchContext<'_> {
+    /// Learns which lifetime of `key`'s branch `batch` belongs to.
+    ///
+    /// The batch is counted in its branch on this node, so the count names the lifetime and says
+    /// whether it lasts. The table is read for a batch that no branch counts.
+    ///
+    /// While the unit runs it asks until it knows, however long the owner is away. A teardown
+    /// removes the domain's plan before it stops the domain's units, and without the plan no owner
+    /// can be asked, so a stopping unit waits for no answer: this node's own table decides, which
+    /// the node keeps until its units have ended.
+    pub(super) async fn learn_branch(
+        &self,
+        parametrizer: &ParametrizerName,
+        key: &BranchKey,
+        batch: &RelayRecordBatch,
+    ) -> BatchBranch {
+        if let Some(hold) = batch.acks.work() {
+            let branch = hold.branch();
+            return BatchBranch::decided(key, (!branch.is_removed()).then(|| branch.incarnation()));
+        }
+        nervix_primitives::select! {
+            biased;
+            incarnation = self.follow_owner(parametrizer, key) => {
+                BatchBranch::decided(key, incarnation)
+            },
+            () = self.stopping() => {
+                match self.runtime_handle.named_branch_incarnation(
+                    self.domain,
+                    parametrizer,
+                    key,
+                ) {
+                    Ok(incarnation) => BatchBranch::Held(incarnation),
+                    Err(error) => BatchBranch::UnnamedAtStop(error),
+                }
+            }
+        }
+    }
+
+    /// Waits until the unit is told to stop.
+    async fn stopping(&self) {
+        let mut stop = self.stop.clone();
+        wait_for_shutdown(&mut stop).await;
+    }
+
+    /// The lifetime of `key`'s branch in the current owner's table, read from that owner when this
+    /// node's copy does not name the branch, or nothing when the owner does not hold it either.
+    async fn follow_owner(&self, parametrizer: &ParametrizerName, key: &BranchKey) -> Option<u64> {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if let Ok(Some(incarnation)) =
+                self.runtime_handle
+                    .followed_branch_incarnation(self.domain, parametrizer, key)
+            {
+                return Some(incarnation);
+            }
+            match self
+                .runtime_handle
+                .refresh_branch_partition_view(self.domain, parametrizer, key)
+                .await
+            {
+                Ok(()) => {
+                    if let Ok(decision) = self.runtime_handle.followed_branch_incarnation(
+                        self.domain,
+                        parametrizer,
+                        key,
+                    ) {
+                        return decision;
+                    }
+                }
+                // A stopping unit does not ask again.
+                Err(_) if *self.stop.borrow() => {}
+                Err(error) => self.runtime_handle.events().report_error(format!(
+                    "processor branch table refresh in domain '{}' will retry: {error:#}",
+                    self.domain.as_str(),
+                )),
+            }
+            nervix_primitives::declare_timer!(
+                retry,
+                "Retry the branch table refresh after an owner or transport failure",
+                setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(
+                    self.runtime_handle.branch_follow_retry_interval()
+                )
+            )
+            .await;
+        }
+    }
+}

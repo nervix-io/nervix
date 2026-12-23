@@ -24,6 +24,8 @@ mod install;
 mod installed;
 mod lifecycle_offers;
 mod maintenance;
+#[cfg(test)]
+mod named_branch_tests;
 mod publication;
 mod requests;
 #[cfg(test)]
@@ -1381,6 +1383,8 @@ pub(super) enum BranchOwnershipError {
     Refused(RemoteOperationFailure),
     #[error("the partition owner returned an unexpected answer")]
     UnexpectedAnswer,
+    #[error("this node's table of the partition does not name the branch")]
+    Unnamed,
 }
 
 fn partition_key(subject: &BranchPartitionSubject) -> DomainNodeUnitRef {
@@ -1629,7 +1633,33 @@ impl Runtime {
         key: &BranchKey,
     ) -> error_stack::Result<Option<BranchHold>, BranchOwnershipError> {
         let subject = self.branch_partition_subject(domain, parametrizer, key)?;
-        let view = self.view_of_partition(&subject)?;
+        self.count_input_in_partition(&subject, key)
+    }
+
+    /// Count input for `key`'s living branch, as [`Self::count_entrypoint_input`] does, by this
+    /// node's own table alone: for a route that is ending and waits for no owner any more.
+    ///
+    /// A key whose branch drains or was removed needs a new branch, which only the owner can place.
+    pub(super) fn count_input_of_ending_route(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        key: &BranchKey,
+    ) -> error_stack::Result<BranchHold, BranchOwnershipError> {
+        let subject = self.named_partition_subject(domain, parametrizer, key)?;
+        match self.count_input_in_partition(&subject, key)? {
+            Some(hold) => Ok(hold),
+            None => Err(Report::new(BranchOwnershipError::Unnamed)),
+        }
+    }
+
+    /// Count input for the branch of `key` that lives in the partition `subject`, if one does.
+    fn count_input_in_partition(
+        &self,
+        subject: &BranchPartitionSubject,
+        key: &BranchKey,
+    ) -> error_stack::Result<Option<BranchHold>, BranchOwnershipError> {
+        let view = self.view_of_partition(subject)?;
         let Some(branch) = view.living(key) else {
             return Ok(None);
         };
@@ -1639,10 +1669,10 @@ impl Runtime {
         // The partition ended the branch after this view was loaded. The view with that decision can
         // name the key's next branch already, and a key with a living branch needs no place from the
         // owner.
-        self.branch_partition_service(&subject)?
+        self.branch_partition_service(subject)?
             .view_updates
             .wait_out();
-        let view = self.view_of_partition(&subject)?;
+        let view = self.view_of_partition(subject)?;
         let Some(branch) = view.living(key) else {
             return Ok(None);
         };
@@ -1707,6 +1737,52 @@ impl Runtime {
         };
         let view = self.view_of_partition(&subject)?;
         Ok(view.entry(key).map(|entry| entry.incarnation))
+    }
+
+    /// The lifetime of `key`'s branch as this node's own table names it, draining or not, for a
+    /// unit that is ending and waits for no owner any more. A draining branch still delivers what
+    /// it has in motion, so the unit takes what reaches it of that branch.
+    pub(super) fn named_branch_incarnation(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        key: &BranchKey,
+    ) -> error_stack::Result<u64, BranchOwnershipError> {
+        let subject = self.named_partition_subject(domain, parametrizer, key)?;
+        let view = self.view_of_partition(&subject)?;
+        match view.entry(key) {
+            Some(entry) => Ok(entry.incarnation),
+            None => Err(Report::new(BranchOwnershipError::Unnamed)),
+        }
+    }
+
+    /// The partition that holds `key`, for a task that is ending and for a part of a branch as it is
+    /// built.
+    ///
+    /// A teardown removes the domain's plan, which tells what partition holds a key, before it ends
+    /// the domain's tasks, and an activation installs the plan only after it started the units, which
+    /// restore their branches meanwhile. The partitions are installed before those tasks begin and
+    /// until they have ended, so without the plan the layout they were installed with tells it.
+    fn named_partition_subject(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        key: &BranchKey,
+    ) -> error_stack::Result<BranchPartitionSubject, BranchOwnershipError> {
+        self.branch_partition_subject(domain, parametrizer, key)
+            .or_else(|_| self.installed_partition_subject(domain, parametrizer, key))
+    }
+
+    /// Whether this node can still ask an owner about `key`'s branch. Only the domain's plan tells
+    /// whom to ask, and a teardown removes it before it ends the domain's tasks.
+    pub(super) fn can_ask_partition_owner(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        key: &BranchKey,
+    ) -> bool {
+        self.branch_partition_subject(domain, parametrizer, key)
+            .is_ok()
     }
 
     /// The views in which this node can have counted a branch before its key came to `service`'s
@@ -1797,29 +1873,11 @@ impl Runtime {
         key: &BranchKey,
         incarnation: u64,
     ) -> Option<BranchWork> {
-        let service = match self.branch_partition_subject(domain, parametrizer, key) {
-            Ok(subject) => self.branch_partition_service(&subject).ok()?,
-            // A domain that starts installs its schedule last, after its units began to restore
-            // their branches.
-            Err(_) => self.partition_ahead_of_the_schedule(domain, parametrizer, key)?,
-        };
+        let subject = self
+            .named_partition_subject(domain, parametrizer, key)
+            .ok()?;
+        let service = self.branch_partition_service(&subject).ok()?;
         Some(service.work_of_part(key, incarnation, &self.former_views(&service)))
-    }
-
-    /// The partition that decides about `key` in a domain whose schedule is not installed yet. The
-    /// domain's partitions are, and each says how its parametrizer divides the keys.
-    fn partition_ahead_of_the_schedule(
-        &self,
-        domain: &DomainName,
-        parametrizer: &ParametrizerName,
-        key: &BranchKey,
-    ) -> Option<Arc<ParametrizerPartitionService>> {
-        let installed = self.inner.parametrizer_partitions.all();
-        let partition = |unit| installed.get(&unit_key(domain, parametrizer, unit));
-        // A parametrizer that divides its keys has a first partition, and any other has the one unit.
-        let any = partition(Unit::SINGLE).or_else(|| partition(Unit::partition(0)))?;
-        let deciding = any.partitioning.unit_of(&Some(key.clone())).ok()?;
-        partition(deciding).cloned()
     }
 
     /// The count of the branch that rows received from another node belong to: `key`'s branch of
@@ -1903,6 +1961,22 @@ impl Runtime {
         parametrizer: &ParametrizerName,
         unit: Unit,
     ) -> error_stack::Result<StdArc<BranchTableView>, BranchOwnershipError> {
+        let service = self.installed_partition_service(domain, parametrizer, unit)?;
+        let view = service.view.load_full();
+        if view.owner.as_ref() != Some(&service.scheduled_owner) {
+            return Err(Report::new(BranchOwnershipError::Unavailable));
+        }
+        Ok(view)
+    }
+
+    /// The service this node installed for one unit of `parametrizer`, whether or not the domain's
+    /// plan is still on the node.
+    fn installed_partition_service(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+    ) -> error_stack::Result<Arc<ParametrizerPartitionService>, BranchOwnershipError> {
         let Some(service) =
             self.inner
                 .parametrizer_partitions
@@ -1910,11 +1984,30 @@ impl Runtime {
         else {
             return Err(Report::new(BranchOwnershipError::Unavailable));
         };
-        let view = service.view.load_full();
-        if view.owner.as_ref() != Some(&service.scheduled_owner) {
-            return Err(Report::new(BranchOwnershipError::Unavailable));
-        }
-        Ok(view)
+        Ok(service)
+    }
+
+    /// The partition that holds `key` by the layout this node's installed partitions divide keys
+    /// by.
+    fn installed_partition_subject(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        key: &BranchKey,
+    ) -> error_stack::Result<BranchPartitionSubject, BranchOwnershipError> {
+        // Every partition of an installed epoch has its service here, whichever node owns it, so
+        // the only partition or the first of several is always one of them.
+        let installed = match self.installed_partition_service(domain, parametrizer, Unit::SINGLE) {
+            Ok(service) => service,
+            Err(_) => self.installed_partition_service(domain, parametrizer, Unit::partition(0))?,
+        };
+        let unit = installed
+            .partitioning
+            .unit_of(&Some(key.clone()))
+            .change_context(BranchOwnershipError::WrongPartition)?;
+        let mut subject = installed.subject.clone();
+        subject.unit = unit;
+        Ok(subject)
     }
 
     /// The schedule's exact owner and partition epoch for a computed branch key. Entry points
@@ -2201,38 +2294,6 @@ impl Runtime {
             return Err(Report::new(BranchOwnershipError::Unavailable));
         }
         Ok(incarnation)
-    }
-
-    pub(super) async fn withdraw_entrypoint_branch(
-        &self,
-        domain: &DomainName,
-        parametrizer: &ParametrizerName,
-        key: &BranchKey,
-        request: u64,
-    ) -> error_stack::Result<(), BranchOwnershipError> {
-        let subject = self.branch_partition_subject(domain, parametrizer, key)?;
-        let source = self
-            .inner
-            .remote_dispatcher
-            .load_full()
-            .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))?
-            .local_node_id()
-            .clone();
-        let answer = self
-            .send_branch_ownership_request(
-                &subject,
-                BranchOwnershipRequest::Withdraw {
-                    subject: subject.clone(),
-                    source,
-                    request,
-                },
-            )
-            .await?;
-        if matches!(answer, BranchOwnershipAnswer::Withdrawn) {
-            Ok(())
-        } else {
-            Err(Report::new(BranchOwnershipError::UnexpectedAnswer))
-        }
     }
 
     pub(super) async fn report_branch_activity(

@@ -20,6 +20,13 @@ use crate::{
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
 
+#[path = "route_teardown_tests.rs"]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod route_teardown;
+
 #[nervix_primitives::test]
 async fn a_grouped_new_branch_waits_with_one_record_and_one_acknowledgement() {
     let tracker = Arc::new(AckRootTracker::default());
@@ -637,7 +644,7 @@ async fn ownership_handoff_flushes_the_route_before_freezing_its_state() {
     let force_flush = runtime.force_flush_participant(&domain, counters.clone());
     let (branch_sender, mut branch_output) = mpsc::channel(TWO_ITEM_TEST_CHANNEL_CAPACITY);
     let (_route_sender, route_input) = mpsc::channel(TWO_ITEM_TEST_CHANNEL_CAPACITY);
-    let (stop, stop_rx) = watch::channel(None);
+    let (ending, ending_rx) = watch::channel(RouteEnding::Running);
     let mut route_task = IngestorRouteTask {
         remote_ack_timing: runtime.remote_ack_timing().clone(),
         held: super::held_batches::HeldBatchLine::detached(
@@ -685,7 +692,7 @@ async fn ownership_handoff_flushes_the_route_before_freezing_its_state() {
             )
             .expect("route input batch should build"),
             &domain_clock,
-            None,
+            &ending_rx,
         )
         .await;
     assert_eq!(counters.admitted_work(), 1);
@@ -719,7 +726,7 @@ async fn ownership_handoff_flushes_the_route_before_freezing_its_state() {
     })
     .await
     .expect("handoff should publish the flush before waiting for the route");
-    let task = nervix_primitives::task::spawn(route_task.run(route_input, stop_rx, force_flush));
+    let task = nervix_primitives::task::spawn(route_task.run(route_input, ending_rx, force_flush));
     let BranchHandOver {
         batch: forced,
         work,
@@ -776,7 +783,7 @@ async fn ownership_handoff_flushes_the_route_before_freezing_its_state() {
         .release_entity_gate_operation(&coordination, &domain)
         .await
         .expect("handoff releases its exact hold");
-    stop.send_replace(Some(RouteStop::Finish));
+    ending.send_replace(RouteEnding::Ending(RouteStop::Finish));
     timeout(Duration::from_secs(1), task)
         .await
         .expect("route stops")
@@ -809,7 +816,7 @@ async fn a_frozen_ingestor_route_answers_a_force_flush_at_once_only_while_it_hol
     freeze.insert(gate.clone());
     let (branch_sender, mut branch_output) = mpsc::channel(TWO_ITEM_TEST_CHANNEL_CAPACITY);
     let (route_sender, route_input) = mpsc::channel(TWO_ITEM_TEST_CHANNEL_CAPACITY);
-    let (stop, stop_rx) = watch::channel(None);
+    let (ending, ending_rx) = watch::channel(RouteEnding::Running);
     let route_task = IngestorRouteTask {
         remote_ack_timing: runtime.remote_ack_timing().clone(),
         held: super::held_batches::HeldBatchLine::detached(
@@ -844,7 +851,7 @@ async fn a_frozen_ingestor_route_answers_a_force_flush_at_once_only_while_it_hol
         pending: HashMap::default(),
         quiesce: OutputBufferQuiesceGauge::new(counters.clone()),
     };
-    let task = nervix_primitives::task::spawn(route_task.run(route_input, stop_rx, force_flush));
+    let task = nervix_primitives::task::spawn(route_task.run(route_input, ending_rx, force_flush));
     let answered = async || {
         timeout(Duration::from_secs(1), async {
             while counters.force_flush_obligations() != 0 {
@@ -910,7 +917,7 @@ async fn a_frozen_ingestor_route_answers_a_force_flush_at_once_only_while_it_hol
     // The hand-over counts the batch until its branch dispatched it.
     drop(work);
 
-    stop.send_replace(Some(RouteStop::Finish));
+    ending.send_replace(RouteEnding::Ending(RouteStop::Finish));
     timeout(Duration::from_secs(1), task)
         .await
         .expect("route stops")
@@ -932,7 +939,7 @@ async fn force_flush_releases_held_ingestor_route_buffers() {
     let force_flush = runtime.force_flush_participant(&domain, counters.clone());
     let (branch_sender, mut branch_output) = mpsc::channel(TWO_ITEM_TEST_CHANNEL_CAPACITY);
     let (route_sender, route_input) = mpsc::channel(TWO_ITEM_TEST_CHANNEL_CAPACITY);
-    let (stop, stop_rx) = watch::channel(None);
+    let (ending, ending_rx) = watch::channel(RouteEnding::Running);
     let route_task = IngestorRouteTask {
         remote_ack_timing: runtime.remote_ack_timing().clone(),
         held: super::held_batches::HeldBatchLine::detached(
@@ -967,7 +974,7 @@ async fn force_flush_releases_held_ingestor_route_buffers() {
         pending: HashMap::default(),
         quiesce: OutputBufferQuiesceGauge::new(counters.clone()),
     };
-    let task = nervix_primitives::task::spawn(route_task.run(route_input, stop_rx, force_flush));
+    let task = nervix_primitives::task::spawn(route_task.run(route_input, ending_rx, force_flush));
 
     route_sender
         .send(
@@ -1038,7 +1045,7 @@ async fn force_flush_releases_held_ingestor_route_buffers() {
     drop(work);
     assert_eq!(counters.admitted_work(), 0);
 
-    stop.send_replace(Some(RouteStop::Finish));
+    ending.send_replace(RouteEnding::Ending(RouteStop::Finish));
     timeout(Duration::from_secs(1), task)
         .await
         .expect("the route task should stop")
