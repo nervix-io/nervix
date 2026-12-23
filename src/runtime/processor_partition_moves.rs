@@ -1401,10 +1401,11 @@ pub(super) enum HolderStepStart {
 /// in the claimant's epoch; until then the claimant is told to try again.
 ///
 /// A release stops the key's live branch, which drains its pending work and persists its final
-/// state, keeps the key in the lifecycle as a released slot whose expiry counts from when it was
-/// asked, and answers with the descriptor of each checkpoint of its state. A forget drops the slot
-/// and the key's state. Both are idempotent. Stopping a running branch is a step of its own beside
-/// the unit's loop: the key's slot changes meanwhile, and the step is answered once it has ended.
+/// state, keeps the key in the lifecycle as a released slot, and answers with the descriptor of each
+/// checkpoint of its state. A forget drops the slot and the key's state. Without a forget the slot
+/// stays until no partition's table names the branch any more. Both are idempotent. Stopping a
+/// running branch is a step of its own beside the unit's loop: the key's slot changes meanwhile, and
+/// the step is answered once it has ended.
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -1598,7 +1599,8 @@ pub(super) fn finish_release(instances: &mut ProcessorBranches, released: Releas
         Ok(released) => {
             let outcome = released.outcome();
             instances.replace_state(&branch.key, ProcessorBranchSlot::Released(released));
-            // A released slot expires by the branch's TTL counted from its release.
+            // The release is the slot's last activity. It does not start a TTL: the slot stays until
+            // it is forgotten or no partition's table names the branch any more.
             instances.touch(&branch.key, asked_at);
             Ok(outcome)
         }
