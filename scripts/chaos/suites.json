@@ -322,6 +322,20 @@
           "run": ["iceberg-commit-drop", "--nodes", "3"]
         },
         {
+          "id": "kept-connections-1",
+          "shard": 4,
+          "budget_minutes": 12,
+          "note": "WebSocket and HTTP clients while statements rebuild their domain and drop its ingestors",
+          "run": ["kept-connections", "--nodes", "1"]
+        },
+        {
+          "id": "kept-connections-3",
+          "shard": 3,
+          "budget_minutes": 15,
+          "note": "WebSocket and HTTP clients while alterations outlast the pause of their ingestors and statements rebuild their domain and drop its ingestors",
+          "run": ["kept-connections", "--nodes", "3"]
+        },
+        {
           "id": "mixed-seed-136",
           "shard": 3,
           "budget_minutes": 60,
@@ -646,6 +660,13 @@
           "run": ["restore-fault", "--fault", "reclamation-owner-crash"]
         },
         {
+          "id": "replaced-owner",
+          "shard": 11,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of a former owner that returns as the replica and takes its own outdated list of branches for the newest one",
+          "run": ["replaced-owner"]
+        },
+        {
           "id": "endpoints-1",
           "shard": 12,
           "budget_minutes": 10,
@@ -916,13 +937,6 @@
           "budget_minutes": 15,
           "note": "the chaos reproduction of the claims that asked a holder to forget a branch before the new partition's saved list named it",
           "run": ["moved-branch", "--nodes", "3"]
-        },
-        {
-          "id": "replaced-owner",
-          "shard": 3,
-          "budget_minutes": 15,
-          "note": "the chaos reproduction of a former owner that returns as the replica and takes its own outdated list of branches for the newest one",
-          "run": ["replaced-owner"]
         },
         {
           "id": "held-rows",
