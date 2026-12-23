@@ -153,7 +153,7 @@ done
         described_owner="$1"
         described_replicas="$2"
         shift 2
-        branch_saves_window_on "${tmp_dir}/window.txt" "$@"
+        replaced_owner_window_on "${tmp_dir}/window.txt" "$@"
     }
     window_on node-2 node-1 node-2 node-1 || fail 'the window on its planned nodes is not seen there'
     window_on node-1 - node-1 || fail 'the owner alone does not count when no replica is asked for'
@@ -215,7 +215,7 @@ verdict() {
     ((status <= 1)) || fail "verify-ledger could not judge ${observed}: $(cat "${tmp_dir}/ledger.txt")"
     jq -nc --slurpfile accepted "${tmp_dir}/accepted.ndjson" --slurpfile totals "${observed}" \
         -f "${chaos_dir}/window-readings-lost.jq" >"${tmp_dir}/lost.json"
-    jq -n --arg scenario replaced-owner --slurpfile totals "${tmp_dir}/ledger.json" \
+    jq -n -L "${chaos_dir}" --arg scenario replaced-owner --slurpfile totals "${tmp_dir}/ledger.json" \
         --slurpfile lost "${tmp_dir}/lost.json" -f "${chaos_dir}/verify-window-readings.jq"
 }
 

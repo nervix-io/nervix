@@ -90,6 +90,17 @@ replaced_owner_choose_nodes() {
         '{former_owner: $former, new_owner: $new, steady_node: $steady}' >"${case_dir}/nodes.json"
 }
 
+# True when DESCRIBE reports that OWNER runs the window and, when REPLICAS is named, that exactly
+# those nodes keep its copy. FILE keeps the answer.
+replaced_owner_window_on() {
+    local file="$1"
+    local owner="$2"
+    local replicas="${3:-}"
+    branch_saves_cli "DESCRIBE WINDOW PROCESSOR ${branch_saves_window};" >"${file}" 2>&1 || return 1
+    grep -Fxq "owner: ${owner}" "${file}" || return 1
+    [[ -z "${replicas}" ]] || grep -Fxq "replicas: ${replicas}" "${file}"
+}
+
 # Puts the window on the former owner with its copy on the new owner, keeps it on these two, and
 # leaves everything else the readings pass on the steady node.
 replaced_owner_place() {
@@ -105,7 +116,7 @@ replaced_owner_place() {
     branch_saves_relocate "${case_dir}" place-window "${replaced_owner_former}" \
         "WINDOW PROCESSOR ${branch_saves_window}"
     wait_for "the window on ${replaced_owner_former}, copied to ${replaced_owner_new}" \
-        "${replaced_owner_placement_bound}" branch_saves_window_on "${case_dir}/placed-window.txt" \
+        "${replaced_owner_placement_bound}" replaced_owner_window_on "${case_dir}/placed-window.txt" \
         "${replaced_owner_former}" "${replaced_owner_new}" \
         || recovery_fail product 'the window did not take its planned nodes; see replaced-owner/placed-window.txt'
     branch_saves_cli "CREATE PLACEMENT replaced_pair FOR ${branch_saves_window}, replaced_totals REQUIRE NODES WHERE node.name IN ('${replaced_owner_former}', '${replaced_owner_new}');" \
@@ -157,7 +168,7 @@ replaced_owner_run_ahead() {
 replaced_owner_while_paused() {
     branch_saves_phase 'the owner is replaced'
     wait_for "the window on ${replaced_owner_new}" "${replaced_owner_placement_bound}" \
-        branch_saves_window_on "${replaced_owner_dir}/replaced-window.txt" "${replaced_owner_new}" \
+        replaced_owner_window_on "${replaced_owner_dir}/replaced-window.txt" "${replaced_owner_new}" \
         || recovery_fail product "the window did not fail over onto ${replaced_owner_new}; see replaced-owner/replaced-window.txt"
     branch_saves_send "${replaced_owner_dir}" beta 11
     branch_saves_observe "${replaced_owner_dir}" replaced
@@ -179,7 +190,7 @@ replaced_owner_replace() {
     # Reading every node's status leaves the CLI on another node.
     cli_host="$(branch_saves_host "${replaced_owner_steady}")"
     wait_for "the window on ${replaced_owner_new}, copied to ${replaced_owner_former}" \
-        "${replaced_owner_return_bound}" branch_saves_window_on "${case_dir}/returned-window.txt" \
+        "${replaced_owner_return_bound}" replaced_owner_window_on "${case_dir}/returned-window.txt" \
         "${replaced_owner_new}" "${replaced_owner_former}" \
         || recovery_fail product 'the former owner did not become the replica; see replaced-owner/returned-window.txt'
     node_fault_check_events "${pause_dir}"
@@ -190,7 +201,7 @@ replaced_owner_replace() {
 replaced_owner_while_lost() {
     branch_saves_phase 'the former owner takes over'
     wait_for "the window back on ${replaced_owner_former}" "${replaced_owner_placement_bound}" \
-        branch_saves_window_on "${replaced_owner_dir}/taken-over-window.txt" "${replaced_owner_former}" \
+        replaced_owner_window_on "${replaced_owner_dir}/taken-over-window.txt" "${replaced_owner_former}" \
         || recovery_fail product "the window did not fail over onto ${replaced_owner_former}; see replaced-owner/taken-over-window.txt"
     branch_saves_observe "${replaced_owner_dir}" taken-over
     branch_saves_complete "${replaced_owner_dir}" 14
