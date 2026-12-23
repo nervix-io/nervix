@@ -34,7 +34,7 @@ across all of them.
 | --- | --- | --- |
 | Partial-frame cancellation and restart | 1, 2, 4 | `cluster/interconnect_lifetime.feature`: *Peer churn and silent handshakes leave the node responsive*; `nervix-interconnect`: `confirmed_cancellation_fences_attempt_before_grant_arrives`, `same_epoch_retry_of_admitted_relay_does_not_enqueue_twice` |
 | Global relay FIFO and cross-domain/branch blocking | 4, 5 | `runtime/interconnect_admission.feature`: *A waiting relay admission leaves another domain runnable*, *A waiting relay admission leaves another branch runnable* |
-| Control handler blocks ACKs, gate release, or payload routing | 3, 4, 5 | `runtime/interconnect_admission.feature`: *Evicting a branch cancels its waiting remote admission*; `cluster/interconnect_health.feature`: *A silent peer does not delay peer health or control-plane work* |
+| Control handler blocks ACKs, gate release, or payload routing | 3, 4, 5 | `runtime/interconnect_admission.feature`: *A branch the limit evicts still delivers the record its remote admission waits for*; `cluster/interconnect_health.feature`: *A silent peer does not delay peer health or control-plane work* |
 | Sequential fanout and repeated encoding/copies | 3, 5 | `cluster/bounded_execution.feature`: *Occupied bulk execution leaves management work responsive* |
 | Full-archive synchronous serving and memory amplification | 3, 6 | `cluster/resource_describe.feature`: *Large resource replication preserves control responsiveness*; `cluster/interconnect_observability.feature`: *A bulk transfer reports its progress without spending management capacity* |
 | Resource completion under delayed replica installation | 6 | `cluster/resource_describe.feature`: *Upload remains pending until every live node installs the resource*, *Upload retry reports one assigned version* |
@@ -53,7 +53,7 @@ across all of them.
 | Outbound-only connection cap, churn, unbounded handshake and task lifetime | 2, 4 | `cluster/interconnect_lifetime.feature`: *Peer churn and silent handshakes leave the node responsive* |
 | Weak cluster API TLS and static introduction/key trust | 4 | `cluster/internal_tls.feature`: *Interconnect peers connect with certificate identities*, *Invalid interconnect peer credentials are rejected*, *Interconnect certificate authority rotates without restarting the cluster* |
 | Intentional session/branch/Raft ordering and exact schema preservation | 3, 5, 6, 8, 9 | `runtime/interconnect_admission.feature` (interleaved branches); `cluster/raft_replication.feature` |
-| In-memory-only relay attempts, ACKs, and suspended work | 3, 5, 7 | `runtime/interconnect_admission.feature`: *Evicting a branch cancels its waiting remote admission*; `nervix-interconnect`: `receiver_process_restart_makes_unresolved_relay_indeterminate`, `terminal_relay_outcome_waits_for_application_queue_capacity` |
+| In-memory-only relay attempts, ACKs, and suspended work | 3, 5, 7 | `runtime/interconnect_admission.feature`: *A branch the limit evicts still delivers the record its remote admission waits for*; `nervix-interconnect`: `receiver_process_restart_makes_unresolved_relay_indeterminate`, `terminal_relay_outcome_waits_for_application_queue_capacity` |
 
 ## Observability
 

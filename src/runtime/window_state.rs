@@ -2609,6 +2609,7 @@ mod tests {
             database,
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .assured("the state store opens");
         assert_eq!(

@@ -1514,8 +1514,11 @@ discarded, wherever they are: held for a `REQUIRED WAIT`, waiting for the emitte
 ordering group or envelope to run or for one of its error arms, buffered, waiting for a retry, cut
 off in an attempt, given up or staged for a commit. The emitter's share of each is counted as done:
 a source whose record the relay's other consumers delivered hears it acknowledged. The answer
-reports them as undelivered records. The [connector contract](connector-contract.md) describes what
-the host does with each emitter's client.
+reports them as undelivered records. A record the emitter already knows its destination took is
+delivered, not discarded, even when the drop arrives while the emitter is still cleaning up after
+it, as when an Iceberg emitter removes the staging files of a commit its catalog applied: its
+source hears it acknowledged and the answer does not count it. The
+[connector contract](connector-contract.md) describes what the host does with each emitter's client.
 
 ## Altering emitters
 
@@ -1954,7 +1957,9 @@ milliseconds.
 emitter's object-store clients read `timeout_ms`; an `HTTP` request emitter's client requires it,
 and a `SYSLOG` emitter's client bounds writing and flushing each frame by it. A `NATS` client's
 `timeout_ms` bounds a Core NATS write: its hand-over to the client and the client's flush to its
-socket. A `RABBITMQ` client's `timeout_ms` bounds the round trip that ends a `NO ACK` write.
+socket. A `NATS STREAM` emitter refuses a client that sets `timeout_ms`, because `ACK TIMEOUT` ends
+its stream lookup and its wait for each acknowledgement. A `RABBITMQ` client's `timeout_ms` bounds
+the round trip that ends a `NO ACK` write.
 `RABBITMQ`, `REDIS`, `SYSLOG` and `ZEROMQ` clients read `connect_timeout_ms`, and allow 30 seconds
 when it is left out; a `REDIS` command pool also waits no longer than that to check out a
 connection. A `RABBITMQ` client's `connect_timeout_ms` covers resolving the broker, the address
@@ -3148,6 +3153,10 @@ Violation`. The records wait while the host retries these setup failures from `B
 the delay to its `RETRY POLICY`'s `MAX`. When the server gives no answer to the lookup, the emitter
 stays unready and retries on its normal transient schedule. Nervix only reads the stream
 configuration during this check.
+
+`ACK TIMEOUT` ends this stream lookup and each wait for a `PubAck`. The client's `timeout_ms` would
+limit nothing here, so `CREATE` and `ALTER` refuse to bind this emitter to a client that sets it;
+see [NATS time limits](ingestors.md#nats-time-limits).
 
 Once open, its client reconnects after it loses its server as a `NATS SUBJECT` emitter's client
 does. A stopping emitter has nothing to finish because each publish ends with each record

@@ -924,6 +924,25 @@ A caller keeps the storage report beneath its own context:
 `OwnershipHandoffError::Persistence` for a handoff, and the domain build's `ExecutionBuildError`
 step, which names the node and the state kind, for a state assignment.
 
+### Local Database Failures
+
+Every storage call of the node and consensus databases' owners classifies the storage engine's
+error where the engine returns it. A genuine failure, which is every engine error except a
+keyspace another owner of the same database deleted meanwhile and a database another process holds
+open, is a `LocalDatabaseFailure` the owner reports to the node before it returns the error: the
+database (`node` or `consensus`), the store (`LocalDatabaseStore`: runtime state, the
+consensus log, the consensus state machine, consensus snapshots, or the engine for an open, a close
+and background work), the operation (`LocalDatabaseOperation`: open, read, iterate, write, sync,
+close or background) and a `LocalDatabaseFault` that keeps only the innermost operating-system
+error kind and number, or names the engine's own failure. The node makes it its immediate
+`FatalCause::LocalDatabase`, so the process exits with status `1` at once, and the reporting thread
+waits for the exit; see [Local Database Failures](./shutdown.md#local-database-failures). The
+storage engine's background failures reach the node through its poison listener with the engine as
+the store and `background` as the operation. A node without a process watchdog, such as one a test
+runs in its own process, records the cause and returns the typed storage error beneath its usual
+context, so its tests observe both. An absent value, a decoding issue, an admission or staging
+refusal and a cancellation are not storage engine errors and are never reported.
+
 A shortfall of the share a materialized backup's capture draws its checkpoint reads and group
 metadata from retains `AdmissionError` beneath `MaterializedSnapshotError::Admission`, and a staged
 file operation's charge larger than its class retains it beneath `SnapshotStagingError::Admission`.
@@ -1046,9 +1065,15 @@ file it cannot read or parse, keeps its typed `ClientConfigError`, `ClientConfig
 by that refusal, or for a TLS file by the contract's [description of it](#tls-files). Either names
 the key or the file and never what the file holds.
 A TLS file a Syslog listener cannot use keeps the contract's `ClientConfigError`, which names the
-file, beneath `SyslogConfigError::TlsFile`, which names the client's key. Other Syslog TLS material
-reports keep the certificate or rustls cause, and stream frame reports
-remain beneath the connection failure. Its configured accept capability maps socket failures into
+file, beneath `SyslogConfigError::TlsFile`, which names the client's key. What rustls refuses of
+files that parsed keeps the `rustls::Error` beneath the context that says what was refused:
+`ClientAuthority` with the key and the file of the client authority, because that error names no
+file, and `ServerIdentity` for a certificate beside the private key of another one. A collector
+whose client names a TLS file it cannot use keeps the shared provider's `TlsClientConfigError`
+beneath `SyslogConfigError::TlsMaterial`, and a host no certificate can name is `ServerName` above
+the name parser's error. None of these contexts repeats what the causes beneath it say. Stream frame
+reports remain beneath the connection failure. The listener's configured accept capability maps
+socket failures into
 `SyslogListenerError::StreamAccept` before the listener returns them to the ingestor owner; the test
 injector follows the same typed path. WebSocket signaling compilation and execution retain jaq,
 frame encoding and transport causes beneath a context that names only which program failed, by
@@ -1289,6 +1314,14 @@ refusal, which keeps the transport's refusal attached for typed inspection and p
 subprotocol, since an offer can carry a credential. None is a record rejection, and a DNS result
 by itself never marks a Syslog record delivered.
 
+A Syslog sender tries each address its server resolves to, and the collector keeps why each attempt
+failed as a typed `AddressAttemptFailure` that names its address: the socket's `io::Error`, which
+holds the error of rustls when the TLS handshake failed, or the share of `connect_timeout_ms` the
+address spent without a connection. The last attempt is the cause beneath
+`EmitterOpenError::Initialize`, or the elapsed deadline once the attempts ran out of it, and the
+other attempts stay attached to that cause. `DESCRIBE EMITTER` shows the cause, such as
+`203.0.113.7:6514: Connection refused (os error 111)`.
+
 Opening a WebSocket connection tries each address the endpoint resolves to, and the connector keeps
 why each attempt failed as a typed `AttemptFailure` that names its address: an upgrade the server
 answered with a status other than `101 Switching Protocols`, which carries that status; a failure of
@@ -1424,9 +1457,9 @@ for a broker connection, `RedisClientError::NotEstablished` for a Redis subscrip
 pool connection, `EmitterWriteError::Publish` for a pool checkout, `EmitterOpenError::Initialize` for
 a Syslog sender and `IngestorError::Resume` for a WebSocket connection. `DESCRIBE INGESTOR` shows it
 as the deepest cause.
-An emitter shows the message its emitter attached last, so a Redis or Syslog emitter attaches the
-deadline's message after its other attachments, and a RabbitMQ emitter attaches its connection
-failure's whole chain. A deadline key whose value breaks the vocabulary's rule is
+An emitter shows the message its emitter attached last, so a Redis emitter attaches the
+deadline's message after its other attachments, and a RabbitMQ or Syslog emitter attaches its
+connection failure's whole chain. A deadline key whose value breaks the vocabulary's rule is
 `ClientConfigError::InvalidDeadline`, naming the key above the `ClientDeadlineError` that says why,
 and each connector reports it as a configuration failure.
 
@@ -1439,7 +1472,11 @@ beneath.
 
 A Syslog frame write that runs out of the client's `timeout_ms` keeps `DeadlineElapsed` beneath
 `EmitterWriteError::Publish`, and the emitter attaches the deadline's message last, so
-`DESCRIBE EMITTER` leads with it; the emitter rebuilds its connection and retries on its policy. A Syslog
+`DESCRIBE EMITTER` leads with it; the emitter rebuilds its connection and retries on its policy. A
+write that fails on the socket keeps the socket's `io::Error` beneath a `SyslogWriteError` that names
+the step: sending a datagram, writing a frame or flushing it. `DESCRIBE EMITTER` shows both, such as
+`failed to write the frame: Connection reset by peer (os error 104)`. A datagram the socket took in
+part has no such error, so its step names both sizes. A Syslog
 listener's connection whose TLS handshake runs out of `connect_timeout_ms`, or which sends nothing
 for its `idle_timeout_ms`, ends with `DeadlineElapsed` beneath the listener's connection failure.
 That failure closes only the connection and is logged at debug level; it is never the ingestor's
@@ -2365,9 +2402,10 @@ configuration, signaling protocol, connector plan, ingestor instance or domain c
 The runtime keeps the whole report beneath its own context: the domain build's
 `RuntimeError::BuildDomainExecution`, or `RuntimeError::StartIngestors` when the session service
 starts the ingestors of a prepared revision. The ingestor's transient status shows the start
-report's chain, such as `failed to initialize ingestor 'syslog_source' in domain 'edge': invalid
-Syslog client config key 'framing': UDP does not use stream framing`, and the failed command shows
-the same chain beneath the contexts above it. An ingestor that recorded no start failure of its own
+report's chain, such as `failed to initialize ingestor 'syslog_source' in domain 'edge': failed to
+open SYSLOG ingestor: invalid SYSLOG TLS server identity: keys may not be consistent: KeyMismatch`,
+and the failed command shows the same chain beneath the contexts above it.
+An ingestor that recorded no start failure of its own
 is not running because its domain's execution failed to build, and its transient status shows the
 domain's instantiation error instead. A build attempt clears the start failures its predecessor
 recorded before it can fail, so an ingestor never shows a failure a later attempt did not record.
@@ -2511,7 +2549,8 @@ setting that a test names for a node but that the server's command line does not
 error beneath `AppError::ReadSettings`.
 
 The unexpected end of a public listener or the gossip server is a `FatalCause` beneath
-`AppError::FatalShutdown`. The record identifies the service and whether it returned or failed.
+`AppError::FatalShutdown`, and so is a [local database failure](#local-database-failures), which
+requires immediate exit. The record identifies the service and whether it returned or failed.
 The node logs `fatal service failure; stopping this node` at `error` and exits with status `1`
 when safe shutdown finishes or its [fatal deadline](./shutdown.md#fatal-shutdown) expires. A
 cluster identifier that is empty or longer than 128 bytes is a `ClusterIdError` beneath
@@ -4157,8 +4196,9 @@ checkpoint footprint; `RestoreStagingSize` rejects an unrepresentable accounting
 failure remains a storage failure beneath the admitted restore step and leaves its activation gate
 closed.
 
-Node-local maintenance logs admission, cancellation or storage failure and retries on its next sweep
-without changing the command outcome or gate. Metrics are updated only for a completed sweep, so a
+Node-local maintenance logs an admission or cancellation failure and retries on its next sweep
+without changing the command outcome or gate; a read, write or sync its database fails is a
+[local database failure](#local-database-failures) that stops the node. Metrics are updated only for a completed sweep, so a
 partial cancelled deletion cannot claim a completed reclamation count. Maintenance treats an absent
 or inline selected header, or another selected checkpoint revision, as ordinary chunk
 unreachability. Malformed chunk coordinates or bounded checkpoint headers keep their typed storage

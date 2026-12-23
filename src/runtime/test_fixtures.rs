@@ -27,10 +27,11 @@ use arrow_schema::Schema as ArrowSchema;
 use nervix_models::{
     Assignment, AssignmentTarget, AssignmentTargetScope, ClusterNodeIncarnation, ClusterNodeName,
     CreateParametrizer, CreateSchema, DomainConfig, DomainName, DomainPace, DomainState,
-    DomainStatus, ErrorArms, Expression, FieldName, FieldReference, FieldScope, IngestQuiesceMode,
-    IngestorName, ModelKind, ModelName, NodeParametrization, ParametrizerName, ParseAsType,
-    ProcessorOutput, ProcessorOutputs, RelayName, ResolvedParametrization, RouteParametrization,
-    SchemaField, SchemaFingerprint, SchemaName, Timestamp,
+    DomainStatus, DomainStop, DomainStopCause, DomainStopEnding, ErrorArms, Expression, FieldName,
+    FieldReference, FieldScope, IngestQuiesceMode, IngestorName, ModelKind, ModelName,
+    NodeParametrization, ParametrizerName, ParseAsType, ProcessorOutput, ProcessorOutputs,
+    RelayName, ResolvedParametrization, RouteParametrization, SchemaField, SchemaFingerprint,
+    SchemaName, StopEnding, Timestamp,
 };
 use nervix_primitives::{
     sync::{Arc, watch},
@@ -415,6 +416,31 @@ pub(super) fn branch_mappings(fields: &[&str]) -> Vec<Assignment> {
         .collect()
 }
 
+/// The domain revision that schedules the parametrizer `test_branch` and its key schema, as a
+/// node resolves a computed key's partition through it.
+pub(super) fn tenant_parametrizer_schedule() -> Vec<NodeSchedule> {
+    vec![
+        scheduled_model(nervix_models::Model::Schema(CreateSchema {
+            labels: Default::default(),
+            name: named("test_branch_schema"),
+            fields: vec![nervix_models::SchemaField {
+                name: named("tenant"),
+                ty: ParseAsType::String,
+                optional: false,
+                sensitive: false,
+            }],
+        })),
+        scheduled_model(nervix_models::Model::Parametrizer(CreateParametrizer {
+            labels: Default::default(),
+            name: named("test_branch"),
+            schema: named("test_branch_schema"),
+            ttl: "5m".to_string(),
+            partitions: nervix_models::ParametrizerPartitions::ONE,
+            max_branches: nonzero_ext::nonzero!(1024u64),
+        })),
+    ]
+}
+
 pub(super) fn parametrizer_model(schema: &str, relay: &str, _fields: &[&str]) -> PlannedModel {
     let parametrizer = named::<ParametrizerName>(&format!("by_{relay}"));
     PlannedModel {
@@ -557,6 +583,27 @@ pub(super) fn install_unpaced_test_domain(runtime: &super::Runtime, domain: &Dom
         domain.clone(),
         StdArc::new(ArcSwap::from_pointee(DomainRoutingSnapshot::default())),
     );
+}
+
+/// End `domain` as the stop that ended as `ending` does, while this node still owes the report of
+/// what its teardown cut, so whatever tears the domain down next does so as that stop asks.
+pub(super) fn end_test_domain_stop(
+    runtime: &super::Runtime,
+    domain: &DomainName,
+    ending: StopEnding,
+) {
+    let ended = DomainStopEnding {
+        cause: DomainStopCause::Operator,
+        ending,
+        resolved: Vec::new(),
+        report: None,
+    };
+    let state = DomainState {
+        status: DomainStatus::Stopped,
+        stop: Some(DomainStop::Ended(ended)),
+        ..unpaced_domain_state(domain.as_str())
+    };
+    runtime.sync_domains(&BTreeMap::from([(domain.clone(), state)]));
 }
 
 /// Publish the routing of `domain` with the boundary services of `relays`, as a schedule that runs
@@ -1749,6 +1796,25 @@ pub(crate) fn single_worker_executor() -> Executor {
     .expect("the default budgets hold the default operation limits")
 }
 
+/// An executor whose whole bulk class is half a mebibyte, for tests of work too large for it.
+pub(crate) fn small_bulk_executor() -> Executor {
+    Executor::new(nervix_execution::ExecutionConfig {
+        budgets: nervix_execution::MemoryBudgets {
+            bulk: ubyte::ByteUnit::Kibibyte(512),
+            ..nervix_execution::MemoryBudgets::default()
+        },
+        limits: nervix_execution::OperationLimits {
+            snapshot_section_bytes: ubyte::ByteUnit::Kibibyte(64),
+            snapshot_record_bytes: ubyte::ByteUnit::Kibibyte(16),
+            snapshot_header_bytes: ubyte::ByteUnit::Kibibyte(16),
+            bulk_chunk_bytes: ubyte::ByteUnit::Kibibyte(16),
+            ..nervix_execution::OperationLimits::default()
+        },
+        ..nervix_execution::ExecutionConfig::default()
+    })
+    .expect("a small bulk budget above two sections is valid")
+}
+
 /// The CPU semaphore a job a test holds runs behind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CpuPlace(nervix_execution::CpuSemaphore);
@@ -2021,9 +2087,9 @@ impl FilledCpuPlace {
     }
 }
 
-/// Lets the work a modeled drop races take some turns first, in half of the schedules. A drop takes
-/// far fewer turns than the work it ends, so without them nearly every schedule finds that work where
-/// it waited as the race began, and none finds it further on.
+/// Lets the work a modeled drop or stop races take some turns first, in half of the schedules. Either
+/// takes far fewer turns than the work it meets, so without them nearly every schedule finds that
+/// work where it waited as the race began, and none finds it further on.
 #[cfg(feature = "shuttle")]
 pub(super) async fn let_the_raced_work_go_on() {
     use shuttle::rand::{Rng as _, thread_rng};

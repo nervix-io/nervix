@@ -399,6 +399,7 @@ async fn a_failed_swap_refuses_no_commit_of_a_unit_it_kept_running() {
         unit_ref.clone(),
         IngestorRuntime {
             shutdown: StdArc::new(shutdown),
+            cut: CancellationToken::new(),
             parametrized: Vec::new(),
             tasks: Vec::new(),
             endpoint_intake: None,

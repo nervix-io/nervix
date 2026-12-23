@@ -57,6 +57,8 @@ mod inferencer_state_summary;
 mod ingestor_input;
 mod json_path;
 mod listener_bounds;
+mod local_database;
+pub use local_database::*;
 mod message_error;
 mod model_index;
 mod name_spelling;
@@ -588,7 +590,8 @@ pub use wasm_state_inspection::{
     WasmCheckpointState, WasmGuestStateDescription, WasmGuestStateField, WasmGuestStateRender,
     WasmGuestStateRenderStage, WasmGuestStateSection, WasmRecoveryCounts, WasmRecoveryInspection,
     WasmStateBinding, WasmStateEntryKey, WasmStateInspectionError, WasmStateResetInspection,
-    WasmStateResetReadiness, WasmUnitStateInspection, WasmUnitStatePage, WasmUnitStateSelection,
+    WasmStateResetReadiness, WasmUnitGuests, WasmUnitStateInspection, WasmUnitStatePage,
+    WasmUnitStateSelection,
 };
 pub use window_model_digest::WindowModelDigest;
 pub use wire_schema_definition::{WireSchemaDefinition, WireSchemaRef};

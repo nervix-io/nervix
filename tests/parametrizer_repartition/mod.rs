@@ -5,7 +5,8 @@
 //! - **Owns.** Waiting on `DESCRIBE PARAMETRIZER` until it reports a parametrizer's partition
 //!   epoch, the transition from its previous partition count and the keys that transition still
 //!   moves, while a running domain changes the parametrizer's partition count.
-//! - **Depends on.** The public command path of the in-process cluster.
+//! - **Depends on.** The public command path of the in-process cluster and of the real-process
+//!   cluster.
 //! - **Must not know.** How the runtime moves a key between partitions or decides that an epoch
 //!   retires.
 
@@ -93,17 +94,51 @@ impl DescribeParametrizerExpectation {
     }
 }
 
-/// Asks node `node_id` to describe `parametrizer` until its output meets `expectation`, failing
-/// with the last output once `duration` passes.
+/// The cluster member a `DESCRIBE PARAMETRIZER` wait asks.
+enum DescribeParametrizerReader {
+    /// This node of the in-process cluster.
+    Node(String),
+    /// Whichever member leads the real-process cluster when the wait asks.
+    ServerProcessLeader,
+}
+
+impl DescribeParametrizerReader {
+    async fn run(&self, world: &ScenarioWorld, command: &str) -> Result<String, String> {
+        match self {
+            Self::Node(node_id) => run_plexus_commands_on_node(world, node_id, command).await,
+            Self::ServerProcessLeader => {
+                let cluster = world
+                    .server_process_cluster
+                    .as_ref()
+                    .verified("a preceding step started a real-process cluster");
+                cluster
+                    .run_commands(&world.domain, command)
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for DescribeParametrizerReader {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Node(node_id) => write!(formatter, "node '{node_id}'"),
+            Self::ServerProcessLeader => formatter.write_str("the server process cluster"),
+        }
+    }
+}
+
+/// Asks `reader` to describe `parametrizer` until its output meets `expectation`, failing with the
+/// last output once `duration` passes.
 async fn wait_for_describe_parametrizer(
     world: &mut ScenarioWorld,
     duration: &str,
     parametrizer: &str,
-    node_id: &str,
+    reader: DescribeParametrizerReader,
     expectation: DescribeParametrizerExpectation,
 ) {
     let duration = parse_duration_text(duration).expect("step duration must be a valid duration");
-    let node_id = expand_placeholders(world, node_id);
     let parametrizer = expand_placeholders(world, parametrizer);
     let command = format!("DESCRIBE PARAMETRIZER {parametrizer};");
     let deadline = PhaseDeadline::after(duration);
@@ -111,12 +146,12 @@ async fn wait_for_describe_parametrizer(
         nervix_primitives::task::consume_budget().await;
         assert!(
             !deadline.has_passed(),
-            "timed out waiting for DESCRIBE PARAMETRIZER {parametrizer} on node '{node_id}'. last \
-             output: {:?}, last error: {:?}",
+            "timed out waiting for DESCRIBE PARAMETRIZER {parametrizer} on {reader}. last output: \
+             {:?}, last error: {:?}",
             world.last_command_output,
             world.last_command_error
         );
-        match run_plexus_commands_on_node(world, &node_id, &command).await {
+        match reader.run(world, &command).await {
             Ok(output) => {
                 let accepted = expectation.accepts(&output);
                 world.last_command_output = Some(output);
@@ -130,14 +165,8 @@ async fn wait_for_describe_parametrizer(
     }
 }
 
-#[then(expr = "within {string} DESCRIBE PARAMETRIZER {string} on node {string} contains")]
-async fn then_within_duration_describe_parametrizer_contains(
-    world: &mut ScenarioWorld,
-    duration: String,
-    parametrizer: String,
-    node_id: String,
-    #[step] step: &Step,
-) {
+/// The `DESCRIBE PARAMETRIZER` lines a step's docstring lists.
+fn expected_describe_lines(world: &ScenarioWorld, step: &Step) -> Vec<String> {
     let mut lines = Vec::new();
     for line in docstring(step).lines() {
         let line = line.trim();
@@ -149,11 +178,29 @@ async fn then_within_duration_describe_parametrizer_contains(
         !lines.is_empty(),
         "step docstring must list at least one expected DESCRIBE PARAMETRIZER line"
     );
+    lines
+}
+
+/// The node of the in-process cluster a step names.
+fn named_node(world: &ScenarioWorld, node_id: &str) -> DescribeParametrizerReader {
+    DescribeParametrizerReader::Node(expand_placeholders(world, node_id))
+}
+
+#[then(expr = "within {string} DESCRIBE PARAMETRIZER {string} on node {string} contains")]
+async fn then_within_duration_describe_parametrizer_contains(
+    world: &mut ScenarioWorld,
+    duration: String,
+    parametrizer: String,
+    node_id: String,
+    #[step] step: &Step,
+) {
+    let lines = expected_describe_lines(world, step);
+    let reader = named_node(world, &node_id);
     wait_for_describe_parametrizer(
         world,
         &duration,
         &parametrizer,
-        &node_id,
+        reader,
         DescribeParametrizerExpectation::Lines(lines),
     )
     .await;
@@ -172,22 +219,13 @@ async fn then_within_duration_describe_parametrizer_reports_moves(
     node_id: String,
     #[step] step: &Step,
 ) {
-    let mut lines = Vec::new();
-    for line in docstring(step).lines() {
-        let line = line.trim();
-        if !line.is_empty() {
-            lines.push(expand_placeholders(world, line));
-        }
-    }
-    assert!(
-        !lines.is_empty(),
-        "step docstring must list at least one expected DESCRIBE PARAMETRIZER line"
-    );
+    let lines = expected_describe_lines(world, step);
+    let reader = named_node(world, &node_id);
     wait_for_describe_parametrizer(
         world,
         &duration,
         &parametrizer,
-        &node_id,
+        reader,
         DescribeParametrizerExpectation::LinesWhateverTheirOwners(lines),
     )
     .await;
@@ -203,11 +241,53 @@ async fn then_within_duration_describe_parametrizer_reports_no_transition(
     parametrizer: String,
     node_id: String,
 ) {
+    let reader = named_node(world, &node_id);
     wait_for_describe_parametrizer(
         world,
         &duration,
         &parametrizer,
-        &node_id,
+        reader,
+        DescribeParametrizerExpectation::NoTransition,
+    )
+    .await;
+}
+
+/// The moves of a parametrizer's units as the leader of a real-process cluster reports them.
+#[then(
+    expr = "within {string} DESCRIBE PARAMETRIZER {string} on the server process cluster reports \
+            these moves, whatever their owners"
+)]
+async fn then_server_process_cluster_reports_parametrizer_moves(
+    world: &mut ScenarioWorld,
+    duration: String,
+    parametrizer: String,
+    #[step] step: &Step,
+) {
+    let lines = expected_describe_lines(world, step);
+    wait_for_describe_parametrizer(
+        world,
+        &duration,
+        &parametrizer,
+        DescribeParametrizerReader::ServerProcessLeader,
+        DescribeParametrizerExpectation::LinesWhateverTheirOwners(lines),
+    )
+    .await;
+}
+
+#[then(
+    expr = "within {string} DESCRIBE PARAMETRIZER {string} on the server process cluster reports \
+            no partition transition"
+)]
+async fn then_server_process_cluster_reports_no_partition_transition(
+    world: &mut ScenarioWorld,
+    duration: String,
+    parametrizer: String,
+) {
+    wait_for_describe_parametrizer(
+        world,
+        &duration,
+        &parametrizer,
+        DescribeParametrizerReader::ServerProcessLeader,
         DescribeParametrizerExpectation::NoTransition,
     )
     .await;

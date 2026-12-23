@@ -707,6 +707,7 @@ resubmitting an outcome that might already have produced output.
 | Unaccepted addresses | No task: a listening socket at a chosen loopback address and the one connection that fills its accept queue, so the kernel drops every later handshake. The scenario world owns both until the scenario ends | `tests/common/unaccepted_address.rs` |
 | Backup cut holds | No harness task: the fault injector's lease, committed-pause, drain or capture gate holds each backup cut that reaches it on that cut's own task in the node, and its pause-application gate holds each node's wait for the cluster to ready a revision that pauses the domain on the task applying that revision, until the scenario releases the gate or for the duration the scenario timed from each arrival | `src/fault_injection/backup_cut.rs`, driven by the backup steps in `tests/backup/mod.rs` and `tests/backup/wait.rs` |
 | Held applications | No harness task: a node's state machine holds back one committed entry the scenario named, a licensing write or the admission or outcome of a command, and every entry after it, on the node's own application task. A step releases it, and teardown releases every held application before it stops the nodes | `crates/consensus/src/application_hold.rs`, driven through `src/fault_injection/consensus.rs` by the steps in `tests/licensing.rs` and `tests/scenarios.rs` |
+| Iceberg staging file removal holds | No harness task: the fault injector's hold for a named Iceberg emitter holds the first removal of the staging files of a commit its catalog applied, on the emitter's own task in whichever node opened it, once the commit has acknowledged its rows and kept its report. The hold lasts until the host ends that commit there, as a drop does, or teardown releases every hold before it stops the nodes | `crates/connectors/iceberg/src/table/staging_removal_hold.rs`, driven through `src/fault_injection/iceberg_staging_removal.rs` by the steps in `tests/iceberg_delivery/mod.rs` |
 | Bounded row and broker observations | One task on the binary's runtime per observation, owning its subscription session or broker observer until it returns and aborted when the step drops it. Its deadline is captured before dispatch, so a runner stall delays learning the result without extending the observation. Exact payload multiplicities, generator occurrences, broker counts and sequences, and materialized rows retain their assertions and budgets | `tests/common/runner_observation.rs` and `subscription_payloads.rs`, used by the payload, generator occurrence and broker-count steps in `tests/scenarios.rs` and the materialized-row step in `tests/backup/materialized.rs` |
 | Timed control probes | One task on the binary's runtime per probe, holding a clone of a named client the scenario connected beforehand until its statements return, and aborted when the step drops it. The deadline is captured before dispatch and enforced on that task, which records each statement's dispatch and completion with its domain, so a runner stall delays learning the result without extending the probe or what it measures | `tests/common/runner_observation.rs`, used by the timed client step in `tests/scenarios.rs` |
 | Syslog mixed-framing TCP publication | One abort-on-drop task on the binary's runtime, owning connection establishment, the complete framed bytes and the sender through shutdown | The mixed-framing sender step in `tests/scenarios.rs`, using `tests/common/runner_observation.rs` |
@@ -1694,6 +1695,24 @@ through a fresh client under the original reference. The recovery orchestration 
 runner, so delayed step polling cannot restart the wait bound or leave the second cut held. The
 archive must retain both quiesced cuts and the measured first hold.
 
+The late-commit relocation scenario holds a planned move before its commit, to show that no deadline
+ends the move's hold while its coordinator still leads. The step that waits for the move to reach
+its commit pause records when it saw the pause. `the ownership handoff commit pause for domain … is
+still held after <n> entity gate deadlines` then waits until that many of the deadlines the scenario
+configured have passed since that instant. A move engages its hold before it reaches the pause, so
+the wait outlasts any deadline of that length on the hold, and a loaded host can only lengthen it. A
+command that ends meanwhile fails the step with its own outcome.
+
+The scenario sees the two rows it posts during the pause arrive at the hold instead of inferring it
+from a silent subscription, which a slow host would leave just as silent. `nervix_messages_total`
+counts a row as sent by the ingestor when a branch begins to hand it to the relay, and as received by
+the relay once the relay has taken it. The ingestor's count must include both rows before the pause
+is measured, and the relay's count must still exclude both after it. A move that holds nothing back
+fails at one of these readings, which names the count it found. After the release each row must
+arrive exactly once from the new owner. The rows that follow the duplicate check must arrive with
+nothing before them: a branch keeps its rows in order, so a repeated row that a slow host delivers
+after the check's five silent seconds still fails the scenario.
+
 The paced branch-buffering outline runs its domain at rate 1200 with one-minute logical input
 flush and collection, a six-second period and skew, and a five-hour branch TTL. Each of these is
 sixty times the physical time it takes, so the flush and the collection each still close 50 ms
@@ -1999,6 +2018,14 @@ The harness keeps these boundaries explicit.
   its entity gate pause, holds the new leader's run of the same transaction until the first run
   has refused and released its hold, and requires the alteration to end refused with every frame
   delivered once.
+- **Forced domain drain timeouts.** A forced domain drain timeout armed for a domain refuses the
+  next drain of that paused domain, once its durable pause engaged. When that is the drain a step of
+  a durable execution takes, the timeout refuses it again whenever the step runs again, on whichever
+  node coordinates it, until another execution or none owns the domain. A step whose refusal was
+  never recorded, because its leader lost the lease, is run again by the next leader, so a timeout
+  met only once would let that run commit and the scenario would observe a success. The drains with
+  which the execution releases its pause are left alone: the refused step needs them to end and to
+  resume its domain. Any other drain meets the timeout once.
 - **Subscription reopening replies.** The native restoration outline opens an acknowledged
   subscription through the existing TCP forwarder, ends that connection, and holds one successful
   reopening reply on the serving node while its transport stays live. Its explicitly configured
@@ -2157,6 +2184,20 @@ The harness keeps these boundaries explicit.
   node's other holds. Scenario cleanup releases every semaphore still held on every node before
   diagnostics and node stop, including after a failed step, so held permits never outlast the
   scenario into a node's shutdown.
+  The graceful-stop outline for a payload that waits for a data-path permit begins its `STOP` only
+  once that wait is in effect. On the ingestor's node, the read counter shows the one payload, the
+  `ingest` line of the node's held memory shows exactly the payload's bytes, which a decoded payload
+  would exceed, and a data-path job waits for a place. `within <duration> DESCRIBE DOMAIN on the
+  leader node contains` then reads what the stop waits for, which must be that one payload. The step
+  asks whichever node leads at each look, because only the leader knows what a stop waits for. The
+  permits return only after both waits were seen, so the outline never infers either from a relay
+  that stays silent, as a slow host's does before the payload reaches it.
+  Three more outlines begin their `STOP` while a row that is already decoded waits for a permit on
+  its way to its route. Their nodes start with `vm-inline-row-limit = 0`, so a route's program waits
+  for a permit however few rows it has, and their `WIRE JSON` codec decodes without one. The `ingest`
+  line tells the two waits apart, because a decoded row holds more bytes than the payload it came
+  from. The outlines cover the three ways an unacknowledged row reaches that wait: a broker's read,
+  the answer of a paced poll, and a payload that a pause retained.
 - **Cleanup.** Scenario cleanup runs after the scenario's assertions, so it spends the harness
   cleanup budget rather than waiting for a product shutdown deadline. A scenario whose subject is
   shutdown, drain, or deadline expiry stops its nodes itself, inside its body, under the product
