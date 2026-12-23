@@ -72,32 +72,44 @@ const WAIT: Duration = Duration::from_secs(30);
 enum Partitions {
     /// One partition holds every key.
     One,
+    /// Two partitions, before the parametrizer grows.
+    Two,
     /// Four partitions, to which keys still move from the two the parametrizer had before.
     FourGrownFromTwo,
 }
 
 impl Partitions {
-    const BEFORE_THE_CHANGE: NonZeroU16 = nonzero!(2u16);
-
     fn count(self) -> NonZeroU16 {
         match self {
             Self::One => NonZeroU16::MIN,
+            Self::Two => nonzero!(2u16),
             Self::FourGrownFromTwo => nonzero!(4u16),
         }
+    }
+
+    fn resolved(self) -> ResolvedParametrizerPartitions {
+        ResolvedParametrizerPartitions::Direct(self.count())
     }
 
     /// The epoch a count change began, while its keys still move.
     fn epoch(self) -> Option<ParametrizerPartitionEpoch> {
         match self {
-            Self::One => None,
+            Self::One | Self::Two => None,
             Self::FourGrownFromTwo => Some(ParametrizerPartitionEpoch {
                 number: PartitionEpochNumber::FIRST.next(),
-                partitions: ResolvedParametrizerPartitions::Direct(self.count()),
+                partitions: self.resolved(),
                 transition: Some(PartitionTransition {
-                    previous: ResolvedParametrizerPartitions::Direct(Self::BEFORE_THE_CHANGE),
+                    previous: Self::Two.resolved(),
                 }),
             }),
         }
+    }
+
+    /// The partition `key` belongs to.
+    fn unit_of(self, key: &BranchKey) -> Unit {
+        RelayPartitioning::of_partitions(self.resolved())
+            .unit_of(&Some(key.clone()))
+            .expect("a declared count places every key")
     }
 }
 
@@ -112,16 +124,11 @@ struct MovedKey {
 
 impl MovedKey {
     fn of_the_growth() -> Self {
-        let partition_of = |count, key: &BranchKey| {
-            RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Direct(count))
-                .unit_of(&Some(key.clone()))
-                .expect("a declared count places every key")
-        };
         (0_u32..)
             .find_map(|index| {
                 let key = tenant(&format!("tenant-{index}"));
-                let holder = partition_of(Partitions::BEFORE_THE_CHANGE, &key);
-                let claimant = partition_of(Partitions::FourGrownFromTwo.count(), &key);
+                let holder = Partitions::Two.unit_of(&key);
+                let claimant = Partitions::FourGrownFromTwo.unit_of(&key);
                 (holder != claimant).then_some(Self {
                     key,
                     holder,
@@ -129,6 +136,14 @@ impl MovedKey {
                 })
             })
             .expect("growing to four partitions moves some key")
+    }
+
+    /// Another key its holder has before the growth.
+    fn another_of_the_holder(&self) -> BranchKey {
+        (0_u32..)
+            .map(|index| tenant(&format!("another-{index}")))
+            .find(|key| Partitions::Two.unit_of(key) == self.holder)
+            .expect("two partitions share the keys")
     }
 }
 
@@ -176,10 +191,33 @@ impl Registry {
         }
     }
 
-    fn names(&self, key: &BranchKey) -> bool {
-        self.branches
+    /// What the owner of a partition starts from that takes `copy` over.
+    fn copied_in(copy: &PersistedRuntimeStateEntry) -> Self {
+        let mut branches = Vec::new();
+        for entry in decode_branch_lru_snapshot(&copy.payload).expect("the copy decodes") {
+            branches.push(RecordedBranch::of(BranchSnapshotEntry {
+                key: entry.key.expect("a partition's branches have keys"),
+                last_ingestion: entry.last_ingestion,
+                incarnation: entry.incarnation,
+            }));
+        }
+        Self {
+            version: copy.lsm,
+            branches,
+        }
+    }
+
+    /// The incarnation of `key`'s branch, where the owner has one.
+    fn incarnation_of(&self, key: &BranchKey) -> Option<u64> {
+        let branch = self
+            .branches
             .iter()
-            .any(|branch| branch.key == key.as_str())
+            .find(|branch| branch.key == key.as_str())?;
+        Some(branch.incarnation)
+    }
+
+    fn names(&self, key: &BranchKey) -> bool {
+        self.incarnation_of(key).is_some()
     }
 }
 
@@ -225,7 +263,7 @@ impl Declaration {
         .with_resolved_parametrization(Some(ResolvedParametrization::parametrized(
             named("by_tenant"),
             key.clone(),
-            ResolvedParametrizerPartitions::Direct(self.partitions.count()),
+            self.partitions.resolved(),
         )))
         .placed_on(Some(named("node-1")), vec![named("node-1")]);
         if let Some(moved) = moved {
@@ -328,6 +366,22 @@ impl PlannedMove {
             _directory: directory,
         };
         planned.install(declaration.schedule(None)).await;
+        planned
+    }
+
+    /// Runs the node while `by_tenant` grows from two partitions to four and `moved` waits to be
+    /// taken over. The key's branch is not the first one of its holder, so it has a number that no
+    /// partition gives to its first branch.
+    async fn during_the_growth(moved: &MovedKey, moving: Unit) -> Self {
+        let mut planned = Self::of(Declaration::of(Partitions::Two), moving).await;
+        for key in [&moved.another_of_the_holder(), &moved.key] {
+            planned
+                .place(key, at(1))
+                .await
+                .expect("the owner places a key before the growth");
+        }
+        planned.declaration = Declaration::of(Partitions::FourGrownFromTwo);
+        planned.install(planned.declaration.schedule(None)).await;
         planned
     }
 
@@ -533,18 +587,7 @@ impl PlannedMove {
             .stored_runtime_state_snapshot(&placement)
             .expect("the state store reads the copy")
             .expect("the copy is stored before the move takes it");
-        let mut branches = Vec::new();
-        for entry in decode_branch_lru_snapshot(&copied.payload).expect("the copy decodes") {
-            branches.push(RecordedBranch::of(BranchSnapshotEntry {
-                key: entry.key.expect("a partition's branches have keys"),
-                last_ingestion: entry.last_ingestion,
-                incarnation: entry.incarnation,
-            }));
-        }
-        Registry {
-            version: copied.lsm,
-            branches,
-        }
+        Registry::copied_in(&copied)
     }
 
     /// Ends the hold without a new schedule, as the node does when the move cannot be committed.
@@ -1361,14 +1404,9 @@ async fn a_change_that_fails_keeps_the_next_owner_and_what_it_decided() {
 #[nervix_primitives::test]
 async fn a_partition_takes_no_key_over_once_its_registry_was_copied_for_a_move() {
     let moved = MovedKey::of_the_growth();
-    let planned = PlannedMove::of(
-        Declaration::of(Partitions::FourGrownFromTwo),
-        moved.claimant,
-    )
-    .await;
+    let planned = PlannedMove::during_the_growth(&moved, moved.claimant).await;
     let holder = planned.partition(moved.holder);
     let claimant = planned.partition(moved.claimant);
-    let incarnation = holder.place(&moved.key, at(1)).await;
     let held = Registry::of(&holder).await;
     let copied = planned.copy().await;
 
@@ -1391,49 +1429,96 @@ async fn a_partition_takes_no_key_over_once_its_registry_was_copied_for_a_move()
         .await
         .expect("the end of the move wakes the waiting key")
         .expect("the owner that stays takes the key over");
-    assert_eq!(claimed, incarnation, "a claimed key keeps its branch");
+    assert_eq!(
+        Some(claimed),
+        held.incarnation_of(&moved.key),
+        "a claimed key keeps its branch"
+    );
     assert!(Registry::of(&claimant).await.names(&moved.key));
     assert!(!Registry::of(&holder).await.names(&moved.key));
 }
 
-/// The copy waits for the decision its owner is making, so a key that is being taken over when the
-/// move asks for the copy is in it.
+/// A partition that takes a key over leaves its own owner free while it waits for the partition that
+/// holds the key. The copy waits for the whole claim all the same, so a key that is being taken over
+/// when the move asks for the copy is in it.
 #[nervix_primitives::test]
 async fn a_key_that_is_being_taken_over_when_the_copy_is_asked_for_is_in_it() {
     let moved = MovedKey::of_the_growth();
-    let planned = PlannedMove::of(
-        Declaration::of(Partitions::FourGrownFromTwo),
-        moved.claimant,
-    )
-    .await;
+    let planned = PlannedMove::during_the_growth(&moved, moved.claimant).await;
     let holder = planned.partition(moved.holder);
-    let incarnation = holder.place(&moved.key, at(1)).await;
+    let held = Registry::of(&holder).await;
+    planned.hold().await;
 
+    let default = domain("default");
+    let entity = planned.entity();
     let deciding = holder.service.owner.lock().await;
     let mut placing = pin!(planned.place(&moved.key, at(2)));
     assert!(
         poll!(placing.as_mut()).is_pending(),
         "the partition asks for the key and waits for its holder"
     );
-    let mut copying = pin!(planned.copy());
+    let mut copying = pin!(planned.runtime.copy_parametrizer_partition_for_move(
+        &planned.coordination,
+        &default,
+        &entity,
+        planned.moving,
+    ));
     assert!(
         poll!(copying.as_mut()).is_pending(),
-        "the copy waits for the partition's decision"
+        "the copy waits for the claim to end"
     );
     drop(deciding);
 
     let (placed, copied) = timeout(WAIT, join(placing, copying))
         .await
-        .expect("the copy follows the decision");
+        .expect("the copy follows the claim");
     assert_eq!(
-        placed.expect("the partition takes the key over"),
-        incarnation,
+        Some(placed.expect("the partition takes the key over")),
+        held.incarnation_of(&moved.key),
         "a claimed key keeps its branch"
     );
+    let copied = Registry::copied_in(&copied.expect("the owner copies its registry for the move"));
     assert!(
         copied.names(&moved.key),
         "the copy misses the key: {copied:?}"
     );
+}
+
+/// A key can wait for a move of a partition that is not its own any more: the partition that takes
+/// it over asks the one that holds it, and that one is on its way to another node.
+#[nervix_primitives::test]
+async fn a_key_waits_while_the_partition_that_holds_it_moves() {
+    let moved = MovedKey::of_the_growth();
+    let planned = PlannedMove::during_the_growth(&moved, moved.holder).await;
+    let holder = planned.partition(moved.holder);
+    let claimant = planned.partition(moved.claimant);
+    let copied = planned.copy().await;
+
+    let mut placing = pin!(planned.place(&moved.key, at(2)));
+    let answered = poll!(placing.as_mut());
+    assert_eq!(
+        Registry::of(&holder).await,
+        copied,
+        "the partition releases no key once its registry was copied for a move"
+    );
+    assert!(
+        !Registry::of(&claimant).await.names(&moved.key),
+        "the partition that asks for the key begins no other branch of it"
+    );
+    assert!(answered.is_pending(), "the key waits until the move ends");
+
+    planned.give_up().await;
+    let claimed = timeout(WAIT, placing)
+        .await
+        .expect("the end of the move wakes the waiting key")
+        .expect("the owner that stays releases the key");
+    assert_eq!(
+        Some(claimed),
+        copied.incarnation_of(&moved.key),
+        "a claimed key keeps its branch"
+    );
+    assert!(Registry::of(&claimant).await.names(&moved.key));
+    assert!(!Registry::of(&holder).await.names(&moved.key));
 }
 
 /// A partition that is on its way to another node gives no key to another partition: its next owner
@@ -1441,10 +1526,8 @@ async fn a_key_that_is_being_taken_over_when_the_copy_is_asked_for_is_in_it() {
 #[nervix_primitives::test]
 async fn a_partition_releases_no_key_once_its_registry_was_copied_for_a_move() {
     let moved = MovedKey::of_the_growth();
-    let planned =
-        PlannedMove::of(Declaration::of(Partitions::FourGrownFromTwo), moved.holder).await;
+    let planned = PlannedMove::during_the_growth(&moved, moved.holder).await;
     let holder = planned.partition(moved.holder);
-    holder.place(&moved.key, at(1)).await;
     let copied = planned.copy().await;
 
     let answered = planned.claim(&moved, PartitionClaimStep::Release).await;
@@ -1471,10 +1554,8 @@ async fn a_partition_releases_no_key_once_its_registry_was_copied_for_a_move() {
 #[nervix_primitives::test]
 async fn a_partition_forgets_no_key_once_its_registry_was_copied_for_a_move() {
     let moved = MovedKey::of_the_growth();
-    let planned =
-        PlannedMove::of(Declaration::of(Partitions::FourGrownFromTwo), moved.holder).await;
+    let planned = PlannedMove::during_the_growth(&moved, moved.holder).await;
     let holder = planned.partition(moved.holder);
-    holder.place(&moved.key, at(1)).await;
     planned
         .claim(&moved, PartitionClaimStep::Release)
         .await
@@ -1506,10 +1587,8 @@ async fn a_partition_forgets_no_key_once_its_registry_was_copied_for_a_move() {
 #[nervix_primitives::test]
 async fn a_claim_changes_nothing_at_an_owner_that_was_replaced_while_it_waited() {
     let moved = MovedKey::of_the_growth();
-    let planned =
-        PlannedMove::of(Declaration::of(Partitions::FourGrownFromTwo), moved.holder).await;
+    let planned = PlannedMove::during_the_growth(&moved, moved.holder).await;
     let replaced = planned.partition(moved.holder);
-    replaced.place(&moved.key, at(1)).await;
     let decided = Registry::of(&replaced).await;
 
     let mut claiming = pin!(planned.claim(&moved, PartitionClaimStep::Release));
