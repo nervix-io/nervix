@@ -29,10 +29,14 @@ pub(crate) fn wait_limit_clause<'src>()
     let enforce = kw_phrase2(Identifier::Enforce, Identifier::After)
         .ignore_then(wait_limit_duration())
         .map(|after| WaitLimit::Enforce { after });
-    let cancel = kw_phrase2(Identifier::Cancel, Identifier::After)
-        .ignore_then(wait_limit_duration())
-        .map(|after| WaitLimit::Cancel { after });
+    let cancel = cancel_after_clause().map(|after| WaitLimit::Cancel { after });
     choice((enforce, cancel))
+}
+
+/// `CANCEL AFTER <duration>` alone, for a statement with nothing to force through.
+pub(crate) fn cancel_after_clause<'src>()
+-> impl Parser<'src, &'src [Token], Duration, extra::Err<ParseError<'src>>> + Clone {
+    kw_phrase2(Identifier::Cancel, Identifier::After).ignore_then(wait_limit_duration())
 }
 
 /// The duration of a wait limit. A zero duration is valid: it enforces or cancels at once.
@@ -47,5 +51,8 @@ fn wait_limit_duration<'src>()
     })
 }
 
+/// The clause completion offers where a statement can still say when it is called off.
+pub(crate) const CANCEL_AFTER_CLAUSE: &str = "CANCEL AFTER";
+
 /// The clauses completion offers where a statement can still take a wait limit, in sorted order.
-pub(crate) const WAIT_LIMIT_CLAUSES: [&str; 2] = ["CANCEL AFTER", "ENFORCE AFTER"];
+pub(crate) const WAIT_LIMIT_CLAUSES: [&str; 2] = [CANCEL_AFTER_CLAUSE, "ENFORCE AFTER"];

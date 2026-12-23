@@ -39,6 +39,7 @@ pub use data_plane_settings::*;
 mod decimal_type;
 mod domain_clock;
 mod domain_stop;
+mod domain_sync;
 mod duration_text;
 mod duration_value;
 mod emitter;
@@ -111,6 +112,7 @@ mod state_inspection;
 mod state_inspection_catalog;
 mod state_inspection_settings;
 mod statement;
+mod sync_report;
 mod timestamp;
 mod udf;
 mod unit_placement;
@@ -337,6 +339,9 @@ pub use domain_stop::{
     LICENSING_STOP_ENFORCE_AFTER, NodeStopReport, OperatorStopRequest, StopCut, StopCutKind,
     StopCutReason, StopCuts, StopEnding, StopReport, StopRequest, StopRequestAdmission,
     StopRequestId, StopWithdrawal,
+};
+pub use domain_sync::{
+    PartitionSyncLevel, SyncDomain, SyncLevel, SyncReplicas, SyncReplicasError, SyncTarget,
 };
 pub use duration_text::{DurationTextError, DurationTextUnit, parse_duration_text};
 pub use duration_value::{
@@ -565,6 +570,10 @@ pub use statement::{
     Statement, StopDomain, SubscriptionBinding, SubscriptionDeliveryBehavior, SubscriptionLiteral,
     UncordonNode, UniquelyKindedModel, UploadResource, VhostTlsResource, WireSchemaLookup,
     default_relay_buffer,
+};
+pub use sync_report::{
+    PartitionSync, PartitionSyncOutcome, SyncCancellation, SyncCounts, SyncEnding, SyncFailure,
+    SyncReport, SyncWait, SyncedPartition,
 };
 pub use timestamp::{AtomicTimestamp, Timestamp, TimestampError};
 pub use udf::{CreateUdf, UdfArgument, UdfLanguage, UdfReturn};

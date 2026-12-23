@@ -109,6 +109,40 @@ impl Runtime {
         self.inner.state_replication_routing.retire(placement);
     }
 
+    /// Store and publish the branch list `placement` places as the last reader of a suspended
+    /// ingestor left it, unless this node's store and its replicas can read it already. Nothing
+    /// changes the list while the ingestor's plan suspends it, and the schedule may have carried it
+    /// here from another owner.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a sync saves the list of an ingestor without a reader once"
+        )
+    )]
+    pub(in crate::runtime) fn save_suspended_branch_list(
+        &self,
+        placement: RuntimeStatePlacement,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
+        let Some(kept) = self.restorable_branch_lru_snapshot(&placement)? else {
+            return Ok(());
+        };
+        let RestorableBranchLifecycle { snapshot, .. } = kept;
+        let revision = nervix_models::CheckpointRevision::new(
+            placement.checkpoint_lineage.current(),
+            snapshot.lsm,
+        );
+        let stored = match self.inner.state_store.as_ref() {
+            Some(store) => store.latest_checkpoint_revision(&placement)?,
+            None => None,
+        };
+        if stored >= Some(revision) && self.publishes_branch_list(&placement, snapshot.lsm) {
+            return Ok(());
+        }
+        let _publication = self.backup_publication(&placement.domain);
+        self.persist_branch_lru_snapshot(placement, snapshot)
+    }
+
     /// Withdraw the state this unit kept for a branch a key's claimant had released, now that the
     /// branch's partition has removed it. The branch stopped at its release, so no task of it empties
     /// its last checkpoint as a removed branch's does.
@@ -161,7 +195,7 @@ impl Runtime {
             .inner
             .state_snapshot_tasks
             .spawn(&placement.domain, async move {
-                runtime
+                let _saved = runtime
                     .persist_stopped_branch_state(&state, &store, &())
                     .await;
             });

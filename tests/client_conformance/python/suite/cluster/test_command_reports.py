@@ -1,5 +1,6 @@
-"""The typed reports of a DROP and a STOP: what a dropped entity discarded, and how a stop ended and
-what it cut. Each test creates the graph it drops or stops."""
+"""The typed reports of a DROP, a STOP and a SYNC: what a dropped entity discarded, how a stop ended
+and what it cut, and how far each partition of a domain came. Each test creates the graph it drops,
+stops or saves."""
 
 from __future__ import annotations
 
@@ -75,7 +76,8 @@ def test_a_drop_report_says_what_the_dropped_entity_discarded(
     assert configuration.drop_report.entities[0].discarded == {}
     completed(session, f"CREATE SCHEMA unused_{unique} ( id U32 );")
     assert execute(session, f"DROP SCHEMA unused_{unique};").drop_report is None
-    assert execute(session, "SHOW NODES;").stop_report is None
+    other = execute(session, "SHOW NODES;")
+    assert (other.stop_report, other.sync_report) == (None, None)
 
 
 def test_a_stop_report_says_how_the_stop_ended_and_what_it_cut(
@@ -113,3 +115,71 @@ def test_a_stop_report_says_how_the_stop_ended_and_what_it_cut(
         assert isinstance(report, nx.StopReport)
         assert report.ending == nx.StopEnding.ENFORCED_BY_OPERATOR
         assert report.enforcing_request == enforced.execution_reference
+
+
+def test_a_sync_report_says_how_far_each_partition_came(
+    cluster: Cluster, session: nx.Session, unique: str
+) -> None:
+    domain = f"{cluster.domain}_sync_{unique}"
+    completed(session, f"CREATE UNPACED DOMAIN {domain};")
+    with cluster.connect(domain=domain) as owner:
+        completed(owner, "START;")
+        with rows_held_by_a_reorderer(owner, domain, unique) as reorderer:
+            # ANCHOR: sync_report
+            outcome = execute(owner, "SYNC DURABLE TO OWNER;")
+            assert outcome.disposition == nx.Disposition.COMPLETED, outcome.message
+            report = outcome.sync_report
+            assert isinstance(report, nx.SyncReport)
+            assert report.domain == domain
+            assert report.level == nx.SyncLevel.DURABLE_TO_OWNER
+            assert report.ending == nx.SyncEnding.REACHED
+            for partition in report.partitions:
+                assert isinstance(partition, nx.PartitionSync)
+                assert partition.outcome == nx.PartitionSyncOutcome.REACHED
+                assert partition.owner is not None
+            # The rows the reorderer holds back have no saved form, so no SYNC covers them.
+            (kept,) = report.unsaved
+            assert isinstance(kept, nx.UnsavedStates)
+            assert (kept.entity_kind, kept.entity) == ("REORDERER", reorderer)
+            assert kept.states == [nx.OwnershipStateComponent.REORDERER_ROWS]
+            # ANCHOR_END: sync_report
+            assert (report.level_replicas, report.cancel_after_nanos) == (None, None)
+            entities = [(partition.entity_kind, partition.entity) for partition in report.partitions]
+            assert entities == [
+                ("INGESTOR", f"readings_in_{unique}"),
+                ("REORDERER", reorderer),
+            ]
+            for partition in report.partitions:
+                unit = (partition.unit_kind, partition.unit_index)
+                assert unit == (nx.InspectionUnitKind.SINGLE, None)
+                assert partition.asked == 0
+                assert (partition.waiting_for, partition.failure) == (None, None)
+
+            def waits_for_more_servers() -> bool:
+                # ANCHOR: sync_report_cancelled
+                outcome = execute(owner, "SYNC IN MEMORY TO 8 REPLICAS CANCEL AFTER 1s;")
+                assert outcome.disposition == nx.Disposition.FAILED
+                report = outcome.sync_report
+                assert isinstance(report, nx.SyncReport)
+                assert report.ending == nx.SyncEnding.CANCELLED_BY_LIMIT
+                waits = []
+                for partition in report.partitions:
+                    assert partition.outcome == nx.PartitionSyncOutcome.CANCELLED
+                    assert partition.confirmed < partition.asked
+                    wait = partition.waiting_for
+                    assert isinstance(wait, nx.SyncWait)
+                    waits.append(wait)
+                # ANCHOR_END: sync_report_cancelled
+                assert report.level == nx.SyncLevel.IN_MEMORY_TO_REPLICAS
+                assert (report.level_replicas, report.cancel_after_nanos) == (8, 1_000_000_000)
+                if any(wait.kind != nx.SyncWaitKind.SERVERS for wait in waits):
+                    return False
+                assert len(waits) == 2
+                for wait in waits:
+                    # A server beside the owner keeps each copy, and the cluster has at most three.
+                    assert wait.assigned is not None and wait.assigned < 3
+                    assert (wait.states, wait.nodes) == (None, None)
+                return True
+
+            wait_until(waits_for_more_servers, "every partition waiting for more servers")
+            assert completed(owner, "STOP;").sync_report is None

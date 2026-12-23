@@ -166,6 +166,7 @@ mod domain_clock;
 mod domain_lifecycle;
 mod domain_start;
 mod domain_stop;
+mod domain_sync;
 mod entity_drop;
 mod entity_gate;
 mod entity_labels;
@@ -887,11 +888,13 @@ impl Application {
             fault_injection.clone(),
         ));
         runtime.attach_remote_dispatcher(cluster.clone(), interconnect.clone());
+        let domain_syncs = domain_sync::DomainSyncs::default();
         let node_observations = NodeObservations::new(
             runtime.executor().clone(),
             runtime.state_memory_observations(),
             interconnect.clone(),
             consensus.observer(),
+            domain_syncs.subscribe(),
             cluster.prerequisites_view(),
         );
         runtime
@@ -1126,6 +1129,7 @@ impl Application {
                 transaction_bindings: DashMap::with_hasher(RandomState::new()),
                 command_executions: Default::default(),
                 domain_stops: Default::default(),
+                domain_syncs,
                 transaction_executions: DashMap::with_hasher(RandomState::new()),
                 transaction_recovery: transaction::TransactionRecovery::new(
                     settings

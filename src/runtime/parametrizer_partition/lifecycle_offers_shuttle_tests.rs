@@ -2,9 +2,10 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** The invariant that every branch a partition's table creates is named by a later
-//!   offer of its registry, whenever the creation lands against the follow's read, offer and wait.
-//! - **Depends on.** The production follow of a partition's creations and the Shuttle runner of
-//!   the model harness.
+//!   offer of its registry, whenever the creation lands against the follow's read, offer and wait,
+//!   and that a registry a sync asked for names every branch created before the sync asked.
+//! - **Depends on.** The production follow of a partition's creations, the save requests of a
+//!   unit's writers and the Shuttle runner of the model harness.
 //! - **Must not know.** How the registry is stored or reaches a replica.
 
 #![cfg_attr(
@@ -15,20 +16,31 @@
 use std::time::Duration;
 
 use meticulous::OptionExt as _;
+use nervix_checkpoint_replication::SaveAnswer;
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_primitives::sync::{StdArc, watch};
 
-use super::{LifecycleAudience, RegistryOffers, follow_partition_creations};
+use super::{LifecycleAudience, RegistryOffers, RegistrySave, follow_partition_creations};
+use crate::runtime::unit_sync::UnitSaves;
 
 /// How many branches the partition creates while its offers follow.
 const CREATIONS: u64 = 2;
 
-/// The registry of a model partition that always has a replica. Each offer names the creations
-/// counted when it is made and tells the check how many that is, and a zero publication interval
-/// makes every offer owed due at once, so no timer takes part.
+/// The registry of a model partition that always has a replica. Each offer and each save names the
+/// creations counted when it is made and tells the check how many that is, and a zero publication
+/// interval makes every offer owed due at once, so no timer takes part.
 struct ModelRegistry {
     count: StdArc<watch::Sender<u64>>,
     offered: watch::Sender<u64>,
+}
+
+/// Count one more branch the model partition created.
+fn create(count: &watch::Sender<u64>) {
+    count.send_modify(|created| {
+        *created = created
+            .checked_add(1)
+            .assured("a model partition creates two branches");
+    });
 }
 
 impl RegistryOffers for ModelRegistry {
@@ -40,6 +52,12 @@ impl RegistryOffers for ModelRegistry {
         let named = *self.count.borrow();
         self.offered.send_replace(named);
         Some(named)
+    }
+
+    async fn save(&self) -> RegistrySave {
+        let entered = *self.count.borrow();
+        self.offered.send_replace(entered);
+        RegistrySave::Saved { entered }
     }
 
     fn interval(&self) -> Duration {
@@ -62,13 +80,10 @@ fn creations_racing_the_partition_offers() {
                 count: count.clone(),
                 offered,
             },
+            UnitSaves::default().join(),
         ));
         for _ in 0..CREATIONS {
-            count.send_modify(|created| {
-                *created = created
-                    .checked_add(1)
-                    .assured("a model partition creates two branches");
-            });
+            create(&count);
         }
         while *offers.borrow_and_update() < CREATIONS {
             offers
@@ -83,4 +98,46 @@ fn creations_racing_the_partition_offers() {
 #[test]
 fn shuttle_a_creation_racing_the_partition_offers_is_never_left_unoffered() {
     check_interleavings(creations_racing_the_partition_offers);
+}
+
+/// A sync asks for the registry once the partition created a branch, while the partition creates
+/// another one and makes the offers both ask for. However the request lands against an offer in
+/// hand, the sync is answered, and by then a stored registry names the branch created before it
+/// asked: an answer taken from an offer that began before the request would not have to.
+fn a_sync_racing_the_partition_offers() {
+    shuttle::future::block_on(async {
+        let (count, created) = watch::channel(0_u64);
+        let count = StdArc::new(count);
+        let (offered, offers) = watch::channel(0_u64);
+        let saves = UnitSaves::default();
+        let follow = nervix_primitives::task::spawn(follow_partition_creations(
+            created,
+            ModelRegistry {
+                count: count.clone(),
+                offered,
+            },
+            saves.join(),
+        ));
+        let beside = nervix_primitives::task::spawn({
+            let count = count.clone();
+            async move { create(&count) }
+        });
+        create(&count);
+        let created_before = *count.borrow();
+        assert_eq!(saves.ask().answer().await, SaveAnswer::Saved);
+        let named = *offers.borrow();
+        assert!(
+            named >= created_before,
+            "the sync was answered with {named} of the {created_before} branches created before it"
+        );
+        beside
+            .await
+            .expect("the partition creates its other branch");
+        follow.abort();
+    });
+}
+
+#[test]
+fn shuttle_a_sync_racing_the_partition_offers_gets_every_branch_created_before_it() {
+    check_interleavings(a_sync_racing_the_partition_offers);
 }

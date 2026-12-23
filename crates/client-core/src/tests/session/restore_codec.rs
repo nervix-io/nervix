@@ -703,6 +703,7 @@ async fn assert_retry_preserves_the_original_archive(reply: ScriptedReply) {
             restore: None,
             drop_report: None,
             stop_report: None,
+            sync_report: None,
         })),
     }
     .encode(&limits())

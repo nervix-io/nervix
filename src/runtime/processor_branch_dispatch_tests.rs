@@ -55,6 +55,7 @@ async fn report_of_dispatched_input(
             template: &template,
             domain_clock,
             held_rows: &continuing_held_rows(),
+            saves: &UnitSaves::default(),
         },
         instances,
         input_relay,

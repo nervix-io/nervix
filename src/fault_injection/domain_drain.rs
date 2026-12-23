@@ -3,9 +3,9 @@
 //! Layer: test harness, outside the product layer order.
 //! - **Owns.** A scenario's observation that the drain of a paused domain, or of a backup cut,
 //!   found some node still holding work, a paused domain's drain a scenario forces to time out,
-//!   the questions of those drains, of a drop's report and of a domain's stop, that a test holds
-//!   on one node as they arrive, and the count of questions a stopping domain's owner asked its
-//!   nodes.
+//!   the questions of those drains, of a drop's report, of a domain's stop and of a `SYNC`, that a
+//!   test holds on one node as they arrive, and the count of questions a stopping domain's owner
+//!   asked its nodes.
 //! - **Depends on.** Vocabulary identities, the drain exchange's questions and the shared test
 //!   pause.
 //! - **Must not know.** Domain pauses, backup cuts or the runtime.
@@ -48,6 +48,10 @@ pub enum HeldDomainQuestion {
     PartitionTransition,
     /// The question that has a node deliver the records another node's hold waits for.
     RecordDelivery,
+    /// The leader's question that has a unit's owner save the unit and see it copied.
+    UnitSync,
+    /// The owner's question that has a replica copy what the owner saved of a unit.
+    UnitCopy,
 }
 
 impl HeldDomainQuestion {
@@ -63,6 +67,8 @@ impl HeldDomainQuestion {
             DrainWatch::StopReport(_) => Some(Self::StopReport),
             DrainWatch::PartitionTransition(_) => Some(Self::PartitionTransition),
             DrainWatch::RecordDelivery(_) => Some(Self::RecordDelivery),
+            DrainWatch::UnitSync(_) => Some(Self::UnitSync),
+            DrainWatch::UnitCopy(_) => Some(Self::UnitCopy),
         }
     }
 }

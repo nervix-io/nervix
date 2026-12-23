@@ -665,6 +665,7 @@ async fn end_branch_at_once(window: &PublishedWindow) {
             PublishedBranchState::WindowProcessor(window.state.clone()),
             snapshot_requests,
             (),
+            &UnitSaves::default(),
         )
         .expect("a persisting runtime starts a snapshot task");
     drop(branch_requests);
@@ -806,6 +807,7 @@ async fn a_stopping_runtime_has_the_snapshot_task_of_a_silent_branch_write_and_e
             PublishedBranchState::WindowProcessor(window.state.clone()),
             snapshot_requests,
             (),
+            &UnitSaves::default(),
         )
         .expect("a persisting runtime starts a snapshot task");
     assert_eq!(window.persisted_revision(), None);
@@ -888,6 +890,7 @@ async fn a_stopping_domain_does_not_wait_for_another_domains_snapshot_task() {
             PublishedBranchState::WindowProcessor(window.state.clone()),
             snapshot_requests,
             (),
+            &UnitSaves::default(),
         )
         .expect("a persisting runtime starts a snapshot task");
     let other = domain("other");
@@ -1026,8 +1029,8 @@ async fn a_stopping_domain_waits_however_long_it_takes_for_a_materialized_relays
             Unit::SINGLE,
         ),
         PlacementTasks {
-            replication: Vec::new(),
             checkpoints: vec![writer],
+            ..PlacementTasks::default()
         },
     );
     let holders = hold_bulk_memory(checkpoints.runtime.executor());
@@ -1148,8 +1151,8 @@ async fn a_stopping_domain_writes_a_materialized_relays_last_checkpoint_once_its
             Unit::SINGLE,
         ),
         PlacementTasks {
-            replication: Vec::new(),
             checkpoints: vec![writer],
+            ..PlacementTasks::default()
         },
     );
 

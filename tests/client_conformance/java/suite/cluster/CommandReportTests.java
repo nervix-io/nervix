@@ -13,8 +13,9 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 /**
- * The typed reports of a DROP and a STOP: what a dropped entity discarded, and how a stop ended and
- * what it cut. Each test creates the graph it drops or stops.
+ * The typed reports of a DROP, a STOP and a SYNC: what a dropped entity discarded, how a stop ended
+ * and what it cut, and how far each partition of a domain came. Each test creates the graph it drops,
+ * stops or saves.
  */
 @Tag("cluster")
 public final class CommandReportTests {
@@ -44,6 +45,7 @@ public final class CommandReportTests {
             try (var outcome = session.command("SHOW NODES;", cancel)) {
                 assertNull(outcome.dropReport());
                 assertNull(outcome.stopReport());
+                assertNull(outcome.syncReport());
             }
         }
     }
@@ -91,6 +93,96 @@ public final class CommandReportTests {
                 assertEquals(outcome.executionReference(), outcome.stopReport().enforcingRequest());
             }
         }
+    }
+
+    @Test
+    void aSyncReportSaysHowFarEachPartitionCame() throws Exception {
+        var cluster = new Cluster();
+        String reorderer = cluster.unique("held");
+        String domain = cluster.domain + "_" + cluster.unique("sync");
+        try (var session = cluster.connect()) {
+            completed(session, "CREATE UNPACED DOMAIN " + domain + ";");
+        }
+        try (var owner = cluster.connect(cluster.server, domain); var cancel = deadline()) {
+            completed(owner, "START;");
+            try (var writing = rowsHeldByAReorderer(owner, domain, reorderer)) {
+                assertNotNull(writing);
+                // ANCHOR: sync_report
+                Nervix.SyncReport report;
+                try (var outcome = owner.command("SYNC DURABLE TO OWNER;", cancel)) {
+                    assertEquals(Nervix.Disposition.COMPLETED, outcome.disposition(), outcome.message());
+                    report = outcome.syncReport();
+                }
+                assertNotNull(report);
+                assertEquals(domain, report.domain());
+                assertEquals(Nervix.SyncLevel.DURABLE_TO_OWNER, report.level());
+                assertEquals(Nervix.SyncEnding.REACHED, report.ending());
+                for (Nervix.PartitionSync partition : report.partitions()) {
+                    assertEquals(Nervix.PartitionSyncOutcome.REACHED, partition.outcome());
+                    assertNotNull(partition.owner());
+                }
+                // The rows the reorderer holds back have no saved form, so no SYNC covers them.
+                assertEquals(1, report.unsaved().size());
+                Nervix.UnsavedStates kept = report.unsaved().getFirst();
+                assertEquals("REORDERER", kept.entityKind());
+                assertEquals(reorderer, kept.entity());
+                assertEquals(List.of(Nervix.OwnershipStateComponent.REORDERER_ROWS), kept.states());
+                // ANCHOR_END: sync_report
+                assertNull(report.levelReplicas());
+                assertNull(report.cancelAfterNanos());
+                List<String> entities = new ArrayList<>();
+                for (Nervix.PartitionSync partition : report.partitions()) {
+                    entities.add(partition.entityKind() + " " + partition.entity());
+                    assertEquals(Nervix.InspectionUnitKind.SINGLE, partition.unitKind());
+                    assertNull(partition.unitIndex());
+                    assertEquals(0, partition.asked());
+                    assertNull(partition.waitingFor());
+                    assertNull(partition.failure());
+                }
+                assertEquals(List.of("INGESTOR readings_in_" + reorderer, "REORDERER " + reorderer), entities);
+                waitUntil(() -> everyPartitionWaitsForMoreServers(owner), "no partition waited for more servers");
+                try (var outcome = owner.command("STOP;", cancel)) {
+                    assertEquals(Nervix.Disposition.COMPLETED, outcome.disposition(), outcome.message());
+                    assertNull(outcome.syncReport());
+                }
+            }
+        }
+    }
+
+    /**
+     * Asks for more replicas than the cluster has servers, which only the statement's own limit ends.
+     * A partition that was still saving then waited for that, so the caller asks again.
+     */
+    private static boolean everyPartitionWaitsForMoreServers(Nervix.Session owner) {
+        // ANCHOR: sync_report_cancelled
+        Nervix.SyncReport report;
+        try (var cancel = deadline();
+                var outcome = owner.command("SYNC IN MEMORY TO 8 REPLICAS CANCEL AFTER 1s;", cancel)) {
+            assertEquals(Nervix.Disposition.FAILED, outcome.disposition());
+            report = outcome.syncReport();
+        }
+        assertNotNull(report);
+        assertEquals(Nervix.SyncEnding.CANCELLED_BY_LIMIT, report.ending());
+        List<Nervix.SyncWait> waits = new ArrayList<>();
+        for (Nervix.PartitionSync partition : report.partitions()) {
+            assertEquals(Nervix.PartitionSyncOutcome.CANCELLED, partition.outcome());
+            assertTrue(partition.confirmed() < partition.asked());
+            assertNotNull(partition.waitingFor());
+            waits.add(partition.waitingFor());
+        }
+        // ANCHOR_END: sync_report_cancelled
+        assertEquals(Nervix.SyncLevel.IN_MEMORY_TO_REPLICAS, report.level());
+        assertEquals(8L, report.levelReplicas());
+        assertEquals(1_000_000_000L, report.cancelAfterNanos());
+        for (Nervix.SyncWait wait : waits) {
+            if (wait.kind() != Nervix.SyncWaitKind.SERVERS) return false;
+            // A server beside the owner keeps each copy, and the cluster has at most three.
+            assertTrue(wait.assigned() < 3);
+            assertNull(wait.states());
+            assertNull(wait.nodes());
+        }
+        assertEquals(2, waits.size());
+        return true;
     }
 
     /**

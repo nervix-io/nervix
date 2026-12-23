@@ -119,6 +119,120 @@ public final class Nervix {
         public int code() { return code; }
         static StopCutReason of(int code) { return decode(values(), code); }
     }
+    /** The safety a SYNC asked for: where the state of every partition had to be. */
+    public enum SyncLevel implements Coded {
+        /** On the disk of the server that runs the partition. */
+        DURABLE_TO_OWNER(1),
+        /** On the disk of the server that runs the partition, and on the disks of as many replicas as the statement named. */
+        DURABLE_TO_REPLICAS(2),
+        /** On the disk of the server that runs the partition, and on the disks of as many replicas as the cluster keeps of every partition. */
+        DURABLE_TO_ALL_REPLICAS(3),
+        /** On as many replicas as the statement named, at least in memory. */
+        IN_MEMORY_TO_REPLICAS(4),
+        /** On as many replicas as the cluster keeps of every partition, at least in memory. */
+        IN_MEMORY_TO_ALL_REPLICAS(5);
+        private final int code;
+        SyncLevel(int code) { this.code = code; }
+        public int code() { return code; }
+        static SyncLevel of(int code) { return decode(values(), code); }
+    }
+    /** How a SYNC ended. */
+    public enum SyncEnding implements Coded {
+        /** Every partition reached the level. */
+        REACHED(1),
+        /** CANCEL from any session, or the interruption of the one that waited, called it off. */
+        CANCELLED_BY_REQUEST(2),
+        /** Its own CANCEL AFTER passed. */
+        CANCELLED_BY_LIMIT(3),
+        /** The domain began to stop, which never waits for a SYNC. */
+        CANCELLED_BY_STOP(4),
+        /** The server that ran it no longer leads the cluster, and the new leader does not go on with it. */
+        CANCELLED_BY_LEADERSHIP_LOSS(5),
+        /** A partition can no longer reach the level, so it ended without waiting for the others. */
+        FAILED(6);
+        private final int code;
+        SyncEnding(int code) { this.code = code; }
+        public int code() { return code; }
+        static SyncEnding of(int code) { return decode(values(), code); }
+    }
+    /** Whether one partition reached the level a SYNC asked for. */
+    public enum PartitionSyncOutcome implements Coded {
+        /** Everything the partition held at the request is where the level asks for it. */
+        REACHED(1),
+        /** The statement ended while the partition still waited. */
+        CANCELLED(2),
+        /** The partition can no longer reach the level for what it held at the request. */
+        FAILED(3);
+        private final int code;
+        PartitionSyncOutcome(int code) { this.code = code; }
+        public int code() { return code; }
+        static PartitionSyncOutcome of(int code) { return decode(values(), code); }
+    }
+    /** What a cancelled partition was waiting for. */
+    public enum SyncWaitKind implements Coded {
+        /** A server to run it: none did. */
+        NO_OWNER(1),
+        /** The server that runs it, which had not begun to save it: it took the partition over, started it, or could not be reached. */
+        OWNER(2),
+        /** The server that runs it, which was saving some of its states. */
+        SAVE(3),
+        /** Memory or a free worker on the server that runs it, to save some of its states with. */
+        CAPACITY(4),
+        /** More servers to keep a copy: the cluster has fewer than the level asks for. */
+        SERVERS(5),
+        /** Replicas that had not confirmed their copies yet. */
+        REPLICAS(6);
+        private final int code;
+        SyncWaitKind(int code) { this.code = code; }
+        public int code() { return code; }
+        static SyncWaitKind of(int code) { return decode(values(), code); }
+    }
+    /** Why a partition can no longer reach the level a SYNC asked for. */
+    public enum SyncFailure implements Coded {
+        /** The server that ran the partition was lost. The copy that took its place may lack what changed before the request. */
+        OWNER_LOST(1),
+        /** The server that runs the partition could not save its state. */
+        SAVE_FAILED(2);
+        private final int code;
+        SyncFailure(int code) { this.code = code; }
+        public int code() { return code; }
+        static SyncFailure of(int code) { return decode(values(), code); }
+    }
+    /** A state a graph node keeps. */
+    public enum OwnershipStateComponent implements Coded {
+        /** The metrics a graph node aggregates over its branches. */
+        BRANCH_AGGREGATED(1),
+        /** The branches a graph node has, which name the branches whose own states it keeps. */
+        BRANCH_LIFECYCLE(2),
+        /** The keys a deduplicator has seen within its time. */
+        DEDUPLICATOR(3),
+        /** The positions a Kafka topic ingestor has read, which the domain keeps. */
+        KAFKA_OFFSETS(4),
+        /** The rows of a relay's materialized state. */
+        MATERIALIZED_RELAY(5),
+        /** What a WASM processor's guest saved. */
+        WASM_PROCESSOR(6),
+        /** The windows a window processor has open. */
+        WINDOW_PROCESSOR(7),
+        /** The tensors an inferencer carries from one message to the next. */
+        INFERENCER(8),
+        /** Rows a reorderer holds until their release time. */
+        REORDERER_ROWS(9),
+        /** Records a correlator holds until their partner arrives. */
+        CORRELATOR_RECORDS(10),
+        /** Messages a REQUIRED WAIT retains until their state is present. */
+        REQUIRED_WAIT_MESSAGES(11),
+        /** Records an emitter has not completed at its completion point: the publish confirmation, or the commit. */
+        EMITTER_UNCOMMITTED_RECORDS(12),
+        /** Rows an Iceberg emitter staged for its next commit. */
+        ICEBERG_STAGED_ROWS(13),
+        /** What an ingestor's RATE LIMIT still allows. */
+        RATE_LIMIT_ALLOWANCES(14);
+        private final int code;
+        OwnershipStateComponent(int code) { this.code = code; }
+        public int code() { return code; }
+        static OwnershipStateComponent of(int code) { return decode(values(), code); }
+    }
     /** A typed refusal to read graph state; an empty page has no refusal. */
     public enum InspectionRejection implements Coded {
         UNKNOWN_ENTITY(1), NOT_MATERIALIZED(2), INVALID_SELECTION(3), INVALID_LIMIT(4), STALE_CONTINUATION(5), OWNER_UNAVAILABLE(6), NOT_READY(7), DEADLINE(8), REPLY_TOO_LARGE(9), UNKNOWN_TABLE(10), UNKNOWN_COLUMN(11), INVALID_CONDITION(12);
@@ -609,6 +723,96 @@ public final class Nervix {
             this(entityKind, entity, StopCutKind.of(Math.toIntExact(numbers[0])), StopCutReason.of(Math.toIntExact(numbers[1])), numbers[2]);
         }
     }
+    /**
+     * How a SYNC ended, how far each partition came, and what the domain keeps that no save covers.
+     *
+     * @param domain the domain whose state the statement saved
+     * @param level the safety the statement asked for
+     * @param levelReplicas how many replicas of each partition the statement named, or null for a
+     *     level that names no number
+     * @param ending how the statement ended
+     * @param cancelAfterNanos the CANCEL AFTER that passed, or null unless it ended the statement;
+     *     nanoseconds that retain unsigned bits
+     * @param partitions every partition whose state is saved, once each, ordered by its entity's
+     *     kind's text, such as window_processor, then by the entity's name, then by the unit and then
+     *     by the owner
+     * @param unsaved every graph node that keeps a state with no saved form, ordered by its kind's
+     *     text and then by its name
+     */
+    public record SyncReport(String domain, SyncLevel level, Long levelReplicas, SyncEnding ending, Long cancelAfterNanos, List<PartitionSync> partitions, List<UnsavedStates> unsaved) {
+        SyncReport(Object[] fields) {
+            this((String) fields[0], (long[]) fields[1], (Long) fields[2], (Long) fields[3], (Object[]) fields[4], (Object[]) fields[5]);
+        }
+        private SyncReport(String domain, long[] numbers, Long levelReplicas, Long cancelAfterNanos, Object[] partitions, Object[] unsaved) {
+            this(domain, SyncLevel.of(Math.toIntExact(numbers[0])), levelReplicas, SyncEnding.of(Math.toIntExact(numbers[1])), cancelAfterNanos, partitions(partitions), unsaved(unsaved));
+        }
+        private static List<PartitionSync> partitions(Object[] partitions) {
+            return Arrays.stream(partitions).map(partition -> new PartitionSync((Object[]) partition)).toList();
+        }
+        private static List<UnsavedStates> unsaved(Object[] unsaved) {
+            return Arrays.stream(unsaved).map(entity -> new UnsavedStates((Object[]) entity)).toList();
+        }
+    }
+    /**
+     * One partition a SYNC covered, and how it ended. One server runs a unit of a graph node, so a
+     * unit is one partition. The exception is a graph node that runs on every server, such as an
+     * HTTP endpoint's ingestor: its unit is a partition on each of them, and no replica copies its
+     * state.
+     *
+     * @param entityKind the entity's kind as Plexus names it, such as WINDOW PROCESSOR
+     * @param entity the entity's name
+     * @param unitKind which kind of the entity's execution units the partition is
+     * @param unitIndex the unit's number among the entity's partitions or instances, retaining
+     *     unsigned bits, or null for its single unit
+     * @param owner the server that ran the partition last, its new one after a move and the lost one
+     *     after a loss, or null while no server ran it
+     * @param confirmed how many replicas confirmed the partition's whole state at the level
+     * @param asked how many replicas had to confirm it: as many as the level asks for, and none for
+     *     a graph node that runs on every server
+     * @param outcome whether the partition reached the level
+     * @param waitingFor what the partition was waiting for, or null unless it was cancelled
+     * @param failure why the partition can no longer reach the level, or null unless it failed
+     */
+    public record PartitionSync(String entityKind, String entity, InspectionUnitKind unitKind, Long unitIndex, String owner, long confirmed, long asked, PartitionSyncOutcome outcome, SyncWait waitingFor, SyncFailure failure) {
+        PartitionSync(Object[] fields) {
+            this((String) fields[0], (String) fields[1], (long[]) fields[2], (Long) fields[3], (String) fields[4], (Object[]) fields[5], (Long) fields[6]);
+        }
+        private PartitionSync(String entityKind, String entity, long[] numbers, Long unitIndex, String owner, Object[] waitingFor, Long failure) {
+            this(entityKind, entity, InspectionUnitKind.of(Math.toIntExact(numbers[0])), unitIndex, owner, numbers[2], numbers[3], PartitionSyncOutcome.of(Math.toIntExact(numbers[1])), waitingFor == null ? null : new SyncWait(waitingFor), failure == null ? null : SyncFailure.of(Math.toIntExact(failure)));
+        }
+    }
+    /**
+     * What a partition was waiting for when its SYNC ended.
+     *
+     * @param kind what it was waiting for
+     * @param states the states that still had to be saved, at least one and in declared order, or
+     *     null unless the partition waited for a save or for the capacity to save with
+     * @param assigned how many servers keep a copy of the partition, fewer than the level asks for,
+     *     or null unless it waited for more of them
+     * @param nodes the servers that keep a copy and had not confirmed it, at least one and in name
+     *     order, or null unless the partition waited for them
+     */
+    public record SyncWait(SyncWaitKind kind, List<OwnershipStateComponent> states, Long assigned, List<String> nodes) {
+        SyncWait(Object[] fields) {
+            this(SyncWaitKind.of(Math.toIntExact(((long[]) fields[0])[0])), fields[1] == null ? null : UnsavedStates.states((long[]) fields[1]), (Long) fields[2], fields[3] == null ? null : values((Object[]) fields[3], String.class));
+        }
+    }
+    /**
+     * The states one graph node keeps that have no saved form, so neither a SYNC nor the regular
+     * schedule saves them.
+     *
+     * @param entityKind the entity's kind as Plexus names it, such as REORDERER
+     * @param entity the entity's name
+     * @param states the states, at least one and in declared order
+     */
+    public record UnsavedStates(String entityKind, String entity, List<OwnershipStateComponent> states) {
+        UnsavedStates(Object[] fields) {
+            this((String) fields[0], (String) fields[1], states((long[]) fields[2]));
+        }
+        private static List<OwnershipStateComponent> states(long[] codes) {
+            return Arrays.stream(codes).mapToObj(code -> OwnershipStateComponent.of(Math.toIntExact(code))).toList();
+        }
+    }
     public record PacedClock(long generation, long periodNanos, long skewNanos, long logicalOrigin, long utcAnchor, double rate) {}
     public record Tick(long generation, long id, long logicalBoundary, long authorityUtc, long servingLogical) {}
     public record AdmissionWindow(long earliestCenter, long latestCenter) {}
@@ -908,6 +1112,13 @@ public final class Nervix {
         /** How the stop this command requested ended and what it cut, or null for another command. */
         public StopReport stopReport() {
             return read(p -> { Object[] fields = Native.outcomeStopReport(p); return fields == null ? null : new StopReport(fields); });
+        }
+        /**
+         * How the SYNC this command ran ended and how far each partition came, whether it completed,
+         * was cancelled or failed, or null for another command.
+         */
+        public SyncReport syncReport() {
+            return read(p -> { Object[] fields = Native.outcomeSyncReport(p); return fields == null ? null : new SyncReport(fields); });
         }
         public EntityLabelsInspection entityLabels() {
             return read(p -> { long handle = Native.outcomeEntityLabels(p); return handle == 0 ? null : new EntityLabelsInspection(handle); });

@@ -56,6 +56,7 @@ async fn window_processor_snapshot_task_persists_published_state_on_interval() {
             PublishedBranchState::WindowProcessor(state.clone()),
             snapshot_request_tx,
             (),
+            &UnitSaves::default(),
         )
         .expect("persisted runtime should spawn a snapshot task");
     let live_state = WindowProcessorState::new(

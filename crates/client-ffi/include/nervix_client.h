@@ -74,6 +74,7 @@ typedef struct nx_entity_labels nx_entity_labels;
 typedef struct nx_node_inspection nx_node_inspection;
 typedef struct nx_drop_report nx_drop_report;
 typedef struct nx_stop_report nx_stop_report;
+typedef struct nx_sync_report nx_sync_report;
 typedef enum {
     NX_ENTITY_LABEL_VIEW_COMMITTED = 1,
     NX_ENTITY_LABEL_VIEW_STAGED = 2
@@ -615,6 +616,118 @@ typedef enum nx_stop_cut_reason {
     NX_STOP_CUT_REASON_SESSION_ENDED = 3
 } nx_stop_cut_reason;
 
+/* The safety a SYNC asked for: where the state of every partition had to be. */
+typedef enum nx_sync_level {
+    /* On the disk of the server that runs the partition. */
+    NX_SYNC_LEVEL_DURABLE_TO_OWNER = 1,
+    /* On the disk of the server that runs the partition, and on the disks of as many replicas as
+     * the statement named. */
+    NX_SYNC_LEVEL_DURABLE_TO_REPLICAS = 2,
+    /* On the disk of the server that runs the partition, and on the disks of as many replicas as
+     * the cluster keeps of every partition. */
+    NX_SYNC_LEVEL_DURABLE_TO_ALL_REPLICAS = 3,
+    /* On as many replicas as the statement named, at least in memory. */
+    NX_SYNC_LEVEL_IN_MEMORY_TO_REPLICAS = 4,
+    /* On as many replicas as the cluster keeps of every partition, at least in memory. */
+    NX_SYNC_LEVEL_IN_MEMORY_TO_ALL_REPLICAS = 5
+} nx_sync_level;
+
+/* How a SYNC ended. */
+typedef enum nx_sync_ending {
+    /* Every partition reached the level. */
+    NX_SYNC_REACHED = 1,
+    /* CANCEL from any session, or the interruption of the one that waited, called it off. */
+    NX_SYNC_CANCELLED_BY_REQUEST = 2,
+    /* Its own CANCEL AFTER passed. */
+    NX_SYNC_CANCELLED_BY_LIMIT = 3,
+    /* The domain began to stop, which never waits for a SYNC. */
+    NX_SYNC_CANCELLED_BY_STOP = 4,
+    /* The server that ran it no longer leads the cluster, and the new leader does not go on with
+     * it. */
+    NX_SYNC_CANCELLED_BY_LEADERSHIP_LOSS = 5,
+    /* A partition can no longer reach the level, so it ended without waiting for the others. */
+    NX_SYNC_FAILED = 6
+} nx_sync_ending;
+
+/* Whether one partition reached the level a SYNC asked for. */
+typedef enum nx_partition_sync_outcome {
+    /* Everything the partition held at the request is where the level asks for it. */
+    NX_PARTITION_SYNC_REACHED = 1,
+    /* The statement ended while the partition still waited. */
+    NX_PARTITION_SYNC_CANCELLED = 2,
+    /* The partition can no longer reach the level for what it held at the request. */
+    NX_PARTITION_SYNC_FAILED = 3
+} nx_partition_sync_outcome;
+
+/* What a cancelled partition was waiting for. */
+typedef enum nx_sync_wait_kind {
+    /* A server to run it: none did. */
+    NX_SYNC_WAIT_NO_OWNER = 1,
+    /* The server that runs it, which had not begun to save it: it took the partition over, started
+     * it, or could not be reached. */
+    NX_SYNC_WAIT_OWNER = 2,
+    /* The server that runs it, which was saving some of its states. */
+    NX_SYNC_WAIT_SAVE = 3,
+    /* Memory or a free worker on the server that runs it, to save some of its states with. */
+    NX_SYNC_WAIT_CAPACITY = 4,
+    /* More servers to keep a copy: the cluster has fewer than the level asks for. */
+    NX_SYNC_WAIT_SERVERS = 5,
+    /* Replicas that had not confirmed their copies yet. */
+    NX_SYNC_WAIT_REPLICAS = 6
+} nx_sync_wait_kind;
+
+/* Why a partition can no longer reach the level. */
+typedef enum nx_sync_failure {
+    /* The server that ran the partition was lost. The copy that took its place may lack what
+     * changed before the request. */
+    NX_SYNC_FAILURE_OWNER_LOST = 1,
+    /* The server that runs the partition could not save its state. */
+    NX_SYNC_FAILURE_SAVE_FAILED = 2
+} nx_sync_failure;
+
+/* A state a graph node keeps. */
+typedef enum nx_ownership_state_component {
+    /* The metrics a graph node aggregates over its branches. */
+    NX_OWNERSHIP_STATE_BRANCH_AGGREGATED = 1,
+    /* The branches a graph node has, which name the branches whose own states it keeps. */
+    NX_OWNERSHIP_STATE_BRANCH_LIFECYCLE = 2,
+    /* The keys a deduplicator has seen within its time. */
+    NX_OWNERSHIP_STATE_DEDUPLICATOR = 3,
+    /* The positions a Kafka topic ingestor has read, which the domain keeps. */
+    NX_OWNERSHIP_STATE_KAFKA_OFFSETS = 4,
+    /* The rows of a relay's materialized state. */
+    NX_OWNERSHIP_STATE_MATERIALIZED_RELAY = 5,
+    /* What a WASM processor's guest saved. */
+    NX_OWNERSHIP_STATE_WASM_PROCESSOR = 6,
+    /* The windows a window processor has open. */
+    NX_OWNERSHIP_STATE_WINDOW_PROCESSOR = 7,
+    /* The tensors an inferencer carries from one message to the next. */
+    NX_OWNERSHIP_STATE_INFERENCER = 8,
+    /* Rows a reorderer holds until their release time. */
+    NX_OWNERSHIP_STATE_REORDERER_ROWS = 9,
+    /* Records a correlator holds until their partner arrives. */
+    NX_OWNERSHIP_STATE_CORRELATOR_RECORDS = 10,
+    /* Messages a REQUIRED WAIT retains until their state is present. */
+    NX_OWNERSHIP_STATE_REQUIRED_WAIT_MESSAGES = 11,
+    /* Records an emitter has not completed at its completion point: the publish confirmation, or
+     * the commit. */
+    NX_OWNERSHIP_STATE_EMITTER_UNCOMMITTED_RECORDS = 12,
+    /* Rows an Iceberg emitter staged for its next commit. */
+    NX_OWNERSHIP_STATE_ICEBERG_STAGED_ROWS = 13,
+    /* What an ingestor's RATE LIMIT still allows. */
+    NX_OWNERSHIP_STATE_RATE_LIMIT_ALLOWANCES = 14
+} nx_ownership_state_component;
+
+/* Which kind of execution unit of its entity a partition is. */
+typedef enum nx_unit_kind {
+    /* The entity's only unit. */
+    NX_UNIT_SINGLE = 1,
+    /* One of the partitions the entity's branches are divided into. */
+    NX_UNIT_PARTITION = 2,
+    /* One of the instances an ingestor or an emitter runs as. */
+    NX_UNIT_INSTANCE = 3
+} nx_unit_kind;
+
 /* ---- Errors ------------------------------------------------------------------------------- */
 
 nx_error_kind nx_error_kind_of(const nx_error *error);
@@ -789,7 +902,7 @@ nx_error *nx_inspection_table_schema(const nx_inspection *inspection, nx_schema 
 nx_error *nx_inspection_table_row_frame(const nx_inspection *inspection, size_t frame, const uint8_t **data, size_t *len);
 void nx_inspection_free(nx_inspection *inspection);
 
-/* ---- Drop and stop reports ---------------------------------------------------------------- */
+/* ---- Drop, stop and sync reports ---------------------------------------------------------- */
 
 /* Retain what dropping entities discarded, independently of outcome. A DROP, or the COMMIT of a
    transaction, that dropped an entity that runs on nodes reports it; every other outcome fails with
@@ -839,6 +952,77 @@ bool nx_stop_report_cut(const nx_stop_report *report, size_t node, size_t index,
                         const uint8_t **entity, size_t *entity_len, nx_stop_cut_kind *kind,
                         nx_stop_cut_reason *reason, uint64_t *items);
 void nx_stop_report_free(nx_stop_report *report);
+
+/* Retain how a SYNC ended and how far each partition came, independently of outcome. A SYNC that
+   ran reports it whether it completed, was cancelled or failed; every other outcome fails with
+   NX_ERROR_INVALID_ARGUMENT. Free with nx_sync_report_free. */
+nx_error *nx_outcome_sync_report(const nx_outcome *outcome, nx_sync_report **out);
+/* The domain whose state the statement saved. */
+void nx_sync_report_domain(const nx_sync_report *report, const uint8_t **domain,
+                           size_t *domain_len);
+nx_sync_level nx_sync_report_level(const nx_sync_report *report);
+/* Whether the level names a number of replicas for each partition, and that number, at least one,
+   when it does. */
+bool nx_sync_report_level_replicas(const nx_sync_report *report, uint32_t *replicas);
+nx_sync_ending nx_sync_report_ending(const nx_sync_report *report);
+/* Whether the statement's own CANCEL AFTER ended it, and that limit when it did. */
+bool nx_sync_report_cancel_after(const nx_sync_report *report, uint64_t *nanos);
+/* Every partition whose state is saved, once each, ordered by its entity's kind's text, such as
+   window_processor, then by the entity's name, then by the unit and then by the owner. One server
+   runs a unit of a graph node, so a unit is one partition. The exception is a graph node that runs
+   on every server, such as an HTTP endpoint's ingestor: its unit is a partition on each of them. */
+size_t nx_sync_report_partition_count(const nx_sync_report *report);
+/* One partition's entity, its kind as Plexus names it, such as WINDOW PROCESSOR, and its name; how
+   the partition ended; and how many replicas confirmed its whole state at the level, and how many
+   had to: as many as the level asks for, and none for a graph node that runs on every server.
+   Returns false when index is outside the list. The bytes borrow the report. */
+bool nx_sync_report_partition(const nx_sync_report *report, size_t index,
+                              const uint8_t **entity_kind, size_t *entity_kind_len,
+                              const uint8_t **entity, size_t *entity_len,
+                              nx_partition_sync_outcome *outcome, uint32_t *confirmed,
+                              uint32_t *asked);
+/* Which execution unit of its entity a partition is. The number among the entity's partitions or
+   instances is written only for those two kinds. Returns false when index is outside the list. */
+bool nx_sync_report_partition_unit(const nx_sync_report *report, size_t index, nx_unit_kind *kind,
+                                   uint64_t *number);
+/* The server that ran a partition last, its new one after a move and the lost one after a loss.
+   Returns false when none did or index is outside the list. The bytes borrow the report. */
+bool nx_sync_report_partition_owner(const nx_sync_report *report, size_t index,
+                                    const uint8_t **owner, size_t *owner_len);
+/* Why a partition can no longer reach the level. Returns false unless the partition failed. */
+bool nx_sync_report_partition_failure(const nx_sync_report *report, size_t index,
+                                      nx_sync_failure *failure);
+/* What a partition was waiting for, and how many states and how many servers that names, zero for a
+   kind that names none. Returns false unless the partition was cancelled. */
+bool nx_sync_report_partition_wait(const nx_sync_report *report, size_t index,
+                                   nx_sync_wait_kind *kind, size_t *states, size_t *nodes);
+/* How many servers keep a copy of a partition, fewer than the level asks for. Returns false unless
+   the partition waited for more of them. */
+bool nx_sync_report_partition_wait_assigned(const nx_sync_report *report, size_t index,
+                                            uint32_t *assigned);
+/* One state that still had to be saved, in the order nx_ownership_state_component declares them.
+   Returns false when either index is outside its list. */
+bool nx_sync_report_partition_wait_state(const nx_sync_report *report, size_t index,
+                                         size_t state_index, nx_ownership_state_component *state);
+/* One server that keeps a copy and had not confirmed it, in name order. Returns false when either
+   index is outside its list. The bytes borrow the report. */
+bool nx_sync_report_partition_wait_node(const nx_sync_report *report, size_t index,
+                                        size_t node_index, const uint8_t **name,
+                                        size_t *name_len);
+/* Every graph node that keeps a state with no saved form, so neither a SYNC nor the regular schedule
+   saves it, ordered by its kind's text and then by its name. */
+size_t nx_sync_report_unsaved_count(const nx_sync_report *report);
+/* One such graph node's kind as Plexus names it, such as REORDERER, its name and how many of those
+   states it keeps, at least one. Returns false when index is outside the list. The bytes borrow the
+   report. */
+bool nx_sync_report_unsaved(const nx_sync_report *report, size_t index,
+                            const uint8_t **entity_kind, size_t *entity_kind_len,
+                            const uint8_t **entity, size_t *entity_len, size_t *states);
+/* One of those states, in the order nx_ownership_state_component declares them. Returns false when
+   either index is outside its list. */
+bool nx_sync_report_unsaved_state(const nx_sync_report *report, size_t index, size_t state_index,
+                                  nx_ownership_state_component *state);
+void nx_sync_report_free(nx_sync_report *report);
 
 /* ---- Outcomes ----------------------------------------------------------------------------- */
 

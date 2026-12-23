@@ -1,10 +1,12 @@
-//! Complete drop and stop reports through JNI and the public Java records.
+//! Complete drop, stop and sync reports through JNI and the public Java records.
 //!
 //! Layer: test harness.
-//! - **Owns.** The text of every fact of both reports, which Java writes from its records and Rust
-//!   from the original.
+//! - **Owns.** The text of every fact of a drop report and a stop report, which Java writes from its
+//!   records and Rust from the original, and the property that holds all three reports to it.
 //! - **Depends on.** The actual binding exports, the Java fixtures and the vocabulary's generators.
 //! - **Must not know.** Server execution, or how a report travels.
+
+mod sync_report;
 
 use std::fmt::Write as _;
 
@@ -13,10 +15,17 @@ use meticulous::ResultExt as _;
 use nervix_arbitrary::{Arbitrary, Domain};
 use nervix_client_core::{CommandDisposition, CommandOutcome};
 use nervix_client_host as host;
-use nervix_models::{DropReport, NodeStopReport, StopEnding, StopReport, StopRequestId};
+use nervix_models::{
+    DropReport, NodeStopReport, StopEnding, StopReport, StopRequestId, SyncReport,
+};
 use nervix_primitives::sync::Arc;
+use sync_report::synced_text;
 
-fn outcome(drop_report: Option<DropReport>, stop_report: Option<StopReport>) -> host::Outcome {
+fn outcome(
+    drop_report: Option<DropReport>,
+    stop_report: Option<StopReport>,
+    sync_report: Option<SyncReport>,
+) -> host::Outcome {
     host::Outcome::new(CommandOutcome {
         execution_reference: None,
         origin: None,
@@ -39,6 +48,7 @@ fn outcome(drop_report: Option<DropReport>, stop_report: Option<StopReport>) -> 
         restore: None,
         drop_report: drop_report.map(Box::new),
         stop_report: stop_report.map(Box::new),
+        sync_report: sync_report.map(Box::new),
     })
 }
 
@@ -144,7 +154,14 @@ fn check(input: &[u8]) {
         expected.push_str(&stopped_text(&report));
         stop_report = Some(report);
     }
-    let value = crate::handles::Value::Outcome(Arc::new(outcome(drop_report, stop_report)));
+    let mut sync_report = None;
+    if choice & 4 == 0 {
+        let report = arbitrary.sync_report();
+        expected.push_str(&synced_text(&report));
+        sync_report = Some(report);
+    }
+    let outcome = outcome(drop_report, stop_report, sync_report);
+    let value = crate::handles::Value::Outcome(Arc::new(outcome));
     super::vm()
         .attach_current_thread(|env| -> jni::errors::Result<()> {
             // The production Handle constructor owns this allocation, and Java closes it.
@@ -168,13 +185,13 @@ fn check(input: &[u8]) {
             assert_eq!(text.try_to_string(env)?, expected);
             Ok(())
         })
-        .assured("both reports reach the Java records");
+        .assured("every report reaches the Java records");
 }
 
 #[test]
 fn bolero_command_reports_reach_java_complete() {
     bolero::check!()
         .with_iterations(128)
-        .with_max_len(512)
+        .with_max_len(1024)
         .for_each(|input: &[u8]| check(input));
 }

@@ -4,7 +4,7 @@ use error_stack::Report;
 use flatbuffers::WIPOffset;
 use nervix_models::{
     BackupArchiveSummary, CommandExecutionReference, DropReport, ResourceDescription,
-    RestoreReport, StopReport, TransactionInspection, TransactionOperationAdmission,
+    RestoreReport, StopReport, SyncReport, TransactionInspection, TransactionOperationAdmission,
     TransactionPreviewIdentity, TransactionStatus,
 };
 
@@ -356,6 +356,9 @@ pub struct CommandOutcome {
     pub drop_report: Option<Box<DropReport>>,
     /// How the stop a STOP requested ended and what it cut.
     pub stop_report: Option<Box<StopReport>>,
+    /// How a SYNC that began ended, for each partition it covered, whether it reached its level,
+    /// was called off or failed.
+    pub sync_report: Option<Box<SyncReport>>,
 }
 
 impl CommandOutcome {
@@ -455,6 +458,7 @@ impl CommandOutcome {
                 restore,
                 drop_report: reports.drop_report,
                 stop_report: reports.stop_report,
+                sync_report: reports.sync_report,
             },
         ))
     }
@@ -552,6 +556,7 @@ impl CommandOutcome {
             restore,
             drop_report: reports.drop_report,
             stop_report: reports.stop_report,
+            sync_report: reports.sync_report,
         })
     }
 }

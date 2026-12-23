@@ -352,6 +352,19 @@ impl ReplicatedBranchLifecycle {
         self.latest.store(Some(checkpoint));
     }
 
+    /// Replace the lifecycle this node holds with `snapshot`, which one of an entry point's routes
+    /// saved, unless this node holds a newer one. The routes keep one lifecycle between them and
+    /// number their saves apart, so a save can come after a newer one.
+    pub(super) fn publish_newest(&self, snapshot: PersistedRuntimeStateEntry) {
+        let checkpoint = StdArc::new(BranchLifecycleCheckpoint::new(snapshot));
+        self.latest.rcu(|current| match current {
+            Some(current) if current.revision() > checkpoint.revision() => {
+                Some(StdArc::clone(current))
+            }
+            _ => Some(StdArc::clone(&checkpoint)),
+        });
+    }
+
     /// Hold `checkpoint` unless this node already holds the same revision or a newer one, as a
     /// replica installs what its owner sent or reads what its own storage kept, and return the
     /// checkpoint held afterwards.

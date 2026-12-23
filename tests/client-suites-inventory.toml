@@ -173,6 +173,31 @@ tier = "cluster"
 
 [[test]]
 host = "python"
+identity = "cluster/test_command_reports.py::test_a_sync_report_says_how_far_each_partition_came"
+tier = "cluster"
+
+[[test]]
+host = "ruby"
+identity = "RubySuite::CommandReportsTest#test_a_sync_report_says_how_far_each_partition_came"
+tier = "cluster"
+
+[[test]]
+host = "java"
+identity = "io.nervix.client.suite.CommandReportTests#aSyncReportSaysHowFarEachPartitionCame"
+tier = "cluster"
+
+[[test]]
+host = "c"
+identity = "test_sync_report_says_how_far_each_partition_came"
+tier = "cluster"
+
+[[test]]
+host = "cpp"
+identity = "test_sync_report_says_how_far_each_partition_came"
+tier = "cluster"
+
+[[test]]
+host = "python"
 identity = "boundary/test_cancellation.py::test_a_token_refuses_a_deadline_that_is_not_a_finite_number_of_seconds"
 tier = "boundary"
 

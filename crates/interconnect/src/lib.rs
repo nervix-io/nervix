@@ -46,6 +46,7 @@ pub mod backup;
 mod capability_publication;
 mod client_endpoints;
 pub mod domain_stop;
+pub mod domain_sync;
 pub mod entity_drop;
 mod relay_message_span;
 mod relay_slicing;
@@ -1034,6 +1035,11 @@ pub enum DrainWatch {
     PartitionTransition(partition_transition::PartitionTransitionDrainRequest),
     /// Stands, with no reading: the node keeps delivering the rows of the graph nodes it names.
     RecordDelivery(RecordDeliveryRequest),
+    /// Stands: how far the node is with saving a unit it owns and having the unit's replicas copy
+    /// it. It settles only when the node can no longer answer for the unit.
+    UnitSync(domain_sync::UnitSyncRequest),
+    /// Stands: whether the node's copy of a unit has reached what the unit's owner saved.
+    UnitCopy(domain_sync::UnitCopyRequest),
 }
 
 impl DrainWatch {
@@ -1047,7 +1053,9 @@ impl DrainWatch {
             | Self::StopDrain(_)
             | Self::StopReport(_)
             | Self::PartitionTransition(_)
-            | Self::RecordDelivery(_) => None,
+            | Self::RecordDelivery(_)
+            | Self::UnitSync(_)
+            | Self::UnitCopy(_) => None,
         }
     }
 
@@ -1061,6 +1069,8 @@ impl DrainWatch {
             Self::StopReport(request) => &request.coordination,
             Self::PartitionTransition(request) => &request.coordination,
             Self::RecordDelivery(request) => &request.coordination,
+            Self::UnitSync(request) => &request.coordination,
+            Self::UnitCopy(request) => &request.coordination,
         }
     }
 
@@ -1074,6 +1084,8 @@ impl DrainWatch {
             Self::StopReport(request) => &request.domain,
             Self::PartitionTransition(request) => &request.domain,
             Self::RecordDelivery(request) => &request.domain,
+            Self::UnitSync(request) => &request.domain,
+            Self::UnitCopy(request) => &request.domain,
         }
     }
 }
@@ -1095,6 +1107,8 @@ pub enum DrainStatus {
     StopDrain(domain_stop::StopDrainStatus),
     StopReport(domain_stop::StopReportAnswer),
     PartitionTransition(partition_transition::PartitionTransitionDrainStatus),
+    UnitSync(domain_sync::UnitSyncStatus),
+    UnitCopy(domain_sync::UnitCopyStatus),
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]

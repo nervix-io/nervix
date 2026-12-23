@@ -5,7 +5,7 @@
 //! - **Owns.** A command's typed disposition, its message and diagnostics, the outcomes of the
 //!   statements of a multi-statement command, and the transaction binding, admitted operation,
 //!   typed transaction or WASM-state inspection, typed resource description, backup archive
-//!   summary, and drop and stop reports a command reports.
+//!   summary, and drop, stop and sync reports a command reports.
 //! - **Depends on.** The vocabulary for transaction status, admission, preview identity and
 //!   inspections, cluster node names and service URLs, and consensus for the ways a reused
 //!   execution reference can conflict and for the diagnostics its durable records keep.
@@ -29,7 +29,7 @@ use nervix_consensus::{
 };
 use nervix_models::{
     BackupArchiveSummary, ClusterNodeName, DomainNodeRef, DropReport, NodeServiceUrl,
-    ResourceDescription, RestoreReport, StateInspectionRejection, StopReport,
+    ResourceDescription, RestoreReport, StateInspectionRejection, StopReport, SyncReport,
     TransactionInspection, TransactionOperationAdmission, TransactionPreviewIdentity,
     TransactionStatus,
 };
@@ -316,6 +316,9 @@ pub(in crate::application) struct CommandResult {
     pub(in crate::application) drop_report: Option<Box<DropReport>>,
     /// How the stop the command requested ended and what it cut.
     pub(in crate::application) stop_report: Option<Box<StopReport>>,
+    /// How the `SYNC` the command ran ended and how far each partition came, whatever the
+    /// disposition. It travels with the reply only: no durable record keeps it.
+    pub(in crate::application) sync_report: Option<Box<SyncReport>>,
 }
 
 impl CommandResult {
@@ -337,6 +340,7 @@ impl CommandResult {
             restore: None,
             drop_report: None,
             stop_report: None,
+            sync_report: None,
         }
     }
 

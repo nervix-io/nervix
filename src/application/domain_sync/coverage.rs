@@ -1,0 +1,472 @@
+//! Which partitions a `SYNC` covers, which server is asked about each, and when one is lost.
+//!
+//! Layer: decisions.
+//! - **Owns.** The graph nodes a `SYNC` covers, the partitions they have at each committed revision,
+//!   the server to ask about each, whether a partition goes on from what the server asked before
+//!   held, and how often the partitions of a node have to be asked while keys move between them.
+//! - **Depends on.** One committed revision of the domain at a time.
+//! - **Must not know.** What a server answered, how it is asked, or how the statement waits and
+//!   ends.
+//!
+//! What a server saves for a `SYNC` holds everything that changed before the request, as long as the
+//! server got the partition's state from the one asked before it. The schedule says so for a planned
+//! move, which it records as a complete hand-over. Everything else that puts a partition on another
+//! server, or on another run of the same one, may have started from an older copy. The partition
+//! counts as lost then, even where nothing is missing: the statement may fail without need, but it
+//! never reports a safety that was not reached.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(
+        decisions,
+        reason = "judges from committed revisions what a SYNC has to ask"
+    )
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use nervix_consensus::CommittedDomain;
+use nervix_models::{
+    CheckpointLineage, ClusterNodeIncarnation, ClusterNodeName, DomainSchedule, DomainStatus,
+    NodeRef, NodeUnitRef, OwnershipStateComponent, OwnershipStateRecoveryOutcome,
+    OwnershipTransition, ParametrizerName, PartitionSyncLevel, ScheduledNode, ScheduledUnit,
+};
+
+/// One partition a `SYNC` covers.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum CoveredPartition {
+    /// A unit that one server runs at a time, whichever servers it moves between.
+    Unit(NodeUnitRef),
+    /// What one server keeps of a unit that every server runs. No other server copies it.
+    ServerPart {
+        unit: NodeUnitRef,
+        server: ClusterNodeName,
+    },
+}
+
+impl CoveredPartition {
+    pub(super) fn unit(&self) -> &NodeUnitRef {
+        match self {
+            Self::Unit(unit) | Self::ServerPart { unit, .. } => unit,
+        }
+    }
+}
+
+/// What a `SYNC` asks one server about a partition. The server is asked anew once any of it changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PartitionQuestion {
+    pub(super) server: ClusterNodeName,
+    /// The history the server owns the partition's state under.
+    pub(super) lineage: CheckpointLineage,
+    pub(super) level: PartitionSyncLevel,
+    /// The round of questions this one belongs to.
+    round: u64,
+}
+
+/// What a `SYNC` has to do about a partition at the latest look.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum PartitionNeed {
+    /// The partition's server saves it, and its replicas copy it.
+    Ask(PartitionQuestion),
+    /// No server runs the partition. `last` did before, and saved it when it gave it up.
+    Nobody { last: Option<ClusterNodeName> },
+    /// The level counts copies only, and no other server ever copies what `server` keeps.
+    Nothing { server: ClusterNodeName },
+    /// `last` ran the partition, and what replaced it need not hold what `last` held.
+    Lost { last: ClusterNodeName },
+}
+
+/// The server a partition was last asked of, and what its answer stands for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AskedServer {
+    server: ClusterNodeName,
+    /// The run of the server. What it holds in memory ends with it.
+    run: ClusterNodeIncarnation,
+    lineage: CheckpointLineage,
+    /// The latest hand-over the schedule records of the partition. A later one has another id.
+    handover: Option<String>,
+}
+
+/// Where a covered partition is, as the latest look found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PartitionPlace {
+    On(AskedServer),
+    Nowhere { last: Option<AskedServer> },
+    Lost { last: ClusterNodeName },
+}
+
+/// How a parametrizer's partition count stood at the request.
+#[derive(Debug, Clone, Copy)]
+struct EpochAtRequest {
+    number: u64,
+    /// Whether keys placed under the count before may still have to move to their partition.
+    keys_move: bool,
+}
+
+/// A graph node a `SYNC` covers.
+#[derive(Debug)]
+struct CoveredNode {
+    /// The servers that ran the node at the request, for a node that every server runs. One that
+    /// joins afterwards holds nothing the request is about.
+    servers: BTreeSet<ClusterNodeName>,
+    /// The round of questions the node's partitions are in, from one.
+    round: u64,
+    /// How many rounds the partitions need. While keys move between the partitions of a node, one of
+    /// them can leave a partition that has not saved it for one that already saved, and one round
+    /// misses it. A key moves at most once for each change of the partition count, so with one round
+    /// more than there are such changes, one of the rounds finds every key at rest.
+    rounds_needed: u64,
+}
+
+/// What a `SYNC` covers, as the newest committed revision it looked at has it.
+#[derive(Debug)]
+pub(super) struct SyncCoverage {
+    level: PartitionSyncLevel,
+    /// The start of the domain the request was made for.
+    start_version: u64,
+    epochs: BTreeMap<ParametrizerName, EpochAtRequest>,
+    /// The graph nodes the domain had at the request and still has.
+    nodes: BTreeMap<NodeRef, CoveredNode>,
+    partitions: BTreeMap<CoveredPartition, PartitionPlace>,
+    /// What these nodes keep that no save covers.
+    unsaved: BTreeMap<NodeRef, BTreeSet<OwnershipStateComponent>>,
+}
+
+impl EpochAtRequest {
+    fn of(schedule: &DomainSchedule, parametrizer: &ParametrizerName) -> Self {
+        Self {
+            number: schedule.partition_epoch_of(parametrizer).get(),
+            keys_move: schedule.partition_transition_of(parametrizer).is_some(),
+        }
+    }
+}
+
+impl AskedServer {
+    /// Whether the run the server was asked in goes on.
+    fn still_runs(&self, runs: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>) -> bool {
+        runs.get(&self.server) == Some(&self.run)
+    }
+}
+
+impl PartitionPlace {
+    /// The server asked last, unless the partition is lost.
+    fn asked(&self) -> Option<&AskedServer> {
+        match self {
+            Self::On(asked) => Some(asked),
+            Self::Nowhere { last } => last.as_ref(),
+            Self::Lost { .. } => None,
+        }
+    }
+
+    /// Where a partition is that was `former` and that the committed revision puts on `server`, when
+    /// it is known to go on from what the server asked before held.
+    fn continued(
+        former: Option<AskedServer>,
+        server: Option<&ClusterNodeName>,
+        lineage: Option<CheckpointLineage>,
+        handover: Option<&OwnershipTransition>,
+        runs: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
+    ) -> Self {
+        // A server without a committed run, or a partition without a history, is one whose owner has
+        // not committed itself yet. Another look follows when it does.
+        if let Some(server) = server
+            && let Some(run) = runs.get(server)
+            && let Some(lineage) = lineage
+        {
+            return Self::On(AskedServer {
+                server: server.clone(),
+                run: *run,
+                lineage,
+                handover: handover.map(|handover| handover.id.clone()),
+            });
+        }
+        Self::Nowhere { last: former }
+    }
+
+    /// Where a unit is that one server runs at a time.
+    fn of_unit(
+        former: Option<Self>,
+        unit: &ScheduledUnit,
+        lineage: Option<CheckpointLineage>,
+        runs: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
+    ) -> Self {
+        let server = unit.execution_node();
+        let handover = unit.ownership_transition.as_ref();
+        let asked = match former {
+            None => None,
+            Some(Self::Lost { last }) => return Self::Lost { last },
+            Some(Self::On(asked)) => Some(asked),
+            Some(Self::Nowhere { last }) => last,
+        };
+        if let Some(asked) = &asked {
+            let recorded_since = match handover {
+                Some(handover) if asked.handover.as_ref() != Some(&handover.id) => Some(handover),
+                Some(_) | None => None,
+            };
+            let goes_on = match recorded_since {
+                // The unit moved, and its former server is no longer needed.
+                Some(handover) => {
+                    handover.source == asked.server
+                        && handover.state_recovery == OwnershipStateRecoveryOutcome::Complete
+                }
+                None => {
+                    asked.still_runs(runs) && (server.is_none() || server == Some(&asked.server))
+                }
+            };
+            if !goes_on {
+                return Self::Lost {
+                    last: asked.server.clone(),
+                };
+            }
+        }
+        Self::continued(asked, server, lineage, handover, runs)
+    }
+
+    /// Where the part is that `server` keeps of a unit every server runs.
+    fn of_server_part(
+        former: Option<Self>,
+        server: &ClusterNodeName,
+        lineage: Option<CheckpointLineage>,
+        runs: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
+    ) -> Self {
+        let asked = match former {
+            None => None,
+            Some(Self::Lost { last }) => return Self::Lost { last },
+            Some(Self::On(asked)) => Some(asked),
+            Some(Self::Nowhere { last }) => last,
+        };
+        if let Some(asked) = &asked
+            && !asked.still_runs(runs)
+        {
+            return Self::Lost {
+                last: asked.server.clone(),
+            };
+        }
+        Self::continued(asked, Some(server), lineage, None, runs)
+    }
+}
+
+impl SyncCoverage {
+    /// What a `SYNC` to `level` of the domain covers that `requested` holds as the request finds it.
+    pub(super) fn of_request(level: PartitionSyncLevel, requested: &CommittedDomain) -> Self {
+        let mut coverage = Self {
+            level,
+            start_version: requested.state.start_version,
+            epochs: BTreeMap::new(),
+            nodes: BTreeMap::new(),
+            partitions: BTreeMap::new(),
+            unsaved: BTreeMap::new(),
+        };
+        if let Some(scheduled) = &requested.scheduled {
+            for placed in scheduled.nodes() {
+                if let Some(parametrizer) = placed.node.partition_parametrizer() {
+                    let epoch = EpochAtRequest::of(&scheduled.schedule, parametrizer);
+                    coverage.epochs.insert(parametrizer.clone(), epoch);
+                }
+                let mut servers = BTreeSet::new();
+                if placed.node.executes_on_every_cluster_node() {
+                    for unit in placed.placement.units.values() {
+                        servers.extend(unit.assigned_nodes.iter().cloned());
+                    }
+                }
+                let covered = CoveredNode {
+                    servers,
+                    round: 1,
+                    rounds_needed: 1,
+                };
+                coverage.nodes.insert(placed.node.identity(), covered);
+            }
+        }
+        coverage.look(requested);
+        coverage
+    }
+
+    /// Whether the domain still runs as it did at the request. A domain that stops, stopped or was
+    /// started again since does not, and its `SYNC` ends with it.
+    pub(super) fn runs_on(&self, committed: &CommittedDomain) -> bool {
+        let running = match committed.state.status {
+            DomainStatus::Running | DomainStatus::Paused => true,
+            DomainStatus::Stopping | DomainStatus::Stopped => false,
+        };
+        running && committed.state.start_version == self.start_version
+    }
+
+    /// Follows the covered graph nodes to `committed`, a newer revision than the last one looked at.
+    pub(super) fn look(&mut self, committed: &CommittedDomain) {
+        let mut formerly = std::mem::take(&mut self.partitions);
+        let mut nodes = std::mem::take(&mut self.nodes);
+        self.unsaved.clear();
+        let Some(scheduled) = &committed.scheduled else {
+            // The domain has no graph node left, so nothing of the request is left either.
+            return;
+        };
+        let runs = &committed.runs;
+        for placed in scheduled.nodes() {
+            let identity = placed.node.identity();
+            // A graph node created after the request holds nothing the request is about.
+            let Some(mut covered) = nodes.remove(&identity) else {
+                continue;
+            };
+            covered.rounds_needed = self.rounds_needed(&scheduled.schedule, placed.node);
+            let mut is_saved = false;
+            let mut unsaved = BTreeSet::new();
+            for component in placed.node.ownership_state_components() {
+                if component.replication().is_replicated() {
+                    is_saved = true;
+                } else {
+                    unsaved.insert(component);
+                }
+            }
+            if !unsaved.is_empty() {
+                self.unsaved.insert(identity.clone(), unsaved);
+            }
+            if is_saved {
+                let on_every_server = placed.node.executes_on_every_cluster_node();
+                for (unit, placement) in &placed.placement.units {
+                    let unit = NodeUnitRef::new(identity.clone(), *unit);
+                    let lineage = committed.lineages.get(&unit).copied();
+                    if !on_every_server {
+                        let partition = CoveredPartition::Unit(unit);
+                        let former = formerly.remove(&partition);
+                        let place = PartitionPlace::of_unit(former, placement, lineage, runs);
+                        self.partitions.insert(partition, place);
+                        continue;
+                    }
+                    for server in &placement.assigned_nodes {
+                        if !covered.servers.contains(server) {
+                            continue;
+                        }
+                        let partition = CoveredPartition::ServerPart {
+                            unit: unit.clone(),
+                            server: server.clone(),
+                        };
+                        let former = formerly.remove(&partition);
+                        let place = PartitionPlace::of_server_part(former, server, lineage, runs);
+                        self.partitions.insert(partition, place);
+                    }
+                }
+            }
+            self.nodes.insert(identity, covered);
+        }
+        self.keep_lost(formerly, runs);
+    }
+
+    /// Keeps those of `gone`, partitions that the newest revision no longer has, that were lost
+    /// before their graph node gave them up in an orderly way.
+    fn keep_lost(
+        &mut self,
+        gone: BTreeMap<CoveredPartition, PartitionPlace>,
+        runs: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
+    ) {
+        for (partition, place) in gone {
+            // A dropped graph node takes what it kept with it, however its servers ended.
+            if !self.nodes.contains_key(&partition.unit().node) {
+                continue;
+            }
+            let lost = match &place {
+                PartitionPlace::Lost { last } => Some(last.clone()),
+                PartitionPlace::On(_) | PartitionPlace::Nowhere { .. } => match place.asked() {
+                    Some(asked) if !asked.still_runs(runs) => Some(asked.server.clone()),
+                    Some(_) | None => None,
+                },
+            };
+            if let Some(last) = lost {
+                self.partitions
+                    .insert(partition, PartitionPlace::Lost { last });
+            }
+        }
+    }
+
+    /// How many rounds of questions the partitions of `node` need so that no key slips through.
+    fn rounds_needed(&self, schedule: &DomainSchedule, node: &ScheduledNode) -> u64 {
+        // A node without a parametrizer, or with one created since the request, had no key at the
+        // request that could move.
+        let Some(parametrizer) = node.partition_parametrizer() else {
+            return 1;
+        };
+        let Some(requested) = self.epochs.get(parametrizer) else {
+            return 1;
+        };
+        let now = schedule.partition_epoch_of(parametrizer).get();
+        // A lower number belongs to another parametrizer that took the name of a dropped one, and the
+        // keys of the dropped one went with it.
+        let begun_since = now.checked_sub(requested.number).unwrap_or(0);
+        let already_moving = u64::from(requested.keys_move);
+        begun_since.saturating_add(already_moving).saturating_add(1)
+    }
+
+    /// Begins another round for every graph node whose keys may have slipped between two saves of the
+    /// one that just ended, and answers whether there is one. A round ends once every partition has
+    /// reached the level.
+    pub(super) fn begin_missing_rounds(&mut self) -> bool {
+        let mut begun = false;
+        for node in self.nodes.values_mut() {
+            if node.round < node.rounds_needed {
+                node.round = node.round.saturating_add(1);
+                begun = true;
+            }
+        }
+        begun
+    }
+
+    /// Every partition the `SYNC` covers now, with what it has to do about it.
+    pub(super) fn partitions(&self) -> impl Iterator<Item = (&CoveredPartition, PartitionNeed)> {
+        self.partitions
+            .iter()
+            .map(|(partition, place)| (partition, self.need(partition, place)))
+    }
+
+    fn need(&self, partition: &CoveredPartition, place: &PartitionPlace) -> PartitionNeed {
+        let asked = match place {
+            PartitionPlace::On(asked) => asked,
+            PartitionPlace::Nowhere { last } => {
+                let last = last.as_ref().map(|last| last.server.clone());
+                return PartitionNeed::Nobody { last };
+            }
+            PartitionPlace::Lost { last } => return PartitionNeed::Lost { last: last.clone() },
+        };
+        let level = match (partition, self.level) {
+            (CoveredPartition::Unit(_), level) => level,
+            (CoveredPartition::ServerPart { .. }, PartitionSyncLevel::Durable { .. }) => {
+                PartitionSyncLevel::Durable { replicas: 0 }
+            }
+            (CoveredPartition::ServerPart { .. }, PartitionSyncLevel::InMemory { .. }) => {
+                return PartitionNeed::Nothing {
+                    server: asked.server.clone(),
+                };
+            }
+        };
+        let round = match self.nodes.get(&partition.unit().node) {
+            Some(node) => node.round,
+            None => 1,
+        };
+        PartitionNeed::Ask(PartitionQuestion {
+            server: asked.server.clone(),
+            lineage: asked.lineage,
+            level,
+            round,
+        })
+    }
+
+    /// Whether the `SYNC` still covers `partition`.
+    pub(super) fn covers(&self, partition: &CoveredPartition) -> bool {
+        self.partitions.contains_key(partition)
+    }
+
+    /// How many replicas have to confirm `partition`.
+    pub(super) fn replicas_asked(&self, partition: &CoveredPartition) -> u32 {
+        match partition {
+            CoveredPartition::Unit(_) => self.level.replicas(),
+            CoveredPartition::ServerPart { .. } => 0,
+        }
+    }
+
+    /// What the covered graph nodes keep that no save covers.
+    pub(super) fn unsaved(&self) -> &BTreeMap<NodeRef, BTreeSet<OwnershipStateComponent>> {
+        &self.unsaved
+    }
+}
+
+#[cfg(test)]
+#[path = "coverage_tests.rs"]
+mod tests;

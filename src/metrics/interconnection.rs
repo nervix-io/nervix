@@ -38,12 +38,13 @@ use nervix_interconnect::{
     RelayGrantRefusal, RequestOutcome, RequestSubquota, StreamResetReason, TransferDirection,
     Transport, TransportSnapshot,
 };
-use nervix_models::{Timestamp, WaitingOperation};
+use nervix_models::{CommandExecutionReference, Timestamp, WaitingOperation};
 use nervix_primitives::{
     sync::{
         Arc, CancellationToken,
         atomic::{AtomicU64, Ordering},
         blocking::RwLock,
+        watch,
     },
     time::{Instant, MissedTickBehavior, interval},
 };
@@ -89,6 +90,8 @@ struct NodeObservationsInner {
     state_memory: StateMemoryObservations,
     transport: Transport,
     consensus: Observer,
+    /// The waiting operations this node runs itself, which no committed record shows.
+    running_operations: watch::Receiver<BTreeMap<CommandExecutionReference, WaitingOperation>>,
     prerequisites: PrerequisitesView,
     scheduler: SchedulerDelay,
 }
@@ -99,6 +102,7 @@ impl NodeObservations {
         state_memory: StateMemoryObservations,
         transport: Transport,
         consensus: Observer,
+        running_operations: watch::Receiver<BTreeMap<CommandExecutionReference, WaitingOperation>>,
         prerequisites: PrerequisitesView,
     ) -> Self {
         Self {
@@ -107,6 +111,7 @@ impl NodeObservations {
                 state_memory,
                 transport,
                 consensus,
+                running_operations,
                 prerequisites,
                 scheduler: SchedulerDelay::default(),
             }),
@@ -597,7 +602,10 @@ impl InterconnectionCollector {
         let log = sources.inner.consensus.raft_log_retention();
         let snapshots = sources.inner.consensus.snapshot_retention();
         let history = sources.inner.consensus.command_execution_history();
-        let waiting = sources.inner.consensus.waiting_operations();
+        let mut waiting = sources.inner.consensus.waiting_operations();
+        for operation in sources.inner.running_operations.borrow().values() {
+            waiting.push(operation.clone());
+        }
         let scheduler = sources.inner.scheduler.read();
         let drifting_nodes = sources.drifting_nodes();
 

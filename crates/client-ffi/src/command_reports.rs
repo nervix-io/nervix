@@ -1,7 +1,8 @@
 //! C access to the independently retained reports of a command.
 //!
 //! Layer: edges.
-//! - **Owns.** The C handles of a drop report and a stop report, and their indexed borrowed reads.
+//! - **Owns.** The C handles of a drop report and a stop report, and their indexed borrowed reads. The
+//!   module below this one owns a sync report's.
 //! - **Depends on.** The shared host reports and checked C ABI helpers.
 //! - **Must not know.** Command text, or how a report was collected.
 
@@ -10,10 +11,13 @@
     nervix::layer(edge, reason = "projects command reports to C")
 )]
 
+mod sync_report;
+
 use nervix_client_host::{
     DiscardedWorkKind, DropReport, Failure, FailureKind, Outcome, StopCutKind, StopCutReason,
     StopEnding, StopReport,
 };
+pub use sync_report::*;
 
 use crate::abi;
 

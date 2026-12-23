@@ -18,6 +18,7 @@
 
 use std::future::Future;
 
+use nervix_checkpoint_replication::SaveShare;
 use nervix_primitives::sync::DropGuard;
 
 use super::*;
@@ -138,13 +139,16 @@ impl StateSnapshotTasks {
         self.tracker.spawn(task)
     }
 
-    /// Start `writer`, the checkpoint writer of a placement of `domain`, with the signal that tells
-    /// it to make its last write. The returned handle sends that signal when the domain's stop
-    /// tells it to, or when the placement drops it.
+    /// Start `writer`, the checkpoint writer of the `state` a placement of `domain` keeps, with the
+    /// signal that tells it to make its last write and its share in `saves`, which tells it that a
+    /// sync wants a save now. The returned handle sends the last write's signal when the domain's
+    /// stop tells it to, or when the placement drops it.
     pub(in crate::runtime) fn spawn_checkpoint_writer<F>(
         &self,
         domain: &DomainName,
-        writer: impl FnOnce(LastWriteSignal) -> F,
+        state: RuntimeStateKind,
+        saves: UnitSaves,
+        writer: impl FnOnce(LastWriteSignal, SaveShare) -> F,
     ) -> CheckpointWriter
     where
         F: Future<Output = ()> + Send + 'static,
@@ -154,8 +158,11 @@ impl StateSnapshotTasks {
             placement_stopped: placement_stopped.clone(),
             runtime_stopping: self.stopping(),
         };
-        let task = self.spawn(domain, writer(signal));
+        // The writer takes part from here on, so a sync that finds the handle finds the writer.
+        let task = self.spawn(domain, writer(signal, saves.join()));
         CheckpointWriter {
+            state,
+            saves,
             last_write: placement_stopped.drop_guard(),
             task,
         }
@@ -249,24 +256,41 @@ impl LastWriteSignal {
 ///
 /// The writer writes the state on every snapshot interval, and once more when the handle tells it
 /// to or is dropped: that is the write a domain's stop waits for. A reassignment that replaces the
-/// placement's runtime ends the writer without it.
+/// placement's runtime ends the writer without it. Beside its interval the writer also writes when
+/// a sync asks its [`UnitSaves`] for a save.
 pub(in crate::runtime) struct CheckpointWriter {
+    state: RuntimeStateKind,
+    saves: UnitSaves,
     last_write: DropGuard,
     task: JoinHandle<()>,
 }
 
 impl CheckpointWriter {
+    /// The state this writer saves.
+    pub(in crate::runtime) fn state(&self) -> RuntimeStateKind {
+        self.state
+    }
+
+    /// Where a sync asks this writer for a save.
+    pub(in crate::runtime) fn saves(&self) -> &UnitSaves {
+        &self.saves
+    }
+
     /// Tells the writer to make its last write. The runtime owns the writer, so whoever needs that
     /// write waits for it through [`StateSnapshotTasks::wait_for_domain`].
     pub(in crate::runtime) fn write_last(self) {
-        let Self { last_write, task } = self;
+        let Self {
+            last_write, task, ..
+        } = self;
         drop(last_write);
         drop(task);
     }
 
-    /// Ends the writer without its last write.
+    /// Ends the writer without its last write. A save it still owes a sync ends as interrupted.
     pub(in crate::runtime) async fn abort(self) {
-        let Self { last_write, task } = self;
+        let Self {
+            last_write, task, ..
+        } = self;
         task.abort();
         task.join_after_shutdown("placement checkpoint writer")
             .await;
@@ -290,22 +314,25 @@ impl Runtime {
         let domain = state.read().placement().domain.clone();
         Some(self.inner.state_snapshot_tasks.spawn_checkpoint_writer(
             &domain,
-            move |last_write| async move {
-                let flush_latest_snapshot =
-                    |state: &KafkaOffsetStatePersistence,
-                     store: &RuntimeStateStore|
-                     -> error_stack::Result<Option<u64>, RuntimePersistenceError> {
-                        if !state.is_dirty() {
-                            return Ok(None);
-                        }
-                        let snapshot = state.read().latest_snapshot()?;
-                        if snapshot.revision() <= state.last_persisted_revision() {
-                            return Ok(None);
-                        }
-                        store.persist_captured_snapshot(state.read().placement(), &snapshot)?;
-                        state.record_persisted(snapshot.revision());
-                        Ok(Some(snapshot.lsm))
-                    };
+            RuntimeStateKind::KafkaOffset,
+            UnitSaves::default(),
+            move |last_write, mut asked| async move {
+                let save_and_offer = |runtime: &Runtime| -> error_stack::Result<(), RuntimePersistenceError> {
+                    if !state.is_dirty() {
+                        return Ok(());
+                    }
+                    let offsets = state.read();
+                    let snapshot = offsets.latest_snapshot()?;
+                    if snapshot.revision() <= state.last_persisted_revision() {
+                        return Ok(());
+                    }
+                    store.persist_captured_snapshot(offsets.placement(), &snapshot)?;
+                    state.record_persisted(snapshot.revision());
+                    runtime.announce_checkpoint(
+                        offsets.placement(), offsets.replication(), snapshot.lsm,
+                    );
+                    Ok(())
+                };
                 loop {
                     nervix_primitives::task::consume_budget().await;
                     parameters.borrow_and_update();
@@ -315,28 +342,24 @@ impl Runtime {
                         _ = parameters.changed() => {}
                         () = nervix_primitives::declare_timer!(cadence, "the Kafka offset checkpoint writer saves the offsets once every state snapshot interval", sleep_until(cadence.due())) => {
                             cadence.saved(Instant::now());
-                            match flush_latest_snapshot(&state, &store) {
-                                Ok(Some(lsm)) => {
-                                    let offsets = state.read();
-                                    runtime.announce_checkpoint(
-                                        offsets.placement(), offsets.replication(), lsm,
-                                    );
-                                }
-                                Ok(None) => {}
-                                Err(error) => warn!(error = format!("{error:#}"), "failed to persist kafka offset snapshot"),
+                            if let Err(error) = save_and_offer(&runtime) {
+                                warn!(error = format!("{error:#}"), "failed to persist kafka offset snapshot");
                             }
                         }
+                        due = asked.asked() => match save_and_offer(&runtime) {
+                            Ok(()) => asked.saved(due),
+                            Err(error) => {
+                                warn!(error = format!("{error:#}"), "failed to persist kafka offset snapshot for a sync");
+                                asked.failed(due);
+                            }
+                        },
                     }
                 }
                 let placement = state.read().placement().clone();
                 runtime.wait_for_slow_last_write(&placement).await;
                 let _initializers = state.read().start_coordination().capture_guard().await;
-                match flush_latest_snapshot(&state, &store) {
-                    Ok(Some(lsm)) => {
-                        let offsets = state.read();
-                        runtime.announce_checkpoint(offsets.placement(), offsets.replication(), lsm);
-                    }
-                    Ok(None) => {}
+                match save_and_offer(&runtime) {
+                    Ok(()) => asked.leave_saved(),
                     Err(error) => warn!(
                         error = format!("{error:#}"),
                         "failed to flush kafka offset snapshot during shutdown"
@@ -356,6 +379,10 @@ impl Runtime {
     /// saved holds no timer. When the branch stops, the task saves what was published last,
     /// including when the branch task is gone and can no longer publish.
     ///
+    /// When a sync asks `saves` for a save, the task has the branch publish what it changed and
+    /// saves that at once, whatever its interval. A branch that ends meanwhile answers with its
+    /// last write.
+    ///
     /// The task runs under the runtime's [`StateSnapshotTasks`], not under its branch task, so a
     /// runtime that stops waits for that last write. The handle this returns only lets a branch
     /// that stops in time wait for it too; dropping it leaves the task with the runtime.
@@ -367,6 +394,7 @@ impl Runtime {
         state: PublishedBranchState,
         snapshot_requests: mpsc::Sender<ProcessorSnapshotRequest>,
         reporter: R,
+        saves: &UnitSaves,
     ) -> Option<JoinHandle<()>> {
         let store = self.inner.state_store.as_ref()?.clone();
         self.start_changed_branch_offers(state.placement());
@@ -377,6 +405,10 @@ impl Runtime {
         let runtime_stopping = self.inner.state_snapshot_tasks.stopping();
         let domain = state.placement().domain.clone();
         let task_domain = domain.clone();
+        // The task takes part before its branch takes any input, so a sync that finds the branch
+        // finds its writer.
+        let mut asked = saves.join();
+        let saves = saves.clone();
         Some(self.inner.state_snapshot_tasks.spawn(&domain, async move {
             // The earliest moment the task asks for the next publication.
             let mut publication_spacing: Option<Instant> = None;
@@ -393,7 +425,8 @@ impl Runtime {
                 let unsaved = state.holds_unsaved_publication();
                 let published = state.published_revision();
                 if unsaved && state.persists_promptly() && prompt_save_failed != Some(published) {
-                    if !runtime.persist_branch_state(&state, &store, &reporter).await {
+                    let executor = &runtime.inner.executor;
+                    if !runtime.persist_branch_state(&state, &store, executor, &reporter).await {
                         prompt_save_failed = Some(published);
                     }
                     continue;
@@ -410,7 +443,8 @@ impl Runtime {
                             if runtime.inner.state_snapshot_tasks.abandons_last_write(&task_domain) {
                                 break;
                             }
-                            if let Err(error) = state.request_publication(&snapshot_requests).await
+                            let publication = state.request_publication(&snapshot_requests).await;
+                            if let Err(error) = &publication
                                 && (!R::REPORTS_FAILURES || reporter.failed(&runtime))
                             {
                                 warn!(
@@ -419,12 +453,19 @@ impl Runtime {
                                     "failed to publish branch state during shutdown"
                                 );
                             }
-                            runtime.persist_stopped_branch_state(&state, &store, &reporter).await;
+                            let saved =
+                                runtime.persist_stopped_branch_state(&state, &store, &reporter).await;
+                            // Only a last write that holds everything the branch changed answers
+                            // a sync. After any other the sync looks the unit up again.
+                            if saved && publication.is_ok() && !state.is_live_dirty() {
+                                asked.leave_saved();
+                            }
                             break;
                         }
                     }
                     _ = runtime_stopping.cancelled() => {
-                        runtime.persist_stopped_branch_state(&state, &store, &reporter).await;
+                        let _saved =
+                            runtime.persist_stopped_branch_state(&state, &store, &reporter).await;
                         break;
                     }
                     () = &mut changed => {}
@@ -451,7 +492,34 @@ impl Runtime {
                         sleep_until(save_at.unwrap_or(now))
                     ), if save_at.is_some() => {
                         cadence.saved(Instant::now());
-                        let _saved = runtime.persist_branch_state(&state, &store, &reporter).await;
+                        let executor = &runtime.inner.executor;
+                        let _saved =
+                            runtime.persist_branch_state(&state, &store, executor, &reporter).await;
+                    }
+                    // A branch that takes no more requests is ending, and its last write answers.
+                    due = asked.asked(), if !snapshot_requests.is_closed() => {
+                        let saved = match state.request_publication(&snapshot_requests).await {
+                            Ok(()) => {
+                                let executor = saves.executor(&runtime.inner.executor);
+                                runtime.persist_branch_state(&state, &store, &executor, &reporter).await
+                            }
+                            Err(_) if snapshot_requests.is_closed() => continue,
+                            Err(error) => {
+                                if !R::REPORTS_FAILURES || reporter.failed(&runtime) {
+                                    warn!(
+                                        kind = state.placement().kind.as_str(),
+                                        error = %format_args!("{error:#}"),
+                                        "failed to publish branch state for a sync"
+                                    );
+                                }
+                                false
+                            }
+                        };
+                        if saved {
+                            asked.saved(due);
+                        } else {
+                            asked.failed(due);
+                        }
                     }
                 }
             }
@@ -476,20 +544,23 @@ impl Runtime {
     }
 
     /// Write what a branch that has stopped published last, and offer the checkpoint to its
-    /// replicas.
+    /// replicas. Answers whether that publication is saved.
     pub(super) async fn persist_stopped_branch_state<R: SnapshotFailureReporter>(
         &self,
         state: &PublishedBranchState,
         store: &RuntimeStateStore,
         reporter: &R,
-    ) {
+    ) -> bool {
         self.wait_for_slow_last_write(state.placement()).await;
         let persisted = state
             .persist_published(store, &self.inner.executor, &self.inner.snapshot_staging)
             .await;
         match persisted {
-            Ok(Some(lsm)) => self.announce_checkpoint(state.placement(), state.replication(), lsm),
-            Ok(None) => {}
+            Ok(Some(lsm)) => {
+                self.announce_checkpoint(state.placement(), state.replication(), lsm);
+                true
+            }
+            Ok(None) => true,
             Err(error) => {
                 if !R::REPORTS_FAILURES || reporter.failed(self) {
                     warn!(
@@ -498,20 +569,22 @@ impl Runtime {
                     "failed to flush branch state snapshot during shutdown"
                     );
                 }
+                false
             }
         }
     }
 
-    /// Write what a branch published last and has not saved yet, and offer the checkpoint to its
-    /// replicas.
+    /// Write what a branch published last and has not saved yet, encoding it through `executor`,
+    /// and offer the checkpoint to its replicas. Answers whether that publication is saved.
     async fn persist_branch_state<R: SnapshotFailureReporter>(
         &self,
         state: &PublishedBranchState,
         store: &RuntimeStateStore,
+        executor: &nervix_execution::Executor,
         reporter: &R,
     ) -> bool {
         let persisted = state
-            .persist_published(store, &self.inner.executor, &self.inner.snapshot_staging)
+            .persist_published(store, executor, &self.inner.snapshot_staging)
             .await;
         match persisted {
             Ok(Some(lsm)) => {
@@ -547,14 +620,17 @@ impl Runtime {
         let runtime = self.clone();
         let executor = self.inner.executor.clone();
         let domain = state.read().placement().domain.clone();
+        let saves = UnitSaves::default();
+        let asked_executor = saves.executor(&executor);
         Some(self.inner.state_snapshot_tasks.spawn_checkpoint_writer(
             &domain,
-            move |last_write| async move {
-                let flush_latest_snapshot =
-                    async |state: &MaterializedRelayStatePersistence,
-                           store: &Arc<RuntimeStateStore>| {
+            RuntimeStateKind::MaterializedRelay,
+            saves,
+            move |last_write, mut asked| async move {
+                let save_and_offer =
+                    async |executor: &nervix_execution::Executor| {
                         if !state.is_dirty() {
-                            return Ok(None);
+                            return Ok(());
                         }
                         let checkpointed = state.read().placement();
                         runtime
@@ -568,15 +644,15 @@ impl Runtime {
                         let last_persisted = state.last_persisted_revision();
                         let sealed = state
                             .read()
-                            .seal_after(
-                                &executor,
+                            .seal_held_after(
+                                executor,
                                 &runtime.inner.snapshot_staging,
                                 Some(last_persisted),
                             )
                             .await;
                         let sealed = match sealed {
                             Ok(Some(sealed)) => sealed,
-                            Ok(None) => return Ok(None),
+                            Ok(None) => return Ok(()),
                             Err(error) => {
                                 return Err(
                                     error.change_context(RuntimePersistenceError::EncodeState)
@@ -587,12 +663,16 @@ impl Runtime {
                             sealed.descriptor.lineage,
                             sealed.descriptor.revision,
                         );
-                        let placement = state.read().placement().clone();
+                        let materialized = state.read();
+                        let placement = materialized.placement().clone();
                         store
                             .publish_checkpoint_artifact(&placement, revision, sealed.artifact)
                             .await?;
                         state.record_persisted(revision);
-                        Ok::<Option<u64>, Report<RuntimePersistenceError>>(Some(revision.lsm))
+                        runtime.announce_checkpoint(
+                            &placement, materialized.replication(), revision.lsm,
+                        );
+                        Ok::<(), Report<RuntimePersistenceError>>(())
                     };
                 loop {
                     nervix_primitives::task::consume_budget().await;
@@ -603,31 +683,23 @@ impl Runtime {
                         _ = parameters.changed() => {}
                         () = nervix_primitives::declare_timer!(cadence, "the materialized relay checkpoint writer saves the records once every state snapshot interval", sleep_until(cadence.due())) => {
                             cadence.saved(Instant::now());
-                            match flush_latest_snapshot(&state, &store).await {
-                                Ok(Some(lsm)) => {
-                                    let materialized = state.read();
-                                    runtime.announce_checkpoint(
-                                        materialized.placement(), materialized.replication(), lsm,
-                                    );
-                                }
-                                Ok(None) => {}
-                                Err(error) => warn!(error = format!("{error:#}"), "failed to persist materialized relay snapshot"),
+                            if let Err(error) = save_and_offer(&executor).await {
+                                warn!(error = format!("{error:#}"), "failed to persist materialized relay snapshot");
                             }
                         }
+                        due = asked.asked() => match save_and_offer(&asked_executor).await {
+                            Ok(()) => asked.saved(due),
+                            Err(error) => {
+                                warn!(error = format!("{error:#}"), "failed to persist materialized relay snapshot for a sync");
+                                asked.failed(due);
+                            }
+                        },
                     }
                 }
                 let placement = state.read().placement().clone();
                 runtime.wait_for_slow_last_write(&placement).await;
-                match flush_latest_snapshot(&state, &store).await {
-                    Ok(Some(lsm)) => {
-                        let materialized = state.read();
-                        runtime.announce_checkpoint(
-                            materialized.placement(),
-                            materialized.replication(),
-                            lsm,
-                        );
-                    }
-                    Ok(None) => {}
+                match save_and_offer(&executor).await {
+                    Ok(()) => asked.leave_saved(),
                     Err(error) => warn!(
                         error = format!("{error:#}"),
                         "failed to flush materialized relay snapshot during shutdown"
@@ -660,26 +732,17 @@ impl Runtime {
         let mut assignments = self.state_assignment_publications();
         Some(self.inner.state_snapshot_tasks.spawn_checkpoint_writer(
             &domain,
-            move |last_write| async move {
-                let flush_latest_snapshot =
-                    |state: &ReplicatedBranchAggregatedState,
-                     metrics: &RuntimeMetrics,
-                     store: &RuntimeStateStore| {
-                        let Some(snapshot) = state.snapshot_to_persist(metrics)? else {
-                            return Ok(None);
-                        };
-                        store.persist_captured_snapshot(&state.placement, &snapshot)?;
-                        state.persisted(snapshot.revision());
-                        Ok::<Option<u64>, Report<RuntimePersistenceError>>(Some(snapshot.lsm))
+            RuntimeStateKind::BranchAggregated,
+            UnitSaves::default(),
+            move |last_write, mut asked| async move {
+                let save_and_offer = |runtime: &Runtime| -> error_stack::Result<(), RuntimePersistenceError> {
+                    let Some(snapshot) = state.snapshot_to_persist(&metrics)? else {
+                        return Ok(());
                     };
-                let save_and_offer = |runtime: &Runtime| {
-                    match flush_latest_snapshot(&state, &metrics, &store) {
-                        Ok(Some(lsm)) => runtime.announce_checkpoint(
-                            &state.placement, state.replication(), lsm,
-                        ),
-                        Ok(None) => {}
-                        Err(error) => warn!(error = %format_args!("{error:#}"), "failed to persist branch-aggregated state snapshot"),
-                    }
+                    store.persist_captured_snapshot(&state.placement, &snapshot)?;
+                    state.persisted(snapshot.revision());
+                    runtime.announce_checkpoint(&state.placement, state.replication(), snapshot.lsm);
+                    Ok(())
                 };
                 // The earliest moment the writer offers changed totals again.
                 let mut publication_spacing: Option<Instant> = None;
@@ -707,20 +770,28 @@ impl Runtime {
                         () = nervix_primitives::declare_timer!(pacing, "changed metric totals reach their replicas at most once every runtime-state-publication-interval", sleep_until(offer_at.unwrap_or(now))), if offer_at.is_some() => {
                             publication_spacing = Some(Instant::now() + *runtime.inner.state_publication_interval.value());
                             state.offering();
-                            save_and_offer(&runtime);
+                            if let Err(error) = save_and_offer(&runtime) {
+                                warn!(error = %format_args!("{error:#}"), "failed to persist branch-aggregated state snapshot");
+                            }
                         }
                         () = nervix_primitives::declare_timer!(cadence, "the branch aggregation checkpoint writer saves the totals once every state snapshot interval", sleep_until(cadence.due())) => {
                             cadence.saved(Instant::now());
-                            save_and_offer(&runtime);
+                            if let Err(error) = save_and_offer(&runtime) {
+                                warn!(error = %format_args!("{error:#}"), "failed to persist branch-aggregated state snapshot");
+                            }
                         }
+                        due = asked.asked() => match save_and_offer(&runtime) {
+                            Ok(()) => asked.saved(due),
+                            Err(error) => {
+                                warn!(error = %format_args!("{error:#}"), "failed to persist branch-aggregated state snapshot for a sync");
+                                asked.failed(due);
+                            }
+                        },
                     }
                 }
                 runtime.wait_for_slow_last_write(&state.placement).await;
-                match flush_latest_snapshot(&state, &metrics, &store) {
-                    Ok(Some(lsm)) => {
-                        runtime.announce_checkpoint(&state.placement, state.replication(), lsm);
-                    }
-                    Ok(None) => {}
+                match save_and_offer(&runtime) {
+                    Ok(()) => asked.leave_saved(),
                     Err(error) => warn!(
                         error = %format_args!("{error:#}"),
                         "failed to flush branch-aggregated state snapshot during shutdown"
@@ -734,6 +805,7 @@ impl Runtime {
         &self,
         shutdown_tx: &watch::Sender<bool>,
         state: KafkaOffsetSnapshotInstaller,
+        copies: UnitCopies,
     ) -> Option<JoinHandle<()>> {
         let offsets = state.read();
         let primary_node = offsets.primary_node()?;
@@ -750,6 +822,7 @@ impl Runtime {
                     .wait_for_state_replica_sync_trigger(
                         &mut shutdown_rx,
                         offsets.replication(),
+                        &copies,
                         initial_sync_pending,
                     )
                     .await
@@ -808,14 +881,15 @@ impl Runtime {
     /// The task retains the entity's lifecycle handle and owns everything it learns of the
     /// entity's branch checkpoints, so each round asks the owner only what changed since the
     /// previous one. It runs a round when it starts, when the owner announces a checkpoint, and
-    /// once every replication poll interval, which catches up a checkpoint whose announcement was
-    /// lost.
+    /// when a sync finds this node's copy behind. A round that a sync follows leaves in `copies`
+    /// what this node holds of the branches afterwards.
     pub(in crate::runtime) fn spawn_branch_state_replica_poll_task(
         &self,
         shutdown_tx: &watch::Sender<bool>,
         domain: &DomainName,
         node: &ExecutionNode,
         unit: Unit,
+        copies: UnitCopies,
     ) -> error_stack::Result<Option<JoinHandle<()>>, StateIdentityError> {
         // A replica follows the branch lifecycle of a node that keeps one, and the state that node
         // keeps per branch, if a replica keeps it.
@@ -851,6 +925,7 @@ impl Runtime {
                     .wait_for_state_replica_sync_trigger(
                         &mut shutdown_rx,
                         lifecycle.replication(),
+                        &copies,
                         initial_sync_pending,
                     )
                     .await
@@ -873,6 +948,10 @@ impl Runtime {
                         round,
                     )
                     .await;
+                if branch_states.is_some() && copies.is_followed() {
+                    let held = checkpoints.held_after_round(&lifecycle).await;
+                    copies.record_branches(held);
+                }
             }
         })))
     }
@@ -881,6 +960,7 @@ impl Runtime {
         &self,
         shutdown_tx: &watch::Sender<bool>,
         state: MaterializedRelaySnapshotInstaller,
+        copies: UnitCopies,
     ) -> Option<JoinHandle<()>> {
         let primary_node = state.read().primary_node()?;
         let runtime = self.clone();
@@ -895,6 +975,7 @@ impl Runtime {
                     .wait_for_state_replica_sync_trigger(
                         &mut shutdown_rx,
                         materialized.replication(),
+                        &copies,
                         initial_sync_pending,
                     )
                     .await
@@ -952,6 +1033,7 @@ impl Runtime {
         &self,
         shutdown_tx: &watch::Sender<bool>,
         state: Arc<ReplicatedBranchAggregatedState>,
+        copies: UnitCopies,
     ) -> Option<JoinHandle<()>> {
         let primary_node = state.primary_node()?;
         let runtime = self.clone();
@@ -965,6 +1047,7 @@ impl Runtime {
                     .wait_for_state_replica_sync_trigger(
                         &mut shutdown_rx,
                         state.replication(),
+                        &copies,
                         initial_sync_pending,
                     )
                     .await

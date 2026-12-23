@@ -154,9 +154,31 @@ impl Runtime {
              replicas",
             self.replicated_branch_lifecycle(&placement),
         );
-        lifecycle.publish(snapshot);
+        match placement.kind {
+            ModelKind::Ingestor | ModelKind::Reingestor => lifecycle.publish_newest(snapshot),
+            _ => lifecycle.publish(snapshot),
+        }
         self.announce_checkpoint(&placement, lifecycle.replication(), lsm);
         Ok(())
+    }
+
+    /// Whether this node publishes the branch lifecycle `placement` places at `lsm` of its present
+    /// owner run, or a newer one. It publishes nothing for a lifecycle it restored from its storage
+    /// until the lifecycle changes or a sync asks for it.
+    pub(super) fn publishes_branch_list(
+        &self,
+        placement: &RuntimeStatePlacement,
+        lsm: u64,
+    ) -> bool {
+        let Some(lifecycle) = self.branch_lifecycle(placement) else {
+            return false;
+        };
+        let Some(published) = lifecycle.latest() else {
+            return false;
+        };
+        let revision =
+            nervix_models::CheckpointRevision::new(placement.checkpoint_lineage.current(), lsm);
+        published.revision() >= revision
     }
 
     /// Offer a branch lifecycle to this node's replicas at once, without writing it to storage:
@@ -729,24 +751,27 @@ impl Runtime {
         }));
     }
 
-    /// Wait for what should make a replica task synchronize again: its first synchronization, or
-    /// the owner offering a newer checkpoint through `replication`. Returns `false` once the task
-    /// should stop.
+    /// Wait for what should make a replica task synchronize again: its first synchronization, the
+    /// owner offering a newer checkpoint, or a sync that finds this node's copy behind, both
+    /// through `replication`. Returns `false` once the task should stop.
     ///
     /// Nothing else wakes the task. The owner offers each newer checkpoint until it is delivered,
     /// and a replica that cannot take an offer tells the owner so and says when it can again, which
-    /// has the owner offer its newest checkpoint then.
+    /// has the owner offer its newest checkpoint then. A task that waits here again has finished a
+    /// round, which it tells a sync through `copies`.
     async fn wait_for_state_replica_sync_trigger(
         &self,
         shutdown_rx: &mut watch::Receiver<bool>,
         replication: &CheckpointReplication,
+        copies: &UnitCopies,
         initial_sync_pending: bool,
     ) -> bool {
-        if initial_sync_pending
-            && !self
-                .inner
-                .fault_injection
-                .state_replicas_skip_first_synchronization()
+        if !initial_sync_pending {
+            copies.finish_round();
+        } else if !self
+            .inner
+            .fault_injection
+            .state_replicas_skip_first_synchronization()
         {
             return true;
         }
@@ -2922,6 +2947,13 @@ mod tests;
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod inferencer_handoff_tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod replica_save_tests;
 
 #[cfg(all(test, not(feature = "loom")))]
 mod schedule_installation_tests;

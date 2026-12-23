@@ -26,7 +26,9 @@ use nervix_models::{
 use uuid::Uuid;
 
 use crate::{
-    codec::{Decoder, EncodedUnion, Encoder, WireDecodeError, WireEncodeError, wire_enum},
+    codec::{
+        Decoder, EncodedUnion, Encoder, WireDecodeError, WireEncodeError, wire_enum, wire_nanos,
+    },
     common::RequestId,
     frame::{ServerFrame, VerifiedFrame},
     refused_open::RefusalRecovery,
@@ -465,15 +467,12 @@ impl EmitterOpened {
                 contract: Some(contract),
                 window_type: window.discriminant,
                 window: Some(window.value),
-                ack_timeout_nanos: encode_nanos(
-                    "EmitterOpened.ack_timeout_nanos",
-                    self.ack_timeout,
-                )?,
-                retry_backoff_nanos: encode_nanos(
+                ack_timeout_nanos: wire_nanos("EmitterOpened.ack_timeout_nanos", self.ack_timeout)?,
+                retry_backoff_nanos: wire_nanos(
                     "EmitterOpened.retry_backoff_nanos",
                     self.retry_backoff,
                 )?,
-                retry_max_backoff_nanos: encode_nanos(
+                retry_max_backoff_nanos: wire_nanos(
                     "EmitterOpened.retry_max_backoff_nanos",
                     self.retry_max_backoff,
                 )?,
@@ -828,15 +827,6 @@ fn uuid_from_bytes(field: &'static str, bytes: &[u8]) -> Result<Uuid, Report<Wir
         })
     })?;
     Ok(Uuid::from_bytes(bytes))
-}
-
-fn encode_nanos(field: &'static str, duration: Duration) -> Result<u64, Report<WireEncodeError>> {
-    u64::try_from(duration.as_nanos()).map_err(|_| {
-        Report::new(WireEncodeError::InvalidValue {
-            field,
-            kind: "duration representable in nanoseconds",
-        })
-    })
 }
 
 fn decode_nanos(

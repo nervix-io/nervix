@@ -89,13 +89,15 @@ pub use nervix_models::{
     DomainAdmissionWindow, DomainClockObservation, DomainClockObservedState,
     DomainClockTickObservation, DomainName, DomainStopReport, DropReport, EmitterName,
     ExistingUserPolicy, ImpactPlanningBasis, IngestorName, NodeInspection, NodeInspectionRecord,
-    NodeInspectionRow, NodeLoss, NodeStopReport, PacedDomainClock, ResourceUploadIdentity, Restore,
-    RestoreArchive, RestoreMode, RestoreReport, RestoreScope, RestoreStep, RestoreStepOutcome,
-    RestoreStepReport, RestoredDomain, RestoredUsers, SchemaField, StopCut, StopCutKind,
-    StopCutReason, StopCuts, StopEnding, StopReport, StopRequestId, SubscriptionDeliveryBehavior,
-    Timestamp, TransactionImpactReport, TransactionInspection, TransactionLifecycle,
-    TransactionOperationAdmission, TransactionOperationNumber, TransactionPosition,
-    TransactionPreviewIdentity, TransactionStatus,
+    NodeInspectionRow, NodeLoss, NodeStopReport, OwnershipStateComponent, PacedDomainClock,
+    PartitionSync, PartitionSyncOutcome, ResourceUploadIdentity, Restore, RestoreArchive,
+    RestoreMode, RestoreReport, RestoreScope, RestoreStep, RestoreStepOutcome, RestoreStepReport,
+    RestoredDomain, RestoredUsers, SchemaField, StopCut, StopCutKind, StopCutReason, StopCuts,
+    StopEnding, StopReport, StopRequestId, SubscriptionDeliveryBehavior, SyncCancellation,
+    SyncCounts, SyncEnding, SyncFailure, SyncLevel, SyncReplicas, SyncReport, SyncTarget, SyncWait,
+    SyncedPartition, Timestamp, TransactionImpactReport, TransactionInspection,
+    TransactionLifecycle, TransactionOperationAdmission, TransactionOperationNumber,
+    TransactionPosition, TransactionPreviewIdentity, TransactionStatus,
 };
 pub use outcome::{CommandOutcome, ResourceUploadOutcome};
 pub use producer::{

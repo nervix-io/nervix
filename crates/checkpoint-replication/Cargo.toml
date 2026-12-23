@@ -15,3 +15,4 @@ nervix-primitives = { workspace = true, features = ["native"] }
 
 [dev-dependencies]
 bolero = { workspace = true }
+futures-util = { workspace = true }

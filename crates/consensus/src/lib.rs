@@ -131,6 +131,8 @@ pub use continuation_secret::{
 pub use membership_retry::MembershipRetry;
 pub use node_losses::{LedMembers, NodeLossRefusal, RecordedMember};
 pub use node_records::CommittedNodeObservations;
+mod committed_domain;
+pub use committed_domain::CommittedDomain;
 mod connectivity_fault;
 mod domain_change;
 mod domain_mutation;
@@ -2159,6 +2161,20 @@ impl StateMachineData {
         }
     }
 
+    /// The history the state of the unit `placed` belongs to: its owner's, which began when the unit
+    /// got that owner or, when that is later, when the owner's current run began. A unit without an
+    /// owner that committed a record has none.
+    fn checkpoint_lineage(
+        &self,
+        placed: &nervix_models::UnitRecord,
+    ) -> Option<nervix_models::CheckpointLineage> {
+        let owner = placed.actual.execution_node()?;
+        let admitted_run = self.node_records.get(owner)?;
+        Some(nervix_models::CheckpointLineage::new(
+            placed.owner_revision.max(admitted_run.revision),
+        ))
+    }
+
     /// The committed owner history of each placed unit. A node record for a server that owns no
     /// unit does not change any of these histories.
     fn checkpoint_lineages(
@@ -2167,10 +2183,7 @@ impl StateMachineData {
         let mut checkpoint_lineages = BTreeMap::new();
         for (domain, _) in self.schedule.schedules() {
             for (unit, placement) in self.schedule.units(domain) {
-                let Some(owner) = placement.actual.execution_node() else {
-                    continue;
-                };
-                let Some(admitted_run) = self.node_records.get(owner) else {
+                let Some(lineage) = self.checkpoint_lineage(placement) else {
                     continue;
                 };
                 let key = nervix_models::DomainNodeUnitRef::new(
@@ -2181,12 +2194,7 @@ impl StateMachineData {
                     ),
                     unit.unit,
                 );
-                checkpoint_lineages.insert(
-                    key,
-                    nervix_models::CheckpointLineage::new(
-                        placement.owner_revision.max(admitted_run.revision),
-                    ),
-                );
+                checkpoint_lineages.insert(key, lineage);
             }
         }
         checkpoint_lineages

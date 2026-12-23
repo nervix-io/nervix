@@ -1,7 +1,9 @@
-//! Whole-value properties, fixtures and refusals of the drop and stop reports.
+//! Whole-value properties of the drop, stop and sync reports, and the fixtures and refusals of the
+//! first two.
 //!
 //! Layer: test harness.
-//! - **Owns.** Round trips comparing every bit of both reports, and the current decoder refusals.
+//! - **Owns.** Round trips comparing every bit of the three reports, and the current decoder
+//!   refusals of a drop's and a stop's. The sync report keeps its own beside its codec.
 //! - **Depends on.** Production codecs, current tables and bounded report generation.
 //! - **Must not know.** How a node collects a report, or the text an answer renders it as.
 
@@ -13,9 +15,9 @@
 use flatbuffers::FlatBufferBuilder;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::{Arbitrary, Domain};
-use nervix_models::{ModelKind, ModelName};
+use nervix_models::{ModelKind, ModelName, SyncEnding, SyncLevel, SyncTarget};
 
-use super::*;
+use super::{sync_report::tests::sync_example, *};
 use crate::{
     CommandDisposition, Reply, ReplyBody, SessionLimits,
     tests::{
@@ -76,12 +78,19 @@ pub(crate) fn stop_example(ending: StopEnding) -> StopReport {
     }
 }
 
-fn round_trip(drop_report: Option<DropReport>, stop_report: Option<StopReport>) {
+/// Sends the reports beside each other in one command outcome, whatever the command was, and
+/// expects the same outcome back.
+pub(crate) fn round_trip(
+    drop_report: Option<DropReport>,
+    stop_report: Option<StopReport>,
+    sync_report: Option<SyncReport>,
+) {
     let mut outcome = command_outcome(CommandDisposition::Completed {
         already_existed: false,
     });
     outcome.drop_report = drop_report.map(Box::new);
     outcome.stop_report = stop_report.map(Box::new);
+    outcome.sync_report = sync_report.map(Box::new);
     let reply = Reply {
         request_id: request(1),
         body: ReplyBody::Command(Box::new(outcome)),
@@ -91,12 +100,13 @@ fn round_trip(drop_report: Option<DropReport>, stop_report: Option<StopReport>) 
 
 #[test]
 fn a_drop_report_keeps_every_kind_count_and_unreported_node() {
-    round_trip(Some(drop_example()), None);
+    round_trip(Some(drop_example()), None, None);
     round_trip(
         Some(DropReport {
             entities: BTreeMap::new(),
             unreported: BTreeSet::new(),
         }),
+        None,
         None,
     );
 }
@@ -111,18 +121,22 @@ fn a_stop_report_keeps_its_ending_its_enforcing_request_and_every_cut() {
             by: StopRequestId::Licensing,
         },
     ] {
-        round_trip(None, Some(stop_example(ending)));
+        round_trip(None, Some(stop_example(ending)), None);
     }
     let mut no_nodes = stop_example(StopEnding::Completed);
     no_nodes.teardown.nodes.clear();
-    round_trip(None, Some(no_nodes));
+    round_trip(None, Some(no_nodes), None);
 }
 
 #[test]
-fn both_reports_travel_beside_each_other_and_the_message() {
+fn the_reports_travel_beside_each_other_and_the_message() {
     round_trip(
         Some(drop_example()),
         Some(stop_example(StopEnding::Completed)),
+        Some(sync_example(
+            SyncLevel::Durable(SyncTarget::Owner),
+            SyncEnding::Reached,
+        )),
     );
 }
 
@@ -536,18 +550,25 @@ fn a_stop_report_with_an_undeclared_union_member_is_refused() {
 
 #[test]
 fn bolero_command_reports_keep_every_entity_kind_count_node_and_request() {
-    bolero::check!().with_type::<[u8; 512]>().for_each(|input| {
-        let mut arbitrary = Arbitrary::new(&input[1..], Domain::Vocabulary);
-        let drop_report = if input[0] & 1 == 0 {
-            None
-        } else {
-            Some(arbitrary.drop_report())
-        };
-        let stop_report = if input[0] & 2 == 0 {
-            None
-        } else {
-            Some(arbitrary.stop_report())
-        };
-        round_trip(drop_report, stop_report);
-    });
+    bolero::check!()
+        .with_type::<[u8; 1024]>()
+        .for_each(|input| {
+            let mut arbitrary = Arbitrary::new(&input[1..], Domain::Vocabulary);
+            let drop_report = if input[0] & 1 == 0 {
+                None
+            } else {
+                Some(arbitrary.drop_report())
+            };
+            let stop_report = if input[0] & 2 == 0 {
+                None
+            } else {
+                Some(arbitrary.stop_report())
+            };
+            let sync_report = if input[0] & 4 == 0 {
+                None
+            } else {
+                Some(arbitrary.sync_report())
+            };
+            round_trip(drop_report, stop_report, sync_report);
+        });
 }

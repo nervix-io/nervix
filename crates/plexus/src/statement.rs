@@ -30,6 +30,7 @@ pub fn statement_parser<'src>()
         crate::create_resource::create_resource_parser().map(Statement::CreateResource),
         crate::domain::start_domain_parser().map(Statement::StartDomain),
         crate::domain::stop_domain_parser().map(Statement::StopDomain),
+        crate::domain_sync::sync_domain_parser().map(Statement::SyncDomain),
         crate::parametrizer::create_parametrizer_parser().map(|create| Statement::Create(
             create.map_body(Model::Parametrizer).map_body(Box::new)
         )),
@@ -354,6 +355,8 @@ fn open_statement_tail(statement: &Statement, tokens: &[Token], normalized: &str
         vec![";".to_string()]
     } else if let Statement::StopDomain(stop) = &statement {
         crate::domain::stop_domain_tail(stop)
+    } else if let Statement::SyncDomain(sync) = &statement {
+        crate::domain_sync::sync_domain_tail(sync)
     } else if (normalized.starts_with("RELOCATE ")
         || normalized.starts_with("DESCRIBE RELOCATION "))
         && normalized.ends_with(" PREFERENCES")

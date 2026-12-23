@@ -473,6 +473,7 @@ impl SessionServiceImpl {
             format!("status: {:?}", domain_state.status).to_ascii_lowercase(),
         ];
         lines.extend(self.describe_domain_stop(domain, &domain_state));
+        lines.extend(self.describe_domain_syncs(domain).await);
         lines.push(format!("start version: {}", domain_state.start_version));
         lines.push(format!("start point: {:?}", domain_state.last_start));
         if let Some(mapping) = &domain_state.clock {

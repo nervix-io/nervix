@@ -28,7 +28,8 @@ use nervix_models::{
     NodeStopReport, ParseAsType, PlacementPolicy, ReportedError, RequestedResourceVersion,
     ResourceUploadIdentity, RestoreArchive, RestoreMode, RestoreReport, RestoreStep,
     RestoreStepOutcome, RestoreStepReport, RestoredDomain, RestoredUsers, SchemaField, StopEnding,
-    StopReport, StopRequestId, Timestamp,
+    StopReport, StopRequestId, SyncCancellation, SyncEnding, SyncLevel, SyncReplicas, SyncTarget,
+    Timestamp,
 };
 
 use super::{
@@ -62,6 +63,8 @@ use crate::{
     UploadDisposition, UploadFailure, UploadFrame, UploadMessage, UploadReply, UploadReplyFrame,
     UploadStart, VerifiedFrame, producer::wire_refusal, restore::RestoreChunk, wire,
 };
+
+mod sync_report;
 
 /// The corpus opening's pacing: values distinct from every default and from each other, and a
 /// retry validity the node may not know yet.
@@ -114,6 +117,22 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             id,
             ReplyBody::Command(Box::new(command_outcome(disposition))),
         )
+    };
+    let two = NonZeroU32::new(2).assured("literal nonzero");
+    let sync = |id: u64, level: SyncLevel, ending: SyncEnding| {
+        let disposition = if ending.is_reached() {
+            CommandDisposition::Completed {
+                already_existed: false,
+            }
+        } else {
+            CommandDisposition::Failed
+        };
+        let mut outcome = command_outcome(disposition);
+        // Nothing of a SYNC is recorded, so no reply reads its outcome back from a record.
+        outcome.origin = OutcomeOrigin::Executed;
+        let report = crate::command_reports::sync_report::tests::sync_example(level, ending);
+        outcome.sync_report = Some(Box::new(report));
+        reply(id, ReplyBody::Command(Box::new(outcome)))
     };
     let client = |index: usize| {
         client_messages()[index]
@@ -827,6 +846,56 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
                     ));
                     outcome
                 })),
+            ),
+        ),
+        (
+            "server_command_sync_cancelled_after_limit.nxsm",
+            sync(
+                36,
+                SyncLevel::InMemory(SyncReplicas::Count(NonZeroU32::MAX)),
+                SyncEnding::Cancelled(SyncCancellation::Limit {
+                    after: Duration::new(90, 1),
+                }),
+            ),
+        ),
+        (
+            "server_command_sync_cancelled_by_leadership_loss.nxsm",
+            sync(
+                37,
+                SyncLevel::Durable(SyncTarget::Owner),
+                SyncEnding::Cancelled(SyncCancellation::LeadershipLost),
+            ),
+        ),
+        (
+            "server_command_sync_cancelled_by_stop.nxsm",
+            sync(
+                38,
+                SyncLevel::InMemory(SyncReplicas::All),
+                SyncEnding::Cancelled(SyncCancellation::DomainStopped),
+            ),
+        ),
+        (
+            "server_command_sync_cancelled_on_request.nxsm",
+            sync(
+                39,
+                SyncLevel::Durable(SyncTarget::Replicas(SyncReplicas::Count(two))),
+                SyncEnding::Cancelled(SyncCancellation::Requested),
+            ),
+        ),
+        (
+            "server_command_sync_failed.nxsm",
+            sync(
+                40,
+                SyncLevel::Durable(SyncTarget::Replicas(SyncReplicas::All)),
+                SyncEnding::Failed,
+            ),
+        ),
+        (
+            "server_command_sync_reached.nxsm",
+            sync(
+                41,
+                SyncLevel::Durable(SyncTarget::Owner),
+                SyncEnding::Reached,
             ),
         ),
         (
@@ -2654,6 +2723,9 @@ fn render_command(head: &str, outcome: &CommandOutcome, lines: &mut Vec<String>)
     }
     if let Some(report) = &outcome.stop_report {
         render_stop_report(report, lines);
+    }
+    if let Some(report) = &outcome.sync_report {
+        sync_report::render_sync_report(report, lines);
     }
     if let Some(state) = &outcome.state {
         render_state_inspection(state, lines);

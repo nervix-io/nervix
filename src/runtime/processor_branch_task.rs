@@ -221,7 +221,15 @@ pub(super) enum ProcessorNodeCommand {
     /// The partition transition of the unit's parametrizer retired: every key lies in its
     /// partition, so the unit stops claiming keys and runs the input it parked.
     PartitionTransitionRetired,
+    /// A sync wants what the unit's branches keep saved now. The unit saves its branch list, asks
+    /// the writers of every branch it runs and answers with their save, which the sync waits for.
+    SaveBranches { response: BranchSavesResponse },
 }
+
+/// Where a unit that saved its branch list for a sync answers with the save it asked of every
+/// branch it runs. A unit that ends first drops it.
+pub(in crate::runtime) type BranchSavesResponse =
+    oneshot::Sender<error_stack::Result<AskedUnitSave, BranchLruSnapshotError>>;
 
 /// A read of a processor unit, answered from the unit's own state at once, beside whatever its
 /// lifecycle commands and its data work wait for.
@@ -341,6 +349,9 @@ pub(in crate::runtime) struct ProcessorRuntimeContext {
     /// The unit's publication of whether the key its held rows were admitted under ended, which a
     /// reorderer branch follows and every branch reads again as it stops.
     pub(super) held_rows: watch::Receiver<HeldRowOrdering>,
+    /// Where a sync asks the writers of the unit's branches for a save, which every branch the
+    /// unit starts joins.
+    pub(super) saves: UnitSaves,
 }
 
 impl ProcessorRuntimeContext {
@@ -352,6 +363,7 @@ impl ProcessorRuntimeContext {
             runtime_handle,
             domain,
             held_rows,
+            saves: UnitSaves::default(),
         }
     }
 }
@@ -564,6 +576,9 @@ pub(super) struct ProcessorNodeDispatchContext<'a> {
     /// The unit's publication of whether the key its held rows were admitted under ended, which
     /// every branch the unit builds for a key's first batch follows, as its restored branches do.
     pub(super) held_rows: &'a watch::Receiver<HeldRowOrdering>,
+    /// Where a sync asks the unit's branches for a save, which a branch built for a key's first
+    /// batch joins as the unit's restored branches do.
+    pub(super) saves: &'a UnitSaves,
 }
 
 /// What dispatching one batch left to do.
@@ -838,7 +853,13 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
         nervix::lifecycle_call,
         "the missing or replacement branch builds one retained task under its branch key and \
          incarnation",
-        first.begin_build(runtime_handle, domain, template, context.held_rows)
+        first.begin_build(
+            runtime_handle,
+            domain,
+            template,
+            context.held_rows,
+            context.saves
+        )
     );
     let progress = nervix_primitives::expect_lint!(
         nervix::lifecycle_call,
@@ -966,6 +987,7 @@ impl FirstBatch {
         domain: &DomainName,
         template: &Arc<BranchTemplate>,
         held_rows: &watch::Receiver<HeldRowOrdering>,
+        saves: &UnitSaves,
     ) -> CapacityAttempt<NewBranchBuild> {
         let waits = CapacityWaits::new();
         let opening =
@@ -976,6 +998,7 @@ impl FirstBatch {
             runtime_handle: runtime.clone(),
             domain: domain.clone(),
             held_rows: held_rows.clone(),
+            saves: saves.clone(),
         };
         let template = Arc::clone(template);
         let key = self.key.clone();
@@ -1326,7 +1349,11 @@ impl PreparedProcessorBranch {
         let (command_tx, command_rx) = mpsc::channel(PROCESSOR_HANDOFF_CAPACITY);
         let (snapshot_shutdown_tx, _) = watch::channel(false);
         let spawned = match branch.processors.get(&processor) {
-            Some(node) => node.spawn_snapshot_task(&context.runtime_handle, &snapshot_shutdown_tx),
+            Some(node) => node.spawn_snapshot_task(
+                &context.runtime_handle,
+                &snapshot_shutdown_tx,
+                &context.saves,
+            ),
             None => SpawnedSnapshotTask {
                 task: None,
                 requests: None,
@@ -1432,6 +1459,7 @@ async fn run_processor_branch_task(
         runtime_handle,
         domain,
         mut held_rows,
+        ..
     } = context;
     // Whether the key the branch holds rows under ended with its unit, kept beside the branch's
     // other state and updated only when the unit publishes a change. Only a reorderer holds rows

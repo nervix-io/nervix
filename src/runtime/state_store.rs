@@ -47,6 +47,8 @@ mod keys;
 pub(in crate::runtime) use keys::StoredPlacement;
 use keys::stored_placement;
 mod maintenance;
+#[cfg(test)]
+mod power_failure;
 mod preparation_records;
 pub(super) mod staging_signals;
 
@@ -429,6 +431,12 @@ impl StateAssignmentBinding {
         (self.packed & u64::from(CAPABILITY_TAG_MASK)) == u64::from(capability.tag())
     }
 
+    /// Whether this node installs another node's copies of the state, rather than changing the
+    /// state itself.
+    pub(in crate::runtime) fn installs_copies(self) -> bool {
+        self.grants(StateCapability::InstallSnapshot)
+    }
+
     /// The binding that supersedes this one, granting `capability`.
     fn successor(self, capability: StateCapability) -> Self {
         let generation = self
@@ -451,6 +459,21 @@ impl std::fmt::Debug for StateAssignmentBinding {
             .field("generation", &self.generation())
             .field("capability", &self.capability())
             .finish()
+    }
+}
+
+/// The binding a rebind issued, and the one it superseded.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::runtime) struct StateRebinding {
+    superseded: StateAssignmentBinding,
+    pub(in crate::runtime) issued: StateAssignmentBinding,
+}
+
+impl StateRebinding {
+    /// Whether this node changed the state itself until now and does so no longer.
+    pub(in crate::runtime) fn ends_origination(self) -> bool {
+        self.superseded.grants(StateCapability::Originate)
+            && !self.issued.grants(StateCapability::Originate)
     }
 }
 
@@ -579,16 +602,8 @@ impl Default for StateAssignmentAuthority {
 }
 
 impl StateAssignmentAuthority {
-    pub(in crate::runtime) fn rebind(
-        &self,
-        roles: StateReplicationRoles,
-        local_node: Option<&ClusterNodeName>,
-        parallelism: usize,
-    ) -> StateAssignmentBinding {
-        self.rebind_publishing(roles, local_node, parallelism, |_| {})
-    }
-
-    /// Rebind, and run `publish` with the binding this issues before the barrier is released.
+    /// Issue the binding `roles` give this node, and run `publish` with it and the binding it
+    /// supersedes before the barrier is released.
     ///
     /// An operation refused under the binding this replaces that then takes the barrier observes
     /// what `publish` did, because the two run in one critical section. Every operation admitted
@@ -599,12 +614,12 @@ impl StateAssignmentAuthority {
         nervix::dispatch(reason = "the caller supplies the publication of the binding this \
                                    rebind issues; local actions remain analyzed")
     )]
-    pub(in crate::runtime) fn rebind_publishing(
+    pub(in crate::runtime) fn rebind(
         &self,
         roles: StateReplicationRoles,
         local_node: Option<&ClusterNodeName>,
         parallelism: usize,
-        publish: impl FnOnce(StateAssignmentBinding),
+        publish: impl FnOnce(StateRebinding),
     ) -> StateAssignmentBinding {
         let _barrier = self.barrier.lock();
         let superseded = self.current_binding();
@@ -614,7 +629,10 @@ impl StateAssignmentAuthority {
         self.binding.store(binding.packed, Ordering::Release);
         self.admissions
             .wait_until_finished(superseded.generation(), parallelism);
-        publish(binding);
+        publish(StateRebinding {
+            superseded,
+            issued: binding,
+        });
         binding
     }
 
@@ -988,8 +1006,15 @@ impl StoredStateIssue {
     }
 }
 
+/// The database a state store keeps its state in.
+#[cfg(not(test))]
+type StoreDatabase = Database;
+/// The database a state store keeps its state in, on a disk a test can cut the power of.
+#[cfg(test)]
+type StoreDatabase = power_failure::TestDatabase;
+
 pub(in crate::runtime) struct RuntimeStateStore {
-    db: Database,
+    db: StoreDatabase,
     latest: Keyspace,
     lsm_index: Keyspace,
     restore_staging: Keyspace,
@@ -1032,7 +1057,7 @@ pub(in crate::runtime) struct RuntimeStateStore {
     )
 )]
 struct LatestSnapshotWriter {
-    db: Database,
+    db: StoreDatabase,
     latest: Keyspace,
     lsm_index: Keyspace,
     restore_publications: Keyspace,
@@ -1674,6 +1699,8 @@ impl RuntimeStateStore {
                 copy_holds.add(address);
             }
         }
+        #[cfg(test)]
+        let db = StoreDatabase::from(db);
         Ok(Self {
             db,
             latest,

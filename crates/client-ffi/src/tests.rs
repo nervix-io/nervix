@@ -1089,6 +1089,7 @@ fn command_outcome(disposition: CommandDisposition, subscription: bool) -> Comma
         restore: None,
         drop_report: None,
         stop_report: None,
+        sync_report: None,
     }
 }
 

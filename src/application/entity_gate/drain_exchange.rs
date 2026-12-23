@@ -31,6 +31,7 @@ use nervix_interconnect::{
     RecordDeliveryRequest, RequestContext, StreamHandlerError, Transport, TransportError,
     backup::{BackupCutDrainRequest, BackupDrainStatus},
     domain_stop::{StopDrainRequest, StopDrainStatus, StopReportAnswer, StopReportRequest},
+    domain_sync::{UnitCopyRequest, UnitCopyStatus, UnitSyncRequest, UnitSyncStatus},
     entity_drop::{DropReportAnswer, DropReportRequest},
 };
 use nervix_primitives::{
@@ -201,6 +202,48 @@ impl AskedDrain for StopReportRequest {
     fn status_of(status: DrainStatus) -> Option<Self::Status> {
         match status {
             DrainStatus::StopReport(answer) => Some(answer),
+            _ => None,
+        }
+    }
+}
+
+impl AskedDrain for UnitSyncRequest {
+    type Status = UnitSyncStatus;
+
+    const KIND: &'static str = "unit sync";
+
+    fn domain(&self) -> &DomainName {
+        &self.domain
+    }
+
+    fn into_watch(self) -> DrainWatch {
+        DrainWatch::UnitSync(self)
+    }
+
+    fn status_of(status: DrainStatus) -> Option<Self::Status> {
+        match status {
+            DrainStatus::UnitSync(status) => Some(status),
+            _ => None,
+        }
+    }
+}
+
+impl AskedDrain for UnitCopyRequest {
+    type Status = UnitCopyStatus;
+
+    const KIND: &'static str = "unit copy";
+
+    fn domain(&self) -> &DomainName {
+        &self.domain
+    }
+
+    fn into_watch(self) -> DrainWatch {
+        DrainWatch::UnitCopy(self)
+    }
+
+    fn status_of(status: DrainStatus) -> Option<Self::Status> {
+        match status {
+            DrainStatus::UnitCopy(status) => Some(status),
             _ => None,
         }
     }
@@ -951,6 +994,17 @@ impl SessionServiceImpl {
                     .await;
                 Ok(DrainStatus::PartitionTransition(settled))
             }
+            DrainWatch::UnitSync(request) => {
+                let settled = self
+                    .answer_unit_sync(request, |status| progress(DrainStatus::UnitSync(status)))
+                    .await;
+                Ok(DrainStatus::UnitSync(settled))
+            }
+            DrainWatch::UnitCopy(request) => {
+                match self
+                    .answer_unit_copy(request, |status| progress(DrainStatus::UnitCopy(status)))
+                    .await? {}
+            }
         }
     }
 }
@@ -964,6 +1018,7 @@ mod tests {
         UnitPartitionHoldings,
         backup::{BackupCutDrainRequest, BackupDrainStatus},
         domain_stop::{StopDrainRequest, StopDrainStatus, StopReportAnswer, StopReportRequest},
+        domain_sync::{UnitCopyRequest, UnitCopyStatus, UnitSyncRequest, UnitSyncStatus},
         entity_drop::{DropReportAnswer, DropReportRequest},
     };
     use nervix_models::{ModelKind, ModelName, NodeRef, Unit, UnitPartitionCounts};
@@ -971,8 +1026,8 @@ mod tests {
     use super::AskedDrain;
 
     /// Which questions take `status` as theirs, in the order entity gate, paused domain, backup
-    /// cut, drop report, stop drain, stop report and partition transition.
-    fn takers(status: &DrainStatus) -> [bool; 7] {
+    /// cut, drop report, stop drain, stop report, partition transition, unit sync and unit copy.
+    fn takers(status: &DrainStatus) -> [bool; 9] {
         [
             EntityDrainRequest::status_of(status.clone()).is_some(),
             PausedDomainDrainRequest::status_of(status.clone()).is_some(),
@@ -981,6 +1036,8 @@ mod tests {
             StopDrainRequest::status_of(status.clone()).is_some(),
             StopReportRequest::status_of(status.clone()).is_some(),
             PartitionTransitionDrainRequest::status_of(status.clone()).is_some(),
+            UnitSyncRequest::status_of(status.clone()).is_some(),
+            UnitCopyRequest::status_of(status.clone()).is_some(),
         ]
     }
 
@@ -1036,34 +1093,27 @@ mod tests {
             }],
         };
 
-        assert_eq!(
-            takers(&DrainStatus::Entity(entity.clone())),
-            [true, false, false, false, false, false, false]
-        );
-        assert_eq!(
-            takers(&DrainStatus::PausedDomain(paused.clone())),
-            [false, true, false, false, false, false, false]
-        );
-        assert_eq!(
-            takers(&DrainStatus::BackupCut(cut.clone())),
-            [false, false, true, false, false, false, false]
-        );
-        assert_eq!(
-            takers(&DrainStatus::DropReport(dropped.clone())),
-            [false, false, false, true, false, false, false]
-        );
-        assert_eq!(
-            takers(&DrainStatus::StopDrain(stopping.clone())),
-            [false, false, false, false, true, false, false]
-        );
-        assert_eq!(
-            takers(&DrainStatus::StopReport(stopped.clone())),
-            [false, false, false, false, false, true, false]
-        );
-        assert_eq!(
-            takers(&DrainStatus::PartitionTransition(settled.clone())),
-            [false, false, false, false, false, false, true]
-        );
+        let synced = UnitSyncStatus::Reached { confirmed: 2 };
+        let copied = UnitCopyStatus::Held;
+
+        for (position, status) in [
+            DrainStatus::Entity(entity.clone()),
+            DrainStatus::PausedDomain(paused.clone()),
+            DrainStatus::BackupCut(cut.clone()),
+            DrainStatus::DropReport(dropped.clone()),
+            DrainStatus::StopDrain(stopping.clone()),
+            DrainStatus::StopReport(stopped.clone()),
+            DrainStatus::PartitionTransition(settled.clone()),
+            DrainStatus::UnitSync(synced.clone()),
+            DrainStatus::UnitCopy(copied),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut only_its_own = [false; 9];
+            only_its_own[position] = true;
+            assert_eq!(takers(status), only_its_own, "{status:?}");
+        }
 
         assert_eq!(
             EntityDrainRequest::status_of(DrainStatus::Entity(entity.clone())),
@@ -1094,6 +1144,14 @@ mod tests {
                 settled.clone()
             )),
             Some(settled)
+        );
+        assert_eq!(
+            UnitSyncRequest::status_of(DrainStatus::UnitSync(synced.clone())),
+            Some(synced)
+        );
+        assert_eq!(
+            UnitCopyRequest::status_of(DrainStatus::UnitCopy(copied)),
+            Some(copied)
         );
     }
 }

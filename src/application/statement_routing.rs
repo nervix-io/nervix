@@ -183,10 +183,22 @@ mod tests {
     use nervix_models::{
         AlterCluster, ClientName, ClusterParameterChange, ClusterParameterUpdates, DescribeClient,
         DescribeCluster, EntityLabelTarget, InspectionFormat, ModelKind, ModelName, NodeRef,
-        ShowLabels,
+        ShowLabels, SyncDomain, SyncLevel, SyncTarget,
     };
 
     use super::*;
+
+    #[test]
+    fn a_sync_runs_on_the_leader_for_one_domain_and_leaves_no_durable_command() {
+        let statement = Statement::SyncDomain(SyncDomain {
+            level: SyncLevel::Durable(SyncTarget::Owner),
+            cancel_after: None,
+        });
+        assert!(requires_request_domain(&statement));
+        assert!(requires_existing_domain(&statement));
+        assert!(requires_leader(&statement));
+        assert!(!is_persistent_statement(&statement));
+    }
 
     #[test]
     fn entity_label_inspection_is_a_domain_read() {

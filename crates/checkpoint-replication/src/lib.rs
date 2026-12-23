@@ -7,7 +7,8 @@
 //!
 //! - **Owns.** Each replica's highest reported revision, which never falls; the revision the owner
 //!   offers and the one announcer offering it; waiting for replicas to hold a revision without
-//!   missing a report; and waking a replica's synchronization when its owner announces.
+//!   missing a report; waking a replica's synchronization when its owner announces; and asking the
+//!   writers of a node's checkpoints to save at once, with how many of them have not answered.
 //! - **Depends on.** Cluster node names and the primitive synchronization boundary.
 //! - **Must not know.** Runtime-state placements, what a checkpoint holds, how it is announced,
 //!   fetched, installed or persisted, schedules, the interconnect, or Plexus.
@@ -19,6 +20,8 @@
 
 mod progress;
 mod replication;
+mod save_requests;
 
 pub use progress::ReplicaProgress;
 pub use replication::{Announcer, AnnouncerStep, CheckpointReplication, ReadinessSwitch};
+pub use save_requests::{AskedSave, SaveAnswer, SaveDue, SaveRequests, SaveShare};

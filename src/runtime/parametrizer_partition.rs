@@ -44,8 +44,8 @@ use nervix_primitives::{
 
 use super::{
     BranchKey, BranchRegistry, BranchSnapshotEntry, NodeSave, PersistedRuntimeStateEntry,
-    RelayPartitioning, Runtime, partition_claims::UnitPartitionTransition,
-    partition_holdings::HoldingsTracker,
+    RelayPartitioning, Runtime, RuntimeStatePlacement, partition_claims::UnitPartitionTransition,
+    partition_holdings::HoldingsTracker, unit_sync::UnitSaves,
 };
 use crate::{
     metrics::BranchEvictionReason,
@@ -745,6 +745,8 @@ pub(super) struct ParametrizerPartitionService {
     /// How many branches the published table has created, a claimed key's included. The owner's
     /// offers of its registry follow it.
     created: watch::Sender<u64>,
+    /// Where a sync asks the owner here to store and offer its registry at once.
+    pub(super) saves: UnitSaves,
     maintenance: blocking::Mutex<Option<AbortOnDropHandle<()>>>,
 }
 
@@ -777,6 +779,7 @@ impl ParametrizerPartitionService {
             view: ArcSwap::from(StdArc::new(view)),
             changed: watch::channel(version).0,
             created: watch::channel(0).0,
+            saves: UnitSaves::default(),
             maintenance: blocking::Mutex::new(None),
         })
     }
@@ -1936,24 +1939,62 @@ impl Runtime {
         Ok(outcome)
     }
 
+    /// Store the registry of the partition `owner` holds and offer it to the partition's replicas,
+    /// unless it has not changed since it was stored last.
     fn persist_partition_registry(
         &self,
         owner: &mut ParametrizerPartition,
     ) -> error_stack::Result<(), BranchOwnershipError> {
-        let lsm = owner.registry.version();
-        if lsm <= owner.last_persisted_lsm {
+        if owner.registry.version() <= owner.last_persisted_lsm {
             return Ok(());
         }
-        let placement = self
-            .state_placement_for_unit(
-                &owner.subject.domain,
-                RuntimeStateKind::BranchLru,
-                ModelKind::Parametrizer,
-                ModelName::from(&owner.subject.parametrizer),
-                owner.subject.unit,
-                None,
-            )
-            .change_context(BranchOwnershipError::StatePlacement)?;
+        let placement = self.partition_registry_placement(&owner.subject)?;
+        self.store_partition_registry(owner, placement)
+    }
+
+    /// Store and offer the registry of the partition `owner` holds for a sync. A partition that
+    /// never held a branch has nothing to store.
+    ///
+    /// A registry that changed since it was stored last is stored as the partition's maintenance
+    /// stores it. So is one the owner restored and has not offered since, because a replica is only
+    /// sent the registry its owner published.
+    fn save_partition_registry(
+        &self,
+        owner: &mut ParametrizerPartition,
+    ) -> error_stack::Result<(), BranchOwnershipError> {
+        let lsm = owner.registry.version();
+        if lsm == 0 {
+            return Ok(());
+        }
+        let placement = self.partition_registry_placement(&owner.subject)?;
+        if lsm <= owner.last_persisted_lsm && self.publishes_branch_list(&placement, lsm) {
+            return Ok(());
+        }
+        self.store_partition_registry(owner, placement)
+    }
+
+    /// Where the registry of the partition `subject` names is stored.
+    fn partition_registry_placement(
+        &self,
+        subject: &BranchPartitionSubject,
+    ) -> error_stack::Result<RuntimeStatePlacement, BranchOwnershipError> {
+        self.state_placement_for_unit(
+            &subject.domain,
+            RuntimeStateKind::BranchLru,
+            ModelKind::Parametrizer,
+            ModelName::from(&subject.parametrizer),
+            subject.unit,
+            None,
+        )
+        .change_context(BranchOwnershipError::StatePlacement)
+    }
+
+    fn store_partition_registry(
+        &self,
+        owner: &mut ParametrizerPartition,
+        placement: RuntimeStatePlacement,
+    ) -> error_stack::Result<(), BranchOwnershipError> {
+        let lsm = owner.registry.version();
         let entries = owner
             .registry
             .snapshot_entries()

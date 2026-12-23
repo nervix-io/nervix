@@ -59,8 +59,10 @@ mod inspection;
 mod node_inspection;
 mod notice;
 pub use command_reports::{
-    DiscardedWork, DiscardedWorkKind, DropReport, DroppedEntity, StopCut, StopCutKind,
-    StopCutReason, StopEnding, StopNode, StopReport,
+    DiscardedWork, DiscardedWorkKind, DropReport, DroppedEntity, OwnershipStateComponent,
+    PartitionSync, PartitionSyncOutcome, StopCut, StopCutKind, StopCutReason, StopEnding, StopNode,
+    StopReport, SyncEnding, SyncFailure, SyncLevel, SyncReport, SyncWait, SyncWaitKind,
+    UnsavedStates,
 };
 pub use entity_labels::{EntityLabelViewKind, EntityLabelsInspection};
 pub use node_inspection::NodeInspection;

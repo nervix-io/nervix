@@ -466,6 +466,7 @@ impl Runtime {
                 domain_offsets,
             },
         );
+        self.inner.ingestor_starts.send_replace(());
     }
 }
 

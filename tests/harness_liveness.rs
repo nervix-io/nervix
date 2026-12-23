@@ -2103,6 +2103,7 @@ mod tests {
             restore: None,
             drop_report: None,
             stop_report: None,
+            sync_report: None,
         }
     }
 

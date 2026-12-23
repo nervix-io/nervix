@@ -1181,8 +1181,10 @@ impl RelayProcessorNode {
                         let last_timestamp = run
                             .last()
                             .map(|admission| message_timestamp(&admission.message));
-                        state.admit(&evaluated.columns, run);
+                        // Admitting a row acknowledges it, so the state says first that it holds
+                        // more than it published.
                         replicated_state.generations.mark_live_dirty();
+                        state.admit(&evaluated.columns, run);
                         let Some(now) = last_timestamp else {
                             continue;
                         };
@@ -2457,6 +2459,7 @@ impl RelayProcessorNode {
         &self,
         runtime: &Runtime,
         shutdown_tx: &watch::Sender<bool>,
+        saves: &UnitSaves,
     ) -> SpawnedSnapshotTask {
         let published = match &self.operation {
             RelayProcessorOperationNode::Deduplicator { keyspace, .. } => {
@@ -2493,6 +2496,7 @@ impl RelayProcessorNode {
                 published,
                 request_tx,
                 carried.metrics(),
+                saves,
             )
         } else {
             runtime.spawn_published_branch_state_snapshot_task(
@@ -2500,6 +2504,7 @@ impl RelayProcessorNode {
                 published,
                 request_tx,
                 (),
+                saves,
             )
         };
         let requests = task.is_some().then_some(request_rx);

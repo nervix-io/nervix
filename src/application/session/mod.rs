@@ -797,6 +797,8 @@ impl SessionShared {
                 }
                 CancellationStage::BeforeAdmission
             }
+            // The request ends because of this cancellation, and its own answer says how.
+            CancelledStage::Interrupted => return,
             CancelledStage::AfterAdmission => CancellationStage::AfterAdmission,
         };
         let cancelled = ReplyBody::Cancelled(RequestCancelled { stage });

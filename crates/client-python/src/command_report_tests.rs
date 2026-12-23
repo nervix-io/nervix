@@ -1,4 +1,7 @@
-//! Complete drop and stop reports through the Python classes.
+//! Complete drop, stop and sync reports through the Python classes.
+
+#[path = "command_report_tests/sync_report.rs"]
+mod sync_report;
 
 use std::fmt::Write as _;
 
@@ -6,10 +9,16 @@ use meticulous::ResultExt as _;
 use nervix_arbitrary::{Arbitrary, Domain};
 use nervix_client_core::{CommandDisposition, CommandOutcome};
 use nervix_client_host as host;
-use nervix_models::{DropReport, NodeStopReport, StopEnding, StopReport, StopRequestId};
+use nervix_models::{
+    DropReport, NodeStopReport, StopEnding, StopReport, StopRequestId, SyncReport,
+};
 use pyo3::prelude::*;
 
-fn outcome(drop_report: DropReport, stop_report: StopReport) -> host::Outcome {
+fn outcome(
+    drop_report: DropReport,
+    stop_report: StopReport,
+    sync_report: SyncReport,
+) -> host::Outcome {
     host::Outcome::new(CommandOutcome {
         execution_reference: None,
         origin: None,
@@ -32,11 +41,12 @@ fn outcome(drop_report: DropReport, stop_report: StopReport) -> host::Outcome {
         restore: None,
         drop_report: Some(Box::new(drop_report)),
         stop_report: Some(Box::new(stop_report)),
+        sync_report: Some(Box::new(sync_report)),
     })
 }
 
-/// Every fact of both reports as the Python code writes it from the classes' attributes, with the
-/// name of each enumeration's member.
+/// Every fact of a drop report and a stop report as the Python code writes it from the classes'
+/// attributes, with the name of each enumeration's member.
 fn expected_text(drop_report: &DropReport, stop_report: &StopReport) -> String {
     let mut text = String::new();
     for (entity, discarded) in &drop_report.entities {
@@ -100,14 +110,19 @@ fn check(input: &[u8]) {
     let mut arbitrary = Arbitrary::new(input, Domain::Vocabulary);
     let drop_report = arbitrary.drop_report();
     let stop_report = arbitrary.stop_report();
-    let expected = expected_text(&drop_report, &stop_report);
-    let outcome = outcome(drop_report, stop_report);
+    let sync_report = arbitrary.sync_report();
+    let mut expected = expected_text(&drop_report, &stop_report);
+    expected.push_str(&sync_report::expected_text(&sync_report));
+    let outcome = outcome(drop_report, stop_report, sync_report);
     let dropped = outcome
         .drop_report()
         .map(crate::command_reports::DropReport::new);
     let stopped = outcome
         .stop_report()
         .map(crate::command_reports::StopReport::new);
+    let synced = outcome
+        .sync_report()
+        .map(crate::sync_report::SyncReport::new);
     drop(outcome);
     super::run_with(
         c"
@@ -133,12 +148,36 @@ for node in stopped.nodes:
         lines.append(
             f'cut {cut.entity_kind} {cut.entity} {member(cut.kind)} {member(cut.reason)} {cut.items}'
         )
+
+def members(values):
+    return None if values is None else [member(value) for value in values]
+
+lines.append(
+    f'synced {synced.domain} {member(synced.level)} {synced.level_replicas}'
+    f' {member(synced.ending)} {synced.cancel_after_nanos}'
+)
+for partition in synced.partitions:
+    assert isinstance(partition, nx.PartitionSync)
+    wait = partition.waiting_for
+    if wait is not None:
+        assert isinstance(wait, nx.SyncWait)
+        wait = f'{member(wait.kind)}:{members(wait.states)}:{wait.assigned}:{wait.nodes}'
+    failure = None if partition.failure is None else member(partition.failure)
+    lines.append(
+        f'partition {partition.entity_kind} {partition.entity} {member(partition.unit_kind)}'
+        f' {partition.unit_index} {partition.owner} {partition.confirmed} {partition.asked}'
+        f' {member(partition.outcome)} {wait} {failure}'
+    )
+for entity in synced.unsaved:
+    assert isinstance(entity, nx.UnsavedStates)
+    lines.append(f'unsaved {entity.entity_kind} {entity.entity} {members(entity.states)}')
 text = ''.join(line + chr(10) for line in lines)
 assert text == expected, f'{text!r} is not {expected!r}'
 ",
         |py, globals| {
             globals.set_item("dropped", dropped.map(|report| Bound::new(py, report)).transpose()?)?;
             globals.set_item("stopped", stopped.map(|report| Bound::new(py, report)).transpose()?)?;
+            globals.set_item("synced", synced.map(|report| Bound::new(py, report)).transpose()?)?;
             globals.set_item("expected", expected)
         },
     );
@@ -148,6 +187,6 @@ assert text == expected, f'{text!r} is not {expected!r}'
 fn bolero_command_reports_reach_python_complete() {
     bolero::check!()
         .with_iterations(128)
-        .with_max_len(512)
+        .with_max_len(1024)
         .for_each(|input: &[u8]| check(input));
 }

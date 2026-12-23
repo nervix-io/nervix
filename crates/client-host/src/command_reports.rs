@@ -1,5 +1,6 @@
 //! Independently retained host access to the typed reports of a command: what dropping entities
-//! discarded, and how a stop ended and what it cut.
+//! discarded, how a stop ended and what it cut, and, in the module below this one, how a `SYNC`
+//! ended.
 //!
 //! Layer: edges.
 //! - **Owns.** Each report retained apart from its outcome, indexed access to its entries, and the
@@ -12,11 +13,17 @@
     nervix::layer(edge, reason = "owns retained command report host handles")
 )]
 
+mod sync_report;
+
 use nervix_models::{
     ClusterNodeName, CommandExecutionReference, DomainName, ModelKind, ModelName, NodeStopReport,
     StopRequestId,
 };
 use nervix_primitives::sync::Arc;
+pub use sync_report::{
+    OwnershipStateComponent, PartitionSync, PartitionSyncOutcome, SyncEnding, SyncFailure,
+    SyncLevel, SyncReport, SyncWait, SyncWaitKind, UnsavedStates,
+};
 
 /// What a dropped entity held when its nodes destroyed it, by kind, with the stable values every
 /// host binding reads.

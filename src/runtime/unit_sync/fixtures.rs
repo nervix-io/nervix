@@ -1,0 +1,409 @@
+//! A server with a state store that runs, or copies, a graph whose units hold a state of every kind
+//! that differs in who saves it.
+//!
+//! Layer: test harness.
+//!
+//! - **Owns.** The graph, the server it is installed on, the work it does there, and what the
+//!   server holds and stores of it.
+//! - **Depends on.** The runtime's domain rebuild, a loopback cluster and a state store in a
+//!   temporary directory.
+//! - **Must not know.** What a sync concludes from any of it.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "owns the test harness boundary declared above")
+)]
+
+use std::{collections::BTreeMap, time::Duration};
+
+use fjall::Database;
+use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_connector::DomainOffsetPosition;
+use nervix_models::{
+    CheckpointLineage, CheckpointRevision, ClusterNodeName, DomainName, ModelKind, ModelName,
+    NodeRef, NodeUnitRef, ParseAsType, RelayName, ScheduledDomain, Statement, Unit,
+};
+use nervix_primitives::{
+    sync::StdArc,
+    time::{sleep, timeout},
+};
+use tempfile::TempDir;
+
+use crate::{
+    runtime::{
+        AckOutcome, AckSet, RelayRecordBatch, ReplicatedKafkaOffsetState,
+        ReplicatedMaterializedRelayState, Runtime, RuntimeStateKind, RuntimeStatePlacement,
+        RuntimeStateStore, attach_loopback_cluster, named, scheduled_model,
+        state_replication::routing::ReplicatedState, test_schema, unpaced_domain_state,
+    },
+    runtime_schema::{RuntimeValue, test_runtime_row},
+};
+
+/// How long a test waits for something that has to happen.
+pub(super) const WAIT: Duration = Duration::from_secs(30);
+
+/// The server that owns every unit of the graph.
+pub(super) const OWNER: &str = "node-1";
+/// A server that copies them.
+pub(super) const REPLICA: &str = "node-2";
+
+/// The Kafka topic `source` reads.
+pub(super) const TOPIC: &str = "payloads";
+
+/// The graph. Its Kafka reader is suspended, so nothing looks for a broker.
+///
+/// | Unit | What it holds |
+/// |---|---|
+/// | relay `latest` | the newest row |
+/// | deduplicator `ledger` | what it has seen in each branch, and the list of its branches |
+/// | reingestor `repartition` | the list each of its routes keeps |
+/// | ingestor `source` | how far the domain read the topic, and the list its readers left |
+/// | ingestor `intake` | the list its running route keeps |
+///
+/// All but the relay count what they do.
+const GRAPH: [&str; 12] = [
+    "CREATE SCHEMA payload (tenant STRING)",
+    "CREATE WIRE JSON SCHEMA payload_wire MODE STRICT (tenant string)",
+    "CREATE WIRE JSON CODEC payload_codec FROM WIRE SCHEMA payload_wire TO SCHEMA payload",
+    "CREATE RELAY incoming SCHEMA payload UNPARAMETRIZED",
+    "CREATE RELAY once SCHEMA payload UNPARAMETRIZED",
+    "CREATE RELAY outgoing SCHEMA payload UNPARAMETRIZED",
+    "CREATE RELAY latest SCHEMA payload UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP",
+    "CREATE DEDUPLICATOR ledger FROM incoming DEDUPLICATE ON SCHEMA payload INHERIT ALL MAX TIME \
+     24h UNPARAMETRIZED TO once INHERIT ALL FLUSH IMMEDIATE",
+    "CREATE REINGESTOR repartition FROM once TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH \
+     IMMEDIATE",
+    "CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' }",
+    "CREATE KAFKA TOPIC INGESTOR source FROM broker TOPIC 'payloads' OFFSET BY DOMAIN INSTANCES 1 \
+     MODE NO ACK ON QUIESCE SUSPEND DECODE USING payload_codec TO incoming INHERIT ALL \
+     UNPARAMETRIZED FLUSH IMMEDIATE",
+    "CREATE CLIENT PRODUCER INGESTOR intake FROM SCHEMA payload MODE ACK PARALLEL MAX 4 ACK \
+     TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW TO incoming \
+     INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE",
+];
+
+/// The one unit of the graph node `name`.
+pub(super) fn unit(kind: ModelKind, name: &str) -> NodeUnitRef {
+    NodeUnitRef::new(NodeRef::new(kind, named::<ModelName>(name)), Unit::SINGLE)
+}
+
+/// The graph with every unit owned by [`OWNER`] and copied by `replicas`.
+fn graph(domain: &DomainName, replicas: &[&str]) -> ScheduledDomain {
+    let owner = named::<ClusterNodeName>(OWNER);
+    let mut assigned = vec![owner.clone()];
+    for replica in replicas {
+        assigned.push(named(replica));
+    }
+    let mut nodes = Vec::with_capacity(GRAPH.len());
+    for source in GRAPH {
+        let Statement::Create(statement) = nervix_plexus::statement::parse_statement(source)
+            .assured("the fixture uses complete current statements")
+        else {
+            panic!("the fixture only creates Models");
+        };
+        let model: nervix_models::Model = (*statement.body)
+            .try_map_resource_versions(|_, _| -> Result<u64, std::convert::Infallible> {
+                unreachable!("these statements name no resource")
+            })
+            .assured("Models without a resource need no resolution");
+        nodes.push(scheduled_model(model).placed_on(Some(owner.clone()), assigned.clone()));
+    }
+    let mut graph = ScheduledDomain::new(domain.clone(), nodes, Vec::new());
+    graph
+        .schedule
+        .partition_topology
+        .suspended
+        .insert(named("source"));
+    graph
+}
+
+/// Wait until `condition` holds of something that nothing announces to a test.
+pub(super) async fn until(condition: impl Fn() -> bool) {
+    let held = async {
+        while !condition() {
+            nervix_primitives::task::consume_budget().await;
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(WAIT, held)
+        .await
+        .assured("what the test waits for happens in time");
+}
+
+/// A unit of the graph and the states with a saved form it keeps.
+pub(super) struct StateKeeper {
+    pub(super) unit: NodeUnitRef,
+    pub(super) kinds: Vec<RuntimeStateKind>,
+}
+
+/// A server with a state store whose regular saves are an hour apart.
+pub(super) struct SyncedServer {
+    pub(super) runtime: Runtime,
+    pub(super) domain: DomainName,
+    pub(super) directory: TempDir,
+    local: ClusterNodeName,
+}
+
+impl SyncedServer {
+    /// The server `name`, which knows the domain and runs nothing of it yet.
+    pub(super) async fn start(name: &str) -> Self {
+        let directory = tempfile::tempdir().assured("the test can create a state directory");
+        Self::start_over(name, directory).await
+    }
+
+    /// The server `name` over the state store in `directory`.
+    pub(super) async fn start_over(name: &str, directory: TempDir) -> Self {
+        let database = Database::builder(directory.path())
+            .open()
+            .assured("the state directory opens as a database");
+        let runtime = Runtime::with_persistence(Some(database), Duration::from_secs(3_600))
+            .assured("the runtime opens its state store");
+        let local = named::<ClusterNodeName>(name);
+        attach_loopback_cluster(&runtime, &local).await;
+        let domain = crate::runtime::domain("default");
+        runtime.sync_domains(&BTreeMap::from([(
+            domain.clone(),
+            unpaced_domain_state(domain.as_str()),
+        )]));
+        Self {
+            runtime,
+            domain,
+            directory,
+            local,
+        }
+    }
+
+    /// Install the graph, whose units `replicas` keep copies of, in place of what runs. No ingestor
+    /// starts with it.
+    pub(super) async fn install(&self, replicas: &[&str]) {
+        self.install_revision(Some(graph(&self.domain, replicas)))
+            .await;
+    }
+
+    /// Withdraw the graph.
+    pub(super) async fn withdraw(&self) {
+        self.install_revision(None).await;
+    }
+
+    async fn install_revision(&self, scheduled: Option<ScheduledDomain>) {
+        let installed =
+            self.runtime
+                .rebuild_domain_from_schedule(&self.local, &self.domain, scheduled, false);
+        timeout(WAIT, installed)
+            .await
+            .assured("the graph installs in time")
+            .assured("the graph installs");
+    }
+
+    /// Start the ingestors of the installed graph, as production does after it installed one.
+    pub(super) async fn start_ingestors(&self) {
+        timeout(WAIT, self.runtime.start_running_domain_ingestors())
+            .await
+            .assured("the ingestors start in time")
+            .assured("the ingestors start");
+    }
+
+    /// Have every node of the graph do something it remembers.
+    pub(super) async fn work(&self) {
+        self.send("incoming", "acme").await;
+        self.send("latest", "acme").await;
+        self.commit_offset(7);
+        // A relay acknowledges a record before it keeps its row, and nothing acknowledges to the
+        // test what lies behind the deduplicator.
+        let latest = unit(ModelKind::Relay, "latest");
+        let repartition = unit(ModelKind::Reingestor, "repartition");
+        until(|| {
+            self.holds_row(&latest)
+                && self
+                    .held(&repartition, RuntimeStateKind::BranchAggregated)
+                    .is_some_and(|held| held.lsm > 0)
+        })
+        .await;
+    }
+
+    /// Send a record of `tenant` into the relay `relay`, and wait until the graph has taken it in.
+    async fn send(&self, relay: &str, tenant: &str) {
+        let relay = named::<RelayName>(relay);
+        let services = {
+            let execution = self
+                .runtime
+                .inner
+                .executions
+                .get(&self.domain)
+                .assured("the graph is installed");
+            let routing = execution.routing.published_snapshot();
+            routing
+                .relay_services
+                .get(&relay)
+                .assured("the graph has the relay")
+                .clone()
+        };
+        let (acks, completion) = AckSet::root();
+        let row = test_runtime_row([(
+            "tenant".to_string(),
+            RuntimeValue::String(tenant.to_string()),
+        )]);
+        let schema = test_schema(&[("tenant", ParseAsType::String)]);
+        let batch = RelayRecordBatch::single(schema, None, row, acks.clone())
+            .assured("a one-row batch builds");
+        assert!(
+            self.runtime
+                .ingest_stream_boundary_message(&self.domain, &relay, &services, &batch)
+                .await
+                .is_ok(),
+            "the relay takes the record in"
+        );
+        acks.ack_success();
+        let taken = timeout(WAIT, completion.wait())
+            .await
+            .assured("the graph answers for the record in time");
+        assert_eq!(taken, AckOutcome::Ack);
+    }
+
+    /// Commit `offset` as the last one the domain read of partition 0 of the topic.
+    fn commit_offset(&self, offset: i64) {
+        let source = unit(ModelKind::Ingestor, "source");
+        let state = self
+            .state(&source, RuntimeStateKind::KafkaOffset)
+            .assured("the owner keeps the unit's offsets");
+        let ReplicatedState::KafkaOffset(state) = state.as_ref() else {
+            panic!("a Kafka reader of the domain's offsets keeps them");
+        };
+        ReplicatedKafkaOffsetState::current_originator(state)
+            .assured("the owner commits offsets")
+            .apply_committed_offset(&DomainOffsetPosition {
+                topic: TOPIC.to_string(),
+                partition: 0,
+                offset,
+            })
+            .assured("the owner keeps its assignment");
+    }
+
+    /// Whether the relay unit `unit` holds a row.
+    pub(super) fn holds_row(&self, unit: &NodeUnitRef) -> bool {
+        match self
+            .state(unit, RuntimeStateKind::MaterializedRelay)
+            .as_deref()
+        {
+            Some(ReplicatedState::MaterializedRelay(state)) => {
+                ReplicatedMaterializedRelayState::read(state).holds_row(&None)
+            }
+            Some(_) => panic!("the test asks a relay for its row"),
+            None => false,
+        }
+    }
+
+    /// Every unit of the installed graph that keeps something with a saved form.
+    pub(super) fn state_keepers(&self) -> Vec<StateKeeper> {
+        let execution = self
+            .runtime
+            .inner
+            .executions
+            .get(&self.domain)
+            .assured("the graph is installed");
+        let mut keepers = Vec::new();
+        for (node, declared) in &execution.revision.nodes {
+            let mut kinds = Vec::new();
+            for (_, kind) in Runtime::replicated_states(declared) {
+                kinds.push(kind);
+            }
+            if !kinds.is_empty() {
+                keepers.push(StateKeeper {
+                    unit: NodeUnitRef::new(node.clone(), Unit::SINGLE),
+                    kinds,
+                });
+            }
+        }
+        keepers
+    }
+
+    pub(super) fn store(&self) -> &RuntimeStateStore {
+        self.runtime
+            .inner
+            .state_store
+            .as_ref()
+            .assured("the server has a state store")
+    }
+
+    /// The history this server installed for the state of `unit`.
+    pub(super) fn lineage(&self, unit: &NodeUnitRef) -> CheckpointLineage {
+        self.runtime
+            .installed_assignment(&self.domain, unit)
+            .assured("the unit is installed")
+            .checkpoint_lineage
+    }
+
+    /// Where `unit` keeps the state `kind`: the one branch an unparametrized graph has, when the
+    /// unit keeps the state for each branch.
+    pub(super) fn placement(
+        &self,
+        unit: &NodeUnitRef,
+        kind: RuntimeStateKind,
+    ) -> RuntimeStatePlacement {
+        self.runtime
+            .unit_state_placement(&self.domain, unit, kind)
+            .assured("the unit is installed")
+    }
+
+    /// The state `kind` of `unit` in this server's memory.
+    pub(super) fn state(
+        &self,
+        unit: &NodeUnitRef,
+        kind: RuntimeStateKind,
+    ) -> Option<StdArc<ReplicatedState>> {
+        self.runtime
+            .inner
+            .state_replication_routing
+            .resolve(&self.placement(unit, kind))?
+            .state()
+    }
+
+    /// How far the state `kind` of `unit` has come in this server's memory.
+    pub(super) fn held(
+        &self,
+        unit: &NodeUnitRef,
+        kind: RuntimeStateKind,
+    ) -> Option<CheckpointRevision> {
+        match self.state(unit, kind)?.as_ref() {
+            ReplicatedState::BranchAggregated(state) => Some(state.current_revision()),
+            ReplicatedState::BranchLru(state) => {
+                let published = state.latest()?;
+                Some(published.revision())
+            }
+            ReplicatedState::Deduplicator(state) => Some(CheckpointRevision::new(
+                state.placement.checkpoint_lineage.current(),
+                state.generations.load().revision,
+            )),
+            ReplicatedState::KafkaOffset(state) => {
+                Some(ReplicatedKafkaOffsetState::read(state).current_revision())
+            }
+            ReplicatedState::MaterializedRelay(state) => {
+                Some(ReplicatedMaterializedRelayState::read(state).current_revision())
+            }
+            ReplicatedState::Inferencer(_)
+            | ReplicatedState::WasmProcessor(_)
+            | ReplicatedState::WindowProcessor(_) => {
+                panic!("the graph has no node that keeps this state")
+            }
+        }
+    }
+
+    /// The revision this server stores of the state `kind` of `unit`.
+    pub(super) fn stored(
+        &self,
+        unit: &NodeUnitRef,
+        kind: RuntimeStateKind,
+    ) -> Option<CheckpointRevision> {
+        self.stored_at(&self.placement(unit, kind))
+    }
+
+    /// The revision this server stores of the state placed at `placement`.
+    pub(super) fn stored_at(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> Option<CheckpointRevision> {
+        self.store()
+            .latest_checkpoint_revision(placement)
+            .assured("the store reads back")
+    }
+}

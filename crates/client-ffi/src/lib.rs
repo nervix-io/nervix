@@ -160,6 +160,7 @@ pub use inspection::{
 };
 pub use nervix_client_host::{
     DiscardedWorkKind, DropReport, EntityLabelViewKind, EntityLabelsInspection, Inspection,
-    StopCutKind, StopCutReason, StopEnding, StopReport,
+    InspectionUnitKind, OwnershipStateComponent, PartitionSyncOutcome, StopCutKind, StopCutReason,
+    StopEnding, StopReport, SyncEnding, SyncFailure, SyncLevel, SyncReport, SyncWaitKind,
 };
 pub use node_inspection::*;

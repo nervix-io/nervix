@@ -43,6 +43,7 @@ use crate::{
     AsRefStr,
     EnumIter,
 )]
+#[rkyv(derive(PartialEq, Eq, PartialOrd, Ord))]
 #[strum(serialize_all = "snake_case")]
 pub enum OwnershipStateComponent {
     /// The metrics a graph node aggregates over its branches.

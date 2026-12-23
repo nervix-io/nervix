@@ -58,7 +58,7 @@ use crate::{
 
 mod drain_exchange;
 mod record_delivery;
-pub(super) use drain_exchange::{AskAgain, DrainAskError, DrainPeers, UnansweredDrain};
+pub(super) use drain_exchange::{AskAgain, AskedDrain, DrainAskError, DrainPeers, UnansweredDrain};
 use record_delivery::WaitingParticipants;
 
 #[derive(Debug, Clone, Copy, strum::Display)]

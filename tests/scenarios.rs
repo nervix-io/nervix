@@ -249,6 +249,7 @@ mod delivery_lower_bounds;
 mod describe_summary;
 mod domain_clock_attachment;
 mod domain_resume;
+mod domain_sync;
 mod emitter_destinations;
 mod emitter_finish;
 mod emitter_lifecycle;

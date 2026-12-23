@@ -106,18 +106,25 @@ pub(super) struct PlacementTasks {
     /// stop tells each to make its last write once every task that changes that state has ended,
     /// and waits for it with no limit of its own.
     pub(super) checkpoints: Vec<CheckpointWriter>,
+    /// Where the tasks that poll the unit's owner tell a sync that they finished a round.
+    pub(super) copies: UnitCopies,
 }
 
 impl PlacementTasks {
     /// Ends every task without a last write, as a reassignment that replaces the placement's
     /// runtime does.
     pub(super) async fn abort(self) {
-        for task in self.replication {
+        let Self {
+            replication,
+            checkpoints,
+            copies: _,
+        } = self;
+        for task in replication {
             nervix_primitives::task::consume_budget().await;
             task.abort();
             task.join_after_shutdown("placement").await;
         }
-        for writer in self.checkpoints {
+        for writer in checkpoints {
             nervix_primitives::task::consume_budget().await;
             writer.abort().await;
         }

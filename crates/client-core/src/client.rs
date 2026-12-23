@@ -144,8 +144,8 @@ impl ExecutionHandle {
 
     /// The same execution, calling `observe` with the operation its command waits with whenever the
     /// server reports that it waits, the first time as soon as the wait begins. Such a wait has no
-    /// time limit of its own: `CANCEL '<id>'` calls the operation off and `ENFORCE '<id>'` forces
-    /// it through, from this client or any other.
+    /// time limit of its own: `CANCEL '<id>'` calls the operation off, and `ENFORCE '<id>'` forces
+    /// one through whose kind can be enforced, from this client or any other.
     ///
     /// The callback runs on the session reader and must return promptly. A report is repeated, so
     /// the callback may be called more than once for one wait.

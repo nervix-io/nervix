@@ -597,6 +597,73 @@ fn merge_existing_schedule_data_preserves_matching_ingestor_assignment() {
     );
 }
 
+/// A deduplicator's committed assignment, and the one the scheduler would give it now.
+struct ReplicaMerge {
+    existing: &'static [&'static str],
+    desired: &'static [&'static str],
+}
+
+impl ReplicaMerge {
+    fn schedule(assigned: &[&str]) -> ScheduledDomain {
+        let owner = assigned.first().map(|owner| node_named(owner));
+        let assigned = assigned.iter().map(|node| node_named(node)).collect();
+        ScheduledDomain::new(
+            named::<DomainName>("payments"),
+            vec![scheduled_node("ledger", ModelKind::Deduplicator).placed_on(owner, assigned)],
+            Vec::new(),
+        )
+    }
+
+    /// The assignment that is published while all three servers are live.
+    fn published(&self) -> Vec<ClusterNodeName> {
+        let mut next = Self::schedule(self.desired);
+        SessionServiceImpl::merge_existing_schedule_data(
+            &mut next,
+            Some(&Self::schedule(self.existing)),
+            &["node-1", "node-2", "node-3"].map(node_named),
+        );
+        let unit = single_unit(&next, 0);
+        assert_eq!(
+            unit.primary_node.as_ref(),
+            self.existing
+                .first()
+                .map(|owner| node_named(owner))
+                .as_ref(),
+            "a unit never changes its owner to gain a replica"
+        );
+        unit.assigned_nodes.clone()
+    }
+}
+
+#[test]
+fn a_unit_gains_the_replicas_it_lacks_beside_its_owner_and_those_it_has() {
+    let first_replica = ReplicaMerge {
+        existing: &["node-1"],
+        desired: &["node-2", "node-3"],
+    };
+    assert_eq!(
+        first_replica.published(),
+        ["node-1", "node-2"].map(node_named)
+    );
+    let second_replica = ReplicaMerge {
+        existing: &["node-1", "node-3"],
+        desired: &["node-2", "node-3", "node-1"],
+    };
+    assert_eq!(
+        second_replica.published(),
+        ["node-1", "node-3", "node-2"].map(node_named)
+    );
+}
+
+#[test]
+fn a_unit_with_every_replica_asked_for_keeps_its_assignment() {
+    let elsewhere = ReplicaMerge {
+        existing: &["node-1", "node-3"],
+        desired: &["node-2", "node-1"],
+    };
+    assert_eq!(elsewhere.published(), ["node-1", "node-3"].map(node_named));
+}
+
 #[test]
 fn server_intakes_follow_live_membership_through_schedule_reconciliation() {
     let domain = named::<DomainName>("payments");

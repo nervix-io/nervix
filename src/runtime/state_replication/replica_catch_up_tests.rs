@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use nervix_models::{
     CheckpointLineage, CheckpointRevision, DomainNodeRef, ModelKind, ModelName, SchemaFingerprint,
-    Timestamp,
+    Timestamp, WasmStateGenerations,
 };
 use nervix_primitives::sync::{
     Arc,
@@ -25,6 +25,8 @@ use nervix_primitives::sync::{
 use super::*;
 
 const DEDUPLICATOR: &str = "dedup_orders";
+
+const GUEST: &str = "counting_guest";
 
 /// The revision of the branch lifecycle the owner and its caught-up replica hold.
 const LIFECYCLE: u64 = 1;
@@ -157,28 +159,37 @@ async fn runtime_report_chain_replica_catalog_failure() {
     );
 }
 
-/// The owner of a deduplicator whose branch lifecycle names a number of branches, and a replica
-/// holding that lifecycle and a copy of every branch state the owner holds, as a replica does once
-/// it caught up.
+/// The owner of a node whose branch lifecycle names a number of branches, and a replica holding
+/// that lifecycle and a copy of every branch state the owner holds, as a replica does once it
+/// caught up.
 ///
 /// The replica holds no replica assignment, so it refuses every checkpoint it fetches: a unit test
 /// observes what a round asks for, and the public replication scenarios what it installs.
-struct CaughtUpReplica {
+struct CaughtUpReplica<State> {
     owner: InProcessOwner,
     replica: Runtime,
     branch_lru: RuntimeStatePlacement,
+    /// The kind of state the owner keeps for each branch.
+    branch_states: RuntimeStateKind,
     lifecycle: Arc<ReplicatedBranchLifecycle>,
     checkpoints: ReplicaBranchCheckpoints,
     branches: Vec<Option<BranchKey>>,
-    states: Vec<Arc<ReplicatedDeduplicatorState>>,
+    states: Vec<Arc<State>>,
     /// The owner's and the replica's state directories, kept for as long as their stores.
     _directories: [tempfile::TempDir; 2],
 }
 
-impl CaughtUpReplica {
-    fn new(branch_count: usize) -> Self {
+impl<State> CaughtUpReplica<State> {
+    /// The owner and a replica of the `kind` named `identifier`, both holding the lifecycle of its
+    /// `branch_count` branches, and neither a state of any of them yet.
+    fn of_branches(
+        kind: ModelKind,
+        identifier: &str,
+        branch_states: RuntimeStateKind,
+        branch_count: usize,
+    ) -> Self {
         let domain = domain("default");
-        let deduplicator = named::<ModelName>(DEDUPLICATOR);
+        let identifier = named::<ModelName>(identifier);
         let directories = [
             tempfile::tempdir().expect("the owner state directory opens"),
             tempfile::tempdir().expect("the replica state directory opens"),
@@ -191,45 +202,15 @@ impl CaughtUpReplica {
                 .expect("the runtime opens its state store")
         });
         for runtime in [&owner, &replica] {
-            publish_state_identity(
-                runtime,
-                &domain,
-                ModelKind::Deduplicator,
-                deduplicator.clone(),
-            );
+            publish_state_identity(runtime, &domain, kind, identifier.clone());
         }
         let branch_lru = owner
-            .state_placement(
-                &domain,
-                RuntimeStateKind::BranchLru,
-                ModelKind::Deduplicator,
-                deduplicator.clone(),
-                None,
-            )
+            .state_placement(&domain, RuntimeStateKind::BranchLru, kind, identifier, None)
             .expect("the published identity places the branch lifecycle");
         let lifecycle = replica.replicated_branch_lifecycle(&branch_lru);
         let mut branches = Vec::new();
-        let mut states = Vec::new();
         for index in 0..branch_count {
-            let branch = string_branch_key("tenant", &format!("tenant-{index}"));
-            let placement = owner
-                .state_placement(
-                    &domain,
-                    RuntimeStateKind::Deduplicator,
-                    ModelKind::Deduplicator,
-                    deduplicator.clone(),
-                    branch.clone(),
-                )
-                .expect("the published identity places the branch state");
-            let state = owner
-                .replicated_deduplicator_state(placement.clone())
-                .expect("an empty deduplicator state initializes");
-            let checkpoint = state
-                .latest_snapshot()
-                .expect("an empty deduplicator state encodes");
-            lifecycle.hold_passive_checkpoint(&placement, checkpoint.revision());
-            branches.push(branch);
-            states.push(state);
+            branches.push(string_branch_key("tenant", &format!("tenant-{index}")));
         }
         let named_branches = branch_lifecycle_snapshot(LIFECYCLE, &branches);
         owner
@@ -248,12 +229,27 @@ impl CaughtUpReplica {
             },
             replica,
             branch_lru,
+            branch_states,
             lifecycle,
             checkpoints: ReplicaBranchCheckpoints::default(),
             branches,
-            states,
+            states: Vec::new(),
             _directories: directories,
         }
+    }
+
+    /// Where the schedule the owner installed places its state of branch `index`.
+    fn owned_placement(&self, index: usize) -> RuntimeStatePlacement {
+        self.owner
+            .runtime
+            .state_placement(
+                &self.branch_lru.domain,
+                self.branch_states,
+                self.branch_lru.kind,
+                self.branch_lru.identifier.clone(),
+                self.branches[index].clone(),
+            )
+            .expect("the installed schedule places the state of every branch")
     }
 
     /// One round of the replica task that learns everything the owner holds, as the task's first
@@ -274,7 +270,7 @@ impl CaughtUpReplica {
                 &self.branch_lru,
                 &self.lifecycle,
                 &mut self.checkpoints,
-                Some(RuntimeStateKind::Deduplicator),
+                Some(self.branch_states),
                 round,
             )
             .await;
@@ -293,6 +289,45 @@ impl CaughtUpReplica {
             owner.latest().map(|held| held.revision()),
             owner.catalog().cursor(),
         );
+    }
+
+    /// The requests of a round that finds nothing to fetch.
+    fn quiet_round(&self) -> Vec<OwnerRequest> {
+        vec![
+            OwnerRequest::Lifecycle {
+                after_lsm: Some(LIFECYCLE),
+            },
+            OwnerRequest::Listing,
+        ]
+    }
+}
+
+impl CaughtUpReplica<ReplicatedDeduplicatorState> {
+    /// The owner of a deduplicator with `branch_count` branches, and a replica that holds a copy of
+    /// each.
+    fn new(branch_count: usize) -> Self {
+        let mut replica = Self::of_branches(
+            ModelKind::Deduplicator,
+            DEDUPLICATOR,
+            RuntimeStateKind::Deduplicator,
+            branch_count,
+        );
+        for index in 0..branch_count {
+            let placement = replica.owned_placement(index);
+            let state = replica
+                .owner
+                .runtime
+                .replicated_deduplicator_state(placement.clone())
+                .expect("an empty deduplicator state initializes");
+            let checkpoint = state
+                .latest_snapshot()
+                .expect("an empty deduplicator state encodes");
+            replica
+                .lifecycle
+                .hold_passive_checkpoint(&placement, checkpoint.revision());
+            replica.states.push(state);
+        }
+        replica
     }
 
     /// Publish a new generation of the owner's state of branch `index`, without announcing it, and
@@ -316,16 +351,132 @@ impl CaughtUpReplica {
             schema: SchemaFingerprint::from_digest([7; 32]),
         }
     }
+}
 
-    /// The requests of a round that finds nothing to fetch.
-    fn quiet_round(&self) -> Vec<OwnerRequest> {
-        vec![
-            OwnerRequest::Lifecycle {
-                after_lsm: Some(LIFECYCLE),
-            },
-            OwnerRequest::Listing,
-        ]
+impl CaughtUpReplica<ReplicatedWasmProcessorState> {
+    /// The owner of a guest whose one branch saved `saves` times, and a replica that holds the last
+    /// of these saves.
+    async fn of_guest(saves: u64) -> Self {
+        let mut replica = Self::of_branches(
+            ModelKind::WasmProcessor,
+            GUEST,
+            RuntimeStateKind::WasmProcessor,
+            1,
+        );
+        replica.start_guest();
+        for _ in 0..saves {
+            nervix_primitives::task::consume_budget().await;
+            replica.save_guest().await;
+        }
+        replica
+            .lifecycle
+            .hold_passive_checkpoint(&replica.owned_placement(0), rev(saves));
+        replica
     }
+
+    /// Start the owner's guest in the lifetime the schedule the owner installed names, in place of
+    /// the one it ran.
+    fn start_guest(&mut self) {
+        let guest = self
+            .owner
+            .runtime
+            .replicated_wasm_processor_state(self.owned_placement(0))
+            .expect("the owner's store has nothing of the new lifetime");
+        self.states = vec![guest];
+    }
+
+    /// Have the owner's guest save once, as it does before it acknowledges what a callback took.
+    async fn save_guest(&self) {
+        let owner = &self.owner.runtime;
+        let guest = &self.states[0];
+        let boundary = owner
+            .wasm_checkpoint_boundary(guest)
+            .expect("the installed schedule names the lifetime the guest runs in");
+        let captured = guest.capture(b"counted".to_vec(), boundary);
+        let durable = owner
+            .persist_wasm_checkpoint(guest, captured)
+            .await
+            .expect("the owner's store takes the save");
+        guest.commit(durable.completed());
+    }
+
+    /// Install on `runtime` the schedule of a reset that started the lifetimes `generations` names.
+    fn install_reset(&self, runtime: &Runtime, generations: &WasmStateGenerations) {
+        runtime.publish_state_assignment(
+            self.branch_lru.entity(),
+            ScheduledStateAssignment {
+                checkpoint_lineage: CheckpointLineage::new(0),
+                identity: ScheduledStateIdentity {
+                    inferencer_model: None,
+                    schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
+                    wasm_state_generations: Some(generations.clone()),
+                },
+                checkpoint_owners: None,
+            },
+        );
+        runtime
+            .purge_stale_runtime_state(&self.branch_lru.domain)
+            .expect("what the reset replaced is removed");
+    }
+}
+
+/// A reset starts a guest over, and its new lifetime numbers its saves from the start. A replica
+/// that holds a later save of the lifetime before holds none of the new one, so it fetches the
+/// first.
+#[nervix_primitives::test]
+async fn a_replica_fetches_the_first_save_a_guest_makes_after_a_reset() {
+    let mut replica = CaughtUpReplica::of_guest(5).await;
+    assert_eq!(replica.round().await, replica.quiet_round());
+
+    let mut generations = WasmStateGenerations::first();
+    generations.begin_every_branch();
+    replica.install_reset(&replica.owner.runtime, &generations);
+    replica.install_reset(&replica.replica, &generations);
+    replica.start_guest();
+    replica.save_guest().await;
+    replica.offer_owner_changes();
+
+    assert_eq!(
+        replica.offered_round().await,
+        vec![
+            OwnerRequest::Listing,
+            OwnerRequest::Checkpoint {
+                branch: replica.branches[0].clone(),
+                after_lsm: None,
+            },
+        ]
+    );
+}
+
+/// A reset can reach a replica after its owner. The replica then reads of a save of a lifetime its
+/// own schedule does not name yet, and fetches that save once it installed the reset too.
+#[nervix_primitives::test]
+async fn a_replica_that_installs_a_reset_late_fetches_the_save_it_already_read_of() {
+    let mut replica = CaughtUpReplica::of_guest(5).await;
+    assert_eq!(replica.round().await, replica.quiet_round());
+
+    let mut generations = WasmStateGenerations::first();
+    generations.begin_every_branch();
+    replica.install_reset(&replica.owner.runtime, &generations);
+    replica.start_guest();
+    replica.save_guest().await;
+    replica.offer_owner_changes();
+    assert_eq!(
+        replica.offered_round().await,
+        vec![OwnerRequest::Listing],
+        "the replica's schedule does not name the new lifetime yet"
+    );
+
+    replica.install_reset(&replica.replica, &generations);
+    replica.offer_owner_changes();
+    assert_eq!(
+        replica.offered_round().await,
+        vec![OwnerRequest::Checkpoint {
+            branch: replica.branches[0].clone(),
+            after_lsm: None,
+        }],
+        "the owner answers a replica that is ready again with what it offered before"
+    );
 }
 
 #[nervix_primitives::test]

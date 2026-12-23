@@ -44,6 +44,7 @@ const LITERAL_FILLERS: &[(&str, &str)] = &[
     ("operation_number", "1"),
     ("partition_count", "4"),
     ("partition_index", "0"),
+    ("replica_count", "1"),
     ("request_window", "8"),
     ("resource_version", "1"),
     // Deliberately constant: a conflict target has to name a column the VALUES record already

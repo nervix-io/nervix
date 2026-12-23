@@ -111,9 +111,11 @@ public final class Properties {
         var text = new StringBuilder();
         Nervix.DropReport dropped;
         Nervix.StopReport stopped;
+        Nervix.SyncReport synced;
         try (outcome) {
             dropped = outcome.dropReport();
             stopped = outcome.stopReport();
+            synced = outcome.syncReport();
         }
         if (dropped != null) {
             for (var entity : dropped.entities()) {
@@ -133,7 +135,26 @@ public final class Properties {
                 }
             }
         }
+        if (synced != null) synced(text, synced);
         return text.toString();
+    }
+    private static void synced(StringBuilder text, Nervix.SyncReport synced) {
+        text.append("synced ").append(synced.domain()).append(' ').append(synced.level().code()).append(' ').append(synced.levelReplicas()).append(' ').append(synced.ending().code()).append(' ').append(unsigned(synced.cancelAfterNanos())).append('\n');
+        for (var partition : synced.partitions()) {
+            text.append("partition ").append(partition.entityKind()).append(' ').append(partition.entity()).append(' ').append(partition.unitKind().code()).append(' ').append(unsigned(partition.unitIndex())).append(' ').append(partition.owner()).append(' ').append(partition.confirmed()).append(' ').append(partition.asked()).append(' ').append(partition.outcome().code()).append(' ').append(waited(partition.waitingFor())).append(' ').append(partition.failure() == null ? "null" : partition.failure().code()).append('\n');
+        }
+        for (var entity : synced.unsaved()) {
+            text.append("unsaved ").append(entity.entityKind()).append(' ').append(entity.entity()).append(' ').append(codes(entity.states())).append('\n');
+        }
+    }
+    private static String waited(Nervix.SyncWait wait) {
+        return wait == null ? "null" : wait.kind().code() + ":" + codes(wait.states()) + ":" + wait.assigned() + ":" + wait.nodes();
+    }
+    private static List<Integer> codes(List<Nervix.OwnershipStateComponent> states) {
+        return states == null ? null : states.stream().map(Nervix.OwnershipStateComponent::code).toList();
+    }
+    private static String unsigned(Long value) {
+        return value == null ? "null" : Long.toUnsignedString(value);
     }
     private static final class Input {
         private final byte[] bytes;

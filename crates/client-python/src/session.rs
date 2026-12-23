@@ -705,6 +705,15 @@ impl Outcome {
             .map(crate::command_reports::StopReport::new)
     }
 
+    /// How the `SYNC` the command ran ended and how far each partition came, whether it completed,
+    /// was cancelled or failed, or `None` for another command.
+    #[getter]
+    fn sync_report(&self) -> Option<crate::sync_report::SyncReport> {
+        self.outcome
+            .sync_report()
+            .map(crate::sync_report::SyncReport::new)
+    }
+
     #[getter]
     fn entity_labels(&self) -> Option<crate::entity_labels::EntityLabelsInspection> {
         self.outcome
