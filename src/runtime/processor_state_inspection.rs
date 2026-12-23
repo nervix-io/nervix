@@ -60,14 +60,15 @@ pub(super) fn held_row_bytes(row: &RuntimeRow) -> u64 {
     batch_payload_bytes(&row.batch().batch().slice(row.row_index(), 1))
 }
 
-/// One batch a reorderer route holds, as an inspection reads it: a view of the batch's rows and
-/// their order keys, without the acknowledgements the route holds them with.
+/// One batch a reorderer route holds, as an inspection and the branch's published copy read it: a
+/// view of the batch's rows and their order keys, without the acknowledgements the route holds them
+/// with.
 #[derive(Debug, Clone)]
 pub(super) struct HeldReordererBatch {
-    received_at: Timestamp,
-    row_order: Arc<super::ReordererOrdering>,
-    batch: Arc<RuntimeRecordBatch>,
-    metadata: RecordMetadataColumns,
+    pub(super) received_at: Timestamp,
+    pub(super) row_order: Arc<super::ReordererOrdering>,
+    pub(super) batch: Arc<RuntimeRecordBatch>,
+    pub(super) metadata: RecordMetadataColumns,
 }
 
 impl HeldReordererBatch {
@@ -129,7 +130,7 @@ struct ReordererRouteHeld {
 
 /// When a reorderer route's own flush releases what the route holds, apart from `MAX TIME`.
 #[derive(Debug, Clone, Copy)]
-enum RouteFlush {
+pub(super) enum RouteFlush {
     /// The route has no flush deadline armed.
     Unarmed,
     /// At this domain time.
@@ -139,11 +140,21 @@ enum RouteFlush {
 }
 
 impl RouteFlush {
-    fn of(route: &RelayProcessorOutputNode) -> Self {
+    pub(super) fn of(route: &RelayProcessorOutputNode) -> Self {
         match route.flush_timer.deadline() {
             Some(BranchBufferDeadline::Logical(deadline)) => Self::At(deadline.due_at()),
             Some(BranchBufferDeadline::Physical(_)) => Self::Immediate,
             None => Self::Unarmed,
+        }
+    }
+
+    /// When the flush is due in the domain's time, for a view taken at `taken_at`, or nothing while
+    /// no flush is armed.
+    pub(super) fn due_at(self, taken_at: Timestamp) -> Option<Timestamp> {
+        match self {
+            Self::At(deadline) => Some(deadline),
+            Self::Immediate => Some(taken_at),
+            Self::Unarmed => None,
         }
     }
 
@@ -156,10 +167,9 @@ impl RouteFlush {
         taken_at: Timestamp,
     ) -> Timestamp {
         let by_max_time = checked_add_duration_to_timestamp(first_received_at, max_time);
-        match self {
-            Self::At(deadline) => by_max_time.min(deadline),
-            Self::Immediate => by_max_time.min(taken_at),
-            Self::Unarmed => by_max_time,
+        match self.due_at(taken_at) {
+            Some(deadline) => by_max_time.min(deadline),
+            None => by_max_time,
         }
     }
 }

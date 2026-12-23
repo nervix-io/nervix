@@ -215,7 +215,7 @@ async fn a_branch_task_ends_with_the_handle_its_processor_task_holds() {
         commands,
         delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
         task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
-        continued_window: false,
+        continued_copy: None,
     };
 
     drop(entry);
@@ -264,7 +264,7 @@ async fn waiting_branch_task_for_test(
             commands,
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
-            continued_window: false,
+            continued_copy: None,
         },
         has_ended,
     )
@@ -799,7 +799,7 @@ async fn processor_dispatch_hands_dequeued_work_into_branch_mailbox() {
             commands,
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
-            continued_window: false,
+            continued_copy: None,
         }),
     );
 
@@ -873,7 +873,7 @@ async fn accepted_processor_input_records_branch_activity_at_its_own_domain_time
             commands,
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
-            continued_window: false,
+            continued_copy: None,
         }),
     );
     let domain_clock = runtime
@@ -1631,11 +1631,11 @@ mod beside_a_waiting_batch {
     }
 
     /// A reorderer branch whose batch waits for a data-path permit still answers an inspection, with the
-    /// whole batches it held before that batch, and both checkpoints, which publish nothing for a
-    /// reorderer. A planned stop sent meanwhile waits for the batch, and the branch keeps
+    /// whole batches it held before that batch, and a backup's checkpoint, which publishes nothing
+    /// for a reorderer. A planned stop sent meanwhile waits for the batch, and the branch keeps
     /// answering inspections until the batch has finished.
     #[nervix_primitives::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_reorderer_answers_inspections_and_checkpoints_while_its_batch_waits_for_a_permit() {
+    async fn a_reorderer_answers_inspections_and_a_backup_while_its_batch_waits_for_a_permit() {
         let (fixture, executor) = branch_on_one_permit(FixtureProcessor::Reorderer {
             max_time: "1h",
             flush: FixtureFlush::Hourly,
@@ -1664,17 +1664,12 @@ mod beside_a_waiting_batch {
             copy.held.rows, 2,
             "the copy holds the first batch whole, nothing of the second"
         );
-        for purpose in [
-            ProcessorCheckpointPurpose::BackupCut,
-            ProcessorCheckpointPurpose::OwnershipHandoff,
-        ] {
-            let answer = checkpoint(&fixture, purpose).await;
-            timeout(PROMPTLY, answer)
-                .await
-                .expect("a reorderer's checkpoint does not wait for the batch's permit")
-                .expect("the branch answers its checkpoint")
-                .expect("a reorderer's checkpoint publishes nothing and succeeds");
-        }
+        let answer = checkpoint(&fixture, ProcessorCheckpointPurpose::BackupCut).await;
+        timeout(PROMPTLY, answer)
+            .await
+            .expect("a backup's checkpoint does not wait for the batch's permit")
+            .expect("the branch answers its checkpoint")
+            .expect("a backup's checkpoint publishes nothing of a reorderer and succeeds");
 
         timeout(
             PROMPTLY,
@@ -1710,6 +1705,68 @@ mod beside_a_waiting_batch {
             .expect("the stop ends the branch once its batch finished")
             .expect("the branch ends without a panic");
         fixture.end().await;
+    }
+
+    /// The checkpoint of a planned move publishes that a reorderer hands over no row. It is
+    /// answered once the waiting batch has finished, and the branch keeps the rows it holds, which
+    /// it cuts only when the move is committed.
+    #[nervix_primitives::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reorderer_hands_over_no_row_once_its_batch_finished() {
+        let (fixture, executor) = branch_on_one_permit(FixtureProcessor::Reorderer {
+            max_time: "1h",
+            flush: FixtureFlush::Hourly,
+        })
+        .await;
+        let filled = hand_a_batch_that_waits(
+            &fixture,
+            &executor,
+            fixture.batch(0, 2, |row| 10 - row, AckSet::empty),
+        )
+        .await;
+        let mut answer = checkpoint(&fixture, ProcessorCheckpointPurpose::OwnershipHandoff).await;
+        timeout(MEANWHILE, &mut answer)
+            .await
+            .expect_err("a move's checkpoint waits for the batch in hand");
+        filled.release().await;
+        timeout(PROMPTLY, answer)
+            .await
+            .expect("the checkpoint is answered once the batch finished")
+            .expect("the branch answers its checkpoint")
+            .expect("a reorderer hands over without an effect that can fail");
+
+        let copy = timeout(PROMPTLY, read_branch_state(&fixture.task, every_row()))
+            .await
+            .expect("an idle branch answers an inspection")
+            .expect("a reorderer branch answers an inspection");
+        assert_eq!(copy.held.rows, 2, "the branch still holds the batch");
+        let placement = fixture
+            .runtime
+            .state_placement(
+                &fixture.domain,
+                RuntimeStateKind::Reorderer,
+                ModelKind::Reorderer,
+                fixture.processor.clone(),
+                None,
+            )
+            .expect("the fixture publishes its reorderer's state identity");
+        let published = fixture
+            .runtime
+            .inner
+            .state_replication_routing
+            .reorderer(&placement)
+            .expect("a running branch routes its held rows")
+            .generations
+            .load();
+        assert_ne!(published.revision, 0, "the checkpoint publishes");
+        assert!(published.value.is_none(), "the move carries no row");
+        fixture
+            .stop(
+                ProcessorBranchStopMode::Evict,
+                TaskStopWait::Finish {
+                    report_after: PROMPTLY,
+                },
+            )
+            .await;
     }
 
     /// A deduplicator's checkpoint publishes its keyspace, which holds part of a batch while one

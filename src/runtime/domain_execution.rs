@@ -482,6 +482,9 @@ pub(super) struct RuntimeDomainState {
     /// How this node tears the domain down for the stop that just ended it, while that stop's
     /// report is not committed.
     pub(super) stop_teardown: Option<super::domain_stop::StopTeardown>,
+    /// Whether an enforced stop ended the domain, for as long as the domain stays stopped. A node
+    /// that first learns of the stop after its report was committed reads it here too.
+    pub(super) stop_enforced: bool,
     /// Announces each execution revision of the domain this node installs, to the waits that read
     /// what the installed revision commits for them, such as the partitions of a unit. It holds
     /// one value, how many revisions it announced, so a burst of installations wakes a waiter once.
@@ -689,6 +692,7 @@ impl Runtime {
                     clock,
                     progress: watch::channel(None).0,
                     stop_teardown: super::domain_stop::StopTeardown::of(state),
+                    stop_enforced: super::domain_stop::StopTeardown::was_enforced(state),
                     installed_revisions: watch::channel(0).0,
                 }
             });
@@ -707,7 +711,10 @@ impl Runtime {
             entry.mapping = state.clock.clone();
             entry.clock_authority = authority.clone();
             entry.lifecycle_revision = revision;
+            // A branch ends on its own once its clock stops, so how the stop ended is installed
+            // before the clock.
             entry.stop_teardown = super::domain_stop::StopTeardown::of(state);
+            entry.stop_enforced = super::domain_stop::StopTeardown::was_enforced(state);
             entry.clock.synchronize(state, &authority);
             if generation_changed || matches!(state.status, nervix_models::DomainStatus::Stopped) {
                 entry.progress.send_replace(None);
