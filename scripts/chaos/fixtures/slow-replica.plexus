@@ -104,7 +104,6 @@ CREATE KAFKA TOPIC EMITTER chaos_slow_writer
 
 CREATE PLACEMENT chaos_slow_home DOMAIN WIDE PREFER NODES WHERE node.name = 'node-1';
 
-CREATE PLACEMENT chaos_slow_copies FOR chaos_slow_holder
-  REQUIRE NODES WHERE node.name = 'node-1' OR node.name = 'node-3';
+CREATE PLACEMENT chaos_slow_copies FOR chaos_slow_holder REQUIRE NODES WHERE node.name = 'node-1' OR node.name = 'node-3';
 
 COMMIT;
