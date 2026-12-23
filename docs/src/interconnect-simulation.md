@@ -785,7 +785,9 @@ metadata, until cancellation and release of the borrowed intake.
 The fixture then holds the stalled link. The probe's protocol deadline ends the hub's probe to the
 stalled peer while the healthy peer keeps exchanging every traffic class. Removing the stalled peer
 from membership ends the hub's operations to it and closes the hub's pools to it at once, without
-that peer's cooperation. Tearing the stalled host down while the link is still held closes the
+that peer's cooperation. The one management stream the hub still leases then is its acknowledgement
+stream to the healthy peer, which it opened to answer that peer's relay batches and keeps open in a
+slot of the stream's own subquota. Tearing the stalled host down while the link is still held closes the
 connections the hub opened to it at once, together with the handlers still waiting to answer, and
 releasing the link closes the hub's inbound connections from the torn-down peer. The [Traffic And
 Resource Isolation](./interconnect.md#traffic-and-resource-isolation) contract is what these values
