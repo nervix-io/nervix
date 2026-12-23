@@ -160,7 +160,7 @@ replaced_status '(none)' chaos_replaced node-1 - chaos_replaced_control node-1 n
 if in_place node-2 '(none)'; then fail 'a domain without a replica passes as in place'; fi
 replaced_status '(none)' chaos_replaced node-1 node-2,node-3 chaos_replaced_control node-1 node-2 >"${reply_file}"
 if in_place node-2 '(none)'; then fail 'a second replica passes as in place'; fi
-replaced_status '(none)' chaos_replaced node-1 node-2 chaos_replaced_control node-2 node-1 >"${reply_file}"
+replaced_status '(none)' chaos_replaced node-1 node-2 chaos_replaced_control node-3 node-2 >"${reply_file}"
 if in_place node-2 '(none)'; then fail 'units on another node pass as in place'; fi
 replaced_status '(none)' chaos_replaced node-1 node-2 >"${reply_file}"
 if in_place node-2 '(none)'; then fail 'a domain without units passes as in place'; fi

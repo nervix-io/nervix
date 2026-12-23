@@ -5522,9 +5522,9 @@ A few soak entries need explanation:
 - **`replaced-replica`.** The chaos reproduction of the fourth defect of [Sync
   01](https://app.clickup.com/t/1k5v1m78mnb), so an owner that restarted and leaves a new replica
   without its branches cannot return unnoticed. It joins shard 6, the lightest, with 10 minutes. On a
-  developer worker, runs against the image of the base revision took under TRIAL_MINUTES minutes
-  without the verifier self-check, which a suite runs once for every entry. An image of the fix goes
-  through the same steps. The first runs on the CI worker measure it again.
+  developer worker, runs against the image of the base revision took under four minutes without the
+  verifier self-check, which a suite runs once for every entry. An image of the fix goes through the
+  same steps. The first runs on the CI worker measure it again.
 - **`paused-endpoint-1` and `paused-endpoint-3`.** The chaos reproduction of [Keep every HTTP
   record while a statement pauses its domain](https://app.clickup.com/t/1k5v1m78y5u), on one node
   and on three, so an endpoint that drops or refuses posts during a pause cannot return unnoticed.
