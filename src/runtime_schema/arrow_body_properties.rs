@@ -24,7 +24,7 @@ use nervix_primitives::sync::StdArc;
 use rstest::rstest;
 use ubyte::ByteUnit;
 
-use super::ArrowBodyError;
+use super::{ArrowBodyError, granted_relay_body};
 use crate::runtime_schema::{
     RuntimeRecordBatch,
     crafted_streams::{StreamDefect, receiver_schema},
@@ -131,7 +131,7 @@ fn bolero_arrow_bodies_restore_every_column_value_and_null() {
                     .compiled
                     .decode_arrow_body(
                         &executor,
-                        body.clone(),
+                        &mut granted_relay_body(&executor, body.to_vec()),
                         executor.limits().relay_decoded_bytes.as_u64(),
                     )
                     .await
@@ -161,7 +161,7 @@ fn bolero_arrow_bodies_restore_every_column_value_and_null() {
                     .compiled
                     .decode_arrow_body(
                         &executor,
-                        several.clone(),
+                        &mut granted_relay_body(&executor, several.to_vec()),
                         executor.limits().relay_decoded_bytes.as_u64(),
                     )
                     .await
@@ -225,7 +225,7 @@ fn bolero_damaged_arrow_bodies_are_refused_typed_or_decode_canonically() {
                     .compiled
                     .decode_arrow_body(
                         &executor,
-                        charged(&executor, damaged.clone()),
+                        &mut granted_relay_body(&executor, damaged.clone()),
                         executor.limits().relay_decoded_bytes.as_u64(),
                     )
                     .await;
@@ -347,7 +347,7 @@ async fn a_body_longer_than_the_encoded_limit_is_refused_before_it_is_read() {
         .compiled
         .decode_arrow_body(
             &executor,
-            charged(&executor, body),
+            &mut granted_relay_body(&executor, body),
             executor.limits().relay_decoded_bytes.as_u64(),
         )
         .await
@@ -373,7 +373,7 @@ async fn sections_that_decode_past_the_decoded_limit_stop_at_the_section_that_cr
         .compiled
         .decode_arrow_body(
             &generous,
-            charged(&generous, case.sections(1)),
+            &mut granted_relay_body(&generous, case.sections(1)),
             generous.limits().relay_decoded_bytes.as_u64(),
         )
         .await
@@ -389,7 +389,7 @@ async fn sections_that_decode_past_the_decoded_limit_stop_at_the_section_that_cr
         .compiled
         .decode_arrow_body(
             &executor,
-            charged(&executor, case.sections(1)),
+            &mut granted_relay_body(&executor, case.sections(1)),
             executor.limits().relay_decoded_bytes.as_u64(),
         )
         .await
@@ -418,7 +418,7 @@ async fn a_stream_without_a_section_is_refused_where_one_is_required() {
         .compiled
         .decode_arrow_body(
             &executor,
-            charged(&executor, empty.clone()),
+            &mut granted_relay_body(&executor, empty.clone()),
             executor.limits().relay_decoded_bytes.as_u64(),
         )
         .await
@@ -460,7 +460,7 @@ async fn a_body_of_another_schema_is_refused_where_the_schema_is_known() {
         .compiled
         .decode_arrow_body(
             &executor,
-            charged(&executor, other.sections(1)),
+            &mut granted_relay_body(&executor, other.sections(1)),
             executor.limits().relay_decoded_bytes.as_u64(),
         )
         .await
@@ -498,7 +498,7 @@ fn a_body_arrows_reader_would_panic_on_is_refused_before_it_is_read(
             .compiled
             .decode_arrow_body(
                 &executor,
-                charged(&executor, stream.clone()),
+                &mut granted_relay_body(&executor, stream.clone()),
                 executor.limits().relay_decoded_bytes.as_u64(),
             )
             .await
