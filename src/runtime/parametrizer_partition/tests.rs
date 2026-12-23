@@ -346,6 +346,54 @@ fn a_released_key_is_not_drained_before_the_claimant_forgets_it() {
     assert!(after.entry(&a).is_none());
 }
 
+/// A generator makes output without input, so it hears at once that its branch drains. Everything
+/// else keeps what it holds until the branch goes, so an expired branch wakes it once and not twice.
+#[test]
+fn a_draining_branch_wakes_only_what_makes_output_by_itself() {
+    let partition = TestBranchPartition {
+        service: ParametrizerPartitionService::new(
+            subject(),
+            None,
+            ClusterNodeName::parse("node-1").expect("valid node"),
+            RelayPartitioning::Whole,
+            1,
+            clock_at(at(0)),
+            ServiceOrigin::default(),
+        ),
+    };
+    let (acme, beta) = (tenant("acme"), tenant("beta"));
+    partition.replace(1, [(acme.clone(), 1), (beta.clone(), 2)]);
+    let mut followers = partition.service.changes();
+    let mut generators = partition.service.drains();
+    // Whether one decision wakes whoever follows the table, and whether it wakes the generators.
+    let mut woken_by = |version, key: &BranchKey, incarnation, kind| {
+        partition.publish(version, [(key.clone(), incarnation, kind)]);
+        [&mut followers, &mut generators].map(|signal| {
+            let woken = signal
+                .has_changed()
+                .expect("the partition's service keeps its signals");
+            signal.mark_unchanged();
+            woken
+        })
+    };
+    assert_eq!(
+        woken_by(2, &acme, 1, BranchDecisionKind::Drain),
+        [false, true]
+    );
+    assert_eq!(
+        woken_by(3, &acme, 1, BranchDecisionKind::Remove),
+        [true, false]
+    );
+    assert_eq!(
+        woken_by(4, &beta, 2, BranchDecisionKind::Release),
+        [true, false]
+    );
+    assert_eq!(
+        woken_by(5, &tenant("gamma"), 3, BranchDecisionKind::Create),
+        [false, false]
+    );
+}
+
 #[test]
 fn a_claimed_branch_keeps_its_incarnation_and_evicts_only_this_partitions_lru() {
     let mut owner = ParametrizerPartition::new(

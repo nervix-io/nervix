@@ -1,5 +1,7 @@
 //! What the owner decides about idle and draining branches from the answers of two nodes.
 
+use std::slice;
+
 use super::{
     super::tests::{clock_at, subject, tenant},
     *,
@@ -71,14 +73,14 @@ fn a_branch_that_was_idle_for_its_ttl_drains_and_is_then_removed() {
         [],
         "neither TTL has passed yet"
     );
-    assert_eq!(owner.quiet_branches(second(6)), [branch.clone()]);
+    assert_eq!(owner.quiet_branches(second(6)), slice::from_ref(&branch));
 
     let first_round = asked(&branch, [NodeWork::UNKNOWN; 2]);
     let (draining, drain) = owner.drain_idle_branches(second(6), vec![first_round]);
     let drain = drain.expect("the nodes have to hear that the branch drains");
     assert_eq!(kinds(&drain), [(acme.clone(), BranchDecisionKind::Drain)]);
     assert_eq!(drain.version, owner.table.version);
-    assert_eq!(owner.draining_branches(), [branch.clone()]);
+    assert_eq!(owner.draining_branches(), slice::from_ref(&branch));
     assert_eq!(
         owner.quiet_branches(second(6)),
         [],
@@ -132,7 +134,7 @@ fn a_branch_counts_its_ttl_from_the_last_message_a_node_finished() {
         "finishing a message is no input, so the branch keeps its place in the LRU order"
     );
     assert_eq!(owner.quiet_branches(second(12)), []);
-    assert_eq!(owner.quiet_branches(second(13)), [acme.clone()]);
+    assert_eq!(owner.quiet_branches(second(13)), slice::from_ref(&acme));
     assert_eq!(owner.quiet_branches(second(15)), [acme, beta]);
 }
 
@@ -160,7 +162,7 @@ fn output_a_branch_made_by_itself_does_not_keep_it_from_draining() {
     assert!(settled.removal.is_none() && settled.moving.is_empty() && !settled.unheard);
     assert_eq!(
         owner.draining_branches(),
-        [branch.clone()],
+        slice::from_ref(&branch),
         "the branch stays until the output it already made is delivered"
     );
 
@@ -318,9 +320,9 @@ fn a_node_names_a_finished_branch_once_and_again_after_it_took_in_the_whole_tabl
     );
 
     follower.replace_view_after_handoff(owners_table(&owner), &former);
-    assert_eq!(follower.take_finished_branches(), [acme.clone()]);
+    assert_eq!(follower.take_finished_branches(), slice::from_ref(&acme));
     drop(output);
-    assert_eq!(follower.take_finished_branches(), [beta.clone()]);
+    assert_eq!(follower.take_finished_branches(), slice::from_ref(&beta));
     assert_eq!(follower.take_finished_branches(), []);
 
     // On the owner's node this stands for what another node said.
