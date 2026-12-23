@@ -1074,8 +1074,8 @@ export CHAOS_ICEBERG_CATALOG_IMAGE="${chaos_iceberg_catalog_image}"
 export CHAOS_STORAGE_IMAGE="${chaos_storage_image}"
 # The filesystems storage-faults.sh prepares for the nodes' temporary files, one directory each,
 # which the iceberg-commit-drop overlay binds into its node.
-staging_dir="${artifact_dir}/storage"
-export CHAOS_STAGING_DIR="${staging_dir}"
+storage_dir="${artifact_dir}/storage"
+export CHAOS_STORAGE_DIR="${storage_dir}"
 export CHAOS_LOAD_FILE="${artifact_dir}/fixtures/input.ndjson"
 export CHAOS_TRAFFIC_DIR="${artifact_dir}/traffic"
 export CHAOS_SCRIPT_DIR="${script_dir}"
@@ -1776,7 +1776,7 @@ finish() {
             wait "${iceberg_drop_pid}" 2>/dev/null
         fi
         timeout --foreground --kill-after=5s 90s "${script_dir}/storage-faults.sh" heal --run-id "${run_id}" \
-            --image "${CHAOS_STORAGE_IMAGE}" --directory "${staging_dir}" \
+            --image "${CHAOS_STORAGE_IMAGE}" --directory "${storage_dir}" \
             --output "${artifact_dir}/diagnostics/storage-heal.txt" \
             >"${artifact_dir}/diagnostics/storage-heal-status.txt" 2>&1 \
             || printf 'the staging of a node could not be thawed; see diagnostics/storage-heal.txt\n' >&2
@@ -2912,7 +2912,7 @@ if [[ "${scenario}" == iceberg-commit-drop ]]; then
     # while it is frozen and completes once it is thawed.
     run_bounded 180 "${script_dir}/storage-faults.sh" preflight --run-id "${run_id}" \
         --image "${tool_image_ids[storage]}" --probe "${tool_image_ids[probe]}" \
-        --directory "${staging_dir}" --output "${artifact_dir}/diagnostics/storage-preflight" \
+        --directory "${storage_dir}" --output "${artifact_dir}/diagnostics/storage-preflight" \
         >"${artifact_dir}/diagnostics/storage-preflight.txt" 2>&1 \
         || setup_error "storage fault preflight failed; see ${artifact_dir}/diagnostics/storage-preflight.txt and storage-preflight/"
     # Each node's temporary directory belongs to the user the image runs its server as.
@@ -2926,7 +2926,7 @@ if [[ "${scenario}" == iceberg-commit-drop ]]; then
     fi
     for storage_host in "${storage_hosts[@]}"; do
         run_bounded 180 "${script_dir}/storage-faults.sh" prepare --run-id "${run_id}" \
-            --image "${tool_image_ids[storage]}" --directory "${staging_dir}" --name "${storage_host}" \
+            --image "${tool_image_ids[storage]}" --directory "${storage_dir}" --name "${storage_host}" \
             --owner "${storage_owner}" --output "${artifact_dir}/diagnostics/storage-prepare-${storage_host}.txt" \
             >>"${artifact_dir}/diagnostics/storage-prepare.txt" 2>&1 \
             || setup_error "the temporary-file storage of ${storage_host} could not be prepared; see ${artifact_dir}/diagnostics/storage-prepare.txt"
