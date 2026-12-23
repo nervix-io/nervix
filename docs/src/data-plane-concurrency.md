@@ -2364,6 +2364,21 @@ may finish on that exact state. On a replica, announcements of a lifecycle or on
 use the published entity lifecycle, which the entity's replica task retains. An announcement of an
 entity a node holds no state for wakes nothing and creates no state.
 
+The states and the lifecycle a node holds end with the identity they were kept under, together with
+their routes, on an owner and on a replica alike. An application of a running domain's schedule ends
+those of every identity it replaced as its last step, and a unit that leaves the schedule takes its
+own with it. So a unit whose earlier identity returns registers a lifecycle, states and routes anew,
+and its replicas are offered them; an entry that outlived its route would be found again and offered
+to nobody. A swap withdraws the units its revision no longer names only once nothing of it can fail:
+until then a restore finds their states, lifecycles and routes where they were.
+
+A deduplicator's key, a reorderer's order and a stateful inferencer's model belong to the identity
+too, and a swap replaces them in place. A node that only keeps the copy of such a unit then starts
+the unit's replica task again. A new key or order gives the unit another lifecycle, which a task that
+follows the previous one never asks for. A new model leaves the lifecycle as it is, but the owner may
+have offered the state it starts before this node installed the swap, and a task passes over a state
+its schedule does not name.
+
 A replica installs the checkpoint of a parametrized branch only while the branch lifecycle it holds
 names the branch. Unparametrized work has no branch key, and no partition decides that it exists, so
 a replica installs its checkpoint before it holds any lifecycle. A forced recovery, though,
@@ -2429,9 +2444,9 @@ A replica keeps each branch-keyed entity it replicates current through one repli
 entity's branch lifecycle and, for a deduplicator, window, reorderer or WASM processor or an
 inferencer that declares state, the state of every branch. The task retains the entity's lifecycle
 handle and alone owns what it learned: the owner's
-catalog as far as it read it, the revision this node holds of each branch it looked at, and the
-branches it still has to fetch or acknowledge. Nothing else reads or changes that record, so it
-takes no lock.
+catalog as far as it read it, the revision this node holds of the state each branch it looked at
+had, and the branches it still has to fetch or acknowledge. Nothing else reads or changes that
+record, so it takes no lock.
 
 The owner keeps, with each entity's lifecycle, a catalog of the newest replicable revision of every
 branch state it owns. A branch state registers when it is created, records every revision it offers
@@ -2463,11 +2478,14 @@ every change of its catalog. It offers each replica that takes the entity's offe
 lifecycle revision and how far the catalog reached, at most once every publication interval, and an
 entity whose branches do not change holds no timer. A round that such an offer alone starts asks
 the owner for the lifecycle only when this replica holds an older one, and reads the catalog only
-when its cursor is behind the one offered, so an offer of nothing new costs one message. The task reads what this node holds of a branch once, from its own copy,
-and keeps that current itself. A round in which no branch changed therefore sends two requests to
-the owner, reaches no shared map for any branch on either node, and does no work per branch, however
-many branches the entity has. The branches that changed are fetched and installed at most 16 at a
-time.
+when its cursor is behind the one offered, so an offer of nothing new costs one message. The task
+reads what this node holds of a branch's state once, from its own copy, and keeps that current
+itself. A reset starts a new state of the branch, whose revisions begin again at one. The task has
+recorded nothing of that state yet, so it reads this node's copy of it first, and never takes a
+revision of the ended state for one of the new state. A round in which no branch changed therefore
+sends two requests to the owner, reaches no shared map for any branch on either node, and does no
+work per branch, however many branches the entity has. The branches that changed are fetched and
+installed at most 16 at a time.
 
 The owner's announcements of the entity's lifecycle and branch checkpoints are left with the
 entity's lifecycle handle on the replica, the newest one of each, under a short lock that belongs to
