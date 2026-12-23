@@ -486,6 +486,7 @@ checks = [
   "runtime::relay_boundary::shuttle_tests::shuttle_a_routed_batch_is_counted_before_its_admission_is_reported",
   "runtime::relay_boundary::shuttle_tests::shuttle_a_routed_batch_racing_a_joining_consumer_reserves_a_share_for_every_delivery",
   "runtime::relay_boundary::shuttle_tests::shuttle_a_swap_fence_never_waits_for_a_producer_that_waits_for_the_owner_buffer",
+  "runtime::relay_boundary::shuttle_tests::shuttle_an_owner_a_swap_ends_under_its_hold_hands_on_every_batch_it_accepted",
   "runtime::relay_boundary::shuttle_tests::shuttle_an_owner_delivery_counts_from_its_admission_and_enters_under_a_drain_hold",
   "runtime::relay_boundary::shuttle_tests::shuttle_drop_captures_a_consumer_departure_racing_relay_destruction",
   "runtime::relay_boundary::shuttle_tests::shuttle_emitter_instances_receive_only_their_partitions_while_a_sibling_moves",

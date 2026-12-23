@@ -73,15 +73,6 @@ enum OwnerBatchAdmission {
     Full(StdArc<RelayOwnerBuffer>),
 }
 
-/// Why a stopping owner hands a batch on to no consumer.
-#[derive(Debug, Clone, Copy)]
-enum OwnerHandOnRefusal {
-    /// A swap holds hand-on of the batch's partition back.
-    PartitionRouting,
-    /// A swap holds hand-on of the whole relay back.
-    RelayRouting,
-}
-
 pub(super) const RELAY_BUFFER_DIRECTION_CONCRETE: &str = "concrete";
 
 /// The idle rotation of a delivery under the default timing, which the tests' deliveries capture.
@@ -185,8 +176,7 @@ pub(super) struct RelayOutboundSlot {
     pub(super) gate: Mutex<()>,
     sequence: nervix_primitives::sync::blocking::Mutex<RelayOutboundSequence>,
     cancellation: CancellationToken,
-    /// Cancelled when a forced swap withdraws this ingress or routed consumer slot's route from
-    /// the receiver it names.
+    /// Cancelled when a forced swap withdraws this slot's route from the receiver it names.
     withdrawn: CancellationToken,
 }
 
@@ -230,16 +220,12 @@ impl RelayOutboundSequence {
 impl RelayOutboundSlot {
     #[cfg(test)]
     pub(super) fn new() -> Self {
-        Self::with_cancellation(CancellationToken::new())
+        Self::withdrawn_by(CancellationToken::new())
     }
 
-    fn with_cancellation(cancellation: CancellationToken) -> Self {
-        Self::with_route_withdrawal(cancellation, CancellationToken::new())
-    }
-
-    /// A slot that delivers to an owner and learns through `withdrawn` that failover replaced it.
+    /// A slot that learns through `withdrawn` that failover replaced the receiver it delivers to.
     #[cfg(test)]
-    pub(super) fn to_owner_withdrawn_by(withdrawn: CancellationToken) -> Self {
+    pub(super) fn withdrawn_by(withdrawn: CancellationToken) -> Self {
         Self::with_route_withdrawal(CancellationToken::new(), withdrawn)
     }
 
@@ -1604,6 +1590,11 @@ impl RelayBoundaryServices {
     /// owner moves is withdrawn from that owner first, as are the routes to removed remote
     /// consumers. A delivery to one of those receivers stops waiting for its answer once this
     /// node cannot reach it, and gives the gate back.
+    ///
+    /// The channels of the units `leaving` names stay: their owner on this node ends with the swap,
+    /// and hands on what its buffer holds along them first. The receivers of such a unit are
+    /// withdrawn, since no owner here delivers to them any more, so the ending owner gives up one
+    /// this node cannot reach rather than waiting for it.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1615,17 +1606,17 @@ impl RelayBoundaryServices {
         &self,
         routes: &RelayOwnerRoutes,
         consumers: &[RemoteRuntimeConsumer],
+        leaving: &BTreeSet<Unit>,
     ) {
-        let moved_owners = self.owners.load().changed_units(routes);
+        let mut moved_owners = self.owners.load().changed_units(routes);
+        moved_owners.retain(|unit| !leaving.contains(unit));
         let installed_consumers = self.remote_runtime_consumers.load();
+        let mut changed_consumers = self.changed_consumer_units(&installed_consumers, consumers);
+        changed_consumers.retain(|unit| !leaving.contains(unit));
         let mut changed = moved_owners.clone();
-        let changed_consumers = self.changed_consumer_units(&installed_consumers, consumers);
         changed.extend(changed_consumers.iter().copied());
         changed.sort_unstable();
         changed.dedup();
-        if changed.is_empty() {
-            return;
-        }
         // A new relay owner publishes its own fan-out table. Where the owner stays, compare the
         // two tables to find the exact receiver that left.
         let removed_consumers = Self::removed_consumer_routes(
@@ -1636,6 +1627,7 @@ impl RelayBoundaryServices {
         );
         self.channels
             .fence_routing_of(&changed, &moved_owners, &removed_consumers);
+        self.channels.withdraw_receivers_of(leaving);
     }
 
     pub(super) fn dispatch_is_fenced(&self, unit: Unit) -> bool {
@@ -2079,13 +2071,8 @@ impl RelayBoundaryServices {
 
     /// Takes the hand-on permits of `unit`'s gate and of the relay's gate together. It holds
     /// neither while it waits, so a fence on one of them never waits for a fan-out that waits at
-    /// the other. Only `owner_stop` ends the wait without the permits: the owner's fan-out passes
-    /// its stop, and a batch the relay accepted on its way into the owner's buffer passes none.
-    async fn acquire_owner_hand_on(
-        &self,
-        unit: Unit,
-        owner_stop: Option<&watch::Receiver<bool>>,
-    ) -> Result<OwnerHandOnPermits, OwnerHandOnRefusal> {
+    /// the other.
+    async fn acquire_owner_hand_on(&self, unit: Unit) -> OwnerHandOnPermits {
         let unit_gate = self.unit_dispatch_gate(unit).cloned();
         let relay_gate = self.fanout.dispatch_gate();
         loop {
@@ -2094,51 +2081,29 @@ impl RelayBoundaryServices {
                 Some(gate) => match RelayDispatchGate::try_acquire_hand_on_owned(gate) {
                     Some(permit) => Some(permit),
                     None => {
-                        if Self::wait_hand_on_or_stop(gate, owner_stop).await {
-                            return Err(OwnerHandOnRefusal::PartitionRouting);
-                        }
+                        gate.wait_hand_on_open().await;
                         continue;
                     }
                 },
                 None => None,
             };
             if let Some(relay_permit) = RelayDispatchGate::try_acquire_hand_on_owned(&relay_gate) {
-                return Ok(OwnerHandOnPermits {
+                return OwnerHandOnPermits {
                     _unit: unit_permit,
                     _relay: relay_permit,
-                });
+                };
             }
             drop(unit_permit);
-            if Self::wait_hand_on_or_stop(&relay_gate, owner_stop).await {
-                return Err(OwnerHandOnRefusal::RelayRouting);
-            }
+            relay_gate.wait_hand_on_open().await;
         }
     }
 
-    /// Waits until `gate` lets hand-on through or the owner is told to stop, and reports whether
-    /// the owner stops. A dropped stop signal is a stop, and without `owner_stop` only hand-on ends
-    /// the wait.
-    async fn wait_hand_on_or_stop(
-        gate: &RelayDispatchGate,
-        owner_stop: Option<&watch::Receiver<bool>>,
-    ) -> bool {
-        let Some(owner_stop) = owner_stop else {
-            gate.wait_hand_on_open().await;
-            return false;
-        };
-        if *owner_stop.borrow() {
-            return true;
-        }
+    /// Resolves once the owner is told to stop. A stop signal that is gone ends the owner as a stop
+    /// does.
+    async fn owner_told_to_stop(owner_stop: &watch::Receiver<bool>) {
         let mut stop = owner_stop.clone();
-        nervix_primitives::select! {
-            biased;
-            stopped = stop.wait_for(|stopped| *stopped) => match stopped {
-                // The owner was told to stop.
-                Ok(_) => true,
-                // The stop sender is gone, which ends the owner as a stop would.
-                Err(_) => true,
-            },
-            () = gate.wait_hand_on_open() => false,
+        match stop.wait_for(|stopped| *stopped).await {
+            Ok(_) | Err(_) => {}
         }
     }
 
@@ -2146,10 +2111,10 @@ impl RelayBoundaryServices {
     ///
     /// A swap that changes the routes this reads holds hand-on back, and the batch waits for the
     /// swap to end and then goes on with the routes the swap published: an accepted batch is never
-    /// refused because the relay is being changed. Only `owner_stop` ends that wait without a
-    /// delivery. A stopping owner cannot wait for a swap that waits for the owner to stop, so it
-    /// fails the batch's acknowledgements and its source delivers it again; carrying what a
-    /// stopping owner holds is the work of a relay that saves its content through a stop.
+    /// refused because the relay is being changed. An owner told to stop hands its batches on
+    /// without waiting, along the routes the relay has: whoever stops an owner waits until it has
+    /// ended before it changes those routes or the relay's consumers, so waiting for a swap that
+    /// stops the owner would wait for the owner itself.
     pub(super) async fn fanout_owner_batch(
         &self,
         domain: &DomainName,
@@ -2165,13 +2130,10 @@ impl RelayBoundaryServices {
         fault_injection
             .pause_owner_relay_partition_fanout_if_armed(domain, relay, unit)
             .await;
-        let _permits = match self.acquire_owner_hand_on(unit, Some(owner_stop)).await {
-            Ok(permits) => permits,
-            Err(refusal) => {
-                let refused = RelayRejection::refuse(batch, refusal.refusal());
-                batch.ack_success();
-                return refused;
-            }
+        let _permits = nervix_primitives::select! {
+            biased;
+            permits = self.acquire_owner_hand_on(unit) => Some(permits),
+            () = Self::owner_told_to_stop(owner_stop) => None,
         };
         self.fanout_local_subscriptions(batch).await;
         self.fanout_remote_subscriptions(domain, relay, unit, batch)
@@ -2902,15 +2864,6 @@ impl<'a> RelayDeliveryChannel<'a> {
 impl Drop for ConcreteRelayRuntime {
     fn drop(&mut self) {
         self.release_channels();
-    }
-}
-
-impl OwnerHandOnRefusal {
-    fn refusal(self) -> RelayRefusal {
-        match self {
-            Self::PartitionRouting => RelayRefusal::PartitionRoutingChangedBeforeOwnerFanOut,
-            Self::RelayRouting => RelayRefusal::RoutingChangedBeforeOwnerFanOut,
-        }
     }
 }
 

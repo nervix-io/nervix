@@ -1001,6 +1001,95 @@ fn shuttle_a_swap_fence_never_waits_for_a_producer_that_waits_for_the_owner_buff
     );
 }
 
+/// A swap holds a relay whose owner leaves this node with it, and waits for that owner to end while
+/// the hold stays engaged. The owner has accepted batches by then: one can be in its hands or wait
+/// at the hold, and the others rest in its buffer. Whatever the interleaving, the swap's fence
+/// completes, and the owner's task hands every batch on under the hold and ends. An owner that went
+/// on waiting for the hold would never end, and one that gave a batch up would fail the batch's
+/// acknowledgement. Each batch reaches the relay's consumer exactly once.
+#[test]
+fn shuttle_an_owner_a_swap_ends_under_its_hold_hands_on_every_batch_it_accepted() {
+    const BATCHES: usize = 3;
+    check_random(
+        || {
+            shuttle::future::block_on(async {
+                let runtime = Runtime::default();
+                let services = Arc::new(RelayBoundaryServices::new(
+                    RelayBoundaryFanout::direct_with_capacity(nonzero!(3usize)),
+                    0,
+                    0,
+                    Vec::new(),
+                    None,
+                    RelayPartitioning::Whole,
+                    Arc::new(crate::runtime_ack::AckRootTracker::default()),
+                ));
+                let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
+                let owner = runtime
+                    .spawn_relay_owner_task(
+                        &domain("default"),
+                        &named("events"),
+                        Unit::SINGLE,
+                        services.clone(),
+                        None,
+                    )
+                    .assured("a whole relay declares its one unit");
+                let mut completions = Vec::with_capacity(BATCHES);
+                for _ in 0..BATCHES {
+                    let (root, completion) = AckSet::root();
+                    completions.push(completion);
+                    let mut batch = quiesce_test_batch();
+                    batch.acks = vec![root];
+                    services
+                        .enqueue_owner_batch(&batch, Unit::SINGLE)
+                        .await
+                        .assured("the owner's buffer has room for every batch");
+                    // The producer's own share, as a route resolves it after its dispatch.
+                    batch.ack_success();
+                }
+
+                let swapping = services.clone();
+                let swap = nervix_primitives::task::spawn(async move {
+                    let mut hold = RelayDispatchGateLease::engage(
+                        swapping.fanout.dispatch_gate(),
+                        Instant::now() + Duration::from_secs(86_400),
+                        "local scheduled node swap",
+                    );
+                    assert!(
+                        hold.wait_quiescent().await,
+                        "the swap's fence completes while the owner has batches to hand on"
+                    );
+                    owner
+                        .stop(TaskStopWait::Finish {
+                            report_after: Duration::from_secs(86_400),
+                        })
+                        .await
+                        .assured("the owner's task ends under the swap's hold");
+                    hold
+                });
+
+                for _ in 0..BATCHES {
+                    consumer
+                        .recv()
+                        .await
+                        .assured("each batch reaches the relay's consumer")
+                        .ack_success();
+                }
+                let hold = swap.await.assured("the swap ends the owner");
+                assert!(
+                    matches!(consumer.try_recv(), RelayTryRecv::Empty),
+                    "every batch reaches the relay's consumer exactly once"
+                );
+                // Every batch is acknowledged while the swap still holds the relay.
+                for completion in completions {
+                    assert_eq!(completion.wait().await, AckOutcome::Ack);
+                }
+                drop(hold);
+            });
+        },
+        1_000,
+    );
+}
+
 /// A batch another node delivered to the relay's owner here is the relay's work from before this
 /// node reports its admission, which ends the sender's count of it. A hold that waits for the relay
 /// to empty, as each phase of an alteration engages one, lets the batch into the owner's buffer as

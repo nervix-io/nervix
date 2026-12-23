@@ -852,7 +852,7 @@ pub(crate) struct EntitySwapExecution {
     pub(crate) gate_relays: Vec<nervix_models::RelayName>,
     /// Input routes whose preceding delivery generation must end before the local swap fence.
     pub(crate) forced_recovery_relays: Vec<nervix_models::RelayName>,
-    /// The order in which the swap stops the parts it replaces, upstream first.
+    /// The order in which the swap holds relays and stops the parts it replaces, upstream first.
     pub(crate) stop_order: SwapStopOrder,
 }
 

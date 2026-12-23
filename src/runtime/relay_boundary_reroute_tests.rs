@@ -95,7 +95,7 @@ impl FailoverInstallation {
             Instant::now() + Duration::from_secs(30),
             "forced recovery installs the unit's new route",
         );
-        services.fence_routing_change(&route, &[]);
+        services.fence_routing_change(&route, &[], &BTreeSet::new());
         Self { route, gate }
     }
 

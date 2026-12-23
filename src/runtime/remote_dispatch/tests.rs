@@ -1059,12 +1059,13 @@ async fn a_producers_hold_lets_an_owner_batch_reach_its_consumer() {
     drop(lease);
 }
 
-/// An owner told to stop cannot wait for a swap that waits for it to stop: the batch a swap holds
-/// back fails its acknowledgement so its source delivers it again.
+/// A swap that ends an owner holds the relay's hand-on back and waits for that owner. The owner is
+/// told to stop, so the batch it holds goes to its consumer at once, which the swap leaves in place
+/// until the owner has ended: it neither waits for the swap nor fails the batch.
 #[nervix_primitives::test]
-async fn a_stopping_owner_fails_a_batch_a_swap_holds_back() {
+async fn a_stopping_owner_hands_on_a_batch_a_swap_holds_back() {
     let services = test_relay_boundary_services();
-    let _consumer = services.add_local_runtime_consumer(AckMode::Attached);
+    let mut consumer = services.add_local_runtime_consumer(AckMode::Attached);
     let (acks, completion) = AckSet::root();
     let mut batch = quiesce_test_batch();
     batch.acks = vec![acks];
@@ -1075,25 +1076,43 @@ async fn a_stopping_owner_fails_a_batch_a_swap_holds_back() {
     );
     assert!(lease.wait_quiescent().await);
     let (stop, owner_stop) = watch::channel(false);
+    let owner_services = services.clone();
+    let owner = nervix_primitives::task::spawn(async move {
+        owner_services
+            .fanout_owner_batch(
+                &domain("default"),
+                &named("orders"),
+                Unit::SINGLE,
+                &batch,
+                &ConfiguredFaultInjection::default(),
+                &owner_stop,
+            )
+            .await
+    });
+    nervix_primitives::task::yield_now().await;
+    assert!(
+        !owner.is_finished(),
+        "the owner's batch waits while the swap holds hand-on back"
+    );
+
     stop.send_replace(true);
-    let result = timeout(
-        Duration::from_secs(1),
-        services.fanout_owner_batch(
-            &domain("default"),
-            &named("orders"),
-            Unit::SINGLE,
-            &batch,
-            &ConfiguredFaultInjection::default(),
-            &owner_stop,
-        ),
-    )
-    .await
-    .expect("a stopping owner does not wait for the swap");
-    assert!(result.is_err());
-    let AckOutcome::NoAck(reason) = completion.wait().await else {
-        panic!("a stopping owner fails the batch it could not hand on");
-    };
-    assert_eq!(reason, "relay routing changed before owner fan-out");
+
+    timeout(Duration::from_secs(1), owner)
+        .await
+        .expect("a stopping owner does not wait for the swap")
+        .expect("the owner task joins")
+        .expect("the batch reaches the consumer the swap left in place");
+    consumer
+        .recv()
+        .await
+        .expect("the consumer receives the batch")
+        .ack_success();
+    assert_eq!(
+        timeout(Duration::from_secs(1), completion.wait())
+            .await
+            .expect("the delivered batch resolves its root ACK"),
+        AckOutcome::Ack
+    );
     drop(lease);
 }
 

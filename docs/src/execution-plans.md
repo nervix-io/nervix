@@ -623,18 +623,34 @@ schedule the domain runs:
   it. Each finishes the work in its hands into relays nobody holds yet. An ingestor unit whose rows
   reach no relay the swap holds stops under the swap's hold, so its intake ends no sooner than the
   swap needs.
-- Then the swap stops each reingestor it replaces where it runs, in the order rows flow through
-  them. It holds that reingestor's input relays and waits for what entered them; the reingestor
-  drains the input it already received and flushes its output into its routes, and its routes
-  finish their deliveries into relays the swap does not hold yet.
-- Then it engages its main hold over every relay it holds, force-flushes the domain and replaces
-  the rest of what it changes.
+- Then the swap goes through the relays it holds and the reingestors, processors and emitters it
+  replaces or moves, in the order rows flow through them, and takes each in its turn. Before such a
+  part stops, the swap holds the part's input relays and waits for what entered them. The part then
+  ends where it runs: it takes the input it already received and delivers what it holds into relays
+  the swap does not hold yet, through its routes, through every error arm that sends, and through a
+  correlator's timeouts. A processor hands over its branches as it ends, with the rows that wait
+  there for materialized state. An emitter writes what it holds to its sink within the time a
+  domain's drain has, or fails the swap and keeps what it holds.
+- A relay whose owner leaves the node with the swap is given up in the same order. Once the swap
+  holds the relay, its owner here passes on what its buffer holds, which includes what a part that
+  stopped before it delivered last. The relay's readers still run then, so nothing waits for the
+  swap, and the owner ends. A relay whose partition count changes ends every owner it has here in
+  the same way.
+- Once it holds every relay, the swap force-flushes the domain and replaces the rest of what it
+  changes. The replacement of a processor starts last, once nothing else of the swap can fail: it
+  takes over branches that can hold rows, and would write them into relays the swap still holds if
+  it had to end again.
 
 A domain's graph has no loops, so this order always exists, and no stop waits for a hold its own
-swap engaged. A part the swap replaces or moves stops under the state identity the new revision
-gives it, as it would under the main hold, so the last branch snapshot it writes is the one its
-replacement reads. An ingestor whose unit layout changes stops under the identity installed
-before the swap, since a unit the new layout removes has none afterwards.
+swap engaged. That matters most when nothing emptied the domain before the swap, as a planned move
+or an alteration does: when a node learns that failover took its work although it still runs, and
+when a node applies a change again after a try that failed. A row that a processor holds with `FLUSH
+EACH 1h` then leaves when the swap stops the processor, and arrives once.
+
+A part the swap replaces or moves stops under the state identity the new revision gives it, so the
+last branch snapshot it writes is the one its replacement reads. An ingestor whose unit layout
+changes stops under the identity installed before the swap, since a unit the new layout removes has
+none afterwards.
 
 The force flush of an entity swap covers the domain's full current execution graph, as engaging any
 entity gate does ([Transaction Quiescence](transaction-quiescence.md)), on every node that applies
@@ -660,7 +676,8 @@ source therefore binds the previous relay's services, not the replacement servic
 queues the rollback stops:
 
 - a processor unit's previous task starts again from the plan the domain last published, with the
-  branches it handed over; a replacement that already took them hands them back first;
+  branches it handed over; a replacement that already took them hands them back first. What the
+  task delivered as it stopped stays delivered;
 - an emitter, reingestor or generator unit starts again from the previous revision's plan, after
   any replacement that started is stopped; a failed emitter stop keeps its task, with the
   emitter's held records, as it always has;
@@ -670,8 +687,8 @@ queues the rollback stops:
   never fails the swap: an ingestor's own step fails a committed change only while an MQTT
   replacement prepares or retires a broker session, as described below, so its units start again
   when another part of the change fails;
-- a relay gets back its previous partition count's services and owner tasks, and a rebound or
-  materialized node its previous placement and state tasks;
+- a relay gets back its previous partition count's services and every owner task the swap ended,
+  and a rebound or materialized node its previous placement and state tasks;
 - every consumer registration a previous task had is restored, and the state identities and relay
   capacities the swap staged are discarded, so the domain keeps what it last published.
 

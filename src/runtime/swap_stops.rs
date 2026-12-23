@@ -1,21 +1,30 @@
-//! The stops of an entity swap that come before its main hold, upstream first.
+//! The holds an entity swap engages and the stops it makes before and between them, upstream first.
 //!
 //! Layer: data plane.
 //! - **Owns.** Stopping, before a swap holds any relay, the generator and ingestor units upstream
-//!   of the relays it holds, and stopping the reingestors it replaces in the order rows flow
-//!   through them, each once the swap holds its input relays.
+//!   of the relays it holds. Going through the swap's decided order: holding every relay the swap
+//!   holds, ending each relay owner that leaves this node once its relay is held, and stopping each
+//!   reingestor, processor and emitter the swap replaces once its input relays are held.
 //! - **Depends on.** The swap's decided stop order, the unit stops of each kind, the local entity
-//!   gates and the swap journal that restores what a failed swap stopped.
+//!   gates, the relay owner tasks and the swap journal that restores what a failed swap stopped.
 //! - **Must not know.** How a part finishes the work it holds, placement decisions, or what the
-//!   swap replaces under its main hold.
+//!   swap replaces under its holds.
 //!
 //! A swap holds the input relays of every part it replaces until it ends, and a part that stops
 //! delivers what it holds before it ends, with no limit of its own. A part that delivered into a
 //! relay the swap already holds would wait for the swap while the swap waited for it, so the swap
-//! stops parts in the order rows flow: first, before any hold, the generators it replaces and the
-//! ingestor units whose rows reach a relay it holds; then each reingestor it replaces, upstream
-//! first, once it holds that reingestor's input relays. A domain's graph has no loops, so a stop
-//! never waits for a hold the same swap engaged.
+//! follows the rows. Before any hold it stops the generators it replaces and the ingestor units
+//! whose rows reach a relay it holds. Then it goes downstream: it holds each relay before anything
+//! that reads the relay stops, and stops each part it replaces that reads relays before it holds a
+//! relay that part writes into. A relay owner that ends with the swap ends as soon as its relay is
+//! held: it hands on what its buffer holds while every reader of the relay still runs and no relay
+//! further down is held. A domain's graph has no loops, so a stop never waits for a hold the same
+//! swap engaged.
+//!
+//! Relays that come one after another with nothing ending between them are held together, so a node
+//! on which nothing ends holds every relay at once. Every node goes through the same order, and
+//! what an end waits for on another node lies further down that order than anything held here, so no
+//! two nodes wait for each other's holds.
 
 #![cfg_attr(
     nervix_lint,
@@ -25,8 +34,8 @@
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "an entity swap of schedule publication stops each replaced part once per \
-                  published revision"
+        reason = "an entity swap of schedule publication holds each relay and stops each replaced \
+                  part once per published revision"
     )
 )]
 
@@ -34,45 +43,72 @@ use error_stack::ResultExt as _;
 
 use super::{
     entity_gate::EntityGateHold,
-    entity_swap_restore::{EntitySwapJournal, EntitySwapStep, IngestorSwap},
+    entity_swap::ProcessorChange,
+    entity_swap_restore::{EntitySwapJournal, EntitySwapStep, IngestorSwap, RelayOwnerStops},
     *,
 };
 
-/// What the stops before a swap's main hold read: the parts it replaces and the order it stops
-/// them in.
+/// What the holds and stops of a swap read: the parts it replaces, the relays it holds and the
+/// order it goes through both in.
 #[derive(Clone, Copy)]
-pub(super) struct UpstreamStops<'a> {
+pub(super) struct SwapStops<'a> {
+    /// The change the swap applies, with the order it stops parts and holds relays in.
+    pub(super) change: &'a EntitySwapExecution,
     /// Every node the swap replaces on this cluster node, in node order.
     pub(super) entities: &'a [NodeRef],
+    /// The nodes among them the change replaces, so with every unit they run.
     pub(super) explicitly_replaced: &'a BTreeSet<NodeRef>,
     /// The reassigned nodes, in node order.
     pub(super) reassignments: &'a [NodeRef],
-    pub(super) stop_order: &'a SwapStopOrder,
+    /// Every relay the swap holds.
+    pub(super) relays: &'a BTreeSet<RelayName>,
+    /// The relays among them whose preceding routes the swap ends as it holds them.
+    pub(super) forced_recovery_relays: &'a BTreeSet<RelayName>,
     /// What the swap holds back, which every hold it engages fences the same way.
     pub(super) targets: &'a EntityGateTargets,
     pub(super) local_node_id: Option<&'a ClusterNodeName>,
 }
 
-impl<'a> UpstreamStops<'a> {
-    /// Every reingestor the swap replaces, in the order it stops them: first those the decided
-    /// order names, upstream first, then, in node order, any it does not name. The order names
-    /// every reingestor of the schedule the domain runs, so a reingestor it leaves out is one the
-    /// installed execution lacks, which its stop reports.
-    fn reingestors_upstream_first(self) -> Vec<&'a NodeRef> {
-        let mut ordered = Vec::new();
-        let mut named = BTreeSet::new();
-        for reingestor in self.stop_order.reingestors() {
-            if self.entities.binary_search(reingestor).is_ok() {
-                ordered.push(reingestor);
-                named.insert(reingestor);
+impl SwapStops<'_> {
+    /// Every hold of the swap, and every stop of a part that reads relays, in the order the swap
+    /// makes them: those the decided order names, upstream first, then the relays it leaves out and
+    /// after them the parts. The order decided with the change names every part of it the domain
+    /// runs, so a part it leaves out is one the installed execution lacks, which its stop reports.
+    fn steps(self) -> Vec<SwapStopStep> {
+        let mut steps = Vec::new();
+        let mut held = BTreeSet::new();
+        let mut stopped = BTreeSet::new();
+        for step in self.change.stop_order.steps() {
+            let taken = match step {
+                SwapStopStep::Hold(relay) => self.relays.contains(relay) && held.insert(relay),
+                SwapStopStep::Stop(part) => {
+                    self.entities.binary_search(part).is_ok() && stopped.insert(part)
+                }
+            };
+            if taken {
+                steps.push(step.clone());
             }
         }
-        for entity in self.entities {
-            if entity.kind == ModelKind::Reingestor && !named.contains(entity) {
-                ordered.push(entity);
+        for relay in self.relays {
+            if !held.contains(relay) {
+                steps.push(SwapStopStep::Hold(relay.clone()));
             }
         }
-        ordered
+        for part in self.entities {
+            if SwapStopOrder::orders(part.kind) && !stopped.contains(part) {
+                steps.push(SwapStopStep::Stop(part.clone()));
+            }
+        }
+        steps
+    }
+
+    /// What the change does to `processor`, one of the nodes the swap replaces.
+    fn processor_change(&self, processor: &NodeRef) -> ProcessorChange {
+        ProcessorChange::of(
+            self.change,
+            processor,
+            self.explicitly_replaced.contains(processor),
+        )
     }
 }
 
@@ -85,7 +121,7 @@ impl Runtime {
         &self,
         domain: &DomainName,
         revision: &ExecutionRevision,
-        stops: UpstreamStops<'_>,
+        stops: SwapStops<'_>,
         journal: &mut EntitySwapJournal,
     ) -> error_stack::Result<(), RuntimeError> {
         for entity in stops.entities {
@@ -141,7 +177,7 @@ impl Runtime {
         &self,
         domain: &DomainName,
         revision: &ExecutionRevision,
-        stops: UpstreamStops<'_>,
+        stops: SwapStops<'_>,
     ) -> Vec<IngestorUnitStops> {
         /// Why the swap stops an ingestor's units on this node. A later variant wins over an earlier
         /// one for the same ingestor.
@@ -182,7 +218,7 @@ impl Runtime {
         }
         let mut stopping = Vec::new();
         for (name, stop) in candidates {
-            if !stops.stop_order.stops_before_holds(&name) {
+            if !stops.change.stop_order.stops_before_holds(&name) {
                 continue;
             }
             let desired = revision
@@ -212,82 +248,250 @@ impl Runtime {
         stopping
     }
 
-    /// Stops each reingestor the swap replaces, upstream first. Where the reingestor runs on this
-    /// node, the swap holds its input relays and waits for what entered them, then the reingestor
-    /// drains what it already received and its routes finish their deliveries into relays the
-    /// swap does not hold yet. Every stop is recorded in `journal`.
+    /// Holds every relay the swap holds, and stops each relay owner that leaves this node and each
+    /// reingestor, processor and emitter the swap replaces between those holds, upstream first.
     ///
-    /// Every reingestor the swap replaces goes through its stop, also where none of it runs here,
-    /// so a swap of a reingestor the installed execution lacks fails, naming it, before anything
-    /// starts in its place.
+    /// Whatever ends delivers what it still holds first. When its turn comes, the swap holds the
+    /// relays it takes its rows from, so nothing new reaches it, and none it delivers into. Every
+    /// stop is recorded in `journal`, and every hold joins `holds`, where it stays engaged until the
+    /// swap ends, also when a later hold cannot be fenced or a later stop fails.
     ///
-    /// Returns the holds engaged so far, which stay engaged until the swap ends, with the error
-    /// when a hold cannot be fenced or a stop fails.
-    pub(super) async fn stop_swapped_reingestors(
+    /// Every such part the swap replaces goes through its stop, also where none of it runs here, so
+    /// a swap of a part the installed execution lacks fails, naming it, before anything starts in
+    /// its place.
+    pub(super) async fn hold_and_stop_upstream_first(
         &self,
         domain: &DomainName,
         revision: &ExecutionRevision,
-        stops: UpstreamStops<'_>,
+        stops: SwapStops<'_>,
+        holds: &mut Vec<EntityGateHold>,
         journal: &mut EntitySwapJournal,
-    ) -> ReingestorStops {
-        let mut holds = Vec::new();
+    ) -> error_stack::Result<(), RuntimeError> {
         let mut identities = StagedIdentities::default();
-        for reingestor in stops.reingestors_upstream_first() {
+        // The relays whose turn has come since the last hold. Until something here ends, nothing
+        // needs them held, so they wait to be held together.
+        let mut due = Vec::new();
+        for step in stops.steps() {
             nervix_primitives::task::consume_budget().await;
-            let runs_here = self.reingestor_runs_here(domain, reingestor);
-            if runs_here {
-                let relays = self.entity_pause_relays(
-                    domain,
-                    &EntityGateTargets::Entities(vec![reingestor.clone()]),
-                );
-                let mut hold = self.engage_entity_unit_gates(
-                    domain,
-                    &relays,
-                    stops.targets,
-                    EntityGateLease {
-                        deadline: Instant::now() + self.entity_gate_deadline(),
-                        reason: "local scheduled node swap",
-                    },
-                    RelayDispatchGateHold::ProducersAndHandOn,
-                );
-                let fenced = hold.wait_quiescent().await;
-                holds.push(hold);
-                if !fenced {
-                    return ReingestorStops {
-                        holds,
-                        outcome: Err(Report::new(ExecutionBuildError::GateFenceTimeout)
-                            .change_context(RuntimeError::build_domain_execution(domain))),
+            match step {
+                SwapStopStep::Hold(relay) => {
+                    let leaving = match self.inner.executions.get(domain) {
+                        Some(execution) => Self::leaving_relay_owners(
+                            &execution,
+                            revision,
+                            &relay,
+                            stops.local_node_id,
+                        ),
+                        None => BTreeSet::new(),
                     };
+                    due.push(relay.clone());
+                    if leaving.is_empty() {
+                        continue;
+                    }
+                    let relays = std::mem::take(&mut due);
+                    self.hold_swapped_relays(domain, revision, stops, &relays, holds)
+                        .await?;
+                    self.end_leaving_relay_owners(domain, &relay, leaving, journal)
+                        .await?;
                 }
-                identities.install(self, revision, reingestor, journal);
-            }
-            if let Err(error) = self
-                .stop_swapped_reingestor(domain, reingestor, revision, journal)
-                .await
-            {
-                return ReingestorStops {
-                    holds,
-                    outcome: Err(error),
-                };
-            }
-            // Where the reingestor does not run here, the swap reaches its fault once it starts
-            // the replacement.
-            #[cfg(feature = "testing")]
-            if runs_here
-                && let Err(error) = self
-                    .hold_or_fail_entity_swap(domain, reingestor, stops.local_node_id)
-                    .await
-            {
-                return ReingestorStops {
-                    holds,
-                    outcome: Err(error),
-                };
+                SwapStopStep::Stop(part) => {
+                    let ends_here = self.part_ends_here(domain, revision, stops, &part);
+                    if ends_here {
+                        let relays = std::mem::take(&mut due);
+                        self.hold_swapped_relays(domain, revision, stops, &relays, holds)
+                            .await?;
+                        identities.install(self, revision, &part, journal);
+                    }
+                    match part.kind {
+                        ModelKind::Reingestor => {
+                            self.stop_swapped_reingestor(domain, &part, revision, journal)
+                                .await?;
+                            // Where the reingestor does not run here, the swap reaches its fault
+                            // once it starts the replacement.
+                            #[cfg(feature = "testing")]
+                            if ends_here {
+                                self.hold_or_fail_entity_swap(domain, &part, stops.local_node_id)
+                                    .await?;
+                            }
+                        }
+                        ModelKind::Emitter => {
+                            self.stop_swapped_emitter(
+                                domain,
+                                &part,
+                                revision,
+                                stops.explicitly_replaced.contains(&part),
+                                stops.local_node_id,
+                                journal,
+                            )
+                            .await?;
+                        }
+                        _ => {
+                            self.stop_swapped_processor(
+                                domain,
+                                &part,
+                                revision,
+                                stops.processor_change(&part),
+                                stops.local_node_id,
+                                journal,
+                            )
+                            .await?;
+                        }
+                    }
+                }
             }
         }
-        ReingestorStops {
-            holds,
-            outcome: Ok(()),
+        self.hold_swapped_relays(domain, revision, stops, &due, holds)
+            .await
+    }
+
+    /// Holds `relays` for the swap and waits for what already entered them, for as long as one
+    /// entity gate may take.
+    ///
+    /// The swap changes the routes an owner's fan-out reads, so it holds that hand-on back too. The
+    /// fan-out waits for the swap rather than being refused: nothing the swap waits for waits for
+    /// that fan-out. A producer enters a relay only once the owner's buffer has room for its batch,
+    /// so the fence never waits for one that waits for the owner.
+    async fn hold_swapped_relays(
+        &self,
+        domain: &DomainName,
+        revision: &ExecutionRevision,
+        stops: SwapStops<'_>,
+        relays: &[RelayName],
+        holds: &mut Vec<EntityGateHold>,
+    ) -> error_stack::Result<(), RuntimeError> {
+        if relays.is_empty() {
+            return Ok(());
         }
+        let mut hold = self.engage_entity_unit_gates(
+            domain,
+            relays,
+            stops.targets,
+            EntityGateLease {
+                deadline: Instant::now() + self.entity_gate_deadline(),
+                reason: "local scheduled node swap",
+            },
+            RelayDispatchGateHold::ProducersAndHandOn,
+        );
+        if let Some(local_node_id) = stops.local_node_id {
+            let mut forced = Vec::new();
+            for relay in relays {
+                if stops.forced_recovery_relays.contains(relay) {
+                    forced.push(relay.clone());
+                }
+            }
+            self.fence_forced_recovery_routes(domain, revision, &forced, local_node_id);
+        }
+        let fenced = hold.wait_quiescent().await;
+        holds.push(hold);
+        if !fenced {
+            return Err(Report::new(ExecutionBuildError::GateFenceTimeout)
+                .change_context(RuntimeError::build_domain_execution(domain)));
+        }
+        Ok(())
+    }
+
+    /// The units of `relay` whose owner `execution` runs here and `revision` ends: every one when
+    /// `revision` divides the relay into other units, which get owners of their own, and otherwise
+    /// each unit `revision` places on another node than `local_node_id`.
+    pub(super) fn leaving_relay_owners(
+        execution: &DomainExecution,
+        revision: &ExecutionRevision,
+        relay: &RelayName,
+        local_node_id: Option<&ClusterNodeName>,
+    ) -> BTreeSet<Unit> {
+        let mut leaving = BTreeSet::new();
+        let (Some(services), Some(desired)) = (
+            execution.relay_services.get(relay),
+            revision.activation.relays.get(relay),
+        ) else {
+            return leaving;
+        };
+        let repartitioned =
+            services.partitioning != RelayPartitioning::of(Some(&desired.parametrization));
+        let placed = revision
+            .nodes
+            .get(&NodeRef::new(ModelKind::Relay, ModelName::from(relay)));
+        for owned in execution.relay_owner_tasks.keys() {
+            if owned.relay != *relay {
+                continue;
+            }
+            let leaves = match (local_node_id, placed) {
+                _ if repartitioned => true,
+                (Some(local), Some(placed)) => !placed.unit_executes_on(owned.unit, local),
+                (None, _) | (_, None) => false,
+            };
+            if leaves {
+                leaving.insert(owned.unit);
+            }
+        }
+        leaving
+    }
+
+    /// Ends the owner of each unit of `relay` that `leaving` names, whose relay the swap holds.
+    /// Each first hands on what its buffer still holds, along the routes the relay has: every
+    /// reader of the relay still runs, and the swap holds no relay further down.
+    async fn end_leaving_relay_owners(
+        &self,
+        domain: &DomainName,
+        relay: &RelayName,
+        leaving: BTreeSet<Unit>,
+        journal: &mut EntitySwapJournal,
+    ) -> error_stack::Result<(), RuntimeError> {
+        let step = journal.record(RelayOwnerStops::new(relay.clone()));
+        // Every leaving unit's owner ends, even after one fails as it drains: each is waited for
+        // until it has ended, and a restore starts each again.
+        let mut drain_failure = None;
+        for unit in leaving {
+            nervix_primitives::task::consume_budget().await;
+            let owner =
+                self.inner
+                    .executions
+                    .get_mut(domain)
+                    .and_then(|mut execution| {
+                        execution
+                            .relay_owner_tasks
+                            .remove(&RelayUnitRef::new(relay.clone(), unit))
+                    });
+            let Some(owner) = owner else {
+                continue;
+            };
+            let stopped = owner.stop(self.graceful_task_stop()).await;
+            journal.step(step).record_stopped(unit);
+            if let Err(error) = stopped
+                && drain_failure.is_none()
+            {
+                drain_failure = Some(error);
+            }
+        }
+        match drain_failure {
+            Some(error) => Err(error
+                .change_context(ExecutionBuildError::DrainRelay {
+                    relay: relay.clone(),
+                })
+                .change_context(RuntimeError::build_domain_execution(domain))),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the swap stops anything of the reingestor, processor or emitter `part` on this node.
+    fn part_ends_here(
+        &self,
+        domain: &DomainName,
+        revision: &ExecutionRevision,
+        stops: SwapStops<'_>,
+        part: &NodeRef,
+    ) -> bool {
+        if part.kind == ModelKind::Reingestor {
+            return self.reingestor_runs_here(domain, part);
+        }
+        let running = self.running_units_to_swap(
+            domain,
+            part,
+            revision,
+            stops.explicitly_replaced.contains(part),
+            stops.local_node_id,
+        );
+        !running.is_empty()
     }
 
     /// Whether this node runs any task or parametrized entrypoint of the reingestor `entity`.
@@ -316,8 +520,8 @@ struct IngestorUnitStops {
 ///
 /// A part writes its last state as it stops, and its replacement reads that state under the
 /// identity the swap installs. So a part the swap replaces or moves stops under that identity even
-/// when it stops before the swap's main hold. The first identity a stage installs is recorded in
-/// the journal, so a swap that fails afterwards installs the previous identities again.
+/// when it stops before the swap installs every other one. The first identity a stage installs is
+/// recorded in the journal, so a swap that fails afterwards installs the previous identities again.
 #[derive(Default)]
 struct StagedIdentities {
     journaled: bool,
@@ -337,11 +541,4 @@ impl StagedIdentities {
         }
         runtime.install_state_identities_of(revision, node);
     }
-}
-
-/// What stopping the replaced reingestors left: the holds engaged on their input relays, which
-/// stay engaged until the swap ends, and whether every stop succeeded.
-pub(super) struct ReingestorStops {
-    pub(super) holds: Vec<EntityGateHold>,
-    pub(super) outcome: error_stack::Result<(), RuntimeError>,
 }

@@ -4,7 +4,8 @@
 //! Layer: data plane.
 //! - **Owns.** Stopping the outgoing runtime of one swapped entity on this node, moving its relay
 //!   consumer registrations to the incoming plan, and starting the entity's replacement where it
-//!   runs.
+//!   runs. The swap calls the stops of generators, reingestors and processors in the order rows
+//!   flow, and starts their replacements once it holds every relay it has to hold.
 //! - **Depends on.** The installed domain execution, the desired execution revision and the task
 //!   supervisors of each entity kind.
 //! - **Must not know.** Placement decisions, connector drivers or the schedule's other entities.
@@ -45,8 +46,66 @@ pub(super) struct EntitySwapContext<'s, 'r> {
     pub(super) local_node_id: Option<&'s ClusterNodeName>,
 }
 
+/// What a swap's change does to one processor it replaces or moves.
+#[derive(Clone, Copy)]
+pub(super) struct ProcessorChange {
+    /// Whether the change replaces the processor, and with it every unit that runs here. Otherwise
+    /// it moves units of it, and the units that keep their place run on.
+    replaces: bool,
+    /// Whether the change deletes the keys the deduplicator stored.
+    purges_deduplicator: bool,
+    /// Whether the key a reorderer's held rows were admitted under outlives its previous task.
+    held_row_ordering: HeldRowOrdering,
+    /// Whether the change also resets the state of the WASM processor.
+    resets_state: bool,
+}
+
+impl ProcessorChange {
+    /// What `change` does to `processor`, which it replaces when `replaces`, and moves units of
+    /// otherwise.
+    ///
+    /// The change aspects own which node-local state a change invalidates, so the swap applies that
+    /// contract rather than re-deriving it per processor kind.
+    pub(super) fn of(change: &EntitySwapExecution, processor: &NodeRef, replaces: bool) -> Self {
+        let mut purges_deduplicator = false;
+        let mut held_row_ordering = HeldRowOrdering::Continues;
+        for purge in change.state_purges.get(processor).into_iter().flatten() {
+            match purge {
+                nervix_models::StatePurge::DeduplicatorKeyspace => purges_deduplicator = true,
+                // The rows a reorderer holds were admitted under the key this swap replaces, so
+                // each branch of the previous task releases them in that key's order as it hands
+                // over, before the replacement takes any input.
+                nervix_models::StatePurge::ReordererBuffer => {
+                    held_row_ordering = HeldRowOrdering::Ends;
+                }
+                // Window, correlator, inferencer and WASM state is carried through the branch
+                // handoff rather than persisted per keyspace, so their replacements start from the
+                // flushed snapshot instead of a purge.
+                nervix_models::StatePurge::WindowAccumulator
+                | nervix_models::StatePurge::CorrelationBuffer
+                | nervix_models::StatePurge::InferencerWarmState
+                | nervix_models::StatePurge::WasmGuestState => {}
+            }
+        }
+        let resets_state = processor.kind == ModelKind::WasmProcessor
+            && change.dynamic_updates.iter().any(|update| {
+                matches!(
+                    update,
+                    DynamicExecutionUpdate::WasmStateReset { processor: reset, .. }
+                        if *reset == processor.identifier
+                )
+            });
+        Self {
+            replaces,
+            purges_deduplicator,
+            held_row_ordering,
+            resets_state,
+        }
+    }
+}
+
 /// What a swap finishes only once nothing else of it can fail: deleting state that only the
-/// previous execution reads, then starting the processor units whose state that was.
+/// previous execution reads, then starting the replacements of the processor units it stopped.
 #[derive(Default)]
 pub(super) struct DeferredSwapWork {
     purges: Vec<SwapStatePurge>,
@@ -61,14 +120,22 @@ enum SwapStatePurge {
     MaterializedRelay(RelayName),
 }
 
-/// A processor unit whose previous task has handed its branches over, with what starting its
-/// replacement takes.
+/// A processor unit to swap whose previous task, if it ran here, has handed its branches over, with
+/// what starting its replacement takes.
 pub(super) struct ProcessorUnitAttach {
     owner: NodeUnitRef,
     step: EntitySwapStepIndex<ProcessorUnitSwap>,
     had_old_task: bool,
     replacement: Option<ProcessorReplacementPlan>,
     old_spec: Arc<ParametrizedProcessorNodeSpec>,
+}
+
+/// The plans of one processor a swap replaces or moves.
+struct SwappedProcessorPlans {
+    /// What the revision the swap applies plans.
+    desired: Arc<ParametrizedProcessorNodeSpec>,
+    /// What the installed execution runs.
+    installed: Arc<ParametrizedProcessorNodeSpec>,
 }
 
 /// The replacement a processor unit starts where it runs on this node.
@@ -92,9 +159,9 @@ impl DeferredSwapWork {
 impl Runtime {
     /// A test holds or fails the swap here, where this node replaces `entity`: its previous
     /// runtime has stopped, handing over what it held, and its replacement has not started. A
-    /// generator or reingestor the swap stops before its main hold reaches this right after that
-    /// stop, and again before its replacement starts, so a failure armed for it fails the swap at
-    /// the first of the two it reaches and a pause holds the first one only.
+    /// processor or emitter unit that ran here reaches this right after its stop. A generator or
+    /// reingestor does so too, and again before its replacement starts, so a failure armed for it
+    /// fails the swap at the first of the two it reaches and a pause holds the first one only.
     #[cfg(feature = "testing")]
     pub(super) async fn hold_or_fail_entity_swap(
         &self,
@@ -476,8 +543,7 @@ impl Runtime {
     /// Its tasks drain the input they already received and flush their output into its routes,
     /// and its routes finish their deliveries, with no limit of their own. The swap has already
     /// held the reingestor's input relays, so nothing new reaches it, and holds none of the relays
-    /// it delivers into: it stops the reingestors it replaces upstream first, before its main
-    /// hold.
+    /// it delivers into: it goes through its stops and holds upstream first.
     pub(super) async fn stop_swapped_reingestor(
         &self,
         domain: &DomainName,
@@ -533,8 +599,8 @@ impl Runtime {
             if !old_tasks.is_empty() || !old_entrypoints.is_empty() {
                 journal.step(step).record_previous_stopped();
             }
-            // The swap repartitions no relay before its main hold, so the consumer each task
-            // registered still counts in the current services of its input relay.
+            // The swap repartitions a relay only once it holds every one of its relays, so the
+            // consumer each task registered still counts in the current services of its input relay.
             if !old_tasks.is_empty() {
                 for input in &old_plan.inputs {
                     if let Some(services) = execution.relay_services.get(&input.relay) {
@@ -566,7 +632,7 @@ impl Runtime {
     }
 
     /// Starts the tasks and parametrized entrypoints `revision` plans for the reingestor `entity`,
-    /// where this node runs it. The swap stopped the previous reingestor before its main hold.
+    /// where this node runs it. The swap stopped the previous reingestor in its stop order.
     pub(super) async fn swap_reingestor_entity(
         &self,
         domain: &DomainName,
@@ -774,15 +840,152 @@ impl Runtime {
         Ok(())
     }
 
-    /// Replaces the task of each unit of the processor `entity` to swap: the previous task hands
-    /// its branches over, and the replacement `revision` plans takes them where the unit runs on
-    /// this node.
+    /// The units of the processor or emitter `entity` to swap whose task runs on this node: those
+    /// the swap stops.
+    pub(super) fn running_units_to_swap(
+        &self,
+        domain: &DomainName,
+        entity: &NodeRef,
+        revision: &ExecutionRevision,
+        replace_all: bool,
+        local_node_id: Option<&ClusterNodeName>,
+    ) -> Vec<Unit> {
+        let units =
+            self.processor_units_to_swap(domain, entity, revision, replace_all, local_node_id);
+        let Some(execution) = self.inner.executions.get(domain) else {
+            return Vec::new();
+        };
+        let mut running = Vec::with_capacity(units.len());
+        for unit in units {
+            let owner = NodeUnitRef::new(entity.clone(), unit);
+            let runs_here = match entity.kind {
+                ModelKind::Emitter => execution.emitter_tasks.contains_key(&owner),
+                _ => execution.node_tasks.contains_key(&owner),
+            };
+            if runs_here {
+                running.push(unit);
+            }
+        }
+        running
+    }
+
+    /// Stops the task of each unit of the processor `entity` to swap where it runs on this node,
+    /// recording the stop and the branches the task handed over in `journal`: the unit's
+    /// replacement takes them from there, and a swap that fails afterwards starts the previous task
+    /// again with them. A processor `revision` does not plan, or the installed execution lacks,
+    /// fails the swap before anything of it stops.
+    ///
+    /// Every branch flushes what it holds into the processor's outputs as it hands over, with no
+    /// limit of its own. The swap has already held the processor's input relays, so nothing new
+    /// reaches it, and holds none of the relays it writes into: it goes through its stops and holds
+    /// upstream first.
+    pub(super) async fn stop_swapped_processor(
+        &self,
+        domain: &DomainName,
+        entity: &NodeRef,
+        revision: &ExecutionRevision,
+        change: ProcessorChange,
+        local_node_id: Option<&ClusterNodeName>,
+        journal: &mut EntitySwapJournal,
+    ) -> error_stack::Result<(), RuntimeError> {
+        let build = || RuntimeError::build_domain_execution(domain);
+        self.swapped_processor_plans(domain, entity, revision)?;
+        for unit in
+            self.running_units_to_swap(domain, entity, revision, change.replaces, local_node_id)
+        {
+            nervix_primitives::task::consume_budget().await;
+            let owner = NodeUnitRef::new(entity.clone(), unit);
+            let (old_task, previous_plan) = {
+                let Some(mut execution) = self.inner.executions.get_mut(domain) else {
+                    return Err(Report::new(ExecutionBuildError::ExecutionUnavailable {
+                        step: ExecutionStep::ProcessorSwap,
+                    })
+                    .change_context(build()));
+                };
+                let old_task = execution.node_tasks.remove(&owner);
+                let previous_plan = execution.routing.processor_plans.get(&owner).cloned();
+                (old_task, previous_plan)
+            };
+            let Some(old_task) = old_task else {
+                continue;
+            };
+            let step = journal.record_stopped_processor(owner);
+            journal.step(step).record_previous(previous_plan);
+            if change.held_row_ordering == HeldRowOrdering::Ends {
+                old_task.end_held_row_ordering();
+            }
+            let handoffs = old_task
+                .handoff()
+                .await
+                .change_context_lazy(|| ExecutionBuildError::ProcessorHandoff {
+                    node: entity.clone(),
+                })
+                .change_context_lazy(build)?;
+            journal.step(step).record_handoffs(handoffs);
+            #[cfg(feature = "testing")]
+            self.hold_or_fail_entity_swap(domain, entity, local_node_id)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// The plan `revision` has for the processor `entity` and the one the installed execution has.
+    fn swapped_processor_plans(
+        &self,
+        domain: &DomainName,
+        entity: &NodeRef,
+        revision: &ExecutionRevision,
+    ) -> error_stack::Result<SwappedProcessorPlans, RuntimeError> {
+        let build = || RuntimeError::build_domain_execution(domain);
+        let desired = match revision.nodes.get(entity) {
+            Some(_) => revision
+                .processors
+                .processor(entity.kind, &entity.identifier)
+                .cloned(),
+            None => None,
+        };
+        let Some(desired) = desired else {
+            return Err(Report::new(ExecutionBuildError::MissingDesiredNode {
+                node: entity.clone(),
+            })
+            .change_context(build()));
+        };
+        let installed = {
+            let Some(execution) = self.inner.executions.get(domain) else {
+                return Err(Report::new(ExecutionBuildError::ExecutionUnavailable {
+                    step: ExecutionStep::ProcessorSwap,
+                })
+                .change_context(build()));
+            };
+            execution
+                .revision
+                .processors
+                .processor(entity.kind, &entity.identifier)
+                .cloned()
+        };
+        let Some(installed) = installed else {
+            return Err(Report::new(ExecutionBuildError::MissingInstalledNode {
+                node: entity.clone(),
+            })
+            .change_context(build()));
+        };
+        Ok(SwappedProcessorPlans { desired, installed })
+    }
+
+    /// Plans the replacement of each unit of the processor `entity` to swap where `revision` runs it
+    /// on this node. The swap has stopped every previous task here, and `journal` keeps the branches
+    /// each handed over.
+    ///
+    /// The replacements start with the swap's last step. A replacement that runs can write into a
+    /// relay the swap holds, for example once a timer of a branch it took over fires, and a swap
+    /// that failed after that would wait for the replacement while the replacement waited for the
+    /// swap's hold. Only a WASM processor whose state the same change resets starts here: its
+    /// running units apply the reset, which is part of the swap.
     pub(super) async fn swap_processor_entity(
         &self,
         context: EntitySwapContext<'_, '_>,
         entity: &NodeRef,
-        state_purges: &BTreeMap<NodeRef, Vec<nervix_models::StatePurge>>,
-        replace_all: bool,
+        change: ProcessorChange,
         journal: &mut EntitySwapJournal,
         deferred: &mut DeferredSwapWork,
     ) -> error_stack::Result<(), RuntimeError> {
@@ -793,76 +996,30 @@ impl Runtime {
             local_node_id,
         } = context;
         let build = || RuntimeError::build_domain_execution(domain);
-        let desired_specs = &revision.processors;
-        let missing_desired = || {
-            Report::new(ExecutionBuildError::MissingDesiredNode {
-                node: entity.clone(),
-            })
-            .change_context(build())
-        };
         let processor_swap_unavailable = || {
             Report::new(ExecutionBuildError::ExecutionUnavailable {
                 step: ExecutionStep::ProcessorSwap,
             })
             .change_context(build())
         };
-        let Some(desired_node) = revision.nodes.get(entity) else {
-            return Err(missing_desired());
-        };
-        let Some(desired_spec) = desired_specs
-            .processor(entity.kind, &entity.identifier)
-            .cloned()
-        else {
-            return Err(missing_desired());
-        };
-        let old_spec = {
-            let Some(execution) = self.inner.executions.get(domain) else {
-                return Err(processor_swap_unavailable());
-            };
-            execution
-                .revision
-                .processors
-                .processor(entity.kind, &entity.identifier)
-                .cloned()
-        };
-        let Some(old_spec) = old_spec else {
-            return Err(Report::new(ExecutionBuildError::MissingInstalledNode {
-                node: entity.clone(),
-            })
-            .change_context(build()));
-        };
-        // The change aspects own which node-local state a swap invalidates, so the runtime
-        // applies that contract rather than re-deriving it per processor kind. A purge deletes
-        // state the previous task reads, so it waits until nothing else of the swap can fail, and
-        // the units whose state it deletes start their replacements only after it.
-        let mut purges_state = false;
-        let mut held_row_ordering = HeldRowOrdering::Continues;
-        for purge in state_purges.get(entity).into_iter().flatten() {
-            match purge {
-                nervix_models::StatePurge::DeduplicatorKeyspace => {
-                    purges_state = true;
-                    deferred.purge(SwapStatePurge::Deduplicator(DeduplicatorName::from(
-                        &entity.identifier,
-                    )));
-                }
-                // The rows a reorderer holds were admitted under the key this swap replaces, so
-                // each branch of the previous task releases them in that key's order as it hands
-                // over, before the replacement takes any input.
-                nervix_models::StatePurge::ReordererBuffer => {
-                    held_row_ordering = HeldRowOrdering::Ends;
-                }
-                // Window, correlator, inferencer and WASM state is carried through the branch
-                // handoff rather than persisted per keyspace, so their replacements start from the
-                // flushed snapshot instead of a purge.
-                nervix_models::StatePurge::WindowAccumulator
-                | nervix_models::StatePurge::CorrelationBuffer
-                | nervix_models::StatePurge::InferencerWarmState
-                | nervix_models::StatePurge::WasmGuestState => {}
-            }
+        let SwappedProcessorPlans {
+            desired: desired_spec,
+            installed: old_spec,
+        } = self.swapped_processor_plans(domain, entity, revision)?;
+        let desired_node = revision
+            .nodes
+            .get(entity)
+            .verified("the plans above are those of a node the revision has");
+        // A purge deletes state the previous task reads, so it waits until nothing else of the
+        // swap can fail, and the replacements start only after it.
+        if change.purges_deduplicator {
+            deferred.purge(SwapStatePurge::Deduplicator(DeduplicatorName::from(
+                &entity.identifier,
+            )));
         }
 
         let units =
-            self.processor_units_to_swap(domain, entity, revision, replace_all, local_node_id);
+            self.processor_units_to_swap(domain, entity, revision, change.replaces, local_node_id);
         for unit in units {
             nervix_primitives::task::consume_budget().await;
             let owner = NodeUnitRef::new(entity.clone(), unit);
@@ -876,8 +1033,8 @@ impl Runtime {
             } else {
                 None
             };
-            // Every input of the replacement must have its relay boundary before the previous
-            // task stops, so starting the replacement cannot fail once it has.
+            // Every input of the replacement must have its relay boundary before the swap's last
+            // step, so starting the replacement cannot fail then.
             if executes_locally {
                 let mut missing_boundary = None;
                 {
@@ -898,32 +1055,13 @@ impl Runtime {
                     );
                 }
             }
-            let step = journal.record(ProcessorUnitSwap::new(owner.clone()));
-            let (old_task, previous_plan) = {
-                let Some(mut execution) = self.inner.executions.get_mut(domain) else {
-                    return Err(processor_swap_unavailable());
-                };
-                let old_task = execution.node_tasks.remove(&owner);
-                let previous_plan = execution.routing.processor_plans.get(&owner).cloned();
-                (old_task, previous_plan)
+            let stopped = journal.stopped_processor(&owner);
+            let step = match stopped {
+                Some(step) => step,
+                None => journal.record(ProcessorUnitSwap::new(owner.clone())),
             };
-            let had_old_task = old_task.is_some();
-            if let Some(old_task) = old_task {
-                journal.step(step).record_previous(previous_plan);
-                if held_row_ordering == HeldRowOrdering::Ends {
-                    old_task.end_held_row_ordering();
-                }
-                let handoffs = old_task
-                    .handoff()
-                    .await
-                    .change_context_lazy(|| ExecutionBuildError::ProcessorHandoff {
-                        node: entity.clone(),
-                    })
-                    .change_context_lazy(build)?;
-                journal.step(step).record_handoffs(handoffs);
-            }
             #[cfg(feature = "testing")]
-            if had_old_task || executes_locally {
+            if stopped.is_none() && executes_locally {
                 self.hold_or_fail_entity_swap(domain, entity, local_node_id)
                     .await?;
             }
@@ -954,14 +1092,14 @@ impl Runtime {
             let attach = ProcessorUnitAttach {
                 owner,
                 step,
-                had_old_task,
+                had_old_task: stopped.is_some(),
                 replacement,
                 old_spec: old_spec.clone(),
             };
-            if purges_state {
-                deferred.attach_later(attach);
-            } else {
+            if change.resets_state {
                 self.attach_processor_unit(domain, registrations, attach, journal)?;
+            } else {
+                deferred.attach_later(attach);
             }
         }
         Ok(())

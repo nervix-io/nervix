@@ -67,7 +67,12 @@ fn forced_routing_fence_ends_changed_channels_until_publication(#[case] move_own
     );
     services.replace_owner_routes(RelayOwnerRoutes::single(owner.clone()));
     let retained = services.ingress_slot(&None, Unit::SINGLE);
-    services.fence_routing_change(&RelayOwnerRoutes::single(owner.clone()), &consumers);
+    let leaving = BTreeSet::new();
+    services.fence_routing_change(
+        &RelayOwnerRoutes::single(owner.clone()),
+        &consumers,
+        &leaving,
+    );
     assert!(!retained.cancellation().is_cancelled());
 
     let destination = if move_owner { named("node-2") } else { owner };
@@ -75,6 +80,7 @@ fn forced_routing_fence_ends_changed_channels_until_publication(#[case] move_own
     services.fence_routing_change(
         &RelayOwnerRoutes::single(destination.clone()),
         &destinations,
+        &leaving,
     );
     assert!(retained.cancellation().is_cancelled());
     assert!(single_ingress_cancelled(&services, &None));
@@ -127,7 +133,7 @@ fn a_forced_fence_withdraws_only_the_consumer_route_it_removes() {
     let staying = channel("node-3");
     let destinations = vec![consumer("node-3", AckMode::Detached)];
 
-    services.fence_routing_change(&owners, &destinations);
+    services.fence_routing_change(&owners, &destinations, &BTreeSet::new());
 
     assert!(removed.cancellation().is_cancelled());
     assert!(staying.cancellation().is_cancelled());
@@ -136,6 +142,64 @@ fn a_forced_fence_withdraws_only_the_consumer_route_it_removes() {
     assert!(ingress.route_withdrawn().now_or_never().is_none());
 
     services.replace_remote_runtime_consumers(destinations);
+    let successor = channel("node-3");
+    assert!(!successor.cancellation().is_cancelled());
+    assert!(successor.route_withdrawn().now_or_never().is_none());
+}
+
+/// A unit whose owner leaves this node keeps its routes through the fence, although the change moves
+/// the unit and takes one of its consumers away: that owner hands on what it holds along them before
+/// the swap ends it. Its consumers are withdrawn from it, also one the next owner goes on serving.
+#[test]
+fn a_forced_fence_keeps_the_routes_of_an_owner_that_leaves_this_node() {
+    use futures_util::FutureExt as _;
+
+    let consumer = |node: &str| RemoteRuntimeConsumer {
+        node_id: named(node),
+        relay: named("events"),
+        mode: Some(AckMode::Attached),
+        unit_modes: BTreeMap::new(),
+    };
+    let services = RelayBoundaryServices::new(
+        RelayBoundaryFanout::direct_with_capacity(NonZeroUsize::MIN),
+        0,
+        0,
+        vec![consumer("node-2"), consumer("node-3")],
+        None,
+        RelayPartitioning::Whole,
+        Arc::new(crate::runtime_ack::AckRootTracker::default()),
+    );
+    services.replace_owner_routes(RelayOwnerRoutes::single(named("node-1")));
+    let channel = |node: &str| {
+        services.outbound_slot(
+            &named(node),
+            &named("events"),
+            RelayPayloadKind::Routed,
+            &None,
+            Unit::SINGLE,
+        )
+    };
+    let receivers = [channel("node-2"), channel("node-3")];
+    let next_owner = RelayOwnerRoutes::single(named("node-2"));
+    let next_consumers = vec![consumer("node-3")];
+
+    services.fence_routing_change(
+        &next_owner,
+        &next_consumers,
+        &BTreeSet::from([Unit::SINGLE]),
+    );
+
+    for receiver in &receivers {
+        assert!(!receiver.cancellation().is_cancelled());
+        assert!(receiver.route_withdrawn().now_or_never().is_some());
+    }
+    assert!(!single_ingress_cancelled(&services, &None));
+
+    services.replace_owner_routes(next_owner);
+    services.replace_remote_runtime_consumers(next_consumers);
+    for receiver in &receivers {
+        assert!(receiver.cancellation().is_cancelled());
+    }
     let successor = channel("node-3");
     assert!(!successor.cancellation().is_cancelled());
     assert!(successor.route_withdrawn().now_or_never().is_none());

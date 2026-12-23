@@ -3471,8 +3471,9 @@ ends the sender's count, until it reached the consumers or the owner's buffer, s
 relay empty while the batch is between the two nodes. A coordinated hold (an alteration, a partition
 change or an ownership handoff) waits for the relays to empty before any node changes a route, so it
 holds producers only and the relays empty by delivering. A fan-out that meets the swap's engagement
-waits for it and then reads the routes the swap published; nothing the swap waits for waits for that
-fan-out, so the wait cannot deadlock. A producer keeps it so: its batch enters the relay's gates
+waits for it and then reads the routes the swap published. Nothing the swap waits for waits for that
+fan-out, except an owner the swap ends, which is told to stop and hands on without waiting, so the
+wait cannot deadlock. A producer keeps it so: its batch enters the relay's gates
 only once the owner's buffer has room for it, and inside them it never waits for that room. The
 owner frees room by taking its next batch, which waits while the swap holds its hand-on back, so a
 producer that waited for room under its permit would hold back the swap's fence until the fence's
@@ -3515,23 +3516,39 @@ relay channel's work in [Relay Capacity 02](https://app.clickup.com/t/86bd1z226)
 
 A local schedule swap engages its holds upstream first, because every part it stops delivers what
 it holds before it ends, with no limit of its own. Before any engagement it stops the generator
-units it replaces and the ingestor units whose rows reach a relay it holds. It then engages one hold
-per reingestor it replaces, in the order rows flow, on that reingestor's input relays, and stops the
-reingestor once that hold is fenced. Its main engagement covers every relay it holds. Each
-engagement stays engaged until the swap publishes or puts the previous execution back; two
-engagements of one gate coexist and release on their own. A stopping part therefore delivers only
-into relays no engagement of its own swap holds yet, and since a domain's graph has no loops, no
-stop waits for a hold its own swap engaged ([Execution Plans](./execution-plans.md)).
+units it replaces and the ingestor units whose rows reach a relay it holds. It then goes through
+the relays it holds and the reingestors, processors and emitters it replaces, in the order rows flow
+(`Runtime::hold_and_stop_upstream_first`). A part stops once every relay it reads is held and those
+holds are fenced. The relays between two parts that end on this node are engaged together, and every
+relay is engaged once, before the swap replaces anything. A node on which nothing ends therefore
+engages all of them at once. Each engagement stays engaged until the swap publishes or puts the
+previous execution back. A stopping part delivers only into relays no engagement of its own swap
+holds yet, and since a domain's graph has no loops, no stop waits for a hold its own swap engaged
+([Execution Plans](./execution-plans.md)).
+
+An owner that ends on this node with the swap, because its unit moves away or its relay is
+partitioned anew, ends in the same pass, once its relay's engagement is fenced and before the swap
+holds or stops anything downstream of it. The engagement holds its hand-on back, so it is told to
+stop first: a fan-out that waits at the engagement, and every batch after it, then goes on along the
+routes the relay still has (`RelayBoundaryServices::fanout_owner_batch`). Those routes and the
+relay's consumers stay as they are until the owner has ended, so each batch reaches the readers it
+was accepted for. A reader that is slow, or an emitter whose sink takes nothing, holds the owner back
+and with it the swap, as it holds back the fence of any engagement.
+
+After a forced recovery the swap also closes the routes that lead to a former owner or reader, before
+it waits for a fence: a delivery to a node that no longer answers would keep its permit until its
+admission bound. The routes of an owner that leaves this node stay open instead, because it hands on
+along them. The swap withdraws the readers and subscriber nodes of that owner
+(`RelayChannels::withdraw_receivers_of`), and a delivery to one of them ends once this node's own
+probes cannot reach it.
 
 A fan-out takes the permits of its partition's gate and of the whole relay's gate together and
 holds neither while it waits, so a fence on one gate never waits for a fan-out waiting at the other.
-Two cases still refuse. An owner that is told to stop while a swap holds its batch fails the batch's
-record ACKs, because it cannot wait for a swap that waits for it to stop. A routed delivery that
-arrives while a swap on its node holds hand-on back fails its record ACKs, because it holds the
-sending owner's fan-out permit on its own node, and two nodes swapping at once would otherwise wait
-for each other. Carrying such a batch through the hold instead is the relay channel's work in
-[Relay Capacity 02](https://app.clickup.com/t/86bd1z226) and [Graceful Lifecycle
-02](https://app.clickup.com/t/86bd1jrhf).
+One case still refuses. A routed delivery that arrives while a swap on its node holds hand-on back
+fails its record ACKs, because it holds the sending owner's fan-out permit on its own node, and two
+nodes swapping at once would otherwise wait for each other. Carrying such a batch through the hold
+instead is the relay channel's work in [Relay Capacity 02](https://app.clickup.com/t/86bd1z226) and
+[Graceful Lifecycle 02](https://app.clickup.com/t/86bd1jrhf).
 
 The three-node attached-emitter move scenario injects a stale zero buffered-batch drain report
 while an owner batch is paused. That puts fan-out beside the local swap even when the coordinator's

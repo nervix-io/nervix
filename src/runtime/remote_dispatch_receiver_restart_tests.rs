@@ -7,7 +7,8 @@
 //!   one the earlier run may have admitted ends as indeterminate, and neither waits for an answer
 //!   that no run can give. Likewise a delivery whose owner failover replaced while membership still
 //!   lists it: it waits for no answer once this node cannot reach that owner, and takes the owner's
-//!   answer while this node can. It also owns the Deloxide lane's entry points for the
+//!   answer while this node can. So does a delivery of a relay owner that leaves this node, whose
+//!   routes stay open until it ended. It also owns the Deloxide lane's entry points for the
 //!   interrupted-body and cancelled-grant tests, which start the deadlock detector before the
 //!   fixture binds its transports.
 //! - **Depends on.** Production remote dispatch over authenticated loopback transports, the
@@ -596,7 +597,7 @@ fn probe_receiver(fixture: &RestartingReceiver, incarnation: u64, answer: &Healt
 /// that moves the owner does.
 fn owner_route() -> (CancellationToken, StdArc<RelayOutboundSlot>) {
     let withdrawing = CancellationToken::new();
-    let route = StdArc::new(RelayOutboundSlot::to_owner_withdrawn_by(
+    let route = StdArc::new(RelayOutboundSlot::withdrawn_by(
         withdrawing.clone(),
     ));
     (withdrawing, route)
@@ -739,4 +740,100 @@ async fn a_delivery_takes_its_owners_answer_unless_failover_replaced_an_owner_it
         "an owner whose route stands answers although this node's probes of it fail"
     );
     run.stop().await;
+}
+
+/// The sender of `fixture` on a channel of its own, and what withdraws the channel's receiver, as a
+/// forced swap does that moves a relay owner away from the sending node.
+fn leaving_owner(fixture: &RestartingReceiver) -> (CancellationToken, RelaySender) {
+    let withdrawing = CancellationToken::new();
+    let sender = RelaySender {
+        slot: Arc::new(RelayOutboundSlot::withdrawn_by(withdrawing.clone())),
+        ..fixture.sender.clone()
+    };
+    (withdrawing, sender)
+}
+
+/// A relay owner that leaves this node hands on what it holds along routes that stay open, so a
+/// delivery to a node that membership lists and that answers nothing would last as long as its
+/// admission bound. It ends once the forced swap withdrew the owner's receivers and this node's own
+/// probes cannot reach that node. Nothing of it was sent, so its position on the channel is free
+/// again.
+#[nervix_primitives::test]
+async fn a_leaving_owners_delivery_ends_once_this_node_cannot_reach_its_receiver() {
+    let (fixture, run) = RestartingReceiver::start(8).await;
+    // The receiver answers nothing more, and membership still lists it.
+    run.stop().await;
+    let (withdrawing, sender) = leaving_owner(&fixture);
+    let receiver = &sender.receiver;
+    let replacing = async {
+        withdrawing.cancel();
+        probe_receiver(&fixture, 1, &HealthProbeAnswer::Failed);
+    };
+    let (delivered, ()) = timeout(HANG_GUARD, async {
+        tokio::join!(sender.clone().deliver(), replacing)
+    })
+    .await
+    .expect("the receiver this node cannot reach ends the delivery");
+    let error = delivered.expect_err("the receiver admitted nothing");
+    assert!(
+        matches!(
+            error.current_context(),
+            RemoteDispatchError::Unreached { target, sequence: 0 } if target == receiver
+        ),
+        "{error:?}"
+    );
+    let withdrawn = RemoteDispatchError::ReceiverRouteWithdrawn {
+        target: receiver.clone(),
+    }
+    .to_string();
+    assert!(
+        format!("{error:?}").contains(&withdrawn),
+        "the outcome names the withdrawn receiver: {error:?}"
+    );
+    assert_eq!(sender.slot.next_delivery().sequence, 0);
+}
+
+/// The swap withdraws the receivers of an owner that leaves this node before that owner hands on what
+/// it holds, and a receiver this node reaches takes its batch all the same.
+#[nervix_primitives::test]
+async fn a_leaving_owners_delivery_reaches_a_receiver_this_node_can_reach() {
+    let (fixture, mut run) = RestartingReceiver::start(8).await;
+    let (withdrawing, sender) = leaving_owner(&fixture);
+    withdrawing.cancel();
+    probe_receiver(
+        &fixture,
+        1,
+        &HealthProbeAnswer::Answered(ClusterNodeIdentity::new(
+            sender.receiver.clone(),
+            ClusterNodeIncarnation::new(1),
+        )),
+    );
+    let delivery = spawn(sender.deliver());
+    assert_eq!(run.admit_next().await.sequence, 0);
+    assert_admitted(delivery).await;
+    run.stop().await;
+}
+
+/// Only what a relay owner sends is given up for a withdrawn receiver. The route of a producer's
+/// delivery ends right after the swap withdraws the owner it names, and the delivery then goes to its
+/// unit's next owner, so it must not end a moment before its route does.
+#[nervix_primitives::test]
+async fn a_withdrawn_owner_does_not_end_a_producers_delivery_before_its_route_ends() {
+    use futures_util::FutureExt as _;
+
+    let (fixture, run) = RestartingReceiver::start(8).await;
+    run.stop().await;
+    let (withdrawing, sender) = leaving_owner(&fixture);
+    withdrawing.cancel();
+    probe_receiver(&fixture, 1, &HealthProbeAnswer::Failed);
+    let gives_up = |kind: RelayPayloadKind| {
+        sender
+            .dispatcher
+            .leaving_owner_gives_up(&sender.receiver, kind, &sender.slot)
+            .now_or_never()
+            .is_some()
+    };
+    assert!(gives_up(RelayPayloadKind::Routed));
+    assert!(gives_up(RelayPayloadKind::SubscriptionFanout));
+    assert!(!gives_up(RelayPayloadKind::Ingress));
 }

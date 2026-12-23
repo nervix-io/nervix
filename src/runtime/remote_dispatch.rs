@@ -694,7 +694,8 @@ impl RemoteDispatcher {
     /// receiver run that admitted it.
     ///
     /// Nothing but the delivery's own outcome ends it: its receiver admitting or refusing it, its
-    /// receiver leaving the cluster or its run ending, its route changing, or `deadline`, the
+    /// receiver leaving the cluster or its run ending, its route changing, the relay owner that
+    /// sends it leaving this node while this node cannot reach its receiver, or `deadline`, the
     /// delivery's admission bound, passing. A receiver that is slow or applies backpressure holds
     /// the delivery back for as long as that takes.
     pub(super) async fn dispatch_admitted_relay_payload(
@@ -810,6 +811,7 @@ impl RemoteDispatcher {
             }));
         }
         let delivery = payload.delivery;
+        let kind = payload.route.kind();
         #[cfg(feature = "testing")]
         if self
             .fault_injection
@@ -836,6 +838,11 @@ impl RemoteDispatcher {
                     Err(Report::new(RemoteDispatchError::BranchEvicted {
                         target: node_id.clone(),
                         sequence: delivery.sequence,
+                    }))
+                },
+                () = self.leaving_owner_gives_up(node_id, kind, channel.slot) => {
+                    Err(Report::new(RemoteDispatchError::ReceiverRouteWithdrawn {
+                        target: node_id.clone(),
                     }))
                 },
             }
@@ -912,6 +919,11 @@ impl RemoteDispatcher {
                 Err(Report::new(RemoteDispatchError::BranchEvicted {
                     target: node_id.clone(),
                     sequence: delivery.sequence,
+                }))
+            },
+            () = self.leaving_owner_gives_up(node_id, kind, channel.slot) => {
+                Err(Report::new(RemoteDispatchError::ReceiverRouteWithdrawn {
+                    target: node_id.clone(),
                 }))
             },
         };
@@ -1115,6 +1127,28 @@ impl RemoteDispatcher {
     async fn receiver_route_withdrawn(&self, node_id: &ClusterNodeName, route: &RelayOutboundSlot) {
         route.route_withdrawn().await;
         self.run_probes.until_unreachable(node_id).await;
+    }
+
+    /// Resolves once a delivery of `kind` to `node_id` along `route` comes from a relay owner that a
+    /// forced swap ends, and this node cannot reach `node_id`. The routes of such an owner stay open
+    /// while it hands on what it holds, so nothing else ends the delivery while membership still
+    /// lists the node.
+    ///
+    /// A producer's delivery to an owner never resolves this. The swap ends the route to an owner it
+    /// replaces right after it withdraws it, and the delivery then follows its unit to the owner on
+    /// the route that comes next.
+    async fn leaving_owner_gives_up(
+        &self,
+        node_id: &ClusterNodeName,
+        kind: RelayPayloadKind,
+        route: &RelayOutboundSlot,
+    ) {
+        match kind {
+            RelayPayloadKind::Routed | RelayPayloadKind::SubscriptionFanout => {
+                self.receiver_route_withdrawn(node_id, route).await;
+            }
+            RelayPayloadKind::Ingress => std::future::pending().await,
+        }
     }
 
     /// Resolves once the run of `node_id` with process epoch `receiver_run` is gone, as liveness

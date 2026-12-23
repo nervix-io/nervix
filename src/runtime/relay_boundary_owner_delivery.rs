@@ -153,10 +153,7 @@ impl RelayBoundaryServices {
                 }
             }
             OwnerEntry::Accepted => {
-                let permits = self
-                    .acquire_owner_hand_on(unit, None)
-                    .await
-                    .verified("a wait that no owner's stop ends returns only once it took hand-on");
+                let permits = self.acquire_owner_hand_on(unit).await;
                 OwnerEntryPermits::Accepted { _permits: permits }
             }
         }

@@ -36,10 +36,6 @@ pub(in crate::runtime) enum RelayRefusal {
     NoAttachedConsumerOnNode,
     #[error("relay owner buffer is unavailable")]
     OwnerBufferUnavailable,
-    #[error("relay partition routing changed before owner fan-out")]
-    PartitionRoutingChangedBeforeOwnerFanOut,
-    #[error("relay routing changed before owner fan-out")]
-    RoutingChangedBeforeOwnerFanOut,
     #[error("relay partition routing changed before routed delivery")]
     PartitionRoutingChangedBeforeRoutedDelivery,
     #[error("the batch's relay partition cannot be resolved")]
