@@ -111,8 +111,9 @@ pub struct ParametrizerPartitionEpoch {
     RkyvDeserialize,
 )]
 pub struct HolderStart {
-    /// The committed history the unit's owner runs it in. Another owner takes a later one, and so
-    /// does an owner whose process started again.
+    /// The history of the owner's run that began the start. Another owner's run has a later one,
+    /// and so has an owner whose process started again. A node that lost the unit keeps its own
+    /// until its run has stopped.
     pub lineage: CheckpointLineage,
     /// Numbers the starts of one process in the order they happened.
     pub sequence: u64,

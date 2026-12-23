@@ -665,15 +665,13 @@ impl HoldingsTracker {
 
 impl Runtime {
     /// Names a start of `unit`'s part in a transition that happens now on this node.
+    ///
+    /// The start belongs to this node's own run of the unit. A node that lost the unit and has not
+    /// stopped it yet may start its part once more, and that start must not pass for one of the
+    /// unit's next owner.
     fn next_holder_start(&self, unit: &DomainNodeUnitRef) -> HolderStart {
-        let lineage = match self.inner.checkpoint_lineages.get(unit) {
-            Some(lineage) => lineage.current(),
-            // A unit without a committed owner is run by this process alone, whose own numbers
-            // order its starts.
-            None => CheckpointLineage::new(0),
-        };
         HolderStart {
-            lineage,
+            lineage: self.run_lineage_of_unit(unit),
             sequence: self.inner.partition_holdings.next_start(),
         }
     }
@@ -1016,13 +1014,19 @@ impl Runtime {
 
 #[cfg(all(test, not(any(feature = "shuttle", feature = "turmoil"))))]
 mod tests {
+    use std::collections::BTreeMap;
+
     use meticulous::ResultExt as _;
     use nervix_models::{
-        CheckpointLineage, DomainName, DomainNodeRef, DomainNodeUnitRef, ModelKind, ModelName,
-        ParametrizerName, PartitionEpochNumber, Unit,
+        CheckpointLineage, ClusterSchedule, DomainName, DomainNodeRef, DomainNodeUnitRef,
+        ModelKind, ModelName, ParametrizerName, PartitionEpochNumber, Unit,
     };
 
     use super::{HolderStart, MisplacedKeys, Runtime, UnitHoldings, UnitHoldingsPublication};
+    use crate::{
+        registry::PlannedClusterRevision,
+        runtime::test_fixtures::{named, scheduled_single_partition},
+    };
 
     /// A parametrizer partition's owner in transition keeps its unit's holdings publication in the
     /// node's own state, so the publication must not keep that state alive: the node's runtime, and
@@ -1063,5 +1067,54 @@ mod tests {
         );
         // Ending after its node's state, the publication finds nothing left to withdraw.
         drop(publication);
+    }
+
+    /// A node learns that another one owns its unit before it stops its own run of it. A part the
+    /// run takes up in between is older than every part of the unit's next owner.
+    #[test]
+    fn a_unit_its_node_lost_takes_up_its_part_in_its_own_history() {
+        const OWNED: CheckpointLineage = CheckpointLineage::new(10);
+        const LOST: CheckpointLineage = CheckpointLineage::new(11);
+        const RETURNED: CheckpointLineage = CheckpointLineage::new(12);
+        let runtime = Runtime::new();
+        let domain: DomainName = named("payments");
+        let unit = DomainNodeUnitRef::new(
+            DomainNodeRef::node_in(
+                domain.clone(),
+                ModelKind::Parametrizer,
+                named::<ModelName>("by_tenant"),
+            ),
+            Unit::SINGLE,
+        );
+        let learn_owner = |owner: &str, history: CheckpointLineage| {
+            let schedule = PlannedClusterRevision::of(&ClusterSchedule::from_iter([
+                scheduled_single_partition(&domain, owner),
+            ]))
+            .expect("the schedule of the parametrizer is complete");
+            runtime.install_checkpoint_lineages(
+                &BTreeMap::from([(unit.clone(), history)]),
+                &schedule,
+                &named("node-1"),
+            );
+        };
+
+        learn_owner("node-1", OWNED);
+        let first = runtime.next_holder_start(&unit);
+        assert_eq!(first.lineage, OWNED);
+
+        learn_owner("node-2", LOST);
+        let after_the_loss = runtime.next_holder_start(&unit);
+        assert_eq!(after_the_loss.lineage, OWNED);
+        assert!(first < after_the_loss);
+        let next_owner = HolderStart {
+            lineage: LOST,
+            sequence: 0,
+        };
+        assert!(after_the_loss < next_owner);
+
+        learn_owner("node-1", RETURNED);
+        let returned = runtime.next_holder_start(&unit);
+        assert_eq!(returned.lineage, RETURNED);
+        assert!(next_owner < returned);
     }
 }

@@ -1680,7 +1680,7 @@ async fn a_branch_a_replaced_owner_took_over_stays_with_its_former_partition() {
         matches!(
             given,
             Ok(PartitionTransitionAnswer::Claim(
-                PartitionClaimOutcome::Released(_)
+                PartitionClaimOutcome::Released { .. }
             ))
         ),
         "the former partition has the branch for the later owner, found {given:?}"
