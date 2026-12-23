@@ -18,8 +18,8 @@
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "a signaling protocol is compiled while its domain is built or an ingestor that \
-                  opens with it is composed"
+        reason = "a signaling protocol is compiled while its domain is built or takes a revision, \
+                  or an ingestor that opens with it is composed"
     )
 )]
 
@@ -33,7 +33,8 @@ use nervix_models::{SignalingProtobufConfig, SignalingStep, SignalingWaitStep};
 
 use super::*;
 
-/// The signaling protocols a domain's execution compiled when it was built.
+/// The signaling protocols a domain's execution compiled when it was built, and those that endpoints
+/// declared since open with.
 #[derive(Clone, Default)]
 pub(super) struct DomainSignalingProtocols {
     installed: HashMap<SignalingProtocolName, InstalledSignalingProtocol>,
@@ -168,8 +169,8 @@ impl Runtime {
     /// The protocol the execution of `domain` compiled from exactly the plan `planned`, while it
     /// holds one.
     ///
-    /// Declaring a protocol changes nothing a running domain executes, so the execution holds no
-    /// protocol declared since it was built.
+    /// Declaring a protocol alone changes nothing a running domain executes, so the execution holds
+    /// one declared since it was built only once an endpoint names it.
     pub(super) fn installed_signaling_protocol(
         &self,
         domain: &DomainName,

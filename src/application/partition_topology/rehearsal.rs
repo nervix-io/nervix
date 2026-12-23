@@ -558,7 +558,7 @@ impl SessionServiceImpl {
         step: PublicationRehearsalStep,
     ) {
         let runtime = &self.inner.runtime;
-        runtime.wait_until_applied(revision).await;
+        runtime.wait_until_applied(domain, revision).await;
         match step {
             PublicationRehearsalStep::FinishRecords {
                 graph_nodes,
