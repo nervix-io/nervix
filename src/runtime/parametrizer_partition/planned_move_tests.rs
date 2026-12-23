@@ -5,7 +5,8 @@
 //! - **Owns.** The places, reports, claims and maintenance that reach an owner between that copy
 //!   and the end of the move, whether the move is committed or given up, what a processor unit does
 //!   while one of its batches waits for that end, also when the unit itself ends meanwhile, and what
-//!   a node knows of the next owner while the rest of the committed schedule waits or fails there.
+//!   a node knows of the next owner while the rest of the committed schedule waits or fails there,
+//!   in the partition's domain or in another one.
 //! - **Depends on.** The production hold, copy, installation and release of one node's runtime, a
 //!   state store, a loopback cluster of one node, a second node that asks the first one, and the
 //!   production loop of a processor unit on it.
@@ -31,8 +32,8 @@ use nervix_interconnect::{
 };
 use nervix_models::{
     AckMode, ClusterNodeIncarnation, ClusterSchedule, CoordinationIdentity, CreateParametrizer,
-    CreateSchema, DataPlaneSettings, EntityGateTargets, Model, NodeSchedule, NodeUnitRef,
-    OwnershipStateRecoveryOutcome, OwnershipTransition, ParametrizerPartitionEpoch,
+    CreateSchema, DataPlaneSettings, DomainState, EntityGateTargets, Model, NodeSchedule,
+    NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipTransition, ParametrizerPartitionEpoch,
     ParametrizerPartitions, ParseAsType, PartitionTransition, RelayName, ResolvedParametrization,
     ResolvedParametrizerPartitions, ScheduledDomain, SchemaField, StateInspectionBranchSelection,
 };
@@ -242,6 +243,11 @@ impl Declaration {
     /// The schedule of `default` that places every partition on `node-1`, except `moved`, which the
     /// committed move gives to `node-2`.
     fn schedule(self, moved: Option<Unit>) -> ScheduledDomain {
+        self.schedule_of(&domain("default"), moved)
+    }
+
+    /// The same schedule for the domain `scheduled`.
+    fn schedule_of(self, scheduled: &DomainName, moved: Option<Unit>) -> ScheduledDomain {
         let key = CreateSchema {
             labels: Default::default(),
             name: named("tenant_key"),
@@ -286,7 +292,7 @@ impl Declaration {
         if let Some(mode) = self.payments {
             nodes.extend(payments_passed_on_in(mode));
         }
-        let schedule = ScheduledDomain::new(domain("default"), nodes, Vec::new());
+        let schedule = ScheduledDomain::new(scheduled.clone(), nodes, Vec::new());
         match self.partitions.epoch() {
             Some(epoch) => {
                 schedule.with_partition_epochs(BTreeMap::from([(named("by_tenant"), epoch)]))
@@ -386,10 +392,26 @@ impl PlannedMove {
     }
 
     async fn install(&self, schedule: ScheduledDomain) {
+        self.install_all([schedule]).await;
+    }
+
+    async fn install_all(&self, schedules: impl IntoIterator<Item = ScheduledDomain>) {
         self.runtime
-            .apply_cluster_schedule(&named("node-1"), &ClusterSchedule::from_iter([schedule]))
+            .apply_cluster_schedule(&named("node-1"), &ClusterSchedule::from_iter(schedules))
             .await
             .expect("the node installs the committed schedule");
+    }
+
+    /// Runs `another`, a domain of its own, on this node as well. Returns the committed domains.
+    async fn run_beside(&self, another: ScheduledDomain) -> BTreeMap<DomainName, DomainState> {
+        let mut domains = BTreeMap::new();
+        for running in [&domain("default"), &another.schedule.domain] {
+            domains.insert(running.clone(), unpaced_domain_state(running.as_str()));
+        }
+        self.runtime.sync_domains(&domains);
+        self.install_all([another, self.declaration.schedule(None)])
+            .await;
+        domains
     }
 
     fn entity(&self) -> NodeRef {
@@ -427,12 +449,12 @@ impl PlannedMove {
             .load_full()
     }
 
-    /// What lets batches into the relay `payments` on this node.
-    fn payments_gate(&self) -> Arc<RelayDispatchGate> {
+    /// What lets batches into the relay `payments` of `scheduled` on this node.
+    fn payments_gate(&self, scheduled: &DomainName) -> Arc<RelayDispatchGate> {
         self.runtime
             .inner
             .executions
-            .get(&domain("default"))
+            .get(scheduled)
             .expect("the node runs the domain")
             .relay_services
             .get(&named::<RelayName>("payments"))
@@ -897,6 +919,12 @@ impl WaitingUnit {
         timeout(WAIT, asking.until_waiting_for_a_release())
             .await
             .expect("the unit's node follows the releases of the node whose owner rests");
+        // The unit answers no read while it asks the owner, so its answer says that it has set the
+        // batch aside.
+        assert!(
+            unit.branches().await.is_empty(),
+            "the unit has no branch before its first batch passes"
+        );
         let behind_it = unit.hand(&acme).await;
         Self {
             planned,
@@ -1247,8 +1275,8 @@ async fn a_unit_ends_with_its_domain_though_its_node_never_learns_of_the_next_ow
     waiting.assert_both_batches_passed().await;
 }
 
-/// A node can install a move and the drop of a processor in one step. It drops the processor first
-/// if nothing else has to come first, and that waits until the unit has ended.
+/// The drop of a processor waits until the unit has ended. The drop can be on its way when a move
+/// copies the partition, and the node installs the move only after it.
 #[nervix_primitives::test]
 async fn a_dropped_unit_ends_while_its_batch_waits_for_a_moving_partition() {
     let waiting = WaitingUnit::start().await;
@@ -1284,7 +1312,7 @@ async fn a_key_asks_the_next_owner_while_the_rest_of_the_change_waits() {
     let planned = PlannedMove::of(declaration, Unit::SINGLE).await;
     let replaced = planned.partition(planned.moving);
     let copied = planned.copy().await;
-    let gate = planned.payments_gate();
+    let gate = planned.payments_gate(&domain("default"));
     let on_its_way = gate.acquire_dispatch().await;
     let acme = tenant("acme");
     let mut placing = pin!(planned.place(&acme, at(1)));
@@ -1317,6 +1345,113 @@ async fn a_key_asks_the_next_owner_while_the_rest_of_the_change_waits() {
     timeout(WAIT, installing)
         .await
         .expect("the change goes on once the batch is through");
+}
+
+/// A node changes its domains one after another, and one domain's change can wait for work of that
+/// domain. A partition that moves in another domain has nothing to do with that work, so the node
+/// learns of its next owner before it changes any domain.
+#[nervix_primitives::test]
+async fn a_key_asks_the_next_owner_while_the_change_of_another_domain_waits() {
+    let planned = PlannedMove::of(Declaration::of(Partitions::One), Unit::SINGLE).await;
+    // The node changes this domain first, because its name comes before `default`.
+    let another = domain("another");
+    let passing_on_in =
+        |mode| ScheduledDomain::new(another.clone(), payments_passed_on_in(mode), Vec::new());
+    planned.run_beside(passing_on_in(AckMode::Attached)).await;
+    let replaced = planned.partition(planned.moving);
+    let copied = planned.copy().await;
+    let gate = planned.payments_gate(&another);
+    let on_its_way = gate.acquire_dispatch().await;
+    let acme = tenant("acme");
+    let mut placing = pin!(planned.place(&acme, at(1)));
+    assert!(
+        poll!(placing.as_mut()).is_pending(),
+        "the key waits until the move ends"
+    );
+
+    let mut installing = pin!(planned.install_all([
+        passing_on_in(AckMode::Detached),
+        planned.declaration.schedule(Some(planned.moving)),
+    ]));
+    let refused = timeout(WAIT, async {
+        nervix_primitives::select! {
+            () = installing.as_mut() => panic!("the other domain waits for the batch on its way"),
+            refused = placing.as_mut() => refused,
+        }
+    })
+    .await
+    .expect("the key's node learns of the next owner before it changes the other domain")
+    .expect_err("node-2 does not run in this test");
+    assert!(
+        went_to_the_next_owner(&refused),
+        "the key asks node-2, which cannot answer: {refused:#}"
+    );
+    assert_eq!(Registry::of(&replaced).await, copied);
+
+    drop(on_its_way);
+    timeout(WAIT, installing)
+        .await
+        .expect("the change goes on once the batch is through");
+}
+
+/// A node that cannot change one of its domains leaves the ones behind it as they are and tries
+/// again. The partitions that move in those domains have their next owners all the same.
+#[nervix_primitives::test]
+async fn a_key_asks_the_next_owner_though_another_domain_cannot_be_changed() {
+    let planned = PlannedMove::of(Declaration::of(Partitions::One), Unit::SINGLE).await;
+    // The node changes this domain first, because its name comes before `default`.
+    let another = domain("another");
+    let divided = Declaration::of(Partitions::Two);
+    let domains = planned
+        .run_beside(divided.schedule_of(&another, None))
+        .await;
+    let replaced = planned.partition(planned.moving);
+    let copied = planned.copy().await;
+    let acme = tenant("acme");
+    let mut placing = pin!(planned.place(&acme, at(1)));
+    assert!(
+        poll!(placing.as_mut()).is_pending(),
+        "the key waits until the move ends"
+    );
+
+    // The other domain moves a partition as well, and no node is left for its second one.
+    let mut unowned = divided.schedule_of(&another, Some(Unit::partition(0)));
+    let second = unowned
+        .placement
+        .of_mut(&planned.entity())
+        .and_then(|parametrizer| parametrizer.units.get_mut(&Unit::partition(1)))
+        .expect("the other domain's parametrizer has two partitions");
+    second.primary_node = None;
+    second.assigned_nodes = Vec::new();
+    let committed =
+        ClusterSchedule::from_iter([unowned, planned.declaration.schedule(Some(planned.moving))]);
+    let applied = planned.runtime.inner.applied_runtime_revisions.subscribe();
+    let applications = applied.borrow().applications();
+    let failed = planned
+        .runtime
+        .apply_cluster_state(&named("node-1"), 2, &domains, &BTreeMap::new(), &committed)
+        .await
+        .expect_err("the other domain has a partition without an owner");
+    assert_eq!(
+        format!("{failed:#}"),
+        "failed to build domain execution for 'another': the scheduled parametrizer partition is \
+         not available"
+    );
+    assert_eq!(
+        applied.borrow().applications().checked_sub(applications),
+        Some(1),
+        "whoever holds what the node ran before looks again after a failed change"
+    );
+
+    let refused = timeout(WAIT, placing)
+        .await
+        .expect("the key's node learns of the next owner though its change failed")
+        .expect_err("node-2 does not run in this test");
+    assert!(
+        went_to_the_next_owner(&refused),
+        "the key asks node-2, which cannot answer: {refused:#}"
+    );
+    assert_eq!(Registry::of(&replaced).await, copied);
 }
 
 /// A partition's next owner decides as soon as its node installed it. The rest of the change can

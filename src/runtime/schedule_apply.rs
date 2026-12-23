@@ -236,6 +236,10 @@ impl Runtime {
                 .map(|entry| (entry.key().clone(), entry.value().start_version))
                 .collect::<HashMap<_, _>>()
         };
+        // Input waits for the partitions the plan moves, and whatever else the plan changes, in
+        // whichever domain, can wait for that input or fail. So their next services come first.
+        let mut partition_failures =
+            Box::pin(self.install_partitions_moved_by(revision_plan, local_node_id)).await;
         for domain in existing_domains.difference(&scheduled_domains) {
             match Box::pin(self.rebuild_domain_from_revision(
                 local_node_id,
@@ -295,13 +299,9 @@ impl Runtime {
             }
             let desired_passive_only =
                 matches!(domain_status, nervix_models::DomainStatus::Stopped);
-            let keeps_running = !desired_passive_only
-                && existing_passive_only.get(&domain.domain) == Some(&desired_passive_only)
-                && existing_start_versions.get(&domain.domain) == Some(&desired_start_version);
-            // Input waits for the partitions the change moves, and whatever else the change does can
-            // wait for that input, so their next services come first.
-            if keeps_running {
-                Box::pin(self.install_moved_partitions(domain, local_node_id)).await?;
+            // A domain takes nothing of its change while it lacks a service the change moves.
+            if let Some(failure) = partition_failures.remove(domain_id) {
+                return Err(failure);
             }
             // The entities the change drops are destroyed before the rest of it runs on this node,
             // whatever that does, and nothing waits for what they hold.
@@ -314,7 +314,11 @@ impl Runtime {
                 || existing_passive_only.get(&domain.domain) != Some(&desired_passive_only)
                 || existing_start_versions.get(&domain.domain) != Some(&desired_start_version)
             {
-                let delta_application = if keeps_running && predecessor_matches {
+                let delta_application = if !desired_passive_only
+                    && predecessor_matches
+                    && existing_passive_only.get(&domain.domain) == Some(&desired_passive_only)
+                    && existing_start_versions.get(&domain.domain) == Some(&desired_start_version)
+                {
                     Box::pin(self.apply_schedule_delta(domain, delta)).await?
                 } else {
                     ScheduleDeltaApplication::RebuildRequired

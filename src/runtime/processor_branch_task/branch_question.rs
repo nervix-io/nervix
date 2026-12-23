@@ -172,17 +172,14 @@ impl ProcessorNodeDispatchContext<'_> {
                 error = %format_args!("{error:#}"),
                 "processor branch activity will retry after owner handoff"
             );
-            nervix_primitives::select! {
-                biased;
-                () = self.told_to_end.cancelled(), if !ends => {}
-                () = nervix_primitives::declare_timer!(
-                    retry,
-                    "Retry reporting processor branch activity after an owner or transport failure",
-                    setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(
-                        self.runtime_handle.branch_follow_retry_interval(),
-                    )
-                ) => {}
-            }
+            nervix_primitives::declare_timer!(
+                retry,
+                "Retry reporting processor branch activity after an owner or transport failure",
+                setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(
+                    self.runtime_handle.branch_follow_retry_interval(),
+                )
+            )
+            .await;
         }
     }
 

@@ -11,7 +11,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use error_stack::ResultExt as _;
 
@@ -19,7 +19,7 @@ use super::{
     super::{ExecutionBuildError, RuntimeError},
     *,
 };
-use crate::registry::ExecutionNode;
+use crate::registry::{ExecutionNode, PlannedClusterRevision};
 
 /// One partition of a parametrizer as a revision schedules it.
 struct ScheduledPartition<'revision> {
@@ -533,13 +533,68 @@ impl Runtime {
         partitions
     }
 
-    /// Installs the next service of every partition that `revision` moves, before this node
-    /// changes anything else for the revision.
+    /// Installs the next service of every partition that `plan` moves, before this node changes
+    /// anything else for the plan. Returns why that failed, for each domain where it did.
     ///
     /// The owner of such a partition has decided nothing since the move copied it, so input that
-    /// asks for the partition waits for this installation. The rest of the revision can wait for
-    /// that very input: to end an ingestor or a processor, to fence a relay, or to stop a domain it
-    /// rebuilds.
+    /// asks for the partition waits for this installation. The rest of the plan can wait for that
+    /// very input: to end an ingestor or a processor, to fence a relay, or to stop a domain it
+    /// rebuilds. A node also changes its domains one after another, and none after one that cannot
+    /// take its change. The partitions of the others don't wait for that either.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "each application of a committed schedule installs the partitions it moves \
+                      once"
+        )
+    )]
+    pub(in crate::runtime) async fn install_partitions_moved_by(
+        &self,
+        plan: &PlannedClusterRevision,
+        local_node_id: &ClusterNodeName,
+    ) -> BTreeMap<DomainName, Report<RuntimeError>> {
+        let mut failures = BTreeMap::new();
+        for (domain, change) in &plan.domains {
+            nervix_primitives::task::consume_budget().await;
+            let installed = self
+                .install_moved_partitions(&change.revision, local_node_id)
+                .await;
+            if let Err(failure) = installed {
+                failures.insert(domain.clone(), failure);
+            }
+        }
+        failures
+    }
+
+    /// The revision that this node's execution of `domain` runs, if the domain's committed
+    /// lifecycle lets that execution go on: the domain is not stopped, and did not start again
+    /// since the execution was installed.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "each application of a committed schedule installs the partitions it moves \
+                      once"
+        )
+    )]
+    fn revision_that_goes_on(&self, domain: &DomainName) -> Option<Arc<ExecutionRevision>> {
+        let state = self.inner.domains.get(domain)?;
+        if let nervix_models::DomainStatus::Stopped = state.status {
+            return None;
+        }
+        let start_version = state.start_version;
+        drop(state);
+        let execution = self.inner.executions.get(domain)?;
+        if execution.passive_only || execution.start_version != start_version {
+            return None;
+        }
+        Some(execution.revision.clone())
+    }
+
+    /// Installs the next service of every partition that `revision` moves in a domain whose
+    /// execution goes on. A domain that stops or starts again gets its services with its next
+    /// execution.
     ///
     /// A partition whose keys the revision declares anew stays with the rest of it, because the
     /// running execution still asks for keys of the previous declaration. Such a change drains the
@@ -561,9 +616,8 @@ impl Runtime {
         if moved.is_empty() {
             return Ok(());
         }
-        let running = match self.inner.executions.get(&revision.domain) {
-            Some(execution) => execution.revision.clone(),
-            None => return Ok(()),
+        let Some(running) = self.revision_that_goes_on(&revision.domain) else {
+            return Ok(());
         };
         let partitions = ScheduledPartition::all_of(revision)
             .change_context_lazy(|| RuntimeError::build_domain_execution(&revision.domain))?;

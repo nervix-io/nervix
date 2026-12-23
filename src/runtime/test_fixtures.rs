@@ -681,11 +681,19 @@ impl RestingOwner {
         }
     }
 
+    /// Whether a question on this node watches for the end of the move.
+    pub(super) fn is_waited_for(&self) -> bool {
+        self.runtime
+            .inner
+            .parametrizer_partition_installs
+            .receiver_count()
+            > 0
+    }
+
     /// Waits until a question on this node watches for the end of the move.
     pub(super) async fn until_waited_for(&self) {
-        let watching = &self.runtime.inner.parametrizer_partition_installs;
         timeout(Duration::from_secs(30), async {
-            while watching.receiver_count() == 0 {
+            while !self.is_waited_for() {
                 nervix_primitives::task::yield_now().await;
             }
         })

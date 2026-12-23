@@ -106,9 +106,9 @@ pub(in crate::runtime) enum PartitionMove {
 pub(in crate::runtime) struct PartitionMoveWait {
     /// The node whose owner rests.
     node: ClusterNodeName,
-    /// Every change of the partition services on this node. A committed move changes the service of
-    /// the partition here before anything else of its revision, whatever keeps the rest of that
-    /// revision waiting on this node or on the one the partition leaves.
+    /// Every change of the partition services on this node. This node changes the service of the
+    /// partition before it changes anything else for a committed move, whatever then keeps the
+    /// rest waiting, here or on the node the partition leaves.
     installs: watch::Receiver<u64>,
     /// Every hold of a planned move that `node` releases, and every new run of it. A move that is
     /// given up changes nothing else.

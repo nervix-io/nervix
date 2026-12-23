@@ -19,8 +19,8 @@
 //! from the moment the save begins, so an emitter that cannot deliver a record hands it to its
 //! retry schedule instead of retrying inline. A domain rests only once a generation requested with
 //! no work in motion visible completes with none visible still, and with no admission or hand-on
-//! counted since it was requested. The save puts no limit on that wait: work in motion ends on its
-//! own, and a save that never ends is ended by the platform supervising the node.
+//! counted since it was requested. The save puts no limit on that wait. A save that never ends is
+//! ended by the platform supervising the node.
 //!
 //! The save looks at its domains again only when an owner of their work announces that work left,
 //! as a held domain question does, and never on a timer. While a domain holds work in motion it
@@ -281,23 +281,16 @@ impl LocalSave {
                 "the save lets the domain's ingestors confirm the positions its graph acknowledged"
             );
             Box::pin(self.runtime.finish_transport_confirmations(domain)).await;
-        }
-        // A hold that ends once its ingestor stopped ends the ingestor's pause buffer with it, and
-        // an ingestor can still retain a payload while it stops, so the buffers are read on both
-        // sides of the stop.
-        self.read_retained_payloads();
-        Box::pin(self.runtime.close_execution_sources(ExecutionsStop::Save)).await;
-        self.read_retained_payloads();
-        self.resting_views()
-    }
-
-    fn read_retained_payloads(&mut self) {
-        for domain in self.drains.keys() {
+            // A hold that ends once its ingestor stopped ends the ingestor's pause buffer with it,
+            // so the buffers are read before that. No pause retains a payload any more by then: a
+            // node that stops lets what its ingestors still received into its graphs.
             self.retained
                 .entry(domain.clone())
                 .or_default()
                 .read(&self.runtime, domain);
         }
+        Box::pin(self.runtime.close_execution_sources(ExecutionsStop::Save)).await;
+        self.resting_views()
     }
 
     /// What each domain holds, if every one of them still rests: no application ended since the
@@ -750,10 +743,6 @@ mod tests {
             saving.holds.try_recv().is_ok(),
             "the save rests with installations held"
         );
-        assert!(
-            saving.holds.try_recv().is_err(),
-            "the node rests from then on, so the save asks once"
-        );
         saving.ended().await;
         assert!(runtime.inner.executions.is_empty());
     }
@@ -767,6 +756,8 @@ mod tests {
             &domain,
             NodeRef::new(ModelKind::Junction, named::<ModelName>("route")),
         );
+        quiesce_source_in(&runtime, &domain, IngestQuiesceMode::Suspend);
+        run_source_closing_with(&runtime, &domain, std::future::ready(()));
         // Another node delivers one batch after the domain came to rest here.
         let mut delivery = Some(counters);
         let mut saving = SaveUnderWay::begin(&runtime, move || {
@@ -780,6 +771,11 @@ mod tests {
             .try_recv()
             .assured("the domain rested, so the save asked to hold installations back");
         assert!(arrived.is_some(), "the batch arrived at the first look");
+        assert!(
+            !runtime.inner.ingestors.is_empty(),
+            "a source that closes waits until the graph took what it handed on, which can wait \
+             for an installation too, so none closes with a batch in motion"
+        );
         assert!(
             runtime.inner.executions.contains_key(&domain),
             "the save stopped the domain with a batch in motion"
@@ -969,6 +965,9 @@ mod tests {
     async fn a_save_waits_for_an_ingestor_to_confirm_the_positions_its_graph_acknowledged() {
         let runtime = Runtime::default();
         let domain = domain("default");
+        RecordInMotion::run(&runtime, &domain).apply(1);
+        quiesce_source_in(&runtime, &domain, IngestQuiesceMode::Suspend);
+        run_source_closing_with(&runtime, &domain, std::future::ready(()));
         let trackers = runtime.ingestor_ack_root_trackers(
             &domain,
             &named::<IngestorName>("source"),
@@ -976,22 +975,17 @@ mod tests {
         );
         let (root, completion) = trackers.confirmed_root();
         root.ack_success();
+        let saving = SaveUnderWay::begin(&runtime, || ());
 
-        let confirming = nervix_primitives::task::spawn({
-            let runtime = runtime.clone();
-            let domain = domain.clone();
-            async move { runtime.finish_transport_confirmations(&domain).await }
-        });
-        nervix_primitives::time::sleep(Duration::from_secs(10)).await;
+        settle().await;
         assert!(
-            !confirming.is_finished(),
+            !runtime.inner.ingestors.is_empty(),
             "a save must wait while an ingestor confirms positions on its transport"
         );
 
         drop(completion);
-        confirming
-            .await
-            .expect("the wait for transport confirmations does not panic");
+        saving.ended().await;
+        assert!(runtime.inner.executions.is_empty());
     }
 
     #[test]

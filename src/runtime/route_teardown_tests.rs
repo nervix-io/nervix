@@ -458,8 +458,8 @@ impl RouteBesideAMove {
 }
 
 /// A planned move of the partition can hold back its owner while a change of the running domain
-/// ends the route. The move ends without that change, and the change refuses nothing it accepted,
-/// so the route waits the move out and then delivers both records.
+/// ends the route. The change refuses nothing it accepted while the cluster is healthy, so the
+/// route waits the move out and then delivers both records.
 #[nervix_primitives::test]
 async fn a_planned_stop_waits_for_a_move_of_the_routes_partition() {
     let RouteBesideAMove {
@@ -481,12 +481,23 @@ async fn a_planned_stop_waits_for_a_move_of_the_routes_partition() {
         poll!(stop.as_mut()).is_pending(),
         "the route waits for as long as its partition moves"
     );
+    assert!(
+        moving.is_waited_for(),
+        "the route goes on watching for the end of the move"
+    );
     moving.give_up();
     timeout(WAIT, stop)
         .await
         .expect("the end of the move lets the route end");
 
-    assert_eq!(tenants.receive(2).await, [1, 2].map(RuntimeValue::U32));
+    // Each branch delivers on its own, so either record can arrive first.
+    let delivered = tenants.receive(2).await;
+    for value in [1, 2] {
+        assert!(
+            delivered.contains(&RuntimeValue::U32(value)),
+            "the route delivers record {value}: {delivered:?}"
+        );
+    }
     for delivered in [known, new] {
         assert_eq!(outcome(delivered).await, AckOutcome::Ack);
     }

@@ -25,6 +25,7 @@ use nervix_models::{
 use nonzero_ext::nonzero;
 
 use super::*;
+use crate::runtime::runtime_lifecycle::ExecutionsStop;
 
 #[nervix_primitives::test]
 async fn scheduled_relay_placement_does_not_create_metric_replication_state() {
@@ -686,20 +687,19 @@ async fn scheduled_processor_entity_swap_is_not_junction_specific() {
 }
 
 /// The save of a stopping node closes the node's ingestors before its last look, and lets the node
-/// go on installing when that look finds work in motion.
+/// go on installing when that look finds work in motion. What the node installs then can move an
+/// ingestor that has closed already.
 #[nervix_primitives::test]
-async fn an_ingestor_that_closed_here_moves_to_another_node() {
+async fn an_ingestor_the_nodes_save_closed_moves_to_another_node() {
     let runtime = Runtime::default();
     let node = named::<ClusterNodeName>("node-1");
+    attach_loopback_cluster(&runtime, &node).await;
     let domain = domain("default");
     runtime.sync_domains(&BTreeMap::from([(
         domain.clone(),
         unpaced_domain_state(domain.as_str()),
     )]));
-    let source = NodeRef::new(ModelKind::Ingestor, named::<IngestorName>("source"));
-
-    for owner in ["node-1", "node-2"] {
-        let owner = named::<ClusterNodeName>(owner);
+    let read_by = |owner: &ClusterNodeName| {
         let mut nodes = Vec::new();
         for statement in [
             "CREATE SCHEMA event (value I64)",
@@ -717,23 +717,41 @@ async fn an_ingestor_that_closed_here_moves_to_another_node() {
              ALL UNPARAMETRIZED FLUSH IMMEDIATE",
         );
         nodes.push(reader.placed_on(Some(owner.clone()), vec![owner.clone()]));
-        let schedule = ScheduledDomain::new(domain.clone(), nodes, Vec::new());
+        let mut schedule = ScheduledDomain::new(domain.clone(), nodes, Vec::new());
+        // A suspended reader opens no consumer, so the test needs no broker.
+        schedule
+            .schedule
+            .partition_topology
+            .suspended
+            .insert(named("source"));
+        ClusterSchedule::from_iter([schedule])
+    };
+    runtime
+        .apply_cluster_schedule(&node, &read_by(&node))
+        .await
+        .assured("the node installs a revision that runs the ingestor here");
+    assert_eq!(runtime.inner.ingestors.len(), 1, "the ingestor runs here");
 
-        runtime
-            .apply_cluster_schedule(&node, &ClusterSchedule::from_iter([schedule]))
-            .await
-            .assured("the node installs a revision whose ingestor doesn't run here");
+    runtime.close_execution_sources(ExecutionsStop::Save).await;
+    assert!(
+        runtime.inner.ingestors.is_empty(),
+        "the save closed the ingestor"
+    );
 
-        assert!(runtime.inner.ingestors.is_empty(), "nothing started it");
-        let execution = runtime
-            .inner
-            .executions
-            .get(&domain)
-            .assured("the domain runs on this node");
-        let installed = Runtime::scheduled_node(&execution.revision, &source)
-            .assured("the revision schedules the ingestor");
-        assert!(installed.unit_executes_on(Unit::SINGLE, &owner));
-    }
+    let next_owner = named::<ClusterNodeName>("node-2");
+    runtime
+        .apply_cluster_schedule(&node, &read_by(&next_owner))
+        .await
+        .assured("the node installs the move of an ingestor that has closed already");
+    let execution = runtime
+        .inner
+        .executions
+        .get(&domain)
+        .assured("the domain runs on this node");
+    let source = NodeRef::new(ModelKind::Ingestor, named::<IngestorName>("source"));
+    let installed = Runtime::scheduled_node(&execution.revision, &source)
+        .assured("the revision schedules the ingestor");
+    assert!(installed.unit_executes_on(Unit::SINGLE, &next_owner));
 }
 
 #[nervix_primitives::test]
