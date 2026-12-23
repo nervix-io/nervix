@@ -77,13 +77,18 @@ impl Definition {
         let branch = match path {
             "nervix_server::runtime::branch_key::BranchKey"
             | "nervix_server::runtime::branch_key::BranchScope"
+            | "nervix_server::runtime::branch_key_order::BranchSortKey"
+            | "nervix_server::runtime::branch_key_order::OrderedBranchKey"
+            | "nervix_server::runtime::parametrizer_partition::walk::WalkedBranch"
             | "nervix_server::metrics::LiveBranchMetricKey"
             | "nervix_server::runtime::backup_state::BranchStateIdentity"
             | "nervix_server::runtime::state_store::RuntimeStatePlacement"
             | "nervix_models::quiesce::impact::BranchKeyFingerprint"
             | "nervix_models::remote_branch_key::BranchKeyFields"
             | "nervix_models::remote_branch_key::InheritedBranchKeyFields"
+            | "nervix_models::state_table_position::BranchKeyPosition"
             | "nervix_lint_fixtures::BranchKey"
+            | "nervix_lint_fixtures::BranchSortKey"
             | "nervix_lint_fixtures::BranchIncarnation" => Some(BranchRole::Key),
             "nervix_server::runtime::branch_runtime::BranchRuntime"
             | "nervix_server::runtime::generator::GeneratorBranchTaskState"

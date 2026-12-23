@@ -2,9 +2,12 @@
 
 use std::collections::BTreeMap as Lookup;
 
-use nervix_lint_fixtures::{BranchKey as ActualBranchKey, PayloadRow, StoredPayload};
+use nervix_lint_fixtures::{
+    BranchKey as ActualBranchKey, BranchSortKey as ActualBranchSortKey, PayloadRow, StoredPayload,
+};
 
 pub struct BranchKey(pub u32);
+pub struct BranchSortKey(pub Vec<u8>);
 pub struct BranchTask(pub u32);
 
 pub struct OtherSnapshot {
@@ -21,10 +24,18 @@ pub struct ReceivedRow {
     pub payload: Vec<u8>,
 }
 
+/// Where a read goes on, which names one branch.
+pub struct Position {
+    pub branch: Option<ActualBranchSortKey>,
+    pub row: u64,
+}
+
 pub struct Processor {
     pub timers: Lookup<Option<BranchKey>, u32>,
     pub tasks: Vec<BranchTask>,
     pub deadlines: Lookup<u64, u32>,
+    pub sorted: Lookup<BranchSortKey, u32>,
+    pub reached: Position,
     pub key: ActualBranchKey,
     pub received: Vec<ReceivedRow>,
     pub payload: Vec<(ActualBranchKey, PayloadRow)>,

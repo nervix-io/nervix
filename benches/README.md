@@ -351,6 +351,28 @@ revisions, build both before timing and alternate their executables on one host,
 as a Criterion baseline and comparing the second against it. `bench-smoke` runs each body once and
 checks that the processor passed rows on.
 
+### Branch table of a partition
+
+`just bench-branch-table` measures what the branch table of one parametrizer partition costs,
+through its production owner and through the view of a node that follows it. It covers
+
+- finding the branch of a record, which includes making the record's key, when 99 of 100 records
+  name a branch that is there and when 9 of 10 name a new key;
+- placing a new key, and applying that decision on the following node;
+- expiring an idle branch, and applying that decision on the following node;
+- placing a new key at the partition's limit, which retires the least recently active branch; and
+- the bytes one branch takes on the owner's node and on a following one.
+
+It repeats all of that for five kinds of keys (a short text, two texts, texts that share their
+beginning, random ids and numbers) with 100, 10,000 and 100,000 branches, prints the fastest and the
+middle of nine rounds, and writes every round to `target/branch-table.json`. Pass another path as
+the first argument.
+
+To compare two revisions, build both before timing, alternate their executables on one host with
+`just bench-branch-table-executable <executable> <output>`, and pin every run to the same core: a
+processor with fast and slow cores otherwise measures the scheduler. Compare the fastest rounds,
+which other work on the host disturbs least. `bench-smoke` runs every operation once.
+
 ### Binding a branch to its model's session
 
 `just bench-inferencer inferencer_session_load` measures what a branch's first batch waits for

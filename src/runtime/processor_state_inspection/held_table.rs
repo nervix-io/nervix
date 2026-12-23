@@ -121,7 +121,8 @@ impl SelectedStateBranch {
     }
 
     /// The branch that runs for `key`. One that a step of the unit is changing holds nothing a
-    /// table lists: these processors change a branch only to end it.
+    /// table lists: these processors change a branch only to end it, and its rows end with it, also
+    /// when its key goes on in another unit.
     fn running(instances: &ProcessorBranches, key: Option<BranchKey>) -> Option<Self> {
         let slot = instances.get(&key)?;
         slot.live()?;

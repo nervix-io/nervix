@@ -25,7 +25,7 @@ use super::{
 
 /// The tenants whose branches these tests place. The partition keeps two branches, so there is
 /// always a tenant without one.
-const TENANTS: [&str; 4] = ["acme", "beta", "delta", "gamma"];
+pub(super) const TENANTS: [&str; 4] = ["acme", "beta", "delta", "gamma"];
 
 /// The nodes that follow the partition. The first two are in its schedule. The last one runs an
 /// entry point, and follows once it asked the owner for a branch.
@@ -61,7 +61,11 @@ impl Table {
 
     /// The owner's table `service` holds, if it holds one.
     pub(super) fn held_by(service: &ParametrizerPartitionService) -> Option<Self> {
-        let view = service.view.load_full();
+        Self::shown_by(&service.view.load_full())
+    }
+
+    /// The owner's table `view` shows, if one has reached its node.
+    pub(super) fn shown_by(view: &BranchTableView) -> Option<Self> {
         view.owner.as_ref()?;
         Some(Self::of(view.version, &view.branches))
     }

@@ -160,8 +160,9 @@ impl WindowPublishedSnapshot {
     }
 }
 
-/// The checkpoint stays sealed for readers until the branch publishes its next live copy.
-/// Opening it for a branch adds the branch's own copy of its rows without replacing the checkpoint.
+/// A checkpoint a branch continues from. Its bytes stay as they are until the branch publishes its
+/// next live copy. Opening them for the branch adds the branch's own copy of its rows, which readers
+/// use from then on.
 #[derive(Debug)]
 pub(super) struct SealedWindowSnapshot {
     payload: StdArc<SealedWindowBytes>,

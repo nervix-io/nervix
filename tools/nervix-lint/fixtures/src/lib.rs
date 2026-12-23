@@ -60,6 +60,9 @@ pub struct FixtureFailure;
 pub struct BranchKey(pub u32);
 pub struct BranchTask(pub u32);
 pub struct BranchIncarnation(pub u64);
+/// A branch key as the bytes a partition's table sorts it by.
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+pub struct BranchSortKey(pub Vec<u8>);
 pub struct BranchSnapshot {
     pub incarnation: u64,
 }

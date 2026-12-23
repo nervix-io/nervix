@@ -222,3 +222,7 @@ mod tests;
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "follower_round_shuttle_tests.rs"]
 mod shuttle_tests;
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "published_table_shuttle_tests.rs"]
+mod read_shuttle_tests;
