@@ -30,12 +30,13 @@ use nervix_consensus::ConsensusRuntimeState;
 use nervix_interconnect::{DuplexResponses, ReadWasmStatePage, WasmStatePageFrame};
 use nervix_models::{
     ClusterNodeIdentity, CreateWasmProcessor, DomainName, DomainNodeRef, InspectionFormat,
-    ModelKind, ModelName, NodeSchedule, ResolvedParametrization, ResolvedStateBranchSelection,
-    ShowWasmProcessorState, StateInspectionBranchSelection, StateInspectionCounts,
-    StateInspectionOrigin, StateInspectionRejection, StateInspectionStage, Unit,
-    WasmBranchStateInspection, WasmCheckpointInspection, WasmProcessorName, WasmStateBinding,
-    WasmStateEntryKey, WasmStateInspectionError, WasmStateInspectionFormat,
-    WasmUnitStateInspection, WasmUnitStateSelection,
+    ModelKind, ModelName, NodeSchedule, PartitionEpochNumber, ResolvedParametrization,
+    ResolvedStateBranchSelection, SchemaFingerprint, ShowWasmProcessorState,
+    StateInspectionBranchSelection, StateInspectionCounts, StateInspectionOrigin,
+    StateInspectionRejection, StateInspectionStage, Unit, WasmBranchStateInspection,
+    WasmCheckpointInspection, WasmProcessorName, WasmStateBinding, WasmStateEntryKey,
+    WasmStateInspectionError, WasmStateInspectionFormat, WasmUnitStateInspection,
+    WasmUnitStateSelection,
 };
 use nervix_primitives::time::{Instant, timeout_at};
 
@@ -58,7 +59,10 @@ struct WasmInspectionPlan {
     domain: DomainName,
     processor: WasmProcessorName,
     scheduled: NodeSchedule,
+    /// The state identity a continuation of this plan is a position in, with `binding`.
+    schema: SchemaFingerprint,
     binding: WasmStateBinding,
+    epoch: PartitionEpochNumber,
     parametrized: bool,
     control_revision: u64,
     selection: StateInspectionBranchSelection,
@@ -428,14 +432,17 @@ impl SessionServiceImpl {
         let processor = domain_schedule
             .scheduled::<CreateWasmProcessor>(&show.processor)
             .ok_or(StateInspectionRejection::UnknownEntity)?;
-        let binding = WasmStateBinding::of_scheduled(processor.placed.node)
-            .ok_or(StateInspectionRejection::NotReady)?;
-        let parametrization = processor
-            .placed
-            .node
+        let node = processor.placed.node;
+        let binding =
+            WasmStateBinding::of_scheduled(node).ok_or(StateInspectionRejection::NotReady)?;
+        let parametrization = node
             .resolved_parametrization
             .as_ref()
             .ok_or(StateInspectionRejection::NotReady)?;
+        let epoch = match parametrization.parametrizer() {
+            Some(parametrizer) => domain_schedule.schedule.partition_epoch_of(parametrizer),
+            None => PartitionEpochNumber::FIRST,
+        };
         let selection = match &show.selection {
             None => StateInspectionBranchSelection::All,
             Some(selection) => match selection.resolve(parametrization).map_err(|error| {
@@ -472,7 +479,7 @@ impl SessionServiceImpl {
         }
         let token = show.page.as_ref().and_then(|page| page.after.as_deref());
         let secret = self.inner.consensus.continuation_secret();
-        let scope = ContinuationScope::new(
+        let scope = ContinuationScope::for_branches(
             InspectedState::WasmProcessor,
             domain.clone(),
             nervix_models::NodeRef::new(ModelKind::WasmProcessor, show.processor.clone()),
@@ -489,8 +496,9 @@ impl SessionServiceImpl {
         };
         // The seal bound the continuation to this domain, processor and selector.
         if let Some(cursor) = &cursor
-            && (cursor.control_revision != state.revision
-                || processor.placed.placement.unit(cursor.unit).is_none())
+            && (cursor.schema != node.schema_fingerprint
+                || cursor.binding != binding
+                || cursor.epoch != epoch)
         {
             return Err(StateInspectionRejection::StaleContinuation);
         }
@@ -503,7 +511,9 @@ impl SessionServiceImpl {
             domain: domain.clone(),
             processor: show.processor.clone(),
             scheduled: processor.placed.cloned(),
+            schema: node.schema_fingerprint,
             binding,
+            epoch,
             parametrized: matches!(
                 parametrization,
                 ResolvedParametrization::Parametrized { .. }
@@ -689,7 +699,7 @@ impl SessionServiceImpl {
             let state = self.inner.consensus.current_runtime_state().await;
             match state.revision.cmp(&revision) {
                 Ordering::Equal => return Ok(state),
-                Ordering::Greater => return Err(StateInspectionRejection::StaleContinuation),
+                Ordering::Greater => return Err(StateInspectionRejection::NotReady),
                 Ordering::Less => {
                     if self
                         .inner
@@ -734,7 +744,7 @@ impl SessionServiceImpl {
         let scheduled = placed
             .placement
             .unit(request.unit)
-            .ok_or(StateInspectionRejection::StaleContinuation)?;
+            .ok_or(StateInspectionRejection::NotReady)?;
         let epoch = placed
             .node
             .partition_parametrizer()
@@ -917,7 +927,9 @@ impl SessionServiceImpl {
         after: WasmStateEntryKey,
     ) -> Result<String, StateInspectionRejection> {
         let cursor = WasmStateInspectionCursor {
-            control_revision: plan.control_revision,
+            schema: plan.schema,
+            binding: plan.binding.clone(),
+            epoch: plan.epoch,
             unit,
             after,
         };

@@ -22,7 +22,7 @@ use nervix_models::{
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
-use crate::{InterconnectStreamRequest, PoolClass, RequestSubquota, StatePageBody};
+use crate::{InterconnectStreamRequest, PoolClass, RequestSubquota};
 
 /// Which of the branches its unit holds a page reads.
 ///
@@ -125,6 +125,14 @@ pub struct StateTableRunTransfer {
     pub branch: RemoteBranchKey,
     /// How many rows of the page are the branch's.
     pub rows: u64,
+}
+
+/// The identity of one native Arrow body a page stream carries after its descriptor: its exact
+/// length and SHA-256 digest, verified before the body is decoded.
+#[derive(Debug, Clone, PartialEq, Eq, Archive, Serialize, Deserialize)]
+pub struct StatePageBody {
+    pub bytes: u64,
+    pub digest: [u8; 32],
 }
 
 pub type StateTablePageReply = Result<StateTablePageDescriptor, StateInspectionRejection>;

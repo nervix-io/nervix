@@ -3,8 +3,8 @@
 //! Layer: control plane.
 //! - **Owns.** Carrying a page as one descriptor and its Arrow bodies within the memory the page
 //!   set aside, and checking a received page against its request before any of its rows is used.
-//! - **Depends on.** The page stream framing, body codec and admission every state page exchange
-//!   shares, and the remote form of branch keys.
+//! - **Depends on.** The page stream framing, the body codec and its admission, and the remote form
+//!   of branch keys.
 //! - **Must not know.** How a unit finds its rows, which units a read asks and in which order, or
 //!   Row cells.
 
@@ -22,7 +22,9 @@ use nervix_models::{StateTableReach, StateTableRowPositions};
 use super::*;
 use crate::runtime::{
     BranchKey,
-    state_table_read::{StateTablePage, StateTableRun},
+    state_table_read::{
+        RemoteStateTableReply, ReplyMemory, StateTablePage, StateTablePageMemory, StateTableRun,
+    },
 };
 
 /// A page as its stream carries it.
@@ -65,7 +67,7 @@ pub(crate) async fn stream_state_table_page(
         return stream_without_bodies(executor, reply).await;
     };
     let (prefix, charge) = share
-        .split(PageReply::DESCRIPTOR_LENGTH_BYTES)
+        .split(RemoteStateTableReply::DESCRIPTOR_LENGTH_BYTES)
         .map_err(StreamHandlerError::with_cause)?;
     // The reply is the owner's answer to a read it already served, so a busy semaphore holds its
     // encoding back. The caller's reset of the page stream ends the wait.
@@ -126,7 +128,7 @@ async fn encoded_page(
         }));
     };
     let (mut job, share) = share
-        .split(PageReply::DIGEST_JOB_BYTES)
+        .split(RemoteStateTableReply::DIGEST_JOB_BYTES)
         .map_err(StreamHandlerError::with_cause)?;
     let mut charges = BodyCharges {
         remaining: Some(remaining),
@@ -182,7 +184,7 @@ pub(crate) async fn receive_state_table_page(
         executor,
         &mut stream,
         u64::from(request.max_bytes),
-        Some(deadline),
+        deadline,
     )
     .await?;
     let PageDescriptor {
@@ -229,7 +231,7 @@ pub(crate) async fn receive_state_table_page(
             memory: None,
         }));
     }
-    let charge = match admit_read(executor, need.total, Some(deadline)).await? {
+    let charge = match admit_read(executor, need.total, deadline).await? {
         ReadAdmission::Admitted(charge) => charge,
         ReadAdmission::Refused(reason) => return Ok(Err(reason)),
     };
@@ -244,7 +246,7 @@ pub(crate) async fn receive_state_table_page(
         decoding: Some(decoding),
         held: None,
     };
-    let batches = bodies.section(executor, schema, &identities, rows).await?;
+    let batches = bodies.decoded(executor, schema, &identities, rows).await?;
     let held = bodies.held.take();
     drop(bodies);
     // Every body is decoded, so the received bytes go back to the pool. The decoded rows keep the
@@ -255,11 +257,7 @@ pub(crate) async fn receive_state_table_page(
         positions,
         reached,
         batches,
-        memory: held.map(|held| ProcessorStatePageMemory {
-            _reservation: held,
-            _windows: Vec::new(),
-            reply: None,
-        }),
+        memory: held.map(StateTablePageMemory::received),
     }))
 }
 

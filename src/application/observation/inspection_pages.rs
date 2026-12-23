@@ -4,9 +4,9 @@
 //! - **Owns.** Projecting an observed failure to its fixed refusal, growing an inspection's charge
 //!   without waiting while it holds part of its class, the memory an owner page and a whole read
 //!   hold and the order they take it in, the node runs a read is bound to, the unit owner an
-//!   inspection asks, the resume position of a continuation within one unit, complete count
-//!   accumulation, the distinct names of the columns a section appends to its payload, and the
-//!   command result that carries a read's envelope beside its requested projection.
+//!   inspection asks, complete count accumulation, the distinct names of the columns a section
+//!   appends to its payload, and the command result that carries a read's envelope beside its
+//!   requested projection.
 //! - **Depends on.** Committed schedules, gossip's live runs, typed inspection identities and
 //!   bounded execution.
 //! - **Must not know.** How any kind of state is held, captured, carried or encoded.
@@ -25,9 +25,9 @@ use nervix_client_wire::{
 };
 use nervix_execution::{AdmissionError, Executor, MemoryClass, Reservation};
 use nervix_models::{
-    BranchKeyFingerprint, ClusterNodeIncarnation, ClusterNodeName, DomainSchedule, Expression,
-    FieldName, InspectionFormat, NodeSchedule, ParseAsType, SchemaField, StateInspectionCounts,
-    StateInspectionPosition, StateInspectionRejection, Unit,
+    ClusterNodeIncarnation, ClusterNodeName, DomainSchedule, Expression, FieldName,
+    InspectionFormat, NodeSchedule, ParseAsType, SchemaField, StateInspectionCounts,
+    StateInspectionRejection, Unit,
 };
 
 use super::state_table_plan::{state_table_columns, unknown_column_detail};
@@ -40,7 +40,6 @@ use crate::{
     runtime::state_table_filter::{
         CompiledStateTableFilter, StateTableScopes, StateTableWhereError,
     },
-    state_inspection_cursor::StateInspectionCursor,
 };
 
 impl SessionServiceImpl {
@@ -202,9 +201,8 @@ pub(super) fn owner_page_refusal(refusal: Report<AdmissionError>) -> StateInspec
 
 /// The memory one attempt at a whole read runs within.
 pub(super) struct ReadMemory {
-    /// What the read takes the charges it keeps from one unit's page to the next through, and the
-    /// pages this node serves itself take theirs. Of a read that keeps a census, their state-read
-    /// charges are drawn from the read's share of that class.
+    /// What the pages this node serves itself take their charges through. Of a read that keeps a
+    /// census, their state-read charges are drawn from the read's share of that class.
     pub(super) pages: Executor,
     /// What the census grows from, once the read was admitted one.
     pub(super) census: Option<Reservation>,
@@ -232,15 +230,14 @@ pub(super) enum ReadAttempt<T> {
 /// next.
 ///
 /// An operation that holds several classes takes state-read first, then restore metadata, then
-/// bulk. What a read keeps while its pages wait for memory is charged to the state-read class: an
-/// inferencer's layout, and the census of an entity whose partitions move. So it may keep them while
-/// its pages wait for the other two classes, and it keeps nothing of those.
+/// bulk. What a read keeps while its pages wait for memory, the census of an entity whose
+/// partitions move, is charged to the state-read class. So it may keep the census while its pages
+/// wait for the other two classes, and it keeps nothing of those.
 ///
 /// A page this node serves may need state-read memory of its own, which it must not wait for while
 /// the read holds part of that class. So a read that keeps a census admits it together with one
-/// share of the class, which its layout and those pages draw from, while it holds nothing. The share
-/// starts empty and grows into the room the class has beside the census, which grows without
-/// waiting. A charge that outgrows the share, or a census the class has no room for now, ends the
+/// share of the class, which those pages draw from, while it holds nothing. The share starts empty
+/// and grows into the room the class has beside the census, which grows without waiting. A charge that outgrows the share, or a census the class has no room for now, ends the
 /// attempt: the read gives everything back, and runs again once it was granted what the attempt
 /// needed. Any other read keeps nothing its pages could wait behind, and runs once, each page within
 /// shares of its own.
@@ -292,7 +289,7 @@ where
 struct ReadShares {
     /// What the census grows from.
     census: u64,
-    /// The share the read's layout and the pages this node serves draw from.
+    /// The share the pages this node serves draw from.
     pages: u64,
 }
 
@@ -374,25 +371,6 @@ pub(super) fn inspection_owner(
     Err(StateInspectionRejection::OwnerUnavailable)
 }
 
-/// Whether a continuation already read all of `unit`, and the position it resumes inside it.
-pub(super) fn resume_position(
-    cursor: Option<&StateInspectionCursor>,
-    unit: Unit,
-) -> (bool, Option<(Option<BranchKeyFingerprint>, u64)>) {
-    match cursor.map(|cursor| &cursor.position) {
-        Some(StateInspectionPosition::AfterUnit(previous)) => (unit <= *previous, None),
-        Some(StateInspectionPosition::Rows {
-            unit: previous,
-            branch,
-            offset,
-        }) => (
-            unit < *previous,
-            (unit == *previous).then_some((*branch, *offset)),
-        ),
-        None => (false, None),
-    }
-}
-
 pub(super) fn add_counts(
     total: &mut StateInspectionCounts,
     unit: StateInspectionCounts,
@@ -419,23 +397,6 @@ pub(super) fn add_counts(
         );
     }
     Ok(())
-}
-
-pub(super) fn append_resident_memory(
-    lines: &mut Vec<String>,
-    prefix: &str,
-    memory: Option<nervix_models::ResidentStateMemory>,
-) {
-    if let Some(memory) = memory {
-        lines.push(format!(
-            "{prefix}private state bytes: {}",
-            memory.private_bytes
-        ));
-        lines.push(format!(
-            "{prefix}shared memory held by node: {}",
-            memory.shared_input_bytes
-        ));
-    }
 }
 
 /// A column a section appends after its payload, named `base` unless a field already holds that

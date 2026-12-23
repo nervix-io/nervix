@@ -47,7 +47,7 @@ use nervix_primitives::{
 use self::{
     frames::{FrameLayout, PageBounds, PageWriteError, WrittenPage},
     lanes::{Lane, UnreadLanes},
-    merge::{MergedRound, ReplyRoom, merged},
+    merge::{FramedPage, MergedRound, ReplyRoom, merged},
     owner::{PageAsk, PageTime, TableSearch},
     plan::{ContinuationPlan, TablePlan, TableQuery, TableStatement},
 };
@@ -55,8 +55,8 @@ use super::inspection_pages::{inspection_refusal, rendered_inspection};
 use crate::{
     application::{command_result::CommandResult, session_service::SessionServiceImpl},
     runtime::{
-        PageReply, state_inspection_exchange::receive_state_table_page,
-        state_table_read::StateTablePage as UnitPage,
+        state_inspection_exchange::receive_state_table_page,
+        state_table_read::{RemoteStateTableReply, StateTablePage as UnitPage},
     },
     state_inspection_cursor::StateInspectionCursor,
 };
@@ -341,11 +341,36 @@ impl TableReply<'_> {
                 .checked_sub(1)
                 .verified("the loop counts the sources of the lane down");
         }
-        match merged(pages, self.room) {
+        self.merged_round(pages).await
+    }
+
+    /// Puts the pages of a lane together, on this worker as long as they name few branches.
+    async fn merged_round(
+        &self,
+        pages: Vec<FramedPage>,
+    ) -> Result<Round, StateInspectionRejection> {
+        let mut branches = 0_usize;
+        for page in &pages {
+            branches = branches
+                .checked_add(page.branches.len())
+                .assured("the branches of pages in memory are counted by their allocations");
+        }
+        let form = CpuForm::for_items(branches, CpuSemaphore::Control);
+        let room = self.room;
+        let executor = self.service.inner.runtime.inspection_executor();
+        let round = executor
+            .run(
+                form,
+                executor.charge_nothing(MemoryClass::Bulk),
+                move |_charge, cancellation| merged(pages, room, cancellation),
+            )
+            .await
+            .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?;
+        match round {
             Ok(Some(round)) => Ok(Round::Read(round)),
             Ok(None) => Ok(Round::TooLarge),
-            Err(undecided) => Err(inspection_refusal(
-                undecided,
+            Err(error) => Err(inspection_refusal(
+                error,
                 StateInspectionRejection::NotReady,
             )),
         }
@@ -454,7 +479,7 @@ impl TableReply<'_> {
             until: ask.until.clone(),
             max_rows: NonZeroU64::new(rows).verified("a full reply asks for no page"),
             max_bytes: ask.bytes,
-            preferred_body_bytes: PageReply::preferred_body_bytes(executor),
+            preferred_body_bytes: RemoteStateTableReply::preferred_body_bytes(executor),
             examines_for: ask.time.deadline.saturating_duration_since(now),
             begins_within: ask.time.begins_by.saturating_duration_since(now),
             target: ClusterNodeIdentity::new(owner.clone(), incarnation),

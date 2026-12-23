@@ -1,7 +1,7 @@
 //! Whether the states a unit publishes are all there to be looked up.
 //!
 //! Layer: data plane.
-//! - **Owns.** What a page may conclude from a key it finds no published state for.
+//! - **Owns.** What a page or a count may conclude from a key it finds no published state for.
 //! - **Depends on.** The unit's task and what it publishes about the branches it starts with.
 //! - **Must not know.** What the states hold, how they are restored, or how a page travels.
 //!
@@ -17,10 +17,10 @@
 )]
 
 use error_stack::Report;
-use nervix_models::{NodeRef, NodeUnitRef};
+use nervix_models::{DomainName, NodeUnitRef};
 use nervix_primitives::sync::watch;
 
-use super::{ReadResult, StateTableRead};
+use super::ReadResult;
 use crate::runtime::{Runtime, UnitRestore, processor_state_inspection::ProcessorStatePageError};
 
 /// A unit that has loaded the states of its branches.
@@ -30,20 +30,20 @@ pub(in crate::runtime) struct RestoredUnit {
 }
 
 impl RestoredUnit {
-    /// The unit of `processor` that `read` asks, when this node runs it.
+    /// `unit` of `domain`, when this node runs it.
     pub(in crate::runtime) fn of(
         runtime: &Runtime,
-        read: &StateTableRead<'_>,
-        processor: &NodeRef,
+        domain: &DomainName,
+        unit: &NodeUnitRef,
     ) -> ReadResult<Self> {
         let execution = runtime
             .inner
             .executions
-            .get(read.domain)
+            .get(domain)
             .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?;
         let task = execution
             .node_tasks
-            .get(&NodeUnitRef::new(processor.clone(), read.unit))
+            .get(unit)
             .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?;
         let unit = Self {
             restore: task.restore.clone(),
@@ -52,8 +52,9 @@ impl RestoredUnit {
         Ok(unit)
     }
 
-    /// Fails when the unit has not loaded its branches yet, or has ended. A page asks once more
-    /// after its last lookup, because the states of a unit leave the node after its task has ended.
+    /// Fails when the unit has not loaded its branches yet, or has ended. A page or a count asks
+    /// once more after its last lookup, because the states of a unit leave the node after its task
+    /// has ended.
     pub(in crate::runtime) fn confirm(&self) -> ReadResult<()> {
         let runs = self.restore.has_changed().is_ok();
         if !runs || *self.restore.borrow() == UnitRestore::Pending {

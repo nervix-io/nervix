@@ -22,7 +22,6 @@ use super::{
             StateTablePage, StateTableRead, StateTableSource, TableBranches, read_page,
         },
     },
-    columns::{State, StateCapacity},
     *,
 };
 
@@ -37,9 +36,10 @@ impl Runtime {
         branches: &TableBranches,
         progress: &ReadProgress,
     ) -> ReadResult<StateTablePage> {
+        let unit = NodeUnitRef::new(processor.clone(), read.unit);
         // A stopped domain runs neither a unit nor a branch table. That no unit runs is what its
         // reader has to learn.
-        let state = CarriedState::of(self, read, processor)?;
+        let state = CarriedState::of(self, read.domain, &unit)?;
         let branches = branches.published(self, read, processor)?;
         match section {
             ProcessorStateSection::Header => {
@@ -51,21 +51,6 @@ impl Runtime {
                 read_page(executor, source, branches, read, progress).await
             }
             _ => Err(Report::new(ProcessorStatePageError::NoSuchTable)),
-        }
-    }
-}
-
-impl CapturedBranch {
-    /// How long the text of the branch's fingerprint is. Unparametrized state has none.
-    fn fingerprint_text_bytes(&self) -> usize {
-        match &self.key {
-            Some(key) => key
-                .fingerprint()
-                .fingerprint()
-                .len()
-                .checked_mul(2)
-                .assured("a fingerprint is a few bytes, each written as two digits"),
-            None => 0,
         }
     }
 }
@@ -82,16 +67,17 @@ struct CarriedState {
 }
 
 impl CarriedState {
-    fn of(runtime: &Runtime, read: &StateTableRead<'_>, processor: &NodeRef) -> ReadResult<Self> {
+    fn of(runtime: &Runtime, domain: &DomainName, unit: &NodeUnitRef) -> ReadResult<Self> {
         let unavailable = || Report::new(ProcessorStatePageError::Unavailable);
-        let restored = RestoredUnit::of(runtime, read, processor)?;
+        let restored = RestoredUnit::of(runtime, domain, unit)?;
+        let processor = &unit.node.identifier;
         let expected = runtime
             .state_placement_for_unit(
-                read.domain,
+                domain,
                 RuntimeStateKind::Inferencer,
                 ModelKind::Inferencer,
-                &processor.identifier,
-                read.unit,
+                processor,
+                unit.unit,
                 None,
             )
             .change_context(ProcessorStatePageError::Unavailable)?;
@@ -107,13 +93,13 @@ impl CarriedState {
             .as_ref()
             .ok_or_else(unavailable)?;
         let routing = runtime
-            .domain_routing(read.domain)
+            .domain_routing(domain)
             .ok_or_else(unavailable)?
             .load_full();
         let template = routing
             .processor_plans
-            .get(&NodeUnitRef::new(processor.clone(), read.unit))
-            .and_then(|installed| installed.template.processors.get(&processor.identifier))
+            .get(unit)
+            .and_then(|installed| installed.template.processors.get(processor))
             .ok_or_else(unavailable)?;
         let RelayProcessorOperationTemplate::Inferencer {
             state: Some(plan), ..
@@ -133,22 +119,49 @@ impl CarriedState {
         })
     }
 
-    /// The state of one branch as its task published it last.
-    fn find(&self, key: &PageKey) -> ReadResult<Option<RetainedBranch>> {
+    /// The state of one branch as its task published it last, or nothing when it published none.
+    fn find(&self, key: &PageKey) -> Option<CarriedPublication> {
         let placement = RuntimeStatePlacement {
             branch_key: key.state_key(),
             ..self.placement.clone()
         };
         let routing = &self.runtime.inner.state_replication_routing;
-        let Some(state) = routing.inferencer(&placement) else {
-            return Ok(None);
-        };
+        let state = routing.inferencer(&placement)?;
         let generation = state.generations.load();
-        if generation.value.is_none() {
-            return Ok(None);
+        generation.value.as_ref()?;
+        Some(CarriedPublication { state, generation })
+    }
+}
+
+/// What one branch published last: a state, for only a branch that published one is found.
+struct CarriedPublication {
+    state: Arc<ReplicatedInferencerState>,
+    generation: StdArc<Generation<Option<InferencerGeneration>>>,
+}
+
+impl CarriedPublication {
+    fn value(&self) -> &InferencerGeneration {
+        self.generation
+            .value
+            .as_ref()
+            .assured("a branch that published no state is not found")
+    }
+
+    /// What the header table says about the branch of `key`, whose state `replicas` keep too.
+    fn header(&self, key: &PageKey, replicas: &BTreeSet<ClusterNodeName>) -> CarriedHeader {
+        let revision = self.generation.revision;
+        let confirmed = self
+            .state
+            .replication()
+            .with_progress(|progress| progress.holding(replicas, revision));
+        CarriedHeader {
+            key: key.state_key(),
+            incarnation: self.value().incarnation,
+            revision,
+            persisted: self.state.generations.last_persisted_lsm().min(revision),
+            confirmed: u64::try_from(confirmed).assured("a resident replica count fits u64"),
+            replicas: u64::try_from(replicas.len()).assured("a resident replica set fits u64"),
         }
-        let retained = RetainedBranch::retain(&state, generation, &self.replicas)?;
-        Ok(Some(retained))
     }
 }
 
@@ -161,8 +174,49 @@ struct CarriedHeaderTable {
 /// What the header table says about one branch.
 #[derive(Clone)]
 struct CarriedHeader {
-    branch: CapturedBranch,
+    key: Option<BranchKey>,
     incarnation: u64,
+    revision: u64,
+    /// The newest revision this node has stored.
+    persisted: u64,
+    /// How many replicas hold the revision.
+    confirmed: u64,
+    /// How many nodes keep a copy of the unit's state.
+    replicas: u64,
+}
+
+/// How far the state a branch published last has come.
+#[derive(Clone, Copy, strum::AsRefStr)]
+#[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
+enum PersistenceStage {
+    Published,
+    Persisted,
+    ReplicaConfirmed,
+}
+
+impl CarriedHeader {
+    fn stage(&self) -> PersistenceStage {
+        if self.persisted < self.revision {
+            PersistenceStage::Published
+        } else if self.replicas != 0 && self.confirmed == self.replicas {
+            PersistenceStage::ReplicaConfirmed
+        } else {
+            PersistenceStage::Persisted
+        }
+    }
+
+    /// How long the text of the branch's fingerprint is. Unparametrized state has none.
+    fn fingerprint_text_bytes(&self) -> usize {
+        match &self.key {
+            Some(key) => key
+                .fingerprint()
+                .fingerprint()
+                .len()
+                .checked_mul(2)
+                .assured("a fingerprint is a few bytes, each written as two digits"),
+            None => 0,
+        }
+    }
 }
 
 /// How many of the header table's columns are counters. The other two are texts.
@@ -188,12 +242,12 @@ fn header_column<'a>(
         0 => {
             let text = rows
                 .clone()
-                .map(|row| row.branch.fingerprint_text_bytes())
+                .map(|row| row.fingerprint_text_bytes())
                 .try_fold(0, usize::checked_add)
                 .assured("the fingerprints of a page's rows are short texts");
             let mut fingerprints = StringBuilder::with_capacity(count, text);
             for row in rows {
-                match &row.branch.key {
+                match &row.key {
                     Some(key) => fingerprints.append_value(key.fingerprint().to_string()),
                     None => fingerprints.append_null(),
                 }
@@ -201,20 +255,20 @@ fn header_column<'a>(
             return Some(StdArc::new(fingerprints.finish()));
         }
         1 => UInt64Array::from_iter_values(rows.map(|row| row.incarnation)),
-        2 => UInt64Array::from_iter_values(rows.map(|row| row.branch.revision)),
-        3 => UInt64Array::from_iter_values(rows.map(|row| row.branch.persisted)),
+        2 => UInt64Array::from_iter_values(rows.map(|row| row.revision)),
+        3 => UInt64Array::from_iter_values(rows.map(|row| row.persisted)),
         4 => UInt64Array::from_value(bytes, count),
-        5 => UInt64Array::from_iter_values(rows.map(|row| row.branch.confirmed)),
-        6 => UInt64Array::from_iter_values(rows.map(|row| row.branch.replicas)),
+        5 => UInt64Array::from_iter_values(rows.map(|row| row.confirmed)),
+        6 => UInt64Array::from_iter_values(rows.map(|row| row.replicas)),
         7 => {
             let text = rows
                 .clone()
-                .map(|row| row.branch.stage().as_ref().len())
+                .map(|row| row.stage().as_ref().len())
                 .try_fold(0, usize::checked_add)
                 .assured("the stages of a page's rows are short words");
             let mut stages = StringBuilder::with_capacity(count, text);
             for row in rows {
-                stages.append_value(row.branch.stage().as_ref());
+                stages.append_value(row.stage().as_ref());
             }
             return Some(StdArc::new(stages.finish()));
         }
@@ -236,14 +290,10 @@ impl StateTableSource for CarriedHeaderTable {
         key: &PageKey,
         _limits: OpenLimits,
     ) -> ReadResult<Opened<CarriedHeader>> {
-        let Some(retained) = self.state.find(key)? else {
-            return Ok(Opened::Absent);
-        };
-        let incarnation = retained.value()?.incarnation;
-        Ok(Opened::Held(CarriedHeader {
-            branch: retained.branch,
-            incarnation,
-        }))
+        Ok(match self.state.find(key) {
+            Some(published) => Opened::Held(published.header(key, &self.state.replicas)),
+            None => Opened::Absent,
+        })
     }
 
     fn rows<'a>(
@@ -259,9 +309,8 @@ impl StateTableSource for CarriedHeaderTable {
 
     fn bytes(&self, row: &CarriedHeader) -> ReadResult<u64> {
         let text = row
-            .branch
             .fingerprint_text_bytes()
-            .checked_add(row.branch.stage().as_ref().len())
+            .checked_add(row.stage().as_ref().len())
             .assured("a fingerprint and a stage are short texts");
         let texts = page_memory::add(
             page_memory::slots::<u8>(text)?,
@@ -320,13 +369,13 @@ struct CarriedRecordTable {
 
 /// One branch's record. Its publication stays in memory for as long as the page refers to it.
 struct CarriedRecord {
-    published: RetainedBranch,
+    published: CarriedPublication,
     _memory: Reservation,
 }
 
 impl CarriedRecordTable {
     fn of(state: CarriedState) -> ReadResult<Self> {
-        let record_bytes = StateCapacity::new(&state.plan, 1).body()?;
+        let record_bytes = columns::record_bytes(&state.plan)?;
         let retained_bytes = state
             .plan
             .snapshot_bytes()
@@ -360,9 +409,9 @@ impl CarriedRecordTable {
             cancellation
                 .check()
                 .change_context(ProcessorStatePageError::Admission)?;
-            values.extend_from_slice(State::field(record.published.value()?, index, binding)?);
+            values.extend_from_slice(columns::field(record.published.value(), index, binding)?);
         }
-        State::field_column(binding, Float32Array::from(values))
+        columns::field_column(binding, Float32Array::from(values))
     }
 }
 
@@ -377,7 +426,7 @@ impl StateTableSource for CarriedRecordTable {
         key: &PageKey,
         limits: OpenLimits,
     ) -> ReadResult<Opened<Self::Branch>> {
-        let Some(published) = self.state.find(key)? else {
+        let Some(published) = self.state.find(key) else {
             return Ok(Opened::Absent);
         };
         let memory = limits
@@ -413,7 +462,7 @@ impl StateTableSource for CarriedRecordTable {
             .assured("the fields of one declaration fit u64");
         let mut columns = page_memory::fixed_columns(bytes, fields, first)?;
         if first {
-            columns = page_memory::add(columns, StateCapacity::objects(&self.state.plan)?)?;
+            columns = page_memory::add(columns, columns::object_bytes(&self.state.plan)?)?;
         }
         Ok(RowCharge {
             columns,

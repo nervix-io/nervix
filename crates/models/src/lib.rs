@@ -533,9 +533,9 @@ pub use state_inspection::{
     MATERIALIZED_RELAY_STATE_TABLE, ORDERING_KEY_SCOPE, PartitionTransitionTotals,
     ProcessorStateSection, ResidentStateMemory, RotateContinuationSecret,
     StateInspectionBranchSelection, StateInspectionCounts, StateInspectionEntity,
-    StateInspectionOrigin, StateInspectionPosition, StateInspectionRefusal,
-    StateInspectionRejection, StateInspectionStage, StateTableColumn, StateTableColumnScope,
-    StateTableRef, UnitPartitionCounts, fixed_state_tables,
+    StateInspectionOrigin, StateInspectionRefusal, StateInspectionRejection, StateInspectionStage,
+    StateTableColumn, StateTableColumnScope, StateTableRef, UnitPartitionCounts,
+    fixed_state_tables,
 };
 pub use state_inspection_catalog::{StateInspectionFingerprints, StateInspectionKeyCatalog};
 pub use state_inspection_settings::{

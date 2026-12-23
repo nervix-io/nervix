@@ -8,8 +8,8 @@
 //! - **Must not know.** How keys and windows change, conditions, or how a page travels.
 //!
 //! A page looks one branch up at a time and reads what its task published last, so a read asks
-//! neither the unit nor the branch. A window that was restored and has seen no event since is
-//! still sealed, and a page opens it only when the read comes to its branch.
+//! neither the unit nor the branch. A window whose branch has not continued from its checkpoint yet
+//! is still sealed, and a page opens it only when the read comes to its branch.
 
 use arrow_array::{ArrayRef, UInt64Array};
 use nervix_execution::ADMISSION_TOKEN_BYTES;
@@ -20,11 +20,10 @@ use nervix_vm::TypedArray;
 use super::*;
 use crate::{
     runtime::{
-        RuntimeStatePlacement,
         state_table_read::{
-            AccumulatorIndex, Charging, OnlyRow, OpenLimits, Opened, PageKey, ReadProgress,
-            RestoredUnit, RowCharge, RowStep, StateTablePage, StateTableRead, StateTableSource,
-            TableBranches, WindowSequence, read_page,
+            AccumulatorIndex, OnlyRow, OpenLimits, Opened, PageKey, ReadProgress, RestoredUnit,
+            RowCharge, RowStep, StateTablePage, StateTableRead, StateTableSource, TableBranches,
+            WindowSequence, read_page,
         },
         window_state::WindowEntrySnapshot,
     },
@@ -42,11 +41,12 @@ impl Runtime {
         branches: &TableBranches,
         progress: &ReadProgress,
     ) -> ReadResult<StateTablePage> {
+        let unit = NodeUnitRef::new(processor.clone(), read.unit);
         // A stopped domain runs neither a unit nor a branch table. That no unit runs is what its
         // reader has to learn.
-        let unit = PublishedUnit::of(self, read, processor)?;
+        let published = PublishedUnit::of(self, read.domain, &unit)?;
         let PreparedPlan { plan, memory } =
-            self.prepared_read_plan(executor, read, processor).await?;
+            self.prepared_read_plan(executor, read.domain, unit).await?;
         let branches = branches.published(self, read, processor)?;
         let windows = match plan {
             ReadPlan::Keys {
@@ -61,7 +61,7 @@ impl Runtime {
                     .state_inspection_domain_time(read.domain)
                     .change_context(ProcessorStatePageError::Unavailable)?;
                 let source = KeyTable {
-                    unit,
+                    unit: published,
                     fields,
                     masked_widths,
                     max_time,
@@ -76,7 +76,7 @@ impl Runtime {
                 plan,
                 width,
             } => PublishedWindows {
-                unit,
+                unit: published,
                 input,
                 arguments,
                 plan: StdArc::new(plan),
@@ -101,18 +101,17 @@ impl Runtime {
         }
     }
 
-    /// Projects what a read needs of the plan a unit runs by.
-    async fn prepared_read_plan(
+    /// Projects what a read needs of the plan `unit` runs by.
+    pub(super) async fn prepared_read_plan(
         &self,
         executor: &Executor,
-        read: &StateTableRead<'_>,
-        processor: &NodeRef,
+        domain: &DomainName,
+        unit: NodeUnitRef,
     ) -> ReadResult<PreparedPlan> {
         let routing = self
-            .domain_routing(read.domain)
+            .domain_routing(domain)
             .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?
             .load_full();
-        let unit = NodeUnitRef::new(processor.clone(), read.unit);
         let memory = executor
             .reserve_admission(MemoryClass::Bulk)
             .await
@@ -141,34 +140,39 @@ impl Runtime {
 }
 
 /// What a read needs of an installed plan, and the memory it takes.
-struct PreparedPlan {
-    plan: ReadPlan,
-    memory: Reservation,
+pub(super) struct PreparedPlan {
+    pub(super) plan: ReadPlan,
+    pub(super) memory: Reservation,
 }
 
 /// One unit, and where its branches publish their state.
-struct PublishedUnit {
-    runtime: Runtime,
+pub(super) struct PublishedUnit {
+    pub(super) runtime: Runtime,
     /// Where the unit publishes without a branch. The place of a branch differs in its key alone.
-    placement: RuntimeStatePlacement,
-    restored: RestoredUnit,
+    pub(super) placement: RuntimeStatePlacement,
+    pub(super) restored: RestoredUnit,
 }
 
 impl PublishedUnit {
-    fn of(runtime: &Runtime, read: &StateTableRead<'_>, processor: &NodeRef) -> ReadResult<Self> {
+    pub(super) fn of(
+        runtime: &Runtime,
+        domain: &DomainName,
+        unit: &NodeUnitRef,
+    ) -> ReadResult<Self> {
+        let processor = &unit.node;
         let state = match processor.kind {
             nervix_models::ModelKind::Deduplicator => RuntimeStateKind::Deduplicator,
             nervix_models::ModelKind::WindowProcessor => RuntimeStateKind::WindowProcessor,
             _ => return Err(Report::new(ProcessorStatePageError::NoSuchTable)),
         };
-        let restored = RestoredUnit::of(runtime, read, processor)?;
+        let restored = RestoredUnit::of(runtime, domain, unit)?;
         let placement = runtime
             .state_placement_for_unit(
-                read.domain,
+                domain,
                 state,
                 processor.kind,
                 &processor.identifier,
-                read.unit,
+                unit.unit,
                 None,
             )
             .change_context(ProcessorStatePageError::Unavailable)?;
@@ -345,7 +349,7 @@ struct OpenWindow {
 enum WindowRows {
     /// The publication holds the rows itself.
     Published(StdArc<Generation<Option<WindowPublishedSnapshot>>>),
-    /// The publication holds them sealed, and the page opened them.
+    /// The publication holds them sealed alone, and the page opened them.
     Opened(Box<AdmittedWindowSnapshot>),
 }
 
@@ -353,11 +357,11 @@ impl OpenWindow {
     fn snapshot(&self) -> &WindowProcessorStateSnapshot {
         match &self.rows {
             WindowRows::Opened(window) => &window.snapshot,
-            WindowRows::Published(generation) => match &generation.value {
-                Some(WindowPublishedSnapshot::Live(snapshot)) => Some(snapshot),
-                Some(WindowPublishedSnapshot::Sealed(_)) | None => None,
-            }
-            .assured("a window is read from its publication only when that holds its rows"),
+            WindowRows::Published(generation) => generation
+                .value
+                .as_ref()
+                .and_then(WindowPublishedSnapshot::rows)
+                .assured("a window is read from its publication only when that holds its rows"),
         }
     }
 
@@ -371,28 +375,15 @@ impl OpenWindow {
         memory: &mut Reservation,
         cancellation: &Cancellation,
     ) -> ReadResult<Option<WindowFacts>> {
-        let snapshot = self.snapshot();
-        if snapshot.accumulators.len() != plan.demands().len() {
-            return Err(Report::new(ProcessorStatePageError::Columns));
-        }
-        for entry in &snapshot.entries {
-            cancellation
-                .check()
-                .change_context(ProcessorStatePageError::Admission)?;
-            if entry.key != self.key {
-                return Err(Report::new(ProcessorStatePageError::Columns));
-            }
-        }
-        let charge = window::snapshot_charge(snapshot, plan, charging, memory, cancellation)?;
-        let Some(bytes) = charge else {
-            return Ok(None);
-        };
         let window = WindowBranch {
             key: &self.key,
             revision: self.revision,
-            snapshot,
+            snapshot: self.snapshot(),
             plan,
             width,
+        };
+        let Some(bytes) = window.charge(charging, memory, cancellation)? else {
+            return Ok(None);
         };
         let (header, structures) = window.build_header_and_accumulators(bytes, cancellation)?;
         Ok(Some(WindowFacts { header, structures }))
@@ -421,26 +412,27 @@ impl PublishedWindows {
             return Ok(Opened::Absent);
         };
         let revision = generation.revision;
-        let rows = match &generation.value {
-            None => return Ok(Opened::Absent),
-            Some(WindowPublishedSnapshot::Live(_)) => WindowRows::Published(generation),
-            Some(WindowPublishedSnapshot::Sealed(_)) => {
-                let opened = nervix_primitives::declare_timer!(
-                    deadline,
-                    "Bounds the opening of a sealed window by the read's time limit",
-                    timeout_at(
-                        limits.deadline,
-                        self.open_sealed(executor, generation, limits.charging)
-                    ),
-                )
-                .await;
-                match opened {
-                    Ok(window) => match window? {
-                        Some(window) => WindowRows::Opened(Box::new(window)),
-                        None => return Ok(Opened::Full),
-                    },
-                    Err(_) => return Ok(Opened::Full),
-                }
+        let Some(window) = &generation.value else {
+            return Ok(Opened::Absent);
+        };
+        let rows = if window.rows().is_some() {
+            WindowRows::Published(generation)
+        } else {
+            let opened = nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the opening of a sealed window by the read's time limit",
+                timeout_at(
+                    limits.deadline,
+                    self.open_sealed(executor, generation, limits.charging)
+                ),
+            )
+            .await;
+            match opened {
+                Ok(window) => match window? {
+                    Some(window) => WindowRows::Opened(Box::new(window)),
+                    None => return Ok(Opened::Full),
+                },
+                Err(_) => return Ok(Opened::Full),
             }
         };
         Ok(Opened::Held(StdArc::new(OpenWindow {
@@ -467,12 +459,12 @@ impl PublishedWindows {
         };
         match charging {
             Charging::Required => {
-                let window = capture::open_sealed_window(executor, generation, schemas).await?;
+                let window = opening::open_sealed_window(executor, generation, schemas).await?;
                 Ok(Some(window))
             }
             Charging::Optional => {
                 let node = self.unit.runtime.inspection_executor();
-                capture::try_open_sealed_window(node, generation, schemas).await
+                opening::try_open_sealed_window(node, generation, schemas).await
             }
         }
     }
@@ -718,11 +710,11 @@ impl StateTableSource for WindowHeaderTable {
     }
 
     fn bytes(&self, _row: &HeaderRow) -> ReadResult<u64> {
-        Ok(window::header_row_charge(false, 0)?.logical)
+        Ok(window::header_row_charge(false)?.logical)
     }
 
     fn charge(&self, _row: &HeaderRow, _bytes: u64, first: bool) -> ReadResult<RowCharge> {
-        let PublishedRowCharge { columns, body, .. } = window::header_row_charge(first, 0)?;
+        let MetadataRowCharge { columns, body, .. } = window::header_row_charge(first)?;
         Ok(RowCharge { columns, body })
     }
 
@@ -813,12 +805,12 @@ impl StateTableSource for AccumulatorTable {
     }
 
     fn bytes(&self, row: &StructureRow) -> ReadResult<u64> {
-        Ok(window::structure_row_charge(row.kind, false, 0)?.logical)
+        Ok(window::structure_row_charge(row.kind, false)?.logical)
     }
 
     fn charge(&self, row: &StructureRow, _bytes: u64, first: bool) -> ReadResult<RowCharge> {
-        let PublishedRowCharge { columns, body, .. } =
-            window::structure_row_charge(row.kind, first, 0)?;
+        let MetadataRowCharge { columns, body, .. } =
+            window::structure_row_charge(row.kind, first)?;
         Ok(RowCharge { columns, body })
     }
 

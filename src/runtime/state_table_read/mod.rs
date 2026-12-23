@@ -54,7 +54,7 @@ pub(super) use self::{
         WindowSequence, read_page,
     },
     keys::{PageKey, TableBranches},
-    page::{Charging, RowCharge},
+    page::{Charging, ReplyMemory, RowCharge, StateTablePageMemory},
     restored::RestoredUnit,
 };
 use super::{

@@ -132,7 +132,7 @@ pub(super) enum ProcessorBranchCommand {
     /// An operator inspection of the rows the branch holds, answered at once with what the branch
     /// held at the end of its last event, which the reader copies from.
     Inspect {
-        response: oneshot::Sender<BranchStateView>,
+        response: oneshot::Sender<HeldRowsView>,
     },
     Stop(ProcessorBranchStopMode),
 }
@@ -227,10 +227,10 @@ pub(super) enum ProcessorNodeCommand {
 /// A read of a processor unit, answered from the unit's own state at once, beside whatever its
 /// lifecycle commands and its data work wait for.
 pub(super) enum ProcessorUnitRead {
-    /// Names the branch tasks an operator inspection reads, without waiting for any of them.
-    SelectStateBranches {
-        selection: nervix_models::StateInspectionBranchSelection,
-        response: oneshot::Sender<error_stack::Result<SelectedStateBranches, BranchStateReadError>>,
+    /// Names the task of every branch the unit runs, without waiting for any of them.
+    ListStateBranches {
+        response:
+            oneshot::Sender<error_stack::Result<Vec<SelectedStateBranch>, BranchStateReadError>>,
     },
     /// Names the branch task that runs for one key, without waiting for it.
     FindStateBranch {
@@ -1518,13 +1518,12 @@ async fn run_processor_branch_task(
     quiesce_gauges.observe(&branch, &processor);
     let stop_mode;
     let mut handoff_execution_snapshot = None;
-    let mut events = HandledEvents::default();
     loop {
         nervix_primitives::task::consume_budget().await;
         // Commands kept for the end of the last event come before every other, in arrival order,
         // and a drop that threw the last event away ends the branch here.
         if commands.keeps_commands()
-            && let Some(stop) = commands.answer_kept(&mut branch, events).await
+            && let Some(stop) = commands.answer_kept(&mut branch).await
         {
             handoff_execution_snapshot = stop.handoff_snapshot;
             stop_mode = Some(stop.mode);
@@ -1574,7 +1573,7 @@ async fn run_processor_branch_task(
             let Some(work) = ownership_freeze.begin_own_work(&quiesce_counters) else {
                 continue;
             };
-            beside_commands!(commands, branch, events, now, |node| {
+            beside_commands!(commands, branch, now, |node| {
                 branch.tick_processor(node, &execution_snapshot)
             });
             quiesce_gauges.observe(&branch, &processor);
@@ -1614,7 +1613,7 @@ async fn run_processor_branch_task(
                     }
                     Some(ProcessorBranchCommand::Inspect { response }) => {
                         let held = commands.held(&mut branch, now);
-                        answer_branch_state(response, incarnation, events, held);
+                        answer_branch_state(response, held);
                     }
                     Some(ProcessorBranchCommand::Stop(mode)) => {
                         let stop = commands.stop(&branch, mode);
@@ -1637,7 +1636,7 @@ async fn run_processor_branch_task(
                 // A frozen branch takes no event; its handoff's finalizing flush releases what it
                 // holds instead.
                 if ordering == HeldRowOrdering::Ends && !ownership_frozen {
-                    beside_commands!(commands, branch, events, now, |node| {
+                    beside_commands!(commands, branch, now, |node| {
                         branch.release_processor_held_rows(node, &execution_snapshot)
                     });
                     quiesce_gauges.observe(&branch, &processor);
@@ -1664,7 +1663,7 @@ async fn run_processor_branch_task(
                 match received {
                     Some(ProcessorBranchInput { relay, batch, work }) => {
                         let accepting = branch.owner.node.in_domain(&domain);
-                        beside_commands!(commands, branch, events, now, |node| {
+                        beside_commands!(commands, branch, now, |node| {
                             runtime_handle.inner.fault_injection.run_accepted_processor_input(
                                 &accepting,
                                 branch.accept_processor_input(&processor, node, &relay, batch),
@@ -1673,7 +1672,7 @@ async fn run_processor_branch_task(
                         // Under an ended key nothing holds rows back for an order that no longer
                         // applies: the batch leaves while it still counts as work in motion.
                         if ordering == HeldRowOrdering::Ends {
-                            beside_commands!(commands, branch, events, now, |node| {
+                            beside_commands!(commands, branch, now, |node| {
                                 branch.release_processor_held_rows(node, &execution_snapshot)
                             });
                         }
@@ -1698,7 +1697,7 @@ async fn run_processor_branch_task(
                 let Some(work) = ownership_freeze.begin_own_work(&quiesce_counters) else {
                     continue;
                 };
-                beside_commands!(commands, branch, events, now, |node| {
+                beside_commands!(commands, branch, now, |node| {
                     branch.retry_processor_parked(node)
                 });
                 quiesce_gauges.observe(&branch, &processor);
@@ -1734,7 +1733,7 @@ async fn run_processor_branch_task(
                     materialized_wait.register_again();
                 }
                 let now = flush_snapshot.now();
-                let flushed = beside_commands!(commands, branch, events, now, |node| {
+                let flushed = beside_commands!(commands, branch, now, |node| {
                     branch.force_flush_processor(node, ordering, &flush_snapshot)
                 });
                 quiesce_gauges.observe(&branch, &processor);

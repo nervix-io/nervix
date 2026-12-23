@@ -172,15 +172,6 @@ impl TableQuery {
     }
 }
 
-impl TablePlan {
-    /// The node that answers for `unit`.
-    pub(super) fn owner(&self, unit: Unit) -> Result<&ClusterNodeName, StateInspectionRejection> {
-        self.owners
-            .get(&unit)
-            .ok_or(StateInspectionRejection::OwnerUnavailable)
-    }
-}
-
 impl SessionServiceImpl {
     /// The state tables of `entity` in the committed `state`. An inferencer's are laid out within a
     /// charge of `class`, taken through `executor`.
@@ -239,7 +230,7 @@ impl SessionServiceImpl {
             partitions,
             parametrization,
             tables,
-            _metadata: layout._metadata,
+            _metadata: layout.metadata,
         })
     }
 
@@ -306,16 +297,19 @@ impl SessionServiceImpl {
             cursor = resumed;
         }
         let units: BTreeSet<Unit> = tables.scheduled.placement.units.keys().copied().collect();
-        let position = cursor.position.as_ref();
-        let lanes = if lookup.is_empty() {
-            Vec::new()
+        let unread = if lookup.is_empty() {
+            UnreadLanes {
+                lanes: Vec::new(),
+                after: None,
+            }
         } else {
-            let resumed = position.map(|position| position.lane);
-            query.partitions.lanes(&units, lookup.partition, resumed)
+            // A lane this node does not find is one of a schedule it has not applied yet, or no
+            // longer has while the node that sealed the continuation still did.
+            query
+                .partitions
+                .unread(&units, lookup.partition, cursor.position.as_ref())
+                .ok_or(StateInspectionRejection::NotReady)?
         };
-        // A lane this node does not find is one of a schedule it has not applied yet, or no longer
-        // has while the node that sealed the continuation still did.
-        let unread = UnreadLanes::of(lanes, position).ok_or(StateInspectionRejection::NotReady)?;
         let local = self.inner.consensus.local_node_id();
         let mut owners = BTreeMap::new();
         for unit in units {

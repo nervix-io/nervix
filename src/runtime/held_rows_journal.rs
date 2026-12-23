@@ -20,7 +20,7 @@ use nervix_execution::{HeldBytes, HeldLine};
 use nervix_primitives::sync::Arc;
 
 use super::state_memory::slots;
-use crate::std_collection_memory::{grown_vector_peak, hash_set_bytes, hash_table_peak};
+use crate::std_collection_memory::{hash_set_bytes, hash_table_peak};
 
 /// Where a journal lists one entry it holds: entries are listed in the order they were held. The
 /// identity is never zero, so a holder keeps an optional one in eight bytes.
@@ -314,7 +314,6 @@ impl<E> Default for HeldRowsSnapshot<E> {
 
 impl<E> HeldRowsSnapshot<E> {
     /// How many entries were held.
-    #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.held
     }
@@ -323,27 +322,32 @@ impl<E> HeldRowsSnapshot<E> {
         self.held == 0
     }
 
-    /// The entries held, in the order they were held. Walks the base once and the changes made
-    /// since it once.
+    /// The entries held, in the order they were held.
     pub(super) fn entries(&self) -> Vec<&E> {
-        self.held_entries()
-            .into_iter()
-            .map(|(_, entry)| entry)
-            .collect()
-    }
-
-    /// What listing the entries takes at most beside the snapshot, or nothing when that does not
-    /// fit a `u64`. At most as many entries were released since the base as are held, so at most
-    /// twice as many were taken since.
-    pub(super) fn listing_bytes(&self) -> Option<u64> {
-        let held = self.held.checked_mul(size_of::<(HeldEntry, &E)>())?;
-        let taken = grown_vector_peak(held.checked_mul(2)?)?;
-        let released = hash_table_peak(hash_set_bytes::<HeldEntry>(self.held)?)?;
-        let lists = u64::try_from(held.checked_add(taken)?).ok()?;
-        lists.checked_add(released)
+        let mut held = Vec::with_capacity(self.held);
+        self.visit(|_, entry| held.push(entry));
+        held.reverse();
+        held
     }
 
     /// The entries held with their identities, in the order they were held.
+    pub(super) fn held_entries(&self) -> Vec<(HeldEntry, &E)> {
+        let mut held = Vec::with_capacity(self.held);
+        self.visit(|id, entry| held.push((id, entry)));
+        held.reverse();
+        held
+    }
+
+    /// What listing the entries takes at most beside the snapshot, or nothing when that does not
+    /// fit a `u64`. At most as many entries were released since the base as are held.
+    pub(super) fn listing_bytes(&self) -> Option<u64> {
+        let listed = self.held.checked_mul(size_of::<(HeldEntry, &E)>())?;
+        let released = hash_table_peak(hash_set_bytes::<HeldEntry>(self.held)?)?;
+        u64::try_from(listed).ok()?.checked_add(released)
+    }
+
+    /// Shows every entry held, the one held last first. Walks the changes made since the base once
+    /// and the base once, and remembers only what was released since the base.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(
@@ -351,39 +355,34 @@ impl<E> HeldRowsSnapshot<E> {
                       entries held and the releases since the base"
         )
     )]
-    pub(super) fn held_entries(&self) -> Vec<(HeldEntry, &E)> {
+    pub(super) fn visit<'a>(&'a self, mut show: impl FnMut(HeldEntry, &'a E)) {
+        // An entry is released only after it was taken, so going back through the changes, from the
+        // newest group and in each group from its newest change, meets a release before its entry.
         let mut released = HashSet::default();
-        // What was taken since the base, newest first: the groups newest first, and each group's
-        // changes from its newest.
-        let mut taken = Vec::new();
         let mut group = self.committed.as_deref();
         while let Some(current) = group {
             for change in current.changes.as_slice().iter().rev() {
                 match change {
-                    Change::Held(id, entry) => taken.push((*id, entry)),
                     Change::Released(id) => {
                         released.insert(*id);
+                    }
+                    Change::Held(id, entry) => {
+                        if !released.contains(id) {
+                            show(*id, entry);
+                        }
                     }
                 }
             }
             group = current.older.as_deref();
         }
-        // Every entry taken since the base was built comes after every entry of the base, so the
-        // base, then what was taken since in the order it was taken, is the order of holding.
-        let mut held = Vec::with_capacity(self.held);
+        // Every entry of the base was taken before every entry of the changes.
         if let Some(base) = &self.base {
-            for (id, entry) in &base.entries {
+            for (id, entry) in base.entries.iter().rev() {
                 if !released.contains(id) {
-                    held.push((*id, entry));
+                    show(*id, entry);
                 }
             }
         }
-        for (id, entry) in taken.into_iter().rev() {
-            if !released.contains(&id) {
-                held.push((id, entry));
-            }
-        }
-        held
     }
 }
 

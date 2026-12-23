@@ -27,12 +27,15 @@ use super::{
     driver::{Candidate, RowPosition as _},
     keys::PageKey,
 };
-use crate::runtime::{
-    BranchKey,
-    processor_state_inspection::{
-        PageReply, ProcessorStatePageError, ProcessorStatePageMemory, ReplyMemory,
-        memory::{self as page_memory, VecGrowth},
+use crate::{
+    runtime::{
+        BranchKey,
+        processor_state_inspection::{
+            ProcessorStatePageError,
+            memory::{self as page_memory, VecGrowth},
+        },
     },
+    runtime_schema::SNAPSHOT_SECTION_KEPT_BYTES_PER_ENCODED_BYTE,
 };
 
 /// How a page reaches its reader, which decides what taking a row also sets aside.
@@ -58,6 +61,52 @@ pub(crate) struct RemoteStateTableReply {
 }
 
 impl RemoteStateTableReply {
+    /// The eight-byte little-endian length that frames a page stream's descriptor.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "a page stream frames its descriptor with an eight-byte little-endian length"
+        )
+    )]
+    pub(in crate::runtime) const DESCRIPTOR_LENGTH_BYTES: u64 = 8;
+
+    /// The charge of the job that computes one body's digest: the least a bounded job carries.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "a bounded executor job carries a charge of at least one byte"
+        )
+    )]
+    pub(in crate::runtime) const DIGEST_JOB_BYTES: u64 = 1;
+
+    /// The encoded bodies a page's reader prefers now. It holds them beside what their decoded
+    /// batches keep, one byte for each encoded byte by the decoder's own charge, so they take at
+    /// most half the bulk memory it has free. The decoded schema and arrays come on top, which the
+    /// reader admits with the bodies once it knows their lengths.
+    pub(crate) fn preferred_body_bytes(executor: &Executor) -> u32 {
+        let available = executor.memory(MemoryClass::Bulk).available_bytes();
+        let per_byte = SNAPSHOT_SECTION_KEPT_BYTES_PER_ENCODED_BYTE
+            .checked_add(1)
+            .assured("one encoded byte has a bounded read charge");
+        // A preference past what the request carries prefers every body length it can name.
+        u32::try_from(available / per_byte).unwrap_or(u32::MAX)
+    }
+
+    /// What a page sets aside for its descriptor: the largest descriptor a bulk page stream
+    /// carries, the length that frames it, and the job that computes each body's digest, one body
+    /// at a time.
+    fn descriptor_share(executor: &Executor) -> u64 {
+        let framed = PoolClass::Bulk
+            .payload_limit(executor)
+            .checked_add(Self::DESCRIPTOR_LENGTH_BYTES)
+            .assured("the bulk payload bound leaves room for its length");
+        framed
+            .checked_add(Self::DIGEST_JOB_BYTES)
+            .assured("the bulk payload bound leaves room for its digest job")
+    }
+
     /// The reply to a reader that has free memory for encoded bodies of `preferred_body_bytes`
     /// and takes none longer than `max_bytes`. A node whose messages cannot hold any page has none.
     pub(crate) fn new(
@@ -65,7 +114,9 @@ impl RemoteStateTableReply {
         preferred_body_bytes: u32,
         max_bytes: u32,
     ) -> Option<Self> {
-        let framing = PageReply::body_framing(executor);
+        // A body's schema, record batch header and buffer padding stay within the bound on one sealed
+        // snapshot header.
+        let framing = executor.limits().snapshot_header_bytes.as_u64();
         // A body within this many row bytes stays within the bound of one section once it is framed.
         let undivided = executor
             .limits()
@@ -75,7 +126,7 @@ impl RemoteStateTableReply {
         let limit = PoolClass::Bulk.payload_limit(executor);
         Some(Self {
             room: StateTableDescriptorRoom::new(limit, undivided)?,
-            descriptor: PageReply::descriptor_share(executor),
+            descriptor: Self::descriptor_share(executor),
             framing,
             body_bytes: preferred_body_bytes.min(max_bytes),
         })
@@ -156,7 +207,39 @@ pub(crate) struct StateTablePage {
     /// The rows in the columns of the table's layout. A page without rows has none.
     pub(crate) batches: Vec<RecordBatch>,
     /// What the rows are held within.
-    pub(crate) memory: Option<ProcessorStatePageMemory>,
+    pub(crate) memory: Option<StateTablePageMemory>,
+}
+
+/// The memory a page holds until its rows are presented or sent.
+pub(crate) struct StateTablePageMemory {
+    _rows: Reservation,
+    reply: Option<ReplyMemory>,
+}
+
+/// What a page for another node set aside for its reply while it took its rows, so that encoding
+/// the reply never waits for memory the page itself holds.
+pub(in crate::runtime) struct ReplyMemory {
+    /// Encodes the reply's descriptor.
+    pub(in crate::runtime) descriptor: Reservation,
+    /// Encodes the bodies: the bytes of every row, and the framing of each body.
+    pub(in crate::runtime) bodies: Reservation,
+    /// The most the framing of one body adds to its rows.
+    pub(in crate::runtime) framing: u64,
+}
+
+impl StateTablePageMemory {
+    /// The memory of a page received from another node.
+    pub(in crate::runtime) fn received(rows: Reservation) -> Self {
+        Self {
+            _rows: rows,
+            reply: None,
+        }
+    }
+
+    /// Takes what the page set aside for its reply to another node.
+    pub(in crate::runtime) fn take_reply(&mut self) -> Option<ReplyMemory> {
+        self.reply.take()
+    }
 }
 
 impl StateTablePage {
@@ -487,9 +570,8 @@ impl<S: StateTableSource> PageRows<S> {
             positions: S::Position::list(positions),
             reached,
             batches: gathered.batches,
-            memory: Some(ProcessorStatePageMemory {
-                _reservation: memory,
-                _windows: Vec::new(),
+            memory: Some(StateTablePageMemory {
+                _rows: memory,
                 reply,
             }),
         })

@@ -415,6 +415,7 @@ mod shared_loads;
 mod signaling_protocols;
 mod state_assignment;
 mod state_checkpoint_transfer;
+mod state_count;
 pub(crate) mod state_memory;
 mod state_replication;
 mod state_snapshot_exchange;
@@ -667,13 +668,11 @@ use processor_output::{
 };
 use processor_partition_moves::{ProcessorBranchSlot, ProcessorBranches};
 pub(crate) use processor_state_inspection::{
-    BranchStateReadError, PageReply, ProcessorStatePageBounds, ProcessorStatePageError,
-    ProcessorStatePageMemory, ProcessorStatePageRead, ProcessorStateSectionColumns,
-    ProcessorStateSelection, ProcessorStateTableFilter, ReplyMemory,
+    BranchStateReadError, ProcessorStatePageError, ProcessorStateTableFilter,
 };
 use processor_state_inspection::{
-    BranchStateView, HandledEvents, HeldCorrelatorRecord, HeldReordererBatch, HeldRowsView,
-    SelectedStateBranch, SelectedStateBranches, answer_branch_state,
+    HeldCorrelatorRecord, HeldReordererBatch, HeldRowsView, SelectedStateBranch,
+    answer_branch_state,
 };
 use processor_template::{
     MaterializedDependencyResolution, ProcessorInputFilterKind, ProcessorTemplateError,
@@ -1144,11 +1143,7 @@ pub(crate) use remote_dispatch::trace_relay_admission_step;
 pub(crate) use runtime_settings::RuntimeEnvironment;
 pub use runtime_settings::{RestoreStagingMaxBytes, RuntimeSettings, StateSnapshotInterval};
 use state_assignment::{CheckpointOwners, ScheduledStateAssignment, SharedStateAssignment};
-pub(crate) use state_inspection_read::{
-    MaterializedInspectionPage, MaterializedPageBounds, MaterializedPageQuery,
-    MaterializedPageReply, MaterializedStateCapture, MaterializedStateTableFilter,
-    StatePageReadError,
-};
+pub(crate) use state_inspection_read::StateCountError;
 pub(crate) use state_replication::StateSyncAck;
 pub(crate) use state_snapshot_transfer::{DescribeStateSnapshot, FetchStateSnapshot};
 pub(crate) use state_store::{

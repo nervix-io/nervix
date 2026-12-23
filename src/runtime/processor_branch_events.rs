@@ -93,11 +93,9 @@ impl CheckpointsWithoutLiveState {
     }
 }
 
-/// What a branch task answers its commands with while one event runs: what it held, and the events
-/// it had handled, as the event began.
+/// What a branch task answers its commands with while one event runs: what it held as the event
+/// began.
 pub(super) struct EventBoundary {
-    pub(super) incarnation: u64,
-    pub(super) events: HandledEvents,
     pub(super) held: HeldRowsView,
     pub(super) checkpoints: CheckpointsWithoutLiveState,
 }
@@ -196,12 +194,9 @@ pub(super) async fn run_beside_commands<F: Future>(
         };
         nervix_primitives::task::consume_budget().await;
         match command {
-            Some(ProcessorBranchCommand::Inspect { response }) => answer_branch_state(
-                response,
-                boundary.incarnation,
-                boundary.events,
-                boundary.held.clone(),
-            ),
+            Some(ProcessorBranchCommand::Inspect { response }) => {
+                answer_branch_state(response, boundary.held.clone());
+            }
             Some(ProcessorBranchCommand::Checkpoint { purpose, response }) => {
                 if boundary.checkpoints.answer(purpose) {
                     response
@@ -260,8 +255,7 @@ fn step_beside_commands<F: Future>(
 }
 
 /// Runs one event of a branch task beside the branch's commands, and evaluates to the event's output,
-/// or to `None` once the drop that destroys the processor threw the event away. The branch counts
-/// the event among those it handled.
+/// or to `None` once the drop that destroys the processor threw the event away.
 ///
 /// `$event` builds the event's future over `$node`: the branch's one processor, or `None` when the
 /// branch holds none, which [`BranchCommands::take_processor`] takes out of the branch for the event
@@ -270,10 +264,10 @@ fn step_beside_commands<F: Future>(
 /// awaiting it would. A function that took the future, or a closure building it, would move it into
 /// the function's own future, once more for every layer, on every event.
 macro_rules! beside_commands {
-    ($commands:ident, $branch:ident, $events:ident, $now:expr, |$node:ident| $event:expr) => {{
+    ($commands:ident, $branch:ident, $now:expr, |$node:ident| $event:expr) => {{
         let mut taken = $commands.take_processor(&mut $branch);
         let now = $now;
-        let boundary = $commands.begin(taken.as_mut(), &mut $events, now);
+        let boundary = $commands.boundary(taken.as_mut(), now);
         let output = {
             let $node = taken.as_mut();
             $commands.beside(::std::pin::pin!($event), &boundary).await
@@ -295,7 +289,6 @@ pub(super) struct BranchCommands {
     runtime: Runtime,
     domain: DomainName,
     processor: ModelName,
-    incarnation: u64,
     state_memory: Option<PendingStateMemory>,
 }
 
@@ -385,7 +378,6 @@ impl BranchCommands {
             runtime: context.runtime_handle.clone(),
             domain: context.domain.clone(),
             processor: identity.processor.clone(),
-            incarnation: identity.incarnation,
             state_memory: matches!(
                 branch.owner.node.kind,
                 ModelKind::Reorderer | ModelKind::Correlator
@@ -458,20 +450,6 @@ impl BranchCommands {
         branch.processors.remove(&self.processor)
     }
 
-    /// What the branch answers its commands with while its next event runs over `node`: what the
-    /// processor held at `now`, as the event began. The branch counts the event among those it
-    /// handled.
-    pub(super) fn begin(
-        &self,
-        node: Option<&mut RelayProcessorNode>,
-        events: &mut HandledEvents,
-        now: Timestamp,
-    ) -> EventBoundary {
-        let began = *events;
-        events.record();
-        self.boundary(node, began, now)
-    }
-
     /// Drives `event`, which runs over the processor [`Self::take_processor`] took, to its end
     /// beside the branch's commands, answering them from `boundary`. The drop that destroys the
     /// processor throws the event away where it waits and returns `None`: the branch keeps the drop,
@@ -525,11 +503,7 @@ impl BranchCommands {
             reason = "the retained processor branch takes up its kept commands between its events"
         )
     )]
-    pub(super) async fn answer_kept(
-        &mut self,
-        branch: &mut BranchRuntime,
-        events: HandledEvents,
-    ) -> Option<BranchStop> {
+    pub(super) async fn answer_kept(&mut self, branch: &mut BranchRuntime) -> Option<BranchStop> {
         loop {
             if let Some(response) = self.dropped.take() {
                 let mode = ProcessorBranchStopMode::Discard(response);
@@ -547,7 +521,7 @@ impl BranchCommands {
                     return Some(BranchStop::ending(ProcessorBranchStopMode::Detach));
                 }
             };
-            let Some(result) = Box::pin(self.checkpoint(branch, events, purpose)).await else {
+            let Some(result) = Box::pin(self.checkpoint(branch, purpose)).await else {
                 // A drop threw the checkpoint away: the branch's end answers its requester, and
                 // the next turn takes the drop.
                 continue;
@@ -563,7 +537,6 @@ impl BranchCommands {
     async fn checkpoint(
         &mut self,
         branch: &mut BranchRuntime,
-        events: HandledEvents,
         purpose: ProcessorCheckpointPurpose,
     ) -> Option<OwnershipHandoffResult<()>> {
         let clock = match branch.domain_clock.snapshot() {
@@ -578,8 +551,7 @@ impl BranchCommands {
         };
         let now = clock.now();
         let mut node = self.take_processor(branch);
-        // A checkpoint is not one of the events the branch counts.
-        let boundary = self.boundary(node.as_mut(), events, now);
+        let boundary = self.boundary(node.as_mut(), now);
         let result = {
             let checkpointed = node.as_mut();
             let running = &mut *branch;
@@ -595,12 +567,11 @@ impl BranchCommands {
         result
     }
 
-    /// What the branch answers its commands with while an event runs over `node`: what the
-    /// processor held at `now`, once the branch had handled `events`.
-    fn boundary(
+    /// What the branch answers its commands with while its next event runs over `node`: what the
+    /// processor held at `now`, as the event began.
+    pub(super) fn boundary(
         &self,
         node: Option<&mut RelayProcessorNode>,
-        events: HandledEvents,
         now: Timestamp,
     ) -> EventBoundary {
         let held = match node {
@@ -616,8 +587,6 @@ impl BranchCommands {
             None => HeldRowsView::Unsupported,
         };
         EventBoundary {
-            incarnation: self.incarnation,
-            events,
             held,
             checkpoints: self.checkpoints,
         }

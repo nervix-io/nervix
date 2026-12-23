@@ -50,9 +50,8 @@ impl Runtime {
     ) -> ReadResult<StateTablePage> {
         // A stopped domain runs neither a unit nor a branch table. That no unit runs is what its
         // reader has to learn.
-        let unit = HeldUnit {
-            reads: self.processor_unit_reads(read.domain, processor, read.unit)?,
-        };
+        let unit = NodeUnitRef::new(processor.clone(), read.unit);
+        let unit = self.held_unit(read.domain, &unit)?;
         let branches = branches.published(self, read, processor)?;
         match (processor.kind, section) {
             (ModelKind::Reorderer, ProcessorStateSection::Pending) => {
@@ -80,13 +79,12 @@ impl Runtime {
         }
     }
 
-    /// Where the task of one processor unit takes its reads.
-    pub(super) fn processor_unit_reads(
+    /// The task that runs the branches of one processor unit on this node.
+    pub(super) fn held_unit(
         &self,
         domain: &DomainName,
-        processor: &NodeRef,
-        unit: Unit,
-    ) -> ReadResult<mpsc::Sender<ProcessorUnitRead>> {
+        unit: &NodeUnitRef,
+    ) -> ReadResult<HeldUnit> {
         let execution = self
             .inner
             .executions
@@ -94,9 +92,11 @@ impl Runtime {
             .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?;
         let task = execution
             .node_tasks
-            .get(&NodeUnitRef::new(processor.clone(), unit))
+            .get(unit)
             .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?;
-        Ok(task.reads.clone())
+        Ok(HeldUnit {
+            reads: task.reads.clone(),
+        })
     }
 }
 
@@ -146,7 +146,7 @@ impl HeldRowsView {
 }
 
 /// The task that runs the branches of one processor unit.
-struct HeldUnit {
+pub(super) struct HeldUnit {
     reads: mpsc::Sender<ProcessorUnitRead>,
 }
 
@@ -169,25 +169,47 @@ impl HeldUnit {
     }
 
     async fn held_rows(&self, key: Option<BranchKey>) -> ReadResult<Option<HeldRowsView>> {
-        let mut running = self.find(&key).await?;
+        match self.find(&key).await? {
+            Some(running) => self.rows_of(running).await,
+            None => Ok(None),
+        }
+    }
+
+    /// What the branch the unit runs as `running` held at the end of its last event. Once that
+    /// branch has ended, this tells what the branch that took its place holds, if there is one.
+    pub(super) async fn rows_of(
+        &self,
+        mut running: SelectedStateBranch,
+    ) -> ReadResult<Option<HeldRowsView>> {
         loop {
             nervix_primitives::task::consume_budget().await;
-            let Some(asked) = running else {
-                return Ok(None);
-            };
-            let error = match inspect_branch_view(asked.task()).await {
-                Ok(view) => return Ok(Some(view.held)),
+            let error = match inspect_branch_view(running.task()).await {
+                Ok(held) => return Ok(Some(held)),
                 Err(error) => error,
             };
             // A unit takes a branch from its registry before it stops the branch's task. It now
             // runs none for the key, or another one. A task that ended without that stays listed,
             // and nothing can say what its branch holds.
-            running = self.find(&key).await?;
-            if let Some(listed) = &running
-                && Arc::ptr_eq(&listed.slot, &asked.slot)
-            {
+            let Some(listed) = self.find(&running.key).await? else {
+                return Ok(None);
+            };
+            if Arc::ptr_eq(&listed.slot, &running.slot) {
                 return Err(error.change_context(ProcessorStatePageError::Branch));
             }
+            running = listed;
+        }
+    }
+
+    /// Every branch the unit runs, in no particular order.
+    pub(super) async fn running(&self) -> ReadResult<Vec<SelectedStateBranch>> {
+        let (response, running) = oneshot::channel();
+        self.reads
+            .send(ProcessorUnitRead::ListStateBranches { response })
+            .await
+            .map_err(|_| Report::new(ProcessorStatePageError::Unavailable))?;
+        match running.await {
+            Ok(running) => running.map_err(unanswered_unit),
+            Err(_) => Err(Report::new(ProcessorStatePageError::Unavailable)),
         }
     }
 
@@ -209,9 +231,7 @@ impl HeldUnit {
 }
 
 /// Why a unit did not tell which branches it runs.
-pub(super) fn unanswered_unit(
-    error: Report<BranchStateReadError>,
-) -> Report<ProcessorStatePageError> {
+fn unanswered_unit(error: Report<BranchStateReadError>) -> Report<ProcessorStatePageError> {
     let context = match error.current_context() {
         BranchStateReadError::Unrestored => ProcessorStatePageError::Unrestored,
         _ => ProcessorStatePageError::Branch,

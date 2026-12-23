@@ -2019,6 +2019,7 @@ impl Application {
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
         service.register_materialized_inspection_interconnect_handlers()?;
         service.register_processor_inspection_interconnect_handler()?;
+        service.register_state_table_interconnect_handler()?;
         service.register_state_replication_interconnect_handlers()?;
 
         let describe_relay_service = service.clone();

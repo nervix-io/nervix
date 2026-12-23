@@ -2101,18 +2101,14 @@ mod runtime_error_event_properties;
 
 mod state_inspection;
 pub use state_inspection::{
-    MaterializedKeyCatalogResponse, MaterializedPartitionFilter, MaterializedStatePageBody,
-    MaterializedStatePageDescriptor, MaterializedStatePageGroup, MaterializedStatePageReply,
-    MaterializedStatePageTransfer, ProcessorStatePageDescriptor, ProcessorStatePageReply,
-    ProcessorStateRunTransfer, ProcessorStateSectionTransfer, ReadMaterializedKeyCatalog,
-    ReadMaterializedStatePage, ReadPartitionedMaterializedStatePage, ReadProcessorStatePage,
-    StatePageBody,
+    CountMaterializedState, CountProcessorState, MaterializedKeyCatalogResponse,
+    MaterializedPartitionFilter, ReadMaterializedKeyCatalog, StateCountsResponse,
 };
 
 mod state_table_read;
 pub use state_table_read::{
-    ReadStateTablePage, StateTableCopies, StateTableDescriptorRoom, StateTablePageDescriptor,
-    StateTablePageReply, StateTableRunTransfer,
+    ReadStateTablePage, StatePageBody, StateTableCopies, StateTableDescriptorRoom,
+    StateTablePageDescriptor, StateTablePageReply, StateTableRunTransfer,
 };
 
 mod wasm_state_inspection;

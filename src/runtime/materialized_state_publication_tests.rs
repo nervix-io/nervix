@@ -128,7 +128,6 @@ fn assert_records(
 fn established_updates_retain_membership_and_arrow_payloads_and_keep_timestamp_ties() {
     let first = row(1, -2, 4);
     let state = Arc::new(ReplicatedMaterializedRelayState::new(
-        1,
         placement(),
         first.arrow_schema(),
     ));
@@ -212,7 +211,6 @@ async fn materialized_branch_eviction_withdraws_its_record_before_recreation() {
         .assured("the branch installs")
         .into_inner();
     let state = Arc::new(ReplicatedMaterializedRelayState::new(
-        1,
         placed.clone(),
         row(1, 1, 1).arrow_schema(),
     ));
@@ -238,7 +236,6 @@ async fn materialized_branch_eviction_withdraws_its_record_before_recreation() {
 fn eviction_ends_retained_publications_and_recreation_gets_a_fresh_lifetime() {
     let first = row(1, 1, 1);
     let state = Arc::new(ReplicatedMaterializedRelayState::new(
-        1,
         placement(),
         first.arrow_schema(),
     ));
@@ -374,7 +371,6 @@ async fn rebinding_reseals_the_current_revision_under_its_current_fence() {
     let runtime = super::super::Runtime::new();
     let first = row(1, 1, 1);
     let state = Arc::new(ReplicatedMaterializedRelayState::new(
-        1,
         placement(),
         first.arrow_schema(),
     ));
@@ -427,7 +423,6 @@ fn bolero_materialized_sequences_preserve_selection_lifetimes_and_complete_snaps
             let snapshot_runtime = super::super::Runtime::new();
             let first = row(0, 0, 0);
             let state = Arc::new(ReplicatedMaterializedRelayState::new(
-                1,
                 placement(),
                 first.arrow_schema(),
             ));
@@ -548,7 +543,6 @@ fn bolero_materialized_sequences_preserve_selection_lifetimes_and_complete_snaps
                     );
                 }
                 let recovered = Arc::new(ReplicatedMaterializedRelayState::restored(
-                    1,
                     placement(),
                     first.arrow_schema(),
                     restored,
@@ -585,7 +579,6 @@ mod shuttle_checks {
 
     fn capture_update_eviction() {
         let state = Arc::new(ReplicatedMaterializedRelayState::new(
-            1,
             placement(),
             row(1, 1, 1).arrow_schema(),
         ));
@@ -673,7 +666,6 @@ mod shuttle_checks {
 
     fn assignment_swap() {
         let state = Arc::new(ReplicatedMaterializedRelayState::new(
-            1,
             placement(),
             row(1, 1, 1).arrow_schema(),
         ));
@@ -796,11 +788,10 @@ mod shuttle_checks {
 }
 
 #[test]
-fn inspection_and_backup_capture_share_carriers_within_the_resolved_metadata_budget() {
+fn an_inspection_and_a_backup_capture_share_carriers_within_the_metadata_budget() {
     let executor = nervix_execution::Executor::default();
     let record = row(1, 1, 1);
     let state = Arc::new(ReplicatedMaterializedRelayState::new(
-        1,
         placement(),
         record.arrow_schema(),
     ));
@@ -826,28 +817,19 @@ fn inspection_and_backup_capture_share_carriers_within_the_resolved_metadata_bud
             .assured("each branch is new");
     }
     let read = ReplicatedMaterializedRelayState::read(&state);
-    // Inspection admits the row views it counted before it captures them.
-    let views = executor
-        .try_reserve(
-            nervix_execution::MemoryClass::Bulk,
-            u64::try_from(
-                read.inspection_records() * std::mem::size_of::<MaterializedGenerationRecord>(),
-            )
-            .assured("a bounded fixture's views fit u64"),
-        )
-        .assured("the bulk budget admits the counted row views");
-    let captured = read
-        .capture_for_inspection(views)
-        .assured("inspection admits row views independently of backup grouping metadata");
-    let generation = &captured.0;
-    assert_eq!(generation.records().len(), count);
-    assert!(
-        generation
-            .records()
-            .iter()
-            .all(|captured| { Arc::ptr_eq(captured.row.batch(), record.batch()) }),
-        "the capture shares every original Arrow carrier"
-    );
+    let inspected = read.with_rows(|most, rows| {
+        assert_eq!(most, count, "every branch of the publication has its row");
+        let mut inspected = 0;
+        for (_branch, row) in rows {
+            assert!(
+                Arc::ptr_eq(row.batch(), record.batch()),
+                "an inspection shares every original Arrow carrier"
+            );
+            inspected += 1;
+        }
+        inspected
+    });
+    assert_eq!(inspected, count);
     let (backup, _charge) = read
         .capture_for_backup(&executor)
         .expect("the relay and state-read budgets admit the shared row views");
@@ -883,7 +865,6 @@ fn materialized_memory_follows_replaced_and_removed_records_while_a_capture_hold
     };
     let first = make(1, 1);
     let state = Arc::new(ReplicatedMaterializedRelayState::counted(
-        1,
         placement(),
         first.arrow_schema(),
         &runtime,

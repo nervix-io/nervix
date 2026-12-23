@@ -1472,6 +1472,15 @@ impl ForcedRuntimeStateRecoveryTransition<'_> {
 }
 
 impl RuntimeStatePlacement {
+    /// Whether this places what one branch keeps of the state `unit` places, or `unit` itself.
+    pub(in crate::runtime) fn is_of_unit(&self, unit: &Self) -> bool {
+        self.domain == unit.domain
+            && self.state == unit.state
+            && self.kind == unit.kind
+            && self.identifier == unit.identifier
+            && self.unit == unit.unit
+    }
+
     pub(in crate::runtime) fn as_storage_key(&self) -> Vec<u8> {
         let mut key = Vec::new();
         key.extend_from_slice(self.domain.as_str().as_bytes());

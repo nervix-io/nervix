@@ -149,8 +149,19 @@ pub(super) enum WindowPublishedSnapshot {
     Sealed(SealedWindowSnapshot),
 }
 
+impl WindowPublishedSnapshot {
+    /// The window's rows, when the publication holds them: a live copy does, and a checkpoint does
+    /// once its branch has continued from it.
+    pub(super) fn rows(&self) -> Option<&WindowProcessorStateSnapshot> {
+        match self {
+            Self::Live(window) => Some(window),
+            Self::Sealed(sealed) => sealed.restored.as_ref(),
+        }
+    }
+}
+
 /// The checkpoint stays sealed for readers until the branch publishes its next live copy.
-/// Opening it for a branch adds the resident measurement without replacing the checkpoint.
+/// Opening it for a branch adds the branch's own copy of its rows without replacing the checkpoint.
 #[derive(Debug)]
 pub(super) struct SealedWindowSnapshot {
     payload: StdArc<SealedWindowBytes>,
@@ -1240,6 +1251,26 @@ pub(in crate::runtime) async fn decode_window_processor_layout(
     })
 }
 
+impl Generation<Option<WindowPublishedSnapshot>> {
+    /// Adds what the branch keeps in memory for the window it published.
+    pub(super) fn measure_memory(&self, memory: &mut super::state_memory::StateMemoryMeasure) {
+        match &self.value {
+            Some(WindowPublishedSnapshot::Live(snapshot)) => {
+                memory.add_private(snapshot.live_private_bytes);
+                snapshot.measure_columns(memory);
+            }
+            Some(WindowPublishedSnapshot::Sealed(sealed)) => {
+                memory.add_private(sealed.private_bytes());
+                if let Some(restored) = &sealed.restored {
+                    memory.add_private(restored.live_private_bytes);
+                    restored.measure_columns(memory);
+                }
+            }
+            None => {}
+        }
+    }
+}
+
 impl ReplicatedWindowProcessorState {
     pub(super) fn counted(
         placement: RuntimeStatePlacement,
@@ -1247,23 +1278,8 @@ impl ReplicatedWindowProcessorState {
         runtime: &super::Runtime,
     ) -> Self {
         let line = super::state_memory::line(runtime.executor());
-        Self::from_checkpoint(placement, initial, Some(&line)).account(
-            runtime,
-            |generation, memory| match &generation.value {
-                Some(WindowPublishedSnapshot::Live(snapshot)) => {
-                    memory.add_private(snapshot.live_private_bytes);
-                    snapshot.measure_columns(memory);
-                }
-                Some(WindowPublishedSnapshot::Sealed(sealed)) => {
-                    memory.add_private(sealed.private_bytes());
-                    if let Some(restored) = &sealed.restored {
-                        memory.add_private(restored.live_private_bytes);
-                        restored.measure_columns(memory);
-                    }
-                }
-                None => {}
-            },
-        )
+        Self::from_checkpoint(placement, initial, Some(&line))
+            .account(runtime, Generation::measure_memory)
     }
 
     /// The window state of `placement`, publishing `initial` as its sealed snapshot. The snapshot

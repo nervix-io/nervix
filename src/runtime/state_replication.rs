@@ -116,26 +116,6 @@ pub(crate) use routing::StateReplicationRequest;
 pub(in crate::runtime) use tasks::{CheckpointWriter, StateSnapshotTasks};
 
 impl Runtime {
-    /// One process-local lifetime per constructed state, without changing record publication.
-    fn next_materialized_inspection_instance(&self) -> u64 {
-        let instances = &self.inner.inspection_instances;
-        let mut current = instances.load(Ordering::Relaxed);
-        loop {
-            let next = current
-                .checked_add(1)
-                .assured("one node process cannot construct 2^64 materialized state lifetimes");
-            match instances.compare_exchange_weak(
-                current,
-                next,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(previous) => return previous,
-                Err(observed) => current = observed,
-            }
-        }
-    }
-
     /// Persist the branch lifecycle an owner formed, hold it as the lifecycle replicas
     /// synchronize, and offer it to them.
     pub(super) fn persist_branch_lru_snapshot(
@@ -2632,7 +2612,6 @@ impl Runtime {
             }
         };
         let state = ReplicatedMaterializedRelayState::restored_counted(
-            self.next_materialized_inspection_instance(),
             placement.clone(),
             schema.clone(),
             restored,
@@ -2676,7 +2655,6 @@ impl Runtime {
             let state = match prepared {
                 Some((_, prepared)) => prepared,
                 None => Arc::new(ReplicatedMaterializedRelayState::counted(
-                    self.next_materialized_inspection_instance(),
                     placement.clone(),
                     schema,
                     self,

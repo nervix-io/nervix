@@ -148,7 +148,6 @@ struct MaterializedPublications {
 
 #[derive(Debug)]
 pub(super) struct ReplicatedMaterializedRelayState {
-    inspection_instance: u64,
     placement: RuntimeStatePlacement,
     schema: StdArc<arrow_schema::Schema>,
     assignment: StateAssignmentAuthority,
@@ -254,22 +253,20 @@ impl ReplicatedMaterializedRelayState {
     /// it continues that history instead of starting a new one beside it.
     #[cfg(test)]
     pub(super) fn restored(
-        inspection_instance: u64,
         placement: RuntimeStatePlacement,
         schema: StdArc<arrow_schema::Schema>,
         restored: RestoredMaterializedSnapshot,
     ) -> Self {
-        Self::new(inspection_instance, placement, schema).install_restored(restored)
+        Self::new(placement, schema).install_restored(restored)
     }
 
     pub(super) fn restored_counted(
-        inspection_instance: u64,
         placement: RuntimeStatePlacement,
         schema: StdArc<arrow_schema::Schema>,
         restored: RestoredMaterializedSnapshot,
         runtime: &super::Runtime,
     ) -> Self {
-        Self::new(inspection_instance, placement, schema)
+        Self::new(placement, schema)
             .account(runtime)
             .install_restored(restored)
     }
@@ -330,12 +327,11 @@ impl ReplicatedMaterializedRelayState {
     }
 
     pub(super) fn counted(
-        inspection_instance: u64,
         placement: RuntimeStatePlacement,
         schema: StdArc<arrow_schema::Schema>,
         runtime: &super::Runtime,
     ) -> Self {
-        Self::new(inspection_instance, placement, schema).account(runtime)
+        Self::new(placement, schema).account(runtime)
     }
 
     fn claim_restored_buffers(&self, restored: &RestoredMaterializedSnapshot) {
@@ -353,12 +349,10 @@ impl ReplicatedMaterializedRelayState {
     }
 
     pub(super) fn new(
-        inspection_instance: u64,
         placement: RuntimeStatePlacement,
         schema: StdArc<arrow_schema::Schema>,
     ) -> Self {
         Self {
-            inspection_instance,
             placement,
             schema,
             assignment: StateAssignmentAuthority::default(),
@@ -470,10 +464,6 @@ impl ReplicatedMaterializedRelayState {
 }
 
 impl MaterializedRelayStateRead {
-    pub(super) fn inspection_instance(&self) -> u64 {
-        self.state.inspection_instance
-    }
-
     pub(super) fn placement(&self) -> &RuntimeStatePlacement {
         &self.state.placement
     }
@@ -551,52 +541,6 @@ impl MaterializedRelayStateRead {
         self.state
             .assignment
             .serialize_with(|binding| self.capture_generation(binding.fence()))
-    }
-
-    /// How many records this state holds now: the row views capturing it copies.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            observer,
-            reason = "operator inspection counts the row views it is about to admit"
-        )
-    )]
-    pub(super) fn inspection_records(&self) -> usize {
-        self.state.publications.entries.load().len()
-    }
-
-    /// Capture the shared row views an operator inspects into `charge`, memory the inspection
-    /// admitted for [`Self::inspection_records`] of them, and give that charge back with them.
-    /// Records added since they were counted grow the charge as the inspection requires: drawn
-    /// from the inspection's allowance, a share without room for them runs it again within a
-    /// larger one.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            observer,
-            reason = "operator inspection captures admitted shared row views"
-        )
-    )]
-    pub(super) fn capture_for_inspection(
-        &self,
-        charge: Reservation,
-    ) -> Result<(MaterializedGeneration, Reservation), Report<MaterializedSnapshotError>> {
-        self.state.assignment.serialize_with(|binding| {
-            let records = self.state.publications.entries.load().len();
-            let bytes = records
-                .checked_mul(std::mem::size_of::<MaterializedGenerationRecord>())
-                .ok_or_else(|| {
-                    Report::new(MaterializedSnapshotError::MetadataAddressability { records })
-                })?;
-            let bytes = u64::try_from(bytes).map_err(|_| {
-                Report::new(MaterializedSnapshotError::MetadataAddressability { records })
-            })?;
-            let mut charge = charge;
-            charge
-                .grow_to(bytes.max(1))
-                .change_context(MaterializedSnapshotError::Admission)?;
-            Ok((self.capture_generation(binding.fence()), charge))
-        })
     }
 
     /// What [`Self::capture_for_backup`] would charge now: the row-view and grouping arrays of
@@ -914,6 +858,29 @@ impl MaterializedRelayStateRead {
                 .filter(|(_, published)| published.load().is_some())
                 .map(|(key, _)| key),
         )
+    }
+
+    /// Calls `with` with every row this unit holds, each with its branch, and with the most rows
+    /// there are. They are read from one immutable publication of the unit's branches: no branch
+    /// appears or leaves while they are read, and a row that is replaced meanwhile is read as it
+    /// stands when its turn comes.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            observer,
+            reason = "operator inspection reads published rows without holding up their owner"
+        )
+    )]
+    pub(super) fn with_rows<R>(
+        &self,
+        with: impl FnOnce(usize, &mut dyn Iterator<Item = (&Option<BranchKey>, RuntimeRow)>) -> R,
+    ) -> R {
+        let entries = self.state.publications.entries.load_full();
+        let mut rows = entries.iter().filter_map(|(key, published)| {
+            let resident = published.load_full()?;
+            Some((key, resident.row.clone()))
+        });
+        with(entries.len(), &mut rows)
     }
 }
 
@@ -1298,7 +1265,6 @@ mod tests {
         let row = timestamped_row(1);
         let schema = row.arrow_schema();
         let owner = Arc::new(ReplicatedMaterializedRelayState::new(
-            1,
             test_placement("state"),
             schema.clone(),
         ));
@@ -1324,7 +1290,6 @@ mod tests {
             .assured("alpha advances");
         let restored = captured_revision(&executor, &owner);
         let replica = Arc::new(ReplicatedMaterializedRelayState::restored(
-            1,
             test_placement("state"),
             schema,
             restored,
@@ -1400,7 +1365,6 @@ mod tests {
         let first = test_runtime_row([("value".to_string(), RuntimeValue::I64(1))]);
         let schema = first.arrow_schema();
         let state = Arc::new(ReplicatedMaterializedRelayState::new(
-            1,
             test_placement("tenant_state"),
             schema.clone(),
         ));
@@ -1537,7 +1501,6 @@ mod tests {
             restored
         };
         let state = Arc::new(ReplicatedMaterializedRelayState::restored(
-            1,
             placement,
             schema.clone(),
             generation(10, 50, old_row),
@@ -1588,7 +1551,6 @@ mod tests {
         )]);
         let schema = record.arrow_schema();
         let state = Arc::new(ReplicatedMaterializedRelayState::new(
-            1,
             placement.clone(),
             schema.clone(),
         ));
@@ -1626,7 +1588,7 @@ mod tests {
         .await
         .assured("the sealed generation should open");
         let restored = Arc::new(ReplicatedMaterializedRelayState::restored(
-            1, placement, schema, restored,
+            placement, schema, restored,
         ));
         let read = ReplicatedMaterializedRelayState::read(&restored);
 
@@ -1650,7 +1612,6 @@ mod tests {
             ("score".to_string(), RuntimeValue::I64(42)),
         ]);
         let state = Arc::new(ReplicatedMaterializedRelayState::new(
-            1,
             test_placement("profiles"),
             record.arrow_schema(),
         ));
@@ -1699,7 +1660,6 @@ mod tests {
         )]);
         let schema = first.arrow_schema();
         let state = Arc::new(ReplicatedMaterializedRelayState::new(
-            1,
             placement.clone(),
             schema.clone(),
         ));
@@ -1750,7 +1710,6 @@ mod tests {
             RuntimeValue::String("ready".to_string()),
         )]);
         let state = Arc::new(ReplicatedMaterializedRelayState::new(
-            1,
             placement,
             record.arrow_schema(),
         ));
@@ -1797,7 +1756,6 @@ mod tests {
         )]);
         let schema = record.arrow_schema();
         let state = Arc::new(ReplicatedMaterializedRelayState::new(
-            1,
             placement.clone(),
             schema.clone(),
         ));
@@ -1834,7 +1792,6 @@ mod tests {
 
         // A replica that already followed the eviction refuses the generation from before it.
         let replica_state = Arc::new(ReplicatedMaterializedRelayState::new(
-            1,
             placement.clone(),
             schema.clone(),
         ));
@@ -1888,7 +1845,6 @@ mod tests {
                 RuntimeValue::String("ready".to_string()),
             )]);
             let state = Arc::new(ReplicatedMaterializedRelayState::new(
-                1,
                 test_placement("tenant_state"),
                 record.arrow_schema(),
             ));
@@ -1963,7 +1919,6 @@ mod tests {
             check_interleavings(|| {
                 let row = timestamped_row(1);
                 let state = Arc::new(ReplicatedMaterializedRelayState::new(
-                    1,
                     test_placement("state"),
                     row.arrow_schema(),
                 ));

@@ -29,7 +29,7 @@ use nervix_consensus::{CONTINUATION_KEY_LEN, ContinuationSecret};
 use nervix_crypto::{aead, random};
 use nervix_models::{
     ClusterNodeName, DomainName, FieldName, NodeRef, PartitionEpochNumber, SchemaFingerprint,
-    StateInspectionBranchSelection, StateTablePosition, Unit, WasmStateEntryKey,
+    StateInspectionBranchSelection, StateTablePosition, Unit, WasmStateBinding, WasmStateEntryKey,
 };
 use nervix_primitives::sync::Mutex;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -70,12 +70,17 @@ pub(crate) struct StateInspectionCursor {
     pub(crate) position: Option<StateTablePosition>,
 }
 
-/// A WASM processor read's position: the last branch entry it returned, under the committed
-/// control revision whose guest-state lifetimes the read was planned at.
+/// How far a read of a WASM processor's guest state has come: the last branch entry it returned.
+///
+/// The read goes on from that entry whatever its guests have saved and whichever branches a reset
+/// has started again since. It is a position among the guest states of one state identity, which
+/// the pinned module is part of, and whose branches one partition count divides.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WasmStateInspectionCursor {
-    pub(crate) control_revision: u64,
+    pub(crate) schema: SchemaFingerprint,
+    pub(crate) binding: WasmStateBinding,
+    pub(crate) epoch: PartitionEpochNumber,
     pub(crate) unit: Unit,
     pub(crate) after: WasmStateEntryKey,
 }
@@ -589,7 +594,7 @@ mod tests {
 
 #[cfg(test)]
 mod wasm_tests {
-    use nervix_models::{BranchKeyFingerprint, ModelKind, WasmProcessorName};
+    use nervix_models::{BranchKeyFingerprint, ModelKind, ResourceName, WasmProcessorName};
 
     use super::{test_support::*, *};
 
@@ -604,7 +609,13 @@ mod wasm_tests {
 
     fn cursor() -> WasmStateInspectionCursor {
         WasmStateInspectionCursor {
-            control_revision: 31,
+            schema: SchemaFingerprint::from_digest([7; 32]),
+            binding: WasmStateBinding {
+                resource: ResourceName::parse("counting_guests").assured("valid resource"),
+                version: 4,
+                file: "counting.wasm".to_string(),
+            },
+            epoch: PartitionEpochNumber::FIRST.next(),
             unit: Unit::partition(3),
             after: WasmStateEntryKey(Some(BranchKeyFingerprint::new([29; 32]))),
         }
@@ -656,7 +667,13 @@ mod wasm_tests {
                     BranchKeyFingerprint::new(std::array::from_fn(|_| arbitrary.entropy().byte()));
                 let scope = wasm_scope(arbitrary.name());
                 let original = WasmStateInspectionCursor {
-                    control_revision: arbitrary.positive_u64().get(),
+                    schema: arbitrary.schema_fingerprint(),
+                    binding: WasmStateBinding {
+                        resource: arbitrary.name(),
+                        version: arbitrary.entropy().any_u64(),
+                        file: arbitrary.name::<ModelName>().as_str().to_string(),
+                    },
+                    epoch: PartitionEpochNumber::new(arbitrary.positive_u64()),
                     unit: if arbitrary.entropy().flag() {
                         Unit::SINGLE
                     } else {

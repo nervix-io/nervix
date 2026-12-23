@@ -9,10 +9,12 @@ use arrow_array::{Array as _, ArrayRef, FixedSizeListArray, Int64Array, StringAr
 use error_stack::Report;
 use futures_util::stream;
 use nervix_interconnect::{
-    FetchStateCheckpoint, IncomingByteStream, ReadMaterializedStatePage, RequestError,
-    StateCheckpointRead, StreamHandlerError, StreamingResponse,
+    FetchStateCheckpoint, IncomingByteStream, ReadStateTablePage, RequestError,
+    StateCheckpointRead, StateTableCopies, StreamHandlerError, StreamingResponse,
 };
-use nervix_models::{RemoteRuntimeField, RemoteRuntimeValue, StateInspectionBranchSelection, Unit};
+use nervix_models::{
+    PartitionEpochNumber, RemoteRuntimeField, RemoteRuntimeValue, StateTableRef, Unit,
+};
 
 use super::*;
 
@@ -248,17 +250,14 @@ fn serve(transport: &Transport, revision: u64, fixture: CheckpointFixture) {
         .assured("one typed checkpoint stream handler per owner lifetime");
     let executor = Executor::default();
     transport
-        .register_stream_handler::<ReadMaterializedStatePage, _, _>(move |context, request| {
+        .register_stream_handler::<ReadStateTablePage, _, _>(move |context, request| {
             let executor = executor.clone();
             async move {
                 assert_eq!(context.peer_node_id().as_str(), "client");
-                assert_eq!(request.control_revision, revision);
-                assert_eq!(request.unit, Unit::SINGLE);
-                assert_eq!(request.schema, SchemaFingerprint::from_digest([7; 32]));
-                assert_eq!(request.max_rows, 3);
-                assert_eq!(request.selection, StateInspectionBranchSelection::All);
+                assert_eq!(request, page_request("server", revision));
                 let payload = large_arrow_batch();
-                assert!(u64::try_from(payload.len()).assured("fixture size") <= request.max_bytes);
+                let max_bytes = usize::try_from(request.max_bytes).assured("the bound fits usize");
+                assert!(payload.len() <= max_bytes);
                 let bytes = executor
                     .charge_owned(MemoryClass::Bulk, payload)
                     .await
@@ -332,6 +331,31 @@ fn materialized_inspection_pages_recover_after_partition_and_lost_stream_chunks(
     });
 }
 
+/// The read of one page from the process that owns the fixture's records at `revision`.
+fn page_request(owner: &str, revision: u64) -> ReadStateTablePage {
+    let relay = RelayName::parse("profiles").assured("fixture relay");
+    let owner = ClusterNodeName::parse(owner).assured("valid fixture node");
+    let epoch = std::num::NonZeroU64::new(revision).assured("fixture revisions are positive");
+    ReadStateTablePage {
+        domain: DomainName::parse("simulated").assured("fixture domain"),
+        table: StateTableRef::Relay(relay),
+        unit: Unit::SINGLE,
+        schema: SchemaFingerprint::from_digest([7; 32]),
+        epoch: PartitionEpochNumber::new(epoch),
+        copies: StateTableCopies::Held,
+        names_every_branch: false,
+        where_clause: None,
+        after: None,
+        until: None,
+        max_rows: std::num::NonZeroU64::new(3).assured("three is positive"),
+        max_bytes: 4 * 1024 * 1024,
+        preferred_body_bytes: 4 * 1024 * 1024,
+        examines_for: Duration::from_secs(5),
+        begins_within: Duration::from_secs(10),
+        target: ClusterNodeIdentity::new(owner, ClusterNodeIncarnation::new(revision)),
+    }
+}
+
 async fn open_state_stream(
     client: &Transport,
     peer: &ClusterNodeName,
@@ -343,23 +367,7 @@ async fn open_state_stream(
         client
             .request_stream_by(
                 peer,
-                ReadMaterializedStatePage {
-                    domain: DomainName::parse("simulated").assured("fixture domain"),
-                    relay: RelayName::parse("profiles").assured("fixture relay"),
-                    unit: Unit::SINGLE,
-                    control_revision: revision,
-                    schema: SchemaFingerprint::from_digest([7; 32]),
-                    selection: StateInspectionBranchSelection::All,
-                    where_clause: None,
-                    after: None,
-                    max_rows: 3,
-                    max_bytes: 4 * 1024 * 1024,
-                    remaining: None,
-                    target: ClusterNodeIdentity::new(
-                        peer.clone(),
-                        ClusterNodeIncarnation::new(revision),
-                    ),
-                },
+                page_request(peer.as_str(), revision),
                 // An inspection read waits as long as the session that asked for it does.
                 nervix_interconnect::ExchangeDeadline::Caller(
                     nervix_primitives::time::Instant::now() + Duration::from_secs(10),

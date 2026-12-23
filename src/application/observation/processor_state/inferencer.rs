@@ -50,19 +50,6 @@ pub(super) async fn prepare(
         .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?
 }
 
-/// The metadata a layout admitted before it takes the processor out of its domain.
-struct MeasuredLayout {
-    moving_partitions: Option<nervix_models::ResolvedParametrizerPartitions>,
-    sections: Vec<SectionLayout>,
-    memory: Reservation,
-}
-
-/// How measuring a layout's metadata went: admitted, or short of room in its class.
-enum Measured {
-    Admitted(MeasuredLayout),
-    Short { needed: u64 },
-}
-
 /// One attempt at a layout. Only the last step takes the processor out of `domain`, so an attempt
 /// short of room hands the domain back whole.
 fn layout(
@@ -71,9 +58,9 @@ fn layout(
     memory: Reservation,
     cancellation: &Cancellation,
 ) -> Attempt<Result<ProcessorLayout, StateInspectionRejection>, ScheduledDomain> {
-    let measured = match measure(&domain.schedule, processor, memory, cancellation) {
-        Ok(Measured::Admitted(measured)) => measured,
-        Ok(Measured::Short { needed }) => {
+    let (sections, memory) = match measure(&domain.schedule, processor, memory, cancellation) {
+        Ok(AdmittedSections::Admitted { sections, memory }) => (sections, memory),
+        Ok(AdmittedSections::Short { needed }) => {
             return Attempt::Short {
                 input: domain,
                 needed,
@@ -87,9 +74,8 @@ fn layout(
     };
     Attempt::Finished(Ok(ProcessorLayout {
         scheduled,
-        moving_partitions: measured.moving_partitions,
-        sections: measured.sections,
-        _metadata: Some(measured.memory),
+        sections,
+        metadata: Some(memory),
     }))
 }
 
@@ -98,7 +84,7 @@ fn measure(
     processor: &NodeRef,
     memory: Reservation,
     cancellation: &Cancellation,
-) -> Result<Measured, StateInspectionRejection> {
+) -> Result<AdmittedSections, StateInspectionRejection> {
     let inferencer = schedule
         .scheduled::<CreateInferencer>(processor.identifier.clone())
         .ok_or(StateInspectionRejection::UnknownEntity)?;
@@ -120,24 +106,12 @@ fn measure(
     let input = schedule
         .configured::<CreateSchema>(&relay.schema)
         .ok_or(StateInspectionRejection::NotReady)?;
-    let (branch, moving_partitions) = match &inferencer.node.resolved_parametrization {
-        Some(ResolvedParametrization::Parametrized {
-            parametrizer,
-            partitions,
-            schema,
-            ..
-        }) => (
-            schema.fields.as_slice(),
-            schedule
-                .partition_transition_of(parametrizer)
-                .map(|_| *partitions),
-        ),
-        // An inherited parametrizer whose external topology is not yet committed has its key fields
-        // but no partitions, so no partition of it is moving.
-        Some(ResolvedParametrization::AwaitingTopology { schema, .. }) => {
-            (schema.fields.as_slice(), None)
-        }
-        Some(ResolvedParametrization::Unparametrized) | None => (&[][..], None),
+    let branch = match &inferencer.node.resolved_parametrization {
+        Some(
+            ResolvedParametrization::Parametrized { schema, .. }
+            | ResolvedParametrization::AwaitingTopology { schema, .. },
+        ) => schema.fields.as_slice(),
+        Some(ResolvedParametrization::Unparametrized) | None => &[],
     };
     let mut sensitive = false;
     for field in input.fields.iter().chain(branch) {
@@ -149,22 +123,13 @@ fn measure(
             break;
         }
     }
-    let admitted = admitted_sections(
+    admitted_sections(
         &state_schema.fields,
         sensitive,
         branch,
         memory,
         cancellation,
-    )?;
-    let (sections, memory) = match admitted {
-        AdmittedSections::Admitted { sections, memory } => (sections, memory),
-        AdmittedSections::Short { needed } => return Ok(Measured::Short { needed }),
-    };
-    Ok(Measured::Admitted(MeasuredLayout {
-        moving_partitions,
-        sections,
-        memory,
-    }))
+    )
 }
 
 /// The declared sections under their charge, or the charge they need when its class has no room

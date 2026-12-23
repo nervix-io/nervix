@@ -301,14 +301,6 @@ pub(crate) struct MaterializedGenerationRecord {
     pub(super) _identity: Option<Arc<nervix_execution::HeldBytes>>,
 }
 
-impl MaterializedGenerationRecord {
-    /// One resident record's row view, branch identity and membership slot.
-    pub(super) fn private_state_bytes(&self) -> u64 {
-        super::materialized_state::materialized_identity_bytes(&self.branch)
-            + super::state_memory::slots::<RuntimeRow>(1)
-    }
-}
-
 /// One sealed snapshot's bytes together with what a receiver checks them against.
 #[derive(Debug, Clone)]
 pub(in crate::runtime) struct SealedMaterializedSnapshot {

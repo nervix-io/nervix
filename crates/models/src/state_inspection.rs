@@ -510,6 +510,14 @@ impl StateTableRef {
             Self::Processor { processor, .. } => processor.clone(),
         }
     }
+
+    /// The name a statement gives the table.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Relay(_) => MATERIALIZED_RELAY_STATE_TABLE,
+            Self::Processor { section, .. } => section.as_ref(),
+        }
+    }
 }
 
 fn metadata_field(name: &str, ty: crate::ParseAsType, optional: bool) -> crate::SchemaField {
@@ -552,18 +560,6 @@ impl StateInspectionBranchSelection {
             (Self::Unparametrized, Some(_)) | (Self::Branch(_), None) => false,
         }
     }
-}
-
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
-pub enum StateInspectionPosition {
-    AfterUnit(Unit),
-    Rows {
-        unit: Unit,
-        branch: Option<BranchKeyFingerprint>,
-        offset: u64,
-    },
 }
 
 #[cfg(test)]
