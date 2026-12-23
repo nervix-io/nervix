@@ -1429,19 +1429,19 @@ wait, body read, application handling, domain and relay lookup, memory wait for 
 tracking, batch decoding and admission reply. Runtime events name a branch by its fingerprint.
 
 Every relay payload names the unit of the relay its batch belongs to: the single unit of a relay
-with one owner, or the partition of a partitioned relay that owns the batch's key, as
-[Relay Partitions](relay.md#relay-partitions) describes. A producer resolves the partition once,
-when it binds the channel for a branch, and the owner routes of that relay are a table of
-one owner per unit that a schedule replaces whole. The table keeps the committed runtime revision
-that installed it, and every payload sent to a unit's owner along it names that revision; see
-[Cancellation And Branch Changes](#cancellation-and-branch-changes). A schedule that moves one
-partition's owner retires only the channels of that partition's branches; the producers of every
-other partition keep delivering on the channels they hold, and each partition has its own routing
-generation that a forced recovery fences on its own. A node admits a routed payload only for a unit
-it owns: the receiver refuses one addressed to a unit it does not own as owned elsewhere, and once
-it has decoded the key it refuses, as `RemoteRelayDecodeError::Unit`, a payload whose key lands in a
-partition other than the one the payload names. A subscription or consumer payload carries the unit
-of the partition owner that fanned it out.
+with one owner, or the partition of a partitioned relay that owns the batch's key, as [Relay
+Partitions](relay.md#relay-partitions) describes. A producer resolves the partition once, when it
+binds the channel for a branch, and the owner routes of that relay are a table of one owner per unit
+that a schedule replaces whole. The table keeps the committed runtime revision that installed it,
+and every payload sent to a unit's owner along it names that revision; see [Cancellation And Branch
+Changes](#cancellation-and-branch-changes). A schedule that moves one partition's owner retires only
+the channels of that partition's branches; the producers of every other partition keep delivering on
+the channels they hold, and each partition has its own routing generation that a forced recovery
+fences on its own. A node admits a payload sent to a unit's owner only for a unit it owns. Once it
+has installed the route such a payload followed, the receiver refuses one for a unit another node
+owns. Once it has decoded the key it refuses, as `RemoteRelayDecodeError::Unit`, a payload whose key
+lands in a partition other than the one the payload names. A subscription or consumer payload
+carries the unit of the partition owner that fanned it out.
 
 For fan-out, the source encodes an Arrow batch once and shares those immutable encoded bytes across
 destinations and transport retries. Delivery metadata, admission state, and attached record
