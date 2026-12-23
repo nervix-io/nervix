@@ -92,12 +92,13 @@ struct ManagementStreamSlotQuotas {
 /// wait for has slots those others cannot take:
 ///
 /// 1. A claim on a processor's or a relay's state may wait for an activity report.
-/// 2. A report and a placement, which are shared, may wait for a claim on another partition.
+/// 2. A placement may wait for a claim on another partition, and a report for what the owner tells
+///    its followers. Both are shared.
 /// 3. A claim on another partition may wait for what that partition's owner tells its followers.
 /// 4. A follower takes a complete table only after it has fetched the table's pages.
 ///
 /// So no command should wait for one of its own kind or of a kind above it. The interconnect
-/// chapter names the three commands that still can.
+/// chapter names the two commands that still can.
 struct CommandsStreamSlotQuotas {
     shared_capacity: usize,
     shared: StdArc<Semaphore>,
