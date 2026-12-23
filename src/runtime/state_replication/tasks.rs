@@ -910,51 +910,74 @@ impl Runtime {
             None,
         )?;
         let lifecycle = self.replicated_branch_lifecycle(&branch_lru);
-        let runtime = self.clone();
-        let mut shutdown_rx = shutdown_tx.subscribe();
+        let owner = RemoteStateOwner::new(self.clone(), primary_node);
+        let replica = self.clone();
+        let shutdown_rx = shutdown_tx.subscribe();
         Ok(Some(nervix_primitives::task::spawn(async move {
-            if let Err(error) = runtime.restore_replica_branch_lifecycle(&branch_lru, &lifecycle) {
-                warn!(error = %format_args!("{error:#}"), "failed to read the stored replicated branch lifecycle");
-            }
-            runtime.say_ready_if_declined(&primary_node, &branch_lru);
-            let owner = RemoteStateOwner::new(runtime.clone(), primary_node);
-            let mut checkpoints = ReplicaBranchCheckpoints::default();
-            let mut initial_sync_pending = true;
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                if !runtime
-                    .wait_for_state_replica_sync_trigger(
-                        &mut shutdown_rx,
-                        lifecycle.replication(),
-                        &copies,
-                        initial_sync_pending,
-                    )
-                    .await
-                {
-                    break;
-                }
-                let round = if initial_sync_pending {
-                    CatchUpRound::First
-                } else {
-                    CatchUpRound::Offered
-                };
-                initial_sync_pending = false;
-                runtime
-                    .catch_up_replica_branches(
-                        &owner,
-                        &branch_lru,
-                        &lifecycle,
-                        &mut checkpoints,
-                        branch_states,
-                        round,
-                    )
-                    .await;
-                if branch_states.is_some() && copies.is_followed() {
-                    let held = checkpoints.held_after_round(&lifecycle).await;
-                    copies.record_branches(held);
-                }
-            }
+            replica
+                .follow_branch_states(
+                    owner,
+                    branch_lru,
+                    lifecycle,
+                    branch_states,
+                    copies,
+                    shutdown_rx,
+                )
+                .await;
         })))
+    }
+
+    /// Keep the branch-keyed entity whose branch lifecycle `branch_lru` places current with `owner`
+    /// until `shutdown_rx` ends this node's copy of it: the lifecycle in `lifecycle`, and the
+    /// entity's `branch_states` when it keeps state per branch.
+    pub(in crate::runtime) async fn follow_branch_states(
+        &self,
+        owner: impl StateOwner,
+        branch_lru: RuntimeStatePlacement,
+        lifecycle: Arc<ReplicatedBranchLifecycle>,
+        branch_states: Option<RuntimeStateKind>,
+        copies: UnitCopies,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) {
+        if let Err(error) = self.restore_replica_branch_lifecycle(&branch_lru, &lifecycle) {
+            warn!(error = %format_args!("{error:#}"), "failed to read the stored replicated branch lifecycle");
+        }
+        self.say_ready_if_declined(owner.node(), &branch_lru);
+        let mut checkpoints = ReplicaBranchCheckpoints::default();
+        let mut initial_sync_pending = true;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if !self
+                .wait_for_state_replica_sync_trigger(
+                    &mut shutdown_rx,
+                    lifecycle.replication(),
+                    &copies,
+                    initial_sync_pending,
+                )
+                .await
+            {
+                break;
+            }
+            let round = if initial_sync_pending {
+                CatchUpRound::First
+            } else {
+                CatchUpRound::Offered
+            };
+            initial_sync_pending = false;
+            self.catch_up_replica_branches(
+                &owner,
+                &branch_lru,
+                &lifecycle,
+                &mut checkpoints,
+                branch_states,
+                round,
+            )
+            .await;
+            if branch_states.is_some() && copies.is_followed() {
+                let held = checkpoints.held_after_round(&lifecycle).await;
+                copies.record_branches(held);
+            }
+        }
     }
 
     pub(in crate::runtime) fn spawn_materialized_stream_replica_poll_task(

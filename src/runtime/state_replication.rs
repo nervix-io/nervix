@@ -110,7 +110,7 @@ pub(in crate::runtime) use preparation::{
 };
 pub(in crate::runtime) use published_branch_state::PublishedBranchState;
 use replica_branch_checkpoints::{BranchStep, Held, ReplicaBranchCheckpoints, StepOutcome};
-use replica_catch_up::{CatchUpRound, RemoteStateOwner};
+use replica_catch_up::{CatchUpRound, RemoteStateOwner, StateOwner};
 pub(in crate::runtime) use replica_readiness::ReplicaReadinessLedger;
 use routing::ReplicatedState;
 pub(crate) use routing::StateReplicationRequest;
