@@ -454,9 +454,8 @@ impl ScheduledNode {
         )
     }
 
-    /// Whether this node keeps durable state per branch key, which a change of its parametrizer's
-    /// partition count moves between its units: a deduplicator, window or WASM processor, an
-    /// inferencer that declares state, or a materialized relay.
+    /// Whether this node keeps durable state per branch key that a change of its parametrizer's
+    /// partition count moves between its units, as [`Model::keeps_state_per_key`] says.
     pub fn keeps_state_per_key(&self) -> bool {
         Model::keeps_state_per_key(self.config.as_ref())
     }

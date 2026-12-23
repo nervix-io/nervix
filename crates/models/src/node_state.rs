@@ -199,10 +199,8 @@ impl OwnershipStateComponent {
             | Self::MaterializedRelay
             | Self::WasmProcessor
             | Self::WindowProcessor
-            | Self::Inferencer => StateReplication::Replicated,
-            Self::ReordererRows => StateReplication::HeldWithoutReplica {
-                repair: "https://app.clickup.com/t/1k5v1m77hfx",
-            },
+            | Self::Inferencer
+            | Self::ReordererRows => StateReplication::Replicated,
             Self::CorrelatorRecords => StateReplication::HeldWithoutReplica {
                 repair: "https://app.clickup.com/t/1k5v1m77hfz",
             },
@@ -272,11 +270,17 @@ impl OwnershipStateComponent {
     }
 
     /// Whether a backup archive carries this state. A state no replica keeps has no saved form, so
-    /// no archive carries it either. Branch-aggregated metrics are never archived: a restored
-    /// entity starts its metrics afresh.
+    /// no archive carries it either, and an archive leaves out two states that replicas do keep.
+    /// Branch-aggregated metrics are never archived: a restored entity starts its metrics afresh.
+    /// The rows a reorderer holds are left out until Graceful Lifecycle 05
+    /// (<https://app.clickup.com/t/86bd1jrzn>) archives them together with their acknowledgements:
+    /// a source sends a row it was never answered for again after a restore, so an archived copy
+    /// would come out beside it.
     pub fn is_archived(self) -> bool {
         match self.replication() {
-            StateReplication::Replicated => self != Self::BranchAggregated,
+            StateReplication::Replicated => {
+                !matches!(self, Self::BranchAggregated | Self::ReordererRows)
+            }
             StateReplication::HeldWithoutReplica { .. } => false,
         }
     }

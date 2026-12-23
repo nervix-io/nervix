@@ -499,6 +499,8 @@ checks = [
   "runtime::remote_dispatch::shuttle_tests::shuttle_a_first_claim_racing_a_sweep_is_counted_by_that_sweep_or_the_next",
   "runtime::remote_dispatch::shuttle_tests::shuttle_a_sweep_waits_for_no_position_a_side_has_not_claimed",
   "runtime::remote_dispatch::shuttle_tests::shuttle_a_terminal_outcome_racing_the_final_sweep_resolves_the_share_once",
+  "runtime::reorderer::held_copy::shuttle_tests::shuttle_a_stored_copy_of_held_rows_shows_the_end_of_one_event",
+  "runtime::reorderer::held_copy::shuttle_tests::shuttle_no_copy_holds_a_row_a_graceful_end_refused",
   "runtime::shared_clients::tests::shuttle_a_pool_release_racing_a_new_writer_keeps_one_live_slot",
   "runtime::shared_loads::tests::shuttle_tests::shuttle_a_release_racing_a_new_use_never_leaves_a_released_copy_named",
   "runtime::shared_loads::tests::shuttle_tests::shuttle_a_withdrawn_load_hands_its_key_to_a_waiting_use",

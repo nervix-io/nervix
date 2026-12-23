@@ -29,10 +29,10 @@ fn a_kind_keeps_state_exactly_when_it_is_a_graph_node() {
     }
 }
 
-/// The replicated states each kind kept before one declaration replaced the runtime's own tables:
-/// a kind that keeps another set recovers, hands off, backs up or describes itself otherwise.
+/// The replicated states each kind keeps: a kind that keeps another set recovers, hands off, backs
+/// up or describes itself otherwise.
 #[test]
-fn every_kind_keeps_the_replicated_states_it_kept_before() {
+fn every_kind_keeps_exactly_its_replicated_states() {
     for kind in ModelKind::iter() {
         let kept = kind.kept_states();
         let branch_metrics =
@@ -70,6 +70,7 @@ fn every_kind_keeps_the_replicated_states_it_kept_before() {
                 BTreeSet::from([OwnershipStateComponent::WindowProcessor])
             }
             ModelKind::Inferencer => BTreeSet::from([OwnershipStateComponent::Inferencer]),
+            ModelKind::Reorderer => BTreeSet::from([OwnershipStateComponent::ReordererRows]),
             ModelKind::Relay => BTreeSet::from([OwnershipStateComponent::MaterializedRelay]),
             ModelKind::Ingestor => BTreeSet::from([OwnershipStateComponent::KafkaOffsets]),
             ModelKind::Schema
@@ -87,7 +88,6 @@ fn every_kind_keeps_the_replicated_states_it_kept_before() {
             | ModelKind::Lookup
             | ModelKind::Junction
             | ModelKind::Correlator
-            | ModelKind::Reorderer
             | ModelKind::Emitter
             | ModelKind::Placement
             | ModelKind::Udf => BTreeSet::new(),
@@ -109,10 +109,6 @@ fn the_states_held_without_a_replica_are_exactly_the_known_gaps() {
     assert_eq!(
         gaps,
         [
-            (
-                OwnershipStateComponent::ReordererRows,
-                "https://app.clickup.com/t/1k5v1m77hfx"
-            ),
             (
                 OwnershipStateComponent::CorrelatorRecords,
                 "https://app.clickup.com/t/1k5v1m77hfz"
@@ -137,8 +133,10 @@ fn the_states_held_without_a_replica_are_exactly_the_known_gaps() {
     );
 }
 
+/// Branch metrics start afresh in a restored entity, and a reorderer's rows are left out until
+/// Graceful Lifecycle 05 archives them with their acknowledgements.
 #[test]
-fn a_backup_archives_every_replicated_state_but_branch_metrics() {
+fn a_backup_archives_every_replicated_state_but_branch_metrics_and_held_rows() {
     let mut archived = BTreeSet::new();
     for component in OwnershipStateComponent::iter() {
         if component.is_archived() {
