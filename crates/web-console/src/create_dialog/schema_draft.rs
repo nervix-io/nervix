@@ -264,14 +264,6 @@ impl WireFieldType {
         }
     }
 
-    fn array_depth(&self) -> usize {
-        match self {
-            Self::Avro(ty) => ty.array_depth(),
-            Self::AvroDecimal { arrays, .. } => *arrays,
-            _ => 0,
-        }
-    }
-
     /// Whether this type is built from the editor's `choice`: the same type, or for AVRO the item
     /// type its arrays wrap.
     pub(super) fn is_built_from(&self, choice: &Self) -> bool {
@@ -297,6 +289,16 @@ pub(super) struct WireFieldDraft {
     pub(super) name: String,
     pub(super) ty: Option<WireFieldType>,
     pub(super) optional: bool,
+}
+
+impl WireFieldDraft {
+    fn array_depth(&self) -> usize {
+        match &self.ty {
+            Some(WireFieldType::Avro(ty)) => ty.array_depth(),
+            Some(WireFieldType::AvroDecimal { arrays, .. }) => *arrays,
+            _ => 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -404,7 +406,7 @@ impl WireSchemaDraft {
         ) {
             return;
         }
-        let depth = field.ty.as_ref().map_or(0, WireFieldType::array_depth);
+        let depth = field.array_depth();
         let ty = match ty {
             WireFieldType::Avro(item) => WireFieldType::Avro(wrap_avro_item(item, depth)),
             WireFieldType::AvroDecimal { digits, .. } => WireFieldType::AvroDecimal {
@@ -434,7 +436,7 @@ impl WireSchemaDraft {
         let Some(field) = self.fields.get(index) else {
             return 0;
         };
-        field.ty.as_ref().map_or(0, WireFieldType::array_depth)
+        field.array_depth()
     }
 
     /// Whether the field has an AVRO type its next array layer can wrap.
@@ -453,11 +455,11 @@ impl WireSchemaDraft {
         if let Some(field) = self.fields.get_mut(index) {
             field.ty = match field.ty.take() {
                 Some(WireFieldType::Avro(ty)) => Some(WireFieldType::Avro(AvroType::array_of(ty))),
-                Some(WireFieldType::AvroDecimal { digits, arrays }) => {
-                    Some(WireFieldType::AvroDecimal {
-                        digits,
-                        arrays: arrays.saturating_add(1),
-                    })
+                Some(WireFieldType::AvroDecimal { digits, mut arrays }) => {
+                    if let Some(next) = arrays.checked_add(1) {
+                        arrays = next;
+                    }
+                    Some(WireFieldType::AvroDecimal { digits, arrays })
                 }
                 other => other,
             };
@@ -471,11 +473,11 @@ impl WireSchemaDraft {
                 Some(WireFieldType::Avro(AvroType::Array(item))) => {
                     Some(WireFieldType::Avro(*item))
                 }
-                Some(WireFieldType::AvroDecimal { digits, arrays }) => {
-                    Some(WireFieldType::AvroDecimal {
-                        digits,
-                        arrays: arrays.saturating_sub(1),
-                    })
+                Some(WireFieldType::AvroDecimal { digits, mut arrays }) => {
+                    if let Some(next) = arrays.checked_sub(1) {
+                        arrays = next;
+                    }
+                    Some(WireFieldType::AvroDecimal { digits, arrays })
                 }
                 other => other,
             };
