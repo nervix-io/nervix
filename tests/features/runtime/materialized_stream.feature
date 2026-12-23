@@ -334,7 +334,13 @@ Feature: Materialized relay state
       """
       {"tenant":"acme","value":"second-acme"}
       """
-    Then the relay subscription does not receive a payload within "300ms"
+    # Once the first dependency arrives, REQUIRED SKIP drops the waiting input unless the second
+    # one is already there.
+    Then within "30s" node "node-1" eventually reports materialized state for relay "second_dependency_state" containing
+      """
+      {"branch":{"tenant":"acme"},"fields":{"tenant":"acme","value":"second-acme"}}
+      """
+    And the relay subscription does not receive a payload within "300ms"
     When http payload is posted to node "node-1" with host "http-materialized-order-{{test_id}}.example.com" path "/first-state"
       """
       {"tenant":"acme","value":"first-acme"}
@@ -358,7 +364,11 @@ Feature: Materialized relay state
       """
       {"tenant":"beta","value":"second-beta"}
       """
-    Then the relay subscription does not receive a payload within "1s"
+    Then within "30s" node "node-1" eventually reports materialized state for relay "second_dependency_state" containing
+      """
+      {"branch":{"tenant":"beta"},"fields":{"tenant":"beta","value":"second-beta"}}
+      """
+    And the relay subscription does not receive a payload within "1s"
     When http payload is posted to node "node-1" with host "http-materialized-order-{{test_id}}.example.com" path "/dependency-input"
       """
       {"tenant":"acme","value":"input-acme-again"}

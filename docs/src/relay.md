@@ -564,6 +564,12 @@ Current semantics:
 - a parametrized relay holds one materialized entry per branch key
 - an unparametrized relay holds one entry for the relay
 - each entry holds the latest full record according to record metadata watermarks
+- an entry is stored beside the relay's delivery, and neither an accepted request nor a record's
+  acknowledgement waits for it. A processor that reads the relay can therefore receive a record of
+  the same branch through another relay before the entry is readable, and its
+  [dependency policy](processors.md#materialized-relay-state) decides what happens then:
+  `REQUIRED WAIT` holds the record until the entry is there, `REQUIRED SKIP` drops it, and `DEFAULT`
+  binds its constants
 - materialized state is persisted to Fjall
 - persisted snapshots are replicated to scheduler-selected state replicas
 - when the parametrizer partition removes a branch, by its TTL or by the limit, Nervix deletes the

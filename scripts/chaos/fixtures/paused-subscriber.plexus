@@ -1,0 +1,54 @@
+BEGIN;
+
+CREATE SCHEMA subscribed_record (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING
+);
+
+CREATE WIRE JSON SCHEMA subscribed_record_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING
+);
+
+CREATE WIRE JSON CODEC subscribed_record_json
+  FROM WIRE SCHEMA subscribed_record_wire
+  TO SCHEMA subscribed_record;
+
+// The relay the client subscribes to. Its owner hands every record to the emitter and to the node of
+// the client's session.
+CREATE RELAY subscribed_records SCHEMA subscribed_record UNPARAMETRIZED CAPACITY 16;
+
+CREATE KAFKA CLIENT subscribed_source
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+CREATE KAFKA CLIENT subscribed_destination
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+// The relay's owner holds records back while the subscriber's node is frozen, so the
+// acknowledgements they wait for take as long as the freeze.
+CREATE KAFKA TOPIC INGESTOR subscribed_reader
+  FROM subscribed_source TOPIC 'chaos_subscribed_input' OFFSET BY CONSUMER GROUP 'chaos_subscribed' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 200ms MAX 1s ON QUIESCE SUSPEND
+  DECODE USING subscribed_record_json
+  TO subscribed_records
+    INHERIT ALL
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER subscribed_records_out
+  FROM subscribed_records
+  ATTACHED
+  TO subscribed_destination TOPIC 'chaos_subscribed_output'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING subscribed_record_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;

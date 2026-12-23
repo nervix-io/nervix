@@ -85,7 +85,8 @@ new generation, so a frame about an earlier generation is never taken for a late
 subscription belongs to the session that created it and moves through one lifecycle:
 
 - **Creating.** The server validates the statement, makes the node's interest in the relay visible
-  to every live node, and attaches to the relay. A refusal at any step leaves nothing behind: no
+  to every node that may own the relay, a node that has just crashed included until the cluster
+  finds it unavailable, and attaches to the relay. A refusal at any step leaves nothing behind: no
   interest, no attachment, and the name remains free. Reopening after the last subscription closed
   waits for the renewed interest to become visible; an advertisement from before that closure does
   not establish readiness.
@@ -127,9 +128,12 @@ once. A session is told of the rows it lost where the server knows of them: a `D
 subscription reports the rows it discarded, a `BLOCKING` one the rows it had not read when their
 branch ended, and rows a filter could not evaluate, rows of a batch
 whose domain time could not be read, and every selected row of a batch the encoder could not fit
-into a frame are reported as skipped. Rows in transit can also be lost without a report while
-relay ownership moves between nodes or a node-to-node delivery fails. [Row
-Subscriptions](./client-session-protocol.md#row-subscriptions) lists every gap and whether it is
+into a frame are reported as skipped. A node the session is attached to that falls silent, frozen or
+overloaded, keeps its subscriptions and receives the rows of that time afterwards, unless it stays
+silent for `NODE_UNAVAILABILITY_TIMEOUT`, 10 seconds by default. The relay waits for it meanwhile, so
+its other readers wait too. Rows sent after that are lost to the subscription without a report, as
+rows in transit can be while relay ownership moves between nodes or a node-to-node delivery fails.
+[Row Subscriptions](./client-session-protocol.md#row-subscriptions) lists every gap and whether it is
 reported.
 
 Typed Row subscription frames carry a `BYTES` field as raw octets in a `BytesCell`; clients read
