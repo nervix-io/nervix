@@ -283,6 +283,7 @@ the task in its next round. See
 | `RuntimeInner::replicated_deduplicator_states`, `replicated_window_processor_states`, `replicated_wasm_processor_states`, `replicated_kafka_offset_states` | get-then-insert at branch or source start; Kafka start requests resolve and recheck the exact current offset owner at initialization and seed-transfer boundaries; cold replacement, recovery and teardown; a deduplicator or window branch that its partition removes has its entry removed once by the unit's supervisor; explicit state inspections scan the deduplicator/window registries under Bulk admission, clone one immutable generation per selected branch and release each guard before decoding; frames use installed route handles | lifecycle, observer | executing tasks and resolved replication routes retain the actual state; fingerprint and guest generation fence assignment; exact intake ends before withdrawal | no frame registry acquisition; observer capture is charged and cancellation-checked, with no guard across a wait | retain: lifecycle registry |
 | `RuntimeInner::replicated_branch_aggregated_states` | registration, recovery and observation; frame routes retain the metric state | lifecycle, observer | exact metric state, progress and one encoded checkpoint retained per placement; inventory capture occurs once per dirty revision under the placement's cold snapshot guard | no frame registry acquisition; repeated reads of a captured revision reuse bytes without scanning the metrics inventory | retain: lifecycle registry |
 | Each replicated state's `CheckpointReplication` (not a map: one placement's replica progress and announcement) | the originator offers per checkpoint or commit; one announcer steps every 100 ms while a replica lags; acknowledgements record; waits register before they read | per batch, per ACK | owned by the replicated state, which retires it and ends its announcer | one lock scoped to the placement, never held across an await; WASM 10 s, Kafka 5 s and reset deadlines | retain: bounded protocol (one placement's announcement and replica progress) |
+| `RemoteUnitWatches::owners` (`RuntimeInner::materialized_unit_watches`, `partition_holdings_watches`) | a parked `REQUIRED WAIT` read joins the entry of the node that owns the materialized relay unit it waits on, and a waiting claim step the entry of the node that owns its holder, starting the entry's one asking task when the node has none; the task removes the entry under the same entry once its set of units is empty | once per wait that joins a unit, never per record, batch or remote frame | one entry per owner node, whose units are keyed by unit, never by branch; each wait counts itself in its unit and leaves by the entry identity it joined | one short entry acquisition per join; the asking task holds no guard across its held request | retain: bounded protocol (one held question per pair of nodes) |
 | `RuntimeInner::passive_runtime_state_snapshots` | cold non-branch handoff and recovery staging; taken at activation; cleared at entity or domain teardown | lifecycle | coordination and placement; branch passive copies belong to their entity lifecycle | no recurring installation or pruning | retain: lifecycle registry |
 | `RuntimeInner::replicated_branch_lifecycles` | get-or-insert at owner publication, branch creation or replica task start; backup iteration and cold teardown | lifecycle, observer | replica tasks and resolved routes retain the lifecycle; each branch retains its catalog registration | no frame or listing registry acquisition | retain: lifecycle registry |
 | Each entity's `BranchCheckpointCatalog` (not a map: one published immutable catalog) | each owned branch state registers at creation, records every revision it offers its replicas, and leaves when it is dropped; a catalog listing loads it | per branch publication or WASM checkpoint (record); per remote frame (load) | owned by the entity's lifecycle handle; a registration fences a replaced branch state; an epoch fences another catalog's cursor | one read-copy-update per change, lock-free loads; at most 1,024 removals kept | retain: bounded protocol (one entity's catalog; a change never waits for a reader) |
@@ -550,27 +551,30 @@ outcomes. External smoke and soak integration belongs to Typed Ratchet 10.
 
 ## Endpoint intake publication evidence
 
-Configured definitions and bound source lifetimes are published through `EndpointIntakeRoutes`.
-HTTP resolves a borrowed host/path once; an established WebSocket keeps its route and signaling
-protocol, including signaling data intake. The source lifetime's optional intake fences admission
-through retained routes before unbind or domain withdrawal publishes the replacement. A lease
-already admitted may finish; closing a preceding source removes only its exact allocation.
-Intakes need not implement `Clone`. An installed revision publishes the definitions of every domain
-in one replacement. A hostname that waits for its next owner keeps its routes in that replacement and
+Configured definitions and the seats of their ingestors are published through
+`EndpointIntakeRoutes`. HTTP resolves a borrowed host/path once; an established WebSocket keeps its
+route, the seats on it and its signaling protocol, including signaling data intake. Each seat
+publishes who takes its ingestor's requests, so a retained route follows the ingestor from one
+source to the next, and a vacated seat fences admission through it. A lease already admitted may
+finish; closing a preceding source gives up only the seats that exact source has. Intakes need not
+implement `Clone`. An installed revision publishes the definitions of every domain in one
+replacement. A hostname that waits for its next owner keeps its routes in that replacement and
 changes whole in one more.
 
 `endpoint_requests_reuse_bound_routes` dispatches real JSON requests and observes the prepared
 output-route reference count during header capture, requiring it to stay steady across requests.
 The registered `endpoint-route-table` Bolero target exercises whole revisions with held hostnames,
-switches, bind, unbind, hand-over, domain withdrawal and clear against an independent visible-route
-and retained-lifetime reference. Unit regressions cover shared intake allocations, other-domain
-preservation, exact unbind identity, teardown and retained signaling allocation.
+switches, bind, unbind, hand-over, the end of an ingestor, domain withdrawal and clear against an
+independent visible-route, seat and retained-lifetime reference. Unit regressions cover shared
+intake allocations, other-domain preservation, exact unbind identity, teardown and retained
+signaling allocation.
 
-The production owner uses the existing opaque `ArcSwap` and `ArcSwapOption` boundary. Shuttle
-checks whole-revision publication, a held hostname's switch against requests, a hand-over and the end
-of the next owner's source, concurrent replacement and unbind with a retained request, and teardown
-with a retained table. Loom does not model those publication internals. Listener and network
-contracts remain with their existing owners.
+The production owner uses the existing opaque `ArcSwap` boundary, and its changes take turns on one
+thread-blocking lock no request takes. Shuttle checks whole-revision publication, a held hostname's
+switch against requests, open connections, a hand-over and the end of the next owner's source,
+concurrent replacement and unbind with a retained request, a hand-over and a rebuild with a retained
+connection, and teardown with a retained table. Loom does not model those publication internals.
+Listener and network contracts remain with their existing owners.
 
 [Typed Ratchet 12](https://app.clickup.com/t/86bc9v76a) retains the validation counts, coverage,
 sanitizer-build limitations and same-host routing measurements. `just bench-endpoint-routing`

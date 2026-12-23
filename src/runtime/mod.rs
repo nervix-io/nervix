@@ -323,6 +323,11 @@ mod materialized_partition_moves;
 mod materialized_read;
 mod materialized_snapshot;
 mod materialized_state;
+mod materialized_unit_watch;
+#[cfg(feature = "benchmarks")]
+#[doc(hidden)]
+pub mod materialized_update_benchmark;
+mod materialized_wait;
 mod message_error;
 mod message_error_arms;
 mod message_error_decode;
@@ -389,6 +394,7 @@ mod relay_transit;
 mod remote_ack_owner;
 mod remote_ack_registrar;
 mod remote_dispatch;
+mod remote_unit_watch;
 mod reorderer;
 mod reorderer_state;
 mod replicated_branch_state;
@@ -600,7 +606,7 @@ use ingest_rate_limit::{
 };
 pub(in crate::runtime) use ingestor_quiesce::{
     BufferedIngestMetadata, BufferedIngestPayload, IngestorQuiesceCause, IngestorQuiesceControl,
-    IngestorQuiesceIntake, MemoryPressurePause,
+    IngestorQuiesceEnd, IngestorQuiesceIntake, MemoryPressurePause,
 };
 use ingestor_quiesce::{
     IngestorInstanceReadiness, IngestorRetryStatus, IngestorStatus, RuntimeReconnectStatus,
@@ -773,8 +779,8 @@ use test_fixtures::{
     planned_entrypoints_for_test, processor_parametrized_by, publish_state_identity,
     publish_test_relay_routing, quiesce_test_batch, row_value, runtime_with_dns, scheduled_model,
     scheduled_unit_without_reads, single_unit_base, single_unit_target, string_branch_key,
-    tenant_parametrizer, tenant_parametrizer_schedule, test_correlation_key_plan,
-    test_domain_clock, test_domain_clock_authority, test_event_relays, test_execution_revision,
+    tenant_parametrizer_schedule, test_correlation_key_plan, test_domain_clock,
+    test_domain_clock_authority, test_event_relays, test_execution_revision,
     test_ingestor_quiesce_control, test_inherited_key_plan, test_junction, test_key_declaration,
     test_key_plan, test_named_parametrization, test_optional_schema, test_parametrization,
     test_relay_boundary_services, test_schema, test_topology_revision, u32_branch_key,

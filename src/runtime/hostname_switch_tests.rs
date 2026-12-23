@@ -616,7 +616,7 @@ async fn a_request_admitted_before_the_switch_finishes_in_the_previous_owner() {
     assert_eq!(node.answers(SHOP), claimed_answers("billing"));
     let mut completion = std::pin::pin!(node.install(2, &revision));
     nervix_primitives::time::timeout(Duration::from_secs(10), async {
-        while route.bindings()[0].intake().is_some() {
+        while route.seats()[0].answers() {
             assert!(
                 futures_util::poll!(completion.as_mut()).is_pending(),
                 "the pass waits for the request its ingestor admitted"
@@ -1138,7 +1138,7 @@ async fn a_statement_that_rewires_the_previous_owner_first_ends_what_still_answe
         node.until_it_waits_for_a_permit(request.as_mut()).await;
         let mut engagement = std::pin::pin!(node.engage_gates("orders", purpose));
         nervix_primitives::time::timeout(Duration::from_secs(10), async {
-            while route.bindings()[0].intake().is_some() {
+            while route.seats()[0].answers() {
                 assert!(futures_util::poll!(engagement.as_mut()).is_pending());
                 nervix_primitives::task::yield_now().await;
             }
