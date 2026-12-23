@@ -2014,6 +2014,14 @@ The harness keeps these boundaries explicit.
   its entity gate pause, holds the new leader's run of the same transaction until the first run
   has refused and released its hold, and requires the alteration to end refused with every frame
   delivered once.
+- **Forced domain drain timeouts.** A forced domain drain timeout armed for a domain refuses the
+  next drain of that paused domain, once its durable pause engaged. When that is the drain a step of
+  a durable execution takes, the timeout refuses it again whenever the step runs again, on whichever
+  node coordinates it, until another execution or none owns the domain. A step whose refusal was
+  never recorded, because its leader lost the lease, is run again by the next leader, so a timeout
+  met only once would let that run commit and the scenario would observe a success. The drains with
+  which the execution releases its pause are left alone: the refused step needs them to end and to
+  resume its domain. Any other drain meets the timeout once.
 - **Subscription reopening replies.** The native restoration outline opens an acknowledged
   subscription through the existing TCP forwarder, ends that connection, and holds one successful
   reopening reply on the serving node while its transport stays live. Its explicitly configured

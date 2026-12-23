@@ -5,6 +5,9 @@
 # keeps a WebSocket open across the replacement of its source, composes one fault with continuing
 # intake, and judges every route's output against the endpoint client's own ledger of attempts.
 
+# shellcheck source=utc-time.sh
+source "${script_dir}/utc-time.sh"
+
 # shellcheck source=recovery-scenario.sh
 source "${script_dir}/recovery-scenario.sh"
 # shellcheck source=node-faults.sh
@@ -264,7 +267,7 @@ endpoints_failover() {
 # Records the moment the fault starts and the last record accepted before it. Runs as the faults'
 # BEFORE hook.
 endpoints_before_fault() {
-    endpoints_fault_started_at="$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"
+    endpoints_fault_started_at="$(utc_now_rfc3339_ms)"
 }
 
 endpoints_start_clients_http() {
