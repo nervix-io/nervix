@@ -14,6 +14,7 @@
 use nervix_primitives::collections::DashMap;
 
 use super::{
+    key_order::KeyExpiry,
     tables::{PreparedPlan, PublishedUnit},
     *,
 };
@@ -50,8 +51,7 @@ impl Runtime {
                     .change_context(ProcessorStatePageError::Unavailable)?;
                 let keys = RememberedKeys {
                     masked_widths,
-                    max_time,
-                    now,
+                    expiry: KeyExpiry { max_time, now },
                 };
                 published.count_keys(executor, keys).await?
             }
@@ -78,8 +78,7 @@ impl Runtime {
 /// What tells the keys a deduplicator still remembers from those past their time.
 struct RememberedKeys {
     masked_widths: Vec<u64>,
-    max_time: std::time::Duration,
-    now: Timestamp,
+    expiry: KeyExpiry,
 }
 
 /// What a count needs of a window processor's plan.
@@ -262,8 +261,7 @@ impl StateCount {
                 .check()
                 .change_context(ProcessorStatePageError::Admission)?;
             self.memory.add_private(key.key.state_allocation_bytes());
-            let ends_at = checked_add_duration_to_timestamp(key.seen_at, remembered.max_time);
-            forgotten = forgotten && ends_at <= remembered.now;
+            forgotten = forgotten && remembered.expiry.has_passed(key.seen_at);
             if forgotten {
                 continue;
             }

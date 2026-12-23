@@ -335,7 +335,7 @@ impl<'a> PendingRows<'a> {
                     batch.skip_through(after.arrival);
                 }
                 if batch.rows.is_empty() {
-                    return Ok(Some(RowStep::Passed));
+                    return Ok(Some(RowStep::Passed { bytes: 0 }));
                 }
                 route.batch = Some(batch);
                 continue;

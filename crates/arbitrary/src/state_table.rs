@@ -1,7 +1,7 @@
 //! Positions of an ordered state table read: of lanes, of branch keys, and of rows of every kind.
 
 use nervix_models::{
-    BranchKeyPosition, HeldRowPosition, SeenKeyPosition, StateTableBranchPosition,
+    BranchKeyPosition, HeldRowPosition, SeenKeyDigest, SeenKeyPosition, StateTableBranchPosition,
     StateTableBranchRows, StateTableLane, StateTablePosition, StateTableReach,
     StateTableRowPosition, StateTableRowPositions,
 };
@@ -32,9 +32,14 @@ impl Arbitrary<'_> {
     }
 
     fn seen_key_position(&mut self) -> SeenKeyPosition {
+        let seen_at = self.timestamp();
+        let mut digest = [0; SeenKeyDigest::BYTES];
+        for byte in &mut digest {
+            *byte = self.entropy().byte();
+        }
         SeenKeyPosition {
-            seen_at: self.timestamp(),
-            number: self.entropy().any_u64(),
+            seen_at,
+            key: SeenKeyDigest::new(digest),
         }
     }
 

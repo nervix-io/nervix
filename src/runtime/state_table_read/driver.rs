@@ -139,8 +139,11 @@ pub(in crate::runtime) enum RowStep<P, R> {
         position: P,
         row: R,
     },
-    /// A row that an earlier page examined, or that the table no longer shows.
-    Passed,
+    /// A row that an earlier page examined, that the table no longer shows, or whose turn comes
+    /// later. The source went through `bytes` of its values to find that out.
+    Passed {
+        bytes: u64,
+    },
 }
 
 /// Where a row of one kind stands in its branch.
@@ -675,8 +678,8 @@ impl<S: StateTableSource> Examination<'_, S> {
         for step in source.rows(branch, after) {
             let (position, row) = match step? {
                 RowStep::Row { position, row } => (position, row),
-                RowStep::Passed => {
-                    passed.item().await;
+                RowStep::Passed { bytes } => {
+                    passed.item_of_bytes(bytes).await;
                     continue;
                 }
             };

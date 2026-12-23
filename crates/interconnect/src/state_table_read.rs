@@ -183,15 +183,16 @@ pub struct StateTableDescriptorRoom {
 }
 
 impl StateTableDescriptorRoom {
-    /// The most bytes one row's position takes: two numbers of eight bytes.
+    /// The most bytes one row's position takes: a time of eight bytes and a digest of sixteen.
     #[cfg_attr(
         nervix_lint,
         nervix::constant(
             fixed,
-            reason = "the widest row position is archived as two eight-byte numbers"
+            reason = "the widest row position, a remembered key's, is archived as an eight-byte \
+                      time and a sixteen-byte digest"
         )
     )]
-    const ROW_POSITION_BYTES: u64 = 16;
+    const ROW_POSITION_BYTES: u64 = 24;
 
     /// The most bytes of padding before one archived value.
     #[cfg_attr(

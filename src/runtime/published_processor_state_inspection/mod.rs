@@ -50,6 +50,7 @@ use super::{
 };
 
 mod counts;
+mod key_order;
 mod opening;
 mod tables;
 mod window;

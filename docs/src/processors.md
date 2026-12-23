@@ -363,8 +363,9 @@ the [shared state-table envelope](state-inspection.md#the-envelope). Its `keys` 
 order with their exact types. Sensitive values are redacted in returned cells while still usable in
 `WHERE`. The last column is the time the key was first seen. It uses `seen_at` when available, then
 the first free name among `seen_at_1`, `seen_at_2` and so on. Keys are listed oldest first within
-each branch. Expired keys are excluded by the domain's clock, including when no new input has caused
-the branch task to prune them.
+each branch. Keys first seen at the same time, as those of one batch are, follow one another in a
+fixed order that says nothing about their values. Expired keys are excluded by the domain's clock,
+including when no new input has caused the branch task to prune them.
 
 The ordered `WHERE`, `LIMIT ... AFTER` and `FORMAT` clauses, the order of the branches,
 continuations, owner routing and typed refusals are shared with [materialized-state

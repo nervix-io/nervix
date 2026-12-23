@@ -226,6 +226,7 @@ class InventoryTests(unittest.TestCase):
             "interconnect-state-table-page-malformed",
             "interconnect-state-table-descriptor-room",
             "state-table-pages",
+            "deduplicator-key-order",
             "branch-table-order",
             "branch-table-key-conformance",
             "branch-table-records-malformed",

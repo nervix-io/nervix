@@ -543,7 +543,7 @@ pub use state_inspection_settings::{
     StateInspectionSettings, StateInspectionSettingsError,
 };
 pub use state_table_position::{
-    BranchKeyPosition, HeldRowPosition, SeenKeyPosition, StateTableBranchPosition,
+    BranchKeyPosition, HeldRowPosition, SeenKeyDigest, SeenKeyPosition, StateTableBranchPosition,
     StateTableBranchRows, StateTableLane, StateTablePosition, StateTableReach,
     StateTableRowPosition, StateTableRowPositions,
 };

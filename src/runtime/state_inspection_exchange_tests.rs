@@ -31,8 +31,9 @@ use nervix_interconnect::{
 use nervix_models::{
     BranchKeyPosition, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName,
     HeldRowPosition, ParseAsType, PartitionEpochNumber, RemoteBranchKey, SchemaField,
-    SchemaFingerprint, SeenKeyPosition, StateTableBranchPosition, StateTableBranchRows,
-    StateTableReach, StateTableRef, StateTableRowPosition, StateTableRowPositions, Timestamp, Unit,
+    SchemaFingerprint, SeenKeyDigest, SeenKeyPosition, StateTableBranchPosition,
+    StateTableBranchRows, StateTableReach, StateTableRef, StateTableRowPosition,
+    StateTableRowPositions, Timestamp, Unit,
 };
 use nervix_primitives::{
     sync::{Arc, blocking::Mutex},
@@ -685,9 +686,9 @@ fn arrived_rows(page: &StateTablePage) -> &RecordBatch {
 async fn every_kind_of_row_arrives_with_its_position() {
     let executor = Executor::default();
     let page = SentPage::of(&executor, 1).await;
-    let seen = |number| SeenKeyPosition {
+    let seen = |digest| SeenKeyPosition {
         seen_at: Timestamp::from_unix_nanos(7),
-        number,
+        key: SeenKeyDigest::new([digest; SeenKeyDigest::BYTES]),
     };
     let held = |arrival| HeldRowPosition { route: 1, arrival };
     for positions in [

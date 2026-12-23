@@ -92,7 +92,7 @@ fn key_positions(pages: &[StateTablePage]) -> Vec<SeenKeyPosition> {
     let mut positions = Vec::new();
     for page in pages {
         let StateTableRowPositions::SeenKeys(keys) = &page.positions else {
-            panic!("a key stands where its branch forgets it");
+            panic!("a key stands at the time its branch first saw it");
         };
         positions.extend(keys.iter().copied());
     }
@@ -211,39 +211,47 @@ async fn a_read_of_keys_goes_on_while_a_deduplicator_learns_and_forgets() {
 }
 
 /// A domain that was started again at an earlier time stamps a key with a time before that of the
-/// key ahead of it. The branch forgets it after the one ahead of it all the same, so it stands
-/// right behind that one, and a read finds its way back to it.
+/// key ahead of it. The branch forgets it after the one ahead of it all the same, so a read still
+/// lists it, by its own time.
 #[nervix_primitives::test]
-async fn a_key_seen_earlier_than_the_one_ahead_of_it_stands_right_behind_it() {
+async fn a_key_seen_earlier_than_the_one_ahead_of_it_is_listed_by_its_own_time() {
     let orders = SeenOrders::of_tenants(["acme"]);
     let ahead = orders.ago(50);
     let latest = orders.ago(20);
     let times = [ahead, ahead, orders.ago(80), orders.ago(55), latest];
-    let mut acme = Vec::new();
-    for (number, seen_at) in (1..).zip(times) {
-        acme.push(SeenOrder {
+    let mut number = 0;
+    let acme = times.map(|seen_at| {
+        number += 1;
+        SeenOrder {
             number,
             note: Some(format!("order {number}")),
             seen_at,
-        });
-    }
+        }
+    });
     orders.remember("acme", &acme);
 
-    let position = |seen_at, number| SeenKeyPosition { seen_at, number };
-    let expected = [
-        position(ahead, 0),
-        position(ahead, 1),
-        position(ahead, 2),
-        position(ahead, 3),
-        position(latest, 0),
-    ];
+    let columns = SeenOrders::columns();
+    let whole = orders
+        .node
+        .section_pages(ProcessorStateSection::Keys, &columns, usize::MAX)
+        .await;
+    let listed = all_orders(&whole);
+    let [first, second, third, fourth, fifth] = acme;
+    let mut expected = [third, fourth, first, second, fifth];
+    if listed[2].order.number == 2 {
+        // Which of two keys seen at one time comes first is for their digests to say.
+        expected.swap(2, 3);
+    }
+    assert_eq!(listed, of_tenant("acme", &expected));
+    let positions = key_positions(&whole);
+    assert!(positions.is_sorted_by(|position, next| position < next));
     for rows in 1..=6 {
         let pages = orders
             .node
-            .section_pages(ProcessorStateSection::Keys, &SeenOrders::columns(), rows)
+            .section_pages(ProcessorStateSection::Keys, &columns, rows)
             .await;
-        assert_eq!(all_orders(&pages), of_tenant("acme", &acme));
-        assert_eq!(key_positions(&pages), expected);
+        assert_eq!(all_orders(&pages), listed);
+        assert_eq!(key_positions(&pages), positions);
     }
     let counts = orders
         .node
@@ -251,6 +259,45 @@ async fn a_key_seen_earlier_than_the_one_ahead_of_it_stands_right_behind_it() {
         .await
         .assured("the unit runs and has restored");
     assert_eq!((counts.branches, counts.rows), (1, 5));
+}
+
+/// The keys a branch saw at one time keep their places when some of them go, the one a read listed
+/// last included.
+#[nervix_primitives::test]
+async fn a_key_keeps_its_place_when_others_of_its_time_go() {
+    let orders = SeenOrders::of_tenants(["acme"]);
+    let seen_at = orders.ago(10);
+    let mut acme = Vec::new();
+    for number in 1..=9 {
+        acme.push(SeenOrder {
+            number,
+            note: None,
+            seen_at,
+        });
+    }
+    orders.remember("acme", &acme);
+    let columns = SeenOrders::columns();
+    let whole = orders
+        .node
+        .section_pages(ProcessorStateSection::Keys, &columns, usize::MAX)
+        .await;
+    let whole = all_orders(&whole);
+    assert_eq!(whole.len(), acme.len());
+
+    let table = orders.node.section(ProcessorStateSection::Keys);
+    let mut read = orders.node.read(&table, &layout(&columns));
+    read.bounds.rows = 3;
+    let page = orders.node.next_page(&mut read).await;
+    assert_eq!(listed_orders(&page), whole[..3]);
+
+    let gone = [&whole[0], &whole[2], &whole[3]].map(|listed| listed.order.number);
+    acme.retain(|order| !gone.contains(&order.number));
+    orders.remember("acme", &acme);
+    read.bounds.rows = usize::MAX;
+    let executor = orders.node.runtime.inspection_executor();
+    let rest = orders.node.page(executor, &read).await;
+    assert_eq!(rest.reached, Some(StateTableReach::End));
+    assert_eq!(listed_orders(&rest), whole[4..]);
 }
 
 /// A read of a window goes on behind the row it listed last, although the window has let that row

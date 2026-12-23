@@ -271,7 +271,7 @@ impl StateTableSource for ListedRows {
         branch.iter().map(move |row| {
             let examined = after.is_some_and(|WindowSequence(after)| row.sequence <= after);
             if examined {
-                return Ok(RowStep::Passed);
+                return Ok(RowStep::Passed { bytes: 0 });
             }
             Ok(RowStep::Row {
                 position: WindowSequence(row.sequence),

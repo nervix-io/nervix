@@ -129,13 +129,46 @@ pub struct HeldRowPosition {
     pub arrival: u64,
 }
 
-/// A key a deduplicator remembers, by the latest time at which it or any key before it was first
-/// seen, and by its number among the keys that stand at that time.
+/// A digest of the values of a key a deduplicator remembers. It tells the key from every other one
+/// its branch first saw at the same time, and orders them.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+#[serde(transparent)]
+pub struct SeenKeyDigest([u8; Self::BYTES]);
+
+impl SeenKeyDigest {
+    /// Keys of one branch and one time share a digest of this length by chance once in 2^128.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "a state table position names a remembered key by a digest of 16 bytes"
+        )
+    )]
+    pub const BYTES: usize = 16;
+
+    pub const fn new(digest: [u8; Self::BYTES]) -> Self {
+        Self(digest)
+    }
+}
+
+/// A key a deduplicator remembers, by the time its branch first saw it and by a digest of its
+/// values.
 ///
-/// The branch forgets its keys from the front, so a key is remembered at least as long as those
-/// before it, also when the domain was started again at an earlier time in between. Keys that stand
-/// at one time are forgotten together, so the number stays with the key for as long as the branch
-/// remembers it.
+/// Both belong to the key alone. Neither changes when the branch forgets the keys around it or
+/// learns others, whatever order it keeps them in.
 #[derive(
     Debug,
     Clone,
@@ -153,7 +186,7 @@ pub struct HeldRowPosition {
 #[serde(deny_unknown_fields)]
 pub struct SeenKeyPosition {
     pub seen_at: Timestamp,
-    pub number: u64,
+    pub key: SeenKeyDigest,
 }
 
 /// A row's position among the rows its branch keeps: a value the row holds for as long as it
@@ -372,6 +405,33 @@ mod tests {
             for (other, earlier) in positions.iter().enumerate() {
                 assert_eq!(
                     position.follows(earlier),
+                    index > other,
+                    "{position:?} against {earlier:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn remembered_keys_stand_by_their_time_and_then_by_their_digest() {
+        let through = |seen_at, digest| {
+            let position = SeenKeyPosition {
+                seen_at: Timestamp::from_unix_nanos(seen_at),
+                key: SeenKeyDigest::new([digest; SeenKeyDigest::BYTES]),
+            };
+            StateTableBranchRows::Through(StateTableRowPosition::SeenKey(position))
+        };
+        let positions = [
+            through(-1, 200),
+            through(0, 3),
+            through(0, 9),
+            through(5, 0),
+            StateTableBranchRows::All,
+        ];
+        for (index, position) in positions.iter().enumerate() {
+            for (other, earlier) in positions.iter().enumerate() {
+                assert_eq!(
+                    position.exceed(*earlier),
                     index > other,
                     "{position:?} against {earlier:?}"
                 );

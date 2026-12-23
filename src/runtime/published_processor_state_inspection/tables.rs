@@ -17,7 +17,10 @@ use nervix_models::{NodeRef, SeenKeyPosition};
 use nervix_primitives::time::timeout_at;
 use nervix_vm::TypedArray;
 
-use super::*;
+use super::{
+    key_order::{KeyExpiry, OpenKeys},
+    *,
+};
 use crate::{
     runtime::{
         state_table_read::{
@@ -64,9 +67,9 @@ impl Runtime {
                     unit: published,
                     fields,
                     masked_widths,
-                    max_time,
-                    now,
-                    _plan: memory,
+                    expiry: KeyExpiry { max_time, now },
+                    memory,
+                    walk_bytes: 0,
                 };
                 return read_page(executor, source, branches, read, progress).await;
             }
@@ -191,37 +194,32 @@ impl PublishedUnit {
     }
 }
 
-/// The keys the branches of a deduplicator remember, in the order they are forgotten.
+/// The keys the branches of a deduplicator remember, those of a branch from the one it saw first.
 struct KeyTable {
     unit: PublishedUnit,
     fields: Vec<FieldRef>,
     masked_widths: Vec<u64>,
-    max_time: std::time::Duration,
-    now: Timestamp,
-    _plan: Reservation,
-}
-
-/// Where the key first seen at `seen_at` stands behind the one at `previous`.
-///
-/// A deduplicator forgets its keys from the front, so it keeps each at least as long as those
-/// before it. A domain that was started again at an earlier time stamps new keys with times
-/// before those of the keys in front of them. Such a key stands at the newest time before it.
-/// Every key that shares a time is forgotten together with the others, so the numbers that tell
-/// them apart stay what they are.
-fn position_behind(previous: Option<SeenKeyPosition>, seen_at: Timestamp) -> SeenKeyPosition {
-    match previous {
-        Some(previous) if seen_at <= previous.seen_at => SeenKeyPosition {
-            seen_at: previous.seen_at,
-            number: previous
-                .number
-                .checked_add(1)
-                .assured("the keys of one branch are addressable"),
-        },
-        _ => SeenKeyPosition { seen_at, number: 0 },
-    }
+    expiry: KeyExpiry,
+    /// Holds the plan, and the walk over the keys of one branch at a time.
+    memory: Reservation,
+    /// How much of `memory` the longest walk so far takes.
+    walk_bytes: u64,
 }
 
 impl KeyTable {
+    /// Makes room for a walk over the keys of `branch`, or tells that the page goes without it.
+    fn admit_walk(&mut self, branch: &OpenKeys, charging: Charging) -> ReadResult<bool> {
+        let walk_bytes = branch.walk_bytes()?;
+        let Some(missing) = walk_bytes.checked_sub(self.walk_bytes) else {
+            return Ok(true);
+        };
+        if !charging.grow(&mut self.memory, missing)? {
+            return Ok(false);
+        }
+        self.walk_bytes = walk_bytes;
+        Ok(true)
+    }
+
     /// The column of the key's field at `index`.
     fn key_column<'a>(
         field: &FieldRef,
@@ -236,7 +234,7 @@ impl KeyTable {
 }
 
 impl StateTableSource for KeyTable {
-    type Branch = StdArc<Generation<PublishedKeys>>;
+    type Branch = OpenKeys;
     type Row = KeyRow;
     type Position = SeenKeyPosition;
 
@@ -244,13 +242,20 @@ impl StateTableSource for KeyTable {
         &mut self,
         _executor: &Executor,
         key: &PageKey,
-        _limits: OpenLimits,
+        limits: OpenLimits,
     ) -> ReadResult<Opened<Self::Branch>> {
         let states = &self.unit.runtime.inner.replicated_deduplicator_states;
-        let Some(state) = states.get(&self.unit.placement(key)) else {
+        let published = states
+            .get(&self.unit.placement(key))
+            .map(|state| state.generations.load());
+        let Some(generation) = published else {
             return Ok(Opened::Absent);
         };
-        Ok(Opened::Held(state.generations.load()))
+        let branch = OpenKeys::of(generation).await;
+        if !self.admit_walk(&branch, limits.charging)? {
+            return Ok(Opened::Full);
+        }
+        Ok(Opened::Held(branch))
     }
 
     fn rows<'a>(
@@ -258,17 +263,11 @@ impl StateTableSource for KeyTable {
         branch: &'a Self::Branch,
         after: Option<SeenKeyPosition>,
     ) -> impl Iterator<Item = ReadResult<RowStep<SeenKeyPosition, KeyRow>>> + Send + 'a {
-        let mut previous = None;
-        branch.value.keys.iter().map(move |published| {
-            let position = position_behind(previous, published.seen_at);
-            previous = Some(position);
-            // Expiry changes what can suppress a duplicate even when no new input caused the
-            // owning task to prune its expired prefix yet.
-            let forgotten_at = checked_add_duration_to_timestamp(position.seen_at, self.max_time);
-            let examined = after.is_some_and(|after| position <= after);
-            if examined || forgotten_at <= self.now {
-                return Ok(RowStep::Passed);
-            }
+        branch.behind(after, self.expiry).map(|step| {
+            let (position, published) = match step {
+                RowStep::Row { position, row } => (position, row),
+                RowStep::Passed { bytes } => return Ok(RowStep::Passed { bytes }),
+            };
             if published.key.parts().len() != self.fields.len() {
                 return Err(Report::new(ProcessorStatePageError::Columns));
             }

@@ -436,7 +436,9 @@ well under that bound. Cooperative work keeps each unit under it: a unit of byte
 hashing or copying one chunk of a payload, takes at most `COOPERATIVE_UNIT_BYTES` (64 KiB), and a
 unit of a loop over small items, each of which checks, moves or inserts one small value in about
 0.1 µs or less, takes at most `COOPERATIVE_UNIT_ITEMS` (1,024 items). The owner ends each unit with
-`yield_unit`, or counts its items with `CooperativeUnits`, which yields after every 1,024 of them.
+`yield_unit`, or counts its items with `CooperativeUnits`, which yields after every 1,024 of them. A
+loop that goes through the bytes of its items, as one that digests keys does, counts those too, and
+its unit ends after 64 KiB of them at the latest.
 
 Work whose time follows the bytes it holds and which is usually small, such as decoding or encoding
 one message, runs as `CpuForm::BySize(semaphore)`: inline while the job's charge is at most
