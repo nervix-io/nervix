@@ -25,6 +25,7 @@
 use std::ops::{Deref, DerefMut};
 
 use meticulous::ResultExt as _;
+use nervix_interconnect::RequestError;
 use nervix_models::{CoordinationIdentity, NodeUnitRef};
 use nervix_primitives::sync::MutexGuard;
 
@@ -74,6 +75,20 @@ impl BranchOwnershipError {
             return Some(node);
         }
         None
+    }
+
+    /// Whether the owner that `failure` kept from answering a question may still answer it: only
+    /// the exchange with it failed, and it has not left the cluster. An owner that refused, or one
+    /// this node no longer names, decides nothing for the question before a move ends or another
+    /// owner takes over.
+    pub(in crate::runtime) fn same_owner_may_answer(failure: &Report<Self>) -> bool {
+        let Self::Request = failure.current_context() else {
+            return false;
+        };
+        !matches!(
+            failure.downcast_ref::<RequestError>(),
+            Some(RequestError::TargetLeft { .. } | RequestError::ShuttingDown { .. })
+        )
     }
 }
 

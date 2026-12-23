@@ -353,6 +353,14 @@ impl RelayUnitRef {
 }
 
 impl DomainExecution {
+    /// Tells every task of this execution to stop.
+    pub(super) fn tell_to_stop(&self) {
+        self.shutdown.send_replace(true);
+        for unit in self.node_tasks.values() {
+            unit.tell_to_end();
+        }
+    }
+
     /// Removes the owner task of every unit of `relay` this execution runs, in unit order.
     pub(super) fn take_relay_owner_tasks(&mut self, relay: &RelayName) -> Vec<RelayOwnerTask> {
         let units = self

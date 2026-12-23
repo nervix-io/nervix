@@ -30,7 +30,7 @@ use super::{
     claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd},
     entity_drop,
     materialized_read::MaterializedStateWait,
-    parametrizer_partition::{PartitionMove, PartitionMoveWait},
+    parametrizer_partition::{BranchOwnershipError, PartitionMove, PartitionMoveWait},
     processor_branch_events::{BranchCommands, beside_commands},
     processor_partition_moves::{
         ClaimProgress, ClaimProgressOutcome, HolderKeyRequest, HolderStepStart,
@@ -287,6 +287,8 @@ pub(super) struct ProcessorNodeChannels {
     /// A sender into `commands` the supervisor hands its claim tasks, present while its
     /// parametrizer's keys move between units.
     pub(super) claim_reports: Option<mpsc::Sender<ProcessorNodeCommand>>,
+    /// Cancelled once the unit is told to end, ahead of the stop or the command that ends it.
+    pub(super) told_to_end: CancellationToken,
 }
 
 /// Whether the key that admitted the rows a reorderer holds outlives the unit that holds them.
@@ -395,10 +397,12 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
     } else {
         None
     };
+    let told_to_end = CancellationToken::new();
     let channels = ProcessorNodeChannels {
         commands: command_rx,
         reads: read_rx,
         claim_reports,
+        told_to_end: told_to_end.clone(),
     };
     let task = if template.owner.node.kind == ModelKind::Inferencer {
         let metrics = context.runtime_handle.inferencer_state_metrics(
@@ -434,6 +438,7 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
         commands,
         reads,
         held_rows,
+        told_to_end,
         task,
     }
 }
@@ -495,8 +500,9 @@ enum UnitEvent {
     Progressed,
     /// The parametrizer partition published a new branch lifetime table.
     BranchTable,
-    /// The move that kept a partition from recording the waiting input may have ended.
-    PartitionMoved,
+    /// The waiting input asks its partition's owner again: the move that kept the owner from
+    /// recording it may have ended, or the unit was told to end.
+    AskAgain,
     /// The save of the unit's lifecycle that its installed claims wait for ended, or the runtime
     /// ended its task as it shut down.
     LifecycleSaved(Option<LifecycleSaveEnd>),
@@ -587,12 +593,16 @@ pub(super) struct ProcessorNodeDispatchContext<'a> {
     /// The unit's publication of whether the key its held rows were admitted under ended, which
     /// every branch the unit builds for a key's first batch follows, as its restored branches do.
     pub(super) held_rows: &'a watch::Receiver<HeldRowOrdering>,
+    /// Cancelled once the unit is told to end.
+    pub(super) told_to_end: &'a CancellationToken,
 }
 
 /// What became of the report that a batch is activity of its branch.
 enum ReportedActivity {
     /// The partition's owner recorded it.
     Recorded,
+    /// The unit ends, and the owner it asked decides nothing any more, so nobody recorded it.
+    Unrecorded,
     /// The owner removed this lifetime of the branch, and the batch was answered.
     BranchRemoved,
     /// A planned move takes the partition to another node, and its owner records nothing until the
@@ -603,6 +613,11 @@ enum ReportedActivity {
 impl ProcessorNodeDispatchContext<'_> {
     /// Reports `batch` to the partition's owner as activity of the branch `incarnation` of its key,
     /// and asks again until the owner has answered for that branch.
+    ///
+    /// A unit that was told to end asks once more. If the owner rests for a move, was replaced or
+    /// has left, the batch goes to its branch all the same: this node may install the partition's
+    /// next owner only once the unit has ended, or not at all. The branch's idle time then runs
+    /// from the activity its owner recorded last.
     async fn report_input_activity(
         &self,
         parametrizer: &ParametrizerName,
@@ -615,11 +630,14 @@ impl ProcessorNodeDispatchContext<'_> {
             runtime_handle,
             domain,
             template,
+            told_to_end,
             ..
         } = *self;
         let mut watched = None;
         loop {
             nervix_primitives::task::consume_budget().await;
+            // Read before the question, so a unit that is told to end during one asks once more.
+            let ends = told_to_end.is_cancelled();
             let refusal = match runtime_handle
                 .report_branch_activity(
                     domain,
@@ -636,21 +654,25 @@ impl ProcessorNodeDispatchContext<'_> {
             };
             // An owner whose partition moves records nothing until the move ends. The batch waits
             // for that beside the unit's reads, its steps and its maintenance.
-            let moving = nervix_primitives::expect_lint!(
-                nervix::lifecycle_call,
-                "a batch asks about a move only when it meets a partition that is moving",
-                runtime_handle.partition_move(watched.take(), refusal)
-            )
-            .await;
-            let error = match moving {
-                Ok(PartitionMove::Found(partition_move)) => {
-                    watched = partition_move;
-                    continue;
+            let error = if ends {
+                refusal
+            } else {
+                let moving = nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "a batch asks about a move only when it meets a partition that is moving",
+                    runtime_handle.partition_move(watched.take(), refusal)
+                )
+                .await;
+                match moving {
+                    Ok(PartitionMove::Found(partition_move)) => {
+                        watched = partition_move;
+                        continue;
+                    }
+                    Ok(PartitionMove::Underway(partition_move)) => {
+                        return ReportedActivity::Resting(partition_move);
+                    }
+                    Err(error) => error,
                 }
-                Ok(PartitionMove::Underway(partition_move)) => {
-                    return ReportedActivity::Resting(partition_move);
-                }
-                Err(error) => error,
             };
             if runtime_handle
                 .refresh_branch_partition_view(domain, parametrizer, branch_key)
@@ -671,20 +693,32 @@ impl ProcessorNodeDispatchContext<'_> {
                 );
                 return ReportedActivity::BranchRemoved;
             }
+            if ends && !BranchOwnershipError::same_owner_may_answer(&error) {
+                tracing::debug!(
+                    domain = domain.as_str(),
+                    branch = %BranchScope::from(&batch.key),
+                    error = %format_args!("{error:#}"),
+                    "a processor unit that ends delivers its input without a recorded activity"
+                );
+                return ReportedActivity::Unrecorded;
+            }
             tracing::debug!(
                 domain = domain.as_str(),
                 branch = %BranchScope::from(&batch.key),
                 error = %format_args!("{error:#}"),
                 "processor branch activity will retry after owner handoff"
             );
-            nervix_primitives::declare_timer!(
-                retry,
-                "Retry reporting processor branch activity after an owner or transport failure",
-                setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(
-                    runtime_handle.branch_follow_retry_interval(),
-                )
-            )
-            .await;
+            nervix_primitives::select! {
+                biased;
+                () = told_to_end.cancelled(), if !ends => {}
+                () = nervix_primitives::declare_timer!(
+                    retry,
+                    "Retry reporting processor branch activity after an owner or transport failure",
+                    setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(
+                        runtime_handle.branch_follow_retry_interval(),
+                    )
+                ) => {}
+            }
         }
     }
 }
@@ -831,8 +865,7 @@ pub(super) async fn dispatch_processor_node_input(
 /// when the branch no longer runs.
 ///
 /// The unit asks its partition's owner nothing here, unlike for the input it dispatches while it
-/// runs: a domain's teardown takes the execution, which names the owner, out of the node before the
-/// units end, so a unit that waited for the owner's answer would never end.
+/// runs: its end waits for no owner that rests for a move, was replaced or has left.
 pub(super) async fn deliver_processor_node_input_at_unit_end(
     context: ProcessorNodeDispatchContext<'_>,
     instances: &mut ProcessorBranches,
@@ -938,7 +971,7 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
                 .report_input_activity(parametrizer, branch_key, incarnation, &batch, accepted_at)
                 .await
             {
-                ReportedActivity::Recorded => {}
+                ReportedActivity::Recorded | ReportedActivity::Unrecorded => {}
                 ReportedActivity::BranchRemoved => return DispatchedInput::Done,
                 ReportedActivity::Resting(partition_move) => {
                     return DispatchedInput::Resting {

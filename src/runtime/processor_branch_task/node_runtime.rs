@@ -96,6 +96,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         commands: command_rx,
         mut reads,
         mut claim_reports,
+        told_to_end,
     } = channels;
     let ProcessorRuntimeContext {
         runtime_handle,
@@ -208,8 +209,8 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
     let mut waiting = None::<ParkedEvent>;
     // The move that keeps a partition from recording the waiting input.
     let mut resting = None::<PartitionMoveWait>;
-    // How many steps, builds and waited-for moves have ended, so a waiting event is tried again only
-    // after one did.
+    // How many steps, builds and waits for a move have ended, so a waiting event is tried again
+    // only after one did.
     let mut progress = 0_u64;
     // The end a stop, a handoff or a drop asked for, taken once every running step has ended and no
     // event waits.
@@ -709,8 +710,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         UnitEvent::Built(built.map(Box::new))
                     }
                     () = until_partition_moved(&mut resting), if resting.is_some() => {
-                        UnitEvent::PartitionMoved
+                        UnitEvent::AskAgain
                     }
+                    () = told_to_end.cancelled(), if resting.is_some() => UnitEvent::AskAgain,
                     next = interaction.next_with_command_drain(wake.clone(), receive_input, command_drain),
                         if takes_events => UnitEvent::Relay(next),
                     woke = wake.wait(), if !takes_events => match woke {
@@ -811,7 +813,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 owner_removal_due = true;
                 continue;
             }
-            UnitEvent::PartitionMoved => {
+            UnitEvent::AskAgain => {
                 progress = progress
                     .checked_add(1)
                     .assured("a unit waits for fewer than 2^64 moves over its lifetime");
@@ -839,6 +841,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     template: &template,
                     domain_clock: &domain_clock,
                     held_rows: &restore_context.held_rows,
+                    told_to_end: &told_to_end,
                 };
                 let branches = instances.len();
                 nervix_primitives::expect_lint!(
@@ -978,6 +981,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         template: &template,
                         domain_clock: &domain_clock,
                         held_rows: &restore_context.held_rows,
+                        told_to_end: &told_to_end,
                     },
                     &mut instances,
                     input.relay,
@@ -1371,6 +1375,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     template: &template,
                     domain_clock: &domain_clock,
                     held_rows: &restore_context.held_rows,
+                    told_to_end: &told_to_end,
                 },
                 &mut instances,
                 input.relay,
@@ -1457,6 +1462,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             template: &template,
             domain_clock: &domain_clock,
             held_rows: &restore_context.held_rows,
+            told_to_end: &told_to_end,
         };
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
@@ -1496,6 +1502,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                                 template: &template,
                                 domain_clock: &domain_clock,
                                 held_rows: &restore_context.held_rows,
+                                told_to_end: &told_to_end,
                             },
                             &mut instances,
                             input,

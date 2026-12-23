@@ -1075,7 +1075,7 @@ impl Runtime {
         for emitter_task in execution.emitter_tasks.values() {
             emitter_task.finish_by(emitter_finish_deadline);
         }
-        execution.shutdown.send_replace(true);
+        execution.tell_to_stop();
         for (owned, task) in execution.relay_owner_tasks {
             nervix_primitives::task::consume_budget().await;
             if let Err(reason) = task.stop(wait).await {

@@ -68,6 +68,7 @@ pub(super) fn scheduled_unit_without_reads(
         commands,
         reads,
         held_rows,
+        told_to_end: CancellationToken::new(),
         task,
     }
 }

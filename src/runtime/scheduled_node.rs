@@ -131,10 +131,19 @@ pub(super) struct ScheduledNodeTask {
     /// Whether the key the unit's held rows were admitted under ends with the unit, which its
     /// branches read as they stop.
     pub(super) held_rows: watch::Sender<HeldRowOrdering>,
+    /// Cancelled once the unit is told to end.
+    pub(super) told_to_end: CancellationToken,
     pub(super) task: JoinHandle<()>,
 }
 
 impl ScheduledNodeTask {
+    /// Tells the unit that it ends, beside the stop or the command that ends it: both reach the
+    /// unit only after the input it holds, and that input may wait for the move of its partition,
+    /// whose next owner this node can install only once the unit has ended.
+    pub(super) fn tell_to_end(&self) {
+        self.told_to_end.cancel();
+    }
+
     /// Tells the unit that the key its branches' held rows were admitted under ends with it, so
     /// each branch releases those rows in that key's order as it stops, before the change that
     /// replaces the key takes effect.
@@ -160,6 +169,7 @@ impl ScheduledNodeTask {
     pub(super) async fn discard(
         mut self,
     ) -> error_stack::Result<entity_drop::DiscardedWorkCounts, ScheduledNodeHandoffError> {
+        self.tell_to_end();
         let (response, receiver) = oneshot::channel();
         if self
             .commands
@@ -190,6 +200,7 @@ impl ScheduledNodeTask {
     pub(super) async fn handoff(
         mut self,
     ) -> error_stack::Result<Vec<ProcessorBranchHandoff>, ScheduledNodeHandoffError> {
+        self.tell_to_end();
         let (response, receiver) = oneshot::channel();
         if self
             .commands

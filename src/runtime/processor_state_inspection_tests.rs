@@ -489,6 +489,7 @@ fn selecting_unit(branch: ProcessorBranchTask, restore_pending: bool) -> Schedul
         commands,
         reads,
         held_rows,
+        told_to_end: CancellationToken::new(),
         task,
     }
 }
