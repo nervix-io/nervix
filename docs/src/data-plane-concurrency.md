@@ -2043,24 +2043,21 @@ entity a node holds no state for wakes nothing and creates no state.
 
 A replica installs the checkpoint of a parametrized branch only while the branch lifecycle it holds
 names the branch. Unparametrized work has no branch key, and no partition decides that it exists, so
-a replica installs its checkpoint before it holds any lifecycle. The state of a WASM guest is
-installed whatever the lifecycle names: an evicted branch's key continues from it when it returns,
-and a save can arrive before the lifecycle that names its new branch. Installing a checkpoint makes
-no branch live, and a forced recovery continues only the branches a surviving lifecycle names. An
-unparametrized processor offers its lifecycle to its replicas as its one branch appears, rather than
-on its next lifecycle snapshot, so that a promoted replica continues its work from the copy it
-holds even before the owner's first lifecycle snapshot.
-Each lifecycle checkpoint a node holds is decoded once into the set of branches it names, so
-installing a branch checkpoint looks its branch up in that set, through the lifecycle handle the
-replica task retains, instead of copying and decoding the lifecycle each time. A replica's copy of
-a branch checkpoint lives in its state store, written there chunk by chunk as it arrives; holding
-it records only the newer revision in an immutable publication owned by the entity lifecycle, and
-no payload stays in memory. Lifecycle pruning visits only that entity's passive revisions without
-acquiring a registry shard. Catch-up steps and installation read the assignment slot the lifecycle
-retains. Cold assignment cleanup also discards superseded passive revisions. Cold promotion
-consumes the passive revision and reads the copy from the store under one `restore_metadata`
-charge of its exact length; non-branch handoff snapshots keep their revision and length in a cold
-recovery registry the same way.
+a replica installs its checkpoint before it holds any lifecycle. A forced recovery, though,
+continues only the branches a surviving lifecycle names. An unparametrized processor offers its
+lifecycle to its replicas as its one branch appears, rather than on its next lifecycle snapshot, so
+that a promoted replica continues its work from the copy it holds even before the owner's first
+lifecycle snapshot. Each lifecycle checkpoint a node holds is decoded once into the set of branches
+it names, so installing a branch checkpoint looks its branch up in that set, through the lifecycle
+handle the replica task retains, instead of copying and decoding the lifecycle each time. A
+replica's copy of a branch checkpoint lives in its state store, written there chunk by chunk as it
+arrives; holding it records only the newer revision in an immutable publication owned by the entity
+lifecycle, and no payload stays in memory. Lifecycle pruning visits only that entity's passive
+revisions without acquiring a registry shard. Catch-up steps and installation read the assignment
+slot the lifecycle retains. Cold assignment cleanup also discards superseded passive revisions. Cold
+promotion consumes the passive revision and reads the copy from the store under one
+`restore_metadata` charge of its exact length; non-branch handoff snapshots keep their revision and
+length in a cold recovery registry the same way.
 
 ### Naming a new branch to its replicas
 
@@ -2106,22 +2103,23 @@ described above, and its unit makes no offers of its own.
 A replica keeps each branch-keyed entity it replicates current through one replica task: the
 entity's branch lifecycle and, for a deduplicator, window or WASM processor, the state of every
 branch. The task retains the entity's lifecycle handle and alone owns what it learned: the owner's
-catalog as far as it read it, the revision this node holds of each branch it looked at, and the
-branches it still has to fetch or acknowledge. Nothing else reads or changes that record, so it
-takes no lock.
+catalog as far as it read it, the revision this node holds of the state each branch it looked at
+had, and the branches it still has to fetch or acknowledge. Nothing else reads or changes that
+record, so it takes no lock.
 
 The owner keeps, with each entity's lifecycle, a catalog of the newest replicable revision of every
 branch state it owns. A branch state registers when it is created, records every revision it offers
 its replicas, each generation a deduplicator, window or inferencer branch publishes and each guest
 save the snapshot task offers, and leaves the catalog when it goes away. The state of a WASM branch
-stays registered after the branch was evicted, because its key continues from it. A branch state
-that another one of the same branch replaced neither changes nor removes its successor's entry. The
-catalog is one immutable value that each change replaces by a read-copy-update, so recording a
-revision never waits for a reader and a reader never waits for a branch. Every change is numbered,
-and a replica asks for the changes after the cursor its previous read returned. A cursor of another
-catalog, a cursor older than the oldest removal the catalog kept, or no cursor at all restarts the
-listing from the catalog's beginning. A listing is paged within the replication frame budget,
-accounting for both entry layout and variable branch keys while preserving ordered cursor progress.
+stays registered on its owner after the branch was evicted, because its key continues from it there.
+A branch state that another one of the same branch replaced neither changes nor removes its
+successor's entry. The catalog is one immutable value that each change replaces by a
+read-copy-update, so recording a revision never waits for a reader and a reader never waits for a
+branch. Every change is numbered, and a replica asks for the changes after the cursor its previous
+read returned. A cursor of another catalog, a cursor older than the oldest removal the catalog kept,
+or no cursor at all restarts the listing from the catalog's beginning. A listing is paged within the
+replication frame budget, accounting for both entry layout and variable branch keys while preserving
+ordered cursor progress.
 
 The catalog and each announcement include the owner's committed history beside the local revision.
 A later history wins even when its local revision is lower. When the same owner continues through a
@@ -2139,11 +2137,14 @@ every change of its catalog. It offers each replica that takes the entity's offe
 lifecycle revision and how far the catalog reached, at most once every publication interval, and an
 entity whose branches do not change holds no timer. A round that such an offer alone starts asks
 the owner for the lifecycle only when this replica holds an older one, and reads the catalog only
-when its cursor is behind the one offered, so an offer of nothing new costs one message. The task reads what this node holds of a branch once, from its own copy,
-and keeps that current itself. A round in which no branch changed therefore sends two requests to
-the owner, reaches no shared map for any branch on either node, and does no work per branch, however
-many branches the entity has. The branches that changed are fetched and installed at most 16 at a
-time.
+when its cursor is behind the one offered, so an offer of nothing new costs one message. The task
+reads what this node holds of a branch's state once, from its own copy, and keeps that current
+itself. A reset starts a new state of the branch, whose revisions begin again at one. The task has
+recorded nothing of that state yet, so it reads this node's copy of it first, and never takes a
+revision of the ended state for one of the new state. A round in which no branch changed therefore
+sends two requests to the owner, reaches no shared map for any branch on either node, and does no
+work per branch, however many branches the entity has. The branches that changed are fetched and
+installed at most 16 at a time.
 
 The owner's announcements of the entity's lifecycle and branch checkpoints are left with the
 entity's lifecycle handle on the replica, the newest one of each, under a short lock that belongs to

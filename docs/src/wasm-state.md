@@ -145,12 +145,13 @@ values.
 
 A branch evicted for its `TTL` or the branch limit stops without a quiesce flush,
 and its live instance and the work it buffered are dropped with it, as for every evicted processor
-branch. Its guest state stays. Guest state is addressed by branch key and generation, not by the
-incarnation of the branch, so the same key appearing again restores the newest save that branch
-made. The owner drops the save from memory once its disk holds it, and keeps it in memory for as
-long as that write fails. A replica that has not fetched the save yet still does, although the
-branch lifecycle no longer names the branch. The other kinds of branch state differ: an evicted
-window, deduplicator or inferencer branch publishes an empty final copy.
+branch. Its guest state stays with its owner. Guest state is addressed by branch key and generation,
+not by the incarnation of the branch, so the same key appearing again on that node restores the
+newest save that branch made: the branch writes it to the disk as it stops, and the owner then drops
+it from memory. A node that takes the processor over starts an evicted key with a fresh guest,
+because replicas and ownership changes carry only the branches the branch lifecycle names. The other
+kinds of branch state differ: an evicted window, deduplicator or inferencer branch publishes an
+empty final copy.
 
 ## What Is Saved
 
@@ -421,11 +422,14 @@ newer than the one it holds, synchronizes its storage, and only then reports it;
 already holds the offered revision or a newer one reports what it holds, so a lost report is
 replaced by the next offer. A node without stable storage reports nothing.
 
-Each round synchronizes the owner's branch lifecycle before it installs a branch checkpoint. A
-replica installs a guest's checkpoint also when that lifecycle does not name the branch: the state
-of an evicted branch is kept for its key's return, and a save can arrive before the lifecycle that
-names its new branch. It never makes a branch live: only the lifecycle, or the key's next input,
-does.
+A replica compares revisions of one lifetime only. A reset starts a lifetime whose revisions begin
+again at one, so the replica copies the new lifetime's first save, however many saves of the ended
+lifetime it holds, and reports for the new lifetime only what it holds of it.
+
+Each round synchronizes the owner's branch lifecycle before it installs a branch checkpoint, and a
+replica installs a checkpoint only while that lifecycle names the branch. The checkpoint of a branch
+that just appeared waits for the lifecycle that names it, and that of an evicted branch is not
+fetched any more.
 
 ### Acknowledgement Holds
 
@@ -568,8 +572,8 @@ again:
 - every checkpoint is written, served, installed, transferred, staged, and restored under the
   generation the committed schedule names for its branch, so a snapshot of an earlier generation is
   never current, whatever revision it carries;
-- a replica's report of what it holds counts only toward the placement it names, so a report about a
-  replaced generation never speaks for the current one;
+- a replica records what it holds of each placement apart, and its report counts only toward the
+  placement it names, so a checkpoint of a replaced generation never speaks for the current one;
 - a handoff or forced-recovery preparation is bound to the fingerprint of the unit's target
   ownership, which covers every generation the unit's record names, so a preparation staged before a
   transition cannot activate after it;
@@ -648,9 +652,11 @@ request reference with a different scope or reason is rejected.
    the old timeout handles are cancelled. The owner then creates a fresh instance for every selected
    branch, initializes it without `nervix_load_state`, and keeps its first save in memory. A failure
    here restores the stopped branch tasks and releases the gate; the previous lifetime goes on. The
-   preparation runs on a task of its own beside the processor's unit, so the unit keeps taking the
-   input of the branches outside the scope and answering its other commands while it runs ([Control
-   Commands Beside Data Work](./data-plane-concurrency.md#control-commands-beside-data-work)).
+   preparation waits for no disk either. The last write of a stopped branch goes on beside it, and
+   stores nothing once the reset is published. The preparation runs on a task of its own beside the
+   processor's unit, so the unit keeps taking the input of the branches outside the scope and
+   answering its other commands while it runs ([Control Commands Beside Data
+   Work](./data-plane-concurrency.md#control-commands-beside-data-work)).
 3. **Publishing.** The leader commits the schedule that advances the selected generation and records
    the reset with its request, scope, reason, and the `Publishing` phase. Only the runs that hold the
    gate can activate it, so the commit is refused once one of them ended or the record of a unit of
@@ -664,6 +670,8 @@ request reference with a different scope or reason is rejected.
    replica and for no disk. The new lifetime's lifecycle and first saves reach the replicas and the
    disk afterwards, as those of any branch that appears. An owner lost before the first copy leaves
    the new lifetime empty, which is the same state: the next owner initializes a fresh guest in it.
+   Only the guest is new: the branch keeps its place in its partition, with its idle time and its
+   share of the branch limit.
 5. **Ready.** The leader commits the same reset as `Ready`, every live node applies it while the
    scope is still gated, and the gate is released.
 
@@ -951,8 +959,10 @@ Nervix guarantees:
    synchronization the node's database fails stops the node at once, as for every kind of state; the
    branch's next owner continues from its newest copy, see [Local Database
    Failures](shutdown.md#local-database-failures).
-3. **A failure undoes nothing answered.** A callback or a save that fails leaves the newest save in
-   place and discards the instance, and what the callback changed with it.
+3. **A failure undoes nothing answered.** A callback that fails, or whose save fails, leaves the
+   newest save in place, and the instance is discarded with everything the callback changed. The
+   extra save an ownership handoff takes of an idle instance follows no callback and holds back no
+   input. When it fails, the instance stays, and the handoff fails.
 4. **Planned operations lose nothing.** A graceful stop, a restart, a planned move, and a backup
    with its restore continue each branch from its newest save.
 5. **Branch isolation.** Every branch has its own instance, saves, holds, and lifetime; a
@@ -991,11 +1001,14 @@ Nervix does not provide, and these limits apply:
   scheduling pass instead.
 - **A whole-cluster restart keeps ownership** only for owners that answer the new leader's health
   probes before those have failed for the whole node-unavailability timeout, ten seconds by default.
-- **Evicted branches keep their state on the nodes that hold it.** A branch key that returns after
-  eviction restores the newest save it made. A planned move carries the branches that run, so a node
-  that held no copy of an evicted branch starts that key with a fresh guest. A replica assigned
-  after its owner restarted, or after the domain stopped, receives the state of a branch evicted
-  before that only once its key has returned.
+- **Evicted branches keep their state on their owner only.** A branch key that returns to the node
+  that ran it restores the newest save it made. A node that took the processor over since, through a
+  planned move, a change of the partition count or a forced recovery, starts that key with a fresh
+  guest.
+- **An eviction to the branch limit waits for a write.** The processor's unit takes its next input
+  once the branch it evicts has stopped and its last save is written, as for every other kind of
+  processor; see [Control Commands Beside Data
+  Work](./data-plane-concurrency.md#control-commands-beside-data-work).
 - **A schema that returns to an earlier fingerprint** can make a checkpoint kept by a node that
   missed the intermediate schedule current again; see [Why State Does Not
   Resurrect](#why-state-does-not-resurrect).
@@ -1018,10 +1031,10 @@ every write back and a replica that declines every offer are harness-only faults
 | No message waits for a copy | `wasm_checkpoint_durability.feature`: a replica and a disk that take no copies hold up no answer and catch up afterwards, and losing the only replica refuses no message of a source that cannot send again; `branch_replica_catch_up.feature`: a replica that declines a guest's saves; the [simulation](./interconnect-simulation.md#whole-node-scenarios) `whole_nodes_count_on_through_a_partition_of_a_guests_replica`: the only replica is partitioned while two branches count; the external chaos scenario [`wasm-replica-loss`](./cluster-chaos.md): the only replica's container is killed under load, with a strict verdict |
 | A failure undoes nothing answered | `wasm_state_qualification.feature`: a guest that traps continues from the state after its last successful callback; `wasm_processor.feature`: failed callbacks, failed saves, guest errors and refused output |
 | Planned operations lose nothing | `wasm_state_qualification.feature`: an orderly restart, `STOP` and `START`, a stopped cut taken while last writes are slow, and a planned move; `backup_guest_saves.feature`: a save the disk has not taken is in the archive; `full_queue_waits.feature`: a `STOP` waits for the memory its last write needs |
-| What a lost owner leaves | `wasm_state_qualification.feature`: a promoted replica continues each branch from the last copy it holds; `process_crash_recovery.feature`: a killed process continues each branch from its last periodic write |
-| An evicted branch's save outlives it | `branch_replica_catch_up.feature`: branches are evicted while no replica holds a copy of them, and the replica that fetched their saves afterwards continues both after it is promoted |
+| What a lost owner leaves | `wasm_state_qualification.feature`: a promoted replica continues each branch from the last copy it holds; `wasm_state_reset.feature`: it continues a reset branch from the saves of its new lifetime; the external chaos scenario [`wasm-reset-owner-loss`](./cluster-chaos.md): the owner's container is killed after a reset under load, and no count goes back; `process_crash_recovery.feature`: a killed process continues each branch from its last periodic write |
+| An evicted branch's save outlives it on its owner | `wasm_state_qualification.feature`: two branches are evicted at the branch limit, and each key that returns continues from the last save of its branch |
 | Saves, copies and answers in any order | The Shuttle checks of `ReplicatedWasmProcessorState`, `WasmCallbackHolds` and `PublishedGenerations`: writes reach the disk whole and in order, a replica fetches the save it was described, a branch holds at most two saves, a reset never shows an ended lifetime's save, and a held input is answered once |
-| No resurrection, no double reset | `wasm_state_reset.feature`: failover, retry, a lost reply across a leader change, an expired identity, rebinding, a reset that becomes ready while no copy can be made, and an owner lost right after `READY` |
+| No resurrection, no double reset | `wasm_state_reset.feature`: failover, retry, a lost reply across a leader change, an expired identity, rebinding, a reset that becomes ready while no copy can be made, an owner lost right after `READY`, and a reset branch that keeps running when another branch leaves its partition; the external chaos scenario [`wasm-reset-owner-loss`](./cluster-chaos.md): no count of the ended lifetime comes back |
 | Recovery budget | `wasm_state_recovery.feature`: preserve, recover once, and a failed fresh initialization that spends the attempt across a restart |
 | Restart | `wasm_processor.feature`: guest state restored after a cluster restart and not resurrected by a returning former owner; `wasm_state_qualification.feature`: a reset committed but not usable across a cluster restart |
 | Large backup and restore | `backup_guest_saves.feature`: two 40 MiB branch saves on one and three nodes, bounded bulk capture, interrupted capture cleanup, exact restored bytes and the next guest callback |

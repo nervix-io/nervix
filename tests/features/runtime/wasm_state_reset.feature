@@ -66,21 +66,26 @@ Feature: Coordinated WASM processor state reset
       | 1            | 0             |
       | 3            | 1             |
 
-  # A new branch changes the list of branches its partition publishes, and the unit then compares each
-  # branch it runs with that list. A reset gives a branch a fresh guest and leaves it the same branch,
-  # so the unit finds it in the list and keeps it running.
-  Scenario Outline: A branch keeps running after its reset when another branch appears on <cluster_size> nodes
+  # Two branches may live at once, so the third key evicts beta, the one that was idle for longer. The
+  # unit then compares every branch it runs with the list its partition publishes. A reset gives a
+  # branch a fresh guest and leaves it the same branch, so the unit finds alpha in the list and keeps
+  # it running.
+  Scenario Outline: A branch keeps running after its reset when another branch leaves its partition on <cluster_size> nodes
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
     And a parametrized state-counting WASM reset graph is running
-    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+    When these Plexus commands are executed on the leader node
       """
-      {"tenant":"alpha","sequence":1}
+      ALTER PARAMETRIZER by_tenant SET MAX BRANCHES 2;
       """
     And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"beta","sequence":1}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":1}
       """
     Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have revision 1 on disk and on <replica_count> replicas
     When WASM processor "counting_guest" state is reset for branch
@@ -91,18 +96,24 @@ Feature: Coordinated WASM processor state reset
       """
       {"tenant":"gamma","sequence":1}
       """
-    Then within "30s" the 3 branches of WASM PROCESSOR "counting_guest" have their newest revision on disk and on <replica_count> replicas
+    Then cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 1
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      reason="lru"
+      """
+    And within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have their newest revision on disk and on <replica_count> replicas
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":2}
       """
     And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
-      {"tenant":"beta","sequence":2}
+      {"tenant":"gamma","sequence":2}
       """
     Then within "10s" the relay subscription receives exactly one payload for each fragment set
       """
-      key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
+      key={"tenant":"gamma"} | "tenant":"gamma" | "note":"even"
       """
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
@@ -1325,6 +1336,77 @@ Feature: Coordinated WASM processor state reset
     Then within "10s" the relay subscription receives exactly one payload for each fragment set
       """
       key={"tenant":"alpha"} | "tenant":"alpha" | "note":"even"
+      """
+
+  # Each lifetime counts its saves from the start. When alpha's new lifetime is saved for the second
+  # time, the replica holds a second save already, of the lifetime the reset ended.
+  Scenario: A promoted replica continues a reset branch from the saves of its new lifetime
+    Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
+    And a non-node-1-owned parametrized state-counting WASM reset graph is running
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status owner for scheduled "wasm_processor" "counting_guest" is saved as placeholder "lost_owner"
+    And the first replica for scheduled "wasm_processor" "counting_guest" in the last cluster status is saved as placeholder "promoted_replica"
+    When http payload is posted to node "{{lost_owner}}" with host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":1}
+      """
+    And http payload is posted to node "{{lost_owner}}" with host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":1}
+      """
+    And http payload is posted to node "{{lost_owner}}" with host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":2}
+      """
+    And http payload is posted to node "{{lost_owner}}" with host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":2}
+      """
+    Then within "10s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"alpha"} | "tenant":"alpha" | "note":"even"
+      key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
+      """
+    And within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have revision 2 on disk and on 1 replicas
+    When WASM processor "counting_guest" state is reset for branch
+      """
+      {"tenant":"alpha"}
+      """
+    And http payload is posted to node "{{lost_owner}}" with host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":3}
+      """
+    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have revision 2 on disk and on 1 replicas
+    When node "{{lost_owner}}" is stopped
+    Then node "{{promoted_replica}}" eventually observes a stable leader
+    And within "60s" node "{{promoted_replica}}" eventually reports scheduled "wasm_processor" "counting_guest" owner equals placeholder "promoted_replica"
+    # The promoted replica counts alpha's next message as the second of its new lifetime, and beta's
+    # as the third.
+    When http payload is posted to node "{{promoted_replica}}" with host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":4}
+      """
+    And http payload is posted to node "{{promoted_replica}}" with host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":3}
+      """
+    Then within "10s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"alpha"} | "tenant":"alpha" | "note":"even"
+      """
+    When http payload is posted to node "{{promoted_replica}}" with host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":4}
+      """
+    Then within "10s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
       """
 
   Scenario: A reset survives owner failover and cannot be resurrected by the former owner

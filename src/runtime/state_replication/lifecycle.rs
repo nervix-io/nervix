@@ -93,9 +93,9 @@ impl Runtime {
     /// the owner's in-memory state map. An inferencer branch has no entry, and its task retired its
     /// route.
     ///
-    /// Guest state outlives its branch, because a key that returns continues it. Its entry, route
-    /// and registration stay, so the replicas go on learning of the last save and reading it, while
-    /// the save itself leaves memory once this node's disk holds it.
+    /// Guest state outlives its branch on this node, because a key that returns here continues it. Its
+    /// entry, route and registration stay for that return, while the save itself leaves memory once
+    /// this node's disk holds it.
     #[cfg_attr(
         nervix_lint,
         nervix::context(

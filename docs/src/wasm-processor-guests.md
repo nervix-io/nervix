@@ -607,8 +607,9 @@ change if the domain type, branch key, and input and output schemas match. Guest
 snapshot format decide whether a domain name change is valid for their application state.
 
 A branch evicted for its `TTL` or the branch limit stops without a quiesce flush, but its
-state stays: when the same branch key appears again, its new instance restores the newest save that
-branch made.
+state stays with its owner: when the same branch key appears again on that node, its new instance
+restores the newest save that branch made. A node that has taken the processor over since starts the
+key with a fresh guest.
 
 A zero-length `nervix_dump_state` result saves no state at all: the next instance is initialized
 without a `nervix_load_state` call. A guest whose computation state can be empty therefore wraps it

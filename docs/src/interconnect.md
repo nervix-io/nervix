@@ -2738,12 +2738,12 @@ reported nothing to this owner is listed without a revision.
 A replica acknowledges a branch-state checkpoint — WASM guest state, deduplicator and window state,
 and the branch lifecycle that names the branches — only after it has written the checkpoint to its
 own stable storage and synchronized it, never on receipt. A replica that already holds the announced
-revision, or a newer one, synchronizes and acknowledges what it holds again, so an acknowledgement
-lost in transit is replaced by the next announcement instead of stranding the owner. A node without
-stable storage acknowledges nothing. No processor waits for these acknowledgements before it answers
-a source or takes its next input: a replica that is unreachable, lagging, or failing to install only
-keeps an older copy until it takes the newest one. The owner announces the branch of an
-unparametrized processor to its replicas as soon as it appears, and, at most once every
+revision of that state, or a newer one, synchronizes and acknowledges what it holds again, so an
+acknowledgement lost in transit is replaced by the next announcement instead of stranding the owner.
+A node without stable storage acknowledges nothing. No processor waits for these acknowledgements
+before it answers a source or takes its next input: a replica that is unreachable, lagging, or
+failing to install only keeps an older copy until it takes the newest one. The owner announces the
+branch of an unparametrized processor to its replicas as soon as it appears, and, at most once every
 `--runtime-state-publication-interval`, the new branches of every other processor whose branches
 publish state and the branches a parametrizer partition creates, storing each lifecycle before it
 offers it ([Naming a new branch to its

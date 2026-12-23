@@ -512,9 +512,8 @@ impl Runtime {
 
     /// Install `received`, the owner's checkpoint of the branch state `placement` places, as this
     /// replica's copy, when it is newer than `held`, what this replica holds of the branch, and
-    /// `lifecycle`, the branch lifecycle this replica keeps for the entity, names the branch. Guest
-    /// state is installed whether or not the branch is named, because it outlives its branch: a key
-    /// that returns continues it. Returns what this replica holds of the branch afterwards.
+    /// `lifecycle`, the branch lifecycle this replica keeps for the entity, names the branch.
+    /// Returns what this replica holds of the branch afterwards.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -534,16 +533,15 @@ impl Runtime {
         // the owner's exact bytes. It is decoded once, when its unit starts on this node, which is
         // the only time this node holds all of it.
         self.verify_replica_copy(owner, placement, lifecycle)?;
-        let named = match placement.branch_key.as_ref() {
-            Some(branch) => lifecycle
-                .names(Some(branch))
-                .map_err(|error| RuntimeStateOperationError::replication(error.to_string()))?,
-            None => true,
-        };
-        if !named && placement.state.kind() != RuntimeStateKind::WasmProcessor {
-            return Err(RuntimeStateOperationError::replication(
-                "runtime state checkpoint belongs to an evicted branch",
-            ));
+        if placement.branch_key.is_some() {
+            let named = lifecycle
+                .names(placement.branch_key.as_ref())
+                .map_err(|error| RuntimeStateOperationError::replication(error.to_string()))?;
+            if !named {
+                return Err(RuntimeStateOperationError::replication(
+                    "runtime state checkpoint belongs to an evicted branch",
+                ));
+            }
         }
         let revision = received.metadata().revision();
         if let Held::Revision(held_revision) = held
@@ -572,9 +570,7 @@ impl Runtime {
             return Ok(stored);
         };
         self.require_replica_assignment(owner, placement, lifecycle)?;
-        if named {
-            lifecycle.hold_passive_checkpoint(placement, revision);
-        }
+        lifecycle.hold_passive_checkpoint(placement, revision);
         self.acknowledge_state_replica_install(owner, placement, revision);
         Ok(Held::Revision(revision))
     }

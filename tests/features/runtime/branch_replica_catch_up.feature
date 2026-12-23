@@ -64,7 +64,9 @@ Feature: Replica catch-up of branch-keyed state
       """
     And Kafka consumer group "wasm_catch_up_group_{{test_id}}" eventually has 1 consumers
     # A step answers its message once the guest's state is saved in the owner's memory. The replica
-    # declines every offer until it takes offers again, so it holds no copy of either branch.
+    # declines every offer until it takes offers again, so it holds no copy of either branch. The
+    # guest is called three times for each branch, for its two messages and for the one-second
+    # timeout it asks for after the first, and each call ends with a save.
     When Kafka message is published to topic "wasm_catch_up_in_{{test_id}}"
       """
       {"value":1,"tenant":"alpha"}
@@ -87,9 +89,9 @@ Feature: Replica catch-up of branch-keyed state
       key={"tenant":"alpha"} | "tenant":"alpha" | "value":2
       key={"tenant":"beta"} | "tenant":"beta" | "value":12
       """
-    And within "30s" the 2 branches of WASM PROCESSOR "filter_even_rows" have published revision 2 and 1 replicas without a copy
+    And within "30s" the 2 branches of WASM PROCESSOR "filter_even_rows" have published revision 3 and 1 replicas without a copy
     When runtime state replicas take offers again
-    Then within "90s" the 2 branches of WASM PROCESSOR "filter_even_rows" have revision 2 on disk and on 1 replicas
+    Then within "90s" the 2 branches of WASM PROCESSOR "filter_even_rows" have revision 3 on disk and on 1 replicas
 
   Scenario: A promoted replica suppresses the duplicates of every branch it caught up once it took offers again
     Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
@@ -194,154 +196,6 @@ Feature: Replica catch-up of branch-keyed state
       key={"tenant":"acme"} | "transaction_id":"txn-3"
       key={"tenant":"beta"} | "transaction_id":"txn-3"
       """
-
-  # Two branches may live at once, so the third and the fourth key evict alpha and beta while no
-  # replica holds a copy of them. Guest state outlives its branch, because a key that returns
-  # continues it, so the replica has to fetch the saves of both, which only the owner's disk still
-  # holds.
-  Scenario: A promoted replica continues the evicted branches of a WASM guest it caught up once it took offers again
-    Given runtime replication is configured with replica count 1 and snapshot interval "10m"
-    And runtime state replicas decline every offer
-    And the production sticky scheduler is configured
-    And a 3 node nervix cluster is started
-    And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
-    And the leader node is configured with these Plexus commands
-      """
-      CREATE UNPACED DOMAIN {{domain}};
-      """
-    When these Plexus commands are executed through the client on the leader node
-      """
-      CREATE RESOURCE wasm_evicted_counter;
-      UPLOAD RESOURCE wasm_evicted_counter VERSION '{{wasm_processor}}';
-      """
-    And these Plexus commands are executed on the leader node
-      """
-      CREATE SCHEMA counted_input_event ( tenant STRING, sequence I32 );
-      CREATE SCHEMA counted_output_event ( tenant STRING OPTIONAL, note STRING OPTIONAL );
-      CREATE WIRE JSON SCHEMA counted_input_wire MODE STRICT ( tenant string, sequence integer );
-      CREATE WIRE JSON CODEC counted_input_codec
-        FROM WIRE SCHEMA counted_input_wire
-        TO SCHEMA counted_input_event;
-      CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 2 EVICT LRU;
-      CREATE RELAY counted_input_events SCHEMA counted_input_event PARAMETRIZED BY by_tenant;
-      CREATE RELAY counted_events SCHEMA counted_output_event PARAMETRIZED BY by_tenant;
-      CREATE VHOST edge guest-evicted-{{test_id}}.example.com;
-      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
-      CREATE HTTP ENDPOINT INGESTOR counted_source
-        FROM ingress MODE NO ACK
-        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING counted_input_codec
-        TO counted_input_events INHERIT ALL PARAMETRIZED BY by_tenant
-        SET tenant = message.tenant
-        FLUSH IMMEDIATE;
-      CREATE WASM PROCESSOR counting_guest FROM counted_input_events
-        USING RESOURCE wasm_evicted_counter VERSION 1
-        FILE 'processors/filter_even.wasm'
-        MAX FUEL 1000000000
-        MAX MEMORY 64MiB
-        MAX TABLE ELEMENTS 4096
-        PARAMETRIZED BY by_tenant
-        TO counted_events
-        SET tenant = branch.tenant,
-            note = coalesce(note, "even");
-      START;
-      SHOW CLUSTER STATUS;
-      """
-    Then the last cluster status owner for scheduled "wasm_processor" "counting_guest" is saved as placeholder "failed_owner"
-    And the first replica for scheduled "wasm_processor" "counting_guest" in the last cluster status is saved as placeholder "promoted_replica"
-    When these Plexus commands are executed on node "{{promoted_replica}}"
-      """
-      CREATE SUBSCRIPTION before_failover TO counted_events;
-      """
-    And http payload is posted to node "{{promoted_replica}}" with host "guest-evicted-{{test_id}}.example.com" path "/events"
-      """
-      {"tenant":"alpha","sequence":1}
-      """
-    And http payload is posted to node "{{promoted_replica}}" with host "guest-evicted-{{test_id}}.example.com" path "/events"
-      """
-      {"tenant":"beta","sequence":1}
-      """
-    And http payload is posted to node "{{promoted_replica}}" with host "guest-evicted-{{test_id}}.example.com" path "/events"
-      """
-      {"tenant":"alpha","sequence":2}
-      """
-    And http payload is posted to node "{{promoted_replica}}" with host "guest-evicted-{{test_id}}.example.com" path "/events"
-      """
-      {"tenant":"beta","sequence":2}
-      """
-    Then within "20s" the relay subscription receives payloads containing all fragments
-      """
-      key={"tenant":"alpha"} | "tenant":"alpha" | "note":"even"
-      key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
-      """
-    When http payload is posted to node "{{promoted_replica}}" with host "guest-evicted-{{test_id}}.example.com" path "/events"
-      """
-      {"tenant":"alpha","sequence":3}
-      """
-    And http payload is posted to node "{{promoted_replica}}" with host "guest-evicted-{{test_id}}.example.com" path "/events"
-      """
-      {"tenant":"beta","sequence":3}
-      """
-    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have published revision 3 and 1 replicas without a copy
-    When http payload is posted to node "{{promoted_replica}}" with host "guest-evicted-{{test_id}}.example.com" path "/events"
-      """
-      {"tenant":"gamma","sequence":1}
-      """
-    And http payload is posted to node "{{promoted_replica}}" with host "guest-evicted-{{test_id}}.example.com" path "/events"
-      """
-      {"tenant":"delta","sequence":1}
-      """
-    Then cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 2
-      """
-      domain="{{domain}}"
-      parametrizer="by_tenant"
-      reason="lru"
-      """
-    # The replica's next round reads everything it missed, the saves of the evicted branches
-    # included. The second saves of gamma and delta come after that round began, so they are copied
-    # only once every copy of it arrived.
-    When runtime state replicas take offers again
-    Then within "90s" the 2 branches of WASM PROCESSOR "counting_guest" have revision 1 on disk and on 1 replicas
-    When http payload is posted to node "{{promoted_replica}}" with host "guest-evicted-{{test_id}}.example.com" path "/events"
-      """
-      {"tenant":"gamma","sequence":2}
-      """
-    And http payload is posted to node "{{promoted_replica}}" with host "guest-evicted-{{test_id}}.example.com" path "/events"
-      """
-      {"tenant":"delta","sequence":2}
-      """
-    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have revision 2 on disk and on 1 replicas
-    When node "{{failed_owner}}" is stopped
-    Then node "{{promoted_replica}}" eventually observes a stable leader
-    And within "60s" node "{{promoted_replica}}" eventually reports scheduled "wasm_processor" "counting_guest" owner equals placeholder "promoted_replica"
-    When these Plexus commands are executed on node "{{promoted_replica}}"
-      """
-      CREATE SUBSCRIPTION after_failover TO counted_events;
-      """
-    # The guest answers only its even-numbered batches, so the fourth message of a key is answered
-    # and its fifth is not only when the key continues from its third.
-    And http payload is posted to node "{{promoted_replica}}" with host "guest-evicted-{{test_id}}.example.com" path "/events"
-      """
-      {"tenant":"alpha","sequence":4}
-      """
-    And http payload is posted to node "{{promoted_replica}}" with host "guest-evicted-{{test_id}}.example.com" path "/events"
-      """
-      {"tenant":"beta","sequence":4}
-      """
-    Then within "30s" the relay subscription receives exactly one payload for each fragment set
-      """
-      key={"tenant":"alpha"} | "tenant":"alpha" | "note":"even"
-      key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
-      """
-    When http payload is posted to node "{{promoted_replica}}" with host "guest-evicted-{{test_id}}.example.com" path "/events"
-      """
-      {"tenant":"alpha","sequence":5}
-      """
-    And http payload is posted to node "{{promoted_replica}}" with host "guest-evicted-{{test_id}}.example.com" path "/events"
-      """
-      {"tenant":"beta","sequence":5}
-      """
-    Then the relay subscription does not receive a payload within "1500ms"
 
   Scenario: A promoted replica suppresses the duplicates its owner published but never saved
     Given runtime replication is configured with replica count 1 and snapshot interval "1s"

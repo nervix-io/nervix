@@ -98,6 +98,59 @@ Feature: WASM guest-state qualification across failures, stops and losses
       | 1            | 0             |
       | 3            | 1             |
 
+  # Two branches may live at once, so the third and the fourth key evict alpha and beta. No periodic
+  # write runs within the 10-minute interval, so each of them continues from the save it wrote as it
+  # stopped.
+  Scenario Outline: A key that returns after its eviction continues from its branch's last save on <cluster_size> nodes
+    Given runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
+    And a <cluster_size> node nervix cluster is started
+    And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
+    And a parametrized state-counting WASM reset graph is running
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER PARAMETRIZER by_tenant SET MAX BRANCHES 2;
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":1}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":1}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","sequence":1}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"delta","sequence":1}
+      """
+    Then cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 2
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      reason="lru"
+      """
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":2}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":2}
+      """
+    Then within "10s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"alpha"} | "tenant":"alpha" | "note":"even"
+      key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
+      """
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 1             |
+
   # No periodic write runs within the 10-minute interval, so a branch continues from the save it
   # wrote as it stopped.
   Scenario Outline: An orderly restart keeps the guest state that only memory held on <cluster_size> nodes
