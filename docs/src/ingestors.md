@@ -994,7 +994,14 @@ The expression type surface matches the full Nervix internal schema type set:
 - `BOOL`, `STRING`, `BYTES`, `DATETIME`, `DURATION`, `DECIMAL<p, s>`
 - `ARRAY<...>` and `VEC<...>`
 
-`DATETIME` is the internal logical timestamp type. JSON or AVRO `string` and CBOR `text` wire values require `ENCODE <field> AS RFC3339` on the codec before they can decode into the named `DATETIME` field. `DURATION` is a signed length of time, which a codec reads as ISO 8601 text or as a number of a unit its `ENCODE` rule names; see [Durations](schemas-and-codecs.md#durations). `DECIMAL<p, s>` is an exact decimal number, which no codec carries: it enters through a [client ingestor](#client-ingestors), as an Arrow decimal column; see [Decimals](schemas-and-codecs.md#decimals).
+`DATETIME` is the internal logical timestamp type. JSON or AVRO `string` and CBOR `text` wire values
+require `ENCODE <field> AS RFC3339` before they can decode into the named `DATETIME` field.
+`DURATION` is a signed length of time. A codec reads it as ISO 8601 text or as a number in a unit
+set by its `ENCODE` rule. See [Durations](schemas-and-codecs.md#durations).
+
+An exact `DECIMAL<p, s>` enters through a [client ingestor](#client-ingestors) as an Arrow decimal
+column or through an AVRO or CBOR codec in the format's native decimal form. See
+[Decimal Wire Fields](schemas-and-codecs.md#decimal-wire-fields).
 
 ### Payload Facts
 

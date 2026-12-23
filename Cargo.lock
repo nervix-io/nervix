@@ -8536,6 +8536,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "base64-simd",
+ "bigdecimal",
  "blake3",
  "bolero",
  "bytes",
