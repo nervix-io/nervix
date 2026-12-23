@@ -344,7 +344,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     if restore.has_failed() {
                         // Nothing this node announces ends the failure, so it fails the same way
                         // however often it is tried.
-                        error!(
+                        tracing::error!(
                             domain = domain.as_str(),
                             processor = processor.as_str(),
                             error = %format_args!("{error:#}"),
