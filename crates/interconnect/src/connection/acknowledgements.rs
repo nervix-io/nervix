@@ -111,7 +111,27 @@ impl AcknowledgementLane {
             owed: receiver,
             unconfirmed: VecDeque::new(),
         };
-        state.tasks.spawn(lane.run());
+        #[cfg_attr(
+            nervix_lint,
+            nervix::context(
+                lifecycle,
+                reason = "only the first acknowledgement owed to a peer starts that peer's lane, \
+                          which then follows the peer's link and serves every acknowledgement for \
+                          as long as the transport lives"
+            )
+        )]
+        #[cfg_attr(
+            nervix_lint,
+            expect(
+                nervix::lifecycle_call,
+                reason = "starting this lane is a first-use installation: the target's once-cell \
+                          has one winner and is never reset"
+            )
+        )]
+        let worker = async move {
+            lane.run().await;
+        };
+        state.tasks.spawn(worker);
         Self { owed }
     }
 
@@ -382,6 +402,13 @@ impl LaneTask {
 
     /// Carries acknowledgements on `stream` until it breaks or nothing more can be sent. Its first
     /// frame, the oldest unconfirmed acknowledgement, went with its opening.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "every acknowledgement owed to one peer crosses this stream as a frame"
+        )
+    )]
     async fn drive(&mut self, stream: OpenStream) -> StreamEnd {
         let OpenStream {
             lease,
