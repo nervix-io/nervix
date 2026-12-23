@@ -1,0 +1,352 @@
+//! Which branches a unit answers a page with, and where a page begins and ends among them.
+//!
+//! Layer: test harness, outside the product layer order.
+//! - **Owns.** That a stored copy is walked as the branch table is, and which copies of its keys a
+//!   unit lists while the partitions of a parametrizer move.
+//! - **Depends on.** The branches of a page, and a test node with the branch tables it follows.
+//! - **Must not know.** What state a branch has, or how the pages of several units are merged.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "owns the test harness boundary declared above")
+)]
+
+use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_models::{
+    ExternalPartition, InheritedPartitionOrigin, ModelKind, ParametrizerPartitionEpoch, RelayName,
+    ResolvedParametrizerPartitions, StateTableRef,
+};
+
+use super::{
+    super::fixtures::{TableNode, layout, tenant, tenant_of},
+    *,
+};
+use crate::runtime::{
+    named,
+    parametrizer_partition::tenant_order,
+    partition_claims::KeyPartitionTarget,
+    partition_holdings::{MisplacedKey, MisplacedKeys, UnitHoldingsPublication},
+};
+
+/// What a page comes to, by the `tenant` of each branch.
+#[derive(Debug, PartialEq, Eq)]
+enum Came {
+    Listed(String),
+    Elsewhere(String),
+}
+
+fn listed(name: &str) -> Came {
+    Came::Listed(name.to_owned())
+}
+
+fn elsewhere(name: &str) -> Came {
+    Came::Elsewhere(name.to_owned())
+}
+
+/// Every branch `branches` comes to, in its order.
+fn walk(mut branches: UnitBranches) -> Vec<Came> {
+    let mut came = Vec::new();
+    while let Some(next) = branches.next() {
+        came.push(match next {
+            NextBranch::Listed(key) => Came::Listed(tenant_of(key.key())),
+            NextBranch::Elsewhere(key) => Came::Elsewhere(tenant_of(key.key())),
+        });
+    }
+    came
+}
+
+fn table() -> StateTableRef {
+    StateTableRef::Relay(named::<RelayName>("events"))
+}
+
+fn position(name: &str) -> BranchKeyPosition {
+    tenant_order()
+        .position(&tenant(name))
+        .assured("a tenant is the whole key of a test partition")
+}
+
+/// A stopped domain has no branch table, so a read walks the keys of the stored copy instead. It
+/// begins and ends at the same branches a walk of the table does, for every place a page can begin
+/// and end at, those of branches that are gone included.
+#[nervix_primitives::test]
+async fn a_stored_copy_is_walked_as_the_branch_table_is() {
+    let names = ["a", "ab", "b", "ba", "c"];
+    let node = TableNode::of_tenants(Runtime::default(), ModelKind::Relay, "events", names);
+    let table = table();
+    let keys = ["c", "a", "ba", "ab", "b"].map(tenant);
+    let stored = StoredBranches::of(&tenant_order(), keys.iter().map(Some))
+        .assured("each key has the schema of the order");
+    let stored = Arc::new(stored);
+
+    let text = |value: &str| RuntimeValue::String(value.to_owned());
+    let seeks = [
+        (Vec::new(), Bound::Unbounded, Bound::Unbounded),
+        (vec![text("b")], Bound::Unbounded, Bound::Unbounded),
+        (
+            Vec::new(),
+            Bound::Excluded(text("a")),
+            Bound::Included(text("ba")),
+        ),
+    ];
+    let row = StateTableRowPosition::Sequence(7);
+    let places = ["a", "aa", "ab", "b", "ba", "c", "d"];
+    let mut begins = vec![None];
+    for place in places {
+        for rows in [
+            StateTableBranchRows::All,
+            StateTableBranchRows::Through(row),
+        ] {
+            begins.push(Some(StateTableBranchPosition {
+                branch: Some(position(place)),
+                rows,
+            }));
+        }
+    }
+    let mut ends = vec![None];
+    ends.extend(places.map(|place| Some(position(place))));
+
+    for (fixed, lower, upper) in seeks {
+        for after in &begins {
+            for until in &ends {
+                let mut read = node.read(&table, &layout(&[]));
+                read.seek = StateTableSeek {
+                    fixed: fixed.clone(),
+                    lower: lower.clone(),
+                    upper: upper.clone(),
+                };
+                read.after = after.clone();
+                read.until = until.clone();
+                let branches = node
+                    .runtime
+                    .table_branches(&read)
+                    .assured("the node is installed as the read names it");
+                let from_table = branches
+                    .published(&node.runtime, &read, &node.node)
+                    .assured("the node follows its one partition");
+                let from_copy = branches
+                    .stored(&read, &stored)
+                    .assured("the copy holds the unit's own keys");
+                let continued = |page: &PageBranches| {
+                    let row = page.after.as_ref()?;
+                    Some((row.branch.clone(), row.row))
+                };
+                assert_eq!(continued(&from_copy), continued(&from_table));
+                assert_eq!(
+                    walk(from_copy.branches),
+                    walk(from_table.branches),
+                    "a page of {fixed:?}, {lower:?} to {upper:?}, after {after:?}, until {until:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Every stored row belongs to a branch whose key the order takes. A copy with another key is not
+/// a copy of this state.
+#[test]
+fn a_stored_key_of_another_schema_is_refused() {
+    let order = tenant_order();
+    let other = BranchKey::from_fields([(named("region"), RuntimeValue::String("eu".to_owned()))])
+        .assured("one field forms a branch key");
+    for key in [None, Some(&other)] {
+        let refused = StoredBranches::of(&order, [Some(&tenant("acme")), key].into_iter()).err();
+        let refused = refused.assured("the second row names no branch of this state");
+        assert!(matches!(
+            refused.current_context(),
+            ProcessorStatePageError::Branch
+        ));
+    }
+}
+
+/// The first `count` tenants that `partitions` places in `unit`.
+fn tenants_of(partitions: ResolvedParametrizerPartitions, unit: Unit, count: usize) -> Vec<String> {
+    let partitioning = RelayPartitioning::of_partitions(partitions);
+    (0_usize..)
+        .map(|index| format!("tenant-{index:03}"))
+        .filter(|name| {
+            partitioning
+                .unit_of(&Some(tenant(name)))
+                .is_ok_and(|placed| placed == unit)
+        })
+        .take(count)
+        .collect()
+}
+
+fn direct(partitions: u16) -> ResolvedParametrizerPartitions {
+    ResolvedParametrizerPartitions::Direct(
+        std::num::NonZeroU16::new(partitions).assured("a test names at least one partition"),
+    )
+}
+
+/// While a parametrizer goes from two partitions to four, a key of partition 3 can still have its
+/// state and its entry in partition 1. A read of the keys of partition 3 therefore walks both
+/// tables, whichever of the two units answers it. A key both tables list comes once, and a key
+/// that stays in partition 1 is passed. No key of partition 3 can lie in partitions 0 and 2, whose
+/// tables this node does not even follow.
+#[nervix_primitives::test]
+async fn a_moving_key_is_found_wherever_its_entry_stands() {
+    let first = Unit::partition(1);
+    let third = Unit::partition(3);
+    let moving = tenants_of(direct(4), third, 3);
+    let staying = tenants_of(direct(4), first, 1);
+    let epoch = ParametrizerPartitionEpoch::changed(None, direct(2), direct(4));
+    let number = epoch.number;
+    let entries = |names: [&String; 2]| names.map(|name| tenant(name)).to_vec();
+    let mut before = entries([&moving[0], &moving[1]]);
+    before.push(tenant(&staying[0]));
+    let tables = [(first, before), (third, entries([&moving[1], &moving[2]]))];
+    let node = TableNode::of_partitions(
+        Runtime::default(),
+        ModelKind::Relay,
+        "events",
+        epoch,
+        tables,
+    );
+    let table = table();
+    for unit in [first, third] {
+        let mut read = node.read(&table, &layout(&[]));
+        read.epoch = number;
+        read.unit = unit;
+        read.copies = StateTableCopies::PlacedIn(third);
+        let mut expected = moving.iter().map(|name| listed(name)).collect::<Vec<_>>();
+        expected.push(elsewhere(&staying[0]));
+        expected.sort_by_key(|came| match came {
+            Came::Listed(name) | Came::Elsewhere(name) => name.clone(),
+        });
+        assert_eq!(walk(node.branches(&read).branches), expected);
+    }
+
+    // The keys of partition 2 come from partition 0, so a read of them needs both of those tables.
+    let mut read = node.read(&table, &layout(&[]));
+    read.epoch = number;
+    read.unit = Unit::partition(2);
+    read.copies = StateTableCopies::PlacedIn(Unit::partition(2));
+    let refused = node
+        .runtime
+        .table_branches(&read)
+        .and_then(|branches| branches.published(&node.runtime, &read, &node.node))
+        .err()
+        .assured("this node follows neither partition the read needs");
+    assert!(matches!(
+        refused.current_context(),
+        ProcessorStatePageError::Unrestored
+    ));
+}
+
+/// The key `name` of an inherited parametrizer, which its producer sent to `partition` in `epoch`.
+fn inherited(name: &str, partition: u32, epoch: PartitionEpochNumber, unit: Unit) -> BranchKey {
+    let origin = InheritedPartitionOrigin {
+        partition: ExternalPartition::new(partition),
+        epoch,
+        unit,
+    };
+    BranchKey::from_inherited_fields(
+        [(named("tenant"), RuntimeValue::String(name.to_owned()))],
+        origin,
+    )
+    .assured("one field forms a branch key")
+}
+
+/// The keys of an inherited parametrizer lie where their producer sends them, so only the unit
+/// that holds a key can say whether input of this epoch has claimed it. A unit lists the two kinds
+/// apart, and it names an unclaimed one by its own copy of the key, which says how old that copy
+/// is. The branch table can already hold the key the claim brought.
+#[nervix_primitives::test]
+async fn a_unit_tells_the_keys_it_claimed_from_those_it_held_before() {
+    let inherits = |partitions: u16| {
+        ResolvedParametrizerPartitions::Inherited(
+            std::num::NonZeroU16::new(partitions).assured("a test names at least one partition"),
+        )
+    };
+    let epoch = ParametrizerPartitionEpoch::changed(None, inherits(1), inherits(2));
+    let number = epoch.number;
+    let (first, second) = (Unit::partition(0), Unit::partition(1));
+    let old = inherited("held", 0, PartitionEpochNumber::FIRST, Unit::SINGLE);
+    let new = inherited("held", 1, number, second);
+    let claimed = inherited("claimed", 0, number, first);
+    let node = TableNode::of_partitions(
+        Runtime::default(),
+        ModelKind::Relay,
+        "events",
+        epoch,
+        [
+            (Unit::SINGLE, vec![]),
+            (first, vec![claimed]),
+            (second, vec![new]),
+        ],
+    );
+    let mut misplaced = MisplacedKeys::default();
+    misplaced.insert(
+        old.fingerprint(),
+        MisplacedKey {
+            key: old.clone(),
+            target: KeyPartitionTarget::Unknown,
+        },
+    );
+    let _holdings = UnitHoldingsPublication::register(
+        &node.runtime,
+        DomainNodeUnitRef::new(
+            DomainNodeRef::new(node.domain.clone(), node.node.clone()),
+            first,
+        ),
+        UnitHoldings {
+            parametrizer: named("test_branch"),
+            epoch: number,
+            misplaced,
+            claimed: 1,
+            claiming: 0,
+            waiting: 0,
+        },
+    );
+    let table = table();
+    let mut read = node.read(&table, &layout(&[]));
+    read.epoch = number;
+    read.unit = first;
+    read.copies = StateTableCopies::Claimed;
+    let came = walk(node.branches(&read).branches);
+    assert_eq!(came, [listed("claimed"), elsewhere("held")]);
+
+    read.copies = StateTableCopies::AwaitingClaim;
+    let mut branches = node.branches(&read).branches;
+    let passed = branches.next().assured("the tables list two branches");
+    assert!(matches!(passed, NextBranch::Elsewhere(key) if tenant_of(key.key()) == "claimed"));
+    let Some(NextBranch::Listed(held)) = branches.next() else {
+        panic!("the unit holds the second branch since before the epoch");
+    };
+    let own = held.key().and_then(BranchKey::inherited_origin);
+    assert_eq!(own, old.inherited_origin());
+    assert!(branches.next().is_none());
+}
+
+/// A unit that has not said yet which keys it holds outside their partition cannot tell its two
+/// kinds of copies apart, so its reader asks again.
+#[nervix_primitives::test]
+async fn a_unit_without_its_holdings_refuses_to_tell_its_copies_apart() {
+    let epoch = ParametrizerPartitionEpoch::changed(None, direct(1), direct(2));
+    let number = epoch.number;
+    let units = [Unit::SINGLE, Unit::partition(0), Unit::partition(1)];
+    let node = TableNode::of_partitions(
+        Runtime::default(),
+        ModelKind::Relay,
+        "events",
+        epoch,
+        units.map(|unit| (unit, Vec::new())),
+    );
+    let table = table();
+    for copies in [StateTableCopies::AwaitingClaim, StateTableCopies::Claimed] {
+        let mut read = node.read(&table, &layout(&[]));
+        read.epoch = number;
+        read.unit = Unit::partition(0);
+        read.copies = copies;
+        let refused = node
+            .runtime
+            .table_branches(&read)
+            .and_then(|branches| branches.published(&node.runtime, &read, &node.node))
+            .err()
+            .assured("the unit has published no holdings");
+        assert!(matches!(
+            refused.current_context(),
+            ProcessorStatePageError::Unrestored
+        ));
+    }
+}

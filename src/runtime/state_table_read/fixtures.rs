@@ -23,9 +23,9 @@ use nervix_execution::{Executor, MemoryClass, Reservation};
 use nervix_interconnect::StateTableCopies;
 use nervix_models::{
     AckMode, CheckpointLineage, ClusterNodeName, DomainName, ModelKind, ModelName, NodeRef,
-    NodeUnitRef, ParseAsType, PartitionEpochNumber, ProcessorStateSection, RelayName,
-    ResolvedParametrization, SchemaField, SchemaFingerprint, StateSnapshotInterval,
-    StateTableReach, StateTableRef, Timestamp, Unit,
+    NodeUnitRef, ParametrizerPartitionEpoch, ParseAsType, PartitionEpochNumber,
+    ProcessorStateSection, RelayName, ResolvedParametrization, SchemaField, SchemaFingerprint,
+    StateSnapshotInterval, StateTableReach, StateTableRef, Timestamp, Unit,
 };
 use nervix_primitives::{
     sync::{Arc, StdArc, mpsc, watch},
@@ -66,6 +66,18 @@ const AMPLE: Duration = Duration::from_secs(600);
 
 /// The schema identity every test node is installed with.
 const SCHEMA: [u8; 32] = [7; 32];
+
+/// The parametrizer of a test node with branches.
+const PARAMETRIZER: &str = "test_branch";
+
+fn tenant_parametrization() -> ResolvedParametrization {
+    test_parametrization(&[("tenant", ParseAsType::String)])
+}
+
+/// The cluster node a test's runtime stands for.
+fn this_node() -> ClusterNodeName {
+    ClusterNodeName::parse("node-1").assured("the fixture's node name is valid")
+}
 
 /// The key of the branch whose `tenant` is `name`, as a test partition lists it.
 pub(in crate::runtime) fn tenant(name: &str) -> BranchKey {
@@ -123,7 +135,7 @@ pub(in crate::runtime) struct TableNode {
     pub(in crate::runtime) runtime: Runtime,
     pub(in crate::runtime) domain: DomainName,
     pub(in crate::runtime) node: NodeRef,
-    /// The branches of the node, or nothing for a node without branches.
+    /// The branches of a node with one partition.
     partition: Option<TestBranchPartition>,
     /// What the unit says about its restore. A unit that dropped it has ended.
     pub(in crate::runtime) restore: watch::Sender<UnitRestore>,
@@ -138,12 +150,8 @@ impl TableNode {
         kind: ModelKind,
         name: &str,
     ) -> Self {
-        Self::install(
-            runtime,
-            kind,
-            name,
-            ResolvedParametrization::unparametrized(),
-        )
+        let parametrization = ResolvedParametrization::unparametrized();
+        Self::install(runtime, kind, name, parametrization, None)
     }
 
     /// Installs a node parametrized by `tenant`, whose partition lists `tenants`.
@@ -156,11 +164,35 @@ impl TableNode {
         let mut node = Self::without_partition(runtime, kind, name);
         node.partition = Some(node.runtime.install_test_branch_partition(
             &node.domain,
-            &named("test_branch"),
+            &named(PARAMETRIZER),
             Unit::SINGLE,
-            ClusterNodeName::parse("node-1").assured("the fixture's node name is valid"),
+            this_node(),
             tenants.into_iter().map(|name| (tenant(name), 1)),
         ));
+        node
+    }
+
+    /// Installs a node parametrized by `tenant` whose keys move between partitions, or have moved,
+    /// as `epoch` says. `tables` lists the branches of every partition this node follows.
+    pub(in crate::runtime) fn of_partitions(
+        runtime: Runtime,
+        kind: ModelKind,
+        name: &str,
+        epoch: ParametrizerPartitionEpoch,
+        tables: impl IntoIterator<Item = (Unit, Vec<BranchKey>)>,
+    ) -> Self {
+        let number = epoch.number;
+        let node = Self::install(runtime, kind, name, tenant_parametrization(), Some(epoch));
+        for (unit, branches) in tables {
+            let partition = node.runtime.install_test_branch_partition_of_epoch(
+                &node.domain,
+                &named(PARAMETRIZER),
+                unit,
+                number,
+                this_node(),
+            );
+            partition.replace(1, branches.into_iter().map(|key| (key, 1)));
+        }
         node
     }
 
@@ -170,8 +202,7 @@ impl TableNode {
         kind: ModelKind,
         name: &str,
     ) -> Self {
-        let parametrization = test_parametrization(&[("tenant", ParseAsType::String)]);
-        Self::install(runtime, kind, name, parametrization)
+        Self::install(runtime, kind, name, tenant_parametrization(), None)
     }
 
     fn install(
@@ -179,6 +210,7 @@ impl TableNode {
         kind: ModelKind,
         name: &str,
         parametrization: ResolvedParametrization,
+        epoch: Option<ParametrizerPartitionEpoch>,
     ) -> Self {
         let domain = domain("inspected");
         let identifier = named::<ModelName>(name);
@@ -186,26 +218,28 @@ impl TableNode {
         install_unpaced_test_domain(&runtime, &domain);
         publish_state_identity(&runtime, &domain, kind, identifier.clone());
         let mut revision = test_execution_revision(&domain, Vec::new());
-        Arc::get_mut(&mut revision)
-            .assured("the revision was built above and is not shared yet")
-            .nodes
-            .insert(
-                node.clone(),
-                ExecutionNode {
-                    identifier,
-                    identity: node.clone(),
-                    resolved_parametrization: Some(parametrization),
-                    schema_fingerprint: SchemaFingerprint::from_digest(SCHEMA),
-                    inferencer_model: None,
-                    units: IndexMap::new(),
-                    materialized_relay: kind == ModelKind::Relay,
-                    parametrizer: None,
-                    ownership_state_components: Vec::new(),
-                    gate_relays: Vec::new(),
-                    executes_on_every_cluster_node: false,
-                    partition_transition: None,
-                },
-            );
+        let building = Arc::get_mut(&mut revision)
+            .assured("the revision was built above and is not shared yet");
+        building.nodes.insert(
+            node.clone(),
+            ExecutionNode {
+                identifier,
+                identity: node.clone(),
+                resolved_parametrization: Some(parametrization),
+                schema_fingerprint: SchemaFingerprint::from_digest(SCHEMA),
+                inferencer_model: None,
+                units: IndexMap::new(),
+                materialized_relay: kind == ModelKind::Relay,
+                parametrizer: None,
+                ownership_state_components: Vec::new(),
+                gate_relays: Vec::new(),
+                executes_on_every_cluster_node: false,
+                partition_transition: None,
+            },
+        );
+        if let Some(epoch) = epoch {
+            building.partition_epochs.insert(named(PARAMETRIZER), epoch);
+        }
         install_test_domain_revision(
             &runtime,
             &domain,

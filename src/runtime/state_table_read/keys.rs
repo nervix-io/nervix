@@ -13,6 +13,9 @@
     nervix::layer(data_plane, reason = "owns the boundary declared above")
 )]
 
+#[cfg(test)]
+mod tests;
+
 use std::ops::Bound;
 
 use error_stack::{Report, ResultExt as _};
