@@ -4,7 +4,7 @@
 //! Layer: test harness.
 //! - **Owns.** Tagged requests posted to every route of a hostname at once, over HTTP or over HTTPS
 //!   under one certificate, the domain whose relay delivered each, and the wait for a node to hold a
-//!   committed change of a hostname's owner.
+//!   committed change of a hostname's owner or of where a domain's ingestors run.
 //! - **Depends on.** The public HTTP and HTTPS listeners, named client subscriptions and the
 //!   committed state each node applied.
 //! - **Must not know.** The runtime's route table or how an installation publishes routes.
@@ -259,6 +259,57 @@ async fn holds_committed_release(
         assert!(
             !deadline.has_passed(),
             "node '{node}' still holds routes of '{domain}' committed after {within}: {routes:?}"
+        );
+        deadline.pause(POLL_INTERVAL).await;
+    }
+}
+
+/// The committed state `node` applied places every ingestor of `domain` on `on`, so whatever the
+/// node installs next runs the domain's ingestors there. A revision planned while `on` counted as
+/// lost places none on it, and the first one planned after it returned does.
+#[then(
+    expr = "within {string} node {string} holds every ingestor of domain {string} committed on \
+            node {string}"
+)]
+async fn holds_ingestors_committed_on(
+    world: &mut ScenarioWorld,
+    within: String,
+    node: String,
+    domain: String,
+    on: String,
+) {
+    let deadline =
+        PhaseDeadline::after(parse_duration_text(&within).assured("the step names a duration"));
+    let node = expand_placeholders(world, &node);
+    let domain =
+        DomainName::parse(&expand_placeholders(world, &domain)).assured("the step names a domain");
+    let on = node_name(&expand_placeholders(world, &on));
+    let observer = world.fault_injection.consensus_observer(&node_name(&node));
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let inputs = observer.domain_planning_inputs(&domain).await;
+        let mut placed = 0_usize;
+        let mut elsewhere = Vec::new();
+        if let Some(scheduled) = inputs.scheduled() {
+            for ingestor in scheduled.nodes() {
+                if ingestor.identity().kind != ModelKind::Ingestor {
+                    continue;
+                }
+                placed = placed
+                    .checked_add(1)
+                    .assured("a domain has fewer ingestors than usize counts");
+                if !ingestor.execution_nodes().contains(&on) {
+                    elsewhere.push(ingestor.identity());
+                }
+            }
+        }
+        if placed > 0 && elsewhere.is_empty() {
+            return;
+        }
+        assert!(
+            !deadline.has_passed(),
+            "node '{node}' does not hold every ingestor of '{domain}' committed on '{on}' after \
+             {within}: {placed} ingestors, these elsewhere: {elsewhere:?}"
         );
         deadline.pause(POLL_INTERVAL).await;
     }

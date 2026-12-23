@@ -313,10 +313,6 @@ pub(super) async fn hostname_handover_plan(
     orders.push_str(&endpoint("HTTP", "given"));
     change(session, "handover_orders", &orders).await?;
     command(session, "START;").await?;
-    let mut billing = definitions(other_host);
-    billing.push_str(&endpoint("HTTP", "shared"));
-    billing.push_str(&endpoint("HTTP", "claimed"));
-    change(session, "handover_billing", &billing).await?;
 
     let mut asking = Asking::start(returning_host).await?;
     asking.finds_only(Owner::Orders, HELD).await?;
@@ -333,13 +329,12 @@ pub(super) async fn hostname_handover_plan(
          ENDPOINT given; DROP VHOST edge;",
     )
     .await?;
-    session
-        .set_domain(Some(
-            "handover_billing"
-                .parse()
-                .assured("the handover domain names are valid"),
-        ))
-        .await;
+    // A hostname belongs to one domain, so billing declares it only once the release has finished,
+    // which it does without the node that is cut off.
+    let mut billing = definitions(other_host);
+    billing.push_str(&endpoint("HTTP", "shared"));
+    billing.push_str(&endpoint("HTTP", "claimed"));
+    change(session, "handover_billing", &billing).await?;
     command(session, "START;").await?;
     asking.finds_only(Owner::Orders, HELD).await?;
     trace.record(
