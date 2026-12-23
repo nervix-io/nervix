@@ -5201,6 +5201,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/connectors/clickhouse/src/table/binary/__fuzz__/table__binary__tests__bolero_decimal_rows_keep_the_destination_width_and_exact_measurement/corpus"
+domain_version = 1
+features = []
+id = "clickhouse-decimal-rowbinary"
+invariant = "The prepared names, decimal storage widths and values match the destination columns at every width, and the measured request length equals the full RowBinary body."
+manifest = "Cargo.toml"
+max_input_bytes = 96
+package = "nervix-connector-clickhouse"
+random_iterations = 256
+source = "crates/connectors/clickhouse/src/table/binary/tests.rs"
+test = "table::binary::tests::bolero_decimal_rows_keep_the_destination_width_and_exact_measurement"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/connectors/clickhouse/src/table/__fuzz__/table__tests__bolero_every_declared_answer_reaches_its_outcome_through_a_failed_insert/corpus"
 domain_version = 1
 features = []
@@ -5562,10 +5577,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/connectors/iceberg/src/table/__fuzz__/table__parquet_bounds__tests__bolero_staged_iceberg_file_encoding_round_trips_and_measures_exactly/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "iceberg-staged-file-encoding"
-invariant = "Generated mapped rows survive staging in an Iceberg staging file and readback, and counting their projected Parquet encoding, including its footer, equals the actual file bytes."
+invariant = "Generated mapped rows, including nullable native decimals, survive staging and Parquet readback with exact types and values. Parquet decimal bounds retain the signed coefficients and the measured encoding, including its footer, equals the actual file bytes."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-connector-iceberg"
@@ -5817,10 +5832,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/connectors/mongodb/src/collection/__fuzz__/collection__mapping_tests__bolero_mapped_documents_preserve_bson_types_values_nulls_and_sizes/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "mongodb-bson-mapping"
-invariant = "Mapped scalar and list columns preserve every native BSON tag, complete value, float bit, field order and null through production document encoding, and the stored-size measure equals those exact bytes plus the generated identifier reservation; datetime encoding floors nanoseconds to Unix milliseconds."
+invariant = "Mapped scalar and list columns preserve every native BSON tag, complete value, float bit, decimal coefficient and exponent, field order and null through production document encoding, and the stored-size measure equals those exact bytes plus the generated identifier reservation; datetime encoding floors nanoseconds to Unix milliseconds."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-connector-mongodb"

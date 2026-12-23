@@ -209,7 +209,8 @@ created, with the field named:
 | `WIRE JSON`, `WIRE CBOR`, `WIRE AVRO`, `JAQ` and `PROTOBUF` codecs | Refused: `codec '…' cannot carry DECIMAL field 'price': no codec reads or writes a DECIMAL` |
 | WASM processors | Refused, in an input or output schema: `cannot pass DECIMAL field 'price' to its guest` |
 | Roto UDFs | Refused, as an argument or a result, alone and as a list element |
-| `VALUES` of database and Iceberg emitters | Refused, alone and as a list element: each store declares it rejected ([Emitters](emitters.md#direct-emitter-values)) |
+| `VALUES` of ClickHouse, MongoDB and Iceberg emitters | Native decimal values and lists, subject to [each store's precision and scale rules](emitters.md#decimal-columns) |
+| `VALUES` of PostgreSQL and MySQL emitters | Refused, alone and as a list element |
 | OTEL fields and attributes, header writes, and the envelope expressions and properties of an emitter | Refused: each takes its own exact type, and none takes a `DECIMAL` |
 | Inferencer tensors | Refused: a tensor takes `F32` values |
 | A state read's branch selection, `FOR BRANCH KEY { … }` | Refused, as a `DATETIME` key field is |

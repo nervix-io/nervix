@@ -704,8 +704,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   to 76 and `s` of them after the point, never as an `F64`. Read `Schemas And Codecs` → `Decimals`:
   each pair of digits is its own type, a decimal enters only from a client ingestor's Arrow column,
   comparisons compare decimals of any digits by their numbers, and codecs, WASM guests, UDFs,
-  database, Iceberg and OTEL `VALUES`, header writes, envelopes, inferencer tensors, arithmetic,
+  PostgreSQL, MySQL and OTEL `VALUES`, header writes, envelopes, inferencer tensors, arithmetic,
   conversions and aggregates refuse it when the statement is created.
+  For ClickHouse, MongoDB and Iceberg `VALUES`, use the
+  [decimal column rules](../../../docs/src/emitters.md#decimal-columns) to check the destination
+  precision and scale. These rules apply to a decimal field and to the elements of its lists.
 - For every expression, read `Expression Functions`: `Where Expressions Run` for the functions each
   context allows, `Function Properties` and `Errors` for optional results, sensitivity, and where a
   failure goes, then the section of each operator and function the expression uses. Check that:
