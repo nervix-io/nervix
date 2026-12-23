@@ -401,9 +401,50 @@ pub const REFUSED: &[Refusal] = &[
         name: "wide_macro",
         diagnostic: "distinct operations",
     },
+    Refusal {
+        name: "panic_alias",
+        diagnostic: "nervix::caught_panic",
+    },
+    Refusal {
+        name: "panic_boundary_malformed",
+        diagnostic: "panic_boundary requires one of process, client, guest or join",
+    },
+    Refusal {
+        name: "panic_boundary_wide",
+        diagnostic: "panic_boundary requires one of process, client, guest or join",
+    },
+    Refusal {
+        name: "panic_callable",
+        diagnostic: "re-raises a panic that something caught",
+    },
+    Refusal {
+        name: "panic_catch",
+        diagnostic: "contains a panic below the process's top level",
+    },
+    Refusal {
+        name: "panic_future",
+        diagnostic: "contains a panic below the process's top level",
+    },
+    Refusal {
+        name: "panic_hook",
+        diagnostic: "which may not do this",
+    },
+    Refusal {
+        name: "panic_qualified",
+        diagnostic: "nervix::caught_panic",
+    },
+    Refusal {
+        name: "panic_recovery",
+        diagnostic: "reads a task's panic out of its join error",
+    },
+    Refusal {
+        name: "panic_rethrow",
+        diagnostic: "This function is a `client` panic boundary, which may not do this",
+    },
 ];
 
 pub const ALLOWED: &[&str] = &[
+    "panic_boundary_allowed",
     "api_allowed",
     "api_expected",
     "architecture_allowed",

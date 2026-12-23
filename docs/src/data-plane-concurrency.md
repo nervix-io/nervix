@@ -3676,8 +3676,9 @@ models retain that publication claim. The execution Shuttle checks retain orderi
 backpressure, immediate queued charge release and running charge ownership, and
 `shuttle_submission_racing_worker_exit_never_strands_an_admitted_job` explores the submit/drain
 boundary through the production pool. The ordinary owner regression drains a backlog while its
-submitter futures remain unpolled, and the panic regression requires a successor to finish after its
-predecessor reports `JobPanicked`.
+submitter futures remain unpolled. A job's panic ends the process, which only a real process can
+show: the real-process panic scenarios cover a job behind a CPU semaphore and on the blocking
+threads.
 
 ### Source contracts
 

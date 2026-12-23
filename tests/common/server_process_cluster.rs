@@ -228,6 +228,21 @@ impl ServerProcessCluster {
         self.member(node)?.trigger_fatal_service_exit(service)
     }
 
+    /// Every member that has exited, with its status, without waiting for any of them.
+    pub(crate) fn exited_members(&mut self) -> io::Result<Vec<(String, ExitStatus)>> {
+        let mut exited = Vec::new();
+        for (node_id, process) in &mut self.nodes {
+            if let Some(status) = process.exit_status_now()? {
+                exited.push((node_id.clone(), status));
+            }
+        }
+        Ok(exited)
+    }
+
+    pub(crate) fn trigger_native_panic(&self, node: &str, owner: &str) -> io::Result<()> {
+        self.member(node)?.trigger_native_panic(owner)
+    }
+
     pub(crate) fn trigger_local_database_failure(
         &self,
         node: &str,

@@ -44,7 +44,9 @@ fn shuttle_a_released_permit_starts_a_waiting_recovery_past_a_cancelled_one() {
                 .expect("the waiting recovery is admitted once the permit is released");
             // The cancelled recovery either ran before it was cancelled or gave its place back;
             // either way it holds no permit now.
-            drop(cancelled.await);
+            match cancelled.await {
+                Ok(()) | Err(nervix_primitives::task::Cancelled) => {}
+            }
             assert_eq!(
                 recovery.permits.available_permits(),
                 1,

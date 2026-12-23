@@ -25,10 +25,15 @@ fn outcome_inspection<'local>(
     _class: JClass<'local>,
     handle: jlong,
 ) -> Result<jlong, Error> {
-    match value!(handle).outcome()?.state_inspection() {
-        Some(inspection) => Ok(Value::Inspection(Arc::new(inspection)).into_handle()),
-        None => Ok(0),
-    }
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || match value!(handle).outcome()?.state_inspection() {
+            Some(inspection) => Ok(Value::Inspection(Arc::new(inspection)).into_handle()),
+            None => Ok(0),
+        },
+    )
 }
 
 macro_rules! inspection_string {
@@ -39,7 +44,12 @@ macro_rules! inspection_string {
             _class: JClass<'local>,
             handle: jlong,
         ) -> Result<JString<'local>, Error> {
-            Ok(env.new_string(value!(handle).inspection()?.$accessor())?)
+            crate::error::guarded(
+                // SAFETY: the native call's contract keeps the handle's allocation alive, and
+                // the lookup's borrow ends before the call borrows it.
+                unsafe { crate::handles::Value::boundary_of(handle) },
+                || Ok(env.new_string(value!(handle).inspection()?.$accessor())?),
+            )
         }
     };
 }
@@ -53,7 +63,12 @@ fn inspection_domain<'local>(
     _class: JClass<'local>,
     handle: jlong,
 ) -> Result<JString<'local>, Error> {
-    marshal::string(env, value!(handle).inspection()?.domain())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || marshal::string(env, value!(handle).inspection()?.domain()),
+    )
 }
 
 native!(inspection_entity_name(handle: long) -> JString);
@@ -62,7 +77,12 @@ fn inspection_entity_name<'local>(
     _class: JClass<'local>,
     handle: jlong,
 ) -> Result<JString<'local>, Error> {
-    marshal::string(env, value!(handle).inspection()?.entity_name())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || marshal::string(env, value!(handle).inspection()?.entity_name()),
+    )
 }
 
 native!(inspection_rejection(handle: long) -> int);
@@ -71,11 +91,18 @@ fn inspection_rejection<'local>(
     _class: JClass<'local>,
     handle: jlong,
 ) -> Result<jint, Error> {
-    // Zero is the JNI encoding of a nullable enum; the public Java value is null or a variant.
-    Ok(match value!(handle).inspection()?.rejection() {
-        Some(reason) => marshal::inspection_rejection(reason),
-        None => 0,
-    })
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            // Zero is the JNI encoding of a nullable enum; the public Java value is null or a variant.
+            Ok(match value!(handle).inspection()?.rejection() {
+                Some(reason) => marshal::inspection_rejection(reason),
+                None => 0,
+            })
+        },
+    )
 }
 
 native!(inspection_rejection_detail(handle: long) -> JString);
@@ -84,7 +111,12 @@ fn inspection_rejection_detail<'local>(
     _class: JClass<'local>,
     handle: jlong,
 ) -> Result<JString<'local>, Error> {
-    marshal::string(env, value!(handle).inspection()?.rejection_detail())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || marshal::string(env, value!(handle).inspection()?.rejection_detail()),
+    )
 }
 
 pub(super) fn counts<'local>(
@@ -137,7 +169,12 @@ fn inspection_counts<'local>(
     _class: JClass<'local>,
     handle: jlong,
 ) -> Result<JObject<'local>, Error> {
-    counts(env, value!(handle).inspection()?.counts())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || counts(env, value!(handle).inspection()?.counts()),
+    )
 }
 
 native!(inspection_unit_count(handle: long) -> JObject);
@@ -146,7 +183,12 @@ fn inspection_unit_count<'local>(
     _class: JClass<'local>,
     handle: jlong,
 ) -> Result<JObject<'local>, Error> {
-    optional_unsigned(env, value!(handle).inspection()?.unit_count())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || optional_unsigned(env, value!(handle).inspection()?.unit_count()),
+    )
 }
 
 native!(inspection_continuation(handle: long) -> JString);
@@ -155,7 +197,12 @@ fn inspection_continuation<'local>(
     _class: JClass<'local>,
     handle: jlong,
 ) -> Result<JString<'local>, Error> {
-    marshal::string(env, value!(handle).inspection()?.continuation())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || marshal::string(env, value!(handle).inspection()?.continuation()),
+    )
 }
 
 native!(inspection_units_len(handle: long) -> int);
@@ -164,7 +211,12 @@ fn inspection_units_len<'local>(
     _class: JClass<'local>,
     handle: jlong,
 ) -> Result<jint, Error> {
-    marshal::count(value!(handle).inspection()?.units().len())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || marshal::count(value!(handle).inspection()?.units().len()),
+    )
 }
 
 #[cfg(all(test, feature = "jvm-tests"))]

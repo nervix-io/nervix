@@ -92,14 +92,21 @@ async fn runtime_report_chain_detached_relay_delivery_log() {
     );
 }
 
+/// A task aborted before its stop joins it: the stop's join ends in the cancellation.
+fn aborted_task() -> nervix_primitives::task::JoinHandle<()> {
+    let task = nervix_primitives::task::spawn(std::future::pending::<()>());
+    task.abort();
+    task
+}
+
 #[nervix_primitives::test]
-async fn relay_task_stops_classify_join_failures_by_task_kind() {
+async fn relay_task_stops_classify_cancelled_joins_by_task_kind() {
     let (state_shutdown, _state_shutdown_rx) = watch::channel(false);
     let (commands, _command_rx) = mpsc::channel(1);
     let state = RelayStateTask {
         shutdown: state_shutdown,
         unit: Unit::SINGLE,
-        task: nervix_primitives::task::spawn(async { panic!("state task fixture failed") }),
+        task: aborted_task(),
         commands,
     };
     let state_error = state
@@ -107,33 +114,33 @@ async fn relay_task_stops_classify_join_failures_by_task_kind() {
             report_after: Duration::from_secs(1),
         })
         .await
-        .expect_err("a panicked state task must fail its stop");
+        .expect_err("a cancelled state task must fail its stop");
     assert!(matches!(
         state_error.current_context(),
         RelayTaskStopError::Join {
             task: RelayTaskKind::State,
         }
     ));
-    assert!(state_error.contains::<nervix_primitives::task::JoinError>());
+    assert!(state_error.contains::<nervix_primitives::task::Cancelled>());
 
     let (owner_shutdown, _owner_shutdown_rx) = watch::channel(false);
     let owner = RelayOwnerTask {
         shutdown: owner_shutdown,
-        task: nervix_primitives::task::spawn(async { panic!("owner task fixture failed") }),
+        task: aborted_task(),
     };
     let owner_error = owner
         .stop(crate::runtime::TaskStopWait::Finish {
             report_after: Duration::from_secs(1),
         })
         .await
-        .expect_err("a panicked owner task must fail its stop");
+        .expect_err("a cancelled owner task must fail its stop");
     assert!(matches!(
         owner_error.current_context(),
         RelayTaskStopError::Join {
             task: RelayTaskKind::Owner,
         }
     ));
-    assert!(owner_error.contains::<nervix_primitives::task::JoinError>());
+    assert!(owner_error.contains::<nervix_primitives::task::Cancelled>());
 }
 
 #[nervix_primitives::test]

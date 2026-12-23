@@ -148,8 +148,6 @@ enum InferencerBindingValidationError {
          execution did not take the inspection"
     )]
     InspectionTask { node: InferencerName, file: String },
-    #[error("failed to inspect ONNX model '{file}' for inferencer '{node}': inspection panicked")]
-    InspectionPanic { node: InferencerName, file: String },
     #[error("failed to initialize ONNX session builder for inferencer '{node}'")]
     SessionBuilder { node: InferencerName },
     #[error("failed to inspect ONNX model '{file}' for inferencer '{node}'")]
@@ -740,12 +738,6 @@ impl SessionServiceImpl {
             Ok(metadata) => metadata,
             Err(error) => {
                 let failure = match error.current_context() {
-                    ExecutionError::JobPanicked { .. } => {
-                        InferencerBindingValidationError::InspectionPanic {
-                            node: processor.name.clone(),
-                            file: processor.file.clone(),
-                        }
-                    }
                     ExecutionError::PoolClosed { .. } => {
                         InferencerBindingValidationError::InspectionTask {
                             node: processor.name.clone(),

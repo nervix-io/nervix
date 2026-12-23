@@ -914,7 +914,12 @@ contracts. Classify a semantic outcome or modeled library contract with a reason
 contract. These classifications do not inherit module defaults. Standard-error hooks retain a
 complete report carrier. [Errors And Diagnostics](errors-and-diagnostics.md) owns the classification
 rules and the current carriers. `just validate-typed-errors` separately guards textual
-`Result<_, String>` source, including inactive forms.
+`Result<_, String>` source, including inactive forms. `nervix::caught_panic` refuses a panic catch,
+rethrow, hook, task join error panic accessor or binding panic adapter outside a function that
+declares the `nervix::panic_boundary(process|client|guest|join, reason = "...")` kind allowed to
+use it, and `just validate-panic-boundaries` applies the same rule to source text, inactive `cfg`
+code and macro bodies included
+([Panics End The Process](errors-and-diagnostics.md#panics-end-the-process)).
 
 The JSON output records resolved APIs, spans, owner variants, expansions, source contracts,
 compiled configurations and generated/external exclusions. It is generated evidence under
@@ -956,6 +961,7 @@ its semantic fixtures and the structural scanner tests with:
 
 ```bash
 just validate-typed-errors
+just validate-panic-boundaries
 just ratchet
 just test-typed-ratchet-compiler
 just test-typed-ratchet-contracts
