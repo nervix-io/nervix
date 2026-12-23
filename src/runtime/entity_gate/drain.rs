@@ -315,3 +315,20 @@ impl Runtime {
         owners
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests;
+
+#[cfg(all(test, feature = "shuttle"))]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(
+        harness,
+        reason = "explores the drain beside the tasks that hold its rows"
+    )
+)]
+mod shuttle_tests;
