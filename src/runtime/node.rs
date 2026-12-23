@@ -221,6 +221,14 @@ pub(in crate::runtime) struct RuntimeInner {
     pub(in crate::runtime) fault_injection: ConfiguredFaultInjection,
     /// Published once during startup. The session service holds the same store.
     pub(in crate::runtime) resource_store: ArcSwapOption<ResourceStore>,
+    /// The one copy of each model this node's inference sessions run.
+    pub(in crate::runtime) loaded_models: inferencer::LoadedModels,
+    /// What the live guests of each WASM processor unit this node runs hold, kept while one of
+    /// them lives.
+    pub(in crate::runtime) wasm_guests: shared_loads::SharedLoads<
+        wasm_processor::WasmGuestUnit,
+        StdArc<nervix_wasm::GuestMemoryTally>,
+    >,
     /// Published once, when this node has joined its cluster, and never replaced. It carries the
     /// node's identity and incarnation, and every relay boundary built afterwards holds it too.
     pub(in crate::runtime) remote_dispatcher: ArcSwapOption<RemoteDispatcher>,

@@ -82,10 +82,15 @@ It adds no recurring data-plane access or retained map guard; concurrent deletio
 vanished emitter, matching other configuration listings.
 
 `InferencerStateMetricSeries::children` in `src/metrics/inferencer.rs` is a lifecycle-only weak
-cache keyed by the existing `MetricKey`. Unit startup registers all six children at zero; a branch
-resolves its recorder once, for its carried state and its model session, and passes the retained
-handle to its snapshot writer. Recording bytes, sessions, initializations and snapshot failures
-performs no map lookup. `DESCRIBE INFERENCER` is an observer path: it reads one unit's session count
+cache keyed by the existing `MetricKey`. Unit startup registers all six of its gauge and counter
+children at zero; a branch resolves its recorder once, for its carried state and its model session,
+and passes the retained handle to its snapshot writer. Recording bytes, runs, initializations and
+snapshot failures performs no map lookup. A unit's `sessions_in_use` map counts each loaded session
+its branches run once: a branch enters it once when it binds to its node's session of its model and
+leaves it when it ends, each under one entry guard, and the last branch of a session removes the
+session's entry. A read of the unit's session bytes, by `DESCRIBE INFERENCER` or by the scrape that
+renders `nervix_inferencer_session_bytes` from the live units, iterates that map and reads each
+session's count. `DESCRIBE INFERENCER` is an observer path: it reads one unit's session count
 through one borrowed lookup, whose guard ends before the upgraded recorder is dropped, and registers
 nothing. The last retained recorder removes its exact cache identity and Prometheus labels under one
 entry guard. Resolving a dead weak entry withdraws its labels before registering a replacement;
@@ -320,6 +325,8 @@ the task in its next round. See
 | `RuntimeInner::frozen_ownership_handoff_entities` | register watches per node and unit; exact-operation drained status publishes each handoff freeze; capture verifies its identity; Kafka startup binds that unit's freeze before its cold admission check; release removes that unit's freeze; observation reads retained publication | lifecycle, observer | a unit slot stays stable through repeated freezes; domain removal drops registry interest | register-before-read; publish-before-wake | retain: lifecycle registry |
 | `RuntimeInner::endpoint_intake_routes` (`ArcSwap`) and each `EndpointBindingLifetime::intake` (`ArcSwapOption`) | definitions of every domain replaced once per installed revision and withdrawn at a domain's teardown, a held hostname's routes replaced once at its switch; exact lifetimes bound at source start and ended before unbind | one table load per HTTP request or WebSocket upgrade; intake borrows for preflight and payload dispatch | request retains its route; WebSocket retains its route and signaling protocol; an admitted request retains its intake lease | whole-table RCU preserves unrelated writers; ended lifetimes refuse later intake through retained tables | retain: immutable publication, Typed Ratchet 12 |
 | `RuntimeInner::compiled_domain_udfs`, `compiled_wasm_modules`, `domain_instantiation_errors` | domain installation; observers | lifecycle, observer | content identity | short | retain: lifecycle registry |
+| `RuntimeInner::loaded_models` (`SharedLoads` slots) | a branch's first batch takes the node's session of its model, or loads it while later first uses of the model wait on the load's watch without a guard; a failed or withdrawn load removes only its own slot; the last branch of a session removes the slot of that exact session | lifecycle (one acquisition per branch's first batch) | each branch keeps the shared session; the map holds it weakly; slot identity fences a release racing a new load | no await under a guard; one slot per distinct model file and working memory in use on the node | retain: lifecycle registry |
+| `RuntimeInner::wasm_guests` (`SharedLoads` slots) | a branch guest's instantiation takes its unit's tally; `DESCRIBE WASM PROCESSOR` reads one unit's tally; the unit's last live guest removes the slot of that exact tally; growth charges update the retained tally's atomics | lifecycle, observer | each live branch guest keeps its unit's tally; the map holds it weakly | no await under a guard; one slot per WASM processor unit with a live guest on the node | retain: lifecycle registry |
 | `IngestorQuiesceControl::buffer` (`Mutex<IngestorQuiesceBuffer>`) | locked only after the published decision selects buffering; a drain locks it to take the oldest payload out for delivery and again to end that delivery | per record, only while quiesced or draining what a quiesce retained | one exact unit host and its endpoints; a delivery borrows that unit control until it ends | `MAX SIZE` per instance, counting a payload out for delivery; no guard crosses an await | retain: bounded protocol (retained-payload buffer) |
 | `RelayConsumerQueue::batches` (`ConcurrentQueue`) | one push per batch per consumer; one receiver pops | per batch | receiver owns its queue | lock-free, bounded by admitted count | retain: bounded protocol (relay fan-out queue) |
 | `RelayConsumerFanout::unit_audiences` (`Mutex<BTreeMap>`) | first audience registration per declared relay unit; reused during execution rebuild and consumer installation; selected-unit drain observation reads transit and dedicated queue counts | lifecycle and drain observation | the relay fan-out caches fixed audience handles; services retain them directly for delivery; fan-out teardown disposes of the registry | no await under the guard; bounded by declared unit identities; no record, batch or state-poll lookup | retain: lifecycle registration and drain observation |
@@ -382,6 +389,7 @@ it adds no map or lock and does not change relay-frame or ACK protocol maps.
 | `HistogramSeries::rolling_histograms` mutex | one lock per recording through a retained handle | per batch | shared by every branch of a node | bounded accumulator, no await | retain: bounded protocol (documented accumulator fence) |
 | Prometheus `MetricVec` children (`RwLock<HashMap>`) | resolve client outcome, emitter destination attempts and payload preparation/work, quiesce, source host, subscription and persistent-command refusal children at owner startup; `DESCRIBE INGESTOR` resolves the ingestor's counters it reports | lifecycle, observer | task or node metrics retain children; increments and owner-balanced work updates perform no label resolution | third-party metric registry reached only at registration and describe | retain: lifecycle registry |
 | `InterconnectionCollector::sources` | installed once; read per scrape | observer | write-once | read lock per scrape | retain: observer |
+| `InferencerStateMetrics` `sessions_in_use` | a branch's bind enters its session once; its end leaves it and the last branch of the session removes the entry; a unit's figures and the session-bytes scrape iterate it | lifecycle (once per bind and end), observer | the branch keeps its session use; the entry is keyed by the address of the session's count, which the entry keeps alive | one entry guard per bind or end; one entry per distinct session the unit's branches run | retain: lifecycle registry |
 
 ### Connectors and host maps reached through them
 
