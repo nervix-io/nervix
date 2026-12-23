@@ -6137,6 +6137,12 @@ test-chaos-paused-endpoint:
 test-chaos-stopped-requests:
     exec bash scripts/chaos/tests/stopped-requests-self-test.sh
 
+# Run the iceberg-commit-drop option checks, its record generator, its summaries of the endpoint's
+# answers and the drop's answer, its verdict, its Iceberg catalog client against a stub catalog and
+# the argument rules of its storage stall, without the other external harness checks or Docker.
+test-chaos-iceberg-commit-drop:
+    exec bash scripts/chaos/tests/iceberg-commit-drop-self-test.sh
+
 # Run the state-defaults option checks, its expected results and its strict verdict without the other
 # external harness checks.
 test-chaos-state-defaults:

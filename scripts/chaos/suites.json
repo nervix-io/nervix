@@ -301,6 +301,20 @@
           "run": ["stopped-requests", "--nodes", "3"]
         },
         {
+          "id": "iceberg-commit-drop-1",
+          "shard": 15,
+          "budget_minutes": 8,
+          "note": "drops an Iceberg emitter while the commit its catalog applied waits to remove its staging file",
+          "run": ["iceberg-commit-drop", "--nodes", "1"]
+        },
+        {
+          "id": "iceberg-commit-drop-3",
+          "shard": 11,
+          "budget_minutes": 8,
+          "note": "drops an Iceberg emitter while the commit its catalog applied waits to remove its staging file",
+          "run": ["iceberg-commit-drop", "--nodes", "3"]
+        },
+        {
           "id": "mixed-seed-136",
           "shard": 3,
           "budget_minutes": 60,
@@ -849,7 +863,7 @@
         },
         {
           "id": "state-defaults",
-          "shard": 15,
+          "shard": 5,
           "budget_minutes": 8,
           "note": "the chaos reproduction of Conversions 04; budget estimated before the first CI measurement",
           "run": ["state-defaults", "--nodes", "3"]
