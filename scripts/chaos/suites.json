@@ -235,13 +235,6 @@
           "run": ["cluster-restart", "--nodes", "3"]
         },
         {
-          "id": "traded-keys",
-          "shard": 1,
-          "budget_minutes": 12,
-          "note": "the chaos reproduction of Branch Ownership 14; budget estimated before the first CI measurement",
-          "run": ["traded-keys", "--nodes", "3"]
-        },
-        {
           "id": "mixed-seed-45",
           "shard": 2,
           "budget_minutes": 60,
@@ -574,6 +567,13 @@
           "run": ["restore-volume"]
         },
         {
+          "id": "traded-keys",
+          "shard": 10,
+          "budget_minutes": 12,
+          "note": "a chaos reproduction of Branch Ownership 14; budget estimated before the first CI measurement",
+          "run": ["traded-keys", "--nodes", "3"]
+        },
+        {
           "id": "backup-under-leader-crash",
           "shard": 11,
           "budget_minutes": 14,
@@ -766,6 +766,20 @@
           "run": ["graceful-stop"]
         },
         {
+          "id": "stopped-intake-1",
+          "shard": 1,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of records lost by a STOP while their ingestor held them",
+          "run": ["stopped-intake", "--nodes", "1"]
+        },
+        {
+          "id": "stopped-intake-3",
+          "shard": 8,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of records lost by a STOP while their ingestor held them",
+          "run": ["stopped-intake", "--nodes", "3"]
+        },
+        {
           "id": "correlator-comparison",
           "shard": 17,
           "budget_minutes": 12,
@@ -834,11 +848,25 @@
           "run": ["returning-branch", "--nodes", "3"]
         },
         {
+          "id": "moved-branch",
+          "shard": 1,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of the claims that asked a holder to forget a branch before the new partition's saved list named it",
+          "run": ["moved-branch", "--nodes", "3"]
+        },
+        {
           "id": "repartition-holder-loss",
           "shard": 18,
           "budget_minutes": 24,
           "note": "the holding units lose their state without a replica; budget estimated before the first CI measurement",
           "run": ["repartition", "--fault", "holder-crash", "--state-replicas", "0"]
+        },
+        {
+          "id": "new-keys",
+          "shard": 18,
+          "budget_minutes": 12,
+          "note": "a chaos reproduction of Branch Ownership 14; budget estimated before the first CI measurement",
+          "run": ["new-keys", "--nodes", "3"]
         }
       ]
     }

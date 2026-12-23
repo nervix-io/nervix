@@ -101,6 +101,7 @@ jq -e -s 'length == 768 and all(.samples == 2)
 
 # The scenario script sources its helpers; only its own functions are under test here.
 artifact_dir="${tmp_dir}"
+scenario=traded-keys
 run_id=run
 script_dir="${chaos_dir}"
 mkdir -p "${artifact_dir}/results"
@@ -185,9 +186,11 @@ jq -c '{partition: ((.placed_in + 1) % 4), record: .}' "${tmp_dir}/ack-0.ndjson"
 
 # --- The verdict ---------------------------------------------------------------------------------
 
+# The record of change NUMBER, as the run writes it.
 change_record() {
-    jq -nc --argjson change "$1" --argjson delivered "$2" --argjson ended "$3" \
-        '{change: $change, from: 4, to: 6, delivered: $delivered, ended: $ended, elapsed_ms: 1}'
+    rm -f "${tmp_dir}/steps.ndjson"
+    traded_keys_record_step "${tmp_dir}" "change $1" "$2" "$3" 0
+    cat "${tmp_dir}/steps.ndjson"
 }
 # Judges the delivered readings PLACED and the pairs PAIRS against the accepted readings, which
 # ACK and NO_ACK hold, after the changes the remaining arguments record.
@@ -197,7 +200,7 @@ verdict() {
     local ack="$3"
     local no_ack="$4"
     shift 4
-    printf '%s\n' "$@" >"${tmp_dir}/changes.ndjson"
+    printf '%s\n' "$@" >"${tmp_dir}/steps.ndjson"
     jq -c '.record' "${placed}" >"${tmp_dir}/delivered.ndjson"
     local status=0
     "${chaos_dir}/verify-strict-delivery.sh" --output "${tmp_dir}/delivered.ndjson" \
@@ -209,8 +212,9 @@ verdict() {
     "${chaos_dir}/verify-ledger.sh" "${tmp_dir}/judged-pairs.ndjson" "${pairs}" "${tmp_dir}/pairs.json" \
         >"${tmp_dir}/pairs.txt" 2>&1 || status=$?
     ((status <= 1)) || fail "the ledger verifier could not judge ${pairs}: $(cat "${tmp_dir}/pairs.txt")"
-    jq -n --slurpfile changes "${tmp_dir}/changes.ndjson" --slurpfile delivery "${tmp_dir}/delivery.json" \
-        --slurpfile placed "${placed}" --slurpfile pairs "${tmp_dir}/pairs.json" \
+    jq -n --arg scenario "${scenario}" --slurpfile steps "${tmp_dir}/steps.ndjson" \
+        --slurpfile delivery "${tmp_dir}/delivery.json" --slurpfile placed "${placed}" \
+        --slurpfile pairs "${tmp_dir}/pairs.json" \
         -f "${chaos_dir}/verify-traded-keys.jq"
 }
 ack="${tmp_dir}/accepted-ack.ndjson"
@@ -219,7 +223,8 @@ healthy=("$(change_record 1 true true)" "$(change_record 2 true true)")
 placed "${tmp_dir}/accepted.ndjson" >"${tmp_dir}/placed.ndjson"
 
 verdict "${tmp_dir}/placed.ndjson" "${tmp_dir}/expected-pairs.ndjson" "${ack}" "${no_ack}" "${healthy[@]}" \
-    | jq -e '.scenario == "traded-keys" and .verdict == "pass" and .symptoms == []' >/dev/null \
+    | jq -e '.scenario == "traded-keys" and .verdict_file == "traded-keys/verdict.json"
+        and .verdict == "pass" and .symptoms == []' >/dev/null \
     || fail 'the exact ledgers did not pass'
 
 # The defect: two partitions wait for each other, so no reading of a late customer arrives, their
@@ -231,14 +236,15 @@ expected_pairs "${tmp_dir}"/{ack,no_ack}-{0,1-early}.ndjson >"${tmp_dir}/early-p
 verdict "${tmp_dir}/stalled-placed.ndjson" "${tmp_dir}/early-pairs.ndjson" "${tmp_dir}/stalled-ack.ndjson" \
     "${tmp_dir}/stalled-no_ack.ndjson" "$(change_record 1 false false)" \
     | jq -e '.verdict == "fail"
-        and (.symptoms | map([.name, .change])) == [["records-stalled", 1], ["change-not-ended", 1],
-            ["missing-records", null], ["window-results", null]]
+        and (.symptoms | map([.name, .step])) == [["records-stalled", "change 1"],
+            ["change-not-ended", "change 1"], ["missing-records", null], ["window-results", null]]
         and (.symptoms[2].sources | map(.count)) == [144, 144]' >/dev/null \
     || fail 'partitions that wait for each other are not named by the stall, the open change and what is missing'
 
 verdict "${tmp_dir}/placed.ndjson" "${tmp_dir}/expected-pairs.ndjson" "${ack}" "${no_ack}" \
     "$(change_record 1 true true)" "$(change_record 2 true false)" \
-    | jq -e '.verdict == "fail" and (.symptoms | map([.name, .change])) == [["change-not-ended", 2]]' >/dev/null \
+    | jq -e '.verdict == "fail"
+        and (.symptoms | map([.name, .step])) == [["change-not-ended", "change 2"]]' >/dev/null \
     || fail 'a change that delivers everything and never ends is not a symptom of its own'
 
 { cat "${tmp_dir}/placed.ndjson"; head -n 1 "${tmp_dir}/placed.ndjson"; } >"${tmp_dir}/repeated.ndjson"

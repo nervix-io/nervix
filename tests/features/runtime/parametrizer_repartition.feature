@@ -710,7 +710,7 @@ Feature: Changing a running parametrizer's partition count
       """
       "tenant":"xi" | "seq":1
       """
-    When these Plexus commands are executed on the leader node
+    When this Plexus command request is executed on the leader node
       """
       ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
       """
@@ -924,6 +924,194 @@ Feature: Changing a running parametrizer's partition count
       """
     And the relay subscription does not receive a payload within "2s"
     And within "90s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{leader}}" reports no partition transition
+
+  Scenario: Every key that moved to a new partition keeps its replicated state when the partition's only owner is lost for good
+    # The branch lists are never saved on a cadence here: what a replica holds of a moved key reached
+    # it because the key moved.
+    Given runtime replication is configured with replica count 1 and snapshot interval "1h"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge repartition-promotion-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM event_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE SCHEMA distinct_events_key (seq I64);
+      CREATE DEDUPLICATOR distinct_events FROM events
+        DEDUPLICATE ON SCHEMA distinct_events_key INHERIT seq MAX TIME 30m PARAMETRIZED BY by_tenant
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    Then the current leader node is saved as placeholder "leader"
+    When these Plexus commands are executed on node "{{leader}}"
+      """
+      CREATE SUBSCRIPTION unique_seen TO unique_events;
+      """
+    And http payload is posted to node "{{leader}}" with host "repartition-promotion-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","seq":1}
+      """
+    And http payload is posted to node "{{leader}}" with host "repartition-promotion-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"lambda","seq":1}
+      """
+    And http payload is posted to node "{{leader}}" with host "repartition-promotion-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"xi","seq":1}
+      """
+    And http payload is posted to node "{{leader}}" with host "repartition-promotion-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"kappa","seq":1}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"beta" | "seq":1
+      "tenant":"lambda" | "seq":1
+      "tenant":"xi" | "seq":1
+      "tenant":"kappa" | "seq":1
+      """
+    When these Plexus commands are executed through the client on node "{{leader}}"
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then a partition owner of deduplicator "distinct_events" other than placeholder "leader" is saved as placeholder "claimant"
+    # Each of the four keys moves to a partition of its own, 4 to 7, and all four go to one server.
+    When these Plexus commands are executed on node "{{leader}}"
+      """
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
+      RELOCATE DEDUPLICATOR distinct_events PARTITION 4 ONTO NODE {{claimant}} IGNORE PREFERENCES;
+      RELOCATE DEDUPLICATOR distinct_events PARTITION 5 ONTO NODE {{claimant}} IGNORE PREFERENCES;
+      RELOCATE DEDUPLICATOR distinct_events PARTITION 6 ONTO NODE {{claimant}} IGNORE PREFERENCES;
+      RELOCATE DEDUPLICATOR distinct_events PARTITION 7 ONTO NODE {{claimant}} IGNORE PREFERENCES;
+      CREATE SUBSCRIPTION unique_after_move TO unique_events;
+      """
+    And http payload is posted to node "{{leader}}" with host "repartition-promotion-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","seq":1}
+      """
+    And http payload is posted to node "{{leader}}" with host "repartition-promotion-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"lambda","seq":1}
+      """
+    And http payload is posted to node "{{leader}}" with host "repartition-promotion-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"xi","seq":1}
+      """
+    And http payload is posted to node "{{leader}}" with host "repartition-promotion-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"kappa","seq":1}
+      """
+    And http payload is posted to node "{{leader}}" with host "repartition-promotion-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","seq":2}
+      """
+    And http payload is posted to node "{{leader}}" with host "repartition-promotion-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"lambda","seq":2}
+      """
+    And http payload is posted to node "{{leader}}" with host "repartition-promotion-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"xi","seq":2}
+      """
+    And http payload is posted to node "{{leader}}" with host "repartition-promotion-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"kappa","seq":2}
+      """
+    Then within "60s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"beta" | "seq":2
+      "tenant":"lambda" | "seq":2
+      "tenant":"xi" | "seq":2
+      "tenant":"kappa" | "seq":2
+      """
+    # Every partition the keys left has forgotten them: only the claimant and its replicas know them.
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{leader}}" reports no partition transition
+    # The deduplicator publishes its keys periodically. Allow the one-second publication and the
+    # replica's one-second catch-up rounds before the loss, as in branch_replica_catch_up.feature.
+    When physical time passes for "4s"
+    And these Plexus commands are executed through the client on node "{{leader}}"
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the owner of every partition of deduplicator "distinct_events" is saved with placeholder prefix "owner_before"
+    When node "{{claimant}}" is stopped
+    Then within "90s" node "{{leader}}" eventually reports deduplicator "distinct_events" partitions moved from node "{{claimant}}" and all other owners unchanged from placeholder prefix "owner_before"
+    # The status ran through its own client session, which replaced the subscription's.
+    When these Plexus commands are executed on node "{{leader}}"
+      """
+      CREATE SUBSCRIPTION unique_after_loss TO unique_events;
+      """
+    And http payload is posted to node "{{leader}}" with host "repartition-promotion-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","seq":1}
+      """
+    And http payload is posted to node "{{leader}}" with host "repartition-promotion-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"lambda","seq":1}
+      """
+    And http payload is posted to node "{{leader}}" with host "repartition-promotion-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"xi","seq":1}
+      """
+    And http payload is posted to node "{{leader}}" with host "repartition-promotion-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"kappa","seq":1}
+      """
+    And http payload is posted to node "{{leader}}" with host "repartition-promotion-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","seq":2}
+      """
+    And http payload is posted to node "{{leader}}" with host "repartition-promotion-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"lambda","seq":2}
+      """
+    And http payload is posted to node "{{leader}}" with host "repartition-promotion-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"xi","seq":2}
+      """
+    And http payload is posted to node "{{leader}}" with host "repartition-promotion-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"kappa","seq":2}
+      """
+    And http payload is posted to node "{{leader}}" with host "repartition-promotion-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","seq":3}
+      """
+    And http payload is posted to node "{{leader}}" with host "repartition-promotion-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"lambda","seq":3}
+      """
+    And http payload is posted to node "{{leader}}" with host "repartition-promotion-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"xi","seq":3}
+      """
+    And http payload is posted to node "{{leader}}" with host "repartition-promotion-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"kappa","seq":3}
+      """
+    Then within "90s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"beta" | "seq":3
+      "tenant":"lambda" | "seq":3
+      "tenant":"xi" | "seq":3
+      "tenant":"kappa" | "seq":3
+      """
+    And the relay subscription does not receive a payload within "2s"
 
   @long_running
   Scenario Outline: A backup cut while keys are still moving restores every key into its partition under the new count

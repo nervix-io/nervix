@@ -100,6 +100,15 @@ waits. A guest whose linear memory and table together would exceed the whole poo
 charged, so it fails at once instead of waiting, as a [guest failure](#guest-failures) the processor's
 own error arms handle, and Nervix discards that branch's instance.
 
+What every guest is charged counts in its node's held memory too, on the `guests` line of
+`nervix_held_memory_by_holder_bytes`, `DESCRIBE CLUSTER` and `SHOW NODES`, from its creation until it
+ends, at whatever size it grows to. `DESCRIBE WASM PROCESSOR` reports, for each execution unit, how
+many guests of the unit's branches live on their owner (`guests:`) and what their linear memory and
+tables are charged together (`guest bytes:`), read when the command asks that owner. A guest that
+grows its memory or table shows the growth there as soon as the growth is charged, and its figures
+go with it when its branch ends or Nervix discards it. The scratch guests below count on the node's
+`guests` line while they live and in no unit's figures.
+
 The scratch guests Nervix creates only to discard them are charged too, each from a share of
 state-read memory it takes before anything else, so none waits for state-read room while it holds
 other memory:

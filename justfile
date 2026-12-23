@@ -6085,6 +6085,11 @@ test-chaos-correlator-comparison:
 test-chaos-graceful-stop:
     exec bash scripts/chaos/tests/graceful-stop-self-test.sh
 
+# Run the stopped-intake option checks, its fixture generator and its verdict without the other external
+# harness checks.
+test-chaos-stopped-intake:
+    exec bash scripts/chaos/tests/stopped-intake-self-test.sh
+
 # Run the key-failures option checks, its fixture generator and its strict verdict with expected
 # failures without the other external harness checks.
 test-chaos-key-failures:
@@ -6099,6 +6104,12 @@ test-chaos-window-terminal:
 # verdict without the other external harness checks.
 test-chaos-returning-branch:
     exec bash scripts/chaos/tests/returning-branch-self-test.sh
+
+# Run the moved-branch option checks, its record generator, its expected results, the readings it
+# names as lost, the moves it waits for and its strict verdict without the other external harness
+# checks.
+test-chaos-moved-branch:
+    exec bash scripts/chaos/tests/moved-branch-self-test.sh
 
 # Run the relocated-chain option checks, its burst generator, its expected results, the readings it
 # names as lost and its strict verdict without the other external harness checks.
@@ -6120,6 +6131,11 @@ test-chaos-observed-handoff:
 # reads and its strict verdict without the other external harness checks.
 test-chaos-traded-keys:
     exec bash scripts/chaos/tests/traded-keys-self-test.sh
+
+# Run the new-keys option checks, the keys its late customers bring, how it reads what a drain moved,
+# the steps it records and its strict verdict without the other external harness checks.
+test-chaos-new-keys:
+    exec bash scripts/chaos/tests/new-keys-self-test.sh
 
 # Run the paused-endpoint option checks, its record generator, its client's posts mode and its verdict
 # without the other external harness checks.
