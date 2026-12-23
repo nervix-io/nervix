@@ -6,7 +6,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy, CreateCorrelator,
     CreateDeduplicator, CreateGenerator, CreateInferencer, CreateJunction, CreateReingestor,
-    CreateReorderer, CreateWasmProcessor, CreateWindowProcessor, Expression, FieldName,
+    CreateReorderer, CreateWasmProcessor, CreateWindowProcessor, Expression, FieldName, FieldScope,
     InferencerInputSource, InferencerStateDeclaration, InferencerStateInitial,
     InferencerStateInitialization, InferencerStateSave, InferencerTensorDeclaration,
     InferencerTensorDimension, InferencerTensorElementType, InferencerTensorMapping,
@@ -31,6 +31,20 @@ struct WindowBounds {
 }
 
 impl Arbitrary<'_> {
+    /// An expression a model input evaluates over the admitted message. The text
+    /// `state.<field>` alone names the carried-state source, so a bare `state.` field reference
+    /// reads the message's field of the same name instead.
+    fn inferencer_value_expression(&mut self) -> Expression {
+        let expression = self.expression();
+        let Expression::Field(mut reference) = expression else {
+            return expression;
+        };
+        if reference.scope == FieldScope::State {
+            reference.scope = FieldScope::Input;
+        }
+        Expression::Field(reference)
+    }
+
     /// A junction merging its inputs into transforming routes.
     pub fn create_junction(&mut self) -> CreateJunction {
         CreateJunction {
@@ -264,7 +278,7 @@ impl Arbitrary<'_> {
             inputs.push(InferencerTensorMapping {
                 tensor: self.string(),
                 schema: self.tensor_schema(batched),
-                source: InferencerInputSource::Expression(self.expression()),
+                source: InferencerInputSource::Expression(self.inferencer_value_expression()),
             });
         }
         let outputs_count = self
