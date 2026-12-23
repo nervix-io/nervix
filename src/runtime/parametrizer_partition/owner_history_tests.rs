@@ -1,0 +1,306 @@
+//! The owner history a parametrizer partition stores its registry in, as that history goes on.
+//!
+//! Layer: test harness.
+//!
+//! - **Owns.** Tests of the registry a partition's owner stores once its node learned that another
+//!   node owns the partition, also when a new partition epoch began with that owner, and once its
+//!   own ownership went on in a later history.
+//! - **Depends on.** The production owner histories, the installation and stop of a partition's
+//!   service, a state store and a loopback cluster of one node.
+//! - **Must not know.** How a replica compares registries, or how a promoted one is chosen.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "owns the test harness boundary declared above")
+)]
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
+
+use nervix_execution::Executor;
+use nervix_models::{
+    CheckpointLineage, ClusterSchedule, NodeSchedule, ParametrizerPartitionEpoch,
+    ResolvedParametrizerPartitions, ScheduledDomain,
+};
+
+use super::{
+    tests::{at, tenant},
+    *,
+};
+use crate::{
+    registry::PlannedClusterRevision,
+    runtime::{
+        RuntimeEnvironment, RuntimeSettings, decode_branch_lru_snapshot,
+        test_fixtures::{
+            attach_loopback_cluster, domain, install_unpaced_test_domain, named, scheduled_model,
+        },
+    },
+};
+
+/// The owner history the partition's service begins in.
+const FIRST_HISTORY: CheckpointLineage = CheckpointLineage::new(10);
+
+/// The owner history that follows [`FIRST_HISTORY`], of the same owner or of another one.
+const LATER_HISTORY: CheckpointLineage = CheckpointLineage::new(11);
+
+/// The node that owns the partition first.
+const LOCAL: &str = "node-1";
+
+/// Another node of the cluster.
+const OTHER: &str = "node-2";
+
+/// The one partition of `by_tenant`, which `node-1` owns since [`FIRST_HISTORY`] and installed as
+/// its schedule asks.
+struct OwnedPartition {
+    runtime: Runtime,
+    domain: DomainName,
+    _directory: tempfile::TempDir,
+}
+
+impl OwnedPartition {
+    async fn new() -> Self {
+        let directory = tempfile::tempdir().expect("the state directory opens");
+        let database = fjall::Database::builder(directory.path())
+            .open()
+            .expect("the state database opens");
+        let environment = RuntimeEnvironment {
+            db: Some(database),
+            ..RuntimeEnvironment::transient(Executor::default())
+        };
+        let settings = RuntimeSettings::resolve(Some(Duration::from_secs(60)), None)
+            .expect("the runtime settings declare no validation");
+        let runtime = Runtime::with_environment(environment, settings)
+            .expect("the runtime opens its state store");
+        let local = named::<ClusterNodeName>(LOCAL);
+        attach_loopback_cluster(&runtime, &local).await;
+        let domain = domain("default");
+        install_unpaced_test_domain(&runtime, &domain);
+        let partition = Self {
+            runtime,
+            domain,
+            _directory: directory,
+        };
+        let schedule = partition.learn_owner(LOCAL, FIRST_HISTORY);
+        partition.install(&schedule).await;
+        partition
+    }
+
+    /// The domain with the one partition of `by_tenant`, which `owner` owns.
+    fn scheduled(&self, owner: &str) -> ScheduledDomain {
+        let owner = named::<ClusterNodeName>(owner);
+        let key_schema: NodeSchedule =
+            scheduled_model(nervix_models::Model::Schema(nervix_models::CreateSchema {
+                labels: Default::default(),
+                name: named("tenant_key"),
+                fields: vec![nervix_models::SchemaField {
+                    name: named("tenant"),
+                    ty: nervix_models::ParseAsType::String,
+                    optional: false,
+                    sensitive: false,
+                }],
+            }));
+        let parametrizer = scheduled_model(nervix_models::Model::Parametrizer(
+            nervix_models::CreateParametrizer {
+                labels: Default::default(),
+                name: named("by_tenant"),
+                schema: named("tenant_key"),
+                ttl: "1h".to_string(),
+                partitions: nervix_models::ParametrizerPartitions::ONE,
+                max_branches: nonzero_ext::nonzero!(64u64),
+            },
+        ))
+        .placed_on(Some(owner.clone()), vec![owner]);
+        ScheduledDomain::new(
+            self.domain.clone(),
+            vec![key_schema, parametrizer],
+            Vec::new(),
+        )
+    }
+
+    /// Makes this node learn that `owner` owns the partition since `history`, as a node does first
+    /// when it applies a schedule. A partition the node lost still decides here then.
+    fn learn_owner(&self, owner: &str, history: CheckpointLineage) -> PlannedClusterRevision {
+        self.learn(self.scheduled(owner), history)
+    }
+
+    /// Makes this node learn that the owner `scheduled` names owns the partition since `history`.
+    fn learn(
+        &self,
+        scheduled: ScheduledDomain,
+        history: CheckpointLineage,
+    ) -> PlannedClusterRevision {
+        let schedule =
+            PlannedClusterRevision::between(None, &ClusterSchedule::from_iter([scheduled]))
+                .expect("the schedule of the parametrizer is complete");
+        self.runtime.install_checkpoint_lineages(
+            &BTreeMap::from([(self.unit(), history)]),
+            &schedule,
+            &named(LOCAL),
+        );
+        schedule
+    }
+
+    /// Installs what `schedule` says this node keeps of the partition, as a node does once it has
+    /// learned the partition's owner.
+    async fn install(&self, schedule: &PlannedClusterRevision) {
+        let revision = &schedule
+            .domains
+            .get(&self.domain)
+            .expect("the schedule holds the partition's domain")
+            .revision;
+        self.runtime.install_state_identities(revision);
+        self.runtime
+            .install_parametrizer_partitions(&self.domain, revision, &named(LOCAL))
+            .await
+            .expect("the node installs what it keeps of the partition");
+    }
+
+    fn unit(&self) -> DomainNodeUnitRef {
+        DomainNodeUnitRef::new(
+            DomainNodeRef::node_in(
+                self.domain.clone(),
+                ModelKind::Parametrizer,
+                named::<ModelName>("by_tenant"),
+            ),
+            Unit::SINGLE,
+        )
+    }
+
+    /// The service of the partition that the schedule installed last names.
+    fn service(&self) -> Arc<ParametrizerPartitionService> {
+        self.runtime
+            .inner
+            .parametrizer_partitions
+            .get(&self.unit())
+            .expect("the partition's service is installed")
+            .clone()
+    }
+
+    /// Creates the branch of `key`, as the partition does for the key's first record.
+    async fn create(&self, key: &str) {
+        let service = self.service();
+        TestBranchPartition { service }
+            .place(&tenant(key), at(1))
+            .await;
+    }
+
+    /// Stops the partition's service, which stores its registry last.
+    async fn stop(&self) {
+        self.runtime
+            .stop_parametrizer_partition_services(&self.domain)
+            .await;
+    }
+
+    /// The history the stored registry was formed in, and the branches it names.
+    fn stored(&self) -> Option<(CheckpointLineage, BTreeSet<String>)> {
+        let placement = self
+            .runtime
+            .state_placement_for_unit(
+                &self.domain,
+                RuntimeStateKind::BranchLru,
+                ModelKind::Parametrizer,
+                named::<ModelName>("by_tenant"),
+                Unit::SINGLE,
+                None,
+            )
+            .expect("the published schedule places the partition's registry");
+        let stored = self
+            .runtime
+            .stored_runtime_state_snapshot(&placement)
+            .expect("the state store reads the registry")?;
+        let branches = decode_branch_lru_snapshot(&stored.payload)
+            .expect("the registry decodes")
+            .into_iter()
+            .map(|entry| {
+                let key = entry.key.expect("a partition's branches have keys");
+                key.as_str().to_string()
+            })
+            .collect();
+        Some((stored.lineage, branches))
+    }
+}
+
+fn naming(
+    history: CheckpointLineage,
+    keys: &[&str],
+) -> Option<(CheckpointLineage, BTreeSet<String>)> {
+    let branches = keys
+        .iter()
+        .map(|key| tenant(key).as_str().to_string())
+        .collect();
+    Some((history, branches))
+}
+
+/// A node learns that another node owns the partition while its own service still decides here. The
+/// registry that service stores from then on belongs to its own time as owner: marked as the new
+/// owner's, it would win against the new owner's registry once this node keeps that one's copy.
+#[nervix_primitives::test]
+async fn a_partition_another_node_took_over_stores_its_registry_in_its_own_history() {
+    let partition = OwnedPartition::new().await;
+    partition.create("alpha").await;
+
+    partition.learn_owner(OTHER, LATER_HISTORY);
+    partition.create("gamma").await;
+    partition.stop().await;
+
+    assert_eq!(
+        partition.stored(),
+        naming(FIRST_HISTORY, &["alpha", "gamma"])
+    );
+}
+
+/// An owner that stays goes on into a later history of its own with the partition it decides
+/// about, so the registry it stores from then on belongs to that history.
+#[nervix_primitives::test]
+async fn a_partition_whose_owner_stays_stores_its_registry_in_the_later_history() {
+    let partition = OwnedPartition::new().await;
+    partition.create("alpha").await;
+
+    partition.learn_owner(LOCAL, LATER_HISTORY);
+    partition.create("gamma").await;
+    partition.stop().await;
+
+    assert_eq!(
+        partition.stored(),
+        naming(LATER_HISTORY, &["alpha", "gamma"])
+    );
+}
+
+/// A new partition epoch leaves the service of the epoch before in place, for the entry points that
+/// still run the schedule before, and that service goes on storing its registry. When the new epoch
+/// has another owner, that registry still belongs to the time this node owned the partition.
+#[nervix_primitives::test]
+async fn a_partition_of_the_epoch_before_stores_its_registry_in_its_own_history() {
+    let partition = OwnedPartition::new().await;
+    partition.create("alpha").await;
+    let before = partition.service();
+
+    let next_epoch = ParametrizerPartitionEpoch::settled_change(
+        None,
+        ResolvedParametrizerPartitions::Direct(nonzero_ext::nonzero!(1u16)),
+    );
+    let scheduled = partition
+        .scheduled(OTHER)
+        .with_partition_epochs(BTreeMap::from([(named("by_tenant"), next_epoch)]));
+    let schedule = partition.learn(scheduled, LATER_HISTORY);
+    partition.install(&schedule).await;
+    let service = before.clone();
+    TestBranchPartition { service }
+        .place(&tenant("gamma"), at(1))
+        .await;
+    let mut owner = before.owner.lock().await;
+    let owner = owner
+        .as_mut()
+        .expect("the service of the epoch before still decides about its branches");
+    partition
+        .runtime
+        .persist_partition_registry(owner)
+        .expect("the service of the epoch before stores its registry");
+
+    assert_eq!(
+        partition.stored(),
+        naming(FIRST_HISTORY, &["alpha", "gamma"])
+    );
+}

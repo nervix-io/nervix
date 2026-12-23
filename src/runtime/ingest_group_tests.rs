@@ -2322,6 +2322,264 @@ async fn a_branch_its_partition_replaces_while_its_deliveries_wait_delivers_ever
         .expect("relay owner should stop");
 }
 
+/// The unparametrized entry point of `notifications_ingestor` on `node-1`, which owns it since the
+/// owner history 10.
+struct OwnedEntrypoint {
+    runtime: Runtime,
+    domain: DomainName,
+    fan_in: RelayRuntimeFanIn,
+    owner_task: RelayOwnerTask,
+    route: Arc<BranchExecutionRuntime>,
+}
+
+impl OwnedEntrypoint {
+    const FIRST_HISTORY: nervix_models::CheckpointLineage =
+        nervix_models::CheckpointLineage::new(10);
+
+    /// The owner history that begins as another node owns the entry point.
+    const LATER_HISTORY: nervix_models::CheckpointLineage =
+        nervix_models::CheckpointLineage::new(11);
+
+    fn start() -> Self {
+        let UnreadRelay {
+            runtime,
+            domain,
+            fan_in,
+            owner_task,
+            template,
+        } = UnreadRelay::start();
+        publish_state_identity(
+            &runtime,
+            &domain,
+            ModelKind::Ingestor,
+            named::<ModelName>("notifications_ingestor"),
+        );
+        runtime
+            .inner
+            .checkpoint_lineages
+            .insert(Self::unit(&domain), Self::FIRST_HISTORY.into());
+        let route = BranchExecutionRuntime::new(
+            runtime.clone(),
+            domain.clone(),
+            named("notifications_ingestor"),
+            template,
+            Duration::from_secs(30),
+        );
+        Self {
+            runtime,
+            domain,
+            fan_in,
+            owner_task,
+            route,
+        }
+    }
+
+    fn unit(domain: &DomainName) -> DomainNodeUnitRef {
+        DomainNodeUnitRef::new(
+            DomainNodeRef::node_in(
+                domain.clone(),
+                ModelKind::Ingestor,
+                named::<ModelName>("notifications_ingestor"),
+            ),
+            Unit::SINGLE,
+        )
+    }
+
+    /// Makes this node learn that another node owns the entry point since the owner history 11, as
+    /// a node does first when it applies a schedule. The entry point still runs here then.
+    fn learn_another_owner(&self) {
+        self.learn(&nervix_models::ClusterSchedule::default());
+    }
+
+    /// Makes this node learn that the entry point, a listener of every node, has another node as
+    /// its first one since the owner history 11. This node goes on listening beside that one.
+    fn learn_another_first_listener(&self) {
+        let ingestor = named::<ModelName>("notifications_ingestor");
+        let mut scheduled = EntrypointTestDomain {
+            relays: &["notifications"],
+            fields: &[("user_id", ParseAsType::U32)],
+            branch_fields: &[],
+        }
+        .plans(
+            &self.domain,
+            vec![
+                nervix_models::Model::Vhost(nervix_models::CreateVhost {
+                    labels: Default::default(),
+                    name: named("edge"),
+                    hostnames: vec!["events.example.com".to_string()],
+                    tls: None,
+                }),
+                nervix_models::Model::Endpoint(nervix_models::CreateEndpoint {
+                    labels: Default::default(),
+                    name: named("receive"),
+                    on_vhost: named("edge"),
+                    path: "/notifications".to_string(),
+                    kind: nervix_models::EndpointKind::Http,
+                }),
+                nervix_models::Model::Ingestor(nervix_models::CreateIngestor {
+                    labels: Default::default(),
+                    name: named(ingestor.as_str()),
+                    output_routes: with_inherit_all(nervix_models::ProcessorOutputs::single(
+                        named("notifications"),
+                    ))
+                    .with_flush_policy(nervix_models::FlushPolicy::Immediate)
+                    .with_parametrization(nervix_models::RouteParametrization::Unparametrized),
+                    input: nervix_models::IngestorInput::Transport(
+                        nervix_models::TransportIngestorInput {
+                            source: nervix_models::IngestorEntity::Http(
+                                nervix_models::HttpIngestor::Endpoint(
+                                    nervix_models::HttpEndpointIngestor {
+                                        endpoint: named("receive"),
+                                        mode: nervix_models::EndpointIngestMode::NoAck,
+                                        quiesce: nervix_models::IngestQuiesceMode::EndpointBuffer {
+                                            max_size: "1MiB".to_string(),
+                                            response:
+                                                nervix_models::EndpointPauseResponse::Immediate,
+                                        },
+                                    },
+                                ),
+                            ),
+                            codec: named("payload_codec"),
+                        },
+                    ),
+                    timestamp_source: None,
+                    error_arms: nervix_models::ErrorArms::NONE,
+                    filter_where: None,
+                }),
+            ],
+        )
+        .scheduled;
+        scheduled
+            .placement
+            .of_mut(&NodeRef::new(ModelKind::Ingestor, ingestor))
+            .expect("the domain schedules the listener")
+            .place_every_unit(
+                Some(named("node-2")),
+                vec![named("node-2"), named("node-1")],
+            );
+        self.learn(&nervix_models::ClusterSchedule::from_iter([scheduled]));
+    }
+
+    fn learn(&self, schedule: &nervix_models::ClusterSchedule) {
+        let schedule = crate::registry::PlannedClusterRevision::between(None, schedule)
+            .expect("the schedule of the entry point is complete");
+        self.runtime.install_checkpoint_lineages(
+            &std::collections::BTreeMap::from([(Self::unit(&self.domain), Self::LATER_HISTORY)]),
+            &schedule,
+            &named("node-1"),
+        );
+    }
+
+    /// Hands the entry point one row, and takes it from the relay it delivers into.
+    async fn deliver(&mut self, user_id: u32) {
+        let completion = send_keyed_row(&self.route.sender(), &None, user_id).await;
+        let delivered = timeout(Duration::from_secs(60), self.fan_in.recv())
+            .await
+            .expect("the row arrives within a minute")
+            .expect("the relay delivers while its owner runs");
+        delivered.ack_success();
+        let outcome = timeout(Duration::from_secs(60), completion.wait())
+            .await
+            .expect("the row's acknowledgement resolves");
+        assert_eq!(outcome, AckOutcome::Ack);
+    }
+
+    /// The owner history of the branch record the node holds for the entry point.
+    fn held_history(&self) -> Option<nervix_models::CheckpointLineage> {
+        let placement = self
+            .runtime
+            .state_placement_for_unit(
+                &self.domain,
+                RuntimeStateKind::BranchLru,
+                ModelKind::Ingestor,
+                named::<ModelName>("notifications_ingestor"),
+                Unit::SINGLE,
+                None,
+            )
+            .expect("the published schedule places the entry point's branch record");
+        let held = self.runtime.branch_lifecycle(&placement)?.latest()?;
+        Some(held.snapshot().lineage)
+    }
+
+    async fn end(self) {
+        self.owner_task
+            .stop(TaskStopWait::Finish {
+                report_after: Duration::from_secs(1),
+            })
+            .await
+            .expect("relay owner should stop");
+    }
+}
+
+/// A node learns that another node owns an entry point while the entry point still runs here. The
+/// branch record it leaves belongs to its own time as owner: marked as the new owner's, it would
+/// win against the new owner's own record once this node keeps that one's copy.
+#[nervix_primitives::test]
+async fn an_entry_point_another_node_took_over_stores_its_last_branch_record_in_its_own_history() {
+    let mut entrypoint = OwnedEntrypoint::start();
+    entrypoint.deliver(1).await;
+    entrypoint.learn_another_owner();
+    entrypoint.deliver(2).await;
+    entrypoint.route.stop(RouteStop::Finish).await;
+    assert_eq!(
+        entrypoint.held_history(),
+        Some(OwnedEntrypoint::FIRST_HISTORY)
+    );
+    entrypoint.end().await;
+}
+
+/// The checkpoint an entry point hands over is formed in its own time as owner as well.
+#[nervix_primitives::test]
+async fn an_entry_point_another_node_took_over_checkpoints_in_its_own_history() {
+    let mut entrypoint = OwnedEntrypoint::start();
+    entrypoint.deliver(1).await;
+    entrypoint.learn_another_owner();
+    let checkpoint = entrypoint
+        .route
+        .checkpoint()
+        .await
+        .expect("a running entry point answers its checkpoint");
+    assert_eq!(checkpoint.lineage, OwnedEntrypoint::FIRST_HISTORY);
+    assert_eq!(
+        entrypoint.held_history(),
+        Some(OwnedEntrypoint::FIRST_HISTORY)
+    );
+    entrypoint.route.stop(RouteStop::Finish).await;
+    entrypoint.end().await;
+}
+
+/// A node can learn of another owner before the entry point's task has run at all. What the task
+/// does from then on still belongs to the ownership that started it.
+#[nervix_primitives::test]
+async fn an_entry_point_replaced_before_its_task_ran_keeps_the_history_it_was_started_in() {
+    let mut entrypoint = OwnedEntrypoint::start();
+    entrypoint.learn_another_owner();
+    entrypoint.deliver(1).await;
+    entrypoint.route.stop(RouteStop::Finish).await;
+    assert_eq!(
+        entrypoint.held_history(),
+        Some(OwnedEntrypoint::FIRST_HISTORY)
+    );
+    entrypoint.end().await;
+}
+
+/// Every node runs a listener's entry point, and the schedule names the first of them as its owner.
+/// A node that goes on listening while another node becomes the first follows the history that
+/// began with it.
+#[nervix_primitives::test]
+async fn an_entry_point_of_every_node_goes_on_in_the_history_of_its_later_first_node() {
+    let mut entrypoint = OwnedEntrypoint::start();
+    entrypoint.deliver(1).await;
+    entrypoint.learn_another_first_listener();
+    entrypoint.deliver(2).await;
+    entrypoint.route.stop(RouteStop::Finish).await;
+    assert_eq!(
+        entrypoint.held_history(),
+        Some(OwnedEntrypoint::LATER_HISTORY)
+    );
+    entrypoint.end().await;
+}
+
 /// An enforced stop refuses, with its reason, both what an ingestor's route still buffers for its
 /// flush and what it had not taken yet, and none of it reaches the relay.
 #[nervix_primitives::test(start_paused = true)]

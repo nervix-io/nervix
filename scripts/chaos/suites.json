@@ -883,6 +883,13 @@
           "run": ["moved-branch", "--nodes", "3"]
         },
         {
+          "id": "replaced-owner",
+          "shard": 6,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of a former owner that returns as the replica and takes its own outdated list of branches for the newest one",
+          "run": ["replaced-owner"]
+        },
+        {
           "id": "repartition-holder-loss",
           "shard": 18,
           "budget_minutes": 24,

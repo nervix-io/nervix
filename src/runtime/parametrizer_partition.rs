@@ -2307,6 +2307,13 @@ impl Runtime {
 }
 
 #[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod owner_history_tests;
+
+#[cfg(test)]
 mod tests {
     use meticulous::ResultExt as _;
     use nervix_models::FieldName;
