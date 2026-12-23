@@ -6170,6 +6170,12 @@ test-chaos-paused-endpoint:
 test-chaos-stopped-requests:
     exec bash scripts/chaos/tests/stopped-requests-self-test.sh
 
+# Run the stopped-confirmations option checks, its record generator, when it takes a round's records to
+# rest in the emitter, its reading of statements and positions and its verdict without the other
+# external harness checks.
+test-chaos-stopped-confirmations:
+    exec bash scripts/chaos/tests/stopped-confirmations-self-test.sh
+
 # Run the iceberg-commit-drop option checks, its record generator, its summaries of the endpoint's
 # answers and the drop's answer, its verdict, its Iceberg catalog client against a stub catalog and
 # the argument rules of its storage stall, without the other external harness checks or Docker.

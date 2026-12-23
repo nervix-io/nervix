@@ -2032,8 +2032,10 @@ impl Runtime {
                 acks.push(AckSet::empty());
                 continue;
             };
+            // The row is finished for a stop only once the node that forwarded it took its outcome,
+            // so its root stays counted here until the watch that sends the outcome ends.
             let (record_acks, completion) =
-                AckSet::tracked_root(services.domain_ack_tracker.clone());
+                AckSet::confirmed_roots(vec![services.domain_ack_tracker.clone()]);
             watches.push(RemoteAckWatch::new(
                 completion,
                 registration,
@@ -2074,6 +2076,8 @@ impl Runtime {
         // to the relay's consumers here or a producer there delivered it to the relay's owner here.
         // Count it on this node before acknowledging admission ends the sender's count, so a
         // cluster drain cannot see the batch missing from both nodes.
+        // The count ends only after the delivery answered its own shares, so a stop that finds it
+        // gone finds the roots those answers resolved.
         let received = services.begin_received_admission(remote.unit);
         if let Some(span) = span {
             // A peer can observe admission through a status request before its ACK. Publish the
@@ -2122,16 +2126,17 @@ impl Runtime {
             )
             .await
         };
-        drop(received);
         if dispatch.is_ok() {
             for ack in &batch.acks {
                 ack.ack_success();
             }
+            drop(received);
             return Ok(());
         }
         for ack in &batch.acks {
             ack.no_ack("failed to dispatch remote relay message through local runtime");
         }
+        drop(received);
         Err(Report::new(RuntimeError::DispatchRemoteRelay {
             domain: remote.domain,
             relay: remote.relay,
@@ -2322,6 +2327,14 @@ impl Runtime {
                 let terminal = !outcome.is_progress();
                 trace!(domain = domain.as_str(), ack_id = ack.ack_id, target_node = %ack.registrar,
                     terminal, "sending remote ack progress");
+                if terminal {
+                    fault_injection
+                        .hold_unsent_remote_acknowledgement_if_armed(
+                            dispatcher.local_node_id(),
+                            ack,
+                        )
+                        .await;
+                }
                 let fail_first = terminal
                     && fault_injection.fails_remote_acknowledgement_send(
                         dispatcher.local_node_id(),
@@ -2360,6 +2373,9 @@ impl Runtime {
                     }
                 }
                 if terminal {
+                    // The registrar's node took the outcome or left the cluster, so the row's root
+                    // stops counting here.
+                    drop(watch);
                     charge = charge.release_watch();
                 } else {
                     pending.push(wait_remote_ack_progress(watch, &timing));

@@ -63,18 +63,28 @@ struct DomainDrainOwners {
     flushes: Option<Arc<DomainForceFlush>>,
 }
 
-/// Which acknowledgement count of the domain a view reads: a paused domain's drain waits for every
-/// root, and a backup cut, like a planned handoff, for every root apart from those whose pending
-/// shares wait on `REQUIRED WAIT`. A stop's view and a node's save read no acknowledgement count.
+/// Which acknowledgement roots of the domain a view waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) enum DomainAcknowledgements {
+    /// Every root, as a paused domain's drain does.
     Every,
+    /// Every root apart from those whose pending shares wait on `REQUIRED WAIT`, as a backup cut
+    /// does, like a planned handoff.
     ExceptParked,
+    /// Only the roots that resolved and whose acknowledgement is still on its way to its source,
+    /// as a stop's view and a node's save do. The work an unresolved root waits for shows with
+    /// whatever holds it, in motion or held.
+    OnTheirWay,
 }
 
 impl DomainAcknowledgements {
-    const fn keeps_parked_work(self) -> bool {
-        matches!(self, Self::ExceptParked)
+    /// The count of `roots` that announces when one of these acknowledgements ends.
+    fn count_of(self, roots: &AckRootTracker) -> &DrainCount {
+        match self {
+            Self::Every => roots.drain_count(false),
+            Self::ExceptParked => roots.drain_count(true),
+            Self::OnTheirWay => roots.confirmed_count(),
+        }
     }
 }
 
@@ -179,7 +189,8 @@ impl DomainDrainOwners {
                 Some(DomainAcknowledgements::ExceptParked) => {
                     acks.outstanding_for_ownership_handoff()
                 }
-                None => 0,
+                // No flush moves an acknowledgement on once it is on its way.
+                Some(DomainAcknowledgements::OnTheirWay) | None => 0,
             };
         }
         for messages in &self.emitter_messages {
@@ -222,8 +233,8 @@ struct DomainDrainRegistration<'a> {
 }
 
 impl DomainDrainOwners {
-    /// Registers with every owner, and with the acknowledgement count `acknowledgements` names when
-    /// the reading reads one.
+    /// Registers with every owner, and with the count of the acknowledgement roots
+    /// `acknowledgements` names when the reading reads them.
     fn register(
         &self,
         acknowledgements: Option<DomainAcknowledgements>,
@@ -236,10 +247,7 @@ impl DomainDrainOwners {
             counts.push(counters.admitted_count().observe());
         }
         if let (Some(acks), Some(acknowledgements)) = (&self.acks, acknowledgements) {
-            counts.push(
-                acks.drain_count(acknowledgements.keeps_parked_work())
-                    .observe(),
-            );
+            counts.push(acknowledgements.count_of(acks).observe());
         }
         for relay in &self.relays {
             counts.push(relay.transit().drain_count().observe());
@@ -646,7 +654,8 @@ impl Runtime {
             }
             let mut registrations = Vec::with_capacity(owners.len());
             for domain_owners in &owners {
-                registrations.push(domain_owners.register(None));
+                registrations
+                    .push(domain_owners.register(Some(DomainAcknowledgements::OnTheirWay)));
             }
             let mut run = DrainRun::Registered;
             loop {

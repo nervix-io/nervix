@@ -3420,8 +3420,10 @@ transient status stays as it was, and the batch's work stays outstanding: the la
 acknowledgement roots to resolve keeps counting against its domain and ingestor until the ingestor
 loop drops the batch acknowledgement after `acknowledge` or `reject` returns. A drain or an
 ownership handoff that waits for admitted acknowledgement roots therefore also waits for the
-ingestor's confirmation, and a node's graceful stop completes outstanding acknowledgements before
-the ingestor closes, during its save, which has no limit of its own. A root that waits only on what
+ingestor's confirmation. A domain's graceful `STOP` and a node's save, neither of which has a limit
+of its own, wait for it as well before the ingestor closes: they count a batch the graph
+acknowledged, on whichever node it was delivered, as an [acknowledgement on its
+way](./data-plane-concurrency.md#acknowledgements-on-their-way). A root that waits only on what
 a drain does not wait for, such as a `REQUIRED WAIT` dependency or a window that retains its row,
 still does not hold the drain, and neither do the resolved roots of the batch it belongs to, because
 the batch cannot be acknowledged until it resolves.
