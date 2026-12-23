@@ -1737,3 +1737,7 @@ pub(super) mod tests {
         runtime.shutdown().await;
     }
 }
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "endpoint_shuttle_tests.rs"]
+mod shuttle_tests;
