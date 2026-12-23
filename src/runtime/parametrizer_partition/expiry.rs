@@ -103,6 +103,24 @@ enum BranchWorkError {
     Unheard,
 }
 
+impl BranchWorkError {
+    /// Whether a node cannot say it because it follows no table of the partition, as when it
+    /// started again. Only the owner gives it one.
+    fn node_has_no_table(&self) -> bool {
+        match self {
+            Self::NoTable
+            | Self::Refused {
+                failure: RemoteOperationFailure::NotReady { .. },
+                ..
+            } => true,
+            Self::Refused { .. }
+            | Self::Unanswered { .. }
+            | Self::UnexpectedAnswer { .. }
+            | Self::Unheard => false,
+        }
+    }
+}
+
 impl BranchExpiry {
     pub(super) fn new(scheduled: &[ClusterNodeName]) -> Self {
         Self {
@@ -439,6 +457,9 @@ impl Runtime {
         );
         if let Some(owner) = guard.as_mut() {
             owner.expiry.ask_again();
+            // The owner's next decision would show that the node missed the table, but a partition
+            // that takes no input decides nothing until its branches expire.
+            owner.needs_resync |= error.current_context().node_has_no_table();
         }
     }
 

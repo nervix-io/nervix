@@ -990,3 +990,67 @@ Feature: A branch's TTL counts from the moment the branch is drained
       | cluster_size |
       | 1            |
       | 3            |
+
+  # A node that started again follows no partition's table until the owner sends it one, so it cannot
+  # say what it has in motion. No record comes after it returned, so the owner publishes nothing and
+  # has to notice that by itself. In a cluster the processor runs on the node that starts again, and
+  # the partition of its branches follows the relays to another one.
+  Scenario Outline: Branches expire one TTL after their last record although a node that runs a part of them started again on <cluster_size> nodes
+    Given branch expiration scan interval is configured as "100ms"
+    And the production sticky scheduler is configured
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA parcel (tenant STRING, seq I64);
+      CREATE JAQ JSON CODEC parcel_codec TO SCHEMA parcel WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 15s MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY parcels SCHEMA parcel PARAMETRIZED BY by_tenant;
+      CREATE RELAY passed SCHEMA parcel PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge restarted-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/parcels';
+      CREATE HTTP ENDPOINT INGESTOR parcel_ingestor FROM ingress MODE ACK MAX 8 ACK TIMEOUT 2m
+        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING parcel_codec
+        TO parcels INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE JUNCTION pass FROM parcels
+        PARAMETRIZED BY by_tenant
+        TO passed INHERIT ALL FLUSH IMMEDIATE;
+      CREATE PLACEMENT parcels_home FOR parcels REQUIRE NODES WHERE node.name = 'node-1';
+      CREATE PLACEMENT passed_home FOR passed REQUIRE NODES WHERE node.name = 'node-1';
+      CREATE PLACEMENT pass_home FOR pass REQUIRE NODES WHERE node.name = '<restarted_node>';
+      START;
+      """
+    And http payload is acknowledged within "30s" by node "node-1" with host "restarted-{{test_id}}.example.com" path "/parcels"
+      """
+      [{"tenant":"acme","seq":1},{"tenant":"beta","seq":1}]
+      """
+    Then cluster observability metric "nervix_branches" with labels eventually totals 2
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      """
+    When node "<restarted_node>" is stopped
+    And node "<restarted_node>" is started
+    Then cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 2
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      reason="ttl"
+      """
+    And cluster observability metric "nervix_branches" with labels eventually totals 0
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      """
+
+    Examples:
+      | cluster_size | restarted_node |
+      | 1            | node-1         |
+      | 3            | node-3         |

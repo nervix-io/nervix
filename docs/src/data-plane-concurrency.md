@@ -2224,8 +2224,11 @@ branch's count as finished and wakes the one task that reports such branches to 
 asks again then instead of at every scan. The marks stay in the counts, so neither node keeps a list
 of branches. A node that takes in the owner's whole table reports its finished branches once more,
 because an earlier report can have gone with the service it replaced. While a scheduled node cannot
-answer, the owner decides nothing about any of these branches. A node whose clock cannot be read
-reports a finish it could not date as work in motion.
+answer, the owner decides nothing about any of these branches. A node that has no table from this
+owner refuses the question, as one that started again does until the owner publishes something. The
+owner then sends its whole table before it asks again, so that the branches of a partition that
+takes no input any more expire as well. A node whose clock cannot be read reports a finish it could
+not date as work in motion.
 
 Whether a branch drains is not persisted. An owner that is restored, promoted or installed again
 starts with living branches, and a branch that was draining under its predecessor takes input again
