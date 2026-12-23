@@ -305,6 +305,7 @@ mod postgres_rules;
 mod process_cluster;
 mod process_fatal_shutdown;
 mod process_local_database;
+mod process_native_panic;
 mod process_node_files;
 mod processor_state_inspection;
 mod pulsar_delivery;
@@ -945,6 +946,10 @@ struct ScenarioWorld {
     last_server_signal_at: Option<Instant>,
     /// The instant a test asked a real process to end one of its services.
     fatal_service_triggered_at: Option<Instant>,
+    /// The instant a test asked a real process to panic, or to begin the stop that panics.
+    native_panic_triggered_at: Option<Instant>,
+    /// The directory holding the guest a real process's trapping WASM processor uploaded.
+    trapping_guest_fixture: Option<tempfile::TempDir>,
     /// The cross-language client probe a scenario started, until a step reads its report.
     client_probe: Option<ClientProbe>,
     /// The host suite a scenario started on its cluster tier, until a step reads its results.
@@ -13889,7 +13894,7 @@ fn uninitialized_output_wasm_fixture(output_relay: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-fn trapping_wasm_fixture() -> &'static [u8] {
+pub(crate) fn trapping_wasm_fixture() -> &'static [u8] {
     br#"(module
       (import "env" "nervix_domain_time_nanos" (func $domain_time (result i64)))
       (import "env" "nervix_timeout_after_nanos" (func $timeout (param i64) (result i64)))
@@ -45781,11 +45786,11 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                 if backup_gates_released > 0 {
                     world.finish_background_backups(cleanup_deadline).await;
                 }
-                if let Some(Err(error)) = world.cancel_background_backup().await
-                    && !error.is_cancelled()
+                if let Some(common::harness_join::HarnessJoin::Panicked(message)) =
+                    world.cancel_background_backup().await
                 {
                     append_cucumber_log_line(&format!(
-                        "scenario teardown failed: background CLI backup task: {error}"
+                        "scenario teardown failed: background CLI backup task panicked: {message}"
                     ));
                 }
                 let cluster_cleanup = match world.cluster.take() {

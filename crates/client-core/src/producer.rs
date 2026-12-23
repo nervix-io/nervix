@@ -589,7 +589,8 @@ impl Client {
         let (answer, answered) = oneshot::channel();
         // The open runs in a task of its own, so a caller that stops waiting leaves behind a task
         // that closes a producer the server opens anyway.
-        nervix_primitives::task::spawn(async move {
+        let poison = self.inner.events.emitters.poison.clone();
+        poison.spawn("a producer's open", async move {
             let sent = request_on_exchange(
                 &exchange,
                 ClientRequest::OpenIngestor(request.clone()),
@@ -1100,7 +1101,8 @@ impl ProducerAttachment {
     }
 
     fn discard(attachment: Arc<Self>, registry: ProducerRegistry, deadline: Duration) {
-        nervix_primitives::task::spawn(async move {
+        let poison = attachment.exchange.poison.clone();
+        poison.spawn("a refused producer's release", async move {
             close_attachment(attachment.clone(), deadline)
                 .await
                 .discarded("an invalid producer open still releases its attachment");
@@ -1396,7 +1398,8 @@ impl Producer {
             };
             let id = self.inner.slots.hold();
             let slots = self.inner.clone();
-            nervix_primitives::task::spawn(async move {
+            let poison = attachment.exchange.poison.clone();
+            poison.spawn("a producer's delivery", async move {
                 let outcome = attachment.deliver(ipc).await;
                 slots.slots.resolve(id, outcome, credit);
             });
@@ -1439,7 +1442,8 @@ impl Producer {
         };
         let deadline = self.inner.client.inner.connector.request_timeout();
         let (answer, answered) = oneshot::channel();
-        nervix_primitives::task::spawn(async move {
+        let poison = attachment.exchange.poison.clone();
+        poison.spawn("a producer's close", async move {
             let result = close_attachment(attachment, deadline).await;
             answer
                 .send(result)
@@ -1447,7 +1451,12 @@ impl Producer {
         });
         match answered.await {
             Ok(result) => result,
-            Err(_) => Err(Report::new(ClientError::SessionClosed)),
+            // The close's task ended without an answer: its panic poisoned the session, or the
+            // session closed.
+            Err(_) => {
+                poison.check()?;
+                Err(Report::new(ClientError::SessionClosed))
+            }
         }
     }
 }
@@ -1463,7 +1472,8 @@ impl Drop for Producer {
             return;
         };
         let deadline = self.inner.client.inner.connector.request_timeout();
-        runtime.spawn(async move {
+        let poison = attachment.exchange.poison.clone();
+        poison.spawn_detached_on(&runtime, "a dropped producer's release", async move {
             // A producer dropped by its application is released without anyone waiting for it.
             close_attachment(attachment, deadline)
                 .await

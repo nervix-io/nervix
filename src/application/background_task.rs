@@ -17,11 +17,13 @@
 use std::time::Duration;
 
 use error_stack::Report;
-use nervix_primitives::{sync::CancellationToken, task::JoinHandle};
+use nervix_primitives::{
+    sync::CancellationToken,
+    task::{Cancelled, JoinHandle},
+};
 use tracing::{info, warn};
 
 use super::{
-    error,
     error::AppError,
     shutdown::{
         FatalCause, PublicListenerKind, ServiceEnd, ShutdownCoordinator, ShutdownPhaseOutcome,
@@ -184,12 +186,9 @@ pub(in crate::application) async fn await_background_task_shutdown(
     .await;
     match joined {
         Ok(Ok(())) => ShutdownPhaseOutcome::Completed,
-        Ok(Err(error)) => {
-            if error.is_cancelled() {
-                warn!(task_kind, "shutdown task was cancelled");
-            } else {
-                error!(task_kind, error = %error, "shutdown task join failed");
-            }
+        // A task's panic ends the process; its join only ever ends in a cancellation.
+        Ok(Err(Cancelled)) => {
+            warn!(task_kind, "shutdown task was cancelled");
             ShutdownPhaseOutcome::Abandoned
         }
         Err(_) => {
@@ -199,10 +198,8 @@ pub(in crate::application) async fn await_background_task_shutdown(
                 "shutdown task exceeded grace period; aborting"
             );
             task.abort();
-            if let Err(error) = task.await
-                && !error.is_cancelled()
-            {
-                error!(task_kind, error = %error, "aborted shutdown task join failed");
+            match task.await {
+                Ok(()) | Err(Cancelled) => {}
             }
             ShutdownPhaseOutcome::Abandoned
         }

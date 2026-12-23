@@ -514,6 +514,7 @@ impl GrpcCompleter {
 
 #[nervix_primitives::main]
 async fn main() -> Result<RunEnd, StackReport<ClientError>> {
+    nervix_primitives::panic_endpoint::install_or_exit("nervix-cli", 1);
     let args = Args::parse();
     let repetition = repetition_of(&args);
     match args.subcommand.clone() {

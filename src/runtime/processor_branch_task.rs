@@ -2051,16 +2051,10 @@ pub(super) async fn stop_processor_branch_task(
                 return;
             };
             task.abort();
-            if let Err(error) = task.await
-                && !error.is_cancelled()
-            {
-                warn!(
-                    domain = domain.as_str(),
-                    processor = processor.as_str(),
-                    scope = %BranchScope::from(key),
-                    error = %error,
-                    "ended processor branch task join failed"
-                );
+            // The abort asked for the cancellation; the task's panic would have ended the
+            // process.
+            match task.await {
+                Ok(_) | Err(nervix_primitives::task::Cancelled) => {}
             }
         }
     }

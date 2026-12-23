@@ -38,13 +38,13 @@ impl CheckpointAnnouncementTasks {
         task: impl Future<Output = ()> + Send + 'static,
     ) -> JoinHandle<()> {
         let shutdown = self.shutdown.clone();
-        self.tracker.spawn(async move {
+        nervix_primitives::task::spawn(self.tracker.track_future(async move {
             nervix_primitives::select! {
                 biased;
                 _ = shutdown.cancelled() => {}
                 _ = task => {}
             }
-        })
+        }))
     }
 
     pub(in crate::runtime) fn is_closed(&self) -> bool {
