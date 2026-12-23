@@ -320,6 +320,11 @@ mod materialized_partition_moves;
 mod materialized_read;
 mod materialized_snapshot;
 mod materialized_state;
+mod materialized_unit_watch;
+#[cfg(feature = "benchmarks")]
+#[doc(hidden)]
+pub mod materialized_update_benchmark;
+mod materialized_wait;
 mod message_error;
 mod message_error_arms;
 mod message_error_decode;
@@ -386,6 +391,7 @@ mod relay_transit;
 mod remote_ack_owner;
 mod remote_ack_registrar;
 mod remote_dispatch;
+mod remote_unit_watch;
 mod reorderer;
 mod reorderer_state;
 mod replicated_branch_state;
@@ -594,7 +600,7 @@ use ingest_rate_limit::{
 };
 pub(in crate::runtime) use ingestor_quiesce::{
     BufferedIngestMetadata, BufferedIngestPayload, IngestorQuiesceCause, IngestorQuiesceControl,
-    IngestorQuiesceIntake, MemoryPressurePause,
+    IngestorQuiesceEnd, IngestorQuiesceIntake, MemoryPressurePause,
 };
 use ingestor_quiesce::{
     IngestorInstanceReadiness, IngestorRetryStatus, IngestorStatus, RuntimeReconnectStatus,

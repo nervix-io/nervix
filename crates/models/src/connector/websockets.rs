@@ -260,13 +260,23 @@ const WEBSOCKETS_ENDPOINT_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
-            holds: "a data frame waiting for admission under RESPOND AFTER RESUME",
+            holds: "a data frame under MODE ACK waiting for its paused or restarting ingestor",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Items {
                     count: 1,
                     unit: "frame per connection",
                 },
                 overflow: BufferOverflow::CloseSession,
+            },
+        },
+        DeclaredBuffer {
+            holds: "a data frame under MODE NO ACK waiting for its restarting ingestor",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Items {
+                    count: 1,
+                    unit: "frame per connection",
+                },
+                overflow: BufferOverflow::Backpressure,
             },
         },
         DeclaredBuffer {
@@ -304,6 +314,10 @@ const WEBSOCKETS_ENDPOINT_BOUNDS: DeclaredBounds = DeclaredBounds {
             bound: WaitBound::Clause(
                 "ACK TIMEOUT from complete frame arrival, client disconnect, or intake ending",
             ),
+        },
+        DeclaredWait {
+            wait: "a data frame under MODE NO ACK for its restarting ingestor",
+            bound: WaitBound::Clause("the ingestor's next run, or intake ending"),
         },
     ],
     driver_limits: &[],

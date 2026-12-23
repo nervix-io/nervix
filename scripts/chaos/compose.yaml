@@ -601,6 +601,53 @@ services:
     networks:
       - chaos
 
+  # The kept-connections client runs five workers for every node, which send every record once until the
+  # controller's stop file appears. Four send WebSocket frames: one keeps a connection to the endpoint
+  # that answers its frames, one to the endpoint that answers none, one opens a connection for every
+  # record, and one sends two frames at a time to an endpoint with an ingestor of either kind. The fifth
+  # posts to an HTTP endpoint. The ledger of connections, frames and posts goes to the client's log,
+  # which keeps every line of a run.
+  kept-connections-load:
+    image: ${CHAOS_PYTHON_IMAGE:?CHAOS_PYTHON_IMAGE is required}
+    profiles:
+      - kept-connections
+    entrypoint:
+      - python3
+      - -I
+      - /opt/chaos/endpoint-client.py
+      - connections
+      - --host
+      - chaos-kept.example
+      - --answered-path
+      - /answered
+      - --streamed-path
+      - /streamed
+      - --ahead-path
+      - /ahead
+      - --posted-path
+      - /posted
+      - --targets
+      - ${CHAOS_ENDPOINT_TARGETS:-nervix-1:8080}
+      - --interval-ms
+      - "50"
+      - --input
+      - /opt/chaos/endpoints/kept-input.ndjson
+      - --control
+      - /opt/chaos/endpoints/control
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: load
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/endpoint-client.py:/opt/chaos/endpoint-client.py:ro
+      - ${CHAOS_ENDPOINT_DIR:?CHAOS_ENDPOINT_DIR is required}:/opt/chaos/endpoints:ro
+    logging:
+      driver: local
+      options:
+        max-file: "2"
+        max-size: 32m
+    networks:
+      - chaos
+
   # The WebSocket client keeps one connection to CHAOS_ENDPOINT_WEBSOCKET_TARGET open across the
   # replacement of its source, then opens a new one.
   endpoint-websocket:
