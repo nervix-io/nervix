@@ -61,7 +61,7 @@ pub(super) use self::{
         WindowSequence, read_page,
     },
     keys::{PageKey, TableBranches},
-    page::{Charging, ReplyMemory, RowCharge, StateTablePageMemory},
+    page::{Charging, PageColumns, ReplyMemory, RowCharge, StateTablePageMemory},
     restored::RestoredUnit,
 };
 use super::{
@@ -98,6 +98,30 @@ pub(crate) struct StateTableRead<'a> {
     pub(crate) begins_by: Instant,
 }
 
+/// The unit a page is read from, and the committed state it was chosen under.
+#[derive(Clone, Copy)]
+pub(crate) struct ReadUnit<'a> {
+    pub(crate) domain: &'a DomainName,
+    pub(crate) table: &'a StateTableRef,
+    pub(crate) unit: Unit,
+    pub(crate) schema: SchemaFingerprint,
+    pub(crate) epoch: PartitionEpochNumber,
+    pub(crate) copies: StateTableCopies,
+}
+
+impl StateTableRead<'_> {
+    fn read_unit(&self) -> ReadUnit<'_> {
+        ReadUnit {
+            domain: self.domain,
+            table: self.table,
+            unit: self.unit,
+            schema: self.schema,
+            epoch: self.epoch,
+            copies: self.copies,
+        }
+    }
+}
+
 impl Runtime {
     /// Reads one page of a state table from a unit this node keeps.
     ///
@@ -111,7 +135,7 @@ impl Runtime {
         read: &StateTableRead<'_>,
         progress: &ReadProgress,
     ) -> ReadResult<StateTablePage> {
-        let branches = self.table_branches(read)?;
+        let branches = self.table_branches(read.read_unit())?;
         match read.table {
             StateTableRef::Relay(relay) => {
                 self.read_relay_records(executor, read, relay, &branches, progress)

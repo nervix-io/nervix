@@ -26,9 +26,10 @@ use nervix_models::{
     PartitionEpochNumber, ResolvedParametrization, StateTableBranchPosition, StateTableBranchRows,
     StateTableRowPosition, Unit,
 };
-use nervix_primitives::sync::{Arc, StdArc};
+use nervix_primitives::sync::{Arc, StdArc, watch};
+use nervix_recovery::Discarded as _;
 
-use super::{ReadResult, StateTableRead};
+use super::{ReadResult, ReadUnit, StateTableRead};
 use crate::{
     runtime::{
         BranchKey, RelayPartitioning, Runtime,
@@ -275,9 +276,52 @@ pub(in crate::runtime) struct TableBranches {
 }
 
 impl Runtime {
+    /// Waits until this node shows every branch table that a page of `read` walks.
+    ///
+    /// A partition this node has just installed shows an empty table until the partition's owner
+    /// has sent the one it decides by. A page waits for that table before it takes any memory, and
+    /// its caller bounds the wait. What else a page may miss, such as a domain that does not run
+    /// here, does not arrive by waiting, and the page then says so.
+    pub(crate) async fn follow_branch_tables(&self, read: ReadUnit<'_>) {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            // Joined first: whatever this node installs from now on can put another partition in
+            // the place of the one whose table is awaited.
+            let Some(mut installed) = self.installed_revisions(read.domain) else {
+                return;
+            };
+            let Some(mut table) = self.awaited_branch_table(read) else {
+                return;
+            };
+            nervix_primitives::select! {
+                announced = table.changed() => announced.discarded(
+                    "the announcements end with a partition this node no longer has, and the \
+                     tables are looked up again either way",
+                ),
+                announced = installed.changed() => announced.discarded(
+                    "the announcements end with a domain this node no longer has, and the tables \
+                     are looked up again either way",
+                ),
+            }
+        }
+    }
+
+    /// The announcements of the first branch table a page of `read` walks and this node does not
+    /// show yet.
+    fn awaited_branch_table(&self, read: ReadUnit<'_>) -> Option<watch::Receiver<u64>> {
+        let divided = self.table_branches(read).ok()?.divided?;
+        for unit in divided.table_units(read) {
+            let table = self.awaited_partition_table(read.domain, &divided.parametrizer, unit);
+            if table.is_some() {
+                return table;
+            }
+        }
+        None
+    }
+
     /// How the branches of the table's graph node are ordered and divided, when this node has
     /// applied the state identity and the partition epoch that `read` was planned under.
-    pub(super) fn table_branches(&self, read: &StateTableRead<'_>) -> ReadResult<TableBranches> {
+    pub(super) fn table_branches(&self, read: ReadUnit<'_>) -> ReadResult<TableBranches> {
         let execution = self
             .inner
             .executions
@@ -484,12 +528,13 @@ impl TableBranches {
         };
         let PageScope { range, after } = divided.scope(read)?;
         let copies = divided.listed_copies(runtime, read, node)?;
+        let units = divided.table_units(read.read_unit());
         let mut views = Vec::new();
-        for unit in divided.table_units(read) {
+        for &unit in &units {
             views.push(divided.view(runtime, read.domain, unit)?);
         }
         if divided.previous.is_some() {
-            for unit in divided.table_units(read) {
+            for unit in units {
                 let view = divided.view(runtime, read.domain, unit)?;
                 if !views.iter().any(|seen| StdArc::ptr_eq(seen, &view)) {
                     views.push(view);
@@ -538,7 +583,7 @@ impl DividedBranches {
     }
 
     /// The units whose tables can list a branch the page reads.
-    fn table_units(&self, read: &StateTableRead<'_>) -> Vec<Unit> {
+    fn table_units(&self, read: ReadUnit<'_>) -> Vec<Unit> {
         let Some(previous) = self.previous else {
             return vec![read.unit];
         };

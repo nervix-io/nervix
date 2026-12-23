@@ -35,7 +35,7 @@ use nervix_vm::{RowSelection, TypedArray};
 use super::{
     ReadResult, StateTableRead,
     keys::{BranchRow, NextBranch, PageBranches, PageKey, UnitBranches},
-    page::{Charging, PageRows, RowCharge, StateTablePage},
+    page::{Charging, PageColumns, PageRows, RowCharge, StateTablePage},
 };
 use crate::runtime::{
     processor_state_inspection::{
@@ -98,11 +98,7 @@ pub(in crate::runtime) trait StateTableSource:
 
     /// Gathers the page's rows, of which there is at least one, into the table's columns: those of
     /// its state in the order the table declares them, then those of an ordering key.
-    fn columns(
-        self,
-        rows: Vec<Self::Row>,
-        cancellation: &Cancellation,
-    ) -> ReadResult<Vec<ArrayRef>>;
+    fn columns(self, rows: Vec<Self::Row>, cancellation: &Cancellation) -> ReadResult<PageColumns>;
 
     /// Whether the branches the unit was found without really have no state in it. A unit whose
     /// state was loaded or taken away while the page was read cannot say so.
@@ -392,19 +388,24 @@ enum Condition<'a> {
 
 impl<'a> Condition<'a> {
     fn of<S: StateTableSource>(read: &'a StateTableRead<'_>) -> Self {
-        let Some(condition) = &read.condition else {
-            return Self::None;
+        match &read.condition {
+            None => Self::None,
+            Some(condition) if read.judges_rows::<S>() => Self::OfRows(condition),
+            Some(condition) => Self::OfKeys(condition),
+        }
+    }
+}
+
+impl StateTableRead<'_> {
+    /// Whether the read asks a condition about the rows of `S`. A page returns the very rows it
+    /// asked about, so such a source keeps what they are made of until the page has their columns.
+    pub(in crate::runtime) fn judges_rows<S: StateTableSource>(&self) -> bool {
+        let Some(condition) = &self.condition else {
+            return false;
         };
         // A page that names every branch must open each of them. Its reader then keeps one copy of
         // the branch, so the condition says which of its rows the reader gets.
-        let asks_keys = condition.filter.is_branch_only_invariant()
-            && !S::OPENS_FREELY
-            && !read.names_every_branch;
-        if asks_keys {
-            Self::OfKeys(condition)
-        } else {
-            Self::OfRows(condition)
-        }
+        S::OPENS_FREELY || self.names_every_branch || !condition.filter.is_branch_only_invariant()
     }
 }
 

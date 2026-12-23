@@ -30,8 +30,8 @@ use super::{memory as page_memory, *};
 use crate::runtime::{
     processor_key_columns::named_key_column,
     state_table_read::{
-        HeldRecordNumber, OpenLimits, Opened, PageKey, ReadProgress, RowCharge, RowStep,
-        StateTablePage, StateTableRead, StateTableSource, TableBranches, read_page,
+        HeldRecordNumber, OpenLimits, Opened, PageColumns, PageKey, ReadProgress, RowCharge,
+        RowStep, StateTablePage, StateTableRead, StateTableSource, TableBranches, read_page,
     },
 };
 
@@ -550,7 +550,7 @@ impl StateTableSource for PendingTable {
         self,
         rows: Vec<PendingRow>,
         cancellation: &Cancellation,
-    ) -> ReadResult<Vec<ArrayRef>> {
+    ) -> ReadResult<PageColumns> {
         cancellation
             .check()
             .change_context(ProcessorStatePageError::Admission)?;
@@ -568,7 +568,7 @@ impl StateTableSource for PendingTable {
                 .change_context(ProcessorStatePageError::Columns)?;
             columns.push(column);
         }
-        Ok(columns)
+        Ok(columns.into())
     }
 }
 
@@ -702,14 +702,14 @@ impl StateTableSource for WaitingTable {
         self,
         rows: Vec<WaitingRow>,
         cancellation: &Cancellation,
-    ) -> ReadResult<Vec<ArrayRef>> {
+    ) -> ReadResult<PageColumns> {
         cancellation
             .check()
             .change_context(ProcessorStatePageError::Admission)?;
         let mut columns = payload_columns(rows.iter().map(|row| &row.row))?;
         columns.push(timestamp_column(rows.iter().map(|row| row.received_at)));
         columns.push(timestamp_column(rows.iter().map(|row| row.timeout_at)));
-        Ok(columns)
+        Ok(columns.into())
     }
 }
 

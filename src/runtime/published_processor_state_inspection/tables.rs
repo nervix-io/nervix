@@ -21,9 +21,9 @@ use super::*;
 use crate::{
     runtime::{
         state_table_read::{
-            AccumulatorIndex, OnlyRow, OpenLimits, Opened, PageKey, ReadProgress, RestoredUnit,
-            RowCharge, RowStep, StateTablePage, StateTableRead, StateTableSource, TableBranches,
-            WindowSequence, read_page,
+            AccumulatorIndex, OnlyRow, OpenLimits, Opened, PageColumns, PageKey, ReadProgress,
+            RestoredUnit, RowCharge, RowStep, StateTablePage, StateTableRead, StateTableSource,
+            TableBranches, WindowSequence, read_page,
         },
         window_state::WindowEntrySnapshot,
     },
@@ -311,7 +311,7 @@ impl StateTableSource for KeyTable {
         typed_array_from_arrow(column).map_err(map_processor_filter_error)
     }
 
-    fn columns(self, rows: Vec<KeyRow>, cancellation: &Cancellation) -> ReadResult<Vec<ArrayRef>> {
+    fn columns(self, rows: Vec<KeyRow>, cancellation: &Cancellation) -> ReadResult<PageColumns> {
         let mut columns = Vec::new();
         for (index, field) in self.fields.iter().enumerate() {
             cancellation
@@ -320,7 +320,7 @@ impl StateTableSource for KeyTable {
             columns.push(Self::key_column(field, index, rows.iter())?);
         }
         columns.push(timestamp_column(rows.iter().map(|row| row.seen_at)));
-        Ok(columns)
+        Ok(columns.into())
     }
 
     fn confirm(&self) -> ReadResult<()> {
@@ -636,7 +636,7 @@ impl StateTableSource for RetainedRowTable {
         self,
         rows: Vec<RetainedRow>,
         cancellation: &Cancellation,
-    ) -> ReadResult<Vec<ArrayRef>> {
+    ) -> ReadResult<PageColumns> {
         let entries = rows.iter().map(RetainedRow::entry);
         let mut columns = payload_columns(entries.clone().map(|entry| &entry.record))?;
         cancellation
@@ -648,7 +648,7 @@ impl StateTableSource for RetainedRowTable {
             entries.clone().map(|entry| entry.timestamp),
         ));
         columns.extend(payload_columns(entries.map(|entry| &entry.arguments))?);
-        Ok(columns)
+        Ok(columns.into())
     }
 
     fn confirm(&self) -> ReadResult<()> {
@@ -732,9 +732,11 @@ impl StateTableSource for WindowHeaderTable {
         self,
         rows: Vec<HeaderRow>,
         _cancellation: &Cancellation,
-    ) -> ReadResult<Vec<ArrayRef>> {
-        let columns = (0..).map_while(|index| header_column(index, rows.iter()));
-        Ok(columns.collect())
+    ) -> ReadResult<PageColumns> {
+        let columns: Vec<_> = (0..)
+            .map_while(|index| header_column(index, rows.iter()))
+            .collect();
+        Ok(columns.into())
     }
 
     fn confirm(&self) -> ReadResult<()> {
@@ -828,9 +830,11 @@ impl StateTableSource for AccumulatorTable {
         self,
         rows: Vec<StructureRow>,
         _cancellation: &Cancellation,
-    ) -> ReadResult<Vec<ArrayRef>> {
-        let columns = (0..).map_while(|index| accumulator_column(index, rows.iter()));
-        Ok(columns.collect())
+    ) -> ReadResult<PageColumns> {
+        let columns: Vec<_> = (0..)
+            .map_while(|index| accumulator_column(index, rows.iter()))
+            .collect();
+        Ok(columns.into())
     }
 
     fn confirm(&self) -> ReadResult<()> {

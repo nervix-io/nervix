@@ -118,7 +118,7 @@ async fn a_stored_copy_is_walked_as_the_branch_table_is() {
                 read.until = until.clone();
                 let branches = node
                     .runtime
-                    .table_branches(&read)
+                    .table_branches(read.read_unit())
                     .assured("the node is installed as the read names it");
                 let from_table = branches
                     .published(&node.runtime, &read, &node.node)
@@ -223,7 +223,7 @@ async fn a_moving_key_is_found_wherever_its_entry_stands() {
     read.copies = StateTableCopies::PlacedIn(Unit::partition(2));
     let refused = node
         .runtime
-        .table_branches(&read)
+        .table_branches(read.read_unit())
         .and_then(|branches| branches.published(&node.runtime, &read, &node.node))
         .err()
         .assured("this node follows neither partition the read needs");
@@ -340,7 +340,7 @@ async fn a_unit_without_its_holdings_refuses_to_tell_its_copies_apart() {
         read.copies = copies;
         let refused = node
             .runtime
-            .table_branches(&read)
+            .table_branches(read.read_unit())
             .and_then(|branches| branches.published(&node.runtime, &read, &node.node))
             .err()
             .assured("the unit has published no holdings");

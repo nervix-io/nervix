@@ -18,8 +18,9 @@ use super::{
     super::{
         processor_state_inspection::memory as page_memory,
         state_table_read::{
-            OnlyRow, OpenLimits, Opened, PageKey, ReadProgress, RestoredUnit, RowCharge, RowStep,
-            StateTablePage, StateTableRead, StateTableSource, TableBranches, read_page,
+            OnlyRow, OpenLimits, Opened, PageColumns, PageKey, ReadProgress, RestoredUnit,
+            RowCharge, RowStep, StateTablePage, StateTableRead, StateTableSource, TableBranches,
+            read_page,
         },
     },
     *,
@@ -47,7 +48,7 @@ impl Runtime {
                 read_page(executor, source, branches, read, progress).await
             }
             ProcessorStateSection::State => {
-                let source = CarriedRecordTable::of(state)?;
+                let source = CarriedRecordTable::of(state, read)?;
                 read_page(executor, source, branches, read, progress).await
             }
             _ => Err(Report::new(ProcessorStatePageError::NoSuchTable)),
@@ -126,20 +127,25 @@ impl CarriedState {
             ..self.placement.clone()
         };
         let routing = &self.runtime.inner.state_replication_routing;
-        let state = routing.inferencer(&placement)?;
-        let generation = state.generations.load();
-        generation.value.as_ref()?;
-        Some(CarriedPublication { state, generation })
+        CarriedPublication::newest(routing.inferencer(&placement)?)
     }
 }
 
 /// What one branch published last: a state, for only a branch that published one is found.
+#[derive(Clone)]
 struct CarriedPublication {
     state: Arc<ReplicatedInferencerState>,
     generation: StdArc<Generation<Option<InferencerGeneration>>>,
 }
 
 impl CarriedPublication {
+    /// What the branch of `state` has published last, or nothing when it published none.
+    fn newest(state: Arc<ReplicatedInferencerState>) -> Option<Self> {
+        let generation = state.generations.load();
+        generation.value.as_ref()?;
+        Some(Self { state, generation })
+    }
+
     fn value(&self) -> &InferencerGeneration {
         self.generation
             .value
@@ -347,10 +353,12 @@ impl StateTableSource for CarriedHeaderTable {
         self,
         rows: Vec<CarriedHeader>,
         _cancellation: &Cancellation,
-    ) -> ReadResult<Vec<ArrayRef>> {
+    ) -> ReadResult<PageColumns> {
         let bytes = self.state.plan.bytes_per_branch;
-        let columns = (0..).map_while(|index| header_column(index, rows.iter(), bytes));
-        Ok(columns.collect())
+        let columns: Vec<_> = (0..)
+            .map_while(|index| header_column(index, rows.iter(), bytes))
+            .collect();
+        Ok(columns.into())
     }
 
     fn confirm(&self) -> ReadResult<()> {
@@ -364,60 +372,61 @@ struct CarriedRecordTable {
     /// What the values of one record take.
     record_bytes: u64,
     /// What keeping one publication in memory takes.
-    retained_bytes: u64,
+    publication_bytes: u64,
+    /// Whether the read asks its condition about the records.
+    judged: bool,
+    /// Keeps the publication in memory whose record a page without judged records copies, one after
+    /// another. The first branch of the page charges it for all.
+    borrowed: Option<Reservation>,
 }
 
-/// One branch's record. Its publication stays in memory for as long as the page refers to it.
-struct CarriedRecord {
+/// One branch's record.
+#[derive(Clone)]
+enum CarriedRecord {
+    /// The record a condition is asked about, which is the one the page then returns.
+    Judged(StdArc<JudgedRecord>),
+    /// Whichever record the branch has published last when the page copies it. Only the page's
+    /// `borrowed` memory keeps it then, so the page takes no more for a record than its columns do.
+    /// A branch that has ended by then has no record any more, and the page leaves it out.
+    Newest(Arc<ReplicatedInferencerState>),
+}
+
+/// A record whose publication stays in memory for as long as the page refers to it.
+struct JudgedRecord {
     published: CarriedPublication,
     _memory: Reservation,
 }
 
+impl CarriedRecord {
+    /// The publication to copy the record from, unless the record is gone.
+    fn publication(&self) -> Option<CarriedPublication> {
+        match self {
+            Self::Judged(record) => Some(record.published.clone()),
+            Self::Newest(state) => CarriedPublication::newest(state.clone()),
+        }
+    }
+}
+
 impl CarriedRecordTable {
-    fn of(state: CarriedState) -> ReadResult<Self> {
+    fn of(state: CarriedState, read: &StateTableRead<'_>) -> ReadResult<Self> {
         let record_bytes = columns::record_bytes(&state.plan)?;
-        let retained_bytes = state
+        let publication_bytes = state
             .plan
             .snapshot_bytes()
             .change_context(ProcessorStatePageError::Admission)?;
         Ok(Self {
             state,
             record_bytes,
-            retained_bytes,
+            publication_bytes,
+            judged: read.judges_rows::<Self>(),
+            borrowed: None,
         })
-    }
-
-    /// The column of the declared field at `index`.
-    fn field_column<'a>(
-        &self,
-        index: usize,
-        records: impl ExactSizeIterator<Item = &'a StdArc<CarriedRecord>>,
-        cancellation: &Cancellation,
-    ) -> ReadResult<ArrayRef> {
-        let binding = self
-            .state
-            .plan
-            .bindings
-            .get(index)
-            .ok_or_else(|| Report::new(ProcessorStatePageError::Filter))?;
-        let elements = records
-            .len()
-            .checked_mul(binding.elements)
-            .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
-        let mut values = Vec::with_capacity(elements);
-        for record in records {
-            cancellation
-                .check()
-                .change_context(ProcessorStatePageError::Admission)?;
-            values.extend_from_slice(columns::field(record.published.value(), index, binding)?);
-        }
-        columns::field_column(binding, Float32Array::from(values))
     }
 }
 
 impl StateTableSource for CarriedRecordTable {
-    type Branch = StdArc<CarriedRecord>;
-    type Row = StdArc<CarriedRecord>;
+    type Branch = CarriedRecord;
+    type Row = CarriedRecord;
     type Position = OnlyRow;
 
     async fn open(
@@ -429,17 +438,25 @@ impl StateTableSource for CarriedRecordTable {
         let Some(published) = self.state.find(key) else {
             return Ok(Opened::Absent);
         };
+        if self.borrowed.is_some() {
+            return Ok(Opened::Held(CarriedRecord::Newest(published.state)));
+        }
         let memory = limits
             .charging
-            .reserve(executor, MemoryClass::Bulk, self.retained_bytes)
+            .reserve(executor, MemoryClass::Bulk, self.publication_bytes)
             .await?;
-        Ok(match memory {
-            Some(memory) => Opened::Held(StdArc::new(CarriedRecord {
+        let Some(memory) = memory else {
+            return Ok(Opened::Full);
+        };
+        if self.judged {
+            let judged = JudgedRecord {
                 published,
                 _memory: memory,
-            })),
-            None => Opened::Full,
-        })
+            };
+            return Ok(Opened::Held(CarriedRecord::Judged(StdArc::new(judged))));
+        }
+        self.borrowed = Some(memory);
+        Ok(Opened::Held(CarriedRecord::Newest(published.state)))
     }
 
     fn rows<'a>(
@@ -461,6 +478,8 @@ impl StateTableSource for CarriedRecordTable {
         let fields = u64::try_from(self.state.plan.bindings.len())
             .assured("the fields of one declaration fit u64");
         let mut columns = page_memory::fixed_columns(bytes, fields, first)?;
+        // Whether the record is still there when the page copies it.
+        columns = page_memory::add(columns, page_memory::slots::<bool>(1)?)?;
         if first {
             columns = page_memory::add(columns, columns::object_bytes(&self.state.plan)?)?;
         }
@@ -475,21 +494,53 @@ impl StateTableSource for CarriedRecordTable {
         index: usize,
         rows: impl ExactSizeIterator<Item = &'a Self::Row> + Clone,
     ) -> ReadResult<TypedArray> {
-        let column = self.field_column(index, rows, &Cancellation::cooperative())?;
+        let binding = self
+            .state
+            .plan
+            .bindings
+            .get(index)
+            .ok_or_else(|| Report::new(ProcessorStatePageError::Filter))?;
+        let mut values = columns::field_values(binding, rows.len())?;
+        for record in rows {
+            let published = record
+                .publication()
+                .ok_or_else(|| Report::new(ProcessorStatePageError::Filter))?;
+            values.extend_from_slice(columns::field(published.value(), index, binding)?);
+        }
+        let column = columns::field_column(binding, Float32Array::from(values))?;
         typed_array_from_arrow(column).map_err(map_processor_filter_error)
     }
 
-    fn columns(
-        self,
-        rows: Vec<Self::Row>,
-        cancellation: &Cancellation,
-    ) -> ReadResult<Vec<ArrayRef>> {
-        let fields = self.state.plan.bindings.len();
-        let mut columns = Vec::with_capacity(fields);
-        for index in 0..fields {
-            columns.push(self.field_column(index, rows.iter(), cancellation)?);
+    fn columns(self, rows: Vec<Self::Row>, cancellation: &Cancellation) -> ReadResult<PageColumns> {
+        let bindings = &self.state.plan.bindings;
+        let mut fields = Vec::with_capacity(bindings.len());
+        for binding in bindings {
+            fields.push(columns::field_values(binding, rows.len())?);
         }
-        Ok(columns)
+        let mut held = Vec::with_capacity(rows.len());
+        // Record after record, so that each publication is read once and as a whole, and is given
+        // back before the next one.
+        for record in rows {
+            cancellation
+                .check()
+                .change_context(ProcessorStatePageError::Admission)?;
+            let published = record.publication();
+            held.push(published.is_some());
+            let Some(published) = published else {
+                continue;
+            };
+            for (index, (binding, values)) in bindings.iter().zip(&mut fields).enumerate() {
+                values.extend_from_slice(columns::field(published.value(), index, binding)?);
+            }
+        }
+        let mut columns = Vec::with_capacity(bindings.len());
+        for (binding, values) in bindings.iter().zip(fields) {
+            columns.push(columns::field_column(binding, Float32Array::from(values))?);
+        }
+        Ok(PageColumns {
+            columns,
+            held: Some(held),
+        })
     }
 
     fn confirm(&self) -> ReadResult<()> {

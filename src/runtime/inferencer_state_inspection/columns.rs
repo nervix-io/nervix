@@ -47,6 +47,15 @@ pub(super) fn object_bytes(plan: &InferencerStatePlan) -> ReadResult<u64> {
     Ok(bytes)
 }
 
+/// Room for the values that `binding`'s field has in `records` records.
+pub(super) fn field_values(
+    binding: &InferencerStatePortPlan,
+    records: usize,
+) -> ReadResult<Vec<f32>> {
+    let elements = records.checked_mul(binding.elements).ok_or_else(overflow)?;
+    Ok(Vec::with_capacity(elements))
+}
+
 /// The values of field `index` in `generation`'s record, refusing a tensor of another shape
 /// than the field's.
 pub(super) fn field<'a>(

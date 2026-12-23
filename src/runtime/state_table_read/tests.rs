@@ -312,14 +312,15 @@ impl StateTableSource for ListedRows {
         self,
         rows: Vec<ListedRow>,
         _cancellation: &Cancellation,
-    ) -> ReadResult<Vec<ArrayRef>> {
+    ) -> ReadResult<PageColumns> {
         let sequences = UInt64Array::from_iter_values(rows.iter().map(|row| row.sequence));
         let readings = Int64Array::from_iter_values(rows.iter().map(|row| row.reading));
-        Ok(vec![
+        let columns: Vec<ArrayRef> = vec![
             StdArc::new(sequences),
             StdArc::new(readings),
             notes(rows.iter()),
-        ])
+        ];
+        Ok(columns.into())
     }
 }
 

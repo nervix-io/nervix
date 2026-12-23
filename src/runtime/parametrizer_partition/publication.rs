@@ -118,9 +118,8 @@ impl ParametrizerPartitionService {
 
     /// The revision of the scheduled owner's table this node holds, if it holds one.
     fn held_table(&self) -> HeldBranchTable {
-        let view = self.view.load();
         HeldBranchTable {
-            version: (view.owner.as_ref() == Some(&self.scheduled_owner)).then_some(view.version),
+            version: self.followed_view().map(|view| view.version),
         }
     }
 

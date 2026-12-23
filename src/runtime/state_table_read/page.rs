@@ -13,7 +13,7 @@
     nervix::layer(data_plane, reason = "owns the boundary declared above")
 )]
 
-use arrow_array::RecordBatch;
+use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::Schema;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
@@ -315,6 +315,24 @@ pub(in crate::runtime) struct RowCharge {
     pub(in crate::runtime) body: u64,
 }
 
+/// The rows of a page in the columns of its table.
+pub(in crate::runtime) struct PageColumns {
+    pub(in crate::runtime) columns: Vec<ArrayRef>,
+    /// Whether the columns hold each of the page's rows, in the page's order. Only a source that
+    /// copies its rows as late as this can find one gone, and says so. The others hold them all.
+    pub(in crate::runtime) held: Option<Vec<bool>>,
+}
+
+impl From<Vec<ArrayRef>> for PageColumns {
+    /// Columns that hold every row of the page.
+    fn from(columns: Vec<ArrayRef>) -> Self {
+        Self {
+            columns,
+            held: None,
+        }
+    }
+}
+
 /// The rows a page has taken so far.
 pub(super) struct PageRows<S: StateTableSource> {
     memory: Reservation,
@@ -514,8 +532,8 @@ impl<S: StateTableSource> PageRows<S> {
             memory,
             reply,
             rows,
-            positions,
-            runs,
+            mut positions,
+            mut runs,
             columns: admitted,
             row_bytes,
             ..
@@ -524,6 +542,7 @@ impl<S: StateTableSource> PageRows<S> {
             GatheredRows {
                 memory,
                 batches: Vec::new(),
+                held: None,
             }
         } else {
             executor
@@ -531,19 +550,27 @@ impl<S: StateTableSource> PageRows<S> {
                     CpuForm::Behind(CpuSemaphore::Control),
                     memory,
                     move |memory, cancellation| {
-                        let columns = source.columns(rows, cancellation)?;
+                        let PageColumns { columns, held } = source.columns(rows, cancellation)?;
                         page_memory::assert_buffers(columns.iter(), admitted);
                         let batch = RecordBatch::try_new(layout, columns)
                             .change_context(ProcessorStatePageError::Columns)?;
+                        let mut batches = Vec::new();
+                        if batch.num_rows() > 0 {
+                            batches.push(batch);
+                        }
                         Ok::<_, Report<ProcessorStatePageError>>(GatheredRows {
                             memory,
-                            batches: vec![batch],
+                            batches,
+                            held,
                         })
                     },
                 )
                 .await
                 .change_context(ProcessorStatePageError::Admission)??
         };
+        if let Some(held) = &gathered.held {
+            leave_out(held, &mut runs, &mut positions);
+        }
         let (memory, reply) = match reply {
             StateTableReply::Local => (gathered.memory, None),
             StateTableReply::Remote(remote) => {
@@ -581,7 +608,22 @@ impl<S: StateTableSource> PageRows<S> {
 /// A page's rows in columns, and the memory that holds them.
 struct GatheredRows {
     memory: Reservation,
+    /// None for a page without rows.
     batches: Vec<RecordBatch>,
+    held: Option<Vec<bool>>,
+}
+
+/// Takes the rows that are not `held` out of the page. A branch that loses all of its rows is no
+/// longer named, as if the page had come to it after they were gone.
+fn leave_out<P>(held: &[bool], runs: &mut Vec<StateTableRun>, positions: &mut Vec<P>) {
+    let mut of_positions = held.iter();
+    positions.retain(|_| of_positions.next() == Some(&true));
+    let mut of_runs = held.iter();
+    runs.retain_mut(|run| {
+        let named = run.rows;
+        run.rows = of_runs.by_ref().take(named).filter(|held| **held).count();
+        run.rows > 0 || named == 0
+    });
 }
 
 impl StateTableRun {

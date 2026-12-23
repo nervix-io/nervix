@@ -731,6 +731,23 @@ impl ParametrizerPartitionService {
         self.changed.subscribe()
     }
 
+    /// This node's view of the partition, once it shows a table of the scheduled owner.
+    fn followed_view(&self) -> Option<StdArc<BranchTableView>> {
+        let view = self.view.load_full();
+        (view.owner.as_ref() == Some(&self.scheduled_owner)).then_some(view)
+    }
+
+    /// The announcements that tell when the view shows a table of the scheduled owner, or nothing
+    /// when it does. They end with this service.
+    fn awaited_table(&self) -> Option<watch::Receiver<u64>> {
+        // Joined before the view is read, so no table that arrives meanwhile goes unnoticed.
+        let announced = self.changes();
+        match self.followed_view() {
+            Some(_) => None,
+            None => Some(announced),
+        }
+    }
+
     /// Whether this service still stands for `subject` under the same owner.
     fn stands_for(
         &self,
@@ -1265,12 +1282,22 @@ impl Runtime {
         parametrizer: &ParametrizerName,
         unit: Unit,
     ) -> error_stack::Result<StdArc<BranchTableView>, BranchOwnershipError> {
-        let service = self.installed_partition_service(domain, parametrizer, unit)?;
-        let view = service.view.load_full();
-        if view.owner.as_ref() != Some(&service.scheduled_owner) {
-            return Err(Report::new(BranchOwnershipError::Unavailable));
-        }
-        Ok(view)
+        self.installed_partition_service(domain, parametrizer, unit)?
+            .followed_view()
+            .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))
+    }
+
+    /// The announcements of the table that the owner of one partition has yet to send this node, or
+    /// nothing when the node shows the partition's table or has not installed the partition.
+    pub(super) fn awaited_partition_table(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+    ) -> Option<watch::Receiver<u64>> {
+        self.installed_partition_service(domain, parametrizer, unit)
+            .ok()?
+            .awaited_table()
     }
 
     /// The service this node installed for one unit of `parametrizer`, whether or not the domain's
@@ -2460,6 +2487,7 @@ mod tests {
             std::time::Duration::from_secs(60),
             Vec::new(),
             tenant_order(),
+            nervix_models::CheckpointLineage::new(1).into(),
         );
         let service = ParametrizerPartitionService::new(
             subject(),

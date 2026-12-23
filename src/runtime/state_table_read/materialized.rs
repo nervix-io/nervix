@@ -15,7 +15,6 @@
 #[cfg(test)]
 mod tests;
 
-use arrow_array::ArrayRef;
 use error_stack::{Report, ResultExt as _};
 use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation};
 use nervix_models::{ModelKind, RelayName, Timestamp};
@@ -23,8 +22,8 @@ use nervix_primitives::sync::Arc;
 use nervix_vm::TypedArray;
 
 use super::{
-    OnlyRow, OpenLimits, Opened, PageKey, ReadProgress, ReadResult, RowCharge, RowStep,
-    StateTablePage, StateTableRead, StateTableSource, TableBranches, keys::StoredBranches,
+    OnlyRow, OpenLimits, Opened, PageColumns, PageKey, ReadProgress, ReadResult, RowCharge,
+    RowStep, StateTablePage, StateTableRead, StateTableSource, TableBranches, keys::StoredBranches,
     read_page,
 };
 use crate::{
@@ -240,14 +239,14 @@ impl StateTableSource for RelayRecords {
         self,
         rows: Vec<RuntimeRow>,
         cancellation: &Cancellation,
-    ) -> ReadResult<Vec<ArrayRef>> {
+    ) -> ReadResult<PageColumns> {
         cancellation
             .check()
             .change_context(ProcessorStatePageError::Admission)?;
         let mut columns = payload_columns(rows.iter())?;
         columns.push(timestamp_column(rows.iter().map(low_watermark)));
         columns.push(timestamp_column(rows.iter().map(high_watermark)));
-        Ok(columns)
+        Ok(columns.into())
     }
 }
 

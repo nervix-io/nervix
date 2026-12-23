@@ -44,7 +44,7 @@ use crate::{
         state_inspection_exchange::stream_state_table_page,
         state_table_filter::CompiledStateTableFilter,
         state_table_read::{
-            ReadProgress, RemoteStateTableReply, StateTablePage, StateTablePageBounds,
+            ReadProgress, ReadUnit, RemoteStateTableReply, StateTablePage, StateTablePageBounds,
             StateTableRead, StateTableReply, StateTableSeek,
         },
     },
@@ -118,11 +118,23 @@ impl SessionServiceImpl {
         let rows = u64::try_from(ask.rows).assured("a row limit in memory fits u64");
         let share = reply.initial_share(executor, rows, u64::from(ask.bytes));
         let progress = &ReadProgress::default();
-        let page = within_owner_page_shares(executor, share, |page_executor| async move {
-            progress.begin();
-            self.unit_page(&page_executor, query, search, ask, reply, progress)
-                .await
-        });
+        let read = ReadUnit {
+            domain: &query.domain,
+            table: &query.columns.table,
+            unit: ask.source.unit,
+            schema: query.schema,
+            epoch: query.partitions.epoch,
+            copies: ask.source.copies,
+        };
+        let page = async {
+            self.inner.runtime.follow_branch_tables(read).await;
+            within_owner_page_shares(executor, share, |page_executor| async move {
+                progress.begin();
+                self.unit_page(&page_executor, query, search, ask, reply, progress)
+                    .await
+            })
+            .await
+        };
         let page = begun_in_time(ask.time, progress, page).await;
         self.note_examined(
             &query.domain,
@@ -284,11 +296,20 @@ impl SessionServiceImpl {
         let progress = &ReadProgress::default();
         let page = async {
             // The reader may have applied the state its plan is of before this node has. The page
-            // waits for that state while it holds nothing.
+            // waits for that state, and then for the branch tables it walks, while it holds nothing.
             if !self.has_applied(request.control_revision).await {
                 let refusal = StateInspectionRejection::OwnerUnavailable.into();
                 return Ok(stream_state_table_page(executor, Err(refusal), max_bytes).await);
             }
+            let read = ReadUnit {
+                domain: &request.domain,
+                table: &request.table,
+                unit: request.unit,
+                schema: request.schema,
+                epoch: request.epoch,
+                copies: request.copies,
+            };
+            self.inner.runtime.follow_branch_tables(read).await;
             within_owner_page_shares(executor, share, |page_executor| async move {
                 progress.begin();
                 let answer = self
@@ -385,9 +406,9 @@ impl PageTime {
 }
 
 /// Waits for `page`, or answers nothing when it has examined nothing by the time it had to begin:
-/// it still waits for the committed state of its plan or for memory, and holds nothing. A page that
-/// has examined something stops looking for rows by itself, and is waited for while it puts together
-/// what it found.
+/// it still waits for the committed state of its plan, for a branch table or for memory, and holds
+/// nothing. A page that has examined something stops looking for rows by itself, and is waited for
+/// while it puts together what it found.
 async fn begun_in_time<T>(
     time: PageTime,
     progress: &ReadProgress,

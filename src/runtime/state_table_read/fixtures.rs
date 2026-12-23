@@ -527,7 +527,7 @@ impl TableNode {
     /// The branches `read` comes to in the node's branch table.
     pub(in crate::runtime) fn branches(&self, read: &StateTableRead<'_>) -> PageBranches {
         self.runtime
-            .table_branches(read)
+            .table_branches(read.read_unit())
             .and_then(|branches| branches.published(&self.runtime, read, &self.node))
             .assured("the fixture installed the node and its complete branch table")
     }
