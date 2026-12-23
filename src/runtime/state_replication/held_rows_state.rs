@@ -93,10 +93,14 @@ impl Runtime {
         }) {
             return Ok(None);
         }
-        let revision = state
-            .store_newest(store, &self.inner.executor, &self.inner.snapshot_staging)
-            .await
-            .change_context_lazy(capture)?;
+        let revision = nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "the explicit state-snapshot response stores one branch's newest generation outside \
+             record execution",
+            state.store_newest(store, &self.inner.executor, &self.inner.snapshot_staging)
+        )
+        .await
+        .change_context_lazy(capture)?;
         // Only the revision the live state holds answers the request.
         let selected = store
             .selected_copy(placement)

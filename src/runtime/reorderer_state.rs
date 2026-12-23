@@ -517,6 +517,14 @@ impl ReplicatedReordererState {
     ///
     /// A replica and a handoff read a copy from the store alone, in pieces, so a branch can hold
     /// more rows than any memory class of its node and still be copied.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a replica's request and a handoff persist an immutable generation before \
+                      they read it back"
+        )
+    )]
     pub(super) async fn store_newest(
         &self,
         store: &RuntimeStateStore,

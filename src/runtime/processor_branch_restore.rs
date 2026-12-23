@@ -281,6 +281,14 @@ impl PendingProcessorBranchRestore {
 
 /// Report the `branches` branches of a unit that a restore brought back from their copies and that
 /// ended because the partition's list of branches does not name them.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "a unit compares the copies its restore brought back with its partition's list \
+                  once"
+    )
+)]
 pub(super) fn report_lost_copies(
     context: &ProcessorRuntimeContext,
     template: &BranchTemplate,
