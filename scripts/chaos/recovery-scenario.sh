@@ -6,6 +6,9 @@
 # traffic boundary. The partition-recovery scenario sources it too, for the administration batches
 # and the label probe its follower case carries.
 
+# shellcheck source=utc-time.sh
+source "${script_dir}/utc-time.sh"
+
 # shellcheck source=partition-scenario.sh
 source "${script_dir}/partition-scenario.sh"
 # shellcheck source=label-probe.sh
@@ -48,7 +51,7 @@ recovery_finding() {
         --arg scenario "${scenario}" \
         --arg message "$*" \
         --arg phase "${current_phase}" \
-        --arg at "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" \
+        --arg at "$(utc_now_rfc3339_ms)" \
         '{scenario:$scenario,phase:$phase,message:$message,at:$at}' \
         | tee -a "${case_dir}/findings.ndjson" >>"${recovery_findings_ledger}"
 }
@@ -300,7 +303,7 @@ consensus_record() {
         && "${requests}" =~ ^[0-9]+$ ]] || return 1
     jq -n \
         --arg host "${host}" \
-        --arg observed_at "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" \
+        --arg observed_at "$(utc_now_rfc3339_ms)" \
         --argjson last "${last}" \
         --argjson snapshot "${snapshot}" \
         --argjson purged "${purged}" \

@@ -470,7 +470,9 @@ still hold, a record their own error arm sends included, has to reach that relay
 alteration replaces its reader.
 
 The hold closes its relays upstream first. An affected node empties itself by delivering what it
-holds, so a relay closes only once every affected node whose rows reach it has drained. When a node
+holds, so a relay closes only once every affected node whose rows reach it has drained. What the node
+delivered into a relay counts as that relay's work from then on, on whichever node the relay's owner
+runs, until the relay's readers took it, so the phase that drains those readers waits for it. When a node
 the alteration leaves alone writes into the same relay as an affected one, the registry orders the
 hold in phases, from the schedule the domain runs. Each phase closes the relays that no affected
 node still delivers into and drains the nodes that read them, and what those nodes deliver into
