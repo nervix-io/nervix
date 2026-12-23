@@ -72,9 +72,8 @@ pub enum Domain {
     /// literal (a negative number is written as a negation of its magnitude), an empty array or a
     /// `CASE` without a `WHEN`, a fixed-length array longer than Arrow carries, a `DROP` of a kind
     /// Plexus cannot drop, a batching HTTP emitter, a correlator filter, a relay named `message` or
-    /// `branch`, a placement member named like an `ALTER` operation keyword, a Postgres update whose
-    /// conflict target includes every mapped column, and an ordinary model input that is one `state`
-    /// field and nothing else.
+    /// `branch`, a placement member named like an `ALTER` operation keyword, and a Postgres update
+    /// whose conflict target includes every mapped column.
     Plexus,
     /// Every value the vocabulary types hold, including the states Plexus cannot spell. Stored and
     /// archived forms carry these, so their round trips draw from this domain.
@@ -83,6 +82,9 @@ pub enum Domain {
     /// one. Only the Plexus domain avoids the keywords Plexus refuses for a kind of name or at a
     /// position, such as `message` for a relay. The name properties cover the rest of the name rule
     /// on each name type directly.
+    ///
+    /// Neither domain holds an ordinary model input that is one `state` field and nothing else,
+    /// because that is the binding of a carried field.
     Vocabulary,
 }
 
@@ -304,21 +306,18 @@ mod tests {
         }
     }
 
-    /// Plexus reads `state.<field>` alone as the binding of a carried field, so only the vocabulary
-    /// holds an ordinary model input that is one.
+    /// One `state` field and nothing else is the binding of a carried field, never an ordinary model
+    /// input.
     #[test]
-    fn an_ordinary_model_input_is_a_carried_field_alone_only_in_the_vocabulary() {
+    fn an_ordinary_model_input_is_never_a_carried_field_alone() {
         // One input without a name or an axis, whose value is drawn as a field of the `state` scope.
         let bytes = [0, 0, 0, 0, 0, 1, 13];
-        for (domain, scope) in [
-            (Domain::Plexus, FieldScope::Input),
-            (Domain::Vocabulary, FieldScope::State),
-        ] {
+        for domain in [Domain::Plexus, Domain::Vocabulary] {
             let inferencer = Arbitrary::new(&bytes, domain).create_inferencer();
             let Some(Expression::Field(reference)) = inferencer.inputs[0].expression() else {
                 panic!("the bytes draw one field, found {:?}", inferencer.inputs);
             };
-            assert_eq!(reference.scope, scope, "{domain:?}");
+            assert_eq!(reference.scope, FieldScope::Input, "{domain:?}");
         }
     }
 

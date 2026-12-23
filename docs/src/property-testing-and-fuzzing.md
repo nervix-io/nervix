@@ -734,9 +734,9 @@ recorded boundary, not a claim:
   rejected, because it leaves no column to update. Only the vocabulary domain generates those
   states, for the archive properties.
 - An inferencer's `INPUTS` reads `state.<field>` alone as the binding of a carried field, so an
-  ordinary input that is one `state` field and nothing else has no spelling of its own. Only the
-  vocabulary domain generates it. A longer expression that reads a carried field has a spelling, and
-  both domains generate it, although the registry refuses it.
+  ordinary input that is one `state` field and nothing else has no spelling of its own, and no
+  statement creates one. Neither domain generates it. A longer expression that reads a carried field
+  has a spelling, and both domains generate it, although the registry refuses it.
 - A time rate's text, JSON and archived forms keep every bit. The workspace builds `serde_json`
   with `float_roundtrip`, which reads a decimal as the float nearest to it; its default reader is
   best-effort and lands one unit in the last place away for a tenth to a quarter of the decimals

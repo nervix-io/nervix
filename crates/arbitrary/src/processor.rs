@@ -31,6 +31,20 @@ struct WindowBounds {
 }
 
 impl Arbitrary<'_> {
+    /// An expression a model input evaluates over the admitted message. The text
+    /// `state.<field>` alone names the carried-state source, so a bare `state.` field reference
+    /// reads the message's field of the same name instead.
+    fn inferencer_value_expression(&mut self) -> Expression {
+        let expression = self.expression();
+        let Expression::Field(mut reference) = expression else {
+            return expression;
+        };
+        if reference.scope == FieldScope::State {
+            reference.scope = FieldScope::Input;
+        }
+        Expression::Field(reference)
+    }
+
     /// A junction merging its inputs into transforming routes.
     pub fn create_junction(&mut self) -> CreateJunction {
         CreateJunction {
@@ -232,21 +246,6 @@ impl Arbitrary<'_> {
         }
     }
 
-    /// The expression an ordinary model input evaluates over the admitted message.
-    ///
-    /// Plexus reads `state.<field>` alone as the binding of a carried field. In that domain an
-    /// expression that is one `state` field reads the message's field of the same name instead.
-    fn model_input_expression(&mut self) -> Expression {
-        let expression = self.expression();
-        let Expression::Field(mut reference) = expression else {
-            return expression;
-        };
-        if self.domain == Domain::Plexus && reference.scope == FieldScope::State {
-            reference.scope = FieldScope::Input;
-        }
-        Expression::Field(reference)
-    }
-
     /// An inferencer mapping expressions onto the input tensors of a model resource.
     pub fn create_inferencer(&mut self) -> CreateInferencer<RequestedResourceVersion> {
         let batched = self.entropy.flag();
@@ -261,7 +260,7 @@ impl Arbitrary<'_> {
             inputs.push(InferencerTensorMapping {
                 tensor: self.string(),
                 schema: self.tensor_schema(batched),
-                source: InferencerInputSource::Expression(self.model_input_expression()),
+                source: InferencerInputSource::Expression(self.inferencer_value_expression()),
             });
         }
         let outputs_count = self
