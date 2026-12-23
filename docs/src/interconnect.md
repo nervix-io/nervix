@@ -1277,9 +1277,10 @@ withdraws it:
   force-flush generation and the last look settle.
   [Backup And Restore Architecture](./backup-and-restore-architecture.md#the-quiesced-cut) owns the
   steps.
-- **Drop report.** Settles once the node applied the runtime revision that dropped entities, with
-  what it discarded, as the DROP report described under [Remote Relay
-  Delivery](#remote-relay-delivery) collects it.
+- **Drop report.** Settles once the node applied everything that the runtime revision that dropped
+  entities changes in their domain, with what it discarded, as the DROP report described under
+  [Remote Relay Delivery](#remote-relay-delivery) collects it. A node that keeps a dropped ingestor
+  for a hostname that passes to another domain settles after the hostname passed.
 - **Stop drain.** One step of a domain's stop drain: the release step stands, the confirming
   force-flush generation settles at once, and the settling step settles once that generation
   completed on the node, or as soon as the node holds work in motion again. [A Domain's

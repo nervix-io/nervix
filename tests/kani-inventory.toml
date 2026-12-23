@@ -521,3 +521,27 @@ solver = "cadical"
 source = "crates/nervix-vm/src/conversion/numbers/kani_proofs.rs"
 timeout_seconds = 45
 witnesses = 6
+
+[[proof]]
+assumptions = "none: every pass and every asked revision is an arbitrary u64, and each admitted pass ends in any of the three ways a pass can end"
+bound = "every sequence of up to four passes over full-width u64 revisions, each completing its revision, preparing hostnames of it or failing, and every asked u64 revision"
+harness = "installation::kani_proofs::a_node_never_goes_back_to_a_revision_it_passed"
+id = "revision-installation-admission"
+invariant = "the installed revision never falls; a node that installed nothing admits every revision; a completed revision admits only a newer one; a revision whose hostnames still wait admits itself and every newer one"
+package = "nervix-revision-installation"
+solver = "cadical"
+source = "crates/revision-installation/src/installation/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 4
+
+[[proof]]
+assumptions = "none: every pass and every asked revision is an arbitrary u64, and each admitted pass ends in any of the three ways a pass can end"
+bound = "every sequence of up to four passes over full-width u64 revisions, each completing its revision, preparing hostnames of it or failing, and every asked u64 revision"
+harness = "installation::kani_proofs::only_the_last_pass_lets_its_own_hostnames_switch"
+id = "revision-installation-switch"
+invariant = "hostnames may be switched exactly for the revision the last admitted pass prepared them for: never for another revision, never after a later pass began, whether it failed, completed or prepared others, and a refused revision changes nothing; a revision whose last pass failed is to be installed again, and nothing is left to do exactly for a revision that no pass installs any more"
+package = "nervix-revision-installation"
+solver = "cadical"
+source = "crates/revision-installation/src/installation/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 4

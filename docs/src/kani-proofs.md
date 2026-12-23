@@ -106,6 +106,7 @@ The registered families cover the decisions listed below.
 | Parametrizer branch shares | `nervix-models` | `branch-shares-limit`, `branch-shares-partition`, `branch-shares-unit`, `branch-shares-groups` | Full width: every positive `u64` total, positive `u16` count for direct and inherited layouts, and `u32` partition index | [The Branch Maximum](./relay.md#the-branch-maximum) |
 | Branch lifetimes of published state | `nervix-branches` | `branch-lifetime-own`, `branch-lifetime-order`, `branch-lifetime-creation` | Full width: every pair of `Option<u64>` incarnations, the branch's and the published state's | [The lifetimes of a branch key](./data-plane-concurrency.md#the-lifetimes-of-a-branch-key) |
 | Idle and draining branches | `nervix-branches` | `branch-expiry-quiet`, `branch-expiry-drained` | Three nodes that answer in any order, with any number of messages between any two answers: counts of taken messages up to 255, which the rule only compares, every positive `Duration` as the `TTL`, and last messages finished never, as the round began, or at any one time from 32,768 ns before that to 32,767 ns after it | [What a branch has in motion](./data-plane-concurrency.md#what-a-branch-has-in-motion) |
+| Order of installed revisions | `nervix-revision-installation` | `revision-installation-admission`, `revision-installation-switch` | Bounded sequences of up to four passes over full-width `u64` revisions, each completing its revision, leaving hostnames of it waiting or failing, and every asked `u64` revision | [Hostnames That Pass Between Domains](./execution-plans.md#hostnames-that-pass-between-domains) |
 
 Each family's decision meets all four criteria. The relay decides whether a batch fits, and a
 one-byte error keeps a batch waiting when it fits or admits one that does not. Its packed budget
@@ -140,16 +141,24 @@ The group proof checks the weighted sum by counting its terms. With quotient `q`
 branches. When `q` is zero, all `P` partitions contribute an extra branch instead. The branch
 lifetime rule decides whether a branch continues from, leaves or withdraws the state published under
 its key. One wrong comparison at equal or neighboring incarnations either destroys the rows a key's
-present branch saved or lets a branch read the state of a lifetime that has ended. The proofs compare
-the rule with equality and with comparisons widened to `u128`, for every pair of incarnations, as
-well as for unparametrized work and for state that names none. The expiry rule decides from the
-answers of several nodes whether a branch is idle and whether a draining branch is drained. The
-nodes answer one after another while messages move between them, so a rule that trusts one round,
-or overlooks a message that was finished since, removes a branch with a message still in it. The
-proofs run the production decisions over every answer three nodes can give while they start, pass on
-and finish any number of messages between their answers. The expired branch had no accepted message in
-motion as the round began. The drained one has nothing in motion after its second round, and every
-node knows that it drains, so nothing starts in it later.
+present branch saved or lets a branch read the state of a lifetime that has ended. The proofs
+compare the rule with equality and with comparisons widened to `u128`, for every pair of
+incarnations, as well as for unparametrized work and for state that names none. The expiry rule
+decides from the answers of several nodes whether a branch is idle and whether a draining branch is
+drained. The nodes answer one after another while messages move between them, so a rule that trusts
+one round, or overlooks a message that was finished since, removes a branch with a message still in
+it. The proofs run the production decisions over every answer three nodes can give while they start,
+pass on and finish any number of messages between their answers. The expired branch had no accepted
+message in motion as the round began. The drained one has nothing in motion after its second round,
+and every node knows that it drains, so nothing starts in it later. The order of installed revisions
+decides which committed revision a node may install next, whether the hostnames that a pass left
+with their previous owners may still go to the next ones, and whether anything of a revision is left
+to do. One wrong comparison at equal revisions installs an older revision over a newer one, leaves a
+hostname with its previous owner for good, or hands it over although a later pass changed what it
+was prepared from. Requests are then admitted by a domain that no longer has the hostname, or by one
+that cannot process them. A revision whose latest pass failed, taken for a finished one, leaves a
+dropped ingestor running. The proofs record what each pass did apart from the production state and
+hold every answer to that record.
 
 ### Where Another Method Owns The Claim
 
@@ -310,6 +319,7 @@ ClickUp task. The mutation is never committed. The families were qualified this 
 | Parametrizer branch shares | The remainder boundary made inclusive, then the minimum share removed in a separate run | An extra share and an overflow at the boundary, and a partition with no share after removing the minimum |
 | Branch lifetimes of published state | The arm that makes state naming no lifetime unparametrized work's own removed; a later lifetime required to be more than one ahead; a created branch leaving a later lifetime's state; a removed branch leaving its own state; each alone | Unparametrized work withdrawing its own state; the next lifetime's state withdrawn instead of left, at incarnations 15852670688344145918 and one above; a created branch leaving incarnation 14411518807585587193's state; a removed branch leaving its own |
 | Idle and draining branches | A node's counts of taken messages not compared; the first round of answers ignored; a node that has not heard of the drain passed over; the time at which a node finished its last message ignored; accepted messages in motion ignored; only the first such time read; a finish after the clock reading taken for a `TTL` that has passed; each alone | A branch removed while a message travelled from one node to another and back between their answers, once with every node idle in the first round and once with all of them busy in it; a message started right after the answer of the node that had not heard; a branch expired although a node finished its last message 31 nanoseconds after the clock reading, although every node had one in motion, although the second of two finishes fell on the reading itself, and 8,192 nanoseconds before the finish under a `TTL` of one nanosecond |
+| Order of installed revisions | A completed revision admitted again; a revision whose hostnames wait refused; a new pass leaving earlier hostnames ready to switch; prepared hostnames switched for a newer revision; a revision whose last pass failed taken for one the node runs; each alone | Revision 18446744073709551612 admitted after it completed; revision 18446744073709551614 refused while its hostnames wait; hostnames of an earlier pass switched after a later pass failed; hostnames that revision 12435081943021009337 prepared switched for revision 12435081943022271707; revision 4611686069949270071 taken for one the node runs after its only pass failed |
 
 The runner itself is qualified the same way: an impossible witness, a harness missing from the
 inventory and an unwinding bound too small for the registered depth each fail the run. The proofs

@@ -60,7 +60,7 @@ impl ParametrizerPartition {
     }
 }
 
-fn named(owner: &ParametrizerPartition, key: &BranchKey) -> NamedBranch {
+fn branch_of(owner: &ParametrizerPartition, key: &BranchKey) -> NamedBranch {
     NamedBranch {
         key: key.clone(),
         incarnation: owner
@@ -129,7 +129,7 @@ fn a_branch_that_was_idle_for_its_ttl_drains_and_is_then_removed() {
     let (acme, beta) = (tenant("acme"), tenant("beta"));
     owner.place(acme.clone(), second(1));
     owner.place(beta.clone(), second(4));
-    let branch = named(&owner, &acme);
+    let branch = branch_of(&owner, &acme);
     assert_eq!(
         owner.quiet_branches(second(5)),
         [],
@@ -169,7 +169,7 @@ fn a_branch_counts_its_ttl_from_the_last_message_a_node_finished() {
     let (acme, beta) = (tenant("acme"), tenant("beta"));
     owner.place(acme.clone(), second(1));
     owner.place(beta.clone(), second(1));
-    let (acme, beta) = (named(&owner, &acme), named(&owner, &beta));
+    let (acme, beta) = (branch_of(&owner, &acme), branch_of(&owner, &beta));
     let finished = NodeWork {
         finished_at: Some(second(8)),
         ..NodeWork::UNKNOWN
@@ -205,7 +205,7 @@ fn output_a_branch_made_by_itself_does_not_keep_it_from_draining() {
     let mut owner = owner_of(4);
     let acme = tenant("acme");
     owner.place(acme.clone(), second(1));
-    let branch = named(&owner, &acme);
+    let branch = branch_of(&owner, &acme);
     let emitting = NodeWork {
         generated: true,
         taken: 3,
@@ -261,7 +261,7 @@ fn a_draining_branch_takes_no_input_and_keeps_its_place() {
     let (acme, beta, gamma) = (tenant("acme"), tenant("beta"), tenant("gamma"));
     let incarnation = owner.place(acme.clone(), second(1)).incarnation;
     owner.place(beta.clone(), second(4));
-    let branch = named(&owner, &acme);
+    let branch = branch_of(&owner, &acme);
     let round = asked(&branch, [NodeWork::UNKNOWN; 2]);
     let (_, drain) = owner.drain_idle_branches(second(6), vec![round]);
     assert!(drain.is_some());
@@ -285,7 +285,7 @@ fn a_key_that_moved_while_the_nodes_answered_is_left_to_its_new_partition() {
     let (acme, beta) = (tenant("acme"), tenant("beta"));
     owner.place(acme.clone(), second(1));
     owner.place(beta.clone(), second(1));
-    let (quiet, draining) = (named(&owner, &acme), named(&owner, &beta));
+    let (quiet, draining) = (branch_of(&owner, &acme), branch_of(&owner, &beta));
     let round = asked(&draining, [NodeWork::UNKNOWN; 2]);
     let (beta_drains, _) = owner.drain_idle_branches(second(6), vec![round]);
     // The parametrizer's only partition becomes two others.
@@ -322,7 +322,7 @@ fn a_draining_branch_waits_for_a_node_that_missed_the_decision_or_took_something
     let mut owner = owner_of(4);
     let acme = tenant("acme");
     owner.place(acme.clone(), second(1));
-    let branch = named(&owner, &acme);
+    let branch = branch_of(&owner, &acme);
     let round = asked(&branch, [NodeWork::UNKNOWN; 2]);
     let (mut draining, _) = owner.drain_idle_branches(second(6), vec![round]);
     let first_round = draining.pop().expect("the branch drains");
@@ -352,7 +352,7 @@ fn a_node_names_a_finished_branch_once_and_again_after_it_took_in_the_whole_tabl
     let (acme, beta) = (tenant("acme"), tenant("beta"));
     owner.place(acme.clone(), second(1));
     owner.place(beta.clone(), second(1));
-    let (acme, beta) = (named(&owner, &acme), named(&owner, &beta));
+    let (acme, beta) = (branch_of(&owner, &acme), branch_of(&owner, &beta));
     let follower = ParametrizerPartitionService::new(
         subject(),
         None,

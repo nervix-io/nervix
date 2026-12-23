@@ -2792,6 +2792,9 @@ fn checkpoint_branch_lru_snapshot<V>(
     Ok(snapshot)
 }
 
+/// Stores the branch lifecycle of a unit where it changed since `last_persisted_lsm`, for the
+/// unit's next start to restore. A released ingestor has no next start: it only answers its hostname
+/// until the next owner does, so it stores nothing.
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -2808,7 +2811,7 @@ pub(super) fn persist_branch_lru_snapshot<V>(
     last_persisted_lsm: &mut u64,
 ) -> error_stack::Result<(), BranchLruSnapshotError> {
     let lsm = instances.version();
-    if lsm <= *last_persisted_lsm {
+    if lsm <= *last_persisted_lsm || runtime.is_released_ingestor(domain, &template.owner.node) {
         return Ok(());
     }
     let placement = branch_lru_placement(runtime, domain, template)
