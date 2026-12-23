@@ -23,7 +23,8 @@ use nervix_primitives::sync::CancellationToken;
 
 use super::{
     materialized_read::MaterializedGenerationReadCache,
-    processor_branch_task::until_branch_table_change, *,
+    processor_branch_task::until_branch_table_change,
+    relay_boundary::until_branch_partition_change, *,
 };
 
 /// Every way a generator fails to start on this node, or its task fails to prepare or run one
@@ -826,6 +827,14 @@ impl Runtime {
                     .and_then(|parametrizer| {
                         runtime.branch_partition_changes(&task_domain, parametrizer, unit)
                     });
+            let follow_drains = || {
+                source_parametrization
+                    .parametrizer()
+                    .and_then(|parametrizer| {
+                        runtime.branch_partition_drains(&task_domain, parametrizer, unit)
+                    })
+            };
+            let mut branch_drains = follow_drains();
 
             loop {
                 nervix_primitives::task::consume_budget().await;
@@ -1437,7 +1446,18 @@ impl Runtime {
                     }
                     _ = source_gate.wait_closed() => {}
                     // The turn that follows delivers what an ending branch's routes buffered.
-                    () = until_branch_table_change(&mut branch_changes) => {}
+                    () = until_branch_table_change(&mut branch_drains) => {}
+                    () = until_branch_partition_change(
+                        &runtime,
+                        &task_domain,
+                        source_parametrization.parametrizer(),
+                        unit,
+                        &mut branch_changes,
+                    ) => {
+                        // The partition can have another owner now, whose drains are followed
+                        // before that turn looks at every branch again.
+                        branch_drains = follow_drains();
+                    }
                 }
             }
             runtime

@@ -2792,7 +2792,7 @@ impl Runtime {
     }
 }
 
-/// Waits for the parametrizer partition of `unit` to publish a removal or a drain, or to replace
+/// Waits for the parametrizer partition of `unit` to publish a removal or a release, or to replace
 /// this node's view of its table. A schedule change can replace the partition's service while the
 /// relay unit's task keeps running; the task then follows the service that replaced it, and acts
 /// on the replacement as on a change. An unparametrized relay follows nothing.

@@ -146,6 +146,11 @@ fn a_consumer_outside_the_branch_and_a_session_keep_nothing_counted() {
             .is_some_and(|branch| branch.is(&acme)),
         "the session still learns from the branch when its unread rows go"
     );
+
+    let mut handed_on = batch(&acme);
+    handed_on.leave_to_readers();
+    assert!(!is_busy(&acme) && handed_on.are_left_to_readers());
+    assert_eq!(handed_on.len(), 2);
 }
 
 /// A relay that only sessions read answers for a row once it has handed the row on. Until then the

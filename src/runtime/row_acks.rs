@@ -144,6 +144,13 @@ impl RowAcks {
         Self::unanswered(self.rows.len(), self.branch().cloned())
     }
 
+    /// Leaves the rows to such readers, once they were answered for. It copies nothing, so a batch
+    /// that nobody reads any further costs no more than its end does.
+    pub(crate) fn leave_to_readers(&mut self) {
+        self.rows.fill(AckSet::empty());
+        self.branch = RowsBranch::watched(self.branch().cloned());
+    }
+
     /// Another share of every row's acknowledgement for whoever hands the rows to such readers.
     /// The rows' sources wait for its answer, and no branch does.
     pub(crate) fn attached_for_readers(&self) -> Self {
@@ -165,7 +172,8 @@ impl RowAcks {
     }
 
     /// Counts rows that were left to readers in their branch again, for a consumer that takes them
-    /// after all.
+    /// after all. They count as accepted, because rows left to readers do not keep where they came
+    /// from. For what the branch made by itself, its `TTL` then starts once more.
     pub(crate) fn return_to_branch(&mut self) {
         if let RowsBranch::Watched(branch) = &self.branch {
             self.branch = RowsBranch::Counted(branch.carry_on(WorkOrigin::Accepted));

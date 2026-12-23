@@ -920,7 +920,12 @@ pub(super) struct ParametrizerPartitionService {
     /// node's reports to it. The branches' own counts say which ones were.
     finished: Arc<Notify>,
     readers: TableReaders,
+    /// The version of the last table that took a branch from its followers, or replaced the whole
+    /// view. Each follower then compares everything it holds with the view.
     changed: watch::Sender<u64>,
+    /// The version of the last table that began to drain a branch. Only what makes something in its
+    /// branches by itself follows it: every other part finishes what it holds as before.
+    drains: watch::Sender<u64>,
     /// How many branches the published table has created, a claimed key's included. The owner's
     /// offers of its registry follow it.
     created: watch::Sender<u64>,
@@ -979,6 +984,7 @@ impl ParametrizerPartitionService {
             finished: Arc::new(Notify::new()),
             readers: TableReaders::new(),
             changed: watch::channel(0).0,
+            drains: watch::channel(0).0,
             created: watch::channel(0).0,
             maintenance: blocking::Mutex::new(None),
         };
@@ -991,6 +997,10 @@ impl ParametrizerPartitionService {
 
     pub(super) fn changes(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
+    }
+
+    fn drains(&self) -> watch::Receiver<u64> {
+        self.drains.subscribe()
     }
 
     /// Decide about this view's branches again, after the service that was installed in place of
@@ -1069,18 +1079,23 @@ impl ParametrizerPartitionService {
             };
             self.store_view(changed);
         }
-        // Only a removal, a release or a drain can make a follower's retained handle stale. A
-        // create already answers its waiting entry point; waking every follower to scan all its
-        // handles would make admitting many distinct keys quadratic.
+        // Only a removal or a release can make a follower's retained handle stale. A create
+        // already answers its waiting entry point; waking every follower to scan all its handles
+        // would make admitting many distinct keys quadratic.
         if publication.changes.iter().any(|change| {
             matches!(
                 change.kind,
-                BranchDecisionKind::Remove
-                    | BranchDecisionKind::Release
-                    | BranchDecisionKind::Drain
+                BranchDecisionKind::Remove | BranchDecisionKind::Release
             )
         }) {
             self.changed.send_replace(self.view.load().version);
+        }
+        if publication
+            .changes
+            .iter()
+            .any(|change| change.kind == BranchDecisionKind::Drain)
+        {
+            self.drains.send_replace(self.view.load().version);
         }
         // A replica of the partition continues a branch only once the registry it holds names the
         // branch, so the owner offers its registry as branches are created.
@@ -1356,6 +1371,20 @@ impl Runtime {
                 .parametrizer_partitions
                 .get(&unit_key(domain, parametrizer, unit))?;
         Some(service.changes())
+    }
+
+    /// Wakes whoever follows it each time the partition begins to drain branches.
+    pub(super) fn branch_partition_drains(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+    ) -> Option<watch::Receiver<u64>> {
+        let service =
+            self.inner
+                .parametrizer_partitions
+                .get(&unit_key(domain, parametrizer, unit))?;
+        Some(service.drains())
     }
 
     /// While a key moves to another partition, its former unit retains the old table entry until

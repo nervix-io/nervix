@@ -2100,7 +2100,7 @@ still delivered, as a removed branch's buffered batches always are, and the chan
 bound on the node are retired with it. A table the node cannot read yet, before the owner's first
 complete publication reaches it, leaves the new part without an incarnation; the part learns one
 at the partition's next change. The owner subscribes to the partition's changes before it reads the
-table for any batch. On each change, a removal, a drain or a replaced table, it walks its parts and
+table for any batch. On each change, a removal, release or replaced table, it walks its parts and
 removes every part whose incarnation the table no longer holds, retiring that branch's channels on
 the node. A schedule change that replaces the partition's service subscribes the owner to the
 replacement. A batch for a branch whose part the owner holds reads no table.
@@ -2127,10 +2127,10 @@ hold its messages know when that is. Each of them counts, and the partition's ow
 
 **The count.** A node keeps one count for each incarnation of a branch, in the branch's entry of its
 view of the partition's table. It says how many holds of the branch the node has, split into those
-of what the branch accepted and those of what it made by itself, how many it has ever taken, and when
-the last accepted one ended. A hold travels with the messages it stands for and ends when its last
-clone is dropped, so an early return, a cancelled wait or a task that ends lets go like an ordinary
-hand-over does.
+of what the branch accepted and those of what it made by itself, how many it has ever taken, and
+when the last accepted one ended. A hold travels with the messages it stands for and ends when its
+last clone is dropped, so an early return, a cancelled wait or a task that ends lets go like an
+ordinary hand-over does.
 
 - A batch carries one hold for its branch, so a batch costs one, whatever its number of rows. A
   clone of the batch clones a reference.
@@ -2156,18 +2156,20 @@ decision of the partition the key left changes nothing.
 **Finding the count.** Only two places look for it: an entry point as it resolves a batch's key, and
 a node that takes in a batch from another node as it decodes the key the batch came with. Each reads
 two immutable publications, the node's table of [installed partitions](#publication-boundaries) and
-the partition's view, and waits for nobody. A batch between nodes names the partition it is addressed
-to and its branch's incarnation, so the receiving node does not work out where the key belongs. If
-its view does not know that incarnation yet, it reads the owner's table first. From there on the
-batch carries its hold. A branch's own parts keep the handle they took when they were created.
+the partition's view, and waits for nobody. A batch between nodes names the partition it is
+addressed to and its branch's incarnation, so the receiving node does not work out where the key
+belongs. If its view does not know that incarnation yet, it reads the owner's table first. From
+there on the batch carries its hold. A branch's own parts keep the handle they took when they were
+created.
 
 **The lock.** The count is guarded by one short synchronous lock per branch incarnation and node.
 Under it a holder updates a constant number of fields and reads the domain's clock at most once. It
 takes no other lock and never waits, so the critical section bounds every wait for it. Two tasks
 meet at it only when they move messages of the same branch on the same node. The lock orders the
-count's updates and makes no lock-free claim, so no Loom model applies. `just bench-processor-branches`
-measures what the count adds to a batch: its `counted_junction` cases hand a branch task the batches
-of its `junction` cases, each counted from before the hand-over until its reader has answered.
+count's updates and makes no lock-free claim, so no Loom model applies. What the count adds to a
+batch is measured by `just bench-processor-branches`: its `counted_junction` cases hand a branch
+task the batches of its `junction` cases, each counted from before the hand-over until its reader
+has answered.
 
 **The owner's rounds.** At each expiry scan the owner reads its clock and chooses the branches that
 took no input for their `TTL`. It asks every node that runs a part of the domain's graph, and every
@@ -2179,6 +2181,8 @@ records are placed and reported meanwhile, and it checks each branch again befor
    motion when the round began shows as one or the other, whichever node held it when.
 2. Any other branch starts to drain. The owner publishes that to every node before it asks again. A
    node that heard it refuses to start anything new in the branch, input and generator output alike.
+   It wakes the branch's generator, which delivers what its routes buffered at once. No other part
+   has to hear it, because each one finishes what it holds as before.
 3. The branch is removed once a second round finds nothing in motion on any node, every node has
    heard that the branch drains, none has taken a hold since the round before, and every node still
    runs the process that answered then. Two rounds are needed because the nodes answer one after
