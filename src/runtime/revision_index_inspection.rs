@@ -53,6 +53,7 @@ pub fn read_stored_revision_index(
         database,
         Executor::default(),
         RestoreStagingMaxBytes::default_value(&()).as_u64(),
+        nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
     )
     .change_context(RevisionIndexInspectionError::OpenStore)?;
     store

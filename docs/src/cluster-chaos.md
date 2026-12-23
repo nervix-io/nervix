@@ -84,9 +84,9 @@ Bolero obligation, and none of those discharges a suite.
 | `scripts/chaos/*-scenario.sh` | Each scenario's faults, observations and verdicts |
 | `label-probe.sh` | The [label probe](#the-label-probe) of the restart, recovery and follower-partition scenarios: its owners, edits, reads through every node and verdict |
 | `node-faults.sh`, `network-faults.sh`, `link-degradation.sh`, `link-ping-helper.sh`, `link-rate-helper.sh` | The fault primitives: process faults through Pumba and Docker, and one netem effect on a container's egress toward chosen addresses; partition plans, rules, effect matrices, preflight and healing; link degradation and its ICMP and transfer probes |
-| `storage-faults.sh` | The [storage stall](#storage-faults): a filesystem of its own for each node's temporary files, its freeze and thaw with their proofs, the preflight that proves the stall on the worker, and its healing and release |
+| `storage-faults.sh` | The [storage stall](#storage-stalls): a filesystem of its own for each node's temporary files, its freeze and thaw with their proofs, the preflight that proves the stall on the worker, and its healing and release |
 | `mixed-plan.sh`, `mixed-plan.jq` | Seeded plan generation, plan validation and default coverage |
-| `verify-*.sh` | The external verifiers: ledgers, the strict delivery verdict, load pacing, Docker events, and crash, pause, partition, degraded-link, recovery, restart, drain, state, repartition, state inspection, clock, mixed, endpoint, lifetimes, graceful-stop, correlator-comparison, outward TLS, node-settings and diagnostic evidence |
+| `verify-*.sh` | The external verifiers: ledgers, the strict delivery verdict, load pacing, Docker events, and crash, pause, partition, degraded-link, recovery, restart, drain, state, repartition, state inspection, clock, mixed, endpoint, lifetimes, graceful-stop, correlator-comparison, database-failure, outward TLS, node-settings and diagnostic evidence |
 | `cluster-status-units.jq`, `ingestor-units.jq` | The units `SHOW CLUSTER STATUS` reports, with their owners, replicas and ownership transitions, and the units `DESCRIBE INGESTOR` reports, with their nodes, readiness and transient errors, as the [repartition](#repartition) scenario and its verifier read them |
 | `state-inspection.sh`, `state-inspection-observation.jq` | The stateful scenario's [state inspection](#state-inspection-during-failover): the statement families it reads, its batches, its four read phases and the observation each typed answer becomes |
 | `burst-load.sh`, `negative-outcomes.sh`, `message-errors.sh`, `events-observer.sh`, `observe-events.sh`, `expected-failure.sh`, `expected-pairs.sh` | The shared harness of [correctness reproductions](#correctness-reproductions): the burst load and its accepted-input ledger, the negative-outcome and message-error counters, the error-event observers that run inside containers of the image, the expected failure of a red run, and the expected pairs of a correlation |
@@ -103,7 +103,7 @@ Bolero obligation, and none of those discharges a suite.
 | `sessions.sh` | The sessions in which a controller starts its runs and its verifier self-check, and the end of what such a session leaves |
 | `cleanup.sh` | Removal of one run's labeled resources, with optional evidence capture |
 | `suite.sh`, `suites.json`, `suite-report.jq` | The suites: catalog, shard budgets, runs, verdict records, summaries and suite cleanup |
-| `compose.yaml`, `compose.diagnostic.yaml`, `compose.outward-tls.yaml`, `compose.node-settings.yaml`, `compose.iceberg-commit-drop.yaml` | The deployment, its diagnostic overlay, the outward TLS overlay of a three-node leader crash, the [node-settings](#node-setting-changes) overlay, and the [iceberg-commit-drop](#iceberg-commit-drop) overlay, which gives each node a staging filesystem of its own and starts the Iceberg destination |
+| `compose.yaml`, `compose.diagnostic.yaml`, `compose.outward-tls.yaml`, `compose.node-settings.yaml`, `compose.database-failure.yaml`, `compose.consensus-failure.yaml`, `compose.iceberg-commit-drop.yaml` | The deployment, its diagnostic overlay, the outward TLS overlay of a three-node leader crash, the [node-settings](#node-setting-changes) overlay, the two [database-failure](#database-failure) overlays, and the [iceberg-commit-drop](#iceberg-commit-drop) overlay, which gives each node a staging filesystem of its own and starts the Iceberg destination |
 | `node-launch.sh` | The launcher a node-settings run starts every node through, which applies the settings the controller chose for that node's next process |
 | `compose.fresh-cluster.yaml`, `compose.fresh-cluster.diagnostic.yaml` | The second cluster that a [fresh-cluster restore](#restore-into-a-fresh-cluster) starts, and its diagnostic overlay |
 | `fixtures/` | The Plexus graphs, record generators, the WASM guest, the ONNX model and an explicit mixed plan |
@@ -184,7 +184,7 @@ digest:
 | RustFS | 1.1.0 | Multi-architecture index digest | The [iceberg-commit-drop](#iceberg-commit-drop) scenario's S3 object store, which holds its Iceberg table's files |
 | AWS CLI | 2.17.65 | Multi-architecture index digest | The creation of that object store's bucket |
 | Apache Iceberg REST catalog fixture | 1.10.1 | Multi-architecture index digest | The same scenario's Iceberg REST catalog |
-| Ubuntu | 24.04 | Multi-architecture index digest | The privileged helper of the [storage stall](#storage-faults), whose `mkfs.ext4`, `mount`, `fsfreeze` and `umount` prepare, freeze, thaw and release a node's staging filesystem |
+| Ubuntu | 24.04 | Multi-architecture index digest | The privileged helper of the [storage stall](#storage-stalls), whose `mkfs.ext4`, `mount`, `fsfreeze` and `umount` prepare, freeze, thaw and release a node's staging filesystem |
 
 Preflight makes each tool image the scenario uses local. It does so before it resolves the Nervix
 image and before it creates any container, pulling a missing image once within a bound, and it
@@ -364,6 +364,7 @@ half of the range. The manifest records the subnet, the dynamic range and the no
 | `tls-probe` | Python | The three-node [leader crash](#crash-scenarios)'s disposable TLS probes of the web console's HTTPS listeners |
 | `postgres` | PostgreSQL | The [lifetimes](#lifetimes) scenario's database, with its data on a tmpfs |
 | `observer` | Alpine | The independent listener observer |
+| `volume-holder` | Alpine | The [database-failure](#database-failure) scenario's holder of the tmpfs volume it isolates one of `nervix-3`'s databases on: it keeps the volume mounted while the node exits and restarts, and the run fills and empties the volume through it |
 | `clock-observer` | Nervix | One domain-clock observer per node |
 | `events-observer` | Nervix | One [error-event observer](#error-events) per node |
 | `object-store` | RustFS | The [iceberg-commit-drop](#iceberg-commit-drop) scenario's S3 object store, which holds its Iceberg table's data and metadata files |
@@ -406,7 +407,8 @@ Each node also has these container settings:
 - `stop_grace_period: 720s`: the node's ten-minute default shutdown timeout and two more minutes for
   its save and teardown, so Docker does not kill a node partway through a normal shutdown
 - the `local` log driver, with two files of 2 MiB
-- one named volume at `/var/lib/nervix`
+- one named volume at `/var/lib/nervix`; a [database-failure](#database-failure) run also mounts
+  `nervix-3`'s database directory and the databases inside it on volumes of their own
 - `RUST_LOG=nervix=info`
 
 The scenarios change only ordinary settings, and they read the deployed values back from Docker
@@ -417,7 +419,7 @@ inspection where a verdict depends on them:
 | Raft heartbeat, and the election window derived from it | 250 ms, so 1.5 to 3 seconds | 1.5 seconds, so 9 to 18 seconds, for `pause-resume`, `--fault owner-pause` and other `--fault voter-pause` deployments outside `domain-time`; 1 second for the one refused process of `prerequisite-refusal` |
 | Node unavailability timeout | 10 seconds | 15 seconds for `pause-resume`, `--fault owner-pause` and `--fault voter-pause` |
 | Raft snapshot entry threshold, covered log entries retained | 10,000; 1,000 | 64; 16 for `stale-follower` |
-| State snapshot interval, replica count | 30 seconds; 0 | 1 second, and on three nodes one replica, for `stateful` and `lifetimes`; 1 second for `returning-branch` and `moved-branch`; one replica for `restore-fault` and `restore-volume` |
+| State snapshot interval, replica count | 30 seconds; 0 | 1 second, and on three nodes one replica, for `stateful`, `database-failure` and `lifetimes`; 1 second for `returning-branch` and `moved-branch`; one replica for `restore-fault` and `restore-volume` |
 | Command retry validity | 15 minutes | 3 minutes for `restore-fault --fault reclamation-owner-crash` |
 | Interconnect relay receive bound | The executor's encoded relay limit | 8,192 bytes, node by node, for `capability-roll` |
 
@@ -523,6 +525,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-acknowledgements` | What [acknowledgements](#acknowledgements) observes, with only the required run tools on the `PATH`: the refused oversized row in node 1's log, and not a log without it, one Docker could not read, or a refusal of another relay's row or for another node; both rows at the junction; the oversized source's replay; the healthy source's acknowledgement; and the output row. Also a wait that needs a program the host does not have, which ends as a setup error naming it, and one whose container lacks a program, which times out |
 | `just test-chaos-key-failures` | The option rules of [key-failures](#key-failures), its fixture generator, its strict verdict with expected failures on the fixed deduplicator and reorderer and on one that gives every failing record the same empty key, and the one verdict it combines from both outputs, which fails with either and names the path of every symptom |
 | `just test-chaos-credential-renewal` | The option rules of [credential-renewal](#credential-renewal), its in-place replacement of a mounted file, its certificate probe against local TLS 1.3 servers that ask for a client certificate, and its verdict over passing evidence, each symptom and evidence that cannot be judged |
+| `just test-chaos-database-failure` | The option rules of [database-failure](#database-failure), the overlays that isolate one database of `nervix-3` on its held tmpfs volume, rendered by the Compose plugin without a daemon, and the verdict of its storage fault over recorded observations, the expected failure of an image that keeps the failed node alive included |
 | `just test-chaos-graceful-stop` | The option rules of [graceful-stop](#graceful-stop), its fixture generator, and the verdict of its `STOP` answer on a plain answer, one saying nothing was cut, a silent cut, a reported cut, an enforced stop and a refused one |
 | `just test-chaos-stopped-intake` | The option rules of [stopped-intake](#stopped-intake), its payload generator, and its verdict on an exact delivery and on one that lost every record the ingestor held when the stop arrived |
 | `just test-chaos-stopped-poll` | The option rules of [stopped-poll](#stopped-poll), its answer generator, its Prometheus server, which gives each answer to one query and records a reader that left early, the samples it counts as accepted, and its verdict on an exact delivery and on one that lost the answer the stop met |
@@ -705,7 +708,8 @@ load](#burst-loads) declares no interval, so it has no pacing verdict.
 ### Common Rules
 
 **Faults.** Every fault comes from a digest-pinned Pumba container, from the pinned storage helper
-for a [storage stall](#storage-faults), or from Docker itself for an explicit start.
+for a [storage stall](#storage-stalls), or from Docker itself for an explicit start or for a
+[full volume](#full-volumes), which a Docker exec in the run's own volume-holder container fills.
 
 **Targets.**
 
@@ -974,6 +978,11 @@ against a built image, which ends before any node starts.
 
 ### Storage Faults
 
+A storage fault breaks the storage under one node. A [storage stall](#storage-stalls) holds the
+node's writes inside the kernel, and a [full volume](#full-volumes) refuses them.
+
+#### Storage Stalls
+
 A storage stall holds every write to one node's temporary files inside the kernel. It touches
 neither the node's process nor its image. `storage-faults.sh` owns it, and the
 [iceberg-commit-drop](#iceberg-commit-drop) scenario uses it.
@@ -1004,6 +1013,25 @@ error.
 or stops a node, and records `diagnostics/storage-heal.txt`. Once the run's containers are gone,
 `just chaos cleanup` thaws, unmounts and removes every filesystem of the run that the host still has
 mounted, so a run interrupted before its own trap leaves none behind either.
+
+#### Full Volumes
+
+The [database-failure](#database-failure) scenario isolates one local database of `nervix-3` on a
+size-limited tmpfs volume of its own, which the run-owned `volume-holder` container keeps mounted.
+Docker discards a tmpfs volume once no container uses it, so without the holder the database would
+not survive the node's exit; with it, the database survives the exit and the restart as a disk
+volume does across a process exit. A power loss of the host is outside the claim.
+
+- **Fill.** A Docker exec in the holder writes one file into the volume with `dd` until the kernel
+  refuses another byte. The fill must end with `No space left on device`, and the holder's
+  filesystem statistics must then report no free block. Only that volume fills: every other node,
+  the other databases of `nervix-3` and its resource store keep their own volumes.
+- **Heal.** A Docker exec removes the file, and the volume must report free blocks again before
+  the run starts the node. A run that ends any other way removes the file in its exit trap, before
+  it starts a stopped node or captures diagnostics.
+- **Proof of effect.** The fill holds until the run heals it. A node that keeps running is observed
+  while the fill holds, and an observation in which the node's durable progress advances on the
+  full volume means the fault did not take effect, which the verdict refuses to judge.
 
 ### The Live Docker Event Recording
 
@@ -1063,6 +1091,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `prerequisite-refusal` | 3 | A graceful stop of a follower, a start with a Raft heartbeat outside the compatibility bound, and its return | 1 s | 1,000, 1,800 s |
 | `credential-renewal` | 3 | None; four SIGHUP file reloads: unchanged files, interconnect credentials renewed from the run's authority, a key that does not match its certificate, and its correction | 1 s | 1,000, 1,800 s |
 | `stateful` | 1 or 3; one node only with no fault or a cluster restart; `--inspect-state` three nodes with an owner crash | None, or a crash, pause or partition of the state owner, or a cluster restart | 1 s, and `state-load` at 1 s | 1,000, 2,700 s |
+| `database-failure` | 3 | The stateful graph on `nervix-3` while its node database volume, or with `--fault consensus-volume` its consensus database volume, is filled; a node that keeps running is observed, then killed as planned | 1 s, and `state-load` at 1 s | 1,000, 2,700 s |
 | `repartition` | 3 | A change of the stateful parametrizer's partition count, declared or inherited, then none, or a crash of the node holding the moving keys or of the node claiming them before the change retires; or inherited sources grown one after the other, with a crash of that holder, that claimant or the leader while their counts disagree | 1 s, and `state-load` at 1 s | 1,000, 2,700 s |
 | `endpoints` | 1 or 3; one node only with no fault or a cluster restart | None, or a crash or partition of the endpoint owner, or a cluster restart | 1 s, and HTTP endpoint intake at 250 ms | 1,000, 1,800 s |
 | `binding-endpoints` | 1 or 3; one node only with no fault or a cluster restart | None, graceful owner stop/restart, owner crash/restart, or cluster restart | 1 s, and typed package submissions at 250 ms | 1,000 baseline records plus 400 binding records, 1,800 s |
@@ -1083,7 +1112,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `observed-handoff` | 3 | None; 25 ms on every link between two nodes while one transaction moves a Kafka reader's 32 instances and makes the leader observe their topic again, three times | 1 s, and a burst of one record per partition before and after every change | 180, 1,200 s |
 | `paused-endpoint` | 1 or 3 | None; thirty statements, one at a time, that each pause the domain of an HTTP endpoint and rebuild it | 1 s, and HTTP posts at about 200 a second, each sent once | 180, 1,200 s |
 | `stopped-requests` | 1 or 3 | None; twelve `STOP`s of the domain of an HTTP endpoint, each while every node decodes a request whose sender waits for its outcome, with a `START` after each but the last | 1 s, and one HTTP request after another from each of three senders | 1,000, 1,200 s |
-| `iceberg-commit-drop` | 1 or 3 | A [storage stall](#storage-faults) of the Iceberg emitter's node, during which the catalog applies the commit of every record and `DROP EMITTER` follows | 1 s, and eight HTTP posts at once, each sent once and waiting for the table | 300, 1,200 s |
+| `iceberg-commit-drop` | 1 or 3 | A [storage stall](#storage-stalls) of the Iceberg emitter's node, during which the catalog applies the commit of every record and `DROP EMITTER` follows | 1 s, and eight HTTP posts at once, each sent once and waiting for the table | 300, 1,200 s |
 
 A fixture runs out when the load has produced its last record, so its size bounds how long faults
 can be observed:
@@ -4108,6 +4137,89 @@ last step.
 `just test-chaos-returning-branch` checks the option rules, the record generator, the expected
 results and the verdict without Docker.
 
+### Database Failure
+
+`just chaos run database-failure --image IMAGE` reproduces a node that keeps running after one of
+its local databases can no longer write. It runs the [stateful](#stateful) graph, milestone,
+recovery and processor verdicts on three nodes, places the stateful work on `nervix-3`, and replaces
+the stateful fault with a [storage fault](#full-volumes) on `nervix-3`'s own volume. That node is
+the one the deployment isolates, so the scenario takes no `--fault-node`.
+
+- `--fault node-volume`, the default, fills the volume of the node database, where the state owner
+  writes its runtime state checkpoints every second.
+- `--fault consensus-volume` fills the volume of the consensus database instead. While it waits for
+  `nervix-3` to end, and through the stall window, the run commits a resource canary through
+  another node every five seconds, each bounded to five seconds, so `nervix-3` keeps having to
+  append to its Raft log. A voter whose consensus stopped can leave a canary unanswered; only the
+  appends matter. A consensus write that fails may still have reached the log, so the run never
+  treats the failed write as absent: recovery reads the log back.
+
+**The deployment.** `compose.database-failure.yaml` mounts `nervix-3`'s database directory on a
+256 MiB tmpfs volume, with the consensus database and the resource store on ordinary volumes inside
+it; `compose.consensus-failure.yaml` mounts the database directory on an ordinary volume and the
+consensus database on the tmpfs volume. The holder gives the ordinary volumes to the image's user
+before the node starts, because Docker creates a nested mount point as root. A node's database
+volume must hold every resource quota, so for the node volume the bootstrapping node seeds
+`RESOURCE_MAX_ARCHIVE_BYTES` and `RESOURCE_MAX_EXTRACTED_BYTES` of 64 MiB; the fixtures' resources
+are far smaller. `manifest.json` records the volume size and the seeds under `deployment`.
+
+**The fault.** The milestone and the volatile interval run as in the stateful scenario. While the
+load holds, the run reads durable progress, then releases the load as the fault begins and fills the
+volume, so the graph keeps advancing on a database that refuses writes. The first write that needs
+a new page fails. A few writes may still fit the partly written last page of a file, so the failure
+can follow the fill by a few seconds, and those writes are durable.
+
+**The node must end at once.** The run waits 30 seconds for `nervix-3` to end by itself. Its
+checkpoints and Raft appends follow the load and the canaries within seconds, so the bound leaves
+room for a loaded worker. A node that ends must end with status 1 and the report
+`fatal failure requires immediate process exit: cause=local node database`, or
+`cause=local consensus database` for the consensus volume. Its die event without a kill, then the
+explicit start, are the only node lifecycle events the run allows.
+
+**A node still running at the bound is the defect.** The run observes its durable progress for
+20 more seconds, in which 20 records arrive, while the fill holds:
+
+- for the node volume, the stateful source's end, the stateful group's committed offset, the owner
+  of `chaos_counter` and the committed revision of every branch checkpoint, which
+  `SHOW WASM PROCESSOR chaos_counter STATE` reports through another node
+- for the consensus volume, `nervix-3`'s own Raft log and applied indexes and the other nodes' log
+
+It then ends the node with a planned Pumba SIGKILL, proven as a [crash](#process-faults) is, so the
+run still reaches its recovery and verdicts; the kill, its exit 137 and the explicit start are then
+the allowed lifecycle events.
+
+Either way the run reads durable progress again once the node has ended, runs the stateful
+failover checks, holds the outage for `--outage-seconds`, heals the volume, starts the same container
+and requires it to serve. The stateful recovery and every processor verdict then judge the rest: the
+node recovers from what reached its volume, and the graph keeps the stateful delivery semantics.
+
+**No acknowledged save after the failure.** The writes that fit the last page make the moment of the
+fill the wrong boundary, so the run judges acknowledgements against the state that recovery
+restores. The counter verdict requires every guest count after recovery to reach at least its
+branch index, so an input the failed node acknowledged without saving would show as a count below
+its index. On an image that keeps the node alive, the stall window also tells whether the stateful
+group committed input that no checkpoint saved.
+
+**The verdict.** `verify-database-failure.sh` names:
+
+| Symptom | When |
+| --- | --- |
+| `node-kept-running` | `nervix-3` was still running when the 30-second bound expired |
+| `durable-progress-stalled` | While it kept running and owned the work, the source advanced and neither the committed offset nor any committed checkpoint revision did; for the consensus volume, the other nodes' log advanced while `nervix-3`'s log and applied indexes did not, or it no longer reported them |
+| `acknowledged-after-failure` | The committed offset advanced while no committed checkpoint revision did, so acknowledgements outran saves |
+| `fatal-exit-unreported` | The node ended by itself, but not with status 1 or without the report naming its database |
+
+The verdict cannot be judged, and the run fails as an observation failure, when the fill did not
+hold through the stall window, when the source or the other nodes' log did not advance during it,
+or when the node kept making durable progress on the full volume. Work that left the node during
+the window is not judged there. `stateful/database-failure/` keeps the fill and heal, the
+observations, the node log and the planned kill; `stateful/verdict-database-failure.json` keeps the
+verdict, and `results/database-failure-progress.json` the stateful progress with it.
+
+A red run on the image of the base revision records
+`--expect-failure node-kept-running,durable-progress-stalled`; the fix then passes without it. The
+scenario is in no suite.
+
 ### Moved Branch
 
 ```bash
@@ -4481,7 +4593,7 @@ endpoint's verdict on its record. A post waits up to ten minutes for its answer.
    its status `OK`.
 2. The client posts the eight records. Within 60 seconds the owner's
    `nervix_emitter_work_messages{state="staged"}` reports all of them staged.
-3. The [storage stall](#storage-faults) freezes the owner's staging filesystem, and the table must
+3. The [storage stall](#storage-stalls) freezes the owner's staging filesystem, and the table must
    still be empty.
 4. Within 90 seconds the table's current snapshot must hold every record. The catalog has applied
    the commit, whose removal of its staging file now waits in the kernel.
@@ -5070,14 +5182,14 @@ shards:
 | 2 | `mixed-seed-45` (seed 45, `temporary-quorum-loss`) 60; `relocated-chain` 15; `leader-crash-1` 6; `leader-crash-3` 7; `follower-crash` 5; `observed-handoff` 12 |
 | 3 | `mixed-seed-136` (seed 136, `temporary-quorum-loss`) 60; `ingestor-owner-crash` 6; `ingestor-instances-owner-crash` 7; `emitter-owner-crash` 5; `stale-follower` 4; `former-owner-restart` 10 |
 | 4 | `mixed-rotating-preserve` 60; `rolling-restart-1` 5; `rolling-restart-3` 7; `backup-1` 4; `backup-3` 4; `paused-endpoint-1` 12 |
-| 5 | `mixed-rotating-temporary` 60; `mixed-burst-loss-leader-peer` 15; `pause-resume` 14 |
+| 5 | `mixed-rotating-temporary` 60; `mixed-burst-loss-leader-peer` 15; `pause-resume` 14; `database-failure-node-volume` (`--fault node-volume`) 20 |
 | 6 | `partition-follower` 9; `partition-asymmetric` 7; `partition-leader` 7; `partition-quorum-loss` 8; `degraded-delay`, `degraded-jitter`, `degraded-random-loss`, `degraded-burst-loss`, `degraded-rate-limit`, `degraded-combined` 10 each; `stopped-poll-1` 10 |
 | 7 | `domain-time-1` 7; `domain-time-1-cluster-restart` 8; `domain-time-3` 7; `domain-time-3-cluster-restart` 10; `domain-time-3-voter-crash` 12; `domain-time-3-voter-pause` 20; `domain-time-3-voter-stop` 15; `paused-endpoint-3` 12; `stopped-poll-3` 12 |
 | 8 | `stateful-1` 20; `stateful-1-cluster-restart` 22; `stateful-3` 20; `stateful-3-owner-crash` 20; `stopped-intake-3` 12 |
 | 9 | `stateful-3-owner-pause` 20; `stateful-3-owner-partition` 25; `stateful-3-cluster-restart` 22; `domain-time-3-voter-partition` 25 |
 | 10 | `backup-cycles-1` 10; `backup-cycles-3` 12; `restore-into-fresh-cluster` 12; `backup-under-owner-crash` 14; `restore-under-leader-crash` 12; `restore-under-owner-crash` 11; `restore-staging-volume` 11; `stopped-requests-3` 12 |
 | 11 | `backup-under-leader-crash` 14; `backup-under-partition` 15; `rolling-restart-during-backup-stream` 20; `restore-under-leader-partition` 20; `restore-reclamation-under-owner-crash` 19; `iceberg-commit-drop-3` 8 |
-| 12 | `endpoints-1` 10; `endpoints-1-cluster-restart` 12; `endpoints-3` 10; `endpoints-3-owner-crash`, `endpoints-3-owner-partition`, `endpoints-3-cluster-restart` 12 each; `repartition-group-claimant-crash` (`--partitioning inherited-group --fault claimant-crash`) 21 |
+| 12 | `endpoints-1` 10; `endpoints-1-cluster-restart` 12; `endpoints-3` 10; `endpoints-3-owner-crash`, `endpoints-3-owner-partition`, `endpoints-3-cluster-restart` 12 each; `repartition-group-claimant-crash` (`--partitioning inherited-group --fault claimant-crash`) 21; `database-failure-consensus-volume` (`--fault consensus-volume`) 20 |
 | 13 | `lifetimes-1` 20; `lifetimes-1-cluster-restart` 22; `lifetimes-3` 22; `repartition-inherited-holder-crash` (`--partitioning inherited --fault holder-crash`) 20; `returning-branch` 15 |
 | 14 | `lifetimes-3-owner-crash`, `lifetimes-3-owner-partition`, `lifetimes-3-cluster-restart` 25 each; `repartition-sequential-group-holder-crash` (`--partitioning inherited-group --growth sequential --fault holder-crash`) 23; `credential-renewal` 8 |
 | 15 | `stateful-partitions-3-owner-crash` 25; `inspection-partitions-3-owner-crash` 30; `alteration-handover` 12; `repartition-holder-crash` 20; `iceberg-commit-drop-1` 8 |
@@ -5146,6 +5258,13 @@ A few soak entries need explanation:
   They join soak shards 4 and 7, the lightest, with 12 minutes each. On a developer worker, runs
   against the image of the base revision took under six minutes, the verifier self-check included.
   The first runs on the CI worker against the image of the fix measure them again.
+- **`database-failure-node-volume` and `database-failure-consensus-volume`.** The chaos
+  reproduction of [Fatal Stops 02](https://app.clickup.com/t/1k5v1m770mz), on the node database and
+  on the consensus database, so a node that keeps running on a local database that refuses writes
+  cannot return unnoticed. They join soak shards 5 and 12, the lightest, with 20 minutes each. On a
+  developer worker, runs against the image of the fix took 11 to 14 minutes, the verifier self-check
+  included. On the CI worker, against the image of the fix, they took 7 minutes 32 seconds and
+  6 minutes 52 seconds.
 - **`stopped-requests-1` and `stopped-requests-3`.** The chaos reproduction of [Give an HTTP request
   admitted before a STOP its real answer](https://app.clickup.com/t/1k5v1m7944f), on one node and on
   three, so a stop that cuts a request its endpoint let in cannot return unnoticed. They join soak
@@ -5518,7 +5637,7 @@ Its limits:
   domain's traffic.
 - **Pause.** A pause is Docker's freeze of a container's processes; it is not a signal the process
   observes.
-- **Storage stalls.** A [storage stall](#storage-faults) holds the writes to one node's temporary
+- **Storage stalls.** A [storage stall](#storage-stalls) holds the writes to one node's temporary
   files in the kernel until the thaw. It is neither a slow nor a failing disk, and it holds no
   other storage of the node.
 - **Iceberg tables.** No pinned tool reads an Iceberg table's Parquet files, so the

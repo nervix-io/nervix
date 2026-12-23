@@ -17,6 +17,8 @@
     )
 )]
 
+use nervix_models::LocalDatabaseOperation;
+
 use super::*;
 
 /// Layout size of one persisted checkpoint segment.
@@ -257,6 +259,7 @@ pub(super) fn indexed_revision(
 /// One current checkpoint has exactly one revision-index entry in the same database view.
 /// Comparing revisions never loads or decodes the retained payload.
 pub(super) fn latest_indexed_revision(
+    failures: &StoreFailures,
     view: &fjall::Snapshot,
     latest: &Keyspace,
     index: &Keyspace,
@@ -269,6 +272,7 @@ pub(super) fn latest_indexed_revision(
         Some(item) => {
             let key = item
                 .key()
+                .stop_on_failure(failures, LocalDatabaseOperation::Iterate)
                 .change_context(RuntimePersistenceError::ReadValue)?;
             Some(indexed_revision(placement_key, &key)?)
         }
@@ -276,11 +280,13 @@ pub(super) fn latest_indexed_revision(
     };
     if let Some(item) = entries.next() {
         item.key()
+            .stop_on_failure(failures, LocalDatabaseOperation::Iterate)
             .change_context(RuntimePersistenceError::ReadValue)?;
         return Err(Report::new(RuntimePersistenceError::InvalidStorageFormat));
     }
     if view
         .size_of(latest, placement_key)
+        .stop_on_failure(failures, LocalDatabaseOperation::Read)
         .change_context(RuntimePersistenceError::ReadValue)?
         .is_some()
         != revision.is_some()
@@ -435,11 +441,13 @@ impl CheckpointChunkSet<'_> {
 
     pub(super) fn is_selected(
         &self,
+        failures: &StoreFailures,
         view: &fjall::Snapshot,
         latest: &Keyspace,
     ) -> error_stack::Result<bool, RuntimePersistenceError> {
         let Some(bytes) = view
             .size_of(latest, self.placement_key)
+            .stop_on_failure(failures, LocalDatabaseOperation::Read)
             .change_context(RuntimePersistenceError::ReadValue)?
         else {
             return Ok(false);
@@ -452,6 +460,7 @@ impl CheckpointChunkSet<'_> {
         }
         let raw = view
             .get(latest, self.placement_key)
+            .stop_on_failure(failures, LocalDatabaseOperation::Read)
             .change_context(RuntimePersistenceError::ReadValue)?
             .ok_or(RuntimePersistenceError::ReadValue)?;
         match StoredCheckpoint::decode(&raw)? {
@@ -484,6 +493,7 @@ pub(super) fn check_placement_bound(
 )]
 /// Non-security BLAKE3: checks node-owned checkpoint chunks against their selected metadata.
 pub(super) fn visit_chunks(
+    failures: &StoreFailures,
     view: &impl Readable,
     chunks: &Keyspace,
     placement_key: &[u8],
@@ -499,9 +509,12 @@ pub(super) fn visit_chunks(
     let mut offset = 0_u64;
     let mut hasher = blake3::Hasher::new();
     for item in view.prefix(chunks, &prefix) {
-        let (key, bytes) = item.into_inner().map_err(|cause| {
-            Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
-        })?;
+        let (key, bytes) = item
+            .into_inner()
+            .stop_on_failure(failures, LocalDatabaseOperation::Iterate)
+            .map_err(|cause| {
+                Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
+            })?;
         let Some(suffix) = key.strip_prefix(prefix.as_slice()) else {
             return Err(Report::new(
                 RuntimePersistenceError::InvalidCheckpointChunks,
@@ -540,6 +553,7 @@ pub(super) fn visit_chunks(
 }
 
 pub(super) fn read_checkpoint(
+    failures: &StoreFailures,
     view: &impl Readable,
     chunks: &Keyspace,
     placement_key: &[u8],
@@ -560,10 +574,17 @@ pub(super) fn read_checkpoint(
             payload.try_reserve_exact(capacity).map_err(|cause| {
                 Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
             })?;
-            visit_chunks(view, chunks, placement_key, &checkpoint, |bytes| {
-                payload.extend_from_slice(bytes);
-                Ok(())
-            })?;
+            visit_chunks(
+                failures,
+                view,
+                chunks,
+                placement_key,
+                &checkpoint,
+                |bytes| {
+                    payload.extend_from_slice(bytes);
+                    Ok(())
+                },
+            )?;
             Ok(PersistedRuntimeStateEntry {
                 lineage,
                 lsm,
@@ -583,6 +604,7 @@ pub(super) fn read_checkpoint(
     )
 )]
 pub(super) fn remove_bounded(
+    failures: &StoreFailures,
     db: &Database,
     keyspace: &Keyspace,
     prefix: &[u8],
@@ -594,9 +616,12 @@ pub(super) fn remove_bounded(
     let mut reclaimed = 0_u64;
     for item in keyspace.prefix(prefix) {
         check()?;
-        let key = item.key().map_err(|cause| {
-            Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
-        })?;
+        let key = item
+            .key()
+            .stop_on_failure(failures, LocalDatabaseOperation::Iterate)
+            .map_err(|cause| {
+                Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
+            })?;
         if !select(&key)? {
             continue;
         }
@@ -607,6 +632,7 @@ pub(super) fn remove_bounded(
         }
         let value_bytes = keyspace
             .size_of(&key)
+            .stop_on_failure(failures, LocalDatabaseOperation::Read)
             .change_context(RuntimePersistenceError::ReadValue)?
             .ok_or(RuntimePersistenceError::ReadValue)?;
         let key_value_bytes = u64::try_from(key.len())
@@ -621,17 +647,23 @@ pub(super) fn remove_bounded(
             .ok_or(RuntimePersistenceError::WriteValue)?;
         batch.remove(keyspace, key);
         if bytes >= DELETE_BATCH_BYTES {
-            batch.commit().map_err(|cause| {
-                Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
-            })?;
+            batch
+                .commit()
+                .stop_on_failure(failures, LocalDatabaseOperation::Write)
+                .map_err(|cause| {
+                    Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
+                })?;
             batch = db.batch();
             bytes = 0;
         }
     }
     if bytes > 0 {
-        batch.commit().map_err(|cause| {
-            Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
-        })?;
+        batch
+            .commit()
+            .stop_on_failure(failures, LocalDatabaseOperation::Write)
+            .map_err(|cause| {
+                Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
+            })?;
     }
     Ok(reclaimed)
 }
