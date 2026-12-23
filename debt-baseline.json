@@ -57,7 +57,7 @@
     "nervix_server::runtime::branch_runtime::entrypoint::{impl#0}::flush_due::keys",
     "nervix_server::runtime::branch_runtime::evict_branches_to_capacity::evicted_keys",
     "nervix_server::runtime::branch_runtime::expire_branches::expired_keys",
-    "nervix_server::runtime::branch_runtime::{impl#4}::new::instances",
+    "nervix_server::runtime::branch_runtime::{impl#5}::new::instances",
     "nervix_server::runtime::generator::{impl#8}::spawn_generator_task::active_branch_keys",
     "nervix_server::runtime::generator::{impl#8}::spawn_generator_task::branch_states",
     "nervix_server::runtime::generator::{impl#8}::spawn_generator_task::latest_state",
