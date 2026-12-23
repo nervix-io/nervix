@@ -1085,6 +1085,8 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/replaced-replica-self-test.sh"
 "${script_dir}/relocated-chain-self-test.sh"
 "${script_dir}/observed-handoff-self-test.sh"
+"${script_dir}/traded-keys-self-test.sh"
+"${script_dir}/new-keys-self-test.sh"
 "${script_dir}/paused-endpoint-self-test.sh"
 "${script_dir}/stopped-requests-self-test.sh"
 "${script_dir}/iceberg-commit-drop-self-test.sh"
