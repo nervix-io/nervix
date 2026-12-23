@@ -43,7 +43,8 @@ Usage:
   just chaos run window-result --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run window-terminal --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run returning-branch --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
-  just chaos run moved-branch --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run moved-branch --image IMAGE [--nodes 1|3] [--fault cluster-restart|holder-crash]
+      [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run relocated-chain --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run observed-handoff --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run paused-endpoint --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -237,9 +238,10 @@ window-terminal  Burst loads from an acknowledged and an unacknowledged Kafka so
 returning-branch  A window branch that returns after its key's former branch ended, and a crash of
                   every node that leaves a list of branches older than the returning branch's saved
                   window, judged by an exact result ledger (one-node, three-node by default)
-moved-branch  Window branches that a partition count change moves to new partitions, and a crash of
-              every node before those partitions' next regular save of their lists of branches,
-              judged by an exact result ledger (one-node, three-node by default)
+moved-branch  Branches that a partition count change moves to new partitions, and a crash of every
+              node, or of the former partitions' node alone, before the partitions' next regular
+              save, judged by an exact result ledger and by the branches every partition says it
+              holds (one-node, three-node by default)
 relocated-chain  Planned moves while readings are on their way to a window: a collecting junction
                  together with the window it feeds, from two servers, and a window alone under a
                  flood, judged by the exact result ledger of each window (three-node)

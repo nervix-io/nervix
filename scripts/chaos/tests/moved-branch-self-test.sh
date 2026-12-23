@@ -2,9 +2,10 @@
 set -euo pipefail
 
 # Self-test of the moved-branch scenario: its option checks, its record generator, the moves it waits
-# for before the crash and after it, the results it expects from the accepted records, the readings it
-# names as lost, and its strict verdict over synthetic ledgers. Every check runs without Docker or a
-# product image.
+# for before the crash and after it, the node it puts the former partitions on and the placement it
+# requires, when a crash still comes in time, the results it expects from the accepted records, the
+# readings it names as lost, the partitions it names as having brought a branch back, and its strict
+# verdict over synthetic ledgers. Every check runs without Docker or a product image.
 
 chaos_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tmp_dir="$(mktemp -d)"
@@ -29,12 +30,19 @@ expect_setup_rejection() {
 # --- Options -------------------------------------------------------------------------------------
 
 grep -Fq 'moved-branch' <<<"$("${chaos_dir}/chaos.sh" list)" || fail 'scenario list omits moved-branch'
-expect_setup_rejection 'moved-branch takes no fault' '--fault applies only to' \
+expect_setup_rejection 'the fault names the nodes the crash kills' \
+    '--fault for moved-branch must be cluster-restart or holder-crash, not owner-crash' \
     "${chaos_dir}/run-baseline.sh" --scenario moved-branch --image fixture --fault owner-crash
+expect_setup_rejection 'a moved-branch run always crashes nodes' \
+    '--fault for moved-branch must be cluster-restart or holder-crash, not none' \
+    "${chaos_dir}/run-baseline.sh" --scenario moved-branch --image fixture --fault none
+expect_setup_rejection 'one node cannot keep the former and the new partitions apart' \
+    'holder-crash requires --nodes 3' \
+    "${chaos_dir}/run-baseline.sh" --scenario moved-branch --image fixture --nodes 1 --fault holder-crash
 expect_setup_rejection 'an expected failure names a symptom of the scenario' \
     'moved-branch names no symptom returning-row-lost' \
     "${chaos_dir}/run-baseline.sh" --scenario moved-branch --image fixture \
-    --expect-failure readings-lost,returning-row-lost
+    --expect-failure readings-lost,branches-returned,returning-row-lost
 
 # --- The record generator ------------------------------------------------------------------------
 
@@ -59,56 +67,172 @@ jq -e -s '(map(.event_id) | unique | length) == 21 and all(.value == .sequence)
 
 # --- The moves -----------------------------------------------------------------------------------
 
+# Every partition once the branches of the move step and every row moved, as a holder-crash run whose
+# holder is node-3 places them: by entity and partition, its owner and its counts.
+jq -n '
+    def counts($held; $claimed): "held=\($held) claiming=0 waiting=0 claimed=\($claimed)";
+    [["window_processor moved_window", {"2": 1}, {"4": 1, "7": 2}],
+     ["relay moved_input", {}, {"4": 1, "6": 1, "7": 2}]]
+    | map(. as [$entity, $held, $claimed] | range(0; 8) as $partition
+          | {key: "\($entity) partition \($partition)",
+             value: {owner: (if $partition < 4 then "node-3" elif $partition % 2 == 0 then "node-1" else "node-2" end),
+                     counts: counts($held["\($partition)"] // 0; $claimed["\($partition)"] // 0)}})
+    | from_entries' >"${tmp_dir}/moved.json"
+
 (
-    # The rules read one description, which the test writes in place of the CLI's answer.
+    # The rules read one answer, which the test writes in place of the CLI's.
     script_dir="${chaos_dir}"
     artifact_dir="${tmp_dir}"
+    scenario=moved-branch
     # shellcheck source=../moved-branch-scenario.sh
     source "${chaos_dir}/moved-branch-scenario.sh"
+    case_dir="${tmp_dir}/case"
+    mkdir -p "${case_dir}/placement"
     description="${tmp_dir}/description.txt"
     run_cli() {
-        [[ "$1" == chaos_moved && "$2" == 'DESCRIBE PARAMETRIZER by_moved_key;' ]] || return 1
+        [[ "$1" == chaos_moved && "$2" == 'DESCRIBE PARAMETRIZER by_moved_key;' && -n "$3" ]] || return 1
         cat "${description}"
     }
-    # The window's partitions with the COUNTS of partition CHANGED in place of the settled ones.
+    epoch_ms() {
+        printf '1\n'
+    }
+    # Writes the description of the open change, with the unit lines the jq filter EDIT makes of the
+    # settled ones.
     describe_moves() {
-        local changed="$1"
-        local counts="$2"
-        printf '%s\n' 'parametrizer: by_moved_key' 'partitions: 8' 'partition epoch: 2' 'previous partitions: 4'
-        local partition settled
-        for partition in 0 1 2 3 4 5 6 7; do
-            settled="${moved_branch_counts[${partition}]:-held=0 claiming=0 waiting=0 claimed=0}"
-            if [[ "${partition}" == "${changed}" ]]; then
-                settled="${counts}"
-            fi
-            printf 'window_processor moved_window partition %s: owner=node-1 %s\n' "${partition}" "${settled}"
-        done
+        local edit="${1:-.}"
+        printf '%s\n' 'parametrizer: by_moved_key' 'partitions: 8' 'partition epoch: 2' \
+            'previous partitions: 4' >"${description}"
+        jq -r "${edit} | to_entries[] | \"\\(.key): owner=\\(.value.owner) \\(.value.counts)\"" \
+            "${tmp_dir}/moved.json" >>"${description}"
+    }
+    # Describes the open change with COUNTS in place of those of UNIT.
+    describe_unit() {
+        describe_moves ".[\"$1\"].counts = \"$2\""
     }
     taken_over() {
-        moved_branch_taken_over "${tmp_dir}/taken-over.txt"
+        moved_branch_taken_over "${case_dir}/before-crash" "$@"
     }
 
-    describe_moves none '' >"${description}"
-    taken_over || fail 'the settled moves are not taken as such'
-    describe_moves 7 'held=0 claiming=0 waiting=0 claimed=1' >"${description}"
-    taken_over && fail 'one branch of two in partition 7 passes for both'
-    describe_moves 4 'held=0 claiming=0 waiting=1 claimed=1' >"${description}"
-    taken_over && fail 'a reading that still waits for its branch passes for a settled move'
-    describe_moves 3 'held=1 claiming=0 waiting=0 claimed=0' >"${description}"
-    taken_over && fail 'a former partition that still holds a branch passes for one that gave it up'
-    describe_moves 2 'held=0 claiming=0 waiting=0 claimed=0' >"${description}"
-    taken_over && fail 'alpha may move before the crash'
-    describe_moves none '' | grep -v '^previous partitions' >"${description}"
-    taken_over && fail 'a change that finished passes for an open one'
+    describe_moves
+    taken_over windows || fail 'the settled moves of the windows are not taken as such'
+    taken_over rows || fail 'the settled moves of the rows are not taken as such'
+    taken_over windows rows || fail 'the settled moves are not taken as such'
+    taken_over readings && fail 'a part the graph does not have passes for one that moved'
+    describe_unit 'window_processor moved_window partition 7' 'held=0 claiming=0 waiting=0 claimed=1'
+    taken_over windows && fail 'one branch of two in partition 7 passes for both'
+    describe_unit 'window_processor moved_window partition 4' 'held=0 claiming=0 waiting=1 claimed=1'
+    taken_over windows && fail 'a reading that still waits for its branch passes for a settled move'
+    describe_unit 'window_processor moved_window partition 3' 'held=1 claiming=0 waiting=0 claimed=0'
+    taken_over windows rows && fail 'a former partition that still holds a branch passes for one that gave it up'
+    taken_over rows || fail 'a window that did not move yet holds up the rows'
+    describe_unit 'window_processor moved_window partition 2' 'held=0 claiming=0 waiting=0 claimed=0'
+    taken_over windows && fail 'alpha may move before the crash'
+    describe_unit 'window_processor moved_window partition 0' 'unavailable (not_ready)'
+    taken_over windows && fail 'a partition that did not answer passes for one that gave its branch up'
+    describe_unit 'relay moved_input partition 2' 'held=1 claiming=0 waiting=0 claimed=0'
+    taken_over windows rows && fail 'a former partition that still holds a row passes for one that gave it up'
+    taken_over windows || fail 'a row that did not move yet holds up the windows'
+    describe_moves
+    sed -i '/^previous partitions/d' "${description}"
+    taken_over windows && fail 'a change that finished passes for an open one'
+
+    # What the partitions hold right before the crash, and at any time after it.
+    describe_moves
+    taken_over windows rows || fail 'the settled moves are no longer taken as such'
+    moved_branch_note_holdings "${case_dir}" before-crash "${case_dir}/before-crash"
+    answer() {
+        moved_branch_partitions_answer "${case_dir}" "${case_dir}/after-crash"
+    }
+    describe_unit 'relay moved_input partition 0' 'unavailable (not_ready)'
+    answer && fail 'a partition that does not answer yet passes for one that does'
+    describe_unit 'window_processor moved_window partition 3' 'held=2 claiming=0 waiting=0 claimed=0'
+    answer || fail 'every partition answered, and the run still waits'
+    jq -e -s '
+        map(.moment) == ["before-crash", "after-crash", "after-crash"]
+        and (map(.units | length) | unique) == [16]
+        and (.[2].units | map(select(.held == 2)) | map([.name, .unit])) == [["moved_window", 3]]
+    ' "${case_dir}/holdings.ndjson" >/dev/null || fail 'the ledger does not hold every description'
 
     finished() {
-        moved_branch_change_finished "${tmp_dir}/finished.txt"
+        moved_branch_change_finished "${case_dir}" "${case_dir}/change-finished"
     }
-    finished || fail 'a parametrizer without previous partitions still changes'
-    describe_moves none '' >"${description}"
+    describe_moves
     finished && fail 'a change with previous partitions passes for a finished one'
+    printf '%s\n' 'partitions: 8' 'partition epoch: 2' >"${description}"
+    finished || fail 'a parametrizer without previous partitions still changes'
     printf '%s\n' 'partitions: 4' 'partition epoch: 1' >"${description}"
     finished && fail 'a change that never began passes for a finished one'
+
+    # The placement of a holder-crash run.
+    wait_for() {
+        shift 2
+        "$@"
+    }
+    cluster_settled() {
+        printf '%s\n' "${leader}" >"$1/leader.txt"
+    }
+    leader=node-3
+    moved_branch_choose_holder "${case_dir}"
+    [[ "${moved_branch_holder}" == node-2 && "${moved_branch_other_nodes[*]}" == 'node-3 node-1' ]] \
+        || fail 'the leader holds the former partitions'
+    leader=node-1
+    moved_branch_choose_holder "${case_dir}"
+    [[ "${moved_branch_holder}" == node-3 && "${moved_branch_other_nodes[*]}" == 'node-2 node-1' ]] \
+        || fail 'the former partitions are not on the first follower'
+    apart() {
+        moved_branch_describe "${case_dir}/apart" || fail 'the description could not be read'
+        moved_branch_partitions_apart "${case_dir}/apart.json"
+    }
+    describe_moves
+    apart || fail 'the former partitions on node-3 and the new ones elsewhere are not taken as such'
+    describe_moves '.["relay moved_input partition 1"].owner = "node-1"'
+    apart && fail 'a former partition outside the holder passes'
+    describe_moves '.["window_processor moved_window partition 5"].owner = "node-3"'
+    apart && fail 'a new partition on the holder passes'
+    printf '%s\n' 'partitions: 8' 'partition epoch: 2' >"${description}"
+    apart && fail 'a description without units passes for a placement'
+
+    # A holder-crash run changes the interval at 10:00:00.250 and must kill the holder within two of
+    # them, before 10:02:00.250.
+    moved_branch_interval_set_ms="$(jq -n '"2026-12-23T10:00:00Z" | fromdate * 1000 + 250')"
+    in_time() {
+        jq -n --arg at "$1" '[{State: {FinishedAt: $at}}]' >"${case_dir}/killed.json"
+        moved_branch_crashed_in_time "${case_dir}/killed.json" "${case_dir}/timing.json" 2>/dev/null
+    }
+    in_time '2026-12-23T10:02:00.249999999Z' || fail 'a crash before the next save counts as late'
+    jq -e '.interval_ms == 60000 and .next_save_ms - .interval_set_ms == 120000
+        and .next_save_ms - .killed_ms == 1' "${case_dir}/timing.json" >/dev/null \
+        || fail 'the times of the crash and of the next save are not kept'
+    in_time '2026-12-23T10:02:00.25Z' && fail 'a crash at the next save counts as in time'
+    in_time '2026-12-23T10:02:01Z' && fail 'a crash after the next save counts as in time'
+    in_time '2026-12-23T10:01:59Z' || fail 'a time without a fraction is not read'
+    in_time '' && fail 'a container without an end counts as killed in time'
+
+    cluster_status="${tmp_dir}/cluster-status.txt"
+    cli_command() {
+        [[ "$1" == 'SHOW CLUSTER STATUS;' && -n "$2" ]] || return 1
+        cat "${cluster_status}"
+    }
+    status_line() {
+        printf -- '- domain=%s kind=%s name=%s%s owner=%s replicas=-\n' "$@"
+    }
+    {
+        status_line chaos_baseline relay chaos_records '' node-1
+        status_line chaos_moved schema moved_key '' -
+        status_line chaos_moved ingestor moved_ack ' unit=instance:0' node-3
+        for partition in 0 1 2 3; do
+            status_line chaos_moved window_processor moved_window " unit=partition:${partition}" node-3
+        done
+    } >"${cluster_status}"
+    on_holder() {
+        moved_branch_on_holder "${case_dir}/placement/installed"
+    }
+    on_holder || fail 'a graph on the holder is not taken as such'
+    sed -i 's/unit=partition:2 owner=node-3/unit=partition:2 owner=node-1/' "${cluster_status}"
+    on_holder && fail 'a partition outside the holder passes'
+    sed -i '/unit=partition:2/d' "${cluster_status}"
+    on_holder && fail 'a graph without one of its partitions passes'
+
     run_cli() {
         return 1
     }
@@ -131,10 +255,33 @@ jq -e -s '
 
 # --- The verdict ---------------------------------------------------------------------------------
 
-# The verdict over the OBSERVED results, after a change that FINISHED or not.
+# Prints the holdings ledger that the jq filter EDIT makes of a run without a defect: partition 2 of
+# the window holds alpha before the crash and after it, until alpha moves, and two partitions of the
+# window do not answer at first.
+holdings() {
+    local edit="${1:-.}"
+    jq -nc '
+        def units($window):
+            [("window_processor moved_window", "relay moved_input") as $entity | range(0; 8) as $partition
+             | ($entity / " ") as [$kind, $name]
+             | {kind: $kind, name: $name, unit: $partition,
+                held: (if $name == "moved_window" then $window["\($partition)"] // 0 else 0 end)}];
+        def silent: if .name == "moved_window" and .unit < 2
+                    then del(.held) + {unavailable: "unavailable (not_ready)"} else . end;
+        [{moment: "before-crash", units: units({"2": 1})},
+         {moment: "after-crash", units: (units({"2": 1}) | map(silent))},
+         {moment: "after-crash", units: units({"2": 1})},
+         {moment: "after-crash", units: units({})}]
+        | '"${edit}"' | .[]'
+}
+holdings >"${tmp_dir}/kept.ndjson"
+
+# The verdict over the OBSERVED results, after a change that FINISHED or not, with the partitions'
+# HOLDINGS, by default those of a run without a defect.
 verdict() {
     local observed="$1"
     local finished="$2"
+    local held="${3:-${tmp_dir}/kept.ndjson}"
     local status=0
     "${chaos_dir}/verify-ledger.sh" "${tmp_dir}/expected.ndjson" "${observed}" "${tmp_dir}/ledger.json" \
         >"${tmp_dir}/ledger.txt" 2>&1 || status=$?
@@ -143,7 +290,8 @@ verdict() {
         -f "${chaos_dir}/window-readings-lost.jq" >"${tmp_dir}/lost.json"
     jq -n --argjson finished "${finished}" '{finished: $finished}' >"${tmp_dir}/change.json"
     jq -n --slurpfile totals "${tmp_dir}/ledger.json" --slurpfile lost "${tmp_dir}/lost.json" \
-        --slurpfile change "${tmp_dir}/change.json" -f "${chaos_dir}/verify-moved-branch.jq"
+        --slurpfile holdings "${held}" --slurpfile change "${tmp_dir}/change.json" \
+        -f "${chaos_dir}/verify-moved-branch.jq"
 }
 
 verdict "${tmp_dir}/expected.ndjson" true | jq -e '.verdict == "pass" and .symptoms == []' >/dev/null \
@@ -180,5 +328,52 @@ verdict "${tmp_dir}/changed.ndjson" true \
 verdict "${tmp_dir}/expected.ndjson" false \
     | jq -e '.verdict == "fail" and .symptoms == [{name: "change-unfinished"}]' >/dev/null \
     || fail 'a partition change that never finished is not a change-unfinished symptom'
+
+# Former partitions that brought branches back: two of the window's until the run ended, and one of
+# the relay's only until its new partition asked again.
+holdings '(.[2:][].units[] | select(.name == "moved_window" and .unit == 3)).held = 2
+          | (.[2].units[] | select(.name == "moved_input" and .unit == 0)).held = 1' \
+    >"${tmp_dir}/returned.ndjson"
+verdict "${tmp_dir}/expected.ndjson" false "${tmp_dir}/returned.ndjson" | jq -e '
+    .verdict == "fail" and .symptoms == [
+        {name: "branches-returned", partitions: [
+            "relay moved_input partition 0: held=0 before the crash, held=1 after it",
+            "window_processor moved_window partition 3: held=0 before the crash, held=2 after it"]},
+        {name: "change-unfinished"}]
+' >/dev/null || fail 'the branches that came back are not named with their partitions'
+verdict "${tmp_dir}/expected.ndjson" true "${tmp_dir}/returned.ndjson" \
+    | jq -e '.verdict == "fail" and (.symptoms | map(.name) == ["branches-returned"])' >/dev/null \
+    || fail 'branches that came back pass once the change finished'
+
+for moment in before-crash after-crash; do
+    holdings "map(select(.moment != \"${moment}\"))" >"${tmp_dir}/unanswered.ndjson"
+    if verdict "${tmp_dir}/expected.ndjson" true "${tmp_dir}/unanswered.ndjson" \
+        >"${tmp_dir}/unanswered.out" 2>&1; then
+        fail "a run whose partitions did not say what they hold ${moment} was judged"
+    fi
+    grep -Fq "no partition said what it holds ${moment}" "${tmp_dir}/unanswered.out" \
+        || fail "the missing answers ${moment} are not named: $(cat "${tmp_dir}/unanswered.out")"
+done
+
+# The run's finding for each symptom names what it was seen in.
+(
+    script_dir="${chaos_dir}"
+    artifact_dir="${tmp_dir}"
+    scenario=moved-branch
+    # shellcheck source=../moved-branch-scenario.sh
+    source "${chaos_dir}/moved-branch-scenario.sh"
+    mkdir -p "${tmp_dir}/results"
+    recovery_finding() {
+        printf '%s\n' "$2"
+    }
+    verdict "${tmp_dir}/claimed-again.ndjson" false "${tmp_dir}/returned.ndjson" >"${tmp_dir}/verdict.json"
+    branch_saves_report "${tmp_dir}" >"${tmp_dir}/findings.txt"
+    diff - "${tmp_dir}/findings.txt" <<'EOF' || fail 'the findings do not name what each symptom was seen in'
+window-results; see moved-branch/verdict.json
+readings-lost run-moved-beta-2 run-moved-gamma-2 run-moved-delta-2; see moved-branch/verdict.json
+branches-returned relay moved_input partition 0: held=0 before the crash, held=1 after it; window_processor moved_window partition 3: held=0 before the crash, held=2 after it; see moved-branch/verdict.json
+change-unfinished; see moved-branch/verdict.json
+EOF
+) || exit 1
 
 printf 'moved-branch self-test passed\n'

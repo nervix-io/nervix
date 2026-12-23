@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Sourced by a scenario that crashes every node between the two saves a processor makes: the window
-# of a branch, and the list of branches that names it. Owns what every such scenario does the same
-# way: installing its domain, sending a step's records and waiting until they settled, moving the
-# state snapshot interval, the crash, and the ledgers its verdict reads. The scenario owns its graph,
-# its records, the order of its steps and its verdict.
+# Sourced by a scenario that crashes nodes between the two saves a processor makes: the window of a
+# branch, and the list of branches that names it. Owns what every such scenario does the same way:
+# installing its domain, sending a step's records and waiting until they settled, moving the state
+# snapshot interval, the crash of every node, and the ledgers its verdict reads. The scenario owns
+# its graph, its records, the order of its steps, a crash that spares nodes and its verdict.
 #
-# A processor saves the list of its branches one RUNTIME_STATE_SNAPSHOT_INTERVAL after its last
-# save, as the interval stood then, while each branch's window saves on the interval in force. Once
-# the interval rose to an hour, the list's next save is an hour away. When it falls back, every
-# window saves at once, and the list still names only the branches it named before.
+# A processor saves the list of its branches one RUNTIME_STATE_SNAPSHOT_INTERVAL after its last save
+# or its start, as the interval stood then, while each branch's window saves on the interval in
+# force. Once the interval rose to an hour, the list's next save is an hour away. When it falls back,
+# every window saves at once, and the list still names only the branches it named before.
 #
 # The scenario assigns these before it calls a function of this file:
 #
@@ -48,8 +48,10 @@ branch_saves_hold() {
     sleep "${branch_saves_hold_seconds}"
 }
 
+# Runs STATEMENT in the scenario's domain, as run_cli does, keeping the CLI's stderr in the optional
+# STDERR file.
 branch_saves_cli() {
-    run_cli "${branch_saves_domain}" "$1"
+    run_cli "${branch_saves_domain}" "$1" "${2:-}"
 }
 
 # Creates the domain, installs the scenario's graph in it and starts it.
@@ -197,13 +199,16 @@ branch_saves_read_ledgers() {
     ((status <= 1)) || recovery_fail observation 'the result ledger could not be verified'
 }
 
-# Records the symptoms of CASE_DIR/verdict.json as the run's, each one as a finding.
+# Records the symptoms of CASE_DIR/verdict.json as the run's, each one as a finding that names the
+# event, the readings or the partitions it was seen in.
 branch_saves_report() {
     local case_dir="$1"
     cp "${case_dir}/verdict.json" "${artifact_dir}/results/symptoms.json"
     local symptom
     while IFS= read -r symptom; do
         recovery_finding "${case_dir}" "${symptom}; see ${branch_saves_scenario}/verdict.json"
-    done < <(jq -r '.symptoms[] | [.name, .event_id // empty, .readings[]?] | join(" ")' \
-        "${case_dir}/verdict.json")
+    done < <(jq -r '
+        .symptoms[]
+        | [.name, .event_id // empty, .readings[]?, (.partitions // empty | join("; "))]
+        | join(" ")' "${case_dir}/verdict.json")
 }
