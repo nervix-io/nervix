@@ -6090,6 +6090,11 @@ test-chaos-graceful-stop:
 test-chaos-stopped-intake:
     exec bash scripts/chaos/tests/stopped-intake-self-test.sh
 
+# Run the stopped-poll option checks, its answer generator, its Prometheus server and its verdict
+# without the other external harness checks.
+test-chaos-stopped-poll:
+    exec bash scripts/chaos/tests/stopped-poll-self-test.sh
+
 # Run the key-failures option checks, its fixture generator and its strict verdict with expected
 # failures without the other external harness checks.
 test-chaos-key-failures:
@@ -6153,6 +6158,11 @@ test-chaos-stopped-requests:
 # the argument rules of its storage stall, without the other external harness checks or Docker.
 test-chaos-iceberg-commit-drop:
     exec bash scripts/chaos/tests/iceberg-commit-drop-self-test.sh
+
+# Run the crowded-relays option checks, its record generator, its graph and placement, its readings of
+# the small server and its verdict without the other external harness checks.
+test-chaos-crowded-relays:
+    exec bash scripts/chaos/tests/crowded-relays-self-test.sh
 
 # Retain shell coverage of the lifetimes verifier controls.
 coverage-chaos-lifetimes-verifiers:

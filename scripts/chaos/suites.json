@@ -808,6 +808,20 @@
           "run": ["stopped-intake", "--nodes", "3"]
         },
         {
+          "id": "stopped-poll-1",
+          "shard": 6,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of samples lost by a STOP while their ingestor still read them",
+          "run": ["stopped-poll", "--nodes", "1"]
+        },
+        {
+          "id": "stopped-poll-3",
+          "shard": 7,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of samples lost by a STOP while their ingestor still read them",
+          "run": ["stopped-poll", "--nodes", "3"]
+        },
+        {
           "id": "correlator-comparison",
           "shard": 17,
           "budget_minutes": 12,
@@ -863,6 +877,13 @@
           "run": ["acknowledgements", "--nodes", "3"]
         },
         {
+          "id": "crowded-relays",
+          "shard": 9,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Branch Ownership 15",
+          "run": ["crowded-relays"]
+        },
+        {
           "id": "inferencer-errors",
           "shard": 18,
           "budget_minutes": 8,
@@ -884,7 +905,7 @@
         },
         {
           "id": "replaced-owner",
-          "shard": 6,
+          "shard": 3,
           "budget_minutes": 15,
           "note": "the chaos reproduction of a former owner that returns as the replica and takes its own outdated list of branches for the newest one",
           "run": ["replaced-owner"]

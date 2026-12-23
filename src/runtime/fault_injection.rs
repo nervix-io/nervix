@@ -295,7 +295,7 @@ impl ConfiguredFaultInjection {
         None
     }
 
-    pub(in crate::runtime) fn fill_relay_memory_before_acknowledgement_watches_if_armed(
+    pub(in crate::runtime) fn fill_relay_memory_before_decoding_if_armed(
         &self,
         _node_id: &ClusterNodeName,
         _executor: &nervix_execution::Executor,
@@ -334,4 +334,11 @@ impl ConfiguredFaultInjection {
     }
 
     pub(in crate::runtime) async fn hold_payload_decoding_if_armed(&self, _codec: &ModelName) {}
+
+    pub(in crate::runtime) async fn pause_ingestor_intake_if_armed(
+        &self,
+        _domain: &DomainName,
+        _ingestor: &IngestorName,
+    ) {
+    }
 }
