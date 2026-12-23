@@ -583,6 +583,50 @@ fn one_follower_that_does_not_answer_keeps_no_news_from_the_others() {
     partition.settle();
 }
 
+/// A follower that answers the complete table with another revision did not take it. Its owner does
+/// not count it as current, and brings it the table again with the next round.
+#[test]
+fn a_follower_that_answers_with_another_table_stays_behind() {
+    /// A way on which every follower answers that it holds no table.
+    struct HoldsNone<'a>(Way<'a>);
+
+    impl FollowerNews for HoldsNone<'_> {
+        fn reaches(&self, follower: &ClusterNodeName) -> bool {
+            self.0.reaches(follower)
+        }
+
+        fn store(&self, owner: &mut ParametrizerPartition) -> Result<(), RemoteOperationFailure> {
+            self.0.store(owner)
+        }
+
+        async fn tell(
+            &self,
+            _: &ClusterNodeName,
+            _: BranchPublicationRequest,
+        ) -> Result<HeldBranchTable, RemoteOperationFailure> {
+            Ok(HeldBranchTable { version: None })
+        }
+    }
+
+    let mut partition = Partition::start();
+    let change = partition.owner.place(tenant("acme"), at(1)).publication;
+    let way = HoldsNone(Way::new(&partition.nodes, Troubles::default()));
+    let round = partition
+        .nodes
+        .home
+        .publish_table(&mut partition.owner, change.as_ref(), &way)
+        .now_or_never();
+
+    assert!(matches!(
+        round,
+        Some(Err(RemoteOperationFailure::Failed { .. }))
+    ));
+    for follower in scheduled() {
+        assert_eq!(partition.owner.followers.confirmed_by(&follower), None);
+    }
+    partition.settle();
+}
+
 /// The next change alone would leave out what a follower lost when its node restarted, so the
 /// follower gets the complete table in the same round.
 #[test]
