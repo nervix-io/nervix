@@ -58,7 +58,7 @@ kept_connections_limit_passed="timed out draining domain '${kept_connections_dom
 # The posts that pauses which ended without a copy must have kept in all, and the most alterations the
 # run makes for them.
 kept_connections_outlasting_posts=5
-kept_connections_alterations=100
+kept_connections_alterations=200
 # The statements, one after another, and which of them drop an extra ingestor: every fifth one, by
 # itself and in a transaction that also pauses the domain in turn. The graph has one for each.
 kept_connections_statements=30
@@ -179,6 +179,7 @@ kept_connections_alter() {
     local codec="$3"
     local limit_ms="$4"
     local expired=false record since host container_id log
+    local logs=()
     endpoint_statement_make "${case_dir}/alterations" "${kept_connections_domain}" "${number}" \
         "$(kept_connections_alteration "${codec}")" "${kept_connections_statement_bound}"
     if ((limit_ms < kept_connections_pause_limit_ms)) \
@@ -194,27 +195,30 @@ kept_connections_alter() {
         log="${case_dir}/alterations/node-${host}-${number}.log"
         run_bounded 30 docker logs --since "${since}" "${container_id}" >"${log}" 2>&1 \
             || kept_connections_fail observation "what ${host} logged about alteration ${number} could not be read"
-        jq -nRc --arg ingestor "${kept_connections_http_ingestor}" --argjson statement "${number}" \
-            --arg host "${host}" --argjson limit_ms "${limit_ms}" -f "${script_dir}/kept-connections-holds.jq" \
-            "${log}" >>"${case_dir}/holds.ndjson"
+        logs+=("${log}")
     done
+    jq -nRc --arg ingestor "${kept_connections_http_ingestor}" --argjson statement "${number}" \
+        --argjson hosts "$(jq -nc '$ARGS.positional' --args "${node_hosts[@]}")" --argjson limit_ms "${limit_ms}" \
+        -f "${script_dir}/kept-connections-holds.jq" "${logs[@]}" >>"${case_dir}/holds.ndjson"
 }
 
-# How long into its pause an alteration has stopped the copies and not started the next ones, in
-# milliseconds: the median over what the alterations so far showed on every node. Prints nothing while
-# none has shown it.
+# How long into its pause alteration NUMBER had stopped the copies and not started the next ones, in
+# milliseconds: the median over the nodes. Prints nothing for one that was refused, which shows none.
 kept_connections_gap_ms() {
-    jq -s '[.[] | select(.entered_ms != null and .stopped_ms != null and .started_ms != null)
-            | (.stopped_ms + .started_ms) / 2 - .entered_ms] | sort
-           | if length == 0 then empty else [.[length / 2 | floor] | round, 1] | max end' "$1/holds.ndjson"
+    local case_dir="$1"
+    local number="$2"
+    jq -s --argjson statement "${number}" '
+        [.[] | select(.statement == $statement and .entered_ms != null and .stopped_ms != null and .started_ms != null)
+             | (.stopped_ms + .started_ms) / 2 - .entered_ms] | sort
+        | if length == 0 then empty else [.[length / 2 | floor] | round, 1] | max end' "${case_dir}/holds.ndjson"
 }
 
-# Alters the clients' ingestors, each time under a limit that passes in the gap the alterations before
+# Alters the clients' ingestors, each time under a limit that passes in the gap the alteration before
 # showed, until the pauses that ended there had kept enough posts or the run made all its alterations.
 kept_connections_outlast_pauses() {
     local case_dir="$1"
     local limit_ms="${kept_connections_pause_limit_ms}"
-    local next_codec=0 number gap_ms
+    local next_codec=0 number next_limit_ms
     mkdir -p "${case_dir}/alterations"
     for ((number = 1; number <= kept_connections_alterations; number++)); do
         kept_connections_alter "${case_dir}" "${number}" "${kept_connections_codecs[next_codec]}" "${limit_ms}"
@@ -231,9 +235,12 @@ kept_connections_outlast_pauses() {
                 break
             fi
         fi
-        gap_ms="$(kept_connections_gap_ms "${case_dir}")"
-        if [[ -n "${gap_ms}" && "${gap_ms}" != "${limit_ms}" ]]; then
-            limit_ms="${gap_ms}"
+        # After a refused alteration the next one runs under the default, as the first one did, and
+        # shows the gap again.
+        next_limit_ms="$(kept_connections_gap_ms "${case_dir}" "${number}")"
+        next_limit_ms="${next_limit_ms:-${kept_connections_pause_limit_ms}}"
+        if [[ "${next_limit_ms}" != "${limit_ms}" ]]; then
+            limit_ms="${next_limit_ms}"
             kept_connections_limit_pauses "${case_dir}" "${limit_ms}"
         fi
     done

@@ -66,20 +66,24 @@ jq -n \
     --slurpfile expected "${expected_path}" \
     --slurpfile observed "${observed_path}" '
     def ids($rows): [$rows[].event_id] | unique;
+    # Objects look an ID up in constant time, so a ledger of many thousand records stays cheap to judge.
+    def by_id($rows): reduce $rows[] as $row ({}; .[$row.event_id] = $row);
     def duplicates($rows):
       [$rows
        | group_by(.event_id)[]
        | select(length > 1)
        | {event_id: .[0].event_id, count: length}];
 
-    (ids($expected)) as $expected_ids
-    | (ids($observed)) as $observed_ids
+    (by_id($expected)) as $wanted_by_id
+    | (by_id($observed)) as $observed_by_id
     | (duplicates($observed)) as $duplicates
-    | ([$expected_ids[] | select(. as $id | $observed_ids | index($id) | not)]) as $missing
-    | ([$observed_ids[] | select(. as $id | $expected_ids | index($id) | not)]) as $unexpected
+    | ([ids($expected)[] | select(. as $id | $observed_by_id | has($id) | not)]) as $missing
+    | ([ids($observed)[] | select(. as $id | $wanted_by_id | has($id) | not)]) as $unexpected
+    | (reduce $observed[] as $row ({};
+         if ($wanted_by_id | has($row.event_id)) and $row != $wanted_by_id[$row.event_id]
+         then .[$row.event_id] += [$row] else . end)) as $changed_by_id
     | ([$expected[] as $wanted
-        | $observed[]
-        | select(.event_id == $wanted.event_id and . != $wanted)
+        | ($changed_by_id[$wanted.event_id] // [])[]
         | {event_id: .event_id, expected: $wanted, observed: .}]) as $incorrect
     | {
         verdict: (if ((($duplicates | length) == 0 or $allow_replay_duplicates)

@@ -1029,7 +1029,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `relocated-chain` | 3 | Four rounds of `RELOCATE` while readings cross a slow link on their way to a window: a collecting junction together with the window it feeds, from two nodes, and a window alone | 1 s, and burst loads of one acknowledged and two unacknowledged sources | 180, 1,800 s |
 | `observed-handoff` | 3 | None; 25 ms on every link between two nodes while one transaction moves a Kafka reader's 32 instances and makes the leader observe their topic again, three times | 1 s, and a burst of one record per partition before and after every change | 180, 1,200 s |
 | `paused-endpoint` | 1 or 3 | None; thirty statements, one at a time, that each pause the domain of an HTTP endpoint and rebuild it | 1 s, and HTTP posts at about 200 a second, each sent once | 180, 1,200 s |
-| `kept-connections` | 1 or 3 | None; on three nodes up to a hundred alterations that replace the ingestors of three WebSocket endpoints and an HTTP endpoint and outlast their pause, then thirty statements, one at a time, that pause and rebuild the domain or drop one of the ingestors that answer | 1 s, and up to 80 WebSocket frames and 20 posts a second through each node, each sent once | 1,000, 1,800 s |
+| `kept-connections` | 1 or 3 | None; on three nodes up to 200 alterations that replace the ingestors of three WebSocket endpoints and an HTTP endpoint and outlast their pause, then thirty statements, one at a time, that pause and rebuild the domain or drop one of the ingestors that answer | 1 s, and up to 80 WebSocket frames and 20 posts a second through each node, each sent once | 1,000, 1,800 s |
 
 A fixture runs out when the load has produced its last record, so its size bounds how long faults
 can be observed:
@@ -4288,12 +4288,16 @@ connection that its client closed, it has read every frame sent on it.
    clients send, and so replaces their copies on every node. `ENTITY_GATE_DEADLINE` limits how long
    such an alteration may pause them. The first one runs under the default of 30 seconds. From the
    node logs, the runner reads how long into the pause each node had stopped its copies and not
-   started the next ones. It sets the parameter to the middle of that gap, the median over every
-   node and alteration so far, which was 24 to 30 milliseconds on a developer worker. A pause that
-   ends there ends while the node has no copy that could deliver what the pause kept. The
-   alterations go on until such pauses had kept five posts, and at most a hundred times. The
-   parameter then gets its default back. One node starts the next copies within two milliseconds,
-   too soon to aim at, so a run on one node leaves this step out.
+   started the next ones. It sets the parameter to the middle of that gap, the median over the
+   nodes, for the next alteration. That was 14 to 52 milliseconds on a developer worker, more under
+   load. A pause that its limit ends there ends while the node has no copy that could deliver what
+   the pause kept. The alteration itself ends a pause only after every node has started its next
+   copies, so the runner counts a pause that ended after its node stopped the copy and before any
+   node started one. When the limit passes before the domain has drained, the alteration is refused,
+   and the next one runs under the default again. The alterations go on until the pauses that count
+   had kept five posts, and at most 200 times. The parameter then gets its default back. One node
+   starts the next copies within two milliseconds, too soon to aim at, so a run on one node leaves
+   this step out.
 3. Thirty statements follow, one at a time through the packaged CLI, with a second between them.
    Most are `ALTER PARAMETRIZER chaos_kept_branch SET MAX BRANCHES` with a value of its own, as in
    [Paused Endpoint](#paused-endpoint): each must answer `quiesce level: DOMAIN_PAUSE`, and the
@@ -4919,7 +4923,7 @@ shards:
 | 7 | `domain-time-1` 7; `domain-time-1-cluster-restart` 8; `domain-time-3` 7; `domain-time-3-cluster-restart` 10; `domain-time-3-voter-crash` 12; `domain-time-3-voter-pause` 20; `domain-time-3-voter-stop` 15; `paused-endpoint-3` 12 |
 | 8 | `stateful-1` 20; `stateful-1-cluster-restart` 22; `stateful-3` 20; `stateful-3-owner-crash` 20; `stopped-intake-3` 12 |
 | 9 | `stateful-3-owner-pause` 20; `stateful-3-owner-partition` 25; `stateful-3-cluster-restart` 22; `domain-time-3-voter-partition` 25 |
-| 10 | `backup-cycles-1` 10; `backup-cycles-3` 12; `restore-into-fresh-cluster` 12; `backup-under-owner-crash` 14; `restore-under-leader-crash` 12; `restore-under-owner-crash` 11; `restore-staging-volume` 11; `kept-connections-3` 20 |
+| 10 | `backup-cycles-1` 10; `backup-cycles-3` 12; `restore-into-fresh-cluster` 12; `backup-under-owner-crash` 14; `restore-under-leader-crash` 12; `restore-under-owner-crash` 11; `restore-staging-volume` 11; `kept-connections-3` 15 |
 | 11 | `backup-under-leader-crash` 14; `backup-under-partition` 15; `rolling-restart-during-backup-stream` 20; `restore-under-leader-partition` 20; `restore-reclamation-under-owner-crash` 19 |
 | 12 | `endpoints-1` 10; `endpoints-1-cluster-restart` 12; `endpoints-3` 10; `endpoints-3-owner-crash`, `endpoints-3-owner-partition`, `endpoints-3-cluster-restart` 12 each; `repartition-group-claimant-crash` (`--partitioning inherited-group --fault claimant-crash`) 21 |
 | 13 | `lifetimes-1` 20; `lifetimes-1-cluster-restart` 22; `lifetimes-3` 22; `repartition-inherited-holder-crash` (`--partitioning inherited --fault holder-crash`) 20; `returning-branch` 15 |
@@ -4986,7 +4990,7 @@ A few soak entries need explanation:
   Keep a WebSocket endpoint's connections through a statement that pauses and rebuilds its
   domain](https://app.clickup.com/t/1k5v1m7943w), on one node and on three, so a statement that cuts
   a WebSocket connection, fails a delivered message or loses one it had accepted cannot return
-  unnoticed. They join soak shards 18 and 10, the lightest, with 12 and 20 minutes. On a developer
+  unnoticed. They join soak shards 18 and 10, the lightest, with 12 and 15 minutes. On a developer
   worker, runs against the image of the base revision took 1 minute 57 seconds on one node and
   3 minutes 2 seconds on three, without the verifier self-check. The first runs on the CI worker
   against the image of the fix measure them again.

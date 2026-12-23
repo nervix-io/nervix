@@ -68,10 +68,11 @@ def counted(f): group_by(f) | map({key: (.[0] | f | tostring), value: length}) |
       | select(.exit_code == 0 and (.text | contains("DROP INGESTOR"))) | . as $statement
       | ($statements[$index + 1].requested_ms // infinite) as $until
       | select(met_a_held_connection($statement; $until) | not) | .statement],
-  # The pauses that ended while their node had no copy of the posting ingestor, with the posts each had
-  # kept by then.
+  # The pauses that their limit ended while their node had no copy of the posting ingestor, with the
+  # posts each had kept by then. The client reads its clock in whole milliseconds, rounded down.
   outlasted_holds: [$holds[] | select(.outlasted) | . as $hold
       | {statement, host, limit_ms,
          kept_posts: ([$posts[] | select(.status == 202 and (.target | startswith($hold.host + ":"))
-                                         and .started_ms > $hold.entered_ms and .at_ms < $hold.left_ms)] | length)}]
+                                         and .started_ms > $hold.entered_ms
+                                         and .at_ms + 1 <= $hold.left_ms)] | length)}]
 }

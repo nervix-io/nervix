@@ -405,50 +405,66 @@ jq -e '.frames == 16 and .by_mode == {answered: 3, streamed: 2, reopened: 1, ahe
 
 # --- The alterations and the limit of their pause --------------------------------------------------
 
-# What a node logs about an alteration that begins and ends its pause in two stages, on both forms the
-# node writes its log in. Another ingestor and the end of the first stage say nothing.
+# What a node logs about an alteration, from lines of MOMENT EVENT INGESTOR on standard input.
 node_log() {
-    local moment
+    local moment event ingestor
     while read -r moment event ingestor; do
         printf '1970-01-01T00:00:%sZ  INFO nervix_server::runtime: %s domain="chaos_kept" ingestor="%s" cause="entity hold"\n' \
             "${moment}" "${event//_/ }" "${ingestor}"
     done
 }
-cat >"${tmp_dir}/pause.txt" <<'LOG'
+# Two nodes. The first begins and ends its pause in two stages, and logs the same about another ingestor.
+mkdir -p "${tmp_dir}/pauses"
+cat >"${tmp_dir}/pauses/nervix-1.txt" <<'LOG'
 01.010900 ingestor_entered_quiesce chaos_kept_ahead_source
-01.011200 ingestor_entered_quiesce chaos_kept_posted_source
+01.011250 ingestor_entered_quiesce chaos_kept_posted_source
 01.015000 ingestor_entered_quiesce chaos_kept_posted_source
-01.015100 ingestor_left_quiesce chaos_kept_posted_source
-01.030700 stopped_ingestor_instance chaos_kept_posted_source
+01.015125 ingestor_left_quiesce chaos_kept_posted_source
+01.030750 stopped_ingestor_instance chaos_kept_posted_source
 01.036000 ingestor_left_quiesce chaos_kept_posted_source
-01.040000 started_ingestor_instance chaos_kept_posted_source_too
-01.044999 started_ingestor_instance chaos_kept_posted_source
+01.036500 started_ingestor_instance chaos_kept_posted_source_too
+01.044875 started_ingestor_instance chaos_kept_posted_source
 LOG
-node_log <"${tmp_dir}/pause.txt" >"${tmp_dir}/pause.log"
-sed -E 's/^([^ ]+)  INFO nervix_server::runtime: (.*) domain="([a-z_]+)" ingestor="([a-z_]+)".*/{"timestamp":"\1","level":"INFO","fields":{"message":"\2","domain":"\3","ingestor":"\4"}}/' \
-    "${tmp_dir}/pause.log" >"${tmp_dir}/pause.json"
-# Reads the pause of alteration 7 on nervix-2 out of a log on standard input.
-read_pause() {
-    jq -nRc --arg ingestor chaos_kept_posted_source --argjson statement 7 --arg host nervix-2 --argjson limit_ms 25 \
-        -f "${chaos_dir}/kept-connections-holds.jq"
+cat >"${tmp_dir}/pauses/nervix-2.txt" <<'LOG'
+01.011500 ingestor_entered_quiesce chaos_kept_posted_source
+01.031000 stopped_ingestor_instance chaos_kept_posted_source
+01.036500 ingestor_left_quiesce chaos_kept_posted_source
+01.043000 started_ingestor_instance chaos_kept_posted_source
+LOG
+# Reads the pauses of alteration 7 on both nodes, after sed changed what one of them logged: NODE EDIT.
+read_pauses() {
+    local host
+    for host in nervix-1 nervix-2; do
+        sed -E "$([[ "${host}" == "$1" ]] && printf '%s' "$2")" "${tmp_dir}/pauses/${host}.txt" \
+            | node_log >"${tmp_dir}/pauses/node-${host}-7.log"
+    done
+    read_pause_logs
 }
+read_pause_logs() {
+    jq -nRc --arg ingestor chaos_kept_posted_source --argjson statement 7 --argjson hosts '["nervix-1", "nervix-2"]' \
+        --argjson limit_ms 25 -f "${chaos_dir}/kept-connections-holds.jq" \
+        "${tmp_dir}/pauses/node-nervix-1-7.log" "${tmp_dir}/pauses/node-nervix-2-7.log"
+}
+read_pauses none '' >"${tmp_dir}/pauses/log.ndjson"
+sed -i -E 's/^([^ ]+)  INFO nervix_server::runtime: (.*) domain="([a-z_]+)" ingestor="([a-z_]+)".*/{"timestamp":"\1","level":"INFO","fields":{"message":"\2","domain":"\3","ingestor":"\4"}}/' \
+    "${tmp_dir}/pauses/node-nervix-1-7.log" "${tmp_dir}/pauses/node-nervix-2-7.log"
+read_pause_logs >"${tmp_dir}/pauses/json.ndjson"
 for form in log json; do
-    read_pause <"${tmp_dir}/pause.${form}" >"${tmp_dir}/pause.read"
-    jq -e '. == {statement: 7, host: "nervix-2", limit_ms: 25, entered_ms: 1011, stopped_ms: 1030, left_ms: 1036,
-                 started_ms: 1044, outlasted: true}' "${tmp_dir}/pause.read" >/dev/null \
-        || fail "the pause is not read from a node's ${form}: $(cat "${tmp_dir}/pause.read")"
+    jq -e -s '. == [{statement: 7, host: "nervix-1", limit_ms: 25, entered_ms: 1011.25, stopped_ms: 1030.75,
+                     left_ms: 1036, started_ms: 1044.875, outlasted: true},
+                    {statement: 7, host: "nervix-2", limit_ms: 25, entered_ms: 1011.5, stopped_ms: 1031,
+                     left_ms: 1036.5, started_ms: 1043, outlasted: true}]' "${tmp_dir}/pauses/${form}.ndjson" >/dev/null \
+        || fail "the pauses are not read from the nodes' ${form}: $(cat "${tmp_dir}/pauses/${form}.ndjson")"
 done
-# No other pause ended without a copy: one that ended before the copy stopped, one that ended as the
-# next one started, and one whose next copy did not start yet.
-sed 's/^01.036000 /01.030000 /' "${tmp_dir}/pause.txt" | node_log | read_pause \
-    | jq -e '.left_ms == 1030 and .stopped_ms == 1030 and .outlasted == false' >/dev/null \
+# A pause counts only if its limit must have ended it. One that ended before its copy stopped had one.
+# One that ended after some node had started its next copy may have been ended by the alteration, and
+# so may each one while the start on a node is not known.
+read_pauses nervix-1 's/^01.036000 /01.030000 /' | jq -e -s 'map([.left_ms, .outlasted]) == [[1030, false], [1036.5, true]]' >/dev/null \
     || fail 'a pause that ended before its copy stopped counts as one that ended without a copy'
-sed 's/^01.036000 /01.042999 /' "${tmp_dir}/pause.txt" | node_log | read_pause \
-    | jq -e '.left_ms == 1042 and .started_ms == 1044 and .outlasted == false' >/dev/null \
-    || fail 'a pause that ended as the next copy started counts as one that ended without a copy'
-grep -v '^01.044999 ' "${tmp_dir}/pause.txt" | node_log | read_pause \
-    | jq -e '.stopped_ms == 1030 and .started_ms == null and .outlasted == false' >/dev/null \
-    || fail 'a pause whose next copy did not start counts as one that ended before it'
+read_pauses nervix-1 's/^01.036000 /01.043500 /' | jq -e -s 'map([.left_ms, .outlasted]) == [[1043.5, false], [1036.5, true]]' >/dev/null \
+    || fail 'a pause that ended after another node had started its next copy counts as one that its limit ended'
+read_pauses nervix-2 '/^01.043000 /d' | jq -e -s 'map([.started_ms, .outlasted]) == [[1044.875, false], [null, false]]' >/dev/null \
+    || fail 'a pause counts as one that its limit ended although a node did not start its next copy'
 
 [[ "$(kept_connections_log_time 1797998408007)" == 1797998408.007 ]] || fail 'a moment of the node logs is written wrongly'
 {
@@ -456,16 +472,16 @@ grep -v '^01.044999 ' "${tmp_dir}/pause.txt" | node_log | read_pause \
     hold 1 nervix-2 1000 1030 1050 1040 false
     hold 1 nervix-3 1000 1010 1050 1012 false
     hold 2 nervix-1 2000 null 2025 null false
+    hold 3 nervix-1 3000 3000 3050 3000.25 false
 } >"${case_dir}/holds.ndjson"
-[[ "$(kept_connections_gap_ms "${case_dir}")" == 25 ]] || fail 'the limit is not the middle of the gap most nodes showed'
-hold 1 nervix-1 1000 1000 1050 1000 false >"${case_dir}/holds.ndjson"
-[[ "$(kept_connections_gap_ms "${case_dir}")" == 1 ]] || fail 'the shortest limit is not one millisecond'
-hold 1 nervix-1 1000 null 1050 null false >"${case_dir}/holds.ndjson"
-[[ -z "$(kept_connections_gap_ms "${case_dir}")" ]] || fail 'a limit was chosen although no node showed a gap'
+[[ "$(kept_connections_gap_ms "${case_dir}" 1)" == 25 ]] || fail 'the limit is not the middle of the gap most nodes showed'
+[[ -z "$(kept_connections_gap_ms "${case_dir}" 2)" ]] || fail 'a limit was chosen although the alteration showed no gap'
+[[ "$(kept_connections_gap_ms "${case_dir}" 3)" == 1 ]] || fail 'the shortest limit is not one millisecond'
 
-# Four alterations of three nodes. The first shows the gap. The second is refused, because the limit
-# passed while the domain drained. The pauses of the third and the fourth end without a copy, after
-# they kept two and three posts. In a subshell, which replaces what reaches the nodes.
+# Five alterations of three nodes. The first shows the gap. The second is refused, because the limit
+# passed while the domain drained, so the third runs without that limit and shows the gap again. The
+# pauses of the fourth and the fifth end without a copy, after they kept two and three posts. In a
+# subshell, which replaces what reaches the nodes.
 (
     # shellcheck disable=SC2034 # the scenario reads it
     node_hosts=(nervix-1 nervix-2 nervix-3)
@@ -490,7 +506,7 @@ hold 1 nervix-1 1000 null 1050 null false >"${case_dir}/holds.ndjson"
         printf '%s\n' "$*" >>"${case_dir}/log-reads.txt"
         local events=("${altered}:010 ingestor_entered_quiesce" "${altered}:030 stopped_ingestor_instance")
         case "${altered}" in
-            1) events+=("${altered}:040 started_ingestor_instance" "${altered}:041 ingestor_left_quiesce") ;;
+            1 | 3) events+=("${altered}:040 started_ingestor_instance" "${altered}:041 ingestor_left_quiesce") ;;
             2) events=("${altered}:010 ingestor_entered_quiesce" "${altered}:035 ingestor_left_quiesce") ;;
             *) events+=("${altered}:035 ingestor_left_quiesce" "${altered}:045 started_ingestor_instance") ;;
         esac
@@ -500,31 +516,34 @@ hold 1 nervix-1 1000 null 1050 null false >"${case_dir}/holds.ndjson"
         printf '%s\n' "${altered}" >>"${case_dir}/ledger-reads.txt"
         {
             post 1 2005 2015 202
-            post 2 3012 3014 202
-            post 3 3020 3022 202
-            post 4 3030 3035 202
-            ((altered < 4)) || { post 5 4012 4014 202 && post 6 4016 4018 202 && post 7 4020 4022 202; }
+            post 2 4012 4014 202
+            post 3 4020 4034 202
+            post 4 4030 4035 202
+            ((altered < 5)) || { post 5 5012 5014 202 && post 6 5016 5018 202 && post 7 5020 5022 202; }
         } >"$2"
     }
     : >"${case_dir}/alterations.ndjson"
     : >"${case_dir}/holds.ndjson"
     kept_connections_outlast_pauses "${case_dir}"
 ) >"${tmp_dir}/alterations.out" 2>&1 || fail "the alterations failed: $(cat "${tmp_dir}/alterations.out")"
-jq -e -s 'map([.statement, .limit_ms, .exit_code, .expired]) == [[1, 30000, 0, false], [2, 25, 1, true],
-                                                                 [3, 25, 0, false], [4, 28, 0, false]]
+jq -e -s 'map([.statement, .limit_ms, .exit_code, .expired])
+              == [[1, 30000, 0, false], [2, 25, 1, true], [3, 30000, 0, false], [4, 25, 0, false], [5, 28, 0, false]]
           and map(.text | [scan("USING ([a-z_]+)")[0]] | unique)
-              == [["chaos_kept_json_again"], ["chaos_kept_json"], ["chaos_kept_json"], ["chaos_kept_json_again"]]' \
+              == [["chaos_kept_json_again"], ["chaos_kept_json"], ["chaos_kept_json"], ["chaos_kept_json_again"],
+                  ["chaos_kept_json"]]' \
     "${case_dir}/alterations.ndjson" >/dev/null \
     || fail "the alterations do not follow the gap: $(cat "${case_dir}/alterations.ndjson")"
-jq -e '[.outlasted_holds[] | select(.host == "nervix-1") | [.statement, .kept_posts]] == [[3, 2], [4, 3]]' \
+jq -e '[.outlasted_holds[] | select(.host == "nervix-1") | [.statement, .kept_posts]] == [[4, 2], [5, 3]]' \
     "${case_dir}/frames.json" >/dev/null \
     || fail "the posts of the pauses that ended without a copy are not counted: $(cat "${case_dir}/frames.json")"
 [[ "$(<"${case_dir}/limits.txt")" == 'ALTER CLUSTER SET ENTITY_GATE_DEADLINE = 25ms;
+ALTER CLUSTER SET ENTITY_GATE_DEADLINE = 30000ms;
+ALTER CLUSTER SET ENTITY_GATE_DEADLINE = 25ms;
 ALTER CLUSTER SET ENTITY_GATE_DEADLINE = 28ms;
 ALTER CLUSTER SET ENTITY_GATE_DEADLINE = 30000ms;' ]] || fail "the pauses were limited otherwise: $(cat "${case_dir}/limits.txt")"
-[[ "$(sed -n 12p "${case_dir}/log-reads.txt")" == '30 docker logs --since 4.000 container-nervix-3' ]] \
+[[ "$(sed -n 15p "${case_dir}/log-reads.txt")" == '30 docker logs --since 5.000 container-nervix-3' ]] \
     || fail "the node logs were read otherwise: $(cat "${case_dir}/log-reads.txt")"
-[[ "$(<"${case_dir}/ledger-reads.txt")" == $'3\n4' ]] \
+[[ "$(<"${case_dir}/ledger-reads.txt")" == $'4\n5' ]] \
     || fail "the client's ledger was not read after exactly the pauses that ended without a copy: $(cat "${case_dir}/ledger-reads.txt")"
 : >"${case_dir}/alterations.ndjson"
 : >"${case_dir}/holds.ndjson"
