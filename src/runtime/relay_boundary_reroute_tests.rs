@@ -22,12 +22,12 @@ use std::{net::SocketAddr, time::Duration};
 
 use nervix_execution::Executor;
 use nervix_interconnect::{
-    Envelope, ReceivedEnvelope, RelayAdmission, RelayAdmissionDecision, RelayPayload, Transport,
+    Envelope, IncomingEnvelopes, RelayAdmission, RelayAdmissionDecision, RelayPayload, Transport,
     TransportOptions,
 };
 use nervix_models::{AckMode, ClusterNodeName, NodeEndpoint, ParseAsType, RelayName};
 use nervix_primitives::{
-    sync::{Arc, mpsc},
+    sync::Arc,
     time::{sleep, timeout},
 };
 
@@ -133,7 +133,7 @@ async fn runtime_forwarding_to_a_live_owner()
 /// is sent, and it decides nothing about it on its own, as a node that runs no graph does.
 struct LiveFormerOwner {
     transport: Transport,
-    received: mpsc::Receiver<ReceivedEnvelope>,
+    received: IncomingEnvelopes,
 }
 
 /// A batch `node-2` holds, and the admission it has not decided.
