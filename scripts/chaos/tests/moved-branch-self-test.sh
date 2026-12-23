@@ -193,19 +193,19 @@ jq -n '
     apart && fail 'a description without units passes for a placement'
 
     # A holder-crash run changes the interval at 10:00:00.250 and must kill the holder within two of
-    # them, before 10:02:00.250.
+    # them, before 10:04:00.250.
     moved_branch_interval_set_ms="$(jq -n '"2026-12-23T10:00:00Z" | fromdate * 1000 + 250')"
     in_time() {
         jq -n --arg at "$1" '[{State: {FinishedAt: $at}}]' >"${case_dir}/killed.json"
         moved_branch_crashed_in_time "${case_dir}/killed.json" "${case_dir}/timing.json" 2>/dev/null
     }
-    in_time '2026-12-23T10:02:00.249999999Z' || fail 'a crash before the next save counts as late'
-    jq -e '.interval_ms == 60000 and .next_save_ms - .interval_set_ms == 120000
+    in_time '2026-12-23T10:04:00.249999999Z' || fail 'a crash before the next save counts as late'
+    jq -e '.interval_ms == 120000 and .next_save_ms - .interval_set_ms == 240000
         and .next_save_ms - .killed_ms == 1' "${case_dir}/timing.json" >/dev/null \
         || fail 'the times of the crash and of the next save are not kept'
-    in_time '2026-12-23T10:02:00.25Z' && fail 'a crash at the next save counts as in time'
-    in_time '2026-12-23T10:02:01Z' && fail 'a crash after the next save counts as in time'
-    in_time '2026-12-23T10:01:59Z' || fail 'a time without a fraction is not read'
+    in_time '2026-12-23T10:04:00.25Z' && fail 'a crash at the next save counts as in time'
+    in_time '2026-12-23T10:04:01Z' && fail 'a crash after the next save counts as in time'
+    in_time '2026-12-23T10:03:59Z' || fail 'a time without a fraction is not read'
     in_time '' && fail 'a container without an end counts as killed in time'
 
     cluster_status="${tmp_dir}/cluster-status.txt"

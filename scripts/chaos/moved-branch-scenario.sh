@@ -32,11 +32,11 @@
 #   holder-crash     only the node that holds every former partition, while the other two nodes hold
 #                    the new ones. Those stay up, so they never ask again for what they settled, and
 #                    the former partitions must come back without the branches they gave up. The
-#                    interval is a minute from shortly before the change on. A minute after the change
-#                    the former partitions have saved once more, and the new ones save the rows they
-#                    took over, so the former ones give theirs up. Only then do beta, gamma and delta
-#                    send the readings that move their windows. The crash follows before the former
-#                    partitions save again, and a run whose crash came later is refused.
+#                    interval is two minutes from shortly before the change on. Two minutes after the
+#                    change the former partitions have saved once more, and the new ones save the rows
+#                    they took over, so the former ones give theirs up. Only then do beta, gamma and
+#                    delta send the readings that move their windows. The crash follows before the
+#                    former partitions save again, and a run whose crash came later is refused.
 #
 # The verdict is strict: the result ledger is exactly what the accepted readings produce, three at a
 # time per branch. readings-lost names the readings a window passed over, branches-returned the
@@ -69,11 +69,15 @@ moved_branch_row_counts='{
     "0": {"held": 0, "claimed": 0}, "2": {"held": 0, "claimed": 0}, "3": {"held": 0, "claimed": 0},
     "4": {"held": 0, "claimed": 1}, "6": {"held": 0, "claimed": 1}, "7": {"held": 0, "claimed": 2}
 }'
-# The snapshot interval a holder-crash run changes the partition count and crashes under. The bound
-# on a move must exceed it: the new partitions of the relay save their rows after one.
-moved_branch_save_interval=1m
-moved_branch_save_interval_ms=60000
+# The snapshot interval a holder-crash run changes the partition count and crashes under. The moves of
+# the windows and the crash must fit between two saves of the former partitions, also on a worker that
+# other work slows down.
+moved_branch_save_interval=2m
+moved_branch_save_interval_ms=120000
 moved_branch_change_bound=120
+# The bound on the moves of the rows in a holder-crash run exceeds that interval, because the new
+# partitions of the relay save the rows they took over after one.
+moved_branch_rows_bound=240
 moved_branch_placement_bound=60
 # DESCRIBE PARAMETRIZER waits for the owner of every partition without a limit of its own.
 moved_branch_describe_bound=30
@@ -294,7 +298,7 @@ moved_branch_move_rows_first() {
     moved_branch_interval_set_ms="$(epoch_ms)"
     branch_saves_set_interval "${case_dir}" "${moved_branch_save_interval}"
     moved_branch_change_partitions "${case_dir}"
-    wait_for 'the moved rows in their new partitions' "${moved_branch_change_bound}" \
+    wait_for 'the moved rows in their new partitions' "${moved_branch_rows_bound}" \
         moved_branch_taken_over "${case_dir}/taken-over" rows \
         || recovery_fail product 'the new partitions did not take the rows over; see moved-branch/taken-over.txt'
     branch_saves_hold

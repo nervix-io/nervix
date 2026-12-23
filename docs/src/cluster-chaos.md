@@ -1107,7 +1107,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `window-terminal` | 3 | `RELOCATE`, `DRAIN NODE`, a graceful restart and a quiesced backup and restore of an attached window, and results that fail downstream | 1 s, and five burst loads per source | 180, 1,800 s |
 | `returning-branch` | 1 or 3 | SIGKILL of every node after a branch returned and its window saved a reading, while each processor's list of branches still names the key's former branch | 1 s, raised to 1 h and lowered again, and five burst steps of one source | 180, 1,200 s |
 | `moved-branch` | 1 or 3 | SIGKILL of every node after new partitions took three window branches and four materialized rows over, while the next regular save of the window's lists of branches is an hour away and a fourth window branch still has to move | 1 s, raised to 1 h and lowered again, and three burst steps of one source | 180, 1,200 s |
-| `moved-branch --fault holder-crash` | 3 | The same moves, and SIGKILL of the node that holds every former partition before those save again, while the new ones run on the other two | 1 s, raised to 1 minute, and three burst steps of one source | 180, 1,200 s |
+| `moved-branch --fault holder-crash` | 3 | The same moves, and SIGKILL of the node that holds every former partition before those save again, while the new ones run on the other two | 1 s, raised to 2 minutes, and three burst steps of one source | 180, 1,200 s |
 | `relocated-chain` | 3 | Four rounds of `RELOCATE` while readings cross a slow link on their way to a window: a collecting junction together with the window it feeds, from two nodes, and a window alone | 1 s, and burst loads of one acknowledged and two unacknowledged sources | 180, 1,800 s |
 | `observed-handoff` | 3 | None; 25 ms on every link between two nodes while one transaction moves a Kafka reader's 32 instances and makes the leader observe their topic again, three times | 1 s, and a burst of one record per partition before and after every change | 180, 1,200 s |
 | `paused-endpoint` | 1 or 3 | None; thirty statements, one at a time, that each pause the domain of an HTTP endpoint and rebuild it | 1 s, and HTTP posts at about 200 a second, each sent once | 180, 1,200 s |
@@ -4211,10 +4211,10 @@ after that. The interval therefore decides which saves lie between the moves and
   of every list is an hour away. It then falls back to one second, which saves every window and every
   row, and the rows move.
 - A `holder-crash` run lets everything move between two saves of the former partitions. The interval
-  is a minute from shortly before the change on. Within a minute of the change the former partitions
-  save once more. The new ones save the rows they took over a minute after it, and the former ones
-  then give theirs up. Only when the description shows that do beta, gamma and delta send the
-  readings that move their windows. The run fails as an injection failure when the node died two
+  is two minutes from shortly before the change on. Within two minutes of the change the former
+  partitions save once more. The new ones save the rows they took over two minutes after it, and the
+  former ones then give theirs up. Only when the description shows that do beta, gamma and delta send
+  the readings that move their windows. The run fails as an injection failure when the node died four
   minutes or more after the interval changed, because its partitions could have saved again by then.
   `crash/timing.json` holds both times.
 
@@ -5286,7 +5286,7 @@ A few soak entries need explanation:
   that it gave a key away before it confirms the forget](https://app.clickup.com/t/1k5v1m7946v), so a
   partition that brings a moved branch back when its server restarts cannot return unnoticed. It
   joins shard 6 with 15 minutes. On a loaded developer worker, a run against an image that still has
-  the defect took under twelve minutes, more than five of them for the verifier self-check that a
+  the defect takes about twelve minutes, more than four of them for the verifier self-check that a
   suite runs once for every entry, and two for a partition change that cannot finish there. The first
   runs on the CI worker against the image of the fix measure it again.
 - **`paused-endpoint-1` and `paused-endpoint-3`.** The chaos reproduction of [Keep every HTTP
