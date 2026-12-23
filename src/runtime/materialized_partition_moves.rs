@@ -1231,6 +1231,58 @@ mod tests {
         assert!(holder.state.read().record(&beta).is_some());
     }
 
+    /// A holder that a planned move had frozen says nothing once the move is given up: what it
+    /// holds did not change. So a claimant whose forget was refused asks again by itself.
+    #[nervix_primitives::test]
+    async fn a_claimant_asks_again_by_itself_after_its_holder_was_not_ready_to_forget() {
+        let runtime = Runtime::default();
+        let (commands, mut reports) = mpsc::channel(1);
+        let holder = transition().unit;
+        let moving = MovingRelayUnit {
+            domain: DomainName::parse("payments").assured("the test domain is valid"),
+            entity: entity(),
+            schema: row("ready", 7).arrow_schema(),
+            transition: UnitPartitionTransition {
+                unit: Unit::partition(5),
+                ..transition()
+            },
+        };
+        let mut claimant =
+            MaterializedPartitionMoves::begin(&runtime, moving, std::iter::empty(), commands, 4);
+        let Some(RelayStateCommand::PartitionClaim(RowClaimProgress::CatalogRead(_))) =
+            reports.recv().await
+        else {
+            panic!("a unit of the current count first reads the catalogs of the others");
+        };
+
+        let beta = string_branch_key("tenant", "beta").assured("the test key has a field");
+        let asked = ForgetPage::of(&beta, holder);
+        let refusal = Report::new(PartitionClaimError::Refused {
+            entity: entity(),
+            unit: holder,
+            failure: RemoteOperationFailure::not_ready(claimant.operation()),
+        });
+        claimant.progress(
+            &runtime,
+            RowClaimProgress::Forgotten {
+                page: asked.clone(),
+                result: Err(refusal),
+            },
+        );
+
+        let next_attempt = claimant
+            .next_wake()
+            .assured("the claimant tries the refused forget again");
+        nervix_primitives::time::sleep_until(next_attempt).await;
+        claimant.wake(&runtime);
+        let Some(RelayStateCommand::PartitionClaim(RowClaimProgress::Forgotten { page, .. })) =
+            reports.recv().await
+        else {
+            panic!("the claimant asks its holder once more");
+        };
+        assert_eq!(page, asked, "the holder is asked to forget the same rows");
+    }
+
     #[nervix_primitives::test]
     async fn a_release_recaptures_the_row_if_the_publication_changed() {
         let mut holder = Holder::new().await;
