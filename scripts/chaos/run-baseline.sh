@@ -312,7 +312,7 @@ while [[ "$#" -gt 0 ]]; do
                 record_count=1000
                 overall_timeout=2700
             elif [[ "${scenario}" == endpoints || "${scenario}" == binding-endpoints \
-                || "${scenario}" == held-rows ]]; then
+                || "${scenario}" == held-rows || "${scenario}" == drained-expiry ]]; then
                 record_count=1000
                 overall_timeout=1800
             elif [[ "${scenario}" == lifetimes ]]; then
@@ -320,8 +320,7 @@ while [[ "$#" -gt 0 ]]; do
                 overall_timeout=2700
             elif [[ "${scenario}" == graceful-stop || "${scenario}" == stopped-intake \
                 || "${scenario}" == stopped-poll || "${scenario}" == alteration-handover \
-                || "${scenario}" == key-failures || "${scenario}" == correlator-comparison \
-                || "${scenario}" == drained-expiry ]]; then
+                || "${scenario}" == key-failures || "${scenario}" == correlator-comparison ]]; then
                 record_count=1000
                 overall_timeout=1800
             elif [[ "${scenario}" == window-result || "${scenario}" == inferencer-errors ]]; then
@@ -643,8 +642,9 @@ if [[ "${scenario}" == binding-endpoints && -z "${binding_image_ref}" ]]; then
 fi
 case "${scenario}" in
     hostname-handover) ;;
+    drained-expiry) ;;
     baseline | rolling-restart | leader-crash | follower-crash | ingestor-owner-crash | ingestor-instances-owner-crash | emitter-owner-crash | pause-resume | partition-recovery | degraded-links | backup | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | graceful-stop | stopped-intake | stopped-poll | alteration-handover | key-failures) ;;
-    correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | drained-expiry | observed-handoff | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | iceberg-commit-drop | acknowledgements | inferencer-errors | crowded-relays) ;;
+    correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | iceberg-commit-drop | acknowledgements | inferencer-errors | crowded-relays) ;;
     capability-roll | parameter-return | parameter-live | prerequisite-refusal | repartition | database-failure | credential-renewal) ;;
     held-rows) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
@@ -728,8 +728,9 @@ case "${repartition_state_replicas}" in
 esac
 case "${scenario}" in
     hostname-handover) recovery_scenario=true ;;
+    drained-expiry) recovery_scenario=true ;;
     stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-poll | alteration-handover | key-failures) recovery_scenario=true ;;
-    correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | drained-expiry | observed-handoff | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | iceberg-commit-drop | acknowledgements | inferencer-errors | crowded-relays) recovery_scenario=true ;;
+    correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | iceberg-commit-drop | acknowledgements | inferencer-errors | crowded-relays) recovery_scenario=true ;;
     repartition | database-failure | credential-renewal) recovery_scenario=true ;;
     held-rows) recovery_scenario=true ;;
 esac
@@ -1109,7 +1110,7 @@ case "${scenario}" in
         # One record every two seconds keeps the bounded fixture flowing through all four cases.
         load_interval_ms=2000
         ;;
-    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | drained-expiry | observed-handoff | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | iceberg-commit-drop | inferencer-errors | crowded-relays | capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal)
+    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | iceberg-commit-drop | inferencer-errors | crowded-relays | capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal)
         # One record a second keeps the bounded fixture flowing through the slowest case.
         load_interval_ms=1000
         ;;
@@ -1124,6 +1125,10 @@ case "${scenario}" in
         ;;
     hostname-handover)
         # One record a second keeps the bounded fixture flowing until both hostnames passed.
+        load_interval_ms=1000
+        ;;
+    drained-expiry)
+        # One record a second keeps the bounded fixture flowing until the last branch expired.
         load_interval_ms=1000
         ;;
     *)
@@ -2138,18 +2143,17 @@ finish() {
                 reproducer+="$(printf ' --outage-seconds %q' "${outage_seconds}")"
             fi
         elif [[ "${scenario}" == graceful-stop || "${scenario}" == key-failures || "${scenario}" == observed-handoff \
-            || "${scenario}" == drained-expiry || "${scenario}" == credential-renewal \
-            || "${scenario}" == crowded-relays ]]; then
-            # A graceful stop, the key failures, an observed handoff, the drained expiry, a credential
-            # renewal and the crowded relays run only on three nodes, and an expected failure is part of
-            # their run.
+            || "${scenario}" == credential-renewal || "${scenario}" == crowded-relays ]]; then
+            # A graceful stop, the key failures, an observed handoff, a credential renewal and the
+            # crowded relays run only on three nodes, and an expected failure is part of their run.
             reproducer="$(printf 'just chaos run %q --image %q --records %q' \
                 "${scenario}" "${reproducer_image}" "${record_count}")"
             if ((${#expected_failure_symptoms[@]} > 0)); then
                 reproducer+="$(printf ' --expect-failure %q' "$(IFS=,; printf '%s' "${expected_failure_symptoms[*]}")")"
             fi
-        elif [[ "${scenario}" == held-rows ]]; then
-            # The held rows run only on three nodes, and an expected failure is part of their run.
+        elif [[ "${scenario}" == held-rows || "${scenario}" == drained-expiry ]]; then
+            # The held rows and the drained expiry run only on three nodes, and an expected failure is
+            # part of their run.
             reproducer="$(printf 'just chaos run %q --image %q --records %q' \
                 "${scenario}" "${reproducer_image}" "${record_count}")"
             if ((${#expected_failure_symptoms[@]} > 0)); then
@@ -2300,7 +2304,7 @@ finish() {
             done
             local case_directory
             for case_directory in stale former-owner restart stateful stateful/database-failure repartition endpoints lifetimes domain-time mixed graceful-stop \
-                stopped-intake stopped-poll alteration-handover key-failures correlator-comparison window-result window-terminal returning-branch moved-branch drained-expiry observed-handoff relocated-chain traded-keys new-keys paused-endpoint stopped-requests iceberg-commit-drop inferencer-errors crowded-relays capability-roll parameter-return \
+                stopped-intake stopped-poll alteration-handover key-failures correlator-comparison window-result window-terminal returning-branch moved-branch observed-handoff relocated-chain traded-keys new-keys paused-endpoint stopped-requests iceberg-commit-drop inferencer-errors crowded-relays capability-roll parameter-return \
                 parameter-live prerequisite-refusal credential-renewal; do
                 [[ -d "${artifact_dir}/${case_directory}" ]] || continue
                 while IFS= read -r evidence_path; do
@@ -2315,6 +2319,14 @@ finish() {
                     evidence_paths+=("${evidence_path#"${artifact_dir}/"}")
                 done < <(find "${artifact_dir}/held-rows" -maxdepth 1 -type f \
                     \( -name '*.json' -o -name '*.ndjson' \) -size +0c 2>/dev/null | sort)
+            fi
+            # What a drained-expiry run read of its branches and its outage, and its verdict.
+            if [[ "${scenario}" == drained-expiry ]]; then
+                while IFS= read -r evidence_path; do
+                    evidence_paths+=("${evidence_path#"${artifact_dir}/"}")
+                done < <(find "${artifact_dir}/drained-expiry" -maxdepth 1 -type f \
+                    \( -name '*.json' -o -name '*.ndjson' -o -name 'pumba*.txt' -o -name '*.log' \) \
+                    -size +0c 2>/dev/null | sort)
             fi
             # A credential renewal's steps: each step's record, signal, logs and probe documents.
             if [[ -d "${artifact_dir}/credential-renewal/steps" ]]; then
@@ -3857,19 +3869,21 @@ observed_count="$(wc -l <"${artifact_dir}/traffic/observed-output.ndjson")"
 
 phase "external ledger verification"
 ledger_args=()
-# The graceful stop, stopped intake, stopped poll, drained expiry, alteration handover, key
-# failures, correlator comparison, inferencer errors, window result, observed handoff, traded keys,
-# new keys, paused endpoint, stopped requests, Iceberg commit drop and crowded relays scenarios use
-# their own domains, so their baseline paths keep a strict ledger. The node-settings scenarios crash
-# no node. Their graceful stops or parameter changes retain every accepted payload, so their ledger
-# is strict too, as is a credential renewal's, which only retires connections.
+# A drained expiry faults no node and holds records only in its own domain, so its baseline path
+# keeps a strict ledger.
+# The graceful stop, stopped intake, stopped poll, alteration handover, key failures, correlator
+# comparison, inferencer errors, window result, observed handoff, traded keys, new keys, paused
+# endpoint, stopped requests, Iceberg commit drop and crowded relays scenarios use their own
+# domains, so their baseline paths keep a strict ledger. The node-settings scenarios crash no node.
+# Their graceful stops or parameter changes retain every accepted payload, so their ledger is strict
+# too, as is a credential renewal's, which only retires connections.
 if [[ "${scenario}" == *-crash || "${scenario}" == pause-resume || "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${backup_graph}" == true || "${recovery_scenario}" == true ]] \
     && [[ "${scenario}" != graceful-stop && "${scenario}" != stopped-intake \
         && "${scenario}" != stopped-poll \
+        && "${scenario}" != drained-expiry \
         && "${scenario}" != alteration-handover && "${scenario}" != key-failures \
         && "${scenario}" != correlator-comparison && "${scenario}" != window-result \
         && "${scenario}" != inferencer-errors && "${scenario}" != observed-handoff \
-        && "${scenario}" != drained-expiry \
         && "${scenario}" != traded-keys && "${scenario}" != new-keys \
         && "${scenario}" != paused-endpoint && "${scenario}" != stopped-requests \
         && "${scenario}" != iceberg-commit-drop \
