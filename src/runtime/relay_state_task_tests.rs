@@ -551,13 +551,19 @@ impl MovingRows {
             epoch: epoch.number,
             former,
         };
-        rows.until_former_answers().await;
+        rows.until_answers(Self::FORMER).await;
         rows
     }
 
-    /// Asks the first unit for a row that moved and that it does not hold, and waits for its answer.
-    /// A unit takes what it is asked in order, so it has done whatever it was asked before.
-    async fn until_former_answers(&self) {
+    /// Asks `unit` for a row that belongs to the other unit now and that it does not hold, and waits
+    /// for its answer. A unit takes one step after the other, so it has ended the step it was in and
+    /// has done whatever it was asked before.
+    async fn until_answers(&self, unit: Unit) {
+        let (claimant, absent) = if unit == Self::FORMER {
+            (Self::CURRENT, "kappa")
+        } else {
+            (Self::FORMER, "eta")
+        };
         let commands = self
             .runtime
             .inner
@@ -565,28 +571,27 @@ impl MovingRows {
             .get(&self.domain)
             .assured("the test installed the execution")
             .relay_state_tasks
-            .get(&RelayUnitRef::new(named("profiles"), Self::FORMER))
-            .assured("the first unit runs")
+            .get(&RelayUnitRef::new(named("profiles"), unit))
+            .assured("each unit runs until the test stops it")
             .commands
             .clone();
         let subject = PartitionClaimSubject {
             domain: self.domain.clone(),
             entity: NodeRef::new(ModelKind::Relay, named::<RelayName>("profiles")),
             epoch: self.epoch,
-            holder: Self::FORMER,
-            claimant: Self::CURRENT,
+            holder: unit,
+            claimant,
         };
-        let kappa = string_branch_key("tenant", "kappa");
         let answer = self
             .runtime
             .answer_materialized_holder_step(
                 &commands,
                 &subject,
-                kappa,
+                string_branch_key("tenant", absent),
                 PartitionClaimStep::Release,
             )
             .await
-            .assured("the first unit answers for a row that moved");
+            .assured("a unit answers for a row that belongs to the other one now");
         assert_eq!(answer, PartitionClaimOutcome::NotHeld);
     }
 
@@ -718,12 +723,11 @@ async fn a_row_taken_over_during_a_pause_stays_in_its_former_unit_until_the_doma
     let rows = MovingRows::start().await;
     rows.begin_copy();
     let current = rows.start_current().await;
-    // A record of beta has its row taken over even now.
+    // A record of beta has its row taken over even now. The unit applies the record in the step that
+    // brings the row.
     current.write("beta", 42).await;
-    until_rows(&current.read, || {
-        current.value("beta") == Some(RuntimeValue::I64(42))
-    })
-    .await;
+    until_rows(&current.read, || current.holds("beta")).await;
+    rows.until_answers(MovingRows::CURRENT).await;
 
     MovingRows::settle().await;
     assert!(
@@ -788,9 +792,9 @@ async fn a_unit_takes_over_no_row_that_no_record_waits_for_while_its_node_copies
 /// units copy them, each in its own time. This node stands for the one of the second unit, so the
 /// hold begins with the copy of that unit. A record of beta waits for its row, which therefore
 /// moves even during the copy. The first unit is copied beside all that, and once more after beta's
-/// row moved and the unit has done what it was asked by then. Either copy and the second unit's
-/// hold every row between them. Once the domain runs again, the change ends and each row is in its
-/// new unit alone.
+/// row moved and both units have done what they were asked by then. Either copy and the second
+/// unit's hold every row between them. Once the domain runs again, the change ends and each row is
+/// in its new unit alone.
 #[cfg(feature = "shuttle")]
 #[test]
 fn shuttle_a_row_taken_over_around_a_pause_is_in_one_of_the_two_copies() {
@@ -820,11 +824,9 @@ fn shuttle_a_row_taken_over_around_a_pause_is_in_one_of_the_two_copies() {
                     MovingRows::moved_rows_in(&read)
                 })
             });
-            until_rows(&current.read, || {
-                current.value("beta") == Some(RuntimeValue::I64(42))
-            })
-            .await;
-            rows.until_former_answers().await;
+            until_rows(&current.read, || current.holds("beta")).await;
+            rows.until_answers(MovingRows::CURRENT).await;
+            rows.until_answers(MovingRows::FORMER).await;
             let [beside, second] = copies;
             let beside = beside.await.assured(MODEL_TASK_JOINS);
             let second = second.await.assured(MODEL_TASK_JOINS);
@@ -846,6 +848,9 @@ fn shuttle_a_row_taken_over_around_a_pause_is_in_one_of_the_two_copies() {
             }
             rows.stop(MovingRows::CURRENT).await;
             rows.stop(MovingRows::FORMER).await;
+            // The tasks that the units started end before the model does. Shuttle would drop one in
+            // the middle of a step, where it cannot wait for a lock that another task holds.
+            MovingRows::settle().await;
         });
     });
 }

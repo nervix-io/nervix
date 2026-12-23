@@ -1134,8 +1134,8 @@ mod tests {
             &self,
             unit: Unit,
             persisted: Option<watch::Receiver<u64>>,
+            commands: mpsc::Sender<RelayStateCommand>,
         ) -> MaterializedPartitionMoves {
-            let (commands, _command_rx) = mpsc::channel(1);
             let moving = MovingRelayUnit {
                 domain: payments(),
                 entity: entity(),
@@ -1161,7 +1161,8 @@ mod tests {
             let unit = transition().unit;
             let released = row("ready", 7);
             let holder = UnitWithBeta::new(unit, released.clone()).await;
-            let moves = holder.begin_moves(unit, None);
+            let (commands, _command_rx) = mpsc::channel(1);
+            let moves = holder.begin_moves(unit, None, commands);
             Self {
                 runtime: holder.runtime,
                 state: holder.state,
@@ -1226,6 +1227,8 @@ mod tests {
     struct Claimant {
         unit: UnitWithBeta,
         moves: MaterializedPartitionMoves,
+        /// What the tasks that the moves started report. Each task holds a sender until it ends.
+        reports: mpsc::Receiver<RelayStateCommand>,
     }
 
     impl Claimant {
@@ -1233,8 +1236,21 @@ mod tests {
             let claimant = Unit::partition(5);
             let unit = UnitWithBeta::new(claimant, row("ready", 7)).await;
             let persisted = unit.state.read().persisted_revisions();
-            let moves = unit.begin_moves(claimant, Some(persisted));
-            Self { unit, moves }
+            let (commands, reports) = mpsc::channel(1);
+            let moves = unit.begin_moves(claimant, Some(persisted), commands);
+            Self {
+                unit,
+                moves,
+                reports,
+            }
+        }
+
+        /// Ends the unit's moves and waits until every task they started has ended too.
+        async fn end(mut self) {
+            drop(self.moves);
+            while self.reports.recv().await.is_some() {
+                nervix_primitives::task::consume_budget().await;
+            }
         }
 
         /// Installs that the domain is now `status`, as this node does when a backup pauses the
@@ -1295,6 +1311,7 @@ mod tests {
             .assured("the unit learns that the row is stored");
         claimant.go_on();
         assert!(!claimant.owes_a_forget());
+        claimant.end().await;
     }
 
     /// A unit left a claim undone while its node copied the paused domain. The pause ends, and the
@@ -1323,6 +1340,7 @@ mod tests {
             .assured("the unit hears that the pause ended");
         claimant.go_on();
         assert_eq!(claimant.moves.claimant.claiming(), 1);
+        claimant.end().await;
     }
 
     /// The node stores the unit's rows revision by revision, at any moment while the unit installs
@@ -1355,6 +1373,9 @@ mod tests {
                 storing
                     .await
                     .assured("Shuttle fails the execution when a model task panics");
+                // The unit's tasks end before the model does. Shuttle would drop one in the middle
+                // of a step, where it cannot wait for a lock that another task holds.
+                claimant.end().await;
             });
         });
     }
