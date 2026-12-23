@@ -333,13 +333,15 @@ see [When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held).
 LISTENER` stays bound: TCP and TLS senders wait once its frame queue is full, while the kernel drops
 UDP datagrams beyond the socket's receive buffer. A Kafka ingestor using
 `OFFSET BY CONSUMER GROUP` stays in its group through a rate-limit hold. Once half of the
-client's `max.poll.interval.ms` has passed since the consumer last polled, the cadence on which
-the Kafka driver wakes a consumer waiting for records, Nervix pauses fetching and services group
-updates while waiting for the allowance; a hold that ends sooner never pauses fetching. With
-librdkafka's default interval of five minutes, that is two and a half minutes after the last
-poll. An actual membership change, such as another consumer joining, can still move
-partitions. Fetching resumes at the next unread offset when the allowance returns. Kafka's
-retention governs records the ingestor has yet to read, including copies prefetched by the driver.
+client's `max.poll.interval.ms` has passed since the consumer last took a record, the cadence on
+which the Kafka driver wakes a consumer waiting for records, Nervix pauses fetching and services
+group updates while waiting for the allowance; a hold that ends sooner never pauses fetching. With
+librdkafka's default interval of five minutes, that is two and a half minutes after that record.
+An actual membership change, such as another consumer joining, can still move partitions. The
+ingestor hands them over during the hold, takes them back when the group returns them, and does both
+while the client's `debug` key makes the driver log as well. Fetching resumes at the next unread
+offset when the allowance returns. Kafka's retention governs records the ingestor has yet to read,
+including copies prefetched by the driver.
 
 A `RABBITMQ QUEUE` in `MODE NO ACK` holds its source as its acknowledged modes do: its client
 stops reading the connection once it holds `no_ack_buffer_messages` deliveries the ingestor has
@@ -830,7 +832,7 @@ While a payload waits, its ingestor keeps its transport within the transport's o
 | `NATS STREAM`, `SQS QUEUE` | Every delivery mode is acknowledged, and the transport keeps what the ingestor has not read yet. |
 | `ZEROMQ PULL` | Unread messages stay in the socket's kernel buffers, and then the pushing peers wait. Nothing is dropped. |
 | `SYSLOG LISTENER` | The listener stays bound. The kernel drops UDP datagrams beyond the socket's receive buffer, and TCP and TLS senders wait once the listener's 64-frame queue is full. |
-| `KAFKA TOPIC` | A consumer group's member stays in its group: from half of `max.poll.interval.ms` after the consumer's last poll, Nervix pauses fetching and services the group for as long as the payload waits, and fetching resumes at the next unread offset. A domain-offset reader keeps its assignment. Kafka's retention keeps what the ingestor has not read. |
+| `KAFKA TOPIC` | A consumer group's member stays in its group: from half of `max.poll.interval.ms` after the consumer last took a record, Nervix pauses fetching and services the group for as long as the payload waits, and fetching resumes at the next unread offset. A domain-offset reader keeps its assignment. Kafka's retention keeps what the ingestor has not read. |
 | `PULSAR TOPIC` | The consumer keeps its connection, and the broker stops sending once the receiver queue's flow permits are spent. |
 | `RABBITMQ QUEUE` | The connection keeps its heartbeats. In an acknowledged mode the prefetch bounds what the broker sends; in `MODE NO ACK` the client stops reading the connection once it holds `no_ack_buffer_messages` deliveries the ingestor has not taken, 8 by default, so TCP holds the broker back and what the broker has not sent stays in the queue. |
 | `MQTT TOPIC` | The connection waits for a host read before taking the next publish. Keep-alive pings and requested acknowledgements still go out. The broker and TCP govern unread publishes. |

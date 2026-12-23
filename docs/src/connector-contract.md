@@ -2862,34 +2862,44 @@ transport maintenance on the same cadence while the held batch continues through
 wait and normal settlement.
 
 Every Kafka consumer group and every WebSocket client offers the hook. A Kafka consumer's
-maintenance is due half of librdkafka's configured `max.poll.interval.ms` after the consumer's
-last poll, the cadence on which rust-rdkafka's stream wakes a reader waiting for records. A held
-consumer is therefore polled as often as a waiting one, and the other half of the interval is
-left, as the driver leaves it to a woken reader, for the maintenance job's executor admission and
-its native poll. The connector counts from the last poll it observed, one that handed a read its
-record or its own maintenance poll, never from the moment a read ended: a read that waits out its
-batch deadline or ends at a failure records no poll, so it does not postpone maintenance. A hold
-that ends before maintenance is due takes no control job, so a short hold never pauses fetching.
-In a blocking call behind the connector semaphore, it pauses the current assignment and polls the driver once. The
-stream wakes again for group events or at its native half-interval cadence.
-It yields after handling a rebalance callback, so the connector can pause newly assigned
-partitions before the next poll. The driver can discard prefetched copies as it pauses
-fetching. Its next read resumes fetching from the first unread position. The ingestor stores
-one identity for each topic partition it may have paused. When an admitted read resumes, it
-releases those pauses after any in-flight control poll finishes and leaves an inherited
-topology's partition pauses in force. Settlement and teardown also wait for an in-flight
-control poll. Domain-offset ingestors use explicit assignments and have no consumer-group
-membership to maintain.
+maintenance is due half of librdkafka's configured `max.poll.interval.ms` after the last poll that
+handed a read its record, the cadence on which rust-rdkafka's stream wakes a reader waiting for
+records. The other half of the interval is left, as the driver leaves it to a woken reader, for the
+executor admission of the job that starts the maintenance. A read that waits out its batch deadline
+or ends at a failure records no poll, so it does not postpone maintenance. A hold that ends before
+maintenance is due takes no control job, so a short hold never pauses fetching.
+
+Maintenance starts with one control job, a blocking call behind the connector semaphore that pauses
+every assigned partition. From then on the connector waits on the driver's stream as a read does,
+and the stream wakes it for group events and at its native half-interval cadence. The driver hands
+over no record of a paused partition. It queues its log lines, statistics and errors for the same
+reader, the log lines ahead of any group event, and each of them costs one poll on the async worker
+and no control job. A held consumer therefore hands its partitions over however much its driver
+logs, and a hold runs one control job to pause fetching, one for each rebalance and one to resume.
+
+A control job applies each rebalance the stream yields and, in the same job, pauses the partitions
+the group assigned, before the consumer is polled again. The driver may be starting those partitions
+at that very moment. Nervix's fork of librdkafka then performs the start and the pause in the order
+they were asked for, as [Integration-specific boundaries](#integration-specific-boundaries)
+describes. The consumer keeps the identity of each topic partition the hold paused, the ones the
+group has revoked since included, because librdkafka keeps a revoked partition paused for its next
+assignment. The driver can discard prefetched copies as it pauses fetching, and it fetches a
+partition from its first unread position once it is resumed. The next admitted read releases the
+hold's pauses in one job and leaves an inherited topology's partition pauses in force. A hold or a
+read that is stopped while its job runs leaves that job running with the consumer's control turn;
+the next one takes the turn after it, and pauses or resumes anew. Settlement and teardown first
+finish a rebalance the hold left unfinished. Domain-offset ingestors use explicit assignments and
+have no consumer-group membership to maintain.
 
 Kafka reads also service group changes while they are free to take records. When the group gives
 the consumer a set of partitions or takes them back, the driver yields the poll and the consumer
 keeps that one notice. A connector worker applies it before the ingestor polls for another record.
-The same worker applies a notice delivered during a held poll before the hold pauses its new
-assignment. The driver waits for its group thread to finish each assignment or revocation, with no
-timer of its own. If a read stops waiting, the notice stays with the consumer until a worker starts
-it. Once started, the worker keeps the consumer's control turn through the native reply. The next
-read, settlement or lifecycle operation waits for that turn. Retirement answers any notice the
-read already took before the native destructor handles the group's final revocation.
+A notice that arrives during a hold takes the same path. The driver waits for its group thread to
+finish each assignment or revocation, with no timer of its own. If a read stops waiting, the notice
+stays with the consumer until a worker starts it. Once started, the worker keeps the consumer's
+control turn through the native reply. The next read, settlement or lifecycle operation waits for
+that turn. Retirement answers any notice the read already took before the native destructor handles
+the group's final revocation.
 
 Kafka opens consumers, partition inspectors and both initial and replacement producers on
 connector workers. The client waits for a connector permit before it can read its local TLS files
@@ -4781,15 +4791,19 @@ scheduled, so a capped hint reads shorter there.
   ten seconds later only when the failure has a message, so without one a client would stay without
   a token, reporting nothing. It lets an offset commit that was never sent wait for its group's
   coordinator, as [Blocking work and the node's executor](#blocking-work-and-the-nodes-executor)
-  describes; the released librdkafka looks the coordinator up again and again instead. Its `aws-lc`
-  feature compiles librdkafka with CMake against the libcrypto and libssl that `aws-lc-sys` builds
-  with its `ssl` feature: the same `aws-lc-sys` `aws-lc-rs` links, so Kafka TLS, SASL SCRAM and
-  OAUTHBEARER share the product's one AWS-LC. The fork's build reads the `links` metadata of the
-  AWS-LC crate its backend selects under that crate's versioned key, so a new `aws-lc-sys` release
-  changes only the version the fork requires. An upgrade of `aws-lc-rs` that moves to another
-  `aws-lc-sys` moves the fork in the same change, because `just ratchet` refuses a product that
-  links two; [Cryptography](cryptography.md) owns that rule and lists what librdkafka and the
-  libcurl of its OAUTHBEARER token requests implement themselves.
+  describes; the released librdkafka looks the coordinator up again and again instead. It numbers a
+  command to a partition and queues it in one step, so a pause or a resume that meets the driver
+  starting the partition takes effect before or after the start and undoes neither. The released
+  librdkafka can drop the start as outdated, and then the partition stays assigned and unread,
+  without an error, until its group assigns it again. It can drop the pause too, although the call
+  succeeded. Its `aws-lc` feature compiles librdkafka with CMake against the libcrypto and libssl
+  that `aws-lc-sys` builds with its `ssl` feature: the same `aws-lc-sys` `aws-lc-rs` links, so Kafka
+  TLS, SASL SCRAM and OAUTHBEARER share the product's one AWS-LC. The fork's build reads the `links`
+  metadata of the AWS-LC crate its backend selects under that crate's versioned key, so a new
+  `aws-lc-sys` release changes only the version the fork requires. An upgrade of `aws-lc-rs` that
+  moves to another `aws-lc-sys` moves the fork in the same change, because `just ratchet` refuses a
+  product that links two; [Cryptography](cryptography.md) owns that rule and lists what librdkafka
+  and the libcurl of its OAUTHBEARER token requests implement themselves.
 
 - **Pulsar client.** The Pulsar ingestor and emitter build on Nervix's fork of `pulsar-rs`,
   `nervix-io/pulsar-rs`, because the released crate discards delivered redelivery counts and

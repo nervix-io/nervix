@@ -853,6 +853,9 @@ rcgen-pq = { package = "rcgen", version = "0.14.10", default-features = false }
 # again; without one a client stayed without a token, silently. And it lets an offset commit that was
 # never sent wait for its group's coordinator; librdkafka took it for a failure of that coordinator,
 # so a broker restart could hold a commit back for a whole group session, and a lost broker forever.
+# And it numbers a partition's command and queues it in one step. librdkafka did that in two and
+# drops a command that a newer one overtook, so a pause or resume between them lost the start of the
+# partition, which stayed assigned and unread without an error.
 # Its `fips` feature builds librdkafka, and libcurl's Rustls backend beneath its OIDC token
 # requests, on aws-lc-fips-sys, the FIPS module aws-lc-rs selects with its own `fips`, and takes
 # precedence over `aws-lc` as aws-lc-rs's does, so a FIPS server links that module alone.

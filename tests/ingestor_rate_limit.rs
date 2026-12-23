@@ -3,8 +3,10 @@
 //! Layer: test harness.
 //! - **Owns.** The instant a rate-limit scenario records before its ingestor can admit a payload,
 //!   the arrival of each payload the scenario then receives, the lower bounds an allowance puts
-//!   on those arrivals, and the Kafka consumer group membership an ingestor keeps meanwhile.
-//! - **Depends on.** The scenario's active subscription and its docstring fragment sets.
+//!   on those arrivals, what a step that misses a payload reports about the scenario's sources,
+//!   and the Kafka consumer group membership an ingestor keeps meanwhile.
+//! - **Depends on.** The scenario's active subscription, its docstring fragment sets, the public
+//!   description of its ingestors and its Kafka broker.
 //! - **Must not know.** The limiter, its clock, or how a host holds its source back.
 //!
 //! An allowance starts full no earlier than the recorded instant and refills at a fixed rate, so
@@ -63,6 +65,69 @@ fn record_rate_limit_start(world: &mut ScenarioWorld) {
     };
 }
 
+/// What a step that misses a payload reports about the scenario's sources: its ingestors as their
+/// cluster describes them, and its consumer groups as its Kafka broker knows them, if it has one.
+/// Both are asked at once within one [`STATUS_DIAGNOSTIC_BUDGET`], so one that never answers delays
+/// the failure the report explains by at most that budget.
+async fn describe_sources(world: &ScenarioWorld) -> String {
+    let answers = PhaseDeadline::after(STATUS_DIAGNOSTIC_BUDGET);
+    let (mut report, groups) = futures_util::future::join(
+        describe_ingestors(world, answers),
+        world
+            .cluster()
+            .describe_kafka_groups(&world.test_id, answers),
+    )
+    .await;
+    report.extend(groups);
+    report.join("\n")
+}
+
+/// Every ingestor of the scenario's domain as `DESCRIBE INGESTOR` prints it, with its status and
+/// what its allowance held back.
+async fn describe_ingestors(world: &ScenarioWorld, answers: PhaseDeadline) -> Vec<String> {
+    let listing = match printed_by_a_node(world, "SHOW INGESTORS;", answers).await {
+        Ok(listing) => listing,
+        Err(failure) => return vec![failure],
+    };
+    let mut report = Vec::new();
+    for line in listing.lines() {
+        nervix_primitives::task::consume_budget().await;
+        let Some((ingestor, _)) = line.split_once(" from=") else {
+            continue;
+        };
+        let describe = format!("DESCRIBE INGESTOR {ingestor};");
+        match printed_by_a_node(world, &describe, answers).await {
+            Ok(description) => report.push(format!("{describe}\n{description}")),
+            Err(failure) => report.push(failure),
+        }
+    }
+    report
+}
+
+/// What the scenario's first node prints for `command`, which it answers for the whole cluster, or
+/// the line that says why it printed nothing before `answers` passed.
+async fn printed_by_a_node(
+    world: &ScenarioWorld,
+    command: &str,
+    answers: PhaseDeadline,
+) -> Result<String, String> {
+    let node = world
+        .cluster()
+        .node_ids()
+        .into_iter()
+        .next()
+        .assured("a scenario receives its payloads from a cluster of at least one node");
+    let printed = answers.bound(run_plexus_commands_on_node(world, &node, command));
+    match printed.await {
+        BeforeDeadline::Finished(Ok(printed)) => Ok(printed),
+        BeforeDeadline::Finished(Err(error)) => Err(format!("{command} failed: {error}")),
+        BeforeDeadline::Passed => Err(format!(
+            "{command} was not answered within {:?}",
+            answers.budget()
+        )),
+    }
+}
+
 /// Waits until every docstring line's `|`-separated fragments are found in exactly one payload,
 /// failing on a payload that matches no remaining line, and records when each matched payload
 /// arrived. A transport that does not keep order may deliver the lines in any order, so the
@@ -84,28 +149,24 @@ async fn receive_and_record_arrivals(
         "the step docstring lists at least one expected payload"
     );
     let deadline = Instant::now() + duration;
-    let session = world
-        .active_session
-        .as_mut()
-        .assured("the scenario opened its subscription before it receives payloads");
     let mut observed = Vec::new();
     let mut arrivals = Vec::with_capacity(remaining.len());
     while !remaining.is_empty() {
-        let now = Instant::now();
-        assert!(
-            now < deadline,
-            "timed out waiting for payloads; still expected {remaining:?}, observed {observed:?}"
-        );
-        let event = session
-            .try_next_subscription(deadline.saturating_duration_since(now))
+        nervix_primitives::task::consume_budget().await;
+        let received = world
+            .active_session
+            .as_mut()
+            .assured("the scenario opened its subscription before it receives payloads")
+            .try_next_subscription(deadline.saturating_duration_since(Instant::now()))
             .await
-            .assured("the scenario's subscription stays open while it receives payloads")
-            .unwrap_or_else(|| {
-                panic!(
-                    "timed out waiting for payloads; still expected {remaining:?}, observed \
-                     {observed:?}"
-                )
-            });
+            .assured("the scenario's subscription stays open while it receives payloads");
+        let Some(event) = received else {
+            let sources = describe_sources(world).await;
+            panic!(
+                "timed out waiting for payloads; still expected {remaining:?}, observed \
+                 {observed:?}\n{sources}"
+            );
+        };
         let arrived_at = Instant::now();
         let payload = event.payload;
         match started_at {
