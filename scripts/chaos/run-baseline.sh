@@ -158,6 +158,8 @@ declare -A scenario_verdict_symptoms=(
         changed-records unexpected-records'
     [reset-guest-copy]='guest-state-lost guest-count-changed duplicate-records missing-records
         changed-records unexpected-records'
+    [missing-copy]='copies-missing saved-rows-lost saved-rows-changed duplicate-records missing-records
+        changed-records unexpected-records'
     [relocated-chain]='chain-readings-lost direct-readings-lost moves-refused chain-results
         direct-results negative-acknowledgements emitter-failures'
     [observed-handoff]='change-reported-failed records-stalled duplicate-records missing-records
@@ -304,7 +306,8 @@ while [[ "$#" -gt 0 ]]; do
                 record_count=180
                 overall_timeout=600
             elif [[ "${scenario}" == window-terminal || "${scenario}" == relocated-chain \
-                || "${scenario}" == surviving-copy || "${scenario}" == reset-guest-copy ]]; then
+                || "${scenario}" == surviving-copy || "${scenario}" == reset-guest-copy \
+                || "${scenario}" == missing-copy ]]; then
                 record_count=180
                 overall_timeout=1800
             elif [[ "${scenario}" == returning-branch || "${scenario}" == moved-branch \
@@ -612,7 +615,7 @@ if [[ "${scenario}" == binding-endpoints && -z "${binding_image_ref}" ]]; then
 fi
 case "${scenario}" in
     baseline | rolling-restart | leader-crash | follower-crash | ingestor-owner-crash | ingestor-instances-owner-crash | emitter-owner-crash | pause-resume | partition-recovery | degraded-links | backup | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | graceful-stop | stopped-intake | alteration-handover | key-failures) ;;
-    correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | surviving-copy | reset-guest-copy | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | acknowledgements | inferencer-errors) ;;
+    correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | surviving-copy | reset-guest-copy | missing-copy | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | acknowledgements | inferencer-errors) ;;
     capability-roll | parameter-return | parameter-live | prerequisite-refusal | repartition | credential-renewal) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
 esac
@@ -695,7 +698,7 @@ case "${repartition_state_replicas}" in
 esac
 case "${scenario}" in
     stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | alteration-handover | key-failures) recovery_scenario=true ;;
-    correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | surviving-copy | reset-guest-copy | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | acknowledgements | inferencer-errors) recovery_scenario=true ;;
+    correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | surviving-copy | reset-guest-copy | missing-copy | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | acknowledgements | inferencer-errors) recovery_scenario=true ;;
     repartition | credential-renewal) recovery_scenario=true ;;
 esac
 if [[ "${node_settings_scenario}" == true ]]; then
@@ -1046,7 +1049,7 @@ case "${scenario}" in
         # One record every two seconds keeps the bounded fixture flowing through all four cases.
         load_interval_ms=2000
         ;;
-    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | surviving-copy | reset-guest-copy | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | inferencer-errors | capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal)
+    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | surviving-copy | reset-guest-copy | missing-copy | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | inferencer-errors | capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal)
         # One record a second keeps the bounded fixture flowing through the slowest case.
         load_interval_ms=1000
         ;;
@@ -1092,6 +1095,12 @@ fi
 if [[ "${scenario}" == reset-guest-copy ]]; then
     # Two state replicas put every save of the guest on all three nodes. The one-second snapshot
     # interval does the same for the list of its branches within the scenario's hold.
+    export CHAOS_STATE_SNAPSHOT_INTERVAL=1s
+    export CHAOS_REPLICA_COUNT=2
+fi
+if [[ "${scenario}" == missing-copy ]]; then
+    # Two state replicas promise a copy of every state on both other nodes, and a one-second
+    # snapshot interval saves each version wherever a copy is kept within the scenario's hold.
     export CHAOS_STATE_SNAPSHOT_INTERVAL=1s
     export CHAOS_REPLICA_COUNT=2
 fi
@@ -1969,7 +1978,7 @@ finish() {
         elif [[ "${scenario}" == alteration-handover || "${scenario}" == stopped-intake \
             || "${scenario}" == correlator-comparison || "${scenario}" == window-result || "${scenario}" == window-terminal || "${scenario}" == returning-branch || "${scenario}" == moved-branch \
             || "${scenario}" == surviving-copy || "${scenario}" == reset-guest-copy \
-            || "${scenario}" == relocated-chain || "${scenario}" == paused-endpoint \
+            || "${scenario}" == missing-copy || "${scenario}" == relocated-chain || "${scenario}" == paused-endpoint \
             || "${scenario}" == stopped-requests || "${scenario}" == inferencer-errors ]]; then
             # These runs take no option beyond their records and what an alteration replaces;
             # window-terminal's restart is part of the scenario. An expected failure is part of their
@@ -2156,7 +2165,7 @@ finish() {
             done
             local case_directory
             for case_directory in stale former-owner restart stateful repartition endpoints lifetimes domain-time mixed graceful-stop \
-                stopped-intake alteration-handover key-failures correlator-comparison window-result window-terminal returning-branch moved-branch surviving-copy reset-guest-copy observed-handoff relocated-chain paused-endpoint stopped-requests inferencer-errors capability-roll parameter-return \
+                stopped-intake alteration-handover key-failures correlator-comparison window-result window-terminal returning-branch moved-branch surviving-copy reset-guest-copy missing-copy observed-handoff relocated-chain paused-endpoint stopped-requests inferencer-errors capability-roll parameter-return \
                 parameter-live prerequisite-refusal credential-renewal; do
                 [[ -d "${artifact_dir}/${case_directory}" ]] || continue
                 while IFS= read -r evidence_path; do
@@ -2990,7 +2999,7 @@ elif [[ "${scenario}" == returning-branch ]]; then
     scenario_topics=(chaos_returning_input chaos_returning_totals)
 elif [[ "${scenario}" == moved-branch ]]; then
     scenario_topics=(chaos_moved_input chaos_moved_totals)
-elif [[ "${scenario}" == surviving-copy ]]; then
+elif [[ "${scenario}" == surviving-copy || "${scenario}" == missing-copy ]]; then
     scenario_topics=(chaos_copies_profiles chaos_copies_input chaos_copies_output chaos_copies_control_output)
 elif [[ "${scenario}" == reset-guest-copy ]]; then
     scenario_topics=(chaos_reset_input chaos_reset_output chaos_reset_control_output)
@@ -3468,6 +3477,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=reset-guest-copy-scenario.sh
         source "${script_dir}/reset-guest-copy-scenario.sh"
         run_reset_guest_copy
+    elif [[ "${scenario}" == missing-copy ]]; then
+        # shellcheck source=missing-copy-scenario.sh
+        source "${script_dir}/missing-copy-scenario.sh"
+        run_missing_copy
     elif [[ "${scenario}" == relocated-chain ]]; then
         # shellcheck source=relocated-chain-scenario.sh
         source "${script_dir}/relocated-chain-scenario.sh"

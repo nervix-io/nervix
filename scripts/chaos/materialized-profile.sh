@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Sourced by the stateful, lifetimes and surviving-copy scenarios. Owns their complete
-# materialized-profile read through the public JSON envelope; version/absence predicates remain with
-# each scenario.
+# Sourced by the stateful, lifetimes and surviving-copy scenarios, the last also for missing-copy.
+# Owns their complete materialized-profile read through the public JSON envelope; version/absence
+# predicates remain with each scenario.
 
 # Reads every row of RELAY in DOMAIN, the baseline domain unless one is named, through HOST into
 # OUTPUT.json.

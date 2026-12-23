@@ -876,6 +876,13 @@
           "run": ["reset-guest-copy", "--nodes", "3"]
         },
         {
+          "id": "missing-copy",
+          "shard": 15,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of the copies Sync 01 has the cluster make once a node can take them",
+          "run": ["missing-copy", "--nodes", "3"]
+        },
+        {
           "id": "repartition-holder-loss",
           "shard": 18,
           "budget_minutes": 24,
