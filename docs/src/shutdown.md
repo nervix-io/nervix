@@ -1939,11 +1939,13 @@ timer: an unpublished state identity waits for the node's next published state a
 handed-over branch whose lifecycle is missing, or older than the branch, waits for the next lifecycle
 the node installs. Each attempt subscribes to both before it reads anything, so one that arrives
 while the attempt runs starts the next attempt at once. Every other failure fails the same way
-however often it is tried: storage that cannot be read, a checkpoint that does not decode, a window
-larger than the whole state-read pool, or an inferencer session or domain clock that cannot be
-bound. The task then installs nothing, logs `failed to restore processor branches; this node makes
-no further attempt, and their input waits until the processor moves or this node restarts` at
-`error` with the cause, and makes no further attempt on this node. Until an attempt succeeds,
+however often it is tried: a checkpoint that does not decode, a window larger than the whole
+state-read pool, or an inferencer session or domain clock that cannot be bound. The task then
+installs nothing, logs `failed to restore processor branches; this node makes no further attempt,
+and their input waits until the processor moves or this node restarts` at `error` with the cause,
+and makes no further attempt on this node. A node database that cannot be read stops the node
+where the read fails, as every [local database failure](#local-database-failures) does, so no
+attempt sees that failure. Until an attempt succeeds,
 whether the restore waits for capacity, for what it reads, or for good:
 
 - Its relays keep their records and apply backpressure upstream. Each restored branch resumes

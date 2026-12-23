@@ -17,9 +17,10 @@
 //! state identity for the next published state assignment, the lifecycle of handed-over branches
 //! for the next lifecycle this node installs. Each attempt subscribes to both before it reads
 //! anything, so one that arrives while the attempt runs starts the next one. Any other failure,
-//! such as storage that cannot be read, a checkpoint that does not decode or a window larger than
-//! its whole memory class, fails the same way however often it is tried: the restore makes no
-//! further attempt on this node, and its branches stay pending for a successor to restore.
+//! such as a checkpoint that does not decode or a window larger than its whole memory class, fails
+//! the same way however often it is tried: the restore makes no further attempt on this node, and
+//! its branches stay pending for a successor to restore. A node database that cannot be read stops
+//! the node where the read fails, so no attempt sees that failure.
 
 #![cfg_attr(
     nervix_lint,
