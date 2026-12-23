@@ -364,7 +364,7 @@ A _rehearsal_ goes through what the failed try waited for while every reader kee
 1. On each node, the graph nodes a try would pause finish the work they hold when they are asked. If
    another handoff still holds one of their units, the node first waits until it lets the unit go.
 2. The nodes then read the saved state the transfer would copy, in the transfer's own order, and
-   write it once, as the nodes that take the units over would. They keep nothing of that copy.
+   write it once, as the nodes that take the units over would. That copy leaves nothing behind.
 
 The leader measures how long each of the two parts takes across all nodes. The rehearsal fits when
 each part ends within the entity gate deadline and the leader can commit. Otherwise it starts over.

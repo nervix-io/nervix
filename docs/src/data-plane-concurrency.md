@@ -1435,6 +1435,8 @@ unit may never fall to zero, and each part tells what was there first in its own
   holds there was let go. It observes the unit's freeze, registered before each look.
 - *Records the ingestors read.* It waits for the older roots of each ingestor unit
   ([Acknowledgement state](#acknowledgement-state)), which cover the records' rows on every node.
+  Records read in `MODE NO ACK` begin no root. Only the parts below follow them, and those can miss a
+  batch that a processor took from its relay and has not handed to its branch yet.
 - *Batches in the relays.* A relay counts the batches it took in and those it handed on. The
   question reads the first total once and waits until the second reaches it.
 - *Rows the units buffer.* It asks each unit for one flush and waits until every participant it

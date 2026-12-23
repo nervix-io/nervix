@@ -1,8 +1,9 @@
-//! Copying the saved state of a running unit as its planned handoff would, and keeping none of it.
+//! Copying the saved state of a running unit as its planned handoff would, and leaving the store as
+//! it was.
 //!
 //! Layer: data plane.
-//! - **Owns.** The reads and the write that stand in for a handoff of one unit's state, which
-//!   placements they cover, and giving back what they wrote.
+//! - **Owns.** The reads and the write that stand in for a handoff of one unit's state, and which
+//!   placements they cover.
 //! - **Depends on.** The placements a handoff of the unit carries, and the checkpoints this node's
 //!   store selects for them.
 //! - **Must not know.** Who asks, how long the copy may take, or what follows from it.
@@ -10,6 +11,11 @@
 //! A handoff captures a paused unit and copies what it captured. A running unit has no such capture,
 //! so this copies the checkpoints the unit saved last. They cost what the captured ones would: the
 //! same placements, read from the same store and written to one like it.
+//!
+//! The store names the chunks of a copy after its placement, its revision and its digest. A
+//! checkpoint that is stored in chunks is therefore copied onto itself, byte for byte. One that is
+//! stored in its header gets chunks nothing selects, and the store removes them once the copy is
+//! let go.
 
 #![cfg_attr(
     nervix_lint,
@@ -168,7 +174,8 @@ impl Runtime {
                         .into_held()
                         .await
                         .change_context(OwnershipHandoffError::Persistence)?;
-                    // Nothing selects this copy, so the store takes its chunks back with it.
+                    // Letting the copy go removes its chunks, unless the unit's checkpoint selects
+                    // the same ones.
                     drop(written);
                 }
             }

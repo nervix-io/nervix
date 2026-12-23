@@ -122,7 +122,10 @@ impl ReplacedChunkBytes {
     }
 }
 
-/// One hold on a chunk set, released when the last clone of its copy is dropped.
+/// One hold on a chunk set, released when the last clone of its copy is dropped. A write of its
+/// chunks keeps a clone until it landed: a caller that leaves takes back only a write that waits
+/// for a storage thread, and one that already runs would otherwise land after the set was
+/// reclaimed.
 #[derive(Debug)]
 struct CopyHold {
     holds: Arc<CopyHolds>,
@@ -626,6 +629,7 @@ impl CopyReceiver {
         let chunk = std::mem::take(&mut self.pending);
         let length = u64::try_from(chunk.len()).verified("one chunk fits u64");
         let chunks = self.store.checkpoint_chunks.clone();
+        let held = self.held.clone();
         let prefix = self.prefix.clone();
         let offset = self.written;
         let executor = self.store.executor.clone();
@@ -633,6 +637,7 @@ impl CopyReceiver {
             .run_blocking(
                 executor.charge_nothing(MemoryClass::Bulk),
                 move |_charge, _cancellation| {
+                    let _held = held;
                     write_chunk(&chunks, &prefix, offset, &chunk).map(|()| chunk)
                 },
             )
@@ -786,12 +791,16 @@ impl ReceivedCopy {
     ) -> error_stack::Result<HeldCopy, RuntimePersistenceError> {
         if let Some(payload) = self.whole {
             let chunks = self.store.checkpoint_chunks.clone();
+            let held = self.held.clone();
             let prefix = self.prefix.clone();
             self.store
                 .executor
                 .run_blocking(
                     self.store.executor.charge_nothing(MemoryClass::Bulk),
-                    move |_charge, _cancellation| write_chunks(&chunks, &prefix, &payload),
+                    move |_charge, _cancellation| {
+                        let _held = held;
+                        write_chunks(&chunks, &prefix, &payload)
+                    },
                 )
                 .await
                 .change_context(RuntimePersistenceError::StorageExecution)??;
@@ -1008,6 +1017,69 @@ mod tests {
                 .map(|snapshot| snapshot.lsm),
             Some(1)
         );
+    }
+
+    /// A receive that ends while a storage thread writes one of its chunks leaves that write
+    /// running. The copy stays held until the chunk landed, so what reclaims the released copy
+    /// finds it. Each receive ends a little later after its write began than the one before.
+    #[test]
+    fn a_receive_that_ends_in_a_write_leaves_no_chunk_behind() {
+        // The one storage thread runs its jobs one after another, so a job that ran shows that the
+        // write before it has ended.
+        let runtime = nervix_primitives::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .assured("the test runtime opens");
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().assured("the test directory opens");
+            let store = store(directory.path());
+            let placement = placement();
+            let bytes = payload(1, 1);
+            let mut released = store.staging_signals().subscribe();
+            for step in 0..100 {
+                let mut receiver =
+                    RuntimeStateStore::receive_copy(&store, &placement, metadata(step, &bytes))
+                        .await
+                        .assured("the receive begins");
+                let written_for = std::time::Duration::from_micros(2 * step);
+                {
+                    let chunk = &bytes[..RESTORE_STATE_CHUNK_BYTES];
+                    let mut write = std::pin::pin!(receiver.write(chunk));
+                    assert!(
+                        futures_util::poll!(write.as_mut()).is_pending(),
+                        "a storage thread writes the chunk"
+                    );
+                    let began = nervix_primitives::time::Instant::now();
+                    while began.elapsed() < written_for {
+                        std::hint::spin_loop();
+                    }
+                }
+                drop(receiver);
+                released
+                    .changed()
+                    .await
+                    .assured("the store keeps its signals");
+                let ended = store.staging_signals().take().released;
+                store
+                    .reclaim_released_copies(&ended, || Ok(()))
+                    .assured("the released copy is reclaimed");
+                store
+                    .executor
+                    .run_blocking(
+                        store.executor.charge_nothing(MemoryClass::Bulk),
+                        |_charge, _cancellation| (),
+                    )
+                    .await
+                    .assured("the storage thread runs the next job");
+                assert_eq!(
+                    chunk_keys(&store),
+                    0,
+                    "a chunk landed after its copy was reclaimed, in a receive that ended \
+                     {written_for:?} after its write began"
+                );
+            }
+        });
     }
 
     /// Selecting a newer checkpoint in pieces removes the chunks of the one it replaces, unless a
