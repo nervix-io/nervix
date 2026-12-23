@@ -643,12 +643,12 @@ bytes, their key count and the allowance the node configured or derived from its
 `nervix_restore_keyspaces_disk_bytes` is the disk allocation of the shared checkpoint keyspaces, and
 `nervix_restore_staging_sweeps_total` counts those sweeps; these read zero until the node's first
 sweep completes. `nervix_restore_staging_reclaimed_bytes_total` counts every byte the maintenance
-reclaimed: what completed sweeps removed, the released chunk sets it reclaimed outside a sweep, and
-the chunk sets a newer checkpoint replaced, which its header switch removed. Archive retention
-publishes `nervix_restore_archive_bytes`, the staged bytes of the restore archives this node retains
-for a restore to read or resume, at its last pass. Backups have no metric family of their own: their
-transfers appear in the interconnection series and their conversions in the `bulk` and
-`restore_metadata` memory classes. [Backup And
+reclaimed: what completed sweeps removed, the released and purged chunk sets it reclaimed outside a
+sweep, and the chunk sets a newer checkpoint replaced, which its header switch removed. Archive
+retention publishes `nervix_restore_archive_bytes`, the staged bytes of the restore archives this
+node retains for a restore to read or resume, at its last pass. Backups have no metric family of
+their own: their transfers appear in the interconnection series and their conversions in the `bulk`
+and `restore_metadata` memory classes. [Backup And
 Restore](backup-and-restore.md#restore-checkpoint-storage-quota-and-metrics) defines each series.
 
 <a id="connector-interactions"></a>

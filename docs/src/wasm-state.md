@@ -429,10 +429,10 @@ A replica compares revisions of one lifetime only. A reset starts a lifetime who
 again at one, so the replica copies the new lifetime's first save, however many saves of the ended
 lifetime it holds, and reports for the new lifetime only what it holds of it.
 
-A reset does not wait for a replica that is cut off from the owner. Once such a replica is back, the
-owner may tell it of the new lifetime before it has installed the schedule that started it. It then
-copies the newest save of that lifetime as soon as it has installed the schedule. The branch needs
-no further message for that.
+Each node installs the schedule of a reset on its own. A replica's node that is busy with an earlier
+change, or was cut off, can be later than the owner's, and the owner tells the replica of the new
+lifetime before its node knows it. The replica then copies the newest save of that lifetime as soon
+as its node has installed the schedule. The branch needs no further message for that.
 
 Each round synchronizes the owner's branch lifecycle before it installs a branch checkpoint, and a
 replica installs a checkpoint only while that lifecycle names the branch. The checkpoint of a branch
@@ -669,10 +669,12 @@ request reference with a different scope or reason is rejected.
    the reset with its request, scope, reason, and the `Publishing` phase. Only the runs that hold the
    gate can activate it, so the commit is refused once one of them ended or the record of a unit of
    the processor changed, and the reset then fails like one that could not prepare. Once this schedule
-   is applied the old checkpoints are unreachable and the reset cannot roll back. Live replicas install
-   the new placement before the owner, in an activation ordered by the coordinator rather than the
-   ordinary cluster runtime-revision barrier, because an owner that cannot start its fresh guests is
-   the node that would keep that barrier incomplete.
+   is applied the old checkpoints are unreachable and the reset cannot roll back. The coordinator asks
+   every live replica to install the new placement before it asks the owner. It orders this activation
+   itself rather than waiting for the ordinary cluster runtime-revision barrier, because an owner
+   that cannot start its fresh guests is the node that would keep that barrier incomplete. Each node
+   also installs the committed schedule on its own as soon as it can, so an owner may begin the new
+   lifetime before a slower replica knows it ([Replicas](#replicas)).
 4. **Start.** For each selected branch the owner makes the fresh instance's first save the newest
    save of the new generation, in memory, and then starts the branch's new task. It waits for no
    replica and for no disk. The new lifetime's lifecycle and first saves reach the replicas and the
@@ -1042,7 +1044,7 @@ every write back and a replica that declines every offer are harness-only faults
 | No message waits for a copy | `wasm_checkpoint_durability.feature`: a replica and a disk that take no copies hold up no answer and catch up afterwards, and losing the only replica refuses no message of a source that cannot send again; `branch_replica_catch_up.feature`: a replica that declines a guest's saves; the [simulation](./interconnect-simulation.md#whole-node-scenarios) `whole_nodes_count_on_through_a_partition_of_a_guests_replica`: the only replica is partitioned while two branches count; the external chaos scenario [`wasm-replica-loss`](./cluster-chaos.md): the only replica's container is killed under load, with a strict verdict |
 | A failure undoes nothing answered | `wasm_state_qualification.feature`: a guest that traps continues from the state after its last successful callback; `wasm_processor.feature`: failed callbacks, failed saves, guest errors and refused output |
 | Planned operations lose nothing | `wasm_state_qualification.feature`: an orderly restart, `STOP` and `START`, a stopped cut taken while last writes are slow, and a planned move; `backup_guest_saves.feature`: a save the disk has not taken is in the archive; `full_queue_waits.feature`: a `STOP` waits for the memory its last write needs |
-| What a lost owner leaves | `wasm_state_qualification.feature`: a promoted replica continues each branch from the last copy it holds; `wasm_state_reset.feature`: it continues a reset branch from the saves of its new lifetime, and a replica that was cut off during a reset copies the new lifetime once it installs the reset; the external chaos scenario [`wasm-reset-owner-loss`](./cluster-chaos.md): the owner's container is killed after a reset under load, and no count goes back; `process_crash_recovery.feature`: a killed process continues each branch from its last periodic write |
+| What a lost owner leaves | `wasm_state_qualification.feature`: a promoted replica continues each branch from the last copy it holds; `wasm_state_reset.feature`: it continues a reset branch from the saves of its new lifetime, and a replica that installs a reset later than its owner still copies the new lifetime; the external chaos scenario [`wasm-reset-owner-loss`](./cluster-chaos.md): the owner's container is killed after a reset under load, and no count goes back; `process_crash_recovery.feature`: a killed process continues each branch from its last periodic write |
 | An evicted branch's save outlives it on its owner | `wasm_state_qualification.feature`: two branches are evicted at the branch limit, and each key that returns continues from the last save of its branch |
 | Saves, copies and answers in any order | The Shuttle checks of `ReplicatedWasmProcessorState`, `WasmCallbackHolds` and `PublishedGenerations`: writes reach the disk whole and in order, a replica fetches the save it was described, a branch holds at most two saves, a reset never shows an ended lifetime's save, and a held input is answered once |
 | No resurrection, no double reset | `wasm_state_reset.feature`: failover, retry, a lost reply across a leader change, an expired identity, rebinding, a reset that becomes ready while no copy can be made, an owner lost right after `READY`, and a reset branch that keeps running when another branch leaves its partition; the external chaos scenario [`wasm-reset-owner-loss`](./cluster-chaos.md): no count of the ended lifetime comes back |

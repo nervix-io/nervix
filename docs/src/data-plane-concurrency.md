@@ -2477,15 +2477,15 @@ A request of the round whose owner leaves the live set waits for the owner's ret
 membership announces, and is sent again, so the round still reaches everything the owner holds. The
 task's stop ends that wait and with it the round.
 
-An owner starts the state of a reset without waiting for a replica that was cut off. A replica that
-is back can therefore read of that state in the catalog before it installs the schedule that names
-it. It copies only states its schedule names, and the owner has nothing more to offer for a branch
-that gets no further input, so the branch waits in the task's record for the next schedule this node
-installs, which starts a round as well. The task sees such a schedule by the assignment it publishes
-for the task's unit. It looks at that assignment before each round, so a schedule installed while a
-round runs starts the next one, as
-`shuttle_a_schedule_racing_a_replicas_round_is_never_missed` checks. Without a waiting branch no
-schedule starts a round.
+Each node installs a schedule on its own, so an owner can start the state of a reset while a replica's
+node is still busy with an earlier schedule, or is cut off. The replica can therefore read of that
+state in the catalog before its node installs the schedule that names it. It copies only states its
+schedule names, and the owner has nothing more to offer for a branch that gets no further input, so
+the branch waits in the task's record for the next schedule this node installs, which starts a round
+as well. The task sees such a schedule by the assignment it publishes for the task's unit. It looks
+at that assignment before each round, so a schedule installed while a round runs starts the next
+one, as `shuttle_a_schedule_racing_a_replicas_round_is_never_missed` checks. Without a waiting branch
+no schedule starts a round.
 
 The owner offers what changed among an entity's branches through one task for the entity, woken by
 every change of its catalog. It offers each replica that takes the entity's offers the newest

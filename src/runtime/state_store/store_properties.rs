@@ -3,9 +3,9 @@
 //! Layer: test harness.
 //! - **Owns.** Generated checkpoints of every placement in one domain, stored whole, from a buffer
 //!   its readers share, as a chunked stream or in a published restore generation, with lengths at
-//!   and between the chunk boundaries, beside checkpoints a cut of that domain never lists; and
-//!   their reads through the latest-snapshot read, the streaming reader and a backup cut's listing,
-//!   before and after the database reopens.
+//!   and between the chunk boundaries, beside checkpoints a cut of that domain never lists; their
+//!   reads through the latest-snapshot read, the streaming reader and a backup cut's listing,
+//!   before and after the database reopens; and what a purge of the domain leaves.
 //! - **Depends on.** The runtime-state store, its checkpoint writers and readers, a temporary
 //!   database, and the vocabulary generators.
 //! - **Must not know.** Replication, assignment authority, or what a payload encodes.
@@ -155,6 +155,15 @@ struct GeneratedDomain {
     checkpoints: BTreeMap<Vec<u8>, GeneratedCheckpoint>,
 }
 
+/// The namespace that is active for a domain once the generation of `restore` was published for
+/// it, or the initial one without a restore.
+fn active_namespace(restore: Option<&RestoreStateAuthority>) -> StateNamespace {
+    match restore {
+        Some(authority) => StateNamespace::Restored(authority.generation),
+        None => StateNamespace::Initial,
+    }
+}
+
 impl GeneratedDomain {
     /// Up to three placements of one domain, each with a checkpoint stored whole, from a shared
     /// buffer or as a stream, or, when the domain has a published restore generation, staged in it.
@@ -166,10 +175,7 @@ impl GeneratedDomain {
         } else {
             None
         };
-        let namespace = match &restore {
-            Some(authority) => StateNamespace::Restored(authority.generation),
-            None => StateNamespace::Initial,
-        };
+        let namespace = active_namespace(restore.as_ref());
         let mut placements = vec![first];
         let count = arbitrary
             .entropy()
@@ -362,6 +368,26 @@ impl GeneratedDomain {
         assert_eq!(listed.len(), expected.len());
         for (listed, expected) in listed.iter().zip(expected) {
             assert_listed_placement(listed, expected);
+        }
+    }
+
+    /// Purges the domain, as a schedule that names none of its state does, and asserts that
+    /// reclaiming exactly what the purge announced leaves no header, index entry or chunk of the
+    /// domain in its active namespace.
+    fn assert_purge_leaves_nothing(&self, store: &RuntimeStateStore) {
+        store
+            .purge_stale_state_identities(&self.domain, &HashMap::default())
+            .assured("the purge of a stored domain completes");
+        let announced = store.staging_signals().take().released;
+        store
+            .reclaim_released_copies(&announced, || Ok(()))
+            .assured("the chunk sets a purge announced are reclaimed");
+        let prefix = active_namespace(self.restore.as_ref()).prefix(&self.domain);
+        for keyspace in [&store.latest, &store.lsm_index, &store.checkpoint_chunks] {
+            assert!(
+                keyspace.prefix(&prefix).next().is_none(),
+                "a purged domain leaves nothing in its active namespace"
+            );
         }
     }
 }
@@ -591,7 +617,8 @@ fn replacing_checkpoints_keeps_only_the_current_revision_index() {
 /// streaming reader. A backup cut of the domain lists exactly them in key order, ignoring a later
 /// unpublished generation and another domain, and each listed checkpoint reports its stored size
 /// and reads back whole through its aligned, entry and streaming readers, before and after the
-/// database reopens.
+/// database reopens. A purge of the domain then announces every chunk set it left, so reclaiming
+/// those alone leaves nothing of the domain in its active namespace.
 #[test]
 fn bolero_runtime_state_checkpoints_read_back_from_the_store() {
     let runtime = storage_runtime();
@@ -611,6 +638,7 @@ fn bolero_runtime_state_checkpoints_read_back_from_the_store() {
             }
             let store = open_store(directory.path());
             case.assert_reads_back(&store);
+            case.assert_purge_leaves_nothing(&store);
         });
 }
 

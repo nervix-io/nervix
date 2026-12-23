@@ -792,8 +792,9 @@ impl Runtime {
         }
     }
 
-    /// Reclaims the chunk sets whose last hold was released where nothing selects them, as
-    /// [`super::RuntimeStateStore::reclaim_released_copies`] does, and returns the bytes removed.
+    /// Reclaims the chunk sets whose last hold was released or whose header a purge removed, where
+    /// nothing selects them, as [`super::RuntimeStateStore::reclaim_released_copies`] does, and
+    /// returns the bytes removed.
     pub(crate) fn reclaim_released_copies(
         &self,
         addresses: &std::collections::BTreeSet<Vec<u8>>,

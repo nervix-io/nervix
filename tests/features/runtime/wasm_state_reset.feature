@@ -1395,21 +1395,30 @@ Feature: Coordinated WASM processor state reset
       key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
       """
 
-  # The owner starts alpha's new lifetime without the replica, which is cut off. Once the replica is
-  # back, the owner tells it a single time what changed meanwhile, and the replica installs the reset
-  # only after that. Beta's copy shows that the replica has asked for the changes by then. Alpha gets
-  # no further message.
-  Scenario: A replica that was cut off during a reset copies the new lifetime once it installs the reset
+  # Every server installs a committed reset as soon as it can. The replica's server is still busy with
+  # a change of another domain here, so the owner begins alpha's new lifetime first, and tells the
+  # replica a single time what changed. Beta's copy shows that the replica has asked for the changes
+  # before its server installs the reset. Alpha gets no further message.
+  Scenario: A replica that installs a reset later than its owner still copies the new lifetime
     Given runtime replication is configured with replica count 1 and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
     And a non-node-1-owned parametrized state-counting WASM reset graph is running
+    And the active domain is saved as placeholder "reset_domain"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN other_{{test_id}};
+      """
+    And the active domain is "other_{{test_id}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE SCHEMA item ( id I64 );
+      CREATE RELAY items SCHEMA item UNPARAMETRIZED;
+      START;
+      """
+    And the active domain is "{{reset_domain}}"
     When these Plexus commands are executed on the leader node
-      """
-      ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 10m;
-      """
-    And these Plexus commands are executed on the leader node
       """
       SHOW CLUSTER STATUS;
       """
@@ -1425,35 +1434,43 @@ Feature: Coordinated WASM processor state reset
       {"tenant":"beta","sequence":1}
       """
     Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have revision 1 on disk and on 1 replicas
-    When runtime installation on node "{{replica}}" is paused
-    And application health probes from node "{{owner}}" to node "{{replica}}" fail
-    And gossip exchanges involving node "{{replica}}" are blocked with a "0s" send delay
-    Then within "60s" node "{{owner}}" omits node "{{replica}}" from its live interconnect targets
-    When WASM processor "counting_guest" state is reset for branch
+    When the next reset preparation of WASM processor "counting_guest" is held
+    And these Plexus commands begin executing in the background as "reset"
       """
-      {"tenant":"alpha"}
+      RESET WASM PROCESSOR counting_guest STATE FOR BRANCH KEY { tenant = 'alpha' };
       """
-    Then node "{{replica}}" reaches its runtime installation pause
-    When http payload is posted to node "{{owner}}" with host "wasm-reset-{{test_id}}.example.com" path "/events"
+    Then within "60s" the reset preparation of WASM processor "counting_guest" reaches its hold
+    When runtime installation on node "{{replica}}" is paused after its first changed domain
+    Given the active domain is "other_{{test_id}}"
+    When these Plexus commands begin executing in the background as "other change"
       """
-      {"tenant":"alpha","sequence":2}
+      CREATE RELAY more_items SCHEMA item UNPARAMETRIZED;
       """
-    And http payload is posted to node "{{owner}}" with host "wasm-reset-{{test_id}}.example.com" path "/events"
-      """
-      {"tenant":"beta","sequence":2}
-      """
-    Then within "10s" DESCRIBE WASM PROCESSOR "counting_guest" on the leader node contains
-      """
-      checkpoints awaiting replicas: 2
-      """
-    When gossip exchanges involving node "{{replica}}" are restored
-    And application health probes from node "{{owner}}" to node "{{replica}}" are restored
-    Then within "60s" DESCRIBE WASM PROCESSOR "counting_guest" on the leader node contains
+    Then within "30s" node "{{replica}}" reaches its runtime installation pause after its first changed domain
+    Given the active domain is "{{reset_domain}}"
+    When the held reset preparation of WASM processor "counting_guest" is released
+    # Alpha's new lifetime has begun at the owner, and the replica has no copy of it.
+    Then within "30s" DESCRIBE WASM PROCESSOR "counting_guest" on the leader node contains
       """
       checkpoints awaiting replicas: 1
       """
-    When runtime installation on node "{{replica}}" is released
-    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have published revision 2 and 1 replicas at revision 2
+    When http payload is posted to node "{{owner}}" with host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":2}
+      """
+    Then within "30s" branch "{ tenant = 'beta' }" of WASM PROCESSOR "counting_guest" has revision 2 on disk and on 1 replicas
+    And within "10s" DESCRIBE WASM PROCESSOR "counting_guest" on the leader node contains
+      """
+      state reset: PUBLISHING, branch, generation 2
+      """
+    And within "10s" DESCRIBE WASM PROCESSOR "counting_guest" on the leader node contains
+      """
+      checkpoints awaiting replicas: 1
+      """
+    When runtime installation on node "{{replica}}" is released after its first changed domain
+    Then within "60s" background Plexus execution "other change" reaches a successful outcome
+    And within "60s" background Plexus execution "reset" reaches a successful outcome
+    And within "30s" branch "{ tenant = 'alpha' }" of WASM PROCESSOR "counting_guest" has revision 1 on disk and on 1 replicas
 
   Scenario: A reset survives owner failover and cannot be resurrected by the former owner
     Given runtime replication is configured with replica count 1 and snapshot interval "100ms"

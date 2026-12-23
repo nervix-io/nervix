@@ -883,8 +883,8 @@ impl Runtime {
     /// repeats to a replica that missed it. A round whose owner leaves goes on once the owner is
     /// back, so it still reaches everything the owner holds.
     ///
-    /// A round can also find a branch in a state this node's schedule does not name yet, because an
-    /// owner starts the state of a reset without waiting for a replica that was cut off. The owner
+    /// A round can also find a branch in a state this node's schedule does not name yet, because
+    /// each node installs a schedule on its own and the owner can be ahead of this one. The owner
     /// has nothing more to offer for that branch, so the next schedule this node installs, which
     /// `schedule` watches for, starts a round too.
     pub(super) async fn follow_branch_state_owner(

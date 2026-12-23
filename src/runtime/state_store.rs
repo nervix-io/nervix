@@ -1185,29 +1185,38 @@ impl LatestSnapshotWriter {
             &self.lsm_index,
             placement_key,
         )?;
-        let chunks = match view
+        let chunks = self.selected_chunks(view, placement_key)?;
+        Ok(SelectedCheckpoint { revision, chunks })
+    }
+
+    /// The chunk set `view` selects for `placement_key`, or `None` when it selects no checkpoint or
+    /// one that lies beside its header, which this never reads.
+    fn selected_chunks(
+        &self,
+        view: &fjall::Snapshot,
+        placement_key: &[u8],
+    ) -> error_stack::Result<Option<CheckpointMetadata>, RuntimePersistenceError> {
+        let stored_bytes = view
             .size_of(&self.latest, placement_key)
             .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
-            .change_context(RuntimePersistenceError::ReadValue)?
-        {
-            Some(bytes)
-                if u64::from(bytes)
-                    == u64::try_from(StoredCheckpoint::SEGMENTED_BYTES)
-                        .verified("the fixed archived header size fits u64") =>
-            {
-                let raw = view
-                    .get(&self.latest, placement_key)
-                    .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
-                    .change_context(RuntimePersistenceError::ReadValue)?
-                    .ok_or(RuntimePersistenceError::ReadValue)?;
-                match StoredCheckpoint::decode(&raw)? {
-                    StoredCheckpoint::Segmented(metadata) => Some(metadata),
-                    StoredCheckpoint::Inline(_) => None,
-                }
-            }
-            _ => None,
+            .change_context(RuntimePersistenceError::ReadValue)?;
+        let Some(stored_bytes) = stored_bytes else {
+            return Ok(None);
         };
-        Ok(SelectedCheckpoint { revision, chunks })
+        let header_bytes = u64::try_from(StoredCheckpoint::SEGMENTED_BYTES)
+            .verified("the fixed archived header size fits u64");
+        if u64::from(stored_bytes) != header_bytes {
+            return Ok(None);
+        }
+        let raw = view
+            .get(&self.latest, placement_key)
+            .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
+            .change_context(RuntimePersistenceError::ReadValue)?
+            .ok_or(RuntimePersistenceError::ReadValue)?;
+        Ok(match StoredCheckpoint::decode(&raw)? {
+            StoredCheckpoint::Segmented(metadata) => Some(metadata),
+            StoredCheckpoint::Inline(_) => None,
+        })
     }
 
     /// Select `entry` as the checkpoint of `placement_key` in place of `current`: stored whole
@@ -2610,33 +2619,7 @@ impl RuntimeStateStore {
                     .change_context(RuntimePersistenceError::ReadValue)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        if latest_keys.is_empty() {
-            return Ok(());
-        }
-        let mut lsm_keys = Vec::new();
-        for latest_key in &latest_keys {
-            let mut lsm_prefix = latest_key.clone();
-            lsm_prefix.push(0);
-            lsm_keys.extend(
-                self.lsm_index
-                    .prefix(lsm_prefix)
-                    .map(|item| {
-                        item.key()
-                            .map(|key| key.as_ref().to_vec())
-                            .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
-                            .change_context(RuntimePersistenceError::ReadValue)
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            );
-        }
-        let mut batch = self.db.batch();
-        for key in latest_keys {
-            batch.remove(&self.latest, key);
-        }
-        for key in lsm_keys {
-            batch.remove(&self.lsm_index, key);
-        }
-        self.commit(batch)
+        self.remove_checkpoints(latest_keys)
     }
 
     /// Remove every stored state of `domain` that `current` no longer names: state of a node the
@@ -2682,36 +2665,41 @@ impl RuntimeStateStore {
                 stale_latest_keys.push(key);
             }
         }
-        if stale_latest_keys.is_empty() {
+        self.remove_checkpoints(stale_latest_keys)
+    }
+
+    /// Remove the checkpoints stored under `placement_keys` with the revision-index entries kept
+    /// beside them, and announce the chunk sets their headers selected, which the restore staging
+    /// maintenance then reclaims. Runs under the installation barrier.
+    fn remove_checkpoints(
+        &self,
+        placement_keys: Vec<Vec<u8>>,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
+        if placement_keys.is_empty() {
             return Ok(());
         }
-
-        let mut stale_lsm_keys = Vec::new();
-        for latest_key in &stale_latest_keys {
-            let mut lsm_prefix = latest_key.clone();
-            lsm_prefix.push(0);
-            stale_lsm_keys.extend(
-                self.lsm_index
-                    .prefix(lsm_prefix)
-                    .map(|item| {
-                        let key = item
-                            .key()
-                            .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
-                            .change_context(RuntimePersistenceError::ReadValue)?;
-                        Ok::<_, Report<RuntimePersistenceError>>(key.as_ref().to_vec())
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            );
-        }
-
+        let writer = self.latest_snapshot_writer();
+        let view = self.db.snapshot();
         let mut batch = self.db.batch();
-        for key in stale_latest_keys {
-            batch.remove(&self.latest, key);
+        let mut unselected = Vec::new();
+        for placement_key in placement_keys {
+            if let Some(chunks) = writer.selected_chunks(&view, &placement_key)? {
+                unselected.push(chunk_prefix(&placement_key, &chunks));
+            }
+            let mut index_prefix = placement_key.clone();
+            index_prefix.push(0);
+            for entry in view.prefix(&self.lsm_index, index_prefix) {
+                let index_key = entry
+                    .key()
+                    .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
+                    .change_context(RuntimePersistenceError::ReadValue)?;
+                batch.remove(&self.lsm_index, index_key);
+            }
+            batch.remove(&self.latest, placement_key);
         }
-        for key in stale_lsm_keys {
-            batch.remove(&self.lsm_index, key);
-        }
-        self.commit(batch)
+        self.commit(batch)?;
+        self.staging_signals.headers_purged(unselected);
+        Ok(())
     }
 }
 

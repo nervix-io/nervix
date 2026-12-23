@@ -126,8 +126,9 @@ pub(super) enum StepOutcome {
     Settled(Held),
     /// This node's schedule names another state for the branch than the step does, such as guest
     /// state of another generation, so the step changed nothing. The next schedule may name the
-    /// step's state: an owner starts a new state without waiting for a replica that was cut off,
-    /// and catalogues its checkpoint once. So the branch waits for that schedule.
+    /// step's state: each node installs a schedule on its own, so an owner can start a new state,
+    /// and catalogue its checkpoint once, before this node knows it. So the branch waits for that
+    /// schedule.
     Unscheduled,
     /// The step failed before it completed. The branch is looked at again in the next round, with
     /// what this node was found to hold, when the step got that far.

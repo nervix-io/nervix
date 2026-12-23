@@ -343,13 +343,13 @@ of its own branch. It carries the stable execution reference and exact reset tar
 which runs the single control-plane operation. Its lower-level runtime requests have three actions.
 `Prepare` reaches only the scheduled processor owner and creates fresh guest state while retaining
 enough stopped branch state to abort before publication. `ActivateCommittedSchedule` reaches every
-gate participant, applying the committed schedule locally to replicas before the owner starts its
-fresh branches. This ordered activation does not join the ordinary cluster-wide runtime-revision
-barrier: an owner that cannot start its fresh guests is the node that would keep that
-barrier incomplete. The background runtime applicator still owns the node's prepared and ready
-revision observations. `Abort` is valid only before publication and restores the retained branch
-tasks. Responses carry the complete classified failure chain. A transport success proves only that
-the receiver performed the requested action; the Raft-backed `Publishing` and `Ready` schedule
+gate participant, the replicas before the owner, and applies the committed schedule there unless the
+node's own runtime applicator was faster. This ordered activation does not join the ordinary
+cluster-wide runtime-revision barrier: an owner that cannot start its fresh guests is the node that
+would keep that barrier incomplete. The background runtime applicator still owns the node's prepared
+and ready revision observations. `Abort` is valid only before publication and restores the retained
+branch tasks. Responses carry the complete classified failure chain. A transport success proves only
+that the receiver performed the requested action; the Raft-backed `Publishing` and `Ready` schedule
 phases remain the durability and usability boundaries.
 
 The coordinator retains a runtime reply's typed failure beneath the context of its action:
@@ -2919,9 +2919,9 @@ the state it borrowed. A
 round synchronizes the lifecycle, reads the catalog's changes, and requests only the checkpoints of
 the branches that changed or were announced, so a round in which no branch changed sends two
 requests however many branches the entity has. A replica requests no checkpoint of a state its own
-schedule does not name. The new state of a reset that committed while the replica was cut off can be
-listed before the replica installs that reset, and is requested in the round that the replica's next
-schedule starts ([Replica catch-up](./data-plane-concurrency.md#replica-catch-up)).
+schedule does not name. The new state of a reset can be listed before the replica's node has
+installed that reset, and is requested in the round that the replica's next schedule starts
+([Replica catch-up](./data-plane-concurrency.md#replica-catch-up)).
 
 Checkpoint descriptions and catalog listings wait for their owner, admission, connection capacity,
 the answer and decoding included, for as long as the owner and its connection live: an owner that

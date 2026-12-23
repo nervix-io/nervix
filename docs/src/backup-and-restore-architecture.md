@@ -1054,10 +1054,16 @@ runs on a timer, so a node where nothing changes scans nothing. A round runs:
   domain's restored namespaces;
 - as a targeted reclamation when the last hold on a checkpoint chunk set is released, as when a
   receive, a prepared handoff or forced recovery, or a copy offered to another node ends. A chunk
-  write that still runs at that end holds the set until it landed. The reclamation removes exactly
-  those chunk sets, each only where it lies in its domain's active namespace, nothing holds it again
-  and no header selects it, rather than sweeping the store. A released chunk set in any other
-  restored namespace stays for the whole sweep that reclaims that namespace once nothing retains it.
+  write that still runs at that end holds the set until it landed;
+- as a targeted reclamation when a purge removed the header that selected a chunk set: the state of
+  a node the schedule dropped, state of another schema or model, and the saves of a WASM guest's
+  ended lifetime, which a reset or another module version ends.
+
+A targeted reclamation removes exactly the chunk sets it was told of, each only where it lies in its
+domain's active namespace, nothing holds it again and no header selects it, rather than sweeping the
+store. It takes the installation barrier once for each of them, so a purge that left many holds a
+checkpoint writer up for the removal of one. A released chunk set in any other restored namespace
+stays for the whole sweep that reclaims that namespace once nothing retains it.
 
 Each round also reports as reclaimed the chunk sets a header switch removed when a newer checkpoint
 replaced them. A round that fails is reported, and the next of these inputs runs another; a whole
@@ -1345,8 +1351,9 @@ the `bulk` and `restore_metadata` memory classes of `nervix_execution_memory_*`.
 maintenance sweep publishes the `nervix_restore_staging_*` gauges, its count of sweeps and the
 shared checkpoint keyspaces' disk allocation; until the first sweep completes they read zero.
 `nervix_restore_staging_reclaimed_bytes_total` counts every byte maintenance reclaims: what
-completed sweeps removed, the released chunk sets a targeted reclamation removed and the chunk sets
-header switches removed. Every archive retention pass publishes `nervix_restore_archive_bytes`.
+completed sweeps removed, the released and purged chunk sets targeted reclamations removed and the
+chunk sets header switches removed. Every archive retention pass publishes
+`nervix_restore_archive_bytes`.
 
 ## Qualification Evidence
 

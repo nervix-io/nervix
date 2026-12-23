@@ -730,10 +730,12 @@ stored checkpoints, and branch lifetimes remain unchanged.
 Publication is a two-phase schedule transition identified by the administrative command's stable
 execution reference:
 
-1. `Publishing` advances the selected branch generation in the Raft-backed schedule. Every live
-   replica installs the new state identity before the owner while the selected relay scope remains
-   gated. This ordered local activation does not wait on the ordinary cluster runtime-revision
-   barrier, because an owner that cannot start its fresh guests leaves that same barrier incomplete.
+1. `Publishing` advances the selected branch generation in the Raft-backed schedule. The coordinator
+   asks every live replica to install the new state identity before it asks the owner, while the
+   selected relay scope remains gated. This ordered local activation does not wait on the ordinary
+   cluster runtime-revision barrier, because an owner that cannot start its fresh guests leaves that
+   same barrier incomplete. Every node also installs the committed schedule on its own, so an owner
+   can be ahead of a slower replica, which copies the new generation once it has installed it too.
    This is the point of no return: checkpoints and replica state of the replaced generation can no
    longer address current state.
 2. The owner makes each fresh guest's first save the newest save of the new generation, in memory,

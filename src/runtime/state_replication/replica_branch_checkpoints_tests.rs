@@ -194,9 +194,9 @@ fn a_failed_step_is_planned_again_with_what_was_learned() {
     );
 }
 
-/// An owner starts the state of a reset without waiting for a replica that was cut off, so such a
-/// replica can read of the state before it installs the schedule that names it. The owner lists the
-/// checkpoint once, and nothing more happens to a branch without input.
+/// Each node installs a schedule on its own, so a replica can read of the state of a reset before
+/// its own node installs the schedule that names it. The owner lists the checkpoint once, and nothing
+/// more happens to a branch without input.
 #[test]
 fn a_state_the_schedule_does_not_name_yet_waits_for_the_next_schedule() {
     let catalog = BranchCheckpointCatalog::with_epoch(1);
@@ -638,8 +638,8 @@ struct CatchUpProperty {
     branches: Vec<Option<BranchKey>>,
     catalog: BranchCheckpointCatalog,
     next_epoch: u64,
-    /// The newest schedule, which each node installs on its own: a replica that was cut off can be
-    /// behind its owner, and any other one can be ahead of it.
+    /// The newest schedule, which each node installs on its own, so either node can be ahead of the
+    /// other.
     committed: Generations,
     owner_schedule: Generations,
     replica_schedule: Generations,

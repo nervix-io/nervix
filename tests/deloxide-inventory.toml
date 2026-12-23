@@ -5040,7 +5040,7 @@ workloads = [
 ]
 
 [[owner]]
-gap = "The tracked lock guards only the set of chunk sets whose last copy hold was released: a release inserts one address and a staging maintenance round takes the whole set, each holding it for that one step and taking no other lock under it. A release racing a round's take is not forced by these public scenarios; the Shuttle check shuttle_a_release_between_the_take_and_the_wait_ends_the_wait covers that race. The watch that announces the change and the atomic sweep flag are async and atomic primitives these workloads make no lock-order claim about."
+gap = "The tracked lock guards only the set of chunk sets whose last copy hold was released or whose header a purge removed: a release inserts one address, a purge those of the headers it removed, and a staging maintenance round takes the whole set, each holding it for that one step and taking no other lock under it. A release or a purge racing a round's take is not forced by these public scenarios; the Shuttle check shuttle_a_release_between_the_take_and_the_wait_ends_the_wait covers that race. The watch that announces the change and the atomic sweep flag are async and atomic primitives these workloads make no lock-order claim about."
 path = "src/runtime/state_store/staging_signals.rs"
 workloads = [
   "scenario.restore-staging-quota",

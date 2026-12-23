@@ -3777,10 +3777,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/state_store/__fuzz__/runtime__state_store__store_properties__bolero_runtime_state_checkpoints_read_back_from_the_store/corpus"
-domain_version = 40
+domain_version = 41
 features = []
 id = "runtime-state-store-checkpoints"
-invariant = "Checkpoints of up to three placements of one domain stored whole, from a buffer their readers share, as chunked streams or in a published restore generation, at, beside and between the chunk boundaries, read back byte for byte at their revision through the latest-snapshot read and the streaming reader, and a backup cut lists exactly them in key order and by kind, beside an unpublished generation and another domain, each with its stored size and reading back whole through its aligned, entry and streaming readers, before and after the database reopens."
+invariant = "Checkpoints of up to three placements of one domain stored whole, from a buffer their readers share, as chunked streams or in a published restore generation, at, beside and between the chunk boundaries, read back byte for byte at their revision through the latest-snapshot read and the streaming reader, and a backup cut lists exactly them in key order and by kind, beside an unpublished generation and another domain, each with its stored size and reading back whole through its aligned, entry and streaming readers, before and after the database reopens; a purge of the domain then announces every chunk set it left, so reclaiming those alone leaves no header, index entry or chunk of it in its active namespace."
 manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-server"

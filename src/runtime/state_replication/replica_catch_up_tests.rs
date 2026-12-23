@@ -430,7 +430,7 @@ async fn a_replica_fetches_only_the_branch_that_changed_and_again_until_it_holds
     );
 }
 
-/// A replica that was cut off can hear of a state before it installs the schedule that names it.
+/// A replica can hear of a state before its own node installs the schedule that names it.
 #[nervix_primitives::test]
 async fn a_state_the_schedule_does_not_name_yet_is_fetched_once_a_schedule_does() {
     let mut replica = CaughtUpReplica::new(4);

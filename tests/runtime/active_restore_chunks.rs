@@ -29,6 +29,8 @@ pub(super) fn diagnostic_active_chunk_reclamation() {
     writers::replica_and_ownership_replacement_release_their_restored_chunks();
     writers::queued_writers_and_publication_retries_keep_only_current_references();
     writers::retiring_a_scheduled_identity_reclaims_only_its_checkpoint_chunks();
+    writers::a_purge_announces_exactly_the_chunk_sets_it_left();
+    writers::an_entity_purge_announces_its_chunk_sets();
     liveness::selected_segmented_revisions_are_retained_while_other_chunk_sets_are_reclaimed();
     liveness::segmented_replacement_reclaims_incomplete_revisions_in_every_active_namespace();
     liveness::large_replacement_is_stored_in_chunks_beside_a_small_header();

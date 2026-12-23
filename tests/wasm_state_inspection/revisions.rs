@@ -1,8 +1,9 @@
 //! How far the newest guest save of each branch of a WASM processor has travelled.
 //!
 //! Layer: test harness, outside the product layer order.
-//! - **Owns.** Polling the WASM state statement until every branch reports the revisions a scenario
-//!   expects in its owner's memory, on the owner's disk and on its replicas.
+//! - **Owns.** Polling the WASM state statement until every branch, or the one a scenario names,
+//!   reports the revisions the scenario expects in its owner's memory, on the owner's disk and on
+//!   its replicas.
 //! - **Depends on.** The scenario world, command execution on a live node and the JSON rendering of
 //!   the inspection.
 //! - **Must not know.** Checkpoint storage, replication rounds or the envelope's encoding.
@@ -34,8 +35,27 @@ struct ReplicaCopies {
     revision: CopyRevision,
 }
 
-/// What a scenario expects every branch of one WASM processor to report of its newest save. A copy
-/// the scenario leaves out is not judged.
+/// The branches of one WASM processor whose newest saves a scenario judges.
+#[derive(Clone, Copy, Debug)]
+enum JudgedBranches<'a> {
+    Every,
+    /// The branch of this Plexus key, such as `{ tenant = 'alpha' }`.
+    Of(&'a str),
+}
+
+impl JudgedBranches<'_> {
+    /// The statement that reads the state of these branches of `processor`.
+    fn statement(self, processor: &str) -> String {
+        let scope = match self {
+            Self::Every => String::new(),
+            Self::Of(key) => format!(" FOR BRANCH KEY {key}"),
+        };
+        format!("SHOW WASM PROCESSOR {processor} STATE{scope} FORMAT JSONL;")
+    }
+}
+
+/// What a scenario expects each judged branch of one WASM processor to report of its newest save.
+/// A copy the scenario leaves out is not judged.
 #[derive(Clone, Copy, Debug)]
 struct ExpectedSaves {
     branches: usize,
@@ -94,10 +114,17 @@ impl ExpectedSaves {
         }
     }
 
-    /// Reads the processor's state until every branch reports what the scenario expects.
-    async fn await_within(self, world: &mut ScenarioWorld, duration: &str, processor: &str) {
+    /// Reads the state of the `judged` branches until each reports what the scenario expects.
+    async fn await_within(
+        self,
+        world: &mut ScenarioWorld,
+        duration: &str,
+        processor: &str,
+        judged: JudgedBranches<'_>,
+    ) {
         let duration = parse_duration_text(duration).assured("the step duration is valid");
         let processor = expand_placeholders(world, processor);
+        let statement = judged.statement(&processor);
         let deadline = Instant::now() + duration;
         loop {
             nervix_primitives::task::consume_budget().await;
@@ -107,12 +134,7 @@ impl ExpectedSaves {
                 Some(node) => node,
                 None => current_leader_node(world).await,
             };
-            let read = run_plexus_commands_on_node(
-                world,
-                &node,
-                &format!("SHOW WASM PROCESSOR {processor} STATE FORMAT JSONL;"),
-            )
-            .await;
+            let read = run_plexus_commands_on_node(world, &node, &statement).await;
             // An owner that is failing over refuses the read until its successor serves the
             // unit, so a refusal is another sample that has not converged yet.
             let observed = match read {
@@ -126,8 +148,8 @@ impl ExpectedSaves {
             };
             assert!(
                 Instant::now() < deadline,
-                "timed out waiting for WASM PROCESSOR {processor} to report {self:?}. last \
-                 observation: {observed}"
+                "timed out waiting for WASM PROCESSOR {processor} to report {self:?} of \
+                 {judged:?}. last observation: {observed}"
             );
             sleep(Duration::from_millis(100)).await;
         }
@@ -171,7 +193,32 @@ async fn branches_have_revision_on_every_copy(
             revision: CopyRevision::Newest,
         }),
     }
-    .await_within(world, &duration, &processor)
+    .await_within(world, &duration, &processor, JudgedBranches::Every)
+    .await;
+}
+
+#[then(
+    expr = "within {string} branch {string} of WASM PROCESSOR {string} has revision {int} on disk \
+            and on {int} replicas"
+)]
+async fn branch_has_revision_on_every_copy(
+    world: &mut ScenarioWorld,
+    duration: String,
+    branch: String,
+    processor: String,
+    revision: u64,
+    replicas: usize,
+) {
+    ExpectedSaves {
+        branches: 1,
+        published: CopyRevision::At(revision),
+        persisted: Some(CopyRevision::Newest),
+        replicas: Some(ReplicaCopies {
+            count: replicas,
+            revision: CopyRevision::Newest,
+        }),
+    }
+    .await_within(world, &duration, &processor, JudgedBranches::Of(&branch))
     .await;
 }
 
@@ -195,7 +242,7 @@ async fn branches_have_newest_revision_on_every_copy(
             revision: CopyRevision::Newest,
         }),
     }
-    .await_within(world, &duration, &processor)
+    .await_within(world, &duration, &processor, JudgedBranches::Every)
     .await;
 }
 
@@ -216,7 +263,7 @@ async fn branches_have_published_revision(
         persisted: None,
         replicas: None,
     }
-    .await_within(world, &duration, &processor)
+    .await_within(world, &duration, &processor, JudgedBranches::Every)
     .await;
 }
 
@@ -238,7 +285,7 @@ async fn branches_have_published_and_persisted_revisions(
         persisted: Some(CopyRevision::At(persisted)),
         replicas: None,
     }
-    .await_within(world, &duration, &processor)
+    .await_within(world, &duration, &processor, JudgedBranches::Every)
     .await;
 }
 
@@ -264,7 +311,7 @@ async fn branches_have_published_revision_and_replica_revisions(
             revision: CopyRevision::At(replicated),
         }),
     }
-    .await_within(world, &duration, &processor)
+    .await_within(world, &duration, &processor, JudgedBranches::Every)
     .await;
 }
 
@@ -289,6 +336,6 @@ async fn branches_have_published_revision_and_no_replica_copy(
             revision: CopyRevision::Missing,
         }),
     }
-    .await_within(world, &duration, &processor)
+    .await_within(world, &duration, &processor, JudgedBranches::Every)
     .await;
 }

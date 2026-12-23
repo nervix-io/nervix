@@ -615,7 +615,7 @@ sweep count change when a sweep completes, and read zero until the first sweep c
 | `nervix_restore_staging_bytes` | Current unpublished checkpoint key and value bytes |
 | `nervix_restore_staging_keys` | Current unpublished checkpoint key count |
 | `nervix_restore_staging_limit_bytes` | Unpublished checkpoint allowance, as configured or derived from the database volume at startup |
-| `nervix_restore_staging_reclaimed_bytes_total` | Checkpoint key/value bytes maintenance removed since node start: unpublished and unreferenced active data that completed sweeps removed, released chunk sets it reclaimed outside a sweep, and the chunk sets a newer checkpoint replaced, which its header switch removes and the next maintenance round reports |
+| `nervix_restore_staging_reclaimed_bytes_total` | Checkpoint key/value bytes maintenance removed since node start: unpublished and unreferenced active data that completed sweeps removed, chunk sets it reclaimed outside a sweep because their last hold was released or a purge removed their checkpoint, and the chunk sets a newer checkpoint replaced, which its header switch removes and the next maintenance round reports |
 | `nervix_restore_staging_sweeps_total` | Completed sweeps since node start |
 | `nervix_restore_keyspaces_disk_bytes` | SST allocation of shared checkpoint and publication keyspaces |
 
