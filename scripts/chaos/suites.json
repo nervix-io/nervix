@@ -329,6 +329,13 @@
           "run": ["iceberg-commit-drop", "--nodes", "3"]
         },
         {
+          "id": "paused-subscriber",
+          "shard": 6,
+          "budget_minutes": 12,
+          "note": "a client that follows a relay through a node that freezes and stays a member",
+          "run": ["paused-subscriber", "--nodes", "3"]
+        },
+        {
           "id": "kept-connections-1",
           "shard": 4,
           "budget_minutes": 12,
@@ -665,6 +672,13 @@
           "shard": 11,
           "budget_minutes": 19,
           "run": ["restore-fault", "--fault", "reclamation-owner-crash"]
+        },
+        {
+          "id": "replaced-owner",
+          "shard": 11,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of a former owner that returns as the replica and takes its own outdated list of branches for the newest one",
+          "run": ["replaced-owner"]
         },
         {
           "id": "endpoints-1",
