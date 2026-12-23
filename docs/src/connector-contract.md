@@ -5736,11 +5736,13 @@ scheduled, so a capped hint reads shorter there.
   endpoint listener. A number keeps its value between a frame and the programs that read and
   write it: a protobuf `double` to its bits.
   A domain's execution compiles each planned protocol once, when it is built, and every endpoint and
-  ingestor of the domain shares it. Declaring or dropping a protocol changes nothing a running
-  domain executes, so the execution may lack the protocol an ingestor's client names by now, or hold
-  what an earlier declaration of that name compiled to. An ingestor's start therefore takes the
-  shared protocol only when it was compiled from exactly the plan the start carries, and compiles
-  that plan otherwise.
+  ingestor of the domain shares it. Declaring a protocol by itself changes nothing a running domain
+  executes. A revision that the execution takes in place keeps each protocol it compiled from the
+  same plan, drops the others, and compiles one that only an endpoint declared since names. That
+  revision is committed, so an endpoint whose protocol a node cannot compile is reported there and
+  not published. The execution may still lack the protocol an ingestor's client names by now. An
+  ingestor's start therefore takes the shared protocol only when it was compiled from exactly the
+  plan the start carries, and compiles that plan otherwise.
   A registered property plans generated declarations in every wire format and requires their
   conversion to the connector's plan to preserve the complete handshake.
   Registered conversion properties exercise complete messages with explicit scalar presence:
@@ -5752,8 +5754,14 @@ scheduled, so a capped hint reads shorter there.
 - **Server endpoint intake.** `HTTP ENDPOINT` and `WEBSOCKETS ENDPOINT` ingestors share one
   server-owned intake; each head names the protocol its endpoint serves, and the registry refuses an
   endpoint of another `TYPE` before activation. The endpoint ingestor binds one prepared intake
-  lifetime to all of its configured routes before reporting readiness. Domain definitions and bound lifetimes share one
-  immutable publication. HTTP resolves it once per request; a WebSocket retains its route and
+  lifetime to all of its configured routes before reporting readiness. Domain definitions and bound
+  lifetimes share one immutable publication. An installed revision publishes the definitions of
+  every domain in one step. A hostname that the revision gives to another domain keeps the
+  definitions and lifetimes of its previous owner until the next owner's ingestors are bound, and
+  then changes whole, as [Hostnames That Pass Between
+  Domains](./execution-plans.md#hostnames-that-pass-between-domains) describes. A lifetime bound for
+  the next owner is on no route of the hostname before that, and one of the previous owner is on none
+  after it. HTTP resolves the publication once per request; a WebSocket retains its route and
   signaling protocol for the connection, including data accepted during signaling. Close or drop
   ends that exact lifetime before withdrawing it, so a retained route cannot attach to a replacement
   ingestor. A request already holding an intake may finish. Configured routes without a live intake

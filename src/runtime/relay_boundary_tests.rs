@@ -1299,7 +1299,7 @@ async fn a_remote_ingress_that_followed_a_change_since_undone_is_refused() {
         .services
         .replace_owner_routes(RelayOwnerRoutes::single(named("node-2")).at_revision(Some(1)));
     owner.publish_membership(&["node-1", "node-2"]);
-    owner.runtime.record_applied_runtime_revision(3);
+    owner.runtime.record_applied_runtime_revision(3, []);
 
     owner.assert_refuses_ingress(Some(2)).await;
     owner.runtime.shutdown().await;

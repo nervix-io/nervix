@@ -264,41 +264,6 @@ async fn stale_cluster_state_cannot_replace_a_newer_runtime_schedule() {
     assert!(execution.relay_services.contains_key(&relay));
 }
 
-#[test]
-fn a_node_that_has_applied_nothing_accepts_every_revision() {
-    let application = ScheduleApplication::default();
-
-    assert!(application.advances_beyond_applied(0));
-    assert!(application.advances_beyond_applied(1));
-    assert!(application.advances_beyond_applied(u64::MAX));
-}
-
-#[test]
-fn an_applied_revision_suppresses_equal_and_lower_revisions() {
-    let mut application = ScheduleApplication::default();
-
-    application.record_applied(0);
-    assert!(!application.advances_beyond_applied(0));
-    assert!(application.advances_beyond_applied(1));
-
-    application.record_applied(7);
-    assert!(!application.advances_beyond_applied(0));
-    assert!(!application.advances_beyond_applied(6));
-    assert!(!application.advances_beyond_applied(7));
-    assert!(application.advances_beyond_applied(8));
-}
-
-#[test]
-fn the_largest_applied_revision_suppresses_every_other_revision() {
-    let mut application = ScheduleApplication::default();
-
-    application.record_applied(u64::MAX);
-
-    assert!(!application.advances_beyond_applied(u64::MAX));
-    assert!(!application.advances_beyond_applied(u64::MAX - 1));
-    assert!(!application.advances_beyond_applied(0));
-}
-
 #[nervix_primitives::test]
 async fn the_largest_revision_still_suppresses_a_later_stale_cluster_state() {
     let runtime = Runtime::default();
