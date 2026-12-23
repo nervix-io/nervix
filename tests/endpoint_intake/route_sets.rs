@@ -278,38 +278,78 @@ async fn holds_ingestors_committed_on(
     domain: String,
     on: String,
 ) {
+    wait_for_committed_ingestors(world, &within, &node, &domain, &on, IngestorsOn::Every).await;
+}
+
+/// The committed state `node` applied places no ingestor of `domain` on `on`, as the cluster has
+/// it once it moved the domain off a node it counts as lost. A transaction planned before that
+/// commits against other inputs than it was planned from.
+#[then(
+    expr = "within {string} node {string} holds no ingestor of domain {string} committed on node \
+            {string}"
+)]
+async fn holds_no_ingestor_committed_on(
+    world: &mut ScenarioWorld,
+    within: String,
+    node: String,
+    domain: String,
+    on: String,
+) {
+    wait_for_committed_ingestors(world, &within, &node, &domain, &on, IngestorsOn::None).await;
+}
+
+/// Which ingestors of a domain a wait wants to run on a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IngestorsOn {
+    Every,
+    None,
+}
+
+/// Waits until the committed state `node` applied places the ingestors of `domain` on `on` as
+/// `wanted` says.
+async fn wait_for_committed_ingestors(
+    world: &mut ScenarioWorld,
+    within: &str,
+    node: &str,
+    domain: &str,
+    on: &str,
+    wanted: IngestorsOn,
+) {
     let deadline =
-        PhaseDeadline::after(parse_duration_text(&within).assured("the step names a duration"));
-    let node = expand_placeholders(world, &node);
+        PhaseDeadline::after(parse_duration_text(within).assured("the step names a duration"));
+    let node = expand_placeholders(world, node);
     let domain =
-        DomainName::parse(&expand_placeholders(world, &domain)).assured("the step names a domain");
-    let on = node_name(&expand_placeholders(world, &on));
+        DomainName::parse(&expand_placeholders(world, domain)).assured("the step names a domain");
+    let on = node_name(&expand_placeholders(world, on));
     let observer = world.fault_injection.consensus_observer(&node_name(&node));
     loop {
         nervix_primitives::task::consume_budget().await;
         let inputs = observer.domain_planning_inputs(&domain).await;
-        let mut placed = 0_usize;
-        let mut elsewhere = Vec::new();
+        let mut placed_on = Vec::new();
+        let mut placed_elsewhere = Vec::new();
         if let Some(scheduled) = inputs.scheduled() {
             for ingestor in scheduled.nodes() {
                 if ingestor.identity().kind != ModelKind::Ingestor {
                     continue;
                 }
-                placed = placed
-                    .checked_add(1)
-                    .assured("a domain has fewer ingestors than usize counts");
-                if !ingestor.execution_nodes().contains(&on) {
-                    elsewhere.push(ingestor.identity());
+                if ingestor.execution_nodes().contains(&on) {
+                    placed_on.push(ingestor.identity());
+                } else {
+                    placed_elsewhere.push(ingestor.identity());
                 }
             }
         }
-        if placed > 0 && elsewhere.is_empty() {
+        let reached = match wanted {
+            IngestorsOn::Every => !placed_on.is_empty() && placed_elsewhere.is_empty(),
+            IngestorsOn::None => placed_on.is_empty(),
+        };
+        if reached {
             return;
         }
         assert!(
             !deadline.has_passed(),
-            "node '{node}' does not hold every ingestor of '{domain}' committed on '{on}' after \
-             {within}: {placed} ingestors, these elsewhere: {elsewhere:?}"
+            "node '{node}' does not hold {wanted:?} ingestor of '{domain}' committed on '{on}' \
+             after {within}: on it {placed_on:?}, elsewhere {placed_elsewhere:?}"
         );
         deadline.pause(POLL_INTERVAL).await;
     }

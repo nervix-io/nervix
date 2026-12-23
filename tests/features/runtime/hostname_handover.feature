@@ -86,6 +86,7 @@ Feature: A hostname passes from one domain to the next as a whole
     And runtime readiness for domain "<taker>_{{test_id}}" on node "node-3" is paused
     And application health probes from node "node-1" to node "node-3" fail
     Then within "60s" node "node-1" reports node "node-3" lost
+    And within "60s" node "node-1" holds no ingestor of domain "<giver>_{{test_id}}" committed on node "node-3"
     Given the active domain is "<giver>_{{test_id}}"
     When these Plexus commands are executed on the leader node
       """
@@ -269,6 +270,7 @@ Feature: A hostname passes from one domain to the next as a whole
     And runtime readiness for domain "billing_{{test_id}}" on node "node-3" is paused
     And application health probes from node "node-1" to node "node-3" fail
     Then within "60s" node "node-1" reports node "node-3" lost
+    And within "60s" node "node-1" holds no ingestor of domain "orders_{{test_id}}" committed on node "node-3"
     Given the active domain is "orders_{{test_id}}"
     When these Plexus commands are executed on the leader node
       """
@@ -539,6 +541,7 @@ Feature: A hostname passes from one domain to the next as a whole
     # The leader counts the node as lost, so the release finishes without it.
     When application health probes from node "node-1" to node "node-3" fail
     Then within "60s" node "node-1" reports node "node-3" lost
+    And within "60s" node "node-1" holds no ingestor of domain "orders_{{test_id}}" committed on node "node-3"
     When these Plexus commands are executed on the leader node
       """
       BEGIN;
@@ -672,6 +675,7 @@ Feature: A hostname passes from one domain to the next as a whole
     # The leader counts the node as lost, so neither the release nor a claim waits for it.
     And application health probes from node "node-1" to node "node-3" fail
     Then within "60s" node "node-1" reports node "node-3" lost
+    And within "60s" node "node-1" holds no ingestor of domain "orders_{{test_id}}" committed on node "node-3"
     Given the active domain is "orders_{{test_id}}"
     When these Plexus commands are executed on the leader node
       """
@@ -819,6 +823,7 @@ Feature: A hostname passes from one domain to the next as a whole
       | /claimed | missing |
     When node "node-3" is stopped
     Then within "60s" node "node-1" reports node "node-3" lost
+    And within "60s" node "node-1" holds no ingestor of domain "orders_{{test_id}}" committed on node "node-3"
     Given the active domain is "orders_{{test_id}}"
     When these Plexus commands are executed through the client on node "node-1"
       """
