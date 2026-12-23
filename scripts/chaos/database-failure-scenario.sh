@@ -19,6 +19,9 @@
 # consensus database instead, commits control-plane changes so the node must append to its Raft
 # log, and observes durable progress through the node's own Raft log and applied indexes.
 
+# shellcheck source=held-volume.sh
+source "${script_dir}/held-volume.sh"
+
 # The stateful driver and the node faults this file is sourced with read the cli_host,
 # failure_category and node_fault_expected_events it sets.
 # shellcheck disable=SC2034
@@ -69,11 +72,7 @@ database_failure_survivor() {
 
 # Prints the free blocks of the filled volume, as the holder's filesystem statistics report them.
 database_failure_free_blocks() {
-    local holder="$1"
-    local blocks
-    blocks="$(run_bounded 20 docker exec "${holder}" stat -f -c '%a' "${database_failure_mount}")" || return 1
-    [[ "${blocks}" =~ ^[0-9]+$ ]] || return 1
-    printf '%s\n' "${blocks}"
+    held_volume_free_blocks "$1" "${database_failure_mount}"
 }
 
 # Fills the held volume with one file until the kernel refuses another byte, and proves the effect:
@@ -81,35 +80,16 @@ database_failure_free_blocks() {
 database_failure_fill() {
     local fault_dir="$1"
     local holder="$2"
-    local status=0
-    run_bounded 120 docker exec "${holder}" dd if=/dev/zero of="${database_failure_fill_file}" bs=1M \
-        >"${fault_dir}/fill.txt" 2>&1 || status=$?
-    if ((status == 0)) || ! grep -Fq 'No space left on device' "${fault_dir}/fill.txt"; then
-        database_failure_fail injection "filling the ${database_failure_database} database volume did not end on a full device: $(tail -n 3 "${fault_dir}/fill.txt")"
-    fi
-    local free
-    free="$(database_failure_free_blocks "${holder}")" \
-        || database_failure_fail injection 'the filled volume reported no filesystem statistics'
-    ((free == 0)) \
-        || database_failure_fail injection "the filled volume still reports ${free} free block(s)"
-    printf '%s\n' "${free}" >"${fault_dir}/fill-free-blocks.txt"
+    held_volume_fill "${holder}" "${database_failure_mount}" "${fault_dir}" \
+        || database_failure_fail injection "could not prove the ${database_failure_database} database volume was full"
 }
 
 # Removes the file that filled the volume and proves the volume has room again.
 database_failure_heal() {
     local fault_dir="$1"
     local holder="$2"
-    run_bounded 30 docker exec "${holder}" rm -f "${database_failure_fill_file}" \
-        >"${fault_dir}/heal.txt" 2>&1 \
-        || database_failure_fail injection 'the file that filled the volume could not be removed'
-    if run_bounded 20 docker exec "${holder}" test -e "${database_failure_fill_file}"; then
-        database_failure_fail injection 'the file that filled the volume is still present after healing'
-    fi
-    local free
-    free="$(database_failure_free_blocks "${holder}")" \
-        || database_failure_fail injection 'the healed volume reported no filesystem statistics'
-    ((free > 0)) || database_failure_fail injection 'the healed volume still reports no free block'
-    printf '%s\n' "${free}" >"${fault_dir}/heal-free-blocks.txt"
+    held_volume_heal "${holder}" "${database_failure_mount}" "${fault_dir}" \
+        || database_failure_fail injection "could not prove the ${database_failure_database} database volume had room after healing"
 }
 
 database_failure_container_ended() {
