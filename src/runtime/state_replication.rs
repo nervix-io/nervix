@@ -103,6 +103,7 @@ pub(in crate::runtime) use handoff::{
     OwnershipHandoffActivationAuthorization, PreparedRuntimeStateHandoff,
 };
 pub(in crate::runtime) use ingestor_unit_layout::ProjectedIngestorUnitSlice;
+pub(in crate::runtime) use lifecycle_saves::require_later_own_lifecycle;
 use preparation::{ForcedRecoveryCheckpoint, RecoveryCandidate, RuntimeStatePreparationIdentity};
 pub(in crate::runtime) use preparation::{
     PreparedForcedRuntimeStateRecovery, PreparedRuntimeStateSnapshot,
@@ -134,43 +135,6 @@ impl Runtime {
                 Err(observed) => current = observed,
             }
         }
-    }
-
-    /// Persist the branch lifecycle an owner formed, hold it as the lifecycle replicas
-    /// synchronize, and offer it to them.
-    pub(super) fn persist_branch_lru_snapshot(
-        &self,
-        placement: RuntimeStatePlacement,
-        mut snapshot: PersistedRuntimeStateEntry,
-    ) -> Result<(), Report<RuntimePersistenceError>> {
-        snapshot.lineage = placement.checkpoint_lineage.current();
-        let lsm = snapshot.lsm;
-        if let Some(store) = self.inner.state_store.as_ref() {
-            store.persist_captured_snapshot(&placement, &snapshot)?;
-        }
-        let lifecycle = nervix_primitives::expect_lint!(
-            nervix::lifecycle_call,
-            "a changed partition registry publishes one lifecycle checkpoint to its retained \
-             replicas",
-            self.replicated_branch_lifecycle(&placement),
-        );
-        lifecycle.publish(snapshot);
-        self.announce_checkpoint(&placement, lifecycle.replication(), lsm);
-        Ok(())
-    }
-
-    /// Offer a branch lifecycle to this node's replicas at once, without writing it to storage:
-    /// the periodic lifecycle snapshot persists it.
-    pub(super) fn publish_branch_lru_snapshot(
-        &self,
-        placement: RuntimeStatePlacement,
-        mut snapshot: PersistedRuntimeStateEntry,
-    ) {
-        snapshot.lineage = placement.checkpoint_lineage.current();
-        let lsm = snapshot.lsm;
-        let lifecycle = self.replicated_branch_lifecycle(&placement);
-        lifecycle.publish(snapshot);
-        self.announce_checkpoint(&placement, lifecycle.replication(), lsm);
     }
 
     /// The branch lifecycle a task restoring `placement` installs: the checkpoint an ownership
@@ -213,26 +177,6 @@ impl Runtime {
             snapshot: stored,
             transferred: None,
         }))
-    }
-
-    /// Carries an unrestored lifecycle to a same-node replacement whose schema identity changed.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "an outgoing processor copies its unread lifecycle once for its replacement"
-        )
-    )]
-    pub(super) fn copy_branch_lru_snapshot(
-        &self,
-        source: &RuntimeStatePlacement,
-        destination: RuntimeStatePlacement,
-    ) -> error_stack::Result<(), RuntimePersistenceError> {
-        let _publication = self.backup_publication(&destination.domain);
-        if let Some(lifecycle) = self.restorable_branch_lru_snapshot(source)? {
-            self.persist_branch_lru_snapshot(destination, lifecycle.snapshot)?;
-        }
-        Ok(())
     }
 
     /// Release `restored` once its task has installed every branch it names. A checkpoint a
@@ -2896,6 +2840,7 @@ mod branch_offers;
 mod checkpoint_announcement;
 mod checkpoint_listing;
 mod lifecycle;
+mod lifecycle_saves;
 mod owner_requests;
 mod replica_branch_checkpoints;
 mod replica_catch_up;
