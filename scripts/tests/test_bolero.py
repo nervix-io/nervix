@@ -609,6 +609,7 @@ class InventoryTests(unittest.TestCase):
             "postgres-native-nested-bindings",
             "postgres-sqlstate-outcomes",
             "clickhouse-binary-request-size",
+            "clickhouse-decimal-rowbinary",
             "clickhouse-exception-outcomes",
             "mysql-insert-measures",
             "mysql-error-outcomes",
