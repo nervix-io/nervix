@@ -31,6 +31,8 @@ thiserror = { workspace = true }
 ubyte = { workspace = true }
 
 [dev-dependencies]
+# A test's own catch of a job's panic that its caller's join re-raises.
+futures-util = { workspace = true }
 nervix-model-harness = { workspace = true }
 # The cancellation models select their threads. The standalone clock check pauses its timer.
 nervix-primitives = { workspace = true, features = ["native", "test-util"] }

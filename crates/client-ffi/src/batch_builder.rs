@@ -18,8 +18,10 @@ pub unsafe extern "C" fn nx_batch_builder_new(
     rows: usize,
     out: *mut *mut BatchBuilder,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_new(schema, rows, out) })
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_new(schema, rows, out) })
+    })
 }
 
 /// # Safety
@@ -49,8 +51,10 @@ pub unsafe extern "C" fn nx_batch_builder_states(
     states: *const u8,
     states_len: usize,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { set_states(builder, column, states, states_len) })
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { set_states(builder, column, states, states_len) })
+    })
 }
 
 /// # Safety
@@ -84,8 +88,10 @@ pub unsafe extern "C" fn nx_batch_builder_offsets(
     offsets: *const u64,
     offsets_len: usize,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { set_offsets(builder, column, level, offsets, offsets_len) })
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { set_offsets(builder, column, level, offsets, offsets_len) })
+    })
 }
 
 /// # Safety
@@ -120,8 +126,10 @@ pub unsafe extern "C" fn nx_batch_builder_fixed(
     values: *const std::ffi::c_void,
     values_len: usize,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { set_fixed(builder, column, level, values.cast::<u8>(), values_len) })
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { set_fixed(builder, column, level, values.cast::<u8>(), values_len) })
+    })
 }
 
 /// # Safety
@@ -158,9 +166,11 @@ pub unsafe extern "C" fn nx_batch_builder_varlen(
     data: *const u8,
     data_len: usize,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe {
-        set_varlen(builder, column, level, offsets, offsets_len, data, data_len)
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe {
+            set_varlen(builder, column, level, offsets, offsets_len, data, data_len)
+        })
     })
 }
 
@@ -195,8 +205,10 @@ pub unsafe extern "C" fn nx_batch_builder_finish(
     builder: *mut BatchBuilder,
     out: *mut *mut Batch,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_finished(builder, out) })
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_finished(builder, out) })
+    })
 }
 
 /// # Safety
@@ -216,6 +228,8 @@ unsafe fn write_finished(builder: *mut BatchBuilder, out: *mut *mut Batch) -> Re
 /// A non-null `builder` is a builder this library returned that has not been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_batch_builder_free(builder: *mut BatchBuilder) {
-    // SAFETY: the header requires an unreleased builder or null.
-    unsafe { abi::release(builder) };
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires an unreleased builder or null.
+        unsafe { abi::release(builder) };
+    })
 }

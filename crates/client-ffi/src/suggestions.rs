@@ -34,19 +34,23 @@ pub unsafe extern "C" fn nx_session_suggest(
     cancel: *const Cancel,
     out: *mut *mut Suggestions,
 ) -> *mut Failure {
-    // SAFETY: the header requires all non-null input pointers to be live and all outputs writable.
-    abi::outcome(unsafe {
-        write_suggest(
-            session,
-            input,
-            input_len,
-            cursor,
-            page_size,
-            continuation,
-            continuation_len,
-            cancel,
-            out,
-        )
+    // SAFETY: the header requires `session` to be live or null, as the call itself does.
+    let boundary = unsafe { abi::boundary_of(session) };
+    abi::guarded(boundary, || {
+        // SAFETY: the header requires all non-null input pointers to be live and all outputs writable.
+        abi::outcome(unsafe {
+            write_suggest(
+                session,
+                input,
+                input_len,
+                cursor,
+                page_size,
+                continuation,
+                continuation_len,
+                cancel,
+                out,
+            )
+        })
     })
 }
 
@@ -91,11 +95,13 @@ unsafe fn write_suggest(
 pub unsafe extern "C" fn nx_suggestions_status(
     suggestions: *const Suggestions,
 ) -> CompletionStatus {
-    // SAFETY: the header requires a live page.
-    unsafe { abi::accessor(suggestions) }
-        .outcome()
-        .status
-        .into()
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live page.
+        unsafe { abi::accessor(suggestions) }
+            .outcome()
+            .status
+            .into()
+    })
 }
 
 /// # Safety
@@ -103,11 +109,13 @@ pub unsafe extern "C" fn nx_suggestions_status(
 /// `suggestions` is a live completion page returned by this library.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_suggestions_count(suggestions: *const Suggestions) -> usize {
-    // SAFETY: the header requires a live page.
-    unsafe { abi::accessor(suggestions) }
-        .outcome()
-        .suggestions
-        .len()
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live page.
+        unsafe { abi::accessor(suggestions) }
+            .outcome()
+            .suggestions
+            .len()
+    })
 }
 
 /// # Safety
@@ -125,19 +133,21 @@ pub unsafe extern "C" fn nx_suggestions_at(
     replacement: *mut *const u8,
     replacement_len: *mut usize,
 ) -> *mut Failure {
-    // SAFETY: the header requires a live page and writable non-null outputs.
-    abi::outcome(unsafe {
-        write_suggestion(
-            suggestions,
-            index,
-            kind,
-            value,
-            value_len,
-            start,
-            end,
-            replacement,
-            replacement_len,
-        )
+    abi::guarded(None, || {
+        // SAFETY: the header requires a live page and writable non-null outputs.
+        abi::outcome(unsafe {
+            write_suggestion(
+                suggestions,
+                index,
+                kind,
+                value,
+                value_len,
+                start,
+                end,
+                replacement,
+                replacement_len,
+            )
+        })
     })
 }
 
@@ -191,14 +201,16 @@ pub unsafe extern "C" fn nx_suggestions_continuation(
     continuation: *mut *const u8,
     continuation_len: *mut usize,
 ) -> bool {
-    // SAFETY: the header requires a live page.
-    let suggestions = unsafe { abi::accessor(suggestions) };
-    let Some(next) = suggestions.outcome().continuation.as_ref() else {
-        return false;
-    };
-    // SAFETY: the header requires writable non-null outputs.
-    unsafe { abi::write_bytes(continuation, continuation_len, next.as_bytes()) };
-    true
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live page.
+        let suggestions = unsafe { abi::accessor(suggestions) };
+        let Some(next) = suggestions.outcome().continuation.as_ref() else {
+            return false;
+        };
+        // SAFETY: the header requires writable non-null outputs.
+        unsafe { abi::write_bytes(continuation, continuation_len, next.as_bytes()) };
+        true
+    })
 }
 
 /// # Safety
@@ -206,8 +218,10 @@ pub unsafe extern "C" fn nx_suggestions_continuation(
 /// A non-null page was returned by this library and has not been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_suggestions_free(suggestions: *mut Suggestions) {
-    // SAFETY: the header requires one release for an owned page.
-    unsafe { abi::release(suggestions) };
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires one release for an owned page.
+        unsafe { abi::release(suggestions) };
+    })
 }
 
 #[cfg(test)]
