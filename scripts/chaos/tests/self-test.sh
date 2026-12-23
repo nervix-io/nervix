@@ -800,6 +800,8 @@ CHAOS_PACED_LOAD_FILE="${expected}" \
 CHAOS_PACED_LOAD_INTERVAL_MS="250" \
 CHAOS_LIFE_LOAD_FILE="${expected}" \
 CHAOS_LIFE_LOAD_INTERVAL_MS="500" \
+CHAOS_SUBSCRIBED_LOAD_FILE="${expected}" \
+CHAOS_SUBSCRIBED_LOAD_INTERVAL_MS="200" \
     docker compose -f "${chaos_dir}/compose.yaml" --profile tools --profile three-node --profile rolling \
     -f "${chaos_dir}/compose.iceberg-commit-drop.yaml" --profile iceberg-commit-drop config --format json \
     >"${iceberg_compose_json}"
