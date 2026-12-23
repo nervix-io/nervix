@@ -880,7 +880,7 @@ mod tests {
                 .ingestor_quiescence
                 .remove(&paused)
                 .assured("the pause ends here alone");
-            pause.terminate();
+            pause.terminate(IngestorQuiesceEnd::Stopped);
         });
 
         let ended = runtime

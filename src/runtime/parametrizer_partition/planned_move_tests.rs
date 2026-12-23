@@ -6,7 +6,8 @@
 //!   and the end of the move, whether the move is committed or given up, what a processor unit does
 //!   while one of its batches waits for that end, also when the unit itself ends meanwhile, and what
 //!   a node knows of the next owner while the rest of the committed schedule waits or fails there,
-//!   in the partition's domain or in another one.
+//!   in the partition's domain or in another one. Also the claim of a key from a partition that
+//!   moves, or that the claiming node does not know yet.
 //! - **Depends on.** The production hold, copy, installation and release of one node's runtime, a
 //!   state store, a loopback cluster of one node, a second node that asks the first one, and the
 //!   production loop of a processor unit on it.
@@ -20,15 +21,15 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::{NonZeroU16, NonZeroU64},
-    pin::pin,
+    pin::{Pin, pin},
     time::Duration,
 };
 
 use futures_util::{future::join, poll};
 use nervix_execution::Executor;
 use nervix_interconnect::{
-    BranchActivitySource, BranchPublicationResponse, EntityGatePurpose, OwnershipHandoffSelection,
-    RequestError, Transport,
+    BranchActivitySource, BranchPlaceMode, BranchPublicationResponse, EntityGatePurpose,
+    OwnershipHandoffSelection, RequestError, Transport,
 };
 use nervix_models::{
     AckMode, ClusterNodeIncarnation, ClusterSchedule, CoordinationIdentity, CreateParametrizer,
@@ -51,9 +52,10 @@ use crate::{
     application::test_fixtures::{TestCertificateAuthority, test_interconnect},
     registry::{EntitySwapExecution, OwnershipFingerprints, SwapStopOrder},
     runtime::{
-        BranchTemplate, EntityGateLease, ProcessorRuntimeContext, ProcessorUnitRead,
-        RelayBroadcast, RelayDispatchGate, RelayRecordBatch, RelayRuntimeFanIn, RuntimeEnvironment,
-        RuntimeSettings, ScheduledNodeTask, ScheduledStateAssignment, decode_branch_lru_snapshot,
+        BranchTemplate, DomainExecution, EntityGateLease, ProcessorRuntimeContext,
+        ProcessorUnitRead, RelayBroadcast, RelayDispatchGate, RelayRecordBatch, RelayRuntimeFanIn,
+        RuntimeEnvironment, RuntimeSettings, ScheduledNodeTask, ScheduledStateAssignment,
+        decode_branch_lru_snapshot,
         processor_branch_task::spawn_processor_node_runtime,
         test_fixtures::{
             ReleaseQuestions, attach_loopback_cluster_over, connect_transports, domain,
@@ -379,7 +381,13 @@ impl PlannedMove {
     /// taken over. The key's branch is not the first one of its holder, so it has a number that no
     /// partition gives to its first branch.
     async fn during_the_growth(moved: &MovedKey, moving: Unit) -> Self {
-        let mut planned = Self::of(Declaration::of(Partitions::Two), moving).await;
+        let transport = test_interconnect("test", &named("node-1")).await;
+        Self::during_the_growth_over(transport, moved, moving).await
+    }
+
+    async fn during_the_growth_over(transport: Transport, moved: &MovedKey, moving: Unit) -> Self {
+        let before = Declaration::of(Partitions::Two);
+        let mut planned = Self::over(transport, before, moving, settings()).await;
         for key in [&moved.another_of_the_holder(), &moved.key] {
             planned
                 .place(key, at(1))
@@ -412,6 +420,51 @@ impl PlannedMove {
         self.install_all([another, self.declaration.schedule(None)])
             .await;
         domains
+    }
+
+    /// Runs `another` on this node, with two partitions of its own. The node changes it before
+    /// `default`, because its name comes first. Returns the committed domains.
+    async fn run_behind_another(&self) -> BTreeMap<DomainName, DomainState> {
+        self.run_beside(Declaration::of(Partitions::Two).schedule_of(&domain("another"), None))
+            .await
+    }
+
+    /// Commits the move together with a change of `another` that this node cannot make: that
+    /// domain moves a partition as well, and no node is left for its second one.
+    async fn commit_behind_a_change_that_fails(&self, domains: &BTreeMap<DomainName, DomainState>) {
+        let mut unowned = Declaration::of(Partitions::Two)
+            .schedule_of(&domain("another"), Some(Unit::partition(0)));
+        let second = unowned
+            .placement
+            .of_mut(&self.entity())
+            .and_then(|parametrizer| parametrizer.units.get_mut(&Unit::partition(1)))
+            .expect("the other domain's parametrizer has two partitions");
+        second.primary_node = None;
+        second.assigned_nodes = Vec::new();
+        let committed =
+            ClusterSchedule::from_iter([unowned, self.declaration.schedule(Some(self.moving))]);
+        let failed = self
+            .runtime
+            .apply_cluster_state(&named("node-1"), 2, domains, &BTreeMap::new(), &committed)
+            .await
+            .expect_err("the other domain has a partition without an owner");
+        assert_eq!(
+            format!("{failed:#}"),
+            "failed to build domain execution for 'another': the scheduled parametrizer partition \
+             is not available"
+        );
+    }
+
+    /// Takes the domain itself off this node, which keeps the domain's partitions: a node that
+    /// builds a domain installs them first.
+    fn take_the_domain_off(&self) -> DomainExecution {
+        let (_, execution) = self
+            .runtime
+            .inner
+            .executions
+            .remove(&domain("default"))
+            .expect("the node runs the domain");
+        execution
     }
 
     fn entity(&self) -> NodeRef {
@@ -470,6 +523,33 @@ impl PlannedMove {
         accepted_at: Timestamp,
     ) -> error_stack::Result<u64, BranchOwnershipError> {
         place_from(&self.runtime, key, accepted_at).await
+    }
+
+    /// Answers `node-3`, which asks this node for a branch of `key`.
+    async fn answer_another_node(
+        &self,
+        key: &BranchKey,
+        accepted_at: Timestamp,
+    ) -> Result<u64, RemoteOperationFailure> {
+        let asking = named::<ClusterNodeName>("node-3");
+        let answer = self
+            .runtime
+            .answer_branch_ownership(
+                &asking,
+                BranchOwnershipRequest::Place {
+                    subject: self.subject(self.declaration.partitions.unit_of(key)),
+                    key: BranchKey::to_remote_key(&Some(key.clone())),
+                    source: asking.clone(),
+                    request: 1,
+                    mode: BranchPlaceMode::EvictBusy,
+                    accepted_at,
+                },
+            )
+            .await?;
+        let BranchOwnershipAnswer::Placed { incarnation, .. } = answer else {
+            panic!("a place is answered with the key's branch, not {answer:?}");
+        };
+        Ok(incarnation)
     }
 
     /// Reports a record of the branch `incarnation` of `key`, as an entry point does before it lets
@@ -656,6 +736,16 @@ fn went_to_the_next_owner(refused: &Report<BranchOwnershipError>) -> bool {
     )
 }
 
+/// Whether `refused` came back because the partition that takes the key over asked `node-2` for it.
+/// That partition says why it failed in words.
+fn was_claimed_from_the_next_owner(refused: &Report<BranchOwnershipError>) -> bool {
+    matches!(
+        refused.current_context(),
+        BranchOwnershipError::Refused(RemoteOperationFailure::Failed { reason, .. })
+            if reason.contains("target node 'node-2' left the cluster")
+    )
+}
+
 /// `node-3`, which takes no part in the move. Its entry points ask `node-1` about every key.
 struct AskingNode {
     runtime: Runtime,
@@ -750,15 +840,37 @@ impl AskingNode {
         place_from(&self.runtime, key, accepted_at).await
     }
 
+    /// Resolves once `node-1` refused the keys of this node `count` times in all.
+    async fn until_refused(&self, count: u64) {
+        let mut refused = self.refused.clone();
+        refused
+            .wait_for(|refused| *refused == count)
+            .await
+            .expect("node-1 answers its partitions' askers for as long as the test runs");
+    }
+
+    /// Goes on with `placing`, which asks for a key of this node, until `node-1` refused the keys
+    /// of this node `count` times in all.
+    async fn keep_waiting(
+        &self,
+        placing: Pin<&mut impl Future<Output = error_stack::Result<u64, BranchOwnershipError>>>,
+        count: u64,
+    ) {
+        timeout(WAIT, async {
+            nervix_primitives::select! {
+                placed = placing => panic!("the key was answered during the move: {placed:?}"),
+                () = self.until_refused(count) => {}
+            }
+        })
+        .await
+        .expect("node-1 answers no key of a partition that moves");
+    }
+
     /// Resolves once `node-1` refused a key of this node twice and holds the node's question about
     /// its releases. The key follows them since before its second question, so from now on only the
     /// end of the move or another schedule can wake it.
     async fn until_waiting_for_a_release(&self) {
-        let mut refused = self.refused.clone();
-        refused
-            .wait_for(|refused| *refused == 2)
-            .await
-            .expect("node-1 answers its partitions' askers for as long as the test runs");
+        self.until_refused(2).await;
         let mut questions = self.questions.clone();
         questions
             .wait_for(|seen| seen.asked == 2 && seen.open == 1)
@@ -971,13 +1083,13 @@ async fn told_in_the_end(mut told: AckCompletion) -> AckOutcome {
 
 /// Settings under which no maintenance pass falls due while a test runs.
 fn settings() -> RuntimeSettings {
-    RuntimeSettings::resolve(Some(Duration::from_secs(3_600)), None)
-        .expect("the runtime settings declare no validation")
+    settings_scanning_every(Duration::from_secs(3_600))
 }
 
 /// Settings under which a partition looks for expired branches every `scan`.
 fn settings_scanning_every(scan: Duration) -> RuntimeSettings {
-    let mut settings = settings();
+    let mut settings = RuntimeSettings::resolve(Some(Duration::from_secs(3_600)), None)
+        .expect("the runtime settings declare no validation");
     settings.data_plane = DataPlaneSettings::resolve(nervix_models::DataPlaneSettingOverrides {
         branch_expiration_scan: Some(scan),
         ..Default::default()
@@ -1399,12 +1511,7 @@ async fn a_key_asks_the_next_owner_while_the_change_of_another_domain_waits() {
 #[nervix_primitives::test]
 async fn a_key_asks_the_next_owner_though_another_domain_cannot_be_changed() {
     let planned = PlannedMove::of(Declaration::of(Partitions::One), Unit::SINGLE).await;
-    // The node changes this domain first, because its name comes before `default`.
-    let another = domain("another");
-    let divided = Declaration::of(Partitions::Two);
-    let domains = planned
-        .run_beside(divided.schedule_of(&another, None))
-        .await;
+    let domains = planned.run_behind_another().await;
     let replaced = planned.partition(planned.moving);
     let copied = planned.copy().await;
     let acme = tenant("acme");
@@ -1414,29 +1521,9 @@ async fn a_key_asks_the_next_owner_though_another_domain_cannot_be_changed() {
         "the key waits until the move ends"
     );
 
-    // The other domain moves a partition as well, and no node is left for its second one.
-    let mut unowned = divided.schedule_of(&another, Some(Unit::partition(0)));
-    let second = unowned
-        .placement
-        .of_mut(&planned.entity())
-        .and_then(|parametrizer| parametrizer.units.get_mut(&Unit::partition(1)))
-        .expect("the other domain's parametrizer has two partitions");
-    second.primary_node = None;
-    second.assigned_nodes = Vec::new();
-    let committed =
-        ClusterSchedule::from_iter([unowned, planned.declaration.schedule(Some(planned.moving))]);
     let applied = planned.runtime.inner.applied_runtime_revisions.subscribe();
     let applications = applied.borrow().applications();
-    let failed = planned
-        .runtime
-        .apply_cluster_state(&named("node-1"), 2, &domains, &BTreeMap::new(), &committed)
-        .await
-        .expect_err("the other domain has a partition without an owner");
-    assert_eq!(
-        format!("{failed:#}"),
-        "failed to build domain execution for 'another': the scheduled parametrizer partition is \
-         not available"
-    );
+    planned.commit_behind_a_change_that_fails(&domains).await;
     assert_eq!(
         applied.borrow().applications().checked_sub(applications),
         Some(1),
@@ -1654,6 +1741,152 @@ async fn a_key_waits_while_the_partition_that_holds_it_moves() {
     );
     assert!(Registry::of(&claimant).await.names(&moved.key));
     assert!(!Registry::of(&holder).await.names(&moved.key));
+}
+
+/// The partition that takes a key over asks the node that decides about the one that holds it. This
+/// node knows that node before it changes any domain, so a change it cannot make holds back no key.
+#[nervix_primitives::test]
+async fn a_key_is_claimed_from_the_next_owner_though_another_domain_cannot_be_changed() {
+    let moved = MovedKey::of_the_growth();
+    let planned = PlannedMove::during_the_growth(&moved, moved.holder).await;
+    let domains = planned.run_behind_another().await;
+    let replaced = planned.partition(moved.holder);
+    let claimant = planned.partition(moved.claimant);
+    let copied = planned.copy().await;
+    let undecided = Registry::of(&claimant).await;
+    let mut placing = pin!(planned.place(&moved.key, at(2)));
+    assert!(
+        poll!(placing.as_mut()).is_pending(),
+        "the key waits until the move ends"
+    );
+
+    planned.commit_behind_a_change_that_fails(&domains).await;
+    let refused = timeout(WAIT, placing)
+        .await
+        .expect("the key's node learns of the next owner though its change failed")
+        .expect_err("node-2 does not run in this test");
+    assert!(
+        was_claimed_from_the_next_owner(&refused),
+        "the partition asks node-2 for the key, which cannot answer: {refused:#}"
+    );
+    assert_eq!(Registry::of(&replaced).await, copied);
+    assert_eq!(
+        Registry::of(&claimant).await,
+        undecided,
+        "the partition that asks for the key begins no other branch of it"
+    );
+}
+
+/// Only the node of the partition that takes a key over asks the node that holds it, so only that
+/// node has to know the next owner. A record of the key can wait on another node, which learns of
+/// the move first. It asks again once the claiming node knows the next owner as well, whatever
+/// keeps the rest of the change waiting there.
+#[nervix_primitives::test]
+async fn a_key_on_another_node_asks_again_once_the_claiming_node_knows_the_next_owner() {
+    let authority = TestCertificateAuthority::generate();
+    let transport = authority.interconnect("test", &named("node-1")).await;
+    let moved = MovedKey::of_the_growth();
+    let planned =
+        PlannedMove::during_the_growth_over(transport.clone(), &moved, moved.holder).await;
+    let replaced = planned.partition(moved.holder);
+    let claimant = planned.partition(moved.claimant);
+    let asking = AskingNode::beside(&planned, &transport, &authority).await;
+    let copied = planned.copy().await;
+    let undecided = Registry::of(&claimant).await;
+
+    // The key asks twice before it waits, and twice again once its own node changed.
+    let mut placing = pin!(asking.place(&moved.key, at(2)));
+    asking.keep_waiting(placing.as_mut(), 2).await;
+    let committed = planned.declaration.schedule(Some(planned.moving));
+    asking.install(committed.clone()).await;
+    asking.keep_waiting(placing.as_mut(), 4).await;
+
+    // The claiming node learns of the next owner first of all. It ends its part of the move only
+    // once it has made the whole change, which it does not get to here.
+    planned
+        .runtime
+        .install_moved_partitions(
+            &ExecutionRevision::from_scheduled(&committed)
+                .expect("the committed schedule forms a complete revision"),
+            &named("node-1"),
+        )
+        .await
+        .expect("the node installs the partition's next owner");
+    let refused = timeout(WAIT, placing)
+        .await
+        .expect("the key asks again once the claiming node knows the next owner")
+        .expect_err("node-2 does not run in this test");
+    assert!(
+        was_claimed_from_the_next_owner(&refused),
+        "node-1 asks node-2 for the key, which cannot answer: {refused:#}"
+    );
+    assert_eq!(Registry::of(&replaced).await, copied);
+    assert_eq!(
+        Registry::of(&claimant).await,
+        undecided,
+        "the partition that asks for the key begins no other branch of it"
+    );
+}
+
+/// A node that builds a domain installs its partitions before the domain itself, and answers other
+/// nodes from then on. A key that another partition holds goes on with its branch then as well.
+#[nervix_primitives::test]
+async fn a_key_is_taken_over_while_its_node_still_builds_the_domain() {
+    let moved = MovedKey::of_the_growth();
+    let planned = PlannedMove::during_the_growth(&moved, moved.holder).await;
+    let holder = planned.partition(moved.holder);
+    let held = Registry::of(&holder).await;
+    let _built_last = planned.take_the_domain_off();
+
+    let placed = planned
+        .answer_another_node(&moved.key, at(2))
+        .await
+        .expect("the partition takes the key over");
+    assert_eq!(
+        Some(placed),
+        held.incarnation_of(&moved.key),
+        "a claimed key keeps its branch"
+    );
+    assert!(!Registry::of(&holder).await.names(&moved.key));
+}
+
+/// A node installs the partitions of a domain one after another, so one of them can be asked for a
+/// key before the node knows the partition that may hold it. That is no sign that nobody holds it.
+#[nervix_primitives::test]
+async fn a_key_begins_no_other_branch_while_its_node_does_not_know_who_may_hold_it() {
+    let moved = MovedKey::of_the_growth();
+    let planned = PlannedMove::during_the_growth(&moved, moved.holder).await;
+    let holder = planned.partition(moved.holder);
+    let claimant = planned.partition(moved.claimant);
+    let held = Registry::of(&holder).await;
+    let undecided = Registry::of(&claimant).await;
+    let _built_last = planned.take_the_domain_off();
+    planned
+        .runtime
+        .withdraw_partition_service(&partition_key(&holder.service.subject))
+        .expect("the node has a service of every partition");
+
+    let refused = planned.answer_another_node(&moved.key, at(2)).await;
+    assert_eq!(
+        Registry::of(&claimant).await,
+        undecided,
+        "the partition begins no other branch of the key"
+    );
+    assert!(
+        matches!(refused, Err(RemoteOperationFailure::Failed { .. })),
+        "the node that asked tries again: {refused:?}"
+    );
+
+    planned.runtime.install_partition_service(&holder.service);
+    let placed = planned
+        .answer_another_node(&moved.key, at(3))
+        .await
+        .expect("the partition takes the key over");
+    assert_eq!(
+        Some(placed),
+        held.incarnation_of(&moved.key),
+        "a claimed key keeps its branch"
+    );
 }
 
 /// A partition that is on its way to another node gives no key to another partition: its next owner
