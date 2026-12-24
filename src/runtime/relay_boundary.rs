@@ -1191,10 +1191,9 @@ impl RelayBoundaryBuilder {
     /// Begins with no reader. A build that failed before may have left some listed, and a batch
     /// would be refused for one that no task reads.
     pub(super) fn new(fanout: RelayBoundaryFanout, partitioning: RelayPartitioning) -> Self {
-        RelayBoundaryFanout::refuse_unread(
-            fanout.clear_readers(ReaderEnd::Gone),
-            &RelayRefusal::ReaderEnded,
-        );
+        for unread in fanout.clear_readers(ReaderEnd::Gone) {
+            unread.refuse(&RelayRefusal::ReaderEnded);
+        }
         Self {
             fanout,
             partitioning,
