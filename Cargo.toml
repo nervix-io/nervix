@@ -1070,8 +1070,8 @@ rustls = { git = "https://github.com/nervix-io/rustls.git", rev = "3a454c70e431a
 # curl-sys 0.4.91 defines the obsolete HAVE_POLL_FINE for bundled libcurl 8.22.
 # Its select() fallback rejects sockets at descriptor 1024 and above, so Kafka
 # OIDC token requests can fail before sending. Pin the poll() fix from the fork's
-# maintained main branch. Qualify updates with ordinary and FIPS Kafka sign-in.
-curl-sys = { git = "https://github.com/nervix-io/curl-rust.git", rev = "690a4e49cc2f2a4b4aa662455afe945d846e42c9" }
+# nervix-integration branch. Qualify updates with ordinary and FIPS Kafka sign-in.
+curl-sys = { git = "https://github.com/nervix-io/curl-rust.git", rev = "69a4fd7a6f55208f6fe14eae254a9b4560ce14d2" }
 # The nervix-integration branch keeps the alpha.33 heartbeat deadline aligned with the leader lease,
 # completes interrupted joint memberships, and resolves OpenRaft's runtime and macros from the registry.
 openraft = { git = "https://github.com/nervix-io/openraft.git", rev = "de36a3fbdaa8025efa9c3690e9cf0036aaa1dd37" }
