@@ -29,29 +29,22 @@ use std::collections::BTreeSet;
 use nervix_interconnect::StateTableCopies;
 use nervix_models::{
     DomainSchedule, InheritedPartitionOrigin, PartitionEpochNumber, PartitionSeed,
-    ResolvedParametrization, ResolvedParametrizerPartitions, ScheduledNode,
-    StateTableBranchPosition, StateTableLane, StateTablePosition, StateTableReach, Unit,
+    ResolvedParametrizerPartitions, ScheduledNode, StatePartitioning, StateTableBranchPosition,
+    StateTableLane, StateTablePosition, StateTableReach, Unit,
 };
 
 use crate::application::observation::state_table_plan::PartitionLookup;
 
-/// How an entity's branches are divided among its units at one committed revision.
+/// How an entity's branches are divided among its units at one committed revision, and whether
+/// they are moving between them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct TablePartitions {
-    /// The partition epoch of the entity's parametrizer, and the first epoch for an entity whose
-    /// state no parametrizer divides.
-    pub(super) epoch: PartitionEpochNumber,
-    pub(super) keys: KeyMovement,
-}
-
-/// Whether an entity's branches are moving between its units.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum KeyMovement {
+pub(super) enum TablePartitions {
     /// Every branch is in the unit it belongs to.
-    Settled,
-    /// The partition count changed from `previous` to `current`, and a branch can still be in the
-    /// unit that had it before.
+    Settled(StatePartitioning),
+    /// The partition count changed from `previous` to `current`, which began `epoch`, and a branch
+    /// can still be in the unit that had it before.
     Moving {
+        epoch: PartitionEpochNumber,
         previous: ResolvedParametrizerPartitions,
         current: ResolvedParametrizerPartitions,
         /// Whether the domain runs. The units of a stopped domain keep no account of the keys they
@@ -115,36 +108,42 @@ impl TablePartitions {
     /// How the branches of `node` are divided in its domain's `schedule`, while the domain is
     /// `running` or not.
     pub(super) fn of(schedule: &DomainSchedule, node: &ScheduledNode, running: bool) -> Self {
-        let mut partitions = Self {
-            epoch: PartitionEpochNumber::FIRST,
-            keys: KeyMovement::Settled,
-        };
-        let parametrizer = match &node.resolved_parametrization {
-            Some(parametrization) => ResolvedParametrization::parametrizer(parametrization),
-            None => None,
-        };
-        let Some(parametrizer) = parametrizer else {
-            return partitions;
-        };
-        let Some(epoch) = schedule.partition_epochs.get(parametrizer) else {
-            return partitions;
-        };
-        partitions.epoch = epoch.number;
-        if let Some(transition) = &epoch.transition
+        let parametrization = node.resolved_parametrization.as_ref();
+        let epochs = &schedule.partition_epochs;
+        if let Some(parametrization) = parametrization
+            && let Some(parametrizer) = parametrization.parametrizer()
+            && let Some(epoch) = epochs.get(parametrizer)
+            && let Some(transition) = &epoch.transition
             && node.keeps_state_per_key()
         {
-            partitions.keys = KeyMovement::Moving {
+            return Self::Moving {
+                epoch: epoch.number,
                 previous: transition.previous,
                 current: epoch.partitions,
                 running,
             };
         }
-        partitions
+        Self::Settled(StatePartitioning::of(parametrization, epochs))
+    }
+
+    /// How the branches are divided once each is where it belongs. The place a read has come to is
+    /// one among branches divided this way.
+    pub(super) fn partitioning(self) -> StatePartitioning {
+        match self {
+            Self::Settled(partitioning) => partitioning,
+            Self::Moving { epoch, current, .. } => StatePartitioning::Partitions {
+                epoch,
+                count: current,
+            },
+        }
     }
 
     /// Whether a branch can still be in another unit than the one it belongs to.
     pub(super) fn are_moving(self) -> bool {
-        self.keys != KeyMovement::Settled
+        match self {
+            Self::Settled(_) => false,
+            Self::Moving { .. } => true,
+        }
     }
 
     /// The lanes a read has left of a table whose entity is scheduled as `units`: every lane for a
@@ -180,7 +179,7 @@ impl TablePartitions {
                 StateTableReach::Branch(position) => after = Some(position.clone()),
             }
         }
-        if self.keys == KeyMovement::Settled {
+        if !self.are_moving() {
             let next = lanes.first().map(|lane| lane.id);
             for lane in &mut lanes {
                 lane.sources
@@ -197,11 +196,12 @@ impl TablePartitions {
     /// Every lane of the table, in the order they are read. A read that `resumed` in the one lane
     /// of an inherited table keeps to that lane after the keys have settled.
     fn lanes(self, units: &BTreeSet<Unit>, resumed: Option<StateTableLane>) -> Vec<Lane> {
-        match self.keys {
-            KeyMovement::Moving {
+        match self {
+            Self::Moving {
                 previous,
                 current,
                 running,
+                ..
             } if previous.is_inherited() || current.is_inherited() => {
                 let copies: &[StateTableCopies] = if running {
                     &[StateTableCopies::AwaitingClaim, StateTableCopies::Claimed]
@@ -210,7 +210,7 @@ impl TablePartitions {
                 };
                 vec![Lane::merged(units, copies)]
             }
-            KeyMovement::Moving {
+            Self::Moving {
                 previous, current, ..
             } => {
                 let mut lanes = Vec::new();
@@ -219,10 +219,10 @@ impl TablePartitions {
                 }
                 lanes
             }
-            KeyMovement::Settled if resumed == Some(StateTableLane::Merged) => {
+            Self::Settled(_) if resumed == Some(StateTableLane::Merged) => {
                 vec![Lane::merged(units, &[StateTableCopies::Held])]
             }
-            KeyMovement::Settled => {
+            Self::Settled(_) => {
                 let mut lanes = Vec::new();
                 for &unit in units {
                     lanes.push(Lane {
@@ -300,12 +300,12 @@ impl LaneSource {
                 epoch: None,
                 belongs: None,
             },
-            StateTableCopies::Held | StateTableCopies::AwaitingClaim => match partitions.keys {
-                KeyMovement::Settled => CopyRank::Waiting {
+            StateTableCopies::Held | StateTableCopies::AwaitingClaim => match partitions {
+                TablePartitions::Settled(_) => CopyRank::Waiting {
                     epoch: origin.inherited.map(|placed| placed.epoch),
                     belongs: Some(self.unit),
                 },
-                KeyMovement::Moving { current, .. } => origin.waiting_in(self.unit, current),
+                TablePartitions::Moving { current, .. } => origin.waiting_in(self.unit, current),
             },
         }
     }
@@ -344,8 +344,8 @@ mod tests {
     use nervix_models::{
         BranchKeyPosition, CreateRelay, CreateSchema, DomainName, ExternalPartition, FieldName,
         MaterializedRelayState, Model, NodeSchedule, ParametrizerName, ParametrizerPartitionEpoch,
-        ParseAsType, RelayName, RelayParametrization, ScheduledDomain, SchemaField,
-        SchemaFingerprint, SchemaName, StateTableBranchRows,
+        ParseAsType, RelayName, RelayParametrization, ResolvedParametrization, ScheduledDomain,
+        SchemaField, SchemaFingerprint, SchemaName, StateTableBranchRows,
     };
     use nonzero_ext::nonzero;
 
@@ -384,10 +384,15 @@ mod tests {
     }
 
     fn settled() -> TablePartitions {
-        TablePartitions {
-            epoch: PartitionEpochNumber::FIRST,
-            keys: KeyMovement::Settled,
-        }
+        TablePartitions::Settled(StatePartitioning::Undivided)
+    }
+
+    /// Every branch is where `count` places it, in the parametrizer's epoch `epoch`.
+    fn divided(
+        epoch: PartitionEpochNumber,
+        count: ResolvedParametrizerPartitions,
+    ) -> TablePartitions {
+        TablePartitions::Settled(StatePartitioning::Partitions { epoch, count })
     }
 
     fn moving(
@@ -395,13 +400,11 @@ mod tests {
         current: ResolvedParametrizerPartitions,
         running: bool,
     ) -> TablePartitions {
-        TablePartitions {
+        TablePartitions::Moving {
             epoch: PartitionEpochNumber::FIRST.next(),
-            keys: KeyMovement::Moving {
-                previous,
-                current,
-                running,
-            },
+            previous,
+            current,
+            running,
         }
     }
 
@@ -528,7 +531,8 @@ mod tests {
             TablePartitions::of(&scheduled.schedule, &relay.node, running)
         };
         let records = tenant_relay(direct(4), keeps_records);
-        assert_eq!(of(&records, None, true), settled());
+        let first = divided(PartitionEpochNumber::FIRST, direct(4));
+        assert_eq!(of(&records, None, true), first);
 
         let changed = ParametrizerPartitionEpoch::changed(None, direct(2), direct(4));
         for running in [true, false] {
@@ -537,10 +541,7 @@ mod tests {
                 moving(direct(2), direct(4), running)
             );
         }
-        let arrived = TablePartitions {
-            epoch: changed.number,
-            keys: KeyMovement::Settled,
-        };
+        let arrived = divided(changed.number, direct(4));
         // Nothing of a relay without records moves, and nothing moves once the count has retired.
         let passing = tenant_relay(direct(4), None);
         assert_eq!(of(&passing, Some(&changed), true), arrived);
@@ -549,6 +550,10 @@ mod tests {
             ..changed
         };
         assert_eq!(of(&records, Some(&retired), true), arrived);
+        // A place among the branches stays one while they move there, and after that.
+        let moving = moving(direct(2), direct(4), true);
+        assert_eq!(moving.partitioning(), arrived.partitioning());
+        assert_ne!(first.partitioning(), arrived.partitioning());
         // An entity no parametrizer divides is in no epoch of one.
         let whole = records
             .clone()

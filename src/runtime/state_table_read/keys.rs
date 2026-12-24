@@ -28,8 +28,8 @@ use nervix_execution::{Cancellation, Reservation};
 use nervix_interconnect::StateTableCopies;
 use nervix_models::{
     BranchKeyPosition, DomainName, DomainNodeRef, DomainNodeUnitRef, NodeRef, ParametrizerName,
-    PartitionEpochNumber, ResolvedParametrization, ScheduledUnit, StateTableBranchPosition,
-    StateTableBranchRows, StateTableRowPosition, Unit,
+    PartitionEpochNumber, ResolvedParametrization, ScheduledUnit, StatePartitioning,
+    StateTableBranchPosition, StateTableBranchRows, StateTableRowPosition, Unit,
 };
 use nervix_primitives::sync::{Arc, StdArc, watch};
 use nervix_recovery::Discarded as _;
@@ -410,7 +410,14 @@ impl Runtime {
             Some(unit) => unit.is_placed_as(placed),
             None => false,
         };
-        if !is_placed || applied.schema_fingerprint != read.schema {
+        let partitioning = StatePartitioning::of(
+            applied.resolved_parametrization.as_ref(),
+            &revision.partition_epochs,
+        );
+        if !is_placed
+            || applied.schema_fingerprint != read.schema
+            || partitioning != read.partitioning
+        {
             return Err(Report::new(ProcessorStatePageError::Unapplied));
         }
         let stopped = execution.passive_only;
@@ -421,36 +428,32 @@ impl Runtime {
         let Some(parametrization) = &applied.resolved_parametrization else {
             return Ok(whole);
         };
-        let (parametrizer, schema, partitions) = match parametrization {
-            ResolvedParametrization::Unparametrized => return Ok(whole),
-            // The external system has not named its partitions, so nothing divides the keys yet.
-            ResolvedParametrization::AwaitingTopology { .. } => {
-                return Err(Report::new(ProcessorStatePageError::Unrestored));
-            }
+        if parametrization.is_unparametrized() {
+            return Ok(whole);
+        }
+        let (
             ResolvedParametrization::Parametrized {
                 parametrizer,
                 schema,
-                partitions,
-            } => (parametrizer, schema, partitions),
+                ..
+            },
+            StatePartitioning::Partitions { epoch, count },
+        ) = (parametrization, partitioning)
+        else {
+            // The external system has not named its partitions, so nothing divides the keys yet.
+            return Err(Report::new(ProcessorStatePageError::Unrestored));
         };
         let mut divided = DividedBranches {
             parametrizer: parametrizer.clone(),
             order: BranchKeyOrder::of(&schema.fields),
-            epoch: PartitionEpochNumber::FIRST,
-            current: RelayPartitioning::of_partitions(*partitions),
+            epoch,
+            current: RelayPartitioning::of_partitions(count),
             previous: None,
         };
-        // The resolved node can lag the committed epoch while a domain stops or starts again. The
-        // epoch carries the partition count that divides the keys.
-        if let Some(committed) = revision.partition_epochs.get(parametrizer) {
-            divided.epoch = committed.number;
-            divided.current = RelayPartitioning::of_partitions(committed.partitions);
-            if let Some(transition) = &committed.transition {
-                divided.previous = Some(RelayPartitioning::of_partitions(transition.previous));
-            }
-        }
-        if divided.epoch != read.epoch {
-            return Err(Report::new(ProcessorStatePageError::Unapplied));
+        if let Some(committed) = revision.partition_epochs.get(parametrizer)
+            && let Some(transition) = &committed.transition
+        {
+            divided.previous = Some(RelayPartitioning::of_partitions(transition.previous));
         }
         Ok(TableBranches {
             divided: Some(divided),

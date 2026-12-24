@@ -44,8 +44,8 @@ use error_stack::Report;
 use nervix_execution::Executor;
 use nervix_interconnect::StateTableCopies;
 use nervix_models::{
-    BranchKeyPosition, DomainName, ModelKind, PartitionEpochNumber, ProcessorStateSection,
-    ScheduledUnit, SchemaFingerprint, StateTableBranchPosition, StateTableRef, Unit,
+    BranchKeyPosition, DomainName, ModelKind, ProcessorStateSection, ScheduledUnit,
+    SchemaFingerprint, StatePartitioning, StateTableBranchPosition, StateTableRef, Unit,
 };
 use nervix_primitives::{sync::StdArc, time::Instant};
 
@@ -83,8 +83,8 @@ pub(crate) struct StateTableRead<'a> {
     pub(crate) schema: SchemaFingerprint,
     /// The columns of the table's rows: those of the state, then those of an ordering key.
     pub(crate) layout: StdArc<Schema>,
-    /// The partition epoch the unit was chosen under.
-    pub(crate) epoch: PartitionEpochNumber,
+    /// How the state was divided when the unit was chosen.
+    pub(crate) partitioning: StatePartitioning,
     pub(crate) copies: StateTableCopies,
     /// Whether the page names every branch it finds, also those none of whose rows it holds.
     pub(crate) names_every_branch: bool,
@@ -106,7 +106,7 @@ pub(crate) struct ReadUnit<'a> {
     pub(crate) table: &'a StateTableRef,
     pub(crate) unit: Unit,
     pub(crate) schema: SchemaFingerprint,
-    pub(crate) epoch: PartitionEpochNumber,
+    pub(crate) partitioning: StatePartitioning,
     pub(crate) copies: StateTableCopies,
 }
 
@@ -117,7 +117,7 @@ impl StateTableRead<'_> {
             table: self.table,
             unit: self.unit,
             schema: self.schema,
-            epoch: self.epoch,
+            partitioning: self.partitioning,
             copies: self.copies,
         }
     }

@@ -739,6 +739,17 @@ impl RowsLayout {
         Some(bytes)
     }
 
+    /// The most Arrow's IPC writer adds to the values of any rows of this layout's schema to align
+    /// their buffers, however many rows there are. Nothing when that does not fit a `u64`.
+    pub(crate) fn body_padding(&self) -> Option<u64> {
+        let mut bytes = 0_u64;
+        for node in &self.nodes {
+            let padding = node.buffers().checked_mul(ARROW_BUFFER_ALIGNMENT)?;
+            bytes = bytes.checked_add(padding)?;
+        }
+        Some(bytes)
+    }
+
     /// What directly constructing the columns holds: their buffers and shared array allocations,
     /// and the temporary array data and buffer lists used to build null list columns.
     pub(crate) fn direct_projection_bytes(&self) -> Option<u64> {

@@ -21,13 +21,16 @@
     )
 )]
 
+use std::collections::BTreeMap;
+
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation};
 use nervix_interconnect::MaterializedPartitionFilter;
 use nervix_models::{
-    BranchKeyFingerprint, DomainName, ModelKind, RelayName, StateInspectionCounts,
-    StateInspectionKeyCatalog, Unit,
+    BranchKeyFingerprint, DomainName, ModelKind, NodeRef, ParametrizerName,
+    ParametrizerPartitionEpoch, RelayName, ResolvedParametrization, StateInspectionCounts,
+    StateInspectionKeyCatalog, StatePartitioning, Unit,
 };
 use nervix_primitives::sync::{Arc, StdArc};
 
@@ -51,7 +54,7 @@ pub(crate) enum StateCountError {
     Stored,
     #[error("the keys of the unit take more memory than their reader keeps for them")]
     KeysTooLarge,
-    #[error("the keys of the unit changed after their reader chose between the copies")]
+    #[error("the keys of the unit changed since their reader learned of them")]
     KeysChanged,
 }
 
@@ -97,24 +100,14 @@ impl Runtime {
         unit: Unit,
         max_bytes: u64,
     ) -> CountResult<StateInspectionKeyCatalog> {
-        let form = {
-            let routing = self
-                .domain_routing(domain)
-                .ok_or_else(|| Report::new(StateCountError::NotReady))?
-                .load_full();
-            let spec = routing
-                .materialized_stream_specs
-                .get(relay)
-                .ok_or_else(|| Report::new(StateCountError::NotReady))?;
-            KeyCatalogForm::of(&spec.parametrization)
-        };
+        let form = self.key_catalog_form(domain, relay)?;
         let charge = executor
             .reserve(MemoryClass::Bulk, 1)
             .await
             .change_context(StateCountError::Admission)?;
         let listing = KeyListing {
             form,
-            catalog: StateInspectionKeyCatalog::default(),
+            catalog: form.catalog(),
             expected: 0,
             max_bytes,
             charge,
@@ -123,6 +116,23 @@ impl Runtime {
             .visit_unit_records(executor, domain, relay, unit, listing)
             .await?;
         Ok(listing.catalog)
+    }
+
+    /// The form that holds every key a unit of `relay` can have on this node.
+    fn key_catalog_form(
+        &self,
+        domain: &DomainName,
+        relay: &RelayName,
+    ) -> CountResult<KeyCatalogForm> {
+        let not_ready = || Report::new(StateCountError::NotReady);
+        let execution = self.inner.executions.get(domain).ok_or_else(not_ready)?;
+        let revision = &execution.revision;
+        let relay = NodeRef::new(ModelKind::Relay, relay.clone());
+        let installed = revision.nodes.get(&relay).ok_or_else(not_ready)?;
+        Ok(KeyCatalogForm::of(
+            installed.resolved_parametrization.as_ref(),
+            &revision.partition_epochs,
+        ))
     }
 
     /// Shows `visitor` every record this node holds for `unit` of `relay`: those of the states
@@ -420,37 +430,57 @@ impl RecordVisitor for KeyListing {
             return Ok(());
         };
         let origin = key.inherited_origin();
-        // The catalog was charged for the one representation the relay's parametrization gives its
-        // keys, so a key of the other form would outgrow that charge.
-        debug_assert_eq!(
-            origin.is_some(),
-            self.form == KeyCatalogForm::Inherited,
-            "every key of a relay takes the form its parametrization gives its catalog"
-        );
+        if origin.is_some() && self.form == KeyCatalogForm::Direct {
+            // The relay's partitions became those of an external system after the listing chose its
+            // form, and the catalog's charge covers no origins.
+            return Err(Report::new(StateCountError::KeysChanged));
+        }
         self.catalog.insert(key.fingerprint(), origin);
         Ok(())
     }
 }
 
 /// Which of its two representations a relay's key catalog takes
-/// ([`StateInspectionKeyCatalog`]), which the relay's parametrization decides: every key of an
-/// inherited parametrization carries the origin it was admitted under, and no key of a direct one
-/// does.
+/// ([`StateInspectionKeyCatalog`]). A key carries the origin it was admitted under when an external
+/// system decided its partition, and none when its own values did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) enum KeyCatalogForm {
-    /// The ordered set of the keys' fingerprints.
+    /// The ordered set of the fingerprints of keys without an origin.
     Direct,
-    /// The boxed ordered map of the keys' fingerprints to their origins, which the catalog turns
-    /// into at its first key, while its set is still empty.
+    /// The boxed ordered map of the keys' fingerprints to the origins of those that have one.
     Inherited,
 }
 
 impl KeyCatalogForm {
-    /// The form the catalog of a relay parametrized as `parametrization` takes.
-    pub(in crate::runtime) fn of(parametrization: &nervix_models::ResolvedParametrization) -> Self {
-        match parametrization.partitions() {
-            Some(partitions) if partitions.is_inherited() => Self::Inherited,
-            _ => Self::Direct,
+    /// The form the catalog of a relay with `parametrization` takes while the parametrizers of its
+    /// domain are in `epochs`. When a change of the partitions also changes who decides them, a
+    /// unit holds keys of both kinds until all of them have moved.
+    fn of(
+        parametrization: Option<&ResolvedParametrization>,
+        epochs: &BTreeMap<ParametrizerName, ParametrizerPartitionEpoch>,
+    ) -> Self {
+        let partitioning = StatePartitioning::of(parametrization, epochs);
+        if let StatePartitioning::Partitions { count, .. } = partitioning
+            && count.is_inherited()
+        {
+            return Self::Inherited;
+        }
+        if let Some(parametrization) = parametrization
+            && let Some(parametrizer) = parametrization.parametrizer()
+            && let Some(epoch) = epochs.get(parametrizer)
+            && let Some(transition) = &epoch.transition
+            && transition.previous.is_inherited()
+        {
+            return Self::Inherited;
+        }
+        Self::Direct
+    }
+
+    /// An empty catalog of this form. It keeps the form, whichever keys it takes.
+    fn catalog(self) -> StateInspectionKeyCatalog {
+        match self {
+            Self::Direct => StateInspectionKeyCatalog::default(),
+            Self::Inherited => StateInspectionKeyCatalog::Inherited(Box::default()),
         }
     }
 

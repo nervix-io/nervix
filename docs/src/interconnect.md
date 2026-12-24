@@ -4072,8 +4072,8 @@ the table. The request names
 
 - the domain, the table (a materialized relay's records, or a processor and one of its tables) and
   the unit;
-- the committed control revision the read was planned by, the fingerprint of the entity's schema and
-  the partition epoch of that plan, and the exact owner process;
+- the committed control revision the read was planned by, the fingerprint of the entity's schema,
+  the partition epoch and the partition count of that plan, and the exact owner process;
 - which copies to read while keys move between partitions, and whether to name every branch the page
   comes to, so that the reader can compare the copies of several units;
 - the optional `WHERE` condition, as a structured `Expression`;
@@ -4083,16 +4083,16 @@ the table. The request names
   wait for others before that.
 
 The owner checks that it is the process the request names, and waits until it has applied the
-revision the read was planned by. If the state it has applied gives it the unit, with the schema and
-the epoch of the request, it also waits until it has installed the unit as that state places it. It
-waits before it takes any memory, and within the time its page has to wait. Then it checks the
-table, the schema, the epoch and that it runs the unit. A later revision alone refuses nothing,
-since a read asks for the same state under any committed schedule that leaves these as they were.
-When one of them changed and the owner has applied a later revision than the read's, it answers
-`Superseded` with that revision. The reader waits until it has applied it too and [plans the read
-again](./state-inspection.md#when-the-schedule-changes-during-a-reply). A `Superseded` that names no
-later revision than the request's is malformed, because the reader would plan the same read again
-without end. Without a later revision the owner's refusal stands, as `owner_unavailable` or
+revision the read was planned by. If the state it has applied gives it the unit, with the schema,
+the epoch and the count of the request, it also waits until it has installed the unit as that state
+places it. It waits before it takes any memory, and within the time its page has to wait. Then it
+checks the table, the schema, the epoch, the count and that it runs the unit. A later revision alone
+refuses nothing, since a read asks for the same state under any committed schedule that leaves these
+as they were. When one of them changed and the owner has applied a later revision than the read's,
+it answers `Superseded` with that revision. The reader waits until it has applied it too and [plans
+the read again](./state-inspection.md#when-the-schedule-changes-during-a-reply). A `Superseded` that
+names no later revision than the request's is malformed, because the reader would plan the same read
+again without end. Without a later revision the owner's refusal stands, as `owner_unavailable` or
 `not_ready`, and never as a stale continuation, because only the reader judges its token. An owner
 that finds everything as the read has it reads the page as [Data-Plane
 Concurrency](data-plane-concurrency.md#state-table-reads) describes and encodes its stream, both as
@@ -4101,9 +4101,10 @@ starts from the room the class has free, up to the most the page can take. A cha
 begin without, and that its share has no room for, runs the attempt again within the share it
 needed, waited for while it holds nothing. With each row it takes, the page sets aside what the row
 adds to the reply: its place in the descriptor, the bytes of the body that will carry it, that
-body's Arrow framing and the job that computes its digest. A row whose share of that has no room
-ends the page. The reply is therefore encoded from memory the page already holds, and never waits
-for memory while it holds a body.
+body's Arrow framing and the job that computes its digest. Every column of the table adds to the
+framing, and nothing bounds how many a table has, so the page measures it for the table it reads and
+estimates nothing. A row whose share of that has no room ends the page. The reply is therefore
+encoded from memory the page already holds, and never waits for memory while it holds a body.
 
 The stream has an eight-byte little-endian descriptor length, a bounded typed rkyv descriptor and
 the rows as native Arrow snapshot sections, in row order and each within the owner's snapshot
@@ -4125,20 +4126,23 @@ reader writes Row frames at the session reporting boundary.
 
 The reader takes its memory one step ahead of what spends it. It reads the descriptor's length and
 admits what the descriptor's bytes and decoded value take. Once the descriptor is decoded, it checks
-it against the request: no more rows than it asked for, a position for each row, one row at most for
-a branch of a kind that keeps one, a branch without rows only when it asked for every branch, and a
-position the read has not come to before, since a read that asked again from the same position would
-never end. Then it admits everything the sections take on its node, each section's exact length and
-its decoder's charge, before it reads any of them. Each admission holds nothing charged while it
-waits for room. It may wait as long as the read's time limit, counted from when it begins to wait:
-the owner may have looked for rows until the reply's time was over, and what it found is not given
-up for memory that others hold only for a moment. A page the reader's whole bulk class could never
-hold is refused at once as `reply_too_large`. One that finds no room in that time counts as a page
-that has looked at nothing, so the reply ends with what it has. Receiving and decoding then draw
-only on that memory: the stream copies its bytes straight into it in exact lengths, every digest is
-verified before its section is decoded, each section is decoded with exactly the fields the reader's
-own committed schedule gives the table, and the decoded rows keep the memory until they are
-presented.
+it against the request: no more rows than it asked for; a position for each row, of the kind the
+table names its rows by and in ascending order within each branch; one row at most for a branch of a
+kind that keeps one; a branch without rows only when it asked for every branch; and a position the
+read has not come to before, since a read that asked again from the same position would never end.
+Then it admits everything the sections take on its node, each section's exact length and its
+decoder's charge, before it reads any of them. Each admission holds nothing charged while it waits
+for room. It may wait as long as the read's time limit, counted from when it begins to wait: the
+owner may have looked for rows until the reply's time was over, and what it found is not given up
+for memory that others hold only for a moment. A page the reader's whole bulk class could never hold
+is refused at once as `reply_too_large`. One that finds no room in that time counts as a page that
+has looked at nothing, so the reply ends with what it has. Receiving and decoding then draw only on
+that memory: the stream copies its bytes straight into it in exact lengths, every digest is verified
+before its section is decoded, each section is decoded with exactly the fields the reader's own
+committed schedule gives the table, and the decoded rows keep the memory until they are presented.
+When the reader writes them as Row frames, it also holds the branches to the order of their keys,
+the first row to one behind the place the read goes on from, and the end of the page to one that no
+row lies behind. A page that breaks one of these rules is malformed, and the read is refused.
 
 The reader waits for a free stream to the owner as long as the page may wait for others. It builds
 the request only once it has the stream, so the request carries the time that is left by then. After
@@ -4166,7 +4170,10 @@ rows, logical bytes and, for the kinds that measure it, resident memory. The own
 Arrow backing allocations, so a shared allocation counts once however many rows refer to it.
 
 While the partitions of a materialized relay move, `read_materialized_key_catalog` first asks each
-unit for the fingerprints of the keys it holds, up to the memory the serving node keeps for them.
+unit for the fingerprints of the keys it holds, up to the memory the serving node keeps for them. A
+key that an external system placed comes with the origin it was admitted under. A unit can hold keys
+with and without one, while the partitions change from one kind to the other, and names them in one
+catalog.
 The serving node chooses one copy of each key, and each count then carries the catalog its unit
 named and the keys whose copy another unit counts. A unit that holds other keys by then answers
 `not_ready`.

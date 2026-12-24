@@ -1,8 +1,8 @@
 //! One execution unit as the applied state has it, read without the rest of that state.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Reading where one unit runs beside the identity and the partition epoch of its graph
-//!   node, all from the same applied state.
+//! - **Owns.** Reading where one unit runs beside the identity of its graph node's state and how
+//!   that state is divided, all from the same applied state.
 //! - **Depends on.** The committed schedule records.
 //! - **Must not know.** What asks for the unit, or how a node installs it.
 
@@ -14,9 +14,7 @@
     )
 )]
 
-use nervix_models::{
-    DomainName, NodeUnitRef, PartitionEpochNumber, ScheduledUnit, SchemaFingerprint,
-};
+use nervix_models::{DomainName, NodeUnitRef, ScheduledUnit, SchemaFingerprint, StatePartitioning};
 
 use super::Observer;
 use crate::schedule_records::ScheduleRecords;
@@ -35,9 +33,8 @@ pub struct AppliedUnit {
 pub struct CommittedUnit {
     /// The identity of the state the graph node keeps.
     pub schema: SchemaFingerprint,
-    /// The partition epoch of the node's parametrizer, which stays the first for a node without
-    /// one.
-    pub epoch: PartitionEpochNumber,
+    /// How the branches of that state are divided among the node's units.
+    pub partitioning: StatePartitioning,
     /// Which cluster node runs the unit, and the move that brought it there.
     pub placement: ScheduledUnit,
 }
@@ -59,13 +56,12 @@ impl ScheduleRecords {
         let schedule = self.schedule(domain)?;
         let node = schedule.nodes.get(&unit.node)?;
         let record = self.unit(domain, unit)?;
-        let epoch = match node.partition_parametrizer() {
-            Some(parametrizer) => schedule.partition_epoch_of(parametrizer),
-            None => PartitionEpochNumber::FIRST,
-        };
         Some(CommittedUnit {
             schema: node.schema_fingerprint,
-            epoch,
+            partitioning: StatePartitioning::of(
+                node.resolved_parametrization.as_ref(),
+                &schedule.partition_epochs,
+            ),
             placement: record.actual.clone(),
         })
     }
@@ -81,8 +77,9 @@ mod tests {
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_models::{
         ClusterNodeName, ClusterSchedule, CreateRelay, Model, NodeSchedule,
-        ParametrizerPartitionEpoch, ParseAsType, RelayParametrization, ResolvedParametrization,
-        ResolvedParametrizerPartitions, ScheduledDomain, SchemaDefinition, SchemaField, Unit,
+        ParametrizerPartitionEpoch, ParseAsType, PartitionEpochNumber, RelayParametrization,
+        ResolvedParametrization, ResolvedParametrizerPartitions, ScheduledDomain, SchemaDefinition,
+        SchemaField, Unit,
     };
 
     use super::*;
@@ -166,23 +163,29 @@ mod tests {
 
     /// What the state says of a partition is what says where its rows are, and which rows they are.
     #[test]
-    fn a_partition_is_read_with_its_place_and_its_epoch() {
+    fn a_partition_is_read_with_its_place_and_how_its_state_is_divided() {
         let committed = records(true)
             .committed_unit(&payments(), &events(Unit::partition(3)))
             .assured("the relay has four partitions");
         assert_eq!(committed.schema, SCHEMA);
-        assert_eq!(committed.epoch, PartitionEpochNumber::FIRST.next());
+        assert_eq!(
+            committed.partitioning,
+            StatePartitioning::Partitions {
+                epoch: PartitionEpochNumber::FIRST.next(),
+                count: direct(4),
+            }
+        );
         assert!(committed.placement.is_primary_on(&cluster_node("node-1")));
         assert!(committed.placement.is_assigned_to(&cluster_node("node-2")));
     }
 
-    /// A node without a parametrizer has the one unit, and its keys never move.
+    /// A node without a parametrizer has the one unit, which holds all of its state.
     #[test]
-    fn an_unparametrized_unit_stays_in_the_first_epoch() {
+    fn an_unparametrized_unit_is_of_an_undivided_state() {
         let committed = records(false)
             .committed_unit(&payments(), &events(Unit::SINGLE))
             .assured("an unparametrized relay runs as one unit");
-        assert_eq!(committed.epoch, PartitionEpochNumber::FIRST);
+        assert_eq!(committed.partitioning, StatePartitioning::Undivided);
     }
 
     /// A read can name what a later state no longer has.

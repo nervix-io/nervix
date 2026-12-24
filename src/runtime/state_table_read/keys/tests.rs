@@ -238,7 +238,6 @@ async fn a_moving_key_is_found_wherever_its_entry_stands() {
     let moving = tenants_of(direct(4), third, 3);
     let staying = tenants_of(direct(4), first, 1);
     let epoch = ParametrizerPartitionEpoch::changed(None, direct(2), direct(4));
-    let number = epoch.number;
     let entries = |names: [&String; 2]| names.map(|name| tenant(name)).to_vec();
     let mut before = entries([&moving[0], &moving[1]]);
     before.push(tenant(&staying[0]));
@@ -253,7 +252,6 @@ async fn a_moving_key_is_found_wherever_its_entry_stands() {
     let table = table();
     for unit in [first, third] {
         let mut read = node.read(&table, &layout(&[]));
-        read.epoch = number;
         read.unit = unit;
         read.copies = StateTableCopies::PlacedIn(third);
         let mut expected = moving.iter().map(|name| listed(name)).collect::<Vec<_>>();
@@ -266,7 +264,6 @@ async fn a_moving_key_is_found_wherever_its_entry_stands() {
 
     // The keys of partition 2 come from partition 0, so a read of them needs both of those tables.
     let mut read = node.read(&table, &layout(&[]));
-    read.epoch = number;
     read.unit = Unit::partition(2);
     read.copies = StateTableCopies::PlacedIn(Unit::partition(2));
     let refused = node
@@ -279,6 +276,37 @@ async fn a_moving_key_is_found_wherever_its_entry_stands() {
         refused.current_context(),
         ProcessorStatePageError::Unrestored
     ));
+}
+
+/// Every parametrizer counts its epochs from one, also one that takes the place of another. A page
+/// planned while another count divided the state is therefore no page of what this node keeps,
+/// although the epoch and the unit have the same numbers.
+#[nervix_primitives::test]
+async fn a_page_of_a_state_divided_in_another_way_is_not_answered() {
+    let table = table();
+    let unapplied = |node: &TableNode, partitioning| {
+        let mut read = node.read(&table, &layout(&[]));
+        read.partitioning = partitioning;
+        match node.runtime.table_branches(read.read_unit(), read.placed) {
+            Ok(_) => false,
+            Err(refused) => matches!(
+                refused.current_context(),
+                ProcessorStatePageError::Unapplied
+            ),
+        }
+    };
+    let divided = |count| StatePartitioning::Partitions {
+        epoch: PartitionEpochNumber::FIRST,
+        count: direct(count),
+    };
+    let kind = ModelKind::Relay;
+    let parametrized = TableNode::of_tenants(Runtime::default(), kind, "events", ["acme"]);
+    assert!(!unapplied(&parametrized, divided(1)));
+    assert!(unapplied(&parametrized, divided(2)));
+    assert!(unapplied(&parametrized, StatePartitioning::Undivided));
+    let whole = TableNode::unparametrized(Runtime::default(), kind, "events");
+    assert!(!unapplied(&whole, StatePartitioning::Undivided));
+    assert!(unapplied(&whole, divided(1)));
 }
 
 /// A page of the keys of partition 3 while a parametrizer goes from two partitions to four. A move
@@ -330,7 +358,6 @@ impl AwaitedPage {
 
     fn read<'a>(&'a self, table: &'a StateTableRef) -> StateTableRead<'a> {
         let mut read = self.node.read(table, &layout(&[]));
-        read.epoch = self.epoch;
         read.unit = Self::CURRENT;
         read.placed = &self.placed;
         read.copies = StateTableCopies::PlacedIn(Self::CURRENT);
@@ -572,7 +599,6 @@ async fn a_unit_tells_the_keys_it_claimed_from_those_it_held_before() {
     );
     let table = table();
     let mut read = node.read(&table, &layout(&[]));
-    read.epoch = number;
     read.unit = first;
     read.copies = StateTableCopies::Claimed;
     let came = walk(node.branches(&read).branches);
@@ -595,7 +621,6 @@ async fn a_unit_tells_the_keys_it_claimed_from_those_it_held_before() {
 #[nervix_primitives::test]
 async fn a_unit_without_its_holdings_refuses_to_tell_its_copies_apart() {
     let epoch = ParametrizerPartitionEpoch::changed(None, direct(1), direct(2));
-    let number = epoch.number;
     let units = [Unit::SINGLE, Unit::partition(0), Unit::partition(1)];
     let node = TableNode::of_partitions(
         Runtime::default(),
@@ -607,7 +632,6 @@ async fn a_unit_without_its_holdings_refuses_to_tell_its_copies_apart() {
     let table = table();
     for copies in [StateTableCopies::AwaitingClaim, StateTableCopies::Claimed] {
         let mut read = node.read(&table, &layout(&[]));
-        read.epoch = number;
         read.unit = Unit::partition(0);
         read.copies = copies;
         let refused = node

@@ -224,6 +224,65 @@ Feature: State reads in key order
       | 1            |
       | 3            |
 
+  Scenario Outline: A continuation ends with a parametrizer that comes back with another partition count on <cluster_size> nodes
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE JAQ JSON CODEC event_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE VHOST edge token-count-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      START;
+      """
+    # Each tenant is in a partition of its own: eta in 0, beta in 1, lambda in 2 and kappa in 3.
+    When http payload is posted to node "node-1" with host "token-count-{{test_id}}.example.com" path "/events"
+      """
+      [{"tenant":"eta","seq":1},{"tenant":"beta","seq":1},{"tenant":"lambda","seq":1},{"tenant":"kappa","seq":1}]
+      """
+    Then within "30s" node "node-1" eventually reports materialized state for relay "events" containing
+      """
+      {"branch":{"tenant":"eta"},"fields":{"tenant":"eta","seq":1}}
+      {"branch":{"tenant":"beta"},"fields":{"tenant":"beta","seq":1}}
+      {"branch":{"tenant":"lambda"},"fields":{"tenant":"lambda","seq":1}}
+      {"branch":{"tenant":"kappa"},"fields":{"tenant":"kappa","seq":1}}
+      """
+    Given client "reader" is connected to node "node-1"
+    When client "reader" executes these Plexus commands
+      """
+      SHOW RELAY events MATERIALIZED STATE record LIMIT <rows> FORMAT JSON;
+      """
+    Then the last typed inspection has <rows> returned rows and 4 complete rows
+    And the inspection continuation is saved with its complete counts and rows
+    # The new parametrizer counts its epochs from one again, as the one before it did. Only the
+    # count tells their partitions apart.
+    When these Plexus commands are executed on the leader node
+      """
+      DROP INGESTOR event_ingestor;
+      DROP RELAY events;
+      DROP PARAMETRIZER by_tenant;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      """
+    And inspection client "reader" resumes relay "events" with the saved continuation
+    Then the typed inspection refuses the read with "stale_continuation"
+
+    # The first continuation names a partition that both counts have, the second one that only the
+    # former count has.
+    Examples:
+      | cluster_size | rows |
+      | 1            | 1    |
+      | 3            | 3    |
+
   Scenario Outline: A condition on the first fields of the key examines only the branches it selects on <cluster_size> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started

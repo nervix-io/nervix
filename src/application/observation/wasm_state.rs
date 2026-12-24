@@ -30,13 +30,12 @@ use nervix_consensus::ConsensusRuntimeState;
 use nervix_interconnect::{DuplexResponses, ReadWasmStatePage, WasmStatePageFrame};
 use nervix_models::{
     ClusterNodeIdentity, CreateWasmProcessor, DomainName, DomainNodeRef, InspectionFormat,
-    ModelKind, ModelName, NodeSchedule, PartitionEpochNumber, ResolvedParametrization,
-    ResolvedStateBranchSelection, SchemaFingerprint, ShowWasmProcessorState,
-    StateInspectionBranchSelection, StateInspectionCounts, StateInspectionOrigin,
-    StateInspectionRejection, StateInspectionStage, Unit, WasmBranchStateInspection,
-    WasmCheckpointInspection, WasmProcessorName, WasmStateBinding, WasmStateEntryKey,
-    WasmStateInspectionError, WasmStateInspectionFormat, WasmUnitStateInspection,
-    WasmUnitStateSelection,
+    ModelKind, ModelName, NodeSchedule, ResolvedParametrization, ResolvedStateBranchSelection,
+    SchemaFingerprint, ShowWasmProcessorState, StateInspectionBranchSelection,
+    StateInspectionCounts, StateInspectionOrigin, StateInspectionRejection, StateInspectionStage,
+    StatePartitioning, Unit, WasmBranchStateInspection, WasmCheckpointInspection,
+    WasmProcessorName, WasmStateBinding, WasmStateEntryKey, WasmStateInspectionError,
+    WasmStateInspectionFormat, WasmUnitStateInspection, WasmUnitStateSelection,
 };
 use nervix_primitives::time::{Instant, timeout_at};
 
@@ -62,7 +61,8 @@ struct WasmInspectionPlan {
     /// The state identity a continuation of this plan is a position in, with `binding`.
     schema: SchemaFingerprint,
     binding: WasmStateBinding,
-    epoch: PartitionEpochNumber,
+    /// How the branches of that state are divided among the processor's units.
+    partitioning: StatePartitioning,
     parametrized: bool,
     control_revision: u64,
     selection: StateInspectionBranchSelection,
@@ -439,10 +439,8 @@ impl SessionServiceImpl {
             .resolved_parametrization
             .as_ref()
             .ok_or(StateInspectionRejection::NotReady)?;
-        let epoch = match parametrization.parametrizer() {
-            Some(parametrizer) => domain_schedule.schedule.partition_epoch_of(parametrizer),
-            None => PartitionEpochNumber::FIRST,
-        };
+        let epochs = &domain_schedule.schedule.partition_epochs;
+        let partitioning = StatePartitioning::of(Some(parametrization), epochs);
         let selection = match &show.selection {
             None => StateInspectionBranchSelection::All,
             Some(selection) => match selection.resolve(parametrization).map_err(|error| {
@@ -498,7 +496,7 @@ impl SessionServiceImpl {
         if let Some(cursor) = &cursor
             && (cursor.schema != node.schema_fingerprint
                 || cursor.binding != binding
-                || cursor.epoch != epoch)
+                || cursor.partitioning != partitioning)
         {
             return Err(StateInspectionRejection::StaleContinuation);
         }
@@ -513,7 +511,7 @@ impl SessionServiceImpl {
             scheduled: processor.placed.cloned(),
             schema: node.schema_fingerprint,
             binding,
-            epoch,
+            partitioning,
             parametrized: matches!(
                 parametrization,
                 ResolvedParametrization::Parametrized { .. }
@@ -915,7 +913,7 @@ impl SessionServiceImpl {
         let cursor = WasmStateInspectionCursor {
             schema: plan.schema,
             binding: plan.binding.clone(),
-            epoch: plan.epoch,
+            partitioning: plan.partitioning,
             unit,
             after,
         };

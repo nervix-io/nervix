@@ -16,8 +16,8 @@ use std::{mem::size_of, num::NonZeroU64, time::Duration};
 
 use meticulous::ResultExt as _;
 use nervix_models::{
-    BranchKeyPosition, ClusterNodeIdentity, DomainName, Expression, PartitionEpochNumber,
-    RemoteBranchKey, SchemaFingerprint, StateInspectionRejection, StateTableBranchPosition,
+    BranchKeyPosition, ClusterNodeIdentity, DomainName, Expression, RemoteBranchKey,
+    SchemaFingerprint, StateInspectionRejection, StatePartitioning, StateTableBranchPosition,
     StateTableReach, StateTableRef, StateTableRowPositions, Unit,
 };
 use rkyv::{Archive, Deserialize, Serialize};
@@ -53,8 +53,8 @@ pub struct ReadStateTablePage {
     pub control_revision: u64,
     /// The identity of the table's state, which the rows must be laid out by.
     pub schema: SchemaFingerprint,
-    /// The partition epoch the reader chose the unit under.
-    pub epoch: PartitionEpochNumber,
+    /// How the state was divided when the reader chose the unit.
+    pub partitioning: StatePartitioning,
     pub copies: StateTableCopies,
     /// Whether the page names every branch it finds among its copies, for a reader that compares
     /// the copies of several units.
@@ -389,7 +389,7 @@ mod tests {
             unit: arbitrary.unit(),
             control_revision: arbitrary.entropy().any_u64(),
             schema: arbitrary.schema_fingerprint(),
-            epoch: PartitionEpochNumber::new(arbitrary.positive_u64()),
+            partitioning: arbitrary.state_partitioning(),
             copies,
             names_every_branch: arbitrary.entropy().flag(),
             where_clause: arbitrary.entropy().flag().then(|| arbitrary.expression()),

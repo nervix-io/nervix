@@ -122,7 +122,7 @@ impl SessionServiceImpl {
             table: &query.columns.table,
             unit: ask.source.unit,
             schema: query.schema,
-            epoch: query.partitions.epoch,
+            partitioning: query.partitions.partitioning(),
             copies: ask.source.copies,
         };
         let page = async {
@@ -178,7 +178,7 @@ impl SessionServiceImpl {
             } = consensus.applied_unit(read.domain, &unit).await;
             let Some(CommittedUnit {
                 schema,
-                epoch,
+                partitioning,
                 placement,
             }) = committed
             else {
@@ -187,7 +187,7 @@ impl SessionServiceImpl {
             if !placement.is_primary_on(consensus.local_node_id()) {
                 return Err(StateInspectionRejection::OwnerUnavailable);
             }
-            if schema != read.schema || epoch != read.epoch {
+            if schema != read.schema || partitioning != read.partitioning {
                 return Err(StateInspectionRejection::NotReady);
             }
             nervix_primitives::select! {
@@ -278,7 +278,7 @@ impl SessionServiceImpl {
             placed,
             schema: query.schema,
             layout: query.layout.clone(),
-            epoch: query.partitions.epoch,
+            partitioning: query.partitions.partitioning(),
             copies: ask.source.copies,
             names_every_branch: ask.names_every_branch,
             seek: StateTableSeek {
@@ -342,12 +342,7 @@ impl SessionServiceImpl {
             let refusal = StateInspectionRejection::InvalidLimit.into();
             return stream_state_table_page(executor, Err(refusal), max_bytes).await;
         };
-        let Some(reply) =
-            RemoteStateTableReply::new(executor, request.preferred_body_bytes, request.max_bytes)
-        else {
-            let refusal = StateInspectionRejection::ReplyTooLarge.into();
-            return stream_state_table_page(executor, Err(refusal), max_bytes).await;
-        };
+        let reply = RemoteStateTableReply::new(request.preferred_body_bytes, request.max_bytes);
         let reply = StateTableReply::Remote(reply);
         let share = reply.initial_share(executor, request.max_rows.get(), max_bytes);
         let request = &request;
@@ -365,7 +360,7 @@ impl SessionServiceImpl {
                 table: &request.table,
                 unit: request.unit,
                 schema: request.schema,
-                epoch: request.epoch,
+                partitioning: request.partitioning,
                 copies: request.copies,
             };
             let placed = match self.settled_unit(read).await {
@@ -419,7 +414,8 @@ impl SessionServiceImpl {
             .referred(&request.table)
             .ok_or(StateInspectionRejection::UnknownTable)?;
         let query = tables.query(&request.domain, columns, request.where_clause.clone());
-        if query.schema != request.schema || query.partitions.epoch != request.epoch {
+        if query.schema != request.schema || query.partitions.partitioning() != request.partitioning
+        {
             return Err(StateInspectionRejection::NotReady);
         }
         if !tables

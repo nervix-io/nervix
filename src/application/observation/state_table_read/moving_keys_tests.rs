@@ -30,7 +30,7 @@ use nervix_models::{
 };
 
 use super::{
-    lanes::{CopyOrigin, KeyMovement, Lane, LaneSource, TablePartitions, UnreadLanes},
+    lanes::{CopyOrigin, Lane, LaneSource, TablePartitions, UnreadLanes},
     merge::{FramedBranch, FramedPage, MergedRound, ReplyRoom, merged},
 };
 use crate::application::observation::state_table_plan::PartitionLookup;
@@ -245,13 +245,11 @@ impl MovingTable {
         let stopped = entropy.flag();
         let units_to_be: BTreeSet<Unit> = current.units().into_iter().collect();
         let mut table = Self {
-            partitions: TablePartitions {
+            partitions: TablePartitions::Moving {
                 epoch: PartitionEpochNumber::FIRST.next().next(),
-                keys: KeyMovement::Moving {
-                    previous,
-                    current,
-                    running: !stopped,
-                },
+                previous,
+                current,
+                running: !stopped,
             },
             units: previous
                 .units()
@@ -321,9 +319,9 @@ impl MovingTable {
     }
 
     fn is_running(&self) -> bool {
-        match self.partitions.keys {
-            KeyMovement::Settled => true,
-            KeyMovement::Moving { running, .. } => running,
+        match self.partitions {
+            TablePartitions::Settled(_) => true,
+            TablePartitions::Moving { running, .. } => running,
         }
     }
 
@@ -350,7 +348,7 @@ impl MovingTable {
                 branch.move_on();
             }
         }
-        self.partitions.keys = KeyMovement::Settled;
+        self.partitions = TablePartitions::Settled(self.partitions.partitioning());
         self.units = self.units_to_be.clone();
     }
 

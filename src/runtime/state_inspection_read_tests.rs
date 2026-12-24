@@ -3,8 +3,8 @@
 //! Layer: test harness, outside the product layer order.
 //! - **Owns.** That a count covers every record the unit holds and takes no memory for them, that
 //!   it takes a stored copy for the unit's state only in a stopped domain, that it counts the copies
-//!   its reader chose between the units and refuses when the keys changed since, and that a listing
-//!   of keys is charged what it allocates.
+//!   its reader chose between the units and refuses when the keys changed since, that a listing of
+//!   keys names those of both kinds of partitions, and that it is charged what it allocates.
 //! - **Depends on.** A relay's installed and stored records, bounded execution and the test build's
 //!   counting allocator.
 //! - **Must not know.** Sessions, the interconnect, or how the units' counts are added up.
@@ -14,16 +14,21 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use std::num::NonZeroU16;
+
 use meticulous::ResultExt as _;
 use nervix_models::{
     ExternalPartition, InheritedPartitionOrigin, NodeUnitRef, PartitionEpochNumber,
-    ResidentStateMemory, ScheduledUnit,
+    ResidentStateMemory, ResolvedParametrizerPartitions, ScheduledUnit,
 };
 
 use super::*;
-use crate::runtime::state_table_read::fixtures::{
-    RecordedRelay, TableNode, hold_all_but, moved_here, persistent_runtime, tenant, text_record,
-    text_schema,
+use crate::runtime::{
+    state_table_read::fixtures::{
+        RecordedRelay, TableNode, hold_all_but, moved_here, persistent_runtime, tenant,
+        text_record, text_schema,
+    },
+    test_fixtures::inherited_tenant_key,
 };
 
 /// How long the text of each record is.
@@ -207,6 +212,54 @@ async fn a_unit_names_its_keys_within_the_memory_kept_for_them() {
     ));
 }
 
+/// The partitions of a relay can change between those its keys decide and those an external system
+/// decides. Until every key has moved, a unit holds keys of both kinds and names each as it was
+/// admitted.
+#[nervix_primitives::test]
+async fn a_unit_names_its_keys_while_the_kind_of_its_partitions_changes() {
+    let two = NonZeroU16::new(2).assured("two is more than none");
+    let own = ResolvedParametrizerPartitions::Direct(two);
+    let external = ResolvedParametrizerPartitions::Inherited(two);
+    for (former, current) in [(external, own), (own, external)] {
+        nervix_primitives::task::consume_budget().await;
+        let epoch = ParametrizerPartitionEpoch::changed(None, former, current);
+        let runtime = Runtime::default();
+        let node = TableNode::of_partitions(runtime.clone(), ModelKind::Relay, "events", epoch, []);
+        let mut relay = RecordedRelay::of(node, &text_schema());
+        let placed = tenant("acme");
+        let produced = inherited_tenant_key("beta", 1, PartitionEpochNumber::FIRST);
+        for key in [&placed, &produced] {
+            nervix_primitives::task::consume_budget().await;
+            let key = Some(key.clone());
+            runtime
+                .apply_materialized_stream_records(
+                    &mut relay.records.state,
+                    &key,
+                    [text_record("held", 1)],
+                )
+                .await
+                .assured("this node owns the relay's state");
+        }
+        let named = runtime
+            .materialized_key_catalog(
+                runtime.inspection_executor(),
+                &relay.node.domain,
+                &relay.relay,
+                Unit::SINGLE,
+                u64::MAX,
+            )
+            .await
+            .assured("a unit names the keys of either kind");
+        assert_eq!(named.len(), 2, "from {former:?} to {current:?}");
+        for key in [&placed, &produced] {
+            assert!(
+                named.names(&key.fingerprint(), key.inherited_origin()),
+                "from {former:?} to {current:?}: {key:?}"
+            );
+        }
+    }
+}
+
 /// The fingerprint of the `index`th key, as scattered as a branch key's fingerprint is.
 fn fingerprint(index: usize) -> BranchKeyFingerprint {
     BranchKeyFingerprint::of_canonical_text(&format!("{{\"tenant\":\"{index}\"}}"))
@@ -221,8 +274,8 @@ fn origin(index: usize) -> InheritedPartitionOrigin {
     }
 }
 
-/// A key catalog is charged what the catalog of the unit's keys allocates, by the representation
-/// its relay's parametrization gives it: never less, and at most twice that.
+/// A key catalog is charged what the catalog of the unit's keys allocates, by the form it has from
+/// the start, also when that form is for keys of both kinds: never less, and at most twice that.
 #[test]
 fn a_key_catalog_is_charged_what_its_keys_allocate() {
     for form in [KeyCatalogForm::Direct, KeyCatalogForm::Inherited] {
@@ -231,13 +284,15 @@ fn a_key_catalog_is_charged_what_its_keys_allocate() {
                 .map(|index| {
                     let origin = match form {
                         KeyCatalogForm::Direct => None,
+                        // Every third key is one its own values place.
+                        KeyCatalogForm::Inherited if index % 3 == 2 => None,
                         KeyCatalogForm::Inherited => Some(origin(index)),
                     };
                     (fingerprint(index), origin)
                 })
                 .collect::<Vec<_>>();
             let (built, catalog) = alloc_count::alloc_count!({
-                let mut catalog = StateInspectionKeyCatalog::default();
+                let mut catalog = form.catalog();
                 for (key, origin) in &entries {
                     catalog.insert(*key, *origin);
                 }

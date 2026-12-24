@@ -29,8 +29,9 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::{CONTINUATION_KEY_LEN, ContinuationSecret};
 use nervix_crypto::{aead, random};
 use nervix_models::{
-    ClusterNodeName, DomainName, FieldName, NodeRef, PartitionEpochNumber, SchemaFingerprint,
-    StateInspectionBranchSelection, StateTablePosition, Unit, WasmStateBinding, WasmStateEntryKey,
+    ClusterNodeName, DomainName, FieldName, NodeRef, SchemaFingerprint,
+    StateInspectionBranchSelection, StatePartitioning, StateTablePosition, Unit, WasmStateBinding,
+    WasmStateEntryKey,
 };
 use nervix_primitives::sync::Mutex;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -61,21 +62,21 @@ const KEY_LABEL: &[u8] = b"nervix state inspection continuation key";
 /// How far a read of a state table has come.
 ///
 /// The position names values, so the read goes on from it whatever the state has become since. It
-/// is a position among the rows of one state identity, whose branches one partition count divides.
+/// is a position among the rows of one state identity, whose branches are divided in one way.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StateInspectionCursor {
     pub(crate) schema: SchemaFingerprint,
-    pub(crate) epoch: PartitionEpochNumber,
+    pub(crate) partitioning: StatePartitioning,
     /// Nothing for a read that has not come past anything yet.
     pub(crate) position: Option<StateTablePosition>,
 }
 
 impl StateInspectionCursor {
     /// Whether both cursors stand among the same rows. The rows of another state identity are other
-    /// rows, and the positions of another partition count name other partitions.
+    /// rows, and the positions among branches divided in another way name other partitions.
     pub(crate) fn shares_rows_with(&self, other: &Self) -> bool {
-        self.schema == other.schema && self.epoch == other.epoch
+        self.schema == other.schema && self.partitioning == other.partitioning
     }
 }
 
@@ -83,13 +84,13 @@ impl StateInspectionCursor {
 ///
 /// The read goes on from that entry whatever its guests have saved and whichever branches a reset
 /// has started again since. It is a position among the guest states of one state identity, which
-/// the pinned module is part of, and whose branches one partition count divides.
+/// the pinned module is part of, and whose branches are divided in one way.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WasmStateInspectionCursor {
     pub(crate) schema: SchemaFingerprint,
     pub(crate) binding: WasmStateBinding,
-    pub(crate) epoch: PartitionEpochNumber,
+    pub(crate) partitioning: StatePartitioning,
     pub(crate) unit: Unit,
     pub(crate) after: WasmStateEntryKey,
 }
@@ -423,11 +424,14 @@ impl ContinuationSeal {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use std::num::NonZeroU64;
+    use std::num::{NonZeroU16, NonZeroU64};
 
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_consensus::{CONTINUATION_SECRET_LEN, ContinuationSecret};
-    use nervix_models::{ClusterNodeName, DomainName, FieldName, ModelKind, NodeRef, RelayName};
+    use nervix_models::{
+        ClusterNodeName, DomainName, FieldName, ModelKind, NodeRef, PartitionEpochNumber,
+        RelayName, ResolvedParametrizerPartitions, StatePartitioning,
+    };
 
     use super::{ContinuationScope, InspectedState};
 
@@ -443,6 +447,15 @@ pub(crate) mod test_support {
 
     pub(crate) fn node(name: &str) -> ClusterNodeName {
         ClusterNodeName::parse(name).assured("test node names are valid")
+    }
+
+    /// A state that a parametrizer divides by four since the first change of its count.
+    pub(crate) fn four_partitions() -> StatePartitioning {
+        let count = NonZeroU16::new(4).assured("four is not zero");
+        StatePartitioning::Partitions {
+            epoch: PartitionEpochNumber::FIRST.next(),
+            count: ResolvedParametrizerPartitions::Direct(count),
+        }
     }
 
     pub(crate) fn relay_scope() -> ContinuationScope {
@@ -471,7 +484,7 @@ mod tests {
     fn cursor() -> StateInspectionCursor {
         StateInspectionCursor {
             schema: SchemaFingerprint::from_digest([7; 32]),
-            epoch: PartitionEpochNumber::FIRST.next(),
+            partitioning: four_partitions(),
             position: Some(StateTablePosition {
                 lane: StateTableLane::Unit(Unit::partition(3)),
                 reached: StateTableReach::Branch(StateTableBranchPosition {
@@ -525,7 +538,7 @@ mod tests {
                 let begun = arbitrary.entropy().flag();
                 let original = StateInspectionCursor {
                     schema: arbitrary.schema_fingerprint(),
-                    epoch: PartitionEpochNumber::new(arbitrary.positive_u64()),
+                    partitioning: arbitrary.state_partitioning(),
                     position: begun.then(|| arbitrary.state_table_position()),
                 };
                 let token = seal
@@ -626,7 +639,7 @@ mod wasm_tests {
                 version: 4,
                 file: "counting.wasm".to_string(),
             },
-            epoch: PartitionEpochNumber::FIRST.next(),
+            partitioning: four_partitions(),
             unit: Unit::partition(3),
             after: WasmStateEntryKey(Some(BranchKeyFingerprint::new([29; 32]))),
         }
@@ -684,7 +697,7 @@ mod wasm_tests {
                         version: arbitrary.entropy().any_u64(),
                         file: arbitrary.name::<ModelName>().as_str().to_string(),
                     },
-                    epoch: PartitionEpochNumber::new(arbitrary.positive_u64()),
+                    partitioning: arbitrary.state_partitioning(),
                     unit: if arbitrary.entropy().flag() {
                         Unit::SINGLE
                     } else {
@@ -716,7 +729,7 @@ mod sealing_tests {
     fn cursor() -> StateInspectionCursor {
         StateInspectionCursor {
             schema: SchemaFingerprint::from_digest([3; 32]),
-            epoch: PartitionEpochNumber::FIRST,
+            partitioning: StatePartitioning::Undivided,
             position: Some(StateTablePosition {
                 lane: StateTableLane::Unit(Unit::SINGLE),
                 reached: StateTableReach::Branch(StateTableBranchPosition {
@@ -767,7 +780,7 @@ mod sealing_tests {
         assert!(serde_json::from_slice::<serde_json::Value>(&decoded).is_err());
         let text = String::from_utf8_lossy(&decoded);
         // The key's bytes are written as hexadecimal digits.
-        for field in ["position", "schema", "epoch", "acme", "61636d65"] {
+        for field in ["position", "schema", "partitioning", "acme", "61636d65"] {
             assert!(!text.contains(field), "{field} is sealed: {text:?}");
         }
     }
@@ -1028,7 +1041,7 @@ mod sealing_tests {
                 let begun = arbitrary.entropy().flag();
                 let original = StateInspectionCursor {
                     schema: arbitrary.schema_fingerprint(),
-                    epoch: PartitionEpochNumber::new(arbitrary.positive_u64()),
+                    partitioning: arbitrary.state_partitioning(),
                     position: begun.then(|| arbitrary.state_table_position()),
                 };
                 let mut key = None;
@@ -1111,7 +1124,7 @@ mod shuttle_tests {
     fn cursor() -> StateInspectionCursor {
         StateInspectionCursor {
             schema: SchemaFingerprint::from_digest([3; 32]),
-            epoch: PartitionEpochNumber::FIRST,
+            partitioning: StatePartitioning::Undivided,
             position: Some(StateTablePosition {
                 lane: StateTableLane::Unit(Unit::SINGLE),
                 reached: StateTableReach::Branch(StateTableBranchPosition {

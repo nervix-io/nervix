@@ -14,7 +14,8 @@ use nervix_interconnect::{
     StateCheckpointRead, StatePageTime, StateTableCopies, StreamHandlerError, StreamingResponse,
 };
 use nervix_models::{
-    PartitionEpochNumber, RemoteRuntimeField, RemoteRuntimeValue, StateTableRef, Unit,
+    PartitionEpochNumber, RemoteRuntimeField, RemoteRuntimeValue, ResolvedParametrizerPartitions,
+    StatePartitioning, StateTableRef, Unit,
 };
 
 use super::*;
@@ -381,7 +382,10 @@ fn page_request(owner: &str, revision: u64) -> ReadStateTablePage {
         unit: Unit::SINGLE,
         control_revision: revision,
         schema: SchemaFingerprint::from_digest([7; 32]),
-        epoch: PartitionEpochNumber::new(epoch),
+        partitioning: StatePartitioning::Partitions {
+            epoch: PartitionEpochNumber::new(epoch),
+            count: ResolvedParametrizerPartitions::ONE,
+        },
         copies: StateTableCopies::Held,
         names_every_branch: false,
         where_clause: None,

@@ -31,9 +31,10 @@ use nervix_interconnect::{
 use nervix_models::{
     BranchKeyPosition, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName,
     HeldRowPosition, ModelKind, ModelName, NodeRef, ParseAsType, PartitionEpochNumber,
-    ProcessorStateSection, RemoteBranchKey, SchemaField, SchemaFingerprint, SeenKeyDigest,
-    SeenKeyPosition, StateTableBranchPosition, StateTableBranchRows, StateTableReach,
-    StateTableRef, StateTableRowPosition, StateTableRowPositions, Timestamp, Unit,
+    ProcessorStateSection, RemoteBranchKey, ResolvedParametrizerPartitions, SchemaField,
+    SchemaFingerprint, SeenKeyDigest, SeenKeyPosition, StatePartitioning, StateTableBranchPosition,
+    StateTableBranchRows, StateTableReach, StateTableRef, StateTableRowPosition,
+    StateTableRowPositions, Timestamp, Unit,
 };
 use nervix_primitives::{
     sync::{Arc, blocking::Mutex},
@@ -50,7 +51,7 @@ use crate::{
             StateTablePage, StateTableReply,
             fixtures::{
                 PATIENCE, RecordedRelay, column, hold_all_but, layout, row_tenants, tenant,
-                text_columns, until_it_waits_for_the_permit,
+                text_columns, until_it_waits_for_the_permit, wide_columns,
             },
         },
         test_fixtures::small_bulk_executor,
@@ -84,7 +85,10 @@ fn first_rows() -> ReadStateTablePage {
         unit: Unit::SINGLE,
         control_revision: PLANNED_REVISION,
         schema: SchemaFingerprint::from_digest([7; 32]),
-        epoch: PartitionEpochNumber::FIRST,
+        partitioning: StatePartitioning::Partitions {
+            epoch: PartitionEpochNumber::FIRST,
+            count: ResolvedParametrizerPartitions::ONE,
+        },
         copies: StateTableCopies::Held,
         names_every_branch: false,
         where_clause: None,
@@ -204,11 +208,18 @@ impl CarriedRelay {
         bytes: usize,
     ) -> Self {
         let runtime = Runtime::with_executor(owner);
+        let relay = RecordedRelay::of_texts(runtime, tenants, bytes).await;
+        Self::over(relay, reader, layout(&text_columns())).await
+    }
+
+    /// The pages of `relay`, whose table has the columns of `layout`, read by a node whose memory
+    /// is `reader`.
+    async fn over(relay: RecordedRelay, reader: Executor, layout: StdArc<Schema>) -> Self {
         Self {
-            relay: RecordedRelay::of_texts(runtime, tenants, bytes).await,
+            relay,
             connection: Connection::open().await,
             reader,
-            layout: layout(&text_columns()),
+            layout,
         }
     }
 
@@ -225,8 +236,7 @@ impl CarriedRelay {
         read.condition = condition.map(|condition| node.condition(condition, &text_columns()));
         read.bounds.rows =
             usize::try_from(request.max_rows.get()).assured("a test asks for a few rows");
-        let reply = RemoteStateTableReply::new(self.owner(), u32::MAX, u32::MAX)
-            .assured("the bounds of a test's node hold a page");
+        let reply = RemoteStateTableReply::new(request.preferred_body_bytes, request.max_bytes);
         read.bounds.reply = StateTableReply::Remote(reply);
         node.page(self.owner(), &read).await
     }
@@ -426,6 +436,46 @@ async fn rows_beyond_the_bytes_of_the_read_are_refused_as_too_large() {
         arrived.err(),
         Some(StateInspectionRejection::ReplyTooLarge.into())
     );
+    carried.close().await;
+}
+
+/// A body names, measures and aligns every column of its table, and nothing bounds how many a
+/// table has. The owner counts what the columns of this one take, so a page that ends because its
+/// reader takes no more is never longer than what the reader takes.
+#[nervix_primitives::test]
+async fn a_full_page_of_a_wide_table_is_within_what_its_reader_takes() {
+    const FIELDS: usize = 400;
+    let runtime = Runtime::default();
+    let relay = RecordedRelay::of_wide_records(runtime, ["acme", "beta"], FIELDS, 1_000).await;
+    let columns = layout(&wide_columns(FIELDS));
+    let framing = RuntimeRecordBatch::snapshot_section_framing(&columns)
+        .assured("the columns of the table are ones a page carries");
+    let carried = CarriedRelay::over(relay, Executor::default(), columns).await;
+    let mut request = first_rows();
+    let both = carried.page(&request, None).await;
+    let [rows] = &both.batches[..] else {
+        panic!("a page gathers its rows into one batch");
+    };
+    let two_rows = batch_payload_bytes(rows);
+    for (spare, expected) in [
+        (0, 1),
+        (framing / 5, 1),
+        (framing / 5 * 3, 1),
+        (framing - 1, 1),
+        (framing, 2),
+    ] {
+        let taken = two_rows
+            .checked_add(spare)
+            .assured("the lengths of a test's rows are far below 64 bits");
+        request.max_bytes = u32::try_from(taken).assured("the test's rows fit a request");
+        let page = carried.page(&request, None).await;
+        let arrived = carried.carry(&request, Ok(page)).await;
+        let arrived = match arrived {
+            Ok(arrived) => arrived,
+            Err(refusal) => panic!("{spare} bytes beside the rows of the page: {refusal:?}"),
+        };
+        assert_eq!(row_tenants(&arrived).len(), expected, "{spare} spare bytes");
+    }
     carried.close().await;
 }
 

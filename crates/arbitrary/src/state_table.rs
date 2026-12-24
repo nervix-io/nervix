@@ -1,9 +1,10 @@
-//! Positions of an ordered state table read: of lanes, of branch keys, and of rows of every kind.
+//! Positions of an ordered state table read: of lanes, of branch keys, and of rows of every kind,
+//! and how the state they stand in is divided.
 
 use nervix_models::{
-    BranchKeyPosition, HeldRowPosition, SeenKeyDigest, SeenKeyPosition, StateTableBranchPosition,
-    StateTableBranchRows, StateTableLane, StateTablePosition, StateTableReach,
-    StateTableRowPosition, StateTableRowPositions,
+    BranchKeyPosition, HeldRowPosition, PartitionEpochNumber, SeenKeyDigest, SeenKeyPosition,
+    StatePartitioning, StateTableBranchPosition, StateTableBranchRows, StateTableLane,
+    StateTablePosition, StateTableReach, StateTableRowPosition, StateTableRowPositions,
 };
 
 use crate::Arbitrary;
@@ -13,6 +14,17 @@ use crate::Arbitrary;
 const KEY_POSITION_BYTES: usize = 48;
 
 impl Arbitrary<'_> {
+    /// How a state is divided among its units: not at all, or by any count in any epoch.
+    pub fn state_partitioning(&mut self) -> StatePartitioning {
+        if self.entropy().flag() {
+            return StatePartitioning::Undivided;
+        }
+        StatePartitioning::Partitions {
+            epoch: PartitionEpochNumber::new(self.positive_u64()),
+            count: self.resolved_parametrizer_partitions(),
+        }
+    }
+
     /// Where a branch key stands in its order: any bytes, since a peer or a token may name a place
     /// at which no key stands.
     pub fn branch_key_position(&mut self) -> BranchKeyPosition {

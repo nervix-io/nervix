@@ -393,7 +393,7 @@ impl<'a> TableReply<'a> {
             unit: ask.source.unit,
             control_revision: *revision,
             schema: query.schema,
-            epoch: query.partitions.epoch,
+            partitioning: query.partitions.partitioning(),
             copies: ask.source.copies,
             names_every_branch: ask.names_every_branch,
             where_clause: query.condition.clone(),

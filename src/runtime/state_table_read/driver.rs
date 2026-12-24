@@ -330,7 +330,7 @@ pub(in crate::runtime) async fn read_page<S: StateTableSource>(
         condition: Condition::of::<S>(read),
         names_every_branch: read.names_every_branch,
         deadline: read.deadline,
-        page: PageRows::begin(executor, read.bounds, read.names_every_branch)?,
+        page: PageRows::begin(executor, read.bounds, &read.layout, read.names_every_branch)?,
         chunk: Chunk::empty(executor),
         judged_together: 1,
         examined: Examined {

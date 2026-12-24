@@ -51,7 +51,7 @@ use crate::{
         parametrizer_partition::tenant_order, processor_state_inspection::memory as page_memory,
         state_table_filter::typed_array_from_arrow,
     },
-    runtime_schema::RuntimeValue,
+    runtime_schema::{RuntimeRecordBatch, RuntimeValue},
 };
 
 /// The columns of the state under test.
@@ -933,7 +933,8 @@ async fn a_page_for_another_node_sets_aside_the_reply_it_travels_as() {
     let row = state
         .bytes(&state.rows()[0].row)
         .assured("a row has a length");
-    let framing = executor.limits().snapshot_header_bytes.as_u64();
+    let framing = RuntimeRecordBatch::snapshot_section_framing(&layout(&columns()))
+        .assured("the columns of the table are ones a page carries");
     let preferences = [
         // One row is what every page takes.
         (0, 1),
@@ -943,8 +944,7 @@ async fn a_page_for_another_node_sets_aside_the_reply_it_travels_as() {
     ];
     for (preferred, rows) in preferences {
         let preferred = u32::try_from(preferred).assured("the test names lengths a request holds");
-        let reply = RemoteStateTableReply::new(&executor, preferred, u32::MAX)
-            .assured("the default bounds hold a page");
+        let reply = RemoteStateTableReply::new(preferred, u32::MAX);
         let mut read = node.read(&table, &layout(&columns()));
         read.bounds.reply = StateTableReply::Remote(reply);
         let mut page = state

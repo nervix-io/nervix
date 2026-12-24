@@ -26,7 +26,7 @@ use ubyte::ByteUnit;
 
 use super::{ArrowBodyError, granted_relay_body};
 use crate::runtime_schema::{
-    RuntimeRecordBatch,
+    RuntimeRecordBatch, batch_payload_bytes,
     crafted_streams::{StreamDefect, receiver_schema},
     generated_batches::{
         Damage, GeneratedDomain, GeneratedSchema, assert_rewritten_batch, assert_same_batch,
@@ -101,8 +101,9 @@ fn repeated(rows: &RecordBatch, sections: usize) -> RecordBatch {
 
 /// Every relay body and snapshot section decodes to the batch it was encoded from: the exact
 /// schema, every row, and every value and null, floats by their bits, through a view whose columns
-/// start inside a larger batch. A body of several sections is refused by the decoders that accept
-/// exactly one and concatenated by the one that accepts any number. Nothing stays charged.
+/// start inside a larger batch. A section takes no more beside its rows' values than its schema
+/// says it can. A body of several sections is refused by the decoders that accept exactly one and
+/// concatenated by the one that accepts any number. Nothing stays charged.
 #[test]
 fn bolero_arrow_bodies_restore_every_column_value_and_null() {
     let runtime = property_runtime();
@@ -146,6 +147,16 @@ fn bolero_arrow_bodies_restore_every_column_value_and_null() {
                     .encode_arrow_snapshot_section(&executor)
                     .await
                     .assured("a bounded batch encodes as a section");
+                let framing = RuntimeRecordBatch::snapshot_section_framing(&case.arrow_schema())
+                    .assured("a generated schema has only types a section carries");
+                let bound = batch_payload_bytes(&case.rows)
+                    .checked_add(framing)
+                    .assured("a bounded batch and its framing fit u64");
+                let length = u64::try_from(section.len()).assured("a section in memory fits u64");
+                assert!(
+                    length <= bound,
+                    "a section of {length} bytes is past its bound of {bound}"
+                );
                 let restored = RuntimeRecordBatch::decode_arrow_snapshot_section(
                     &executor,
                     case.arrow_schema(),

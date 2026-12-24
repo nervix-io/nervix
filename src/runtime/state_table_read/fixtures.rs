@@ -13,7 +13,9 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::{num::NonZeroU64, ops::Bound, path::Path, pin::Pin, time::Duration};
+use std::{
+    collections::BTreeMap, num::NonZeroU64, ops::Bound, path::Path, pin::Pin, time::Duration,
+};
 
 use ahash::HashMap;
 use arrow_array::RecordBatch;
@@ -29,8 +31,8 @@ use nervix_models::{
     AckMode, CheckpointLineage, ClusterNodeName, DomainName, ModelKind, ModelName, NodeRef,
     NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipTransition, ParametrizerPartitionEpoch,
     ParseAsType, PartitionEpochNumber, ProcessorStateSection, RelayName, ResolvedParametrization,
-    ScheduledUnit, SchemaField, SchemaFingerprint, StateInspectionCounts, StateSnapshotInterval,
-    StateTableReach, StateTableRef, Timestamp, Unit,
+    ScheduledUnit, SchemaField, SchemaFingerprint, StateInspectionCounts, StatePartitioning,
+    StateSnapshotInterval, StateTableReach, StateTableRef, Timestamp, Unit,
 };
 use nervix_primitives::{
     sync::{Arc, StdArc, mpsc, watch},
@@ -219,6 +221,8 @@ pub(in crate::runtime) struct TableNode {
     pub(in crate::runtime) node: NodeRef,
     /// How the committed state places the units of the node.
     placed: ScheduledUnit,
+    /// How the installed revision divides the node's state.
+    partitioning: StatePartitioning,
     /// The branches of a node with one partition.
     partition: Option<TestBranchPartition>,
     /// What the unit says about its restore. A unit that dropped it has ended.
@@ -306,6 +310,11 @@ impl TableNode {
         parametrization: ResolvedParametrization,
         epoch: Option<ParametrizerPartitionEpoch>,
     ) -> Self {
+        let mut epochs = BTreeMap::new();
+        if let Some(epoch) = epoch {
+            epochs.insert(named(PARAMETRIZER), epoch);
+        }
+        let partitioning = StatePartitioning::of(Some(&parametrization), &epochs);
         let domain = domain("inspected");
         let identifier = named::<ModelName>(name);
         let node = NodeRef::new(kind, identifier.clone());
@@ -337,9 +346,7 @@ impl TableNode {
                 partition_transition: None,
             },
         );
-        if let Some(epoch) = epoch {
-            building.partition_epochs.insert(named(PARAMETRIZER), epoch);
-        }
+        building.partition_epochs = epochs;
         install_test_domain_revision(
             &runtime,
             &domain,
@@ -370,6 +377,7 @@ impl TableNode {
             domain,
             node,
             placed,
+            partitioning,
             partition: None,
             restore,
             reads: Some(reads),
@@ -622,7 +630,7 @@ impl TableNode {
             placed: &self.placed,
             schema: SchemaFingerprint::from_digest(SCHEMA),
             layout: layout.clone(),
-            epoch: PartitionEpochNumber::FIRST,
+            partitioning: self.partitioning,
             copies: StateTableCopies::Held,
             names_every_branch: false,
             seek: StateTableSeek {
@@ -726,8 +734,7 @@ impl TableNode {
     /// is left of the bulk memory but what the page set aside. Tells how many rows it sent.
     pub(in crate::runtime) async fn rows_sent_alone(&self, mut read: StateTableRead<'_>) -> usize {
         let executor = self.runtime.inspection_executor();
-        let reply = RemoteStateTableReply::new(executor, u32::MAX, u32::MAX)
-            .assured("the default bounds hold a page");
+        let reply = RemoteStateTableReply::new(u32::MAX, u32::MAX);
         read.bounds.reply = StateTableReply::Remote(reply);
         let page = self.page(executor, &read).await;
         let rows = page.batches.iter().map(RecordBatch::num_rows).sum();
@@ -885,6 +892,27 @@ pub(in crate::runtime) fn text_columns() -> [SchemaField; 3] {
     ]
 }
 
+/// The fields of a record with `fields` texts.
+fn wide_fields(fields: usize) -> Vec<String> {
+    let mut names = Vec::with_capacity(fields);
+    for field in 0..fields {
+        names.push(format!("text_{field:04}"));
+    }
+    names
+}
+
+/// The columns of the table a relay of records with `fields` texts shows: their own, then the two
+/// it adds.
+pub(in crate::runtime) fn wide_columns(fields: usize) -> Vec<SchemaField> {
+    let [_, watermarks @ ..] = text_columns();
+    let mut columns = Vec::new();
+    for name in wide_fields(fields) {
+        columns.push(column(&name, ParseAsType::String));
+    }
+    columns.extend(watermarks);
+    columns
+}
+
 /// An installed state of a relay, with the right to change it.
 pub(in crate::runtime) struct InstalledRecords {
     pub(in crate::runtime) state: MaterializedRelayStateOriginator,
@@ -926,6 +954,31 @@ impl RecordedRelay {
             relay
                 .record(Some(tenant), text_record("p".repeat(bytes), at))
                 .await;
+        }
+        relay
+    }
+
+    /// A relay parametrized by `tenant` that keeps `fields` texts of `bytes` bytes for each of
+    /// `tenants`.
+    pub(in crate::runtime) async fn of_wide_records<'a>(
+        runtime: Runtime,
+        tenants: impl IntoIterator<Item = &'a str> + Clone,
+        fields: usize,
+        bytes: usize,
+    ) -> Self {
+        let names = wide_fields(fields);
+        let texts = names
+            .iter()
+            .map(|name| (name.as_str(), ParseAsType::String));
+        let schema = test_schema(&texts.collect::<Vec<_>>());
+        let node = TableNode::of_tenants(runtime, ModelKind::Relay, "events", tenants.clone());
+        let mut relay = Self::of(node, &schema);
+        for (at, tenant) in (1..).zip(tenants) {
+            nervix_primitives::task::consume_budget().await;
+            let text = |name: &String| (name.clone(), RuntimeValue::String("p".repeat(bytes)));
+            let row = test_runtime_row(names.iter().map(text))
+                .with_ingested_at_watermarks(Timestamp::from_unix_nanos(at));
+            relay.record(Some(tenant), row).await;
         }
         relay
     }

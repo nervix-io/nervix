@@ -40,7 +40,7 @@ use nervix_primitives::sync::StdArc;
 use thiserror::Error;
 
 use super::{
-    ARROW_BUFFER_ALIGNMENT, CompiledSchema, RuntimeRecordBatch, batch_payload_bytes,
+    ARROW_BUFFER_ALIGNMENT, CompiledSchema, RowsLayout, RuntimeRecordBatch, batch_payload_bytes,
     ipc_stream::{IpcFramingDefect, IpcMessages, IpcStreamError},
 };
 use crate::std_collection_memory::{grown_vector_peak, std_shared_allocation_bytes};
@@ -421,6 +421,24 @@ impl RuntimeRecordBatch {
         writer.finish().map_err(ArrowBodyError::writing)?;
         drop(writer);
         Ok(counted.0)
+    }
+
+    /// The most bytes one snapshot section of `schema` takes beside the values of its rows, however
+    /// many rows it holds: the section of an empty batch, which names every column, and what a batch
+    /// with rows adds to that for its lengths and to align its buffers. It grows with the columns
+    /// of the schema, whose number nothing bounds.
+    pub(crate) fn snapshot_section_framing(
+        schema: &StdArc<ArrowSchema>,
+    ) -> Result<u64, Report<ArrowBodyError>> {
+        let empty = Self::empty_snapshot_section_length(schema)?;
+        let layout = RowsLayout::new(schema).change_context(ArrowBodyError::Encode {
+            reason: "a column has a type no section carries".to_owned(),
+        })?;
+        let framing = match layout.body_padding() {
+            Some(padding) => SectionEncoding::encoded_bound(padding, empty),
+            None => None,
+        };
+        Ok(framing.assured("the framing of a schema in memory fits u64"))
     }
 
     async fn encode_body(

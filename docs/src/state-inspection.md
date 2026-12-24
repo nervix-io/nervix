@@ -190,11 +190,11 @@ A read of a state table passes through the same stages for every kind.
    read](#the-order-of-a-read). A partition's owner is the node the schedule runs its unit on, or
    the coordinator itself for a unit that runs on every node; a unit no live node runs has no owner
    to ask. The coordinator reads a unit it owns itself in place, and asks another owner through a
-   page operation that names the domain, the table, the unit, the schema fingerprint and the
-   partition epoch the read was planned under, the condition, the position to go on from, what the
-   reply has left of its rows, bytes and time, and the owner's exact process.
+   page operation that names the domain, the table, the unit, the schema fingerprint, the partition
+   epoch and the partition count the read was planned under, the condition, the position to go on
+   from, what the reply has left of its rows, bytes and time, and the owner's exact process.
 4. **Examine.** The owner checks that it is that process, that it has applied the committed state
-   the read was planned by, and that it runs the unit under that schema and epoch.
+   the read was planned by, and that it runs the unit under that schema, epoch and count.
    [When the schedule changes during a reply](#when-the-schedule-changes-during-a-reply) says what
    follows when it does not. It walks the unit's branches in key order, from the position or
    from where [the condition](#filtering-with-where-and-seeks) lets it seek, looks each branch's
@@ -337,7 +337,10 @@ says which copy is the branch. The read is then refused as `not_ready` until inp
 one of the copies expires.
 
 Each of the units asked about one stretch gets an equal part of the reply's bytes and time, so a
-reply holds fewer rows than usual while keys move. No list of keys crosses the network, and a read
+reply holds fewer rows than usual while keys move. Each of them also names every branch it comes to,
+with or without a row to give, so that the copies can be compared. These names may take as much
+memory as the page's rows may. A unit that has come to more branches than that ends its page, and
+the read goes on behind the last of them. No other list of keys crosses the network, and a read
 outside a transition asks one unit for each partition.
 
 ### When the schedule changes during a reply
@@ -435,12 +438,14 @@ only the cluster knows. The token works through any node and after restarts, and
 it was issued for.
 
 Inside the seal, the cursor of a table read names the fingerprint of the entity's schema, which is
-the identity of its state, the partition epoch of its parametrizer and [the
+the identity of its state, the partition epoch and the partition count of its parametrizer, and [the
 position](#the-order-of-a-read). A WASM cursor names the schema fingerprint, the pinned module, the
-partition epoch, the unit and the last entry returned. The read the cursor belongs to is not stored
-in the token: which statement, the domain, the entity, and the table with its condition or the WASM
-selector. It is bound to the seal as associated data, so a token opens only for that read. `LIMIT`
-is not part of the read, so each reply may ask for another number of rows.
+partition epoch and count, the unit and the last entry returned. The epoch alone would not tell two
+divisions apart, because every parametrizer counts its epochs from one, also one that was dropped
+and created again. The read the cursor belongs to is not stored in the token: which statement, the
+domain, the entity, and the table with its condition or the WASM selector. It is bound to the seal
+as associated data, so a token opens only for that read. `LIMIT` is not part of the read, so each
+reply may ask for another number of rows.
 
 A continuation outlives every change of the state it reads: records arrive, keys expire, branches
 begin, end and are reset, a unit moves to another node, its node restarts, and other entities of the
@@ -448,7 +453,9 @@ domain change. It is refused as `stale_continuation` once the state is another o
 
 - an alteration gave the entity's state another identity, or a WASM processor another module;
 - the partition count of the parametrizer changed, by a statement or with the transport partitions
-  it inherits;
+  it inherits, or the entity has a parametrizer now that divides its state differently. One that
+  replaces another with the same key schema, count and epoch puts every key where it was, so a
+  continuation goes on under it;
 - `ROTATE CONTINUATION SECRET` replaced the secret the token was sealed under.
 
 ### Sealing
@@ -533,7 +540,8 @@ while it holds rows. A branch of a window processor that continues from a checkp
 memory, and a read uses those. Only a window whose branch is still about to continue, as when a
 partition has just taken its key over, is opened from its checkpoint for the read. The keys a pass
 over a deduplicator's branch keeps are charged before the branch is read, and the next branch uses
-the same room.
+the same room. Putting the keys of a [stopped domain](#stopped-domains) in order is charged as well,
+with whatever a long key keeps beside its entry.
 
 A table read holds the memory of a page only until the page's rows are Row frames of its reply, and
 keeps no charge from one page to the next. The description of a materialized relay does keep

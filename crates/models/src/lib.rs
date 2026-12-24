@@ -432,6 +432,7 @@ pub use parametrizer_partitions::{
 };
 pub use partition_epoch::{
     HolderStart, ParametrizerPartitionEpoch, PartitionEpochNumber, PartitionTransition,
+    StatePartitioning,
 };
 pub use partition_topology::{
     ExternalPartition, ExternalPartitionAssignment, ExternalPartitionRead, ExternalPartitionSet,

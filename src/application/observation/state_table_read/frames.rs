@@ -401,17 +401,14 @@ mod tests {
     use nervix_interconnect::StateTableCopies;
     use nervix_models::{
         ExternalPartition, FieldName, InheritedPartitionOrigin, ParametrizerName, ParseAsType,
-        PartitionEpochNumber, ResolvedParametrizerPartitions, SchemaField, StateTableRowPosition,
-        Unit,
+        PartitionEpochNumber, ResolvedParametrizerPartitions, SchemaField, StatePartitioning,
+        StateTableRowPosition, Unit,
     };
     use nervix_primitives::sync::StdArc;
     use nonzero_ext::nonzero;
 
     use super::*;
-    use crate::{
-        application::observation::state_table_read::lanes::KeyMovement,
-        runtime_schema::RuntimeValue,
-    };
+    use crate::runtime_schema::RuntimeValue;
 
     /// The unit the pages of these tests come from.
     const SOURCE: LaneSource = LaneSource {
@@ -459,10 +456,7 @@ mod tests {
                 parametrization: None,
             },
             key: None,
-            partitions: TablePartitions {
-                epoch: PartitionEpochNumber::FIRST,
-                keys: KeyMovement::Settled,
-            },
+            partitions: TablePartitions::Settled(StatePartitioning::Undivided),
             limits: SessionLimits::DEFAULT,
         }
     }
@@ -867,13 +861,11 @@ mod tests {
         let first = PartitionEpochNumber::FIRST;
         let second = first.next();
         let moving_to = |current| FrameLayout {
-            partitions: TablePartitions {
+            partitions: TablePartitions::Moving {
                 epoch: second,
-                keys: KeyMovement::Moving {
-                    previous: four,
-                    current,
-                    running: true,
-                },
+                previous: four,
+                current,
+                running: true,
             },
             ..parametrized()
         };

@@ -35,7 +35,7 @@ use crate::{
             memory::{self as page_memory, VecGrowth},
         },
     },
-    runtime_schema::SNAPSHOT_SECTION_KEPT_BYTES_PER_ENCODED_BYTE,
+    runtime_schema::{RuntimeRecordBatch, SNAPSHOT_SECTION_KEPT_BYTES_PER_ENCODED_BYTE},
 };
 
 /// How a page reaches its reader, which decides what taking a row also sets aside.
@@ -47,15 +47,9 @@ pub(crate) enum StateTableReply {
     Remote(RemoteStateTableReply),
 }
 
-/// What a page sets aside to travel as a descriptor and Arrow bodies.
+/// What another node takes of a page it reads.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RemoteStateTableReply {
-    /// What the page may still put into its descriptor.
-    room: StateTableDescriptorRoom,
-    /// The memory the descriptor is encoded within.
-    descriptor: u64,
-    /// The most the framing of one body adds to its rows.
-    framing: u64,
     /// The encoded bodies the reader takes beyond those of the page's first row.
     body_bytes: u32,
 }
@@ -108,27 +102,49 @@ impl RemoteStateTableReply {
     }
 
     /// The reply to a reader that has free memory for encoded bodies of `preferred_body_bytes`
-    /// and takes none longer than `max_bytes`. A node whose messages cannot hold any page has none.
-    pub(crate) fn new(
+    /// and takes none longer than `max_bytes`.
+    pub(crate) fn new(preferred_body_bytes: u32, max_bytes: u32) -> Self {
+        Self {
+            body_bytes: preferred_body_bytes.min(max_bytes),
+        }
+    }
+}
+
+/// What a page of one table has left of the descriptor and the Arrow bodies it travels as.
+#[derive(Debug, Clone, Copy)]
+struct ReplyRoom {
+    /// What the page may still put into its descriptor.
+    room: StateTableDescriptorRoom,
+    /// The most the framing of one body adds to its rows.
+    framing: u64,
+    /// The encoded bodies the reader takes beyond those of the page's first row.
+    body_bytes: u32,
+}
+
+impl ReplyRoom {
+    /// The room of an empty page of rows in the columns of `layout`. A node whose messages cannot
+    /// hold any page of the table refuses it.
+    fn of(
         executor: &Executor,
-        preferred_body_bytes: u32,
-        max_bytes: u32,
-    ) -> Option<Self> {
-        // A body's schema, record batch header and buffer padding stay within the bound on one sealed
-        // snapshot header.
-        let framing = executor.limits().snapshot_header_bytes.as_u64();
+        reply: RemoteStateTableReply,
+        layout: &StdArc<Schema>,
+    ) -> ReadResult<Self> {
+        // Every column adds to a body, so the framing is that of this table and no estimate.
+        let framing = RuntimeRecordBatch::snapshot_section_framing(layout)
+            .change_context(ProcessorStatePageError::Columns)?;
+        let too_large = || Report::new(ProcessorStatePageError::TooLarge);
         // A body within this many row bytes stays within the bound of one section once it is framed.
         let undivided = executor
             .limits()
             .snapshot_section_bytes
             .as_u64()
-            .checked_sub(framing)?;
+            .checked_sub(framing)
+            .ok_or_else(too_large)?;
         let limit = PoolClass::Bulk.payload_limit(executor);
-        Some(Self {
-            room: StateTableDescriptorRoom::new(limit, undivided)?,
-            descriptor: Self::descriptor_share(executor),
+        Ok(Self {
+            room: StateTableDescriptorRoom::new(limit, undivided).ok_or_else(too_large)?,
             framing,
-            body_bytes: preferred_body_bytes.min(max_bytes),
+            body_bytes: reply.body_bytes,
         })
     }
 
@@ -144,23 +160,25 @@ impl StateTableReply {
     /// under examination, and its reply. A page that needs more for its first row asks again.
     pub(crate) fn initial_share(self, executor: &Executor, rows: u64, bytes: u64) -> u64 {
         let free = executor.memory(MemoryClass::Bulk).available_bytes().max(1);
-        match self.seed(rows, bytes) {
+        match self.seed(executor, rows, bytes) {
             Some(seed) => seed.min(free),
             None => free,
         }
     }
 
-    fn seed(self, rows: u64, bytes: u64) -> Option<u64> {
+    fn seed(self, executor: &Executor, rows: u64, bytes: u64) -> Option<u64> {
         let slots = rows.checked_mul(Self::ROW_SLOTS)?;
         let examined =
             Self::EXAMINED_CHUNKS.checked_mul(nervix_execution::COOPERATIVE_UNIT_BYTES)?;
         let page = bytes.checked_add(slots)?.checked_add(examined)?;
         match self {
             Self::Local => Some(page),
-            Self::Remote(reply) => page
+            // The page measures the framing of its table's bodies once it knows the columns. Few
+            // tables have so many that it is longer than the header of a sealed snapshot.
+            Self::Remote(_) => page
                 .checked_add(bytes)?
-                .checked_add(reply.descriptor)?
-                .checked_add(reply.framing),
+                .checked_add(RemoteStateTableReply::descriptor_share(executor))?
+                .checked_add(executor.limits().snapshot_header_bytes.as_u64()),
         }
     }
 
@@ -337,7 +355,8 @@ impl From<Vec<ArrayRef>> for PageColumns {
 /// The rows a page has taken so far.
 pub(super) struct PageRows<S: StateTableSource> {
     memory: Reservation,
-    reply: StateTableReply,
+    /// What the page sets aside for its reply, when another node reads it.
+    reply: Option<ReplyRoom>,
     rows_left: usize,
     bytes_left: u64,
     /// The bytes the names of the page's branches may still take, when it names every branch. The
@@ -353,19 +372,26 @@ pub(super) struct PageRows<S: StateTableSource> {
 }
 
 impl<S: StateTableSource> PageRows<S> {
-    /// An empty page. One that travels sets its descriptor aside before anything else.
+    /// An empty page of rows in the columns of `layout`. One that travels sets its descriptor aside
+    /// before anything else.
     pub(super) fn begin(
         executor: &Executor,
         bounds: StateTablePageBounds,
+        layout: &StdArc<Schema>,
         names_every_branch: bool,
     ) -> ReadResult<Self> {
         let mut memory = executor.charge_nothing(MemoryClass::Bulk);
-        if let StateTableReply::Remote(reply) = bounds.reply {
-            page_memory::require(&mut memory, reply.descriptor)?;
-        }
+        let reply = match bounds.reply {
+            StateTableReply::Local => None,
+            StateTableReply::Remote(reply) => {
+                let descriptor = RemoteStateTableReply::descriptor_share(executor);
+                page_memory::require(&mut memory, descriptor)?;
+                Some(ReplyRoom::of(executor, reply, layout)?)
+            }
+        };
         Ok(Self {
             memory,
-            reply: bounds.reply,
+            reply,
             rows_left: bounds.rows,
             bytes_left: bounds.bytes,
             names_left: names_every_branch.then_some(bounds.bytes),
@@ -384,7 +410,7 @@ impl<S: StateTableSource> PageRows<S> {
 
     /// Makes room for the position of `branch`, which the page may end at.
     pub(super) fn come_to(&mut self, branch: &PageKey, charging: Charging) -> ReadResult<bool> {
-        let StateTableReply::Remote(reply) = &mut self.reply else {
+        let Some(reply) = &mut self.reply else {
             return Ok(true);
         };
         match reply
@@ -414,7 +440,7 @@ impl<S: StateTableSource> PageRows<S> {
             };
         }
         let mut reply = self.reply;
-        if let StateTableReply::Remote(remote) = &mut reply {
+        if let Some(remote) = &mut reply {
             let key = branch.descriptor_bytes()?;
             let Some(room) = remote.room.with_run(key, self.row_bytes) else {
                 return Self::past_descriptor(charging);
@@ -477,7 +503,7 @@ impl<S: StateTableSource> PageRows<S> {
         charge = page_memory::add(charge, positions.bytes)?;
         let mut reply = self.reply;
         let mut row_bytes = self.row_bytes;
-        if let StateTableReply::Remote(remote) = &mut reply {
+        if let Some(remote) = &mut reply {
             row_bytes = page_memory::add(row_bytes, row.body)?;
             let Some(room) = remote.room.with_row(row_bytes) else {
                 return Self::past_descriptor(charging);
@@ -591,14 +617,14 @@ impl<S: StateTableSource> PageRows<S> {
             leave_out(held, &mut runs, &mut positions);
         }
         let (memory, reply) = match reply {
-            StateTableReply::Local => (gathered.memory, None),
-            StateTableReply::Remote(remote) => {
+            None => (gathered.memory, None),
+            Some(remote) => {
                 let bodies = remote
                     .bodies(&remote.room, row_bytes)
                     .ok_or_else(Self::overflow)?;
                 let (descriptor, rest) = gathered
                     .memory
-                    .split(remote.descriptor)
+                    .split(RemoteStateTableReply::descriptor_share(executor))
                     .change_context(ProcessorStatePageError::Admission)?;
                 let (bodies, rest) = rest
                     .split(bodies)

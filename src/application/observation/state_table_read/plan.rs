@@ -326,7 +326,7 @@ impl SessionServiceImpl {
         };
         let first = StateInspectionCursor {
             schema: query.schema,
-            epoch: query.partitions.epoch,
+            partitioning: query.partitions.partitioning(),
             position: None,
         };
         let cursor = match (start, token) {
