@@ -97,6 +97,42 @@ class BindingEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "processing failure"):
             self.verify(events)
 
+    def test_a_record_that_was_not_admitted_fails_and_names_its_refusal(self):
+        events = [event for event in passing_events() if event.get("identity") != "identity-2"]
+        next(event for event in events if event.get("kind") == "outcome" and event["sequence"] == 2).update(
+            result="not_admitted", refusal="producer_ended", message="the producer ended: closed")
+        self.assert_fails(events, "record 2 was not admitted: producer_ended: the producer ended: closed")
+
+    def test_a_record_that_was_not_admitted_needs_its_declared_refusal(self):
+        for evidence in ({}, {"refusal": "unrecognized", "message": "unrecognized"},
+                         {"refusal": "producer_ended", "message": None}):
+            events = passing_events()
+            next(event for event in events if event.get("kind") == "outcome" and event["sequence"] == 2).update(
+                result="not_admitted", **evidence)
+            with self.assertRaisesRegex(ValueError, "not admitted"):
+                self.verify(events)
+
+    def test_only_a_record_submitted_before_a_lost_session_and_completed_after_it_was_carried(self):
+        events = passing_events()
+        self.assertEqual(self.verify(events)["carried_submissions"], 0)
+        # Between two records, a lost session finds nothing the client still has to send.
+        events.insert(5, {"kind": "interrupted"})
+        self.assertEqual(self.verify(events)["carried_submissions"], 0)
+        # The second record is submitted, the session is lost, and the record completes after it.
+        events.insert(7, {"kind": "interrupted"})
+        verdict = self.verify(events)
+        self.assertEqual(verdict["verdict"], "pass", verdict)
+        self.assertEqual(verdict["carried_submissions"], 1)
+
+    def test_a_record_the_lost_session_left_unknown_was_not_carried(self):
+        events = [event for event in passing_events() if event.get("identity") != "identity-2"]
+        outcome = next(event for event in events if event.get("kind") == "outcome" and event["sequence"] == 2)
+        outcome["result"] = "outcome_unknown"
+        events.insert(events.index(outcome), {"kind": "interrupted"})
+        verdict = self.verify(events)
+        self.assertEqual(verdict["verdict"], "pass", verdict)
+        self.assertEqual(verdict["carried_submissions"], 0)
+
     def test_a_completed_submission_cannot_lose_its_effect(self):
         events = [event for event in passing_events() if not (event["kind"] == "effect" and event["record"]["sequence"] == 2)]
         self.assert_fails(events, "completed record 2")
@@ -174,8 +210,8 @@ class BindingPublisherTests(unittest.TestCase):
                 client.before_record(41)
             self.assertFalse(hold.exists())
 
-    def test_failed_and_unknown_results_advance_without_a_second_submission(self):
-        outcomes = iter(["completed", "processing_failed", "outcome_unknown", "completed"])
+    def test_every_result_advances_without_a_second_submission_and_records_its_cause(self):
+        outcomes = iter(["completed", "processing_failed", "outcome_unknown", "not_admitted", "completed"])
         sent = []
 
         class Producer:
@@ -191,21 +227,29 @@ class BindingPublisherTests(unittest.TestCase):
                     def __repr__(self):
                         return f"SubmissionResult.{self.name.upper()}"
 
-                return SimpleNamespace(result=Result(next(outcomes)), failure=Result("rejected"),
-                                       message="acknowledgement rejected")
+                name = next(outcomes)
+                if name == "processing_failed":
+                    return SimpleNamespace(result=Result(name), failure=Result("rejected"),
+                                           message="acknowledgement rejected")
+                if name == "not_admitted":
+                    return SimpleNamespace(result=Result(name), refusal=Result("producer_ended"),
+                                           message="the producer ended: closed")
+                return SimpleNamespace(result=Result(name))
 
         events = []
         binding_client.publish_records(
-            Producer(), [record(i) for i in range(1, 5)],
+            Producer(), [record(i) for i in range(1, 6)],
             build=lambda row: row, cancel=lambda: None, emit=events.append,
             before_record=lambda sequence: None, interval=0,
         )
-        self.assertEqual(sent, [record(i) for i in range(1, 5)])
+        self.assertEqual(sent, [record(i) for i in range(1, 6)])
         results = [event for event in events if event["kind"] == "outcome"]
         self.assertEqual([event["result"] for event in results],
-                         ["completed", "processing_failed", "outcome_unknown", "completed"])
+                         ["completed", "processing_failed", "outcome_unknown", "not_admitted", "completed"])
         self.assertEqual(results[1]["failure"], "rejected")
         self.assertEqual(results[1]["message"], "acknowledgement rejected")
+        self.assertEqual(results[3]["refusal"], "producer_ended")
+        self.assertEqual(results[3]["message"], "the producer ended: closed")
 
 
 class BindingConsumerTests(unittest.TestCase):

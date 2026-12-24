@@ -4057,7 +4057,7 @@ checksum = "5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175"
 [[package]]
 name = "fjall"
 version = "3.1.10"
-source = "git+https://github.com/glebpom/fjall.git?rev=1c15795950cec32a130ac4fdf5a4c56469491d2b#1c15795950cec32a130ac4fdf5a4c56469491d2b"
+source = "git+https://github.com/nervix-io/fjall.git?rev=1c15795950cec32a130ac4fdf5a4c56469491d2b#1c15795950cec32a130ac4fdf5a4c56469491d2b"
 dependencies = [
  "byteorder-lite",
  "byteview",
@@ -6595,7 +6595,7 @@ dependencies = [
 [[package]]
 name = "mio"
 version = "1.2.4"
-source = "git+https://github.com/glebpom/mio.git?rev=2d7c39e458c66c958c95a0f261c5ee4f452f3cbc#2d7c39e458c66c958c95a0f261c5ee4f452f3cbc"
+source = "git+https://github.com/nervix-io/mio.git?rev=2d7c39e458c66c958c95a0f261c5ee4f452f3cbc#2d7c39e458c66c958c95a0f261c5ee4f452f3cbc"
 dependencies = [
  "libc",
  "log",
@@ -7021,6 +7021,7 @@ dependencies = [
  "flatbuffers",
  "h2",
  "http-body",
+ "hyper",
  "hyper-util",
  "indexmap 2.14.2",
  "meticulous",
@@ -8066,6 +8067,7 @@ dependencies = [
  "nervix-models",
  "nervix-primitives",
  "nervix-recovery",
+ "nervix-relay-slicing",
  "percent-encoding",
  "rcgen 0.13.2",
  "rkyv",
@@ -8372,6 +8374,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-relay-slicing"
+version = "0.1.0-dev"
+dependencies = [
+ "bolero",
+ "meticulous",
+ "nervix-models",
+]
+
+[[package]]
 name = "nervix-revision-installation"
 version = "0.1.0-dev"
 
@@ -8535,6 +8546,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "base64-simd",
+ "bigdecimal",
  "blake3",
  "bolero",
  "bytes",
@@ -8617,6 +8629,7 @@ dependencies = [
  "nervix-primitives",
  "nervix-rate-limit",
  "nervix-recovery",
+ "nervix-relay-slicing",
  "nervix-revision-installation",
  "nervix-roto",
  "nervix-simd-kernels",
@@ -11487,7 +11500,7 @@ dependencies = [
 [[package]]
 name = "rkyv"
 version = "0.8.18"
-source = "git+https://github.com/glebpom/rkyv.git?rev=868fa9c3c268560ad3459ddb95e271c7167bc097#868fa9c3c268560ad3459ddb95e271c7167bc097"
+source = "git+https://github.com/nervix-io/rkyv.git?rev=868fa9c3c268560ad3459ddb95e271c7167bc097#868fa9c3c268560ad3459ddb95e271c7167bc097"
 dependencies = [
  "bytecheck",
  "bytes",
@@ -11505,7 +11518,7 @@ dependencies = [
 [[package]]
 name = "rkyv_derive"
 version = "0.8.18"
-source = "git+https://github.com/glebpom/rkyv.git?rev=868fa9c3c268560ad3459ddb95e271c7167bc097#868fa9c3c268560ad3459ddb95e271c7167bc097"
+source = "git+https://github.com/nervix-io/rkyv.git?rev=868fa9c3c268560ad3459ddb95e271c7167bc097#868fa9c3c268560ad3459ddb95e271c7167bc097"
 dependencies = [
  "proc-macro2",
  "quote",

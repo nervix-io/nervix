@@ -51,7 +51,7 @@ use nervix_primitives::{
     sync::{
         Arc, CancellationToken, Notify, OwnedSemaphorePermit, Semaphore, StdArc, StdWeak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        mpsc, watch,
+        watch,
     },
     task::TaskTracker,
     time::{Instant, sleep, sleep_until, timeout},
@@ -96,6 +96,7 @@ mod dial;
 mod duplex;
 mod inbound_control;
 mod inbound_slots;
+mod incoming;
 mod join;
 mod links;
 mod published_tls;
@@ -112,9 +113,9 @@ pub(crate) mod stream_slots;
 mod targets;
 
 use body::{
-    ReceivedBody, declared_length, exchange_reset, read_body, read_body_into, read_body_to_decode,
-    read_error_response, send_body, send_decode_refusal, send_response, send_static_error,
-    until_reset,
+    ReceivedBody, declared_bytes, declared_length, exchange_reset, read_body, read_body_into,
+    read_body_to_decode, read_error_response, send_body, send_decode_refusal, send_response,
+    send_static_error, until_reset,
 };
 use dial::{DialedStream, OutboundDial};
 pub(crate) use duplex::FrameReader;
@@ -122,6 +123,7 @@ pub use duplex::{
     ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver, DuplexResponses, DuplexSendProgress,
     DuplexSender, EncodedMessage,
 };
+pub use incoming::{IncomingEnvelopes, IncomingQueue};
 #[cfg(feature = "testing")]
 pub(crate) use links::ACKNOWLEDGEMENT_LINK_BREAK;
 pub use links::MemberLink;
@@ -1156,7 +1158,7 @@ pub(crate) struct TransportStateInner {
     next_connection: AtomicUsize,
     connection_changed: Notify,
     handshake_permits: StdArc<Semaphore>,
-    incoming_tx: mpsc::Sender<ReceivedEnvelope>,
+    incoming: IncomingQueue,
     requests: super::RequestState,
     /// Immutable routing only. Connections and attempts retain their peer owner before recurring
     /// protocol work, and only peer installation and withdrawal replace this publication.
@@ -1201,7 +1203,7 @@ impl TransportState {
         options: TransportOptions,
         executor: Executor,
         resolver: PeerResolver,
-    ) -> Result<(Self, mpsc::Receiver<ReceivedEnvelope>), Report<TransportError>> {
+    ) -> Result<(Self, IncomingEnvelopes), Report<TransportError>> {
         let TransportIdentity {
             cluster_id,
             node_id,
@@ -1232,7 +1234,8 @@ impl TransportState {
             .await
             .map_err(TransportError::from)?;
         let local_addr = listener.local_addr().map_err(TransportError::from)?;
-        let (incoming_tx, incoming_rx) = mpsc::channel(options.incoming_queue_capacity);
+        let (incoming, incoming_envelopes) =
+            IncomingQueue::with_capacity(options.incoming_queue_capacity);
         let process_epoch = options.entropy.next_u64();
         let observations = Arc::new(TransportObservations::default());
         let state = Self {
@@ -1279,7 +1282,7 @@ impl TransportState {
                 observations: Arc::clone(&observations),
                 liveness: watch::channel(crate::InterconnectLiveness::default()).0,
                 options,
-                incoming_tx,
+                incoming,
             }),
         };
         let accept_state = state.clone();
@@ -1294,7 +1297,7 @@ impl TransportState {
         state.tasks.spawn(async move {
             retirement_state.retire_idle_relay_channels().await;
         });
-        Ok((state, incoming_rx))
+        Ok((state, incoming_envelopes))
     }
 
     pub(crate) fn local_addr(&self) -> SocketAddr {
@@ -2262,10 +2265,13 @@ impl TransportState {
         let received = ReceivedEnvelope::new(peer_addr, peer_node_id, envelope, decoded);
         nervix_primitives::select! {
             _ = self.admission_closed.cancelled() => Err(Report::new(TransportError::ShuttingDown)),
-            result = self.incoming_tx.send(received) => {
-                result.map_err(|_| Report::new(TransportError::ShuttingDown))
-            }
+            queued = self.incoming.send(received) => queued,
         }
+    }
+
+    /// Waits until the application applied everything peers were told had arrived before this call.
+    pub(crate) async fn wait_until_incoming_applied(&self) {
+        self.incoming.wait_until_applied().await;
     }
 
     async fn accept_loop(self, listener: TcpListener) {

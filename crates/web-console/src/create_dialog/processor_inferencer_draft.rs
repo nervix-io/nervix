@@ -344,7 +344,7 @@ impl TensorMappingDraft {
                 Ok(InferencerTensorMapping {
                     tensor,
                     schema,
-                    source: InferencerInputSource::Expression(expression),
+                    source: InferencerInputSource::from(expression),
                 })
             }
             InputSourceDraft::State(field) => {
@@ -1439,6 +1439,19 @@ mod tests {
             draft.build().assured("a stateless draft builds").state,
             None
         );
+    }
+
+    /// `state.<field>` typed as an expression means here what it means in a statement.
+    #[test]
+    fn a_state_field_typed_as_an_expression_is_its_binding() {
+        let mut draft = complete();
+        draft
+            .inputs
+            .active_mut()
+            .assured("one input exists")
+            .set_expression("state.total".into());
+        let parts = draft.build().assured("the draft is complete");
+        assert_eq!(parts.inputs[0].state_field(), Some(&field("total")));
     }
 
     #[test]
