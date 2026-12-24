@@ -8,7 +8,7 @@
 
 use std::{num::NonZeroU64, path::Path, time::Duration};
 
-use cucumber::{given, then, when};
+use cucumber::{gherkin::Step, given, then, when};
 use meticulous::OptionExt as _;
 use nervix_client_core::Client;
 use nervix_primitives::time::{Instant, sleep, timeout};
@@ -95,14 +95,31 @@ async fn create_resource(world: &mut ScenarioWorld, resource: String) {
 #[given(expr = "the process cluster holds resource {string} with file {string}")]
 #[when(expr = "the process cluster holds resource {string} with file {string}")]
 async fn hold_resource(world: &mut ScenarioWorld, resource: String, file: String) {
-    create_resource_if_missing(world, &resource).await;
+    install_resource_file(world, &resource, &file, b"node-owned file fault fixture\n").await;
+}
+
+#[given(expr = "the process cluster holds resource {string} with file {string} containing")]
+async fn hold_resource_with_content(
+    world: &mut ScenarioWorld,
+    resource: String,
+    file: String,
+    #[step] step: &Step,
+) {
+    let content = crate::docstring(step);
+    install_resource_file(world, &resource, &file, content.as_bytes()).await;
+}
+
+async fn install_resource_file(
+    world: &mut ScenarioWorld,
+    resource: &str,
+    file: &str,
+    bytes: &[u8],
+) {
+    create_resource_if_missing(world, resource).await;
     let directory = tempfile::tempdir().expect("the scenario creates its upload directory");
-    std::fs::write(
-        directory.path().join(&file),
-        b"node-owned file fault fixture\n",
-    )
-    .expect("the scenario writes its upload file");
-    let outcome = upload(world, &resource, directory.path())
+    std::fs::write(directory.path().join(file), bytes)
+        .expect("the scenario writes its upload file");
+    let outcome = upload(world, resource, directory.path())
         .await
         .unwrap_or_else(|error| panic!("the upload of {resource:?} was not answered: {error}"));
     assert!(
@@ -205,6 +222,51 @@ fn describe_on_failing_node(world: &mut ScenarioWorld, resource: String, node: S
             .await
             .map_err(|error| error.to_string())
     });
+}
+
+#[when("this Plexus command is sent to the process cluster whatever the answer")]
+async fn send_command_to_failing_cluster(world: &mut ScenarioWorld, #[step] step: &Step) {
+    let command = crate::expand_placeholders(world, crate::docstring(step));
+    let uri = cluster(world)
+        .leader_grpc_uri()
+        .await
+        .expect("the process cluster has a leader");
+    let domain = world.domain.clone();
+    send_without_waiting(format!("the cluster command {command:?}"), async move {
+        run_command_via_client(&uri, &domain, &command)
+            .await
+            .map_err(|error| error.to_string())
+    });
+}
+
+#[when("this Plexus command is executed on the process cluster")]
+async fn execute_cluster_command(world: &mut ScenarioWorld, #[step] step: &Step) {
+    let command = crate::expand_placeholders(world, crate::docstring(step));
+    let outcome = cluster(world).run_commands(&world.domain, &command).await;
+    record_command_outcome(world, outcome);
+}
+
+#[when(expr = "this Plexus command is executed on process node {string}")]
+async fn execute_member_command(world: &mut ScenarioWorld, node: String, #[step] step: &Step) {
+    let node = crate::expand_placeholders(world, &node);
+    let command = crate::expand_placeholders(world, crate::docstring(step));
+    let outcome = cluster(world)
+        .run_commands_on(&node, &world.domain, &command)
+        .await;
+    record_command_outcome(world, outcome);
+}
+
+fn record_command_outcome(world: &mut ScenarioWorld, outcome: std::io::Result<String>) {
+    match outcome {
+        Ok(output) => {
+            world.last_command_output = Some(output);
+            world.last_command_error = None;
+        }
+        Err(error) => {
+            world.last_command_output = None;
+            world.last_command_error = Some(error.to_string());
+        }
+    }
 }
 
 #[given(expr = "process node {string} lists file {string} of resource {string}")]

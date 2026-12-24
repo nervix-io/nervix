@@ -256,6 +256,13 @@ The process ends with status `1` and the record
 <operating system error>`, for example `read of resource manifest: Input/output error (os error 5)`.
 The record names the operation and the family of file, never a path, resource or domain.
 
+This rule also applies when Nervix checks or reads an installed lookup file, reads a WASM module,
+compiles protobuf sources and imports, or reads the certificate material installed for a VHOST.
+Ordinary validation failures, such as missing lookup files and malformed protobuf or certificate
+material, are reported to the caller. An ONNX model or weights load failure remains an inferencer
+error. ONNX Runtime can report a disk read failure as the same parsing error it uses for a damaged
+model, so the node relies on storage faults reported by its own guarded operations.
+
 The operating-system errors that count as a storage fault are an I/O error (`EIO`), a full disk or
 filesystem quota (`ENOSPC`, `EDQUOT`), a read-only filesystem (`EROFS`), a missing device or stale
 handle (`ENXIO`, `ENODEV`, `ESTALE`), a file too large for the filesystem (`EFBIG`) and, on Linux,

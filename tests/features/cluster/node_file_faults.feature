@@ -24,6 +24,54 @@ Feature: A storage fault in a file the node owns ends the Nervix process at once
       | 1     | leader   |
       | 3     | follower |
 
+  Scenario Outline: A failed lookup read ends a node and a restart loads the lookup
+    Given a <nodes> node process cluster uses the fatal shutdown default
+    And the process cluster holds resource "lookup_bundle" with file "entries.jsonl" containing
+      """
+      {"id":"one","label":"first"}
+      """
+    And the <role> process node is saved as placeholder "faulted"
+    And process node "{{faulted}}" lists file "entries.jsonl" of resource "lookup_bundle"
+    And the server process cluster is configured with these Plexus commands
+      """
+      CREATE SCHEMA entry (id STRING, label STRING);
+      CREATE WIRE JSON SCHEMA entry_wire MODE STRICT (id string, label string);
+      CREATE WIRE JSON CODEC entry_codec FROM WIRE SCHEMA entry_wire TO SCHEMA entry;
+      """
+    When this Plexus command is executed on the process cluster
+      """
+      CREATE HASH MAP entries KEY id FROM RESOURCE lookup_bundle VERSION 1
+        PATH 'missing.jsonl' DECODE USING entry_codec;
+      """
+    Then the last command error contains
+      """
+      resource file 'missing.jsonl' in 'lookup_bundle@1' for HASH MAP 'entries'
+      """
+    And every process node is running
+    When the next "resource-content" "read" of process node "{{faulted}}" fails with an I/O error
+    And this Plexus command is sent to the process cluster whatever the answer
+      """
+      CREATE HASH MAP entries KEY id FROM RESOURCE lookup_bundle VERSION 1
+        PATH 'entries.jsonl' DECODE USING entry_codec;
+      """
+    Then process node "{{faulted}}" exits with failure between "0s" and "8s" after the service trigger
+    And the fatal shutdown log of process node "{{faulted}}" contains "fatal failure requires immediate process exit: cause=node-owned file failed: read of resource content: Input/output error (os error 5)"
+    When server process node "{{faulted}}" restarts from its existing database
+    And this Plexus command is executed on process node "{{faulted}}"
+      """
+      LOOKUP entries KEY 'one';
+      """
+    Then the last command output contains
+      """
+      "label":"first"
+      """
+    And every process node is running
+
+    Examples:
+      | nodes | role     |
+      | 1     | leader   |
+      | 3     | follower |
+
   Scenario Outline: A failed sync of a staged resource copy ends the <nodes> node cluster's <role> and a restart installs the copy
     Given a <nodes> node process cluster uses the fatal shutdown default
     And the process cluster has created resource "staged_bundle"

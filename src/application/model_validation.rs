@@ -38,7 +38,7 @@ use ort::{
 
 use super::{
     session_service::SessionServiceImpl,
-    tls::{ensure_file_exists, load_vhost_tls_materials},
+    tls::{load_vhost_tls_materials, require_regular_file},
 };
 
 mod client_config;
@@ -517,10 +517,10 @@ impl SessionServiceImpl {
             lookup.resource.clone(),
             lookup.resource_version,
         );
-        let path = self
+        let file = self
             .inner
             .resource_store
-            .resolve_content_path(&id, &lookup.path)
+            .resolve_content_file(&id, &lookup.path)
             .change_context(LookupBindingValidationError::ResolveContentPath {
                 domain: domain.clone(),
                 lookup: lookup.name.clone(),
@@ -528,7 +528,7 @@ impl SessionServiceImpl {
                 version: lookup.resource_version,
                 path: lookup.path.clone(),
             })?;
-        ensure_file_exists(&path, "lookup").await.change_context(
+        require_regular_file(file.metadata().await, "lookup").change_context(
             LookupBindingValidationError::FileUnavailable {
                 domain: domain.clone(),
                 lookup: lookup.name.clone(),
@@ -592,14 +592,14 @@ impl SessionServiceImpl {
                 version: processor.resource_version,
                 file: processor.file.clone(),
             })?;
-        ensure_file_exists(&path, "ONNX model")
-            .await
-            .change_context(InferencerBindingValidationError::ModelFileUnavailable {
+        require_regular_file(tokio::fs::metadata(&path).await, "ONNX model").change_context(
+            InferencerBindingValidationError::ModelFileUnavailable {
                 node: processor.name.clone(),
                 resource: processor.resource.clone(),
                 version: processor.resource_version,
                 file: processor.file.clone(),
-            })?;
+            },
+        )?;
         if path.extension().and_then(|extension| extension.to_str()) != Some("onnx") {
             return Err(Report::new(
                 InferencerBindingValidationError::InvalidExtension {
