@@ -6,8 +6,8 @@
 //! - **Owns.** Tests and the Shuttle check of a removed deduplicator branch: its keys leave the
 //!   node's memory and its state store, its sibling keeps its own, and the branch key's next
 //!   lifetime starts without them.
-//! - **Depends on.** The production unit steps, processor dispatch and branch task, the node's
-//!   state registry, routes and store, and the runtime's test fixtures.
+//! - **Depends on.** The production unit steps, the relay the unit reads and its branch task, the
+//!   node's state registry, routes and store, and the runtime's test fixtures.
 //! - **Must not know.** Replica transport, schedules or external connector behavior.
 
 #![cfg_attr(
@@ -17,7 +17,7 @@
 
 use std::time::Duration;
 
-use nervix_models::{ModelKind, ModelName, NodeRef, ParseAsType, RelayName};
+use nervix_models::{ModelKind, ModelName, NodeRef, ParseAsType};
 use nervix_primitives::{
     sync::oneshot,
     time::{sleep, timeout},
@@ -25,7 +25,11 @@ use nervix_primitives::{
 
 use super::*;
 use crate::{
-    runtime::deduplicator::{PublishedKeys, SavedKeys, decode_deduplicator_snapshot},
+    runtime::{
+        deduplicator::{PublishedKeys, SavedKeys, decode_deduplicator_snapshot},
+        processor_branch_task::stepped_unit::SteppedUnit,
+        test_fixtures::processor_feed::ProcessorFeed,
+    },
     runtime_ack::{AckCompletion, AckOutcome, AckSet},
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
@@ -40,9 +44,9 @@ fn deduplicator() -> ModelName {
     named::<ModelName>("unique_users")
 }
 
-/// A deduplicator of `orders` by `input.user_id` without output routes. Its unit holds its branches
-/// over a test partition, and the batches a test hands it start them.
-fn unique_users() -> Arc<BranchTemplate> {
+/// A deduplicator of `orders` by `input.user_id` without output routes, which asks nobody about its
+/// keyed records.
+fn unique_users() -> BranchTemplate {
     let processor = deduplicator();
     let mut template = junction_branch_template(processor.as_str(), "orders");
     template.owner = NodeUnitRef::new(
@@ -69,7 +73,7 @@ fn unique_users() -> Arc<BranchTemplate> {
         max_time: MAX_TIME,
         compiled_key_program: Some(program),
     };
-    Arc::new(template)
+    template
 }
 
 fn user_schema() -> Arc<CompiledSchema> {
@@ -88,48 +92,74 @@ fn users(published: &PublishedKeys) -> Vec<i64> {
     users
 }
 
-/// One record handed to the unit, and the completion of its acknowledgement.
-struct Record {
-    input: ProcessorBranchInput,
-    answer: AckCompletion,
+/// One record of `user` in the branch of `key`, and the completion of its acknowledgement.
+fn record(key: &Option<BranchKey>, user: i64) -> (RelayRecordBatch, AckCompletion) {
+    let (acks, answer) = AckSet::root();
+    let batch = RelayRecordBatch::single(
+        user_schema(),
+        key.clone(),
+        test_runtime_row([("user_id".to_string(), RuntimeValue::I64(user))]),
+        acks,
+    )
+    .assured("one test row forms a relay batch");
+    (batch, answer)
 }
 
-/// One unit of the test deduplicator on this node, with the state its branches publish.
+/// One unit of the test deduplicator on this node, with the relay it reads and the state its
+/// branches publish.
 struct DeduplicatorUnit {
-    context: ProcessorRuntimeContext,
-    domain_clock: DomainClock,
-    template: Arc<BranchTemplate>,
-    instances: ProcessorParts,
-    steps: UnitSteps,
+    stepped: SteppedUnit,
+    orders: ProcessorFeed,
 }
 
 impl DeduplicatorUnit {
+    /// A unit that asks nobody about its records, so the test alone decides when a branch ends.
     fn new(runtime: Runtime) -> Self {
         let domain = domain("default");
         install_unpaced_test_domain(&runtime, &domain);
-        publish_state_identity(&runtime, &domain, ModelKind::Deduplicator, deduplicator());
-        let domain_clock = runtime
-            .bind_domain_clock(&domain)
-            .assured("the fixture installs a running unpaced clock");
-        let template = unique_users();
-        let instances = ProcessorParts::over_test_partition(&runtime, &domain, &template.owner);
-        Self {
-            context: ProcessorRuntimeContext::new(runtime, domain),
-            domain_clock,
+        let template = Arc::new(unique_users());
+        let parts = ProcessorParts::over_test_partition(&runtime, &domain, &template.owner);
+        Self::over(
+            ProcessorRuntimeContext::new(runtime, domain),
             template,
-            instances,
-            steps: UnitSteps::new(),
+            parts,
+        )
+    }
+
+    /// A unit of `template` that holds `parts`, in a domain that runs, over the partition of
+    /// `by_tenant` that the test has installed.
+    fn over(
+        context: ProcessorRuntimeContext,
+        template: Arc<BranchTemplate>,
+        parts: ProcessorParts,
+    ) -> Self {
+        let ProcessorRuntimeContext {
+            runtime_handle,
+            domain,
+            ..
+        } = &context;
+        publish_state_identity(
+            runtime_handle,
+            domain,
+            ModelKind::Deduplicator,
+            deduplicator(),
+        );
+        let orders = ProcessorFeed::of_tenants(runtime_handle, domain, &named("orders"), 1);
+        let inputs = vec![orders.input(&template.owner)];
+        Self {
+            stepped: SteppedUnit::new(context, template, parts, inputs),
+            orders,
         }
     }
 
     fn runtime(&self) -> &Runtime {
-        &self.context.runtime_handle
+        &self.stepped.context.runtime_handle
     }
 
     fn placement(&self, key: &Option<BranchKey>) -> RuntimeStatePlacement {
         self.runtime()
             .owner_state_placement_for_unit(
-                &self.context.domain,
+                &self.stepped.context.domain,
                 RuntimeStateKind::Deduplicator,
                 ModelKind::Deduplicator,
                 deduplicator(),
@@ -139,57 +169,11 @@ impl DeduplicatorUnit {
             .assured("the fixture publishes the deduplicator's state identity")
     }
 
-    /// One record of `user` in the branch of `key`.
-    fn record(&self, key: &Option<BranchKey>, user: i64) -> Record {
-        let (acks, answer) = AckSet::root();
-        let batch = RelayRecordBatch::single(
-            user_schema(),
-            key.clone(),
-            test_runtime_row([("user_id".to_string(), RuntimeValue::I64(user))]),
-            acks,
-        )
-        .assured("one test row forms a relay batch");
-        let counters = self
-            .runtime()
-            .node_quiesce_counters(&self.context.domain, self.template.owner.node.clone());
-        Record {
-            input: ProcessorBranchInput {
-                relay: named::<RelayName>("orders"),
-                batch,
-                work: NodeQuiesceWorkGuard::begin(counters),
-            },
-            answer,
-        }
-    }
-
-    /// Dispatches `input`, and returns it when a step of the unit is changing its branch.
-    async fn dispatch(&mut self, input: ProcessorBranchInput) -> Option<ProcessorBranchInput> {
-        let (_domain, stop) = watch::channel(false);
-        let context = ProcessorNodeDispatchContext {
-            runtime_handle: &self.context.runtime_handle,
-            domain: &self.context.domain,
-            template: &self.template,
-            domain_clock: &self.domain_clock,
-            held_rows: &self.context.held_rows,
-            stop: &stop,
-        };
-        dispatch_processor_node_input(
-            context,
-            &mut self.instances,
-            input.relay,
-            input.batch,
-            input.work,
-        )
-        .await
-    }
-
-    /// Hands the branch of `key` one record of `user`, and waits until the branch answered it.
+    /// Has the branch of `key` take one record of `user`, and waits until the branch answered it.
     async fn take(&mut self, key: &Option<BranchKey>, user: i64) {
-        let Record { input, answer } = self.record(key, user);
-        assert!(
-            self.dispatch(input).await.is_none(),
-            "no step holds the branch"
-        );
+        let (record, answer) = record(key, user);
+        self.orders.publish(record).await;
+        self.stepped.look_after_input().await;
         let outcome = timeout(WAIT, answer.wait())
             .await
             .assured("the branch answers the record it takes");
@@ -199,7 +183,8 @@ impl DeduplicatorUnit {
     /// Has the branch of `key` publish what it remembers, as a backup's cut does.
     async fn checkpoint(&self, key: &Option<BranchKey>) {
         let slot = self
-            .instances
+            .stepped
+            .parts
             .get(key)
             .assured("the checkpointed branch runs");
         let task = slot.live().assured("the checkpointed branch runs");
@@ -220,28 +205,37 @@ impl DeduplicatorUnit {
     /// Begins to remove the branch of `key`, as the unit does once its partition decided it.
     fn begin_removal(&mut self, key: &Option<BranchKey>) {
         begin_owner_removals(
-            &self.context,
-            &self.template,
+            &self.stepped.context,
+            &self.stepped.template,
             [key.clone()],
-            &mut self.instances,
-            &mut self.steps,
+            &mut self.stepped.parts,
+            &mut self.stepped.steps,
         );
     }
 
     /// Waits until the branches being removed have ended, and applies their removal to the unit.
     async fn finish_removal(&mut self) {
-        let Some(StepDone::Stopped(stopped)) = self.steps.next_done().await else {
+        let Some(StepDone::Stopped(stopped)) = self.stepped.steps.next_done().await else {
             panic!("a removal reports the branches it stopped");
         };
-        finish_branch_stops(&self.context, &self.template, &mut self.instances, stopped);
+        finish_branch_stops(
+            &self.stepped.context,
+            &self.stepped.template,
+            &mut self.stepped.parts,
+            stopped,
+        );
     }
 
     /// Ends the branch of `key` in `mode`, outside any removal.
     async fn stop(&mut self, key: &Option<BranchKey>, mode: ProcessorBranchStopMode) {
-        let slot = self.instances.remove(key).assured("the branch runs");
+        let slot = self
+            .stepped
+            .parts
+            .remove(key)
+            .assured("the branch runs");
         let task = slot.live().assured("the branch runs");
         stop_processor_branch_task(
-            &self.context.domain,
+            &self.stepped.context.domain,
             deduplicator(),
             key,
             task,
@@ -251,12 +245,12 @@ impl DeduplicatorUnit {
         .await;
     }
 
-    /// Starts the branch of `key` again in the lifetime `incarnation`, as a unit that restores its
-    /// branches does.
+    /// Starts the branch of `key` again in the lifetime `incarnation` and lets it read, as a unit
+    /// that restores its branches does.
     async fn resume(&mut self, key: &Option<BranchKey>, incarnation: u64) {
         let prepared = PreparedProcessorBranch::prepare(
-            self.context.clone(),
-            &self.template,
+            self.stepped.context.clone(),
+            &self.stepped.template,
             key.clone(),
             ProcessorBranchLifetime::Restored,
             incarnation,
@@ -265,16 +259,18 @@ impl DeduplicatorUnit {
         .await
         .assured("the branch restores on the test domain");
         let resumed_at = self
-            .domain_clock
+            .stepped
+            .clock
             .snapshot()
             .assured("the test domain runs")
             .now();
-        self.instances.restored(
+        self.stepped.parts.restored(
             key.clone(),
             resumed_at,
             incarnation,
             ProcessorBranchSlot::Live(prepared.start(VecDeque::new())),
         );
+        self.stepped.relays.let_read(&self.stepped.parts, key);
     }
 
     /// The state this node holds in memory for the branch of `key`.
@@ -361,7 +357,8 @@ async fn a_removed_branch_takes_its_keys_with_it_and_its_sibling_keeps_its_own()
     unit.take(&acme, 10).await;
     unit.take(&beta, 10).await;
     let removed = unit
-        .instances
+        .stepped
+        .parts
         .incarnation_of(&acme)
         .assured("acme's first record began its branch");
     let saved = unit.stored_key(&acme).await;
@@ -398,14 +395,16 @@ async fn a_removed_branch_takes_its_keys_with_it_and_its_sibling_keeps_its_own()
     assert_eq!(kept.keys.recent_keys.len(), 1);
 
     let removed_at = unit
-        .domain_clock
+        .stepped
+        .clock
         .snapshot()
         .assured("the test domain runs")
         .now();
     unit.take(&acme, 10).await;
     unit.checkpoint(&acme).await;
     let next = unit
-        .instances
+        .stepped
+        .parts
         .incarnation_of(&acme)
         .assured("acme's next record began its next branch");
     assert_ne!(next, removed);
@@ -449,7 +448,8 @@ async fn a_branch_that_stops_or_moves_keeps_its_keys(#[case] end: KeepingEnd) {
     let acme = string_branch_key("tenant", "acme");
     unit.take(&acme, 10).await;
     let lifetime = unit
-        .instances
+        .stepped
+        .parts
         .incarnation_of(&acme)
         .assured("acme's first record began its branch");
 
@@ -513,7 +513,7 @@ async fn a_released_branch_its_partition_removes_leaves_no_keys() {
     let handed_over = handed_over
         .await
         .assured("a released branch hands its lifetime over");
-    unit.instances.restored(
+    unit.stepped.parts.restored(
         acme.clone(),
         handed_over.restored_at,
         handed_over.incarnation,
@@ -597,10 +597,17 @@ async fn a_unit_restored_from_a_stale_branch_list_keeps_the_present_branchs_keys
 
 #[cfg(feature = "shuttle")]
 mod shuttle_checks {
+    use nervix_interconnect::BranchDecisionKind;
+    use nervix_models::ParametrizerName;
+
     use super::*;
+    use crate::runtime::parametrizer_partition::TestBranchPartition;
 
     const MODEL_TASK_JOINS: &str =
         "Shuttle fails the whole execution when a model task panics, so no join observes one";
+    /// The lifetime of acme's branch that the partition removes, and the one that follows it.
+    const REMOVED: u64 = 1;
+    const NEXT: u64 = 2;
     /// The user only the removed branch takes.
     const REMOVED_USER: i64 = 10;
     /// The user only the key's next branch takes.
@@ -608,28 +615,47 @@ mod shuttle_checks {
     /// How often the reader resolves the branch key's state while one lifetime follows the other.
     const READS: usize = 3;
 
+    /// A unit whose questions about its records this node's table of `by_tenant` answers, as it does
+    /// for a unit that was told to stop. The table holds `acme`'s branch and changes as the test has
+    /// its owner decide.
+    fn unit_that_reads_its_table(acme: &BranchKey) -> (DeduplicatorUnit, TestBranchPartition) {
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        install_unpaced_test_domain(&runtime, &domain);
+        let by_tenant = named::<ParametrizerName>("by_tenant");
+        let partition = runtime.install_test_branch_partition(
+            &domain,
+            &by_tenant,
+            Unit::SINGLE,
+            named("node-1"),
+            [(acme.clone(), REMOVED)],
+        );
+        let template = Arc::new(BranchTemplate {
+            parametrizer: Some(by_tenant),
+            ..unique_users()
+        });
+        let parts = ProcessorParts::new(&runtime, &domain, &template);
+        let context = ProcessorRuntimeContext::new(runtime, domain);
+        let unit = DeduplicatorUnit::over(context, template, parts);
+        unit.stepped.stop.send_replace(true);
+        (unit, partition)
+    }
+
     /// The partition removes acme's branch while acme's next record arrives and a reader, as a
     /// replica's request and an inspection are, keeps resolving the state this node holds for acme.
-    /// Whenever the removed branch ends relative to both, the next record waits for that end, the
-    /// node holds nothing of the removed branch once the unit applied its removal, the branch built
-    /// for the next record remembers that record alone, and no publication shows one lifetime's keys
-    /// as another's.
+    /// Whenever the record comes and the removed branch ends relative to each other and to the
+    /// reader, the removed branch takes nothing of the record, the node holds nothing of that branch
+    /// once the unit applied its removal, the branch built for the record remembers that record
+    /// alone, and no publication shows one lifetime's keys as another's.
     #[test]
     fn shuttle_a_branch_keys_next_lifetime_never_sees_the_removed_branchs_keys() {
         nervix_model_harness::shuttle::check_interleavings(|| {
             shuttle::future::block_on(async {
-                let mut unit = DeduplicatorUnit::new(Runtime::default());
                 let acme = string_branch_key("tenant", "acme");
-                let first = unit.record(&acme, REMOVED_USER);
-                assert!(
-                    unit.dispatch(first.input).await.is_none(),
-                    "acme's first record begins its branch"
-                );
+                let key = acme.clone().assured("the fixture key is present");
+                let (mut unit, partition) = unit_that_reads_its_table(&key);
+                unit.take(&acme, REMOVED_USER).await;
                 unit.checkpoint(&acme).await;
-                let removed = unit
-                    .instances
-                    .incarnation_of(&acme)
-                    .assured("acme's first record began its branch");
 
                 let reading = nervix_primitives::task::spawn({
                     let runtime = unit.runtime().clone();
@@ -648,9 +674,7 @@ mod shuttle_checks {
                             let published = held.generations.load();
                             let remembered = users(&published.value);
                             match published.value.incarnation {
-                                Some(lifetime) if lifetime == removed => {
-                                    assert_eq!(remembered, [REMOVED_USER]);
-                                }
+                                Some(REMOVED) => assert_eq!(remembered, [REMOVED_USER]),
                                 Some(_) => assert_eq!(
                                     remembered,
                                     [NEXT_USER],
@@ -663,12 +687,13 @@ mod shuttle_checks {
                     }
                 });
 
+                partition.publish(2, [(key.clone(), REMOVED, BranchDecisionKind::Remove)]);
+                let (next, answer) = record(&acme, NEXT_USER);
+                let producing = nervix_primitives::task::spawn({
+                    let orders = unit.orders.clone();
+                    async move { orders.publish(next).await }
+                });
                 unit.begin_removal(&acme);
-                let next = unit.record(&acme, NEXT_USER);
-                let held = unit
-                    .dispatch(next.input)
-                    .await
-                    .assured("acme's next record waits for the removal that holds its branch");
                 unit.finish_removal().await;
                 assert!(
                     unit.held(&acme).is_none(),
@@ -676,16 +701,14 @@ mod shuttle_checks {
                 );
                 assert!(!unit.is_routed(&acme));
 
-                assert!(
-                    unit.dispatch(held).await.is_none(),
-                    "acme's next record begins its next branch"
-                );
-                assert_eq!(first.answer.wait().await, AckOutcome::Ack);
-                assert_eq!(next.answer.wait().await, AckOutcome::Ack);
+                partition.publish(3, [(key, NEXT, BranchDecisionKind::Create)]);
+                producing.await.assured(MODEL_TASK_JOINS);
+                unit.stepped.look_again().await;
+                assert_eq!(answer.wait().await, AckOutcome::Ack);
                 unit.stop(&acme, ProcessorBranchStopMode::Detach).await;
                 let state = unit.held(&acme).assured("acme's next branch holds state");
                 let published = state.generations.load();
-                assert_ne!(published.value.incarnation, Some(removed));
+                assert_eq!(published.value.incarnation, Some(NEXT));
                 assert_eq!(
                     users(&published.value),
                     [NEXT_USER],
