@@ -126,17 +126,19 @@ struct RelayStateRun {
 }
 
 impl RelayStateRun {
-    /// Whether a claimed row's holder waits for a revision of this unit to be persisted.
-    fn awaits_persistence(&self) -> bool {
-        self.moves
-            .as_ref()
-            .is_some_and(MaterializedPartitionMoves::awaits_persistence)
+    /// Resolves when the unit can go on with claims that waited for this node, and never while none
+    /// does.
+    async fn claims_can_go_on(&mut self) {
+        match self.moves.as_mut() {
+            Some(moves) => moves.can_go_on().await,
+            None => std::future::pending().await,
+        }
     }
 
-    /// Lets the holders waiting for a persisted revision forget the rows it now covers.
-    fn persisted(&mut self) {
+    /// Goes on with the claims that waited for this node.
+    fn go_on_with_claims(&mut self) {
         if let Some(moves) = self.moves.as_mut() {
-            moves.persisted(&self.runtime, self.state.read());
+            moves.go_on(&self.runtime, self.state.read());
         }
     }
 
@@ -418,8 +420,8 @@ impl Drop for RelayStateRun {
 
 /// What woke a materialized relay unit's state task.
 enum StateTaskWake<T> {
-    /// The unit's ownership freeze ended, or its persisted revision rose while a claimed row's
-    /// holder waited for it: the task looks again at what it waits for.
+    /// The unit's ownership freeze ended, or the unit went on with claims that waited for this
+    /// node: the task looks again at what it waits for.
     LookAgain,
     /// The parametrizer partition published a removal or a release, or replaced its table here.
     PartitionChanged,
@@ -496,6 +498,7 @@ impl Runtime {
                         entity: NodeRef::new(ModelKind::Relay, relay_model_name),
                         schema: state.read().schema().clone(),
                         transition,
+                        persisted: runtime.persisted_row_revisions(state.read()),
                     };
                     Some(state.read().with_held_keys(|held| {
                         MaterializedPartitionMoves::begin(
@@ -520,12 +523,8 @@ impl Runtime {
                 moves,
             };
             let mut next_holdings_recheck = Instant::now() + holdings_recheck_interval;
-            // A claimed row's holder forgets it once its revision is persisted here, which this
-            // announcement of each raise of the persisted revision wakes the task for.
-            let mut persisted = run.state.read().persisted_revisions();
             'state_task: loop {
                 nervix_primitives::task::consume_budget().await;
-                persisted.borrow_and_update();
                 let freeze = freeze_watch.observe();
                 let frozen = freeze.is_frozen();
                 let rechecks_holdings = run.moves.is_some() && followed_parametrizer.is_some();
@@ -568,14 +567,13 @@ impl Runtime {
                     Some(moves) => moves.is_full(),
                     None => false,
                 };
-                let awaits_persistence = run.awaits_persistence();
                 // A frozen unit deletes nothing while its ownership hands off: a removal the partition
                 // publishes meanwhile stays unseen until the freeze ends, and is followed then.
                 let next = nervix_primitives::select! {
                     biased;
                     () = freeze.changed(), if frozen => StateTaskWake::LookAgain,
-                    _ = persisted.changed(), if awaits_persistence => {
-                        run.persisted();
+                    () = run.claims_can_go_on() => {
+                        run.go_on_with_claims();
                         StateTaskWake::LookAgain
                     }
                     () = until_branch_partition_change(
