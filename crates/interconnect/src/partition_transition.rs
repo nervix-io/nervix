@@ -26,8 +26,9 @@ use std::collections::BTreeSet;
 
 use meticulous::OptionExt as _;
 use nervix_models::{
-    BranchKeyFingerprint, CoordinationIdentity, DomainName, NodeRef, NodeUnitRef, ParametrizerName,
-    PartitionEpochNumber, RemoteRuntimeRecordMetadata, Timestamp, Unit, UnitPartitionCounts,
+    BranchKeyFingerprint, CoordinationIdentity, DomainName, HolderStart, NodeRef, NodeUnitRef,
+    ParametrizerName, PartitionEpochNumber, RemoteRuntimeRecordMetadata, Timestamp, Unit,
+    UnitPartitionCounts,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -100,7 +101,12 @@ pub enum ReleasedKey {
 pub enum PartitionClaimOutcome {
     /// The holding unit holds no state for the key: it expired there or never reached it.
     NotHeld,
-    Released(ReleasedKey),
+    Released {
+        key: ReleasedKey,
+        /// The start under which the holding unit released the key. A unit that starts anew before
+        /// it was asked to forget the key holds it unreleased again.
+        start: HolderStart,
+    },
 }
 
 /// One key of a catalog page or of a forget: its fingerprint, which orders a catalog shard, and its
@@ -353,7 +359,8 @@ mod properties {
     use meticulous::ResultExt as _;
     use nervix_execution::Executor;
     use nervix_models::{
-        ModelKind, ModelName, RemoteRuntimeField, RemoteRuntimeValue, SchemaFingerprint,
+        CheckpointLineage, ModelKind, ModelName, RemoteRuntimeField, RemoteRuntimeValue,
+        SchemaFingerprint,
     };
 
     use super::*;
@@ -381,6 +388,8 @@ mod properties {
         keys: u8,
         row: Vec<u8>,
         last_page: bool,
+        lineage: u64,
+        sequence: u64,
     }
 
     impl ClaimWireCase {
@@ -497,7 +506,7 @@ mod properties {
                     branch_key: self.key(),
                 },
                 snapshot: StateSnapshotEnvelope {
-                    lineage: nervix_models::CheckpointLineage::new(0),
+                    lineage: CheckpointLineage::new(0),
                     lsm: self.lsm,
                     length: self.length,
                     digest: self.fingerprint,
@@ -507,6 +516,10 @@ mod properties {
                 None
             } else {
                 Some(BranchKeyFingerprint::new(self.fingerprint))
+            };
+            let start = HolderStart {
+                lineage: CheckpointLineage::new(self.lineage),
+                sequence: self.sequence,
             };
             vec![
                 Ok(PartitionTransitionAnswer::Located(None)),
@@ -520,17 +533,23 @@ mod properties {
                 )),
                 Ok(PartitionTransitionAnswer::Forgotten),
                 Ok(PartitionTransitionAnswer::Claim(
-                    PartitionClaimOutcome::Released(ReleasedKey::Row(ReleasedRow {
-                        batch: self.row.clone(),
-                        metadata,
-                    })),
+                    PartitionClaimOutcome::Released {
+                        key: ReleasedKey::Row(ReleasedRow {
+                            batch: self.row.clone(),
+                            metadata,
+                        }),
+                        start,
+                    },
                 )),
                 Ok(PartitionTransitionAnswer::Claim(
-                    PartitionClaimOutcome::Released(ReleasedKey::Branch(ReleasedBranch {
-                        incarnation: self.incarnation,
-                        last_activity: Timestamp::from_unix_nanos(self.watermark),
-                        checkpoints: vec![checkpoint],
-                    })),
+                    PartitionClaimOutcome::Released {
+                        key: ReleasedKey::Branch(ReleasedBranch {
+                            incarnation: self.incarnation,
+                            last_activity: Timestamp::from_unix_nanos(self.watermark),
+                            checkpoints: vec![checkpoint],
+                        }),
+                        start,
+                    },
                 )),
                 Ok(PartitionTransitionAnswer::CatalogShard(
                     PartitionCatalogShard {
@@ -607,9 +626,9 @@ mod properties {
 
     /// Every request and answer of the claim exchange keeps its complete value through the
     /// production wire codec of its class: every lookup, release, forget and catalog cursor under
-    /// either kind of claim, every location, claim outcome, confirmed forget and catalog page,
-    /// including a refusal, the holdings question with its answer, and the held question about
-    /// holding units' holdings with its answer.
+    /// either kind of claim, every location, claim outcome with the start that released a key,
+    /// confirmed forget and catalog page, including a refusal, the holdings question with its
+    /// answer, and the held question about holding units' holdings with its answer.
     #[test]
     fn bolero_partition_transition_messages_round_trip() {
         let runtime = nervix_primitives::runtime::Builder::new_current_thread()

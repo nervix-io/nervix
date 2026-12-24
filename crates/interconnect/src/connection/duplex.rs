@@ -394,7 +394,7 @@ impl FrameWriter {
             let assigned = loop {
                 let Some(assigned) = poll_fn(|context| self.stream.poll_capacity(context)).await
                 else {
-                    return Err(self.ended());
+                    return Err(Report::new(self.ended()));
                 };
                 let assigned = assigned.map_err(TransportError::from)?;
                 if assigned > 0 {
@@ -404,9 +404,7 @@ impl FrameWriter {
             };
             let ready = assigned.min(body.len());
             let data = body.split_to(ready);
-            self.stream
-                .send_data(data, end_stream && body.is_empty())
-                .map_err(TransportError::from)?;
+            self.send_granted(data, end_stream && body.is_empty())?;
             // Capacity is assigned only once the peer's flow-control window has room for these
             // bytes, so this records the peer accepting them rather than this side wanting to send.
             self.send_progress.record_accepted();
@@ -417,17 +415,30 @@ impl FrameWriter {
         Ok(())
     }
 
+    /// Hands the stream `data`, which fits the capacity it was assigned. Only a stream that ended
+    /// after that assignment refuses it, so the report names what ended it above the refusal.
+    fn send_granted(
+        &mut self,
+        data: Bytes,
+        end_stream: bool,
+    ) -> Result<(), Report<TransportError>> {
+        match self.stream.send_data(data, end_stream) {
+            Ok(()) => Ok(()),
+            Err(refusal) => Err(Report::new(refusal).change_context(self.ended())),
+        }
+    }
+
     /// What ended this direction before it took all of a frame. HTTP/2 only says that the direction
     /// takes no more, and keeps the peer's reset or the connection's failure beside it.
-    fn ended(&mut self) -> Report<TransportError> {
+    fn ended(&mut self) -> TransportError {
         let mut context = Context::from_waker(Waker::noop());
-        Report::new(match self.stream.poll_reset(&mut context) {
+        match self.stream.poll_reset(&mut context) {
             Poll::Ready(Ok(reason)) => TransportError::from(h2::Error::from(reason)),
             Poll::Ready(Err(error)) => TransportError::from(error),
             Poll::Pending => TransportError::Decode(
                 "HTTP/2 stream closed while assigning send capacity".to_string(),
             ),
-        })
+        }
     }
 
     /// Half-close this direction. The peer sees the frame sequence end here.

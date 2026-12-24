@@ -377,7 +377,7 @@ async fn a_holder_confirms_a_forget_once_its_stored_list_leaves_the_key_out() {
     assert!(matches!(
         holder.release(&beta).await,
         Ok(PartitionTransitionAnswer::Claim(
-            PartitionClaimOutcome::Released(_)
+            PartitionClaimOutcome::Released { .. }
         ))
     ));
     let memory = HeldBulkMemory::hold(&holder.unit.executor);

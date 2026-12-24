@@ -257,6 +257,19 @@ pub(crate) enum ConnectorDeclarationIssue {
         entity: EmitterEntityKind,
         reason: &'static str,
     },
+    /// A decimal field or list element whose declared precision is above the store's limit.
+    #[error(
+        "{section} key '{key}' has {decimal}{elements}, but {entity} holds at most {maximum_digits} decimal digits",
+        elements = if *nested { " elements" } else { "" }
+    )]
+    StoreDecimalPrecision {
+        section: nervix_models::MappedValueSection,
+        key: String,
+        entity: EmitterEntityKind,
+        decimal: nervix_models::DecimalType,
+        maximum_digits: u8,
+        nested: bool,
+    },
     #[error("{0}")]
     Envelope(nervix_models::EnvelopeDeclarationError),
     #[error(

@@ -68,6 +68,7 @@ async fn a_graceful_relay_task_stop_waits_past_its_report_threshold_for_the_task
         unit: Unit::SINGLE,
         task,
         commands,
+        change_turn: crate::runtime::state_change::ChangeTurn::default(),
     };
     let stopping = nervix_primitives::task::spawn(
         state.stop(crate::runtime::TaskStopWait::Finish { report_after }),
@@ -118,6 +119,7 @@ async fn an_enforced_relay_task_stop_ends_a_task_that_would_never_end_at_once() 
         unit: Unit::SINGLE,
         task: nervix_primitives::task::spawn(std::future::pending()),
         commands,
+        change_turn: crate::runtime::state_change::ChangeTurn::default(),
     };
     state
         .stop(crate::runtime::TaskStopWait::Now)
@@ -149,6 +151,7 @@ async fn a_relay_task_still_finishing_when_its_stop_limit_passes_is_ended_and_re
         unit: Unit::SINGLE,
         task: nervix_primitives::task::spawn(std::future::pending()),
         commands,
+        change_turn: crate::runtime::state_change::ChangeTurn::default(),
     };
     let started = nervix_primitives::time::Instant::now();
     let state_error = state

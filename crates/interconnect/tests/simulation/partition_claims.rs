@@ -16,8 +16,9 @@ use nervix_interconnect::{
     UnitPartitionHoldings,
 };
 use nervix_models::{
-    BranchKeyFingerprint, NodeRef, ParametrizerName, PartitionEpochNumber, RemoteRuntimeField,
-    RemoteRuntimeRecordMetadata, RemoteRuntimeValue, Timestamp, Unit,
+    BranchKeyFingerprint, CheckpointLineage, HolderStart, NodeRef, ParametrizerName,
+    PartitionEpochNumber, RemoteRuntimeField, RemoteRuntimeRecordMetadata, RemoteRuntimeValue,
+    Timestamp, Unit,
 };
 use nervix_primitives::time::Instant;
 
@@ -100,13 +101,19 @@ fn forget() -> StateClaimRequest {
 }
 
 /// The row the holder releases: the same every time it is asked, since it keeps the row until it
-/// is told to forget it.
-fn released_row() -> ReleasedRow {
-    ReleasedRow {
-        batch: vec![0xff, 0xff, 0xff, 0xff, 7, 11, 13],
-        metadata: RemoteRuntimeRecordMetadata {
-            ingested_at_low_watermark: Timestamp::from_unix_nanos(10),
-            ingested_at_high_watermark: Timestamp::from_unix_nanos(20),
+/// is told to forget it and does not start anew meanwhile.
+fn released_row() -> PartitionClaimOutcome {
+    PartitionClaimOutcome::Released {
+        key: ReleasedKey::Row(ReleasedRow {
+            batch: vec![0xff, 0xff, 0xff, 0xff, 7, 11, 13],
+            metadata: RemoteRuntimeRecordMetadata {
+                ingested_at_low_watermark: Timestamp::from_unix_nanos(10),
+                ingested_at_high_watermark: Timestamp::from_unix_nanos(20),
+            },
+        }),
+        start: HolderStart {
+            lineage: CheckpointLineage::new(4),
+            sequence: 1,
         },
     }
 }
@@ -250,11 +257,7 @@ fn claim_through_hold_and_partition(run: ScenarioRun) -> Result<(), SimulationEr
                                                     .assured("the holder keeps its reply hold");
                                             }
                                             if kept {
-                                                PartitionTransitionAnswer::Claim(
-                                                    PartitionClaimOutcome::Released(
-                                                        ReleasedKey::Row(released_row()),
-                                                    ),
-                                                )
+                                                PartitionTransitionAnswer::Claim(released_row())
                                             } else {
                                                 PartitionTransitionAnswer::Claim(
                                                     PartitionClaimOutcome::NotHeld,
@@ -401,9 +404,7 @@ fn claim_through_hold_and_partition(run: ScenarioRun) -> Result<(), SimulationEr
                     };
                     assert_eq!(
                         released.result,
-                        Ok(PartitionTransitionAnswer::Claim(
-                            PartitionClaimOutcome::Released(ReleasedKey::Row(released_row()))
-                        )),
+                        Ok(PartitionTransitionAnswer::Claim(released_row())),
                         "a release asked again answers the row the holder kept"
                     );
                     trace.record(CLAIMANT, "takes the kept row from a second release");

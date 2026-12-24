@@ -32,12 +32,18 @@ use nervix_interconnect::{RemoteOperationFailure, RemoteOperationSubject};
 use super::{
     materialized_partition_moves::{
         MaterializedPartitionMoves, MovingRelayUnit, ParkedRowBatch, RelayStateCommand,
-        RowAdmission, SettledRows,
+        RowAdmission, RowClaimProgress, SettledRows,
     },
+    materialized_state::RecordMove,
     parametrizer_partition::FollowedBranch,
     partition_claims::UnitPartitionTransition,
     relay_boundary::{RelayTaskKind, RelayTaskStopError, until_branch_partition_change},
     relay_interaction::RELAY_INTERACTION_COMMAND_CAPACITY,
+    state_change::{
+        ChangeTurn,
+        lookup::{RecordLookup, UnitRecords},
+        records::RecordsChange,
+    },
     *,
 };
 
@@ -66,8 +72,11 @@ pub(super) struct RelayStateTask {
     pub(super) unit: Unit,
     pub(super) shutdown: watch::Sender<bool>,
     pub(super) task: JoinHandle<()>,
-    /// The claim steps other units of the relay ask of this one.
+    /// The claim steps other units of the relay ask of this one, and the changes statements ask of
+    /// the records it keeps.
     pub(super) commands: mpsc::Sender<RelayStateCommand>,
+    /// Where the statements that change the unit's records take turns.
+    pub(super) change_turn: ChangeTurn,
 }
 
 impl RelayStateTask {
@@ -123,9 +132,31 @@ struct RelayStateRun {
     state: MaterializedRelayStateOriginator,
     parametrizer: Option<ParametrizerName>,
     moves: Option<MaterializedPartitionMoves>,
+    /// The unit's ownership freeze and its work counts, which a claimed row's install is admitted
+    /// with: a planned move captures the unit's rows while the unit is frozen, without asking this
+    /// task.
+    freeze: OwnershipHandoffFreezeWatch,
+    counters: Arc<NodeQuiesceCounters>,
+    /// The records a statement looks for, kept while one of them is still on its way here or its
+    /// former holder still keeps a copy.
+    sought: Option<RecordLookup>,
 }
 
 impl RelayStateRun {
+    /// Goes on with the records a statement looks for. Only this task's own turns change what the
+    /// lookup reads, so each turn looks again at those that had not settled.
+    fn find_records(&mut self) {
+        let Some(lookup) = self.sought.take() else {
+            return;
+        };
+        self.sought = lookup.advance(&mut UnitRecords {
+            runtime: &self.runtime,
+            unit: self.unit,
+            state: &self.state,
+            moves: self.moves.as_mut(),
+        });
+    }
+
     /// Resolves when the unit's moves can go on with what they left waiting for this node, and never
     /// while nothing waits.
     async fn moves_can_go_on(&mut self) {
@@ -345,7 +376,8 @@ impl RelayStateRun {
         ControlFlow::Continue(())
     }
 
-    /// Handles one claim step another unit asks of this one, or one claim of this unit's progress.
+    /// Handles one claim step another unit asks of this one, one claim of this unit's progress, or
+    /// one change a statement asks of the unit's records.
     async fn command(&mut self, command: RelayStateCommand) -> ControlFlow<()> {
         match command {
             RelayStateCommand::PartitionKey(request) => {
@@ -366,15 +398,73 @@ impl RelayStateRun {
                 }
                 ControlFlow::Continue(())
             }
-            RelayStateCommand::PartitionClaim(progress) => {
-                let Some(moves) = self.moves.as_mut() else {
+            RelayStateCommand::PartitionClaim(progress) => self.claim_progressed(progress).await,
+            RelayStateCommand::TransitionRetired => self.retire().await,
+            RelayStateCommand::ChangeRecords(change) => self.change_records(change).await,
+        }
+    }
+
+    /// Applies one claim's progress. A claimed row is installed as work of the unit's own, so a move
+    /// that captures the unit's rows either finds it among them or leaves it with its holder, which
+    /// forgets it only once it was installed.
+    async fn claim_progressed(&mut self, progress: RowClaimProgress) -> ControlFlow<()> {
+        let Some(moves) = self.moves.as_mut() else {
+            return ControlFlow::Continue(());
+        };
+        let install = if progress.installs_claimed_row() {
+            let Some(work) = self.freeze.begin_own_work(&self.counters) else {
+                moves.install_once_thawed(self.freeze.clone(), progress);
+                return ControlFlow::Continue(());
+            };
+            Some(work)
+        } else {
+            None
+        };
+        let settled = moves.progress(&self.runtime, progress);
+        let flow = self.settle(settled).await;
+        drop(install);
+        flow
+    }
+
+    /// Does what a statement that changes the relay's records asks of this unit, between two of its
+    /// batches.
+    async fn change_records(&mut self, change: RecordsChange) -> ControlFlow<()> {
+        match change {
+            // The task's next turn goes on with it.
+            RecordsChange::Find(lookup) => self.sought = Some(lookup),
+            RecordsChange::Drop {
+                work,
+                records,
+                ticket,
+            } => {
+                let Some(begun) = ticket.begin() else {
                     return ControlFlow::Continue(());
                 };
-                let settled = moves.progress(&self.runtime, progress);
-                self.settle(settled).await
+                let ends = match self
+                    .runtime
+                    .drop_materialized_records(&mut self.state, self.moves.as_ref(), &records)
+                    .await
+                {
+                    Ok(ends) => ends,
+                    Err(error) => {
+                        warn!(
+                            domain = self.domain.as_str(),
+                            relay = self.relay.as_str(),
+                            error = %format_args!("{error:#}"),
+                            "materialized relay assignment changed while a statement dropped \
+                             records"
+                        );
+                        return ControlFlow::Break(());
+                    }
+                };
+                if let Some(moves) = self.moves.as_mut() {
+                    moves.retain_held(self.state.read());
+                }
+                begun.finish(ends);
+                drop(work);
             }
-            RelayStateCommand::TransitionRetired => self.retire().await,
         }
+        ControlFlow::Continue(())
     }
 
     /// Ends the unit's part in its parametrizer's partition transition, which retired. The leader
@@ -398,7 +488,16 @@ impl RelayStateRun {
     /// Installs a claimed row before anything else of its key, then applies the batches its claim
     /// released, in arrival order.
     async fn settle(&mut self, settled: SettledRows) -> ControlFlow<()> {
-        let SettledRows { claimed, batches } = settled;
+        let SettledRows {
+            claimed,
+            forgotten,
+            batches,
+        } = settled;
+        if let Some(page) = forgotten {
+            for key in page.keys() {
+                self.state.note_forgotten(&key, page.holder);
+            }
+        }
         if let Some(claimed) = claimed {
             let branch = Some(claimed.key.clone());
             if let Err(error) = self
@@ -414,6 +513,16 @@ impl RelayStateRun {
                 );
                 return ControlFlow::Break(());
             }
+            // Noted before the holder can be asked to forget its copy, and also for a branch
+            // whose record here is newer than the claimed one: its holder keeps a copy just the
+            // same.
+            self.state.note_move(
+                &branch,
+                RecordMove::Claimed {
+                    origin: claimed.origin,
+                    forgotten: false,
+                },
+            );
             let revision = self.state.read().current_lsm();
             if let Some(moves) = self.moves.as_mut() {
                 moves
@@ -506,13 +615,16 @@ impl Runtime {
             NodeUnitRef::new(NodeRef::new(ModelKind::Relay, &relay), unit),
         );
         let force_flush = self.force_flush_participant(&domain, quiesce_counters.clone());
+        let change_turn = ChangeTurn::default();
+        let running = change_turn.held_by_task();
         let task = nervix_primitives::task::spawn(async move {
+            let _running = running;
             let interaction_input = RelayInteractionInput::immediate(relay.clone(), receiver);
             let mut interaction = RelayInteraction::with_commands(
                 vec![interaction_input],
                 shutdown_rx,
                 Some(force_flush),
-                Some(quiesce_counters),
+                Some(quiesce_counters.clone()),
                 command_rx,
             )
             .verified(
@@ -556,10 +668,14 @@ impl Runtime {
                 state,
                 parametrizer,
                 moves,
+                freeze: freeze_watch.clone(),
+                counters: quiesce_counters,
+                sought: None,
             };
             let mut next_holdings_recheck = Instant::now() + holdings_recheck_interval;
             'state_task: loop {
                 nervix_primitives::task::consume_budget().await;
+                run.find_records();
                 let freeze = freeze_watch.observe();
                 let frozen = freeze.is_frozen();
                 if let Some(moves) = run.moves.as_mut() {
@@ -671,6 +787,7 @@ impl Runtime {
             shutdown,
             task,
             commands,
+            change_turn,
         }
     }
 }

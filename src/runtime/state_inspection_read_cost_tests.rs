@@ -437,8 +437,6 @@ async fn measure_filtered() {
                                 filter: compiled.clone(),
                                 partition: 0,
                                 payload_columns: 2,
-                                low_watermark_col: 2,
-                                high_watermark_col: 3,
                                 now: Timestamp::from_unix_nanos(10_000),
                             }),
                             reply: crate::runtime::MaterializedPageReply::Local,

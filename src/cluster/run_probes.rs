@@ -5,8 +5,8 @@
 //! - **Owns.** Publishing the run probes to whoever judges by them, gathering what this node knows
 //!   first-hand of each member's run (what its probes say, and whether it advertised that it is
 //!   terminating), listing the runs that answer but gossip does not, waiting for another set of
-//!   runs to answer, and the watch of the probes a relay sender keeps to learn when this node can no
-//!   longer reach a run.
+//!   runs to answer, and the watch of the probes a relay sender keeps, and a statement that was
+//!   called off takes, to learn when this node can no longer reach a run.
 //! - **Depends on.** The probe owner, the local run's identity, the gossip view availability is
 //!   composed from and each run's own advertisement.
 //! - **Must not know.** Raft, recorded verdicts or schedules.
@@ -191,8 +191,9 @@ async fn until_followed_run_unreachable(
     }
 }
 
-/// What a relay sender keeps of this node's run probes from the moment its node attaches to its
-/// cluster: their channel, which it keeps open, and the interval they are judged by.
+/// What tells its holder when this node can no longer reach a run: the channel of this node's run
+/// probes, which it keeps open, and the interval they are judged by. A relay sender keeps one from
+/// the moment its node attaches to its cluster.
 #[derive(Clone)]
 pub(crate) struct RunProbesWatch {
     probes: watch::Sender<RunProbes>,
@@ -302,9 +303,10 @@ impl ClusterHandle {
         self.run_probes.subscribe()
     }
 
-    /// The run probes as a relay sender keeps them, taken once as its node attaches to its
-    /// cluster, so a delivery still asking an owner that failover replaced can end once this
-    /// node's probes cannot reach that owner.
+    /// The run probes for whoever waits for an answer only as long as this node reaches the run it
+    /// comes from. A relay sender takes them once as its node attaches to its cluster, so a delivery
+    /// still asking an owner that failover replaced can end once this node's probes cannot reach
+    /// that owner. A statement that was called off takes them to end without an owner's answer.
     pub(crate) fn run_probes_watch(&self) -> RunProbesWatch {
         RunProbesWatch {
             probes: self.run_probes.clone(),

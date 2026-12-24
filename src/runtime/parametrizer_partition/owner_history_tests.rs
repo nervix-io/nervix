@@ -440,7 +440,7 @@ async fn a_replaced_partition_answers_no_claim_of_its_keys() {
     assert!(
         matches!(
             released,
-            PartitionTransitionAnswer::Claim(PartitionClaimOutcome::Released(_))
+            PartitionTransitionAnswer::Claim(PartitionClaimOutcome::Released { .. })
         ),
         "the owner hands the key's branch over, found {released:?}"
     );

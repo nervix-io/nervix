@@ -32,15 +32,19 @@ use nervix_primitives::{
 };
 
 use super::{
-    materialized_partition_moves::{RowClaimProgress, RowHolderRequest, RowHolderStep},
+    materialized_partition_moves::{RowClaimProgress, RowHolderRequest, RowHolderStep, TakenRow},
     materialized_state::MaterializedRelayStateRead,
     partition_holdings::ask_holder,
+    stored_revision::StoredRevision,
     *,
 };
 #[cfg(feature = "shuttle")]
 use crate::runtime::test_fixtures::let_the_raced_work_go_on;
 use crate::{
-    runtime::{single_worker_executor, test_fixtures::inherited_tenant_key},
+    runtime::{
+        single_worker_executor,
+        test_fixtures::{TestUnitFreeze, holder_start, inherited_tenant_key},
+    },
     runtime_ack::AckSet,
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
@@ -83,85 +87,32 @@ fn partitioning(count: u16) -> RelayPartitioning {
 #[nervix_primitives::test]
 async fn a_retired_transition_applies_the_batch_its_materialized_unit_parked() {
     let runtime = Runtime::default();
-    let domain = domain("default");
-    install_unpaced_test_domain(&runtime, &domain);
-    let relay = named::<RelayName>("profiles");
-    let unit = Unit::partition(5);
-    // Unit 5 of a parametrizer growing from four partitions to eight: four placed `beta` in unit 1.
-    let transition = UnitPartitionTransition {
-        parametrizer: named("by_tenant"),
-        epoch: PartitionEpochNumber::FIRST.next(),
-        current: partitioning(8),
-        previous: partitioning(4),
+    let ClaimantFixture {
         unit,
-    };
-    let schema = test_schema(&[("value", ParseAsType::I64)]);
-    let mut assignment = runtime.replicated_materialized_stream_state(
-        RuntimeStatePlacement {
-            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
-            domain: domain.clone(),
-            state: RuntimeState::MaterializedRelay {
-                schema: SchemaFingerprint::from_digest([7; 32]),
-            },
-            kind: ModelKind::Relay,
-            identifier: ModelName::from(&relay),
-            unit,
-            branch_key: None,
-        },
-        schema.arrow_schema(),
-        None,
-        Vec::new(),
-        None,
-    );
-    let state = assignment
-        .originator
-        .take()
-        .expect("branch-local state should grant authoritative access");
-    let read = state.read().clone();
-    let broadcast = RelayBroadcast::with_capacity(nonzero_capacity(2));
-    let task = runtime.spawn_relay_state_task(
-        &domain,
-        RelayStateTaskSpec {
-            relay: relay.clone(),
-            unit,
-            partitioning: partitioning(8),
-            state,
-            parametrizer: None,
-            receiver: RelayRuntimeFanIn::new(broadcast.new_receiver()),
-            transition: Some(transition.clone()),
-            parked_capacity: 2,
-        },
-    );
+        transition,
+        task,
+        input,
+        read,
+        schema,
+    } = start_claimant(&runtime).await;
+    let domain = &unit.entity.domain;
     let held = || {
-        runtime.partition_transition_holdings(&domain, &transition.parametrizer, transition.epoch)
+        runtime.partition_transition_holdings(domain, &transition.parametrizer, transition.epoch)
     };
-    timeout(Duration::from_secs(30), async {
-        while held().is_empty() {
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the unit publishes its holdings once it starts in the transition");
 
     let beta = string_branch_key("tenant", "beta");
-    broadcast
+    input
         .broadcast(
-            RelayRecordBatch::single(
-                schema.clone(),
-                beta.clone(),
-                test_runtime_row([("value".to_string(), RuntimeValue::I64(1))])
-                    .with_ingested_at_watermarks(Timestamp::from_unix_nanos(1)),
-                AckSet::empty(),
-            )
-            .expect("materialized batch should build"),
+            RelayRecordBatch::single(schema, beta.clone(), relay_row(1, 1), AckSet::empty())
+                .expect("materialized batch should build"),
         )
         .await
         .expect("materialized batch should queue");
     // No unit of the previous count answers in this runtime, so the batch waits for the catalog
     // of the rows they hold, holding its work. It is the work of this unit, whose move waits for it.
     let counters = runtime.unit_quiesce_counters(
-        &domain,
-        NodeUnitRef::new(NodeRef::new(ModelKind::Relay, &relay), unit),
+        domain,
+        NodeUnitRef::new(unit.entity.node.clone(), unit.unit),
     );
     timeout(Duration::from_secs(30), async {
         while counters.outstanding_work() == 0 {
@@ -197,6 +148,138 @@ async fn a_retired_transition_applies_the_batch_its_materialized_unit_parked() {
     .expect("relay state task should stop");
 }
 
+/// A planned move captures the rows of a unit while the unit is frozen. A row another unit gives
+/// this one meanwhile would stay behind with this owner, and its holder would be told to forget it.
+/// The frozen unit leaves it with its holder, and takes it in once the freeze ends.
+#[nervix_primitives::test]
+async fn a_frozen_materialized_unit_takes_in_a_claimed_row_only_once_its_freeze_ends() {
+    let runtime = Runtime::default();
+    let claimant = start_claimant(&runtime).await;
+    let beta = string_branch_key("tenant", "beta");
+    let claimed = || {
+        let transition = &claimant.transition;
+        let holdings = runtime.partition_transition_holdings(
+            &claimant.unit.entity.domain,
+            &transition.parametrizer,
+            transition.epoch,
+        );
+        let [unit] = holdings.as_slice() else {
+            panic!("the one unit in the transition publishes its holdings");
+        };
+        unit.counts.claimed
+    };
+    let freeze = TestUnitFreeze::of(&runtime, claimant.unit.clone());
+
+    let report = RowClaimProgress::Claimed {
+        key: beta.clone().assured("a tenant forms a branch key"),
+        holder: Unit::partition(1),
+        result: Ok(Some(TakenRow {
+            row: relay_row(41, 1),
+            start: holder_start(1),
+        })),
+    };
+    let taken = claimant
+        .task
+        .commands
+        .send(RelayStateCommand::PartitionClaim(report))
+        .await;
+    assert!(taken.is_ok(), "the unit takes its claim's report");
+    // The unit answers its commands in order, so it has handled the report once it answers this.
+    let subject = PartitionClaimSubject {
+        domain: claimant.unit.entity.domain.clone(),
+        entity: claimant.unit.entity.node.clone(),
+        epoch: claimant.transition.epoch,
+        holder: claimant.unit.unit,
+        claimant: Unit::partition(1),
+    };
+    let lambda = string_branch_key("tenant", "lambda");
+    let answer = timeout(
+        Duration::from_secs(30),
+        runtime.release_materialized_row(&claimant.task.commands, &subject, &lambda),
+    )
+    .await
+    .assured("a frozen unit answers its commands")
+    .assured("the unit runs in the epoch it is asked in");
+    assert_eq!(answer, PartitionClaimOutcome::NotHeld);
+    assert!(
+        claimant.read.record(&beta).is_none(),
+        "a frozen unit's rows stay as its move captures them"
+    );
+    assert_eq!(claimed(), 0, "the row still belongs to its holder");
+
+    freeze.lift();
+    until_rows(&claimant.read, || claimant.read.record(&beta).is_some()).await;
+    // The holdings follow the row, before the holder is asked to forget it.
+    timeout(Duration::from_secs(30), async {
+        while claimed() == 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .assured("the unit claims the row once its freeze ended");
+    claimant
+        .task
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
+        })
+        .await
+        .assured("the state task stops");
+}
+
+/// A running unit that takes over rows from the units of a smaller partition count.
+struct ClaimantFixture {
+    unit: DomainNodeUnitRef,
+    transition: UnitPartitionTransition,
+    task: RelayStateTask,
+    input: RelayBroadcast<RelayRecordBatch>,
+    read: MaterializedRelayStateRead,
+    schema: Arc<CompiledSchema>,
+}
+
+/// Starts unit 5 of a parametrizer growing from four partitions to eight, without a row, and waits
+/// until it takes part in the transition. Four partitions placed `beta` in unit 1.
+async fn start_claimant(runtime: &Runtime) -> ClaimantFixture {
+    let domain = domain("default");
+    install_unpaced_test_domain(runtime, &domain);
+    let unit = Unit::partition(5);
+    let transition = UnitPartitionTransition {
+        parametrizer: named("by_tenant"),
+        epoch: PartitionEpochNumber::FIRST.next(),
+        current: partitioning(8),
+        previous: partitioning(4),
+        unit,
+    };
+    let PreparedUnit {
+        mut spec,
+        input,
+        read,
+        persistence,
+        schema,
+    } = prepare_unit(runtime, &domain, transition.clone(), []).await;
+    drop(persistence);
+    spec.parametrizer = None;
+    let entity = NodeRef::new(ModelKind::Relay, &spec.relay).in_domain(&domain);
+    let task = runtime.spawn_relay_state_task(&domain, spec);
+    timeout(Duration::from_secs(30), async {
+        while runtime
+            .partition_transition_holdings(&domain, &transition.parametrizer, transition.epoch)
+            .is_empty()
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .assured("the unit publishes its holdings once it starts in the transition");
+    ClaimantFixture {
+        unit: DomainNodeUnitRef::new(entity, unit),
+        transition,
+        task,
+        input,
+        read,
+        schema,
+    }
+}
+
 struct HolderFixture {
     task: RelayStateTask,
     input: RelayBroadcast<RelayRecordBatch>,
@@ -224,6 +307,25 @@ fn request_beta_release(
             .release_materialized_row(&commands, &subject, &beta)
             .await
     })
+}
+
+/// Asks the unit behind `commands` to forget beta's row, and returns the wait for the save that
+/// leaves the row out once the unit has taken the forget.
+async fn forget_beta(
+    commands: &mpsc::Sender<RelayStateCommand>,
+    subject: &PartitionClaimSubject,
+) -> Result<StoredRevision, RemoteOperationFailure> {
+    let beta = string_branch_key("tenant", "beta").assured("a tenant forms a branch key");
+    ask_holder(commands, subject, |reply| {
+        RelayStateCommand::PartitionKey(RowHolderRequest {
+            epoch: subject.epoch,
+            step: RowHolderStep::Forget {
+                keys: vec![PartitionCatalogKey::from(&beta)],
+                reply,
+            },
+        })
+    })
+    .await
 }
 
 fn gamma_batch(schema: &Arc<CompiledSchema>) -> RelayRecordBatch {
@@ -478,6 +580,63 @@ async fn prepare_inherited_holder(
     }
 }
 
+/// A planned move captures a holder's rows while the unit is frozen, and the unit's next owner
+/// restores them. A row the unit forgot after the capture would be held there again, with nobody
+/// left to ask for its end. The frozen unit still gives the row to its claimant, whose own move may
+/// wait for it, and forgets its copy only once the freeze ends.
+#[nervix_primitives::test]
+async fn a_frozen_holder_gives_a_row_away_and_forgets_it_only_once_its_freeze_ends() {
+    let budget = Duration::from_secs(30);
+    let runtime = Runtime::default();
+    let holder = start_holder(&runtime, None).await;
+    let beta = string_branch_key("tenant", "beta");
+    let forget = || timeout(budget, forget_beta(&holder.task.commands, &holder.subject));
+    let entity = holder.subject.entity.in_domain(&holder.subject.domain);
+    let freeze = TestUnitFreeze::of(
+        &runtime,
+        DomainNodeUnitRef::new(entity, holder.subject.holder),
+    );
+
+    let released = timeout(
+        budget,
+        runtime.release_materialized_row(&holder.task.commands, &holder.subject, &beta),
+    )
+    .await
+    .assured("a frozen unit answers a release");
+    assert!(
+        matches!(released, Ok(PartitionClaimOutcome::Released { .. })),
+        "{released:?}"
+    );
+    let forgotten = forget().await.assured("a frozen unit answers a forget");
+    assert!(
+        matches!(forgotten, Err(RemoteOperationFailure::NotReady { .. })),
+        "a frozen unit is not ready to forget a row"
+    );
+    assert!(
+        holder.read.record(&beta).is_some(),
+        "a frozen unit's rows stay as its move captures them"
+    );
+
+    // The move is given up, which changes nothing the unit holds. The refused claimant asks again
+    // only once what the unit publishes changed.
+    let mut published = runtime.inner.partition_holdings.subscribe();
+    freeze.lift();
+    timeout(budget, published.changed())
+        .await
+        .assured("the unit publishes its holdings again once its freeze ended")
+        .assured("the node keeps the registry of its units' holdings");
+    let forgotten = forget().await.assured("the unit answers a forget");
+    assert!(forgotten.is_ok(), "the unit takes the forget it refused");
+    assert!(holder.read.record(&beta).is_none());
+    holder
+        .task
+        .stop(crate::runtime::TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
+        })
+        .await
+        .assured("the state task stops");
+}
+
 #[nervix_primitives::test]
 async fn a_materialized_row_release_waits_for_bulk_room_beside_other_input_and_commands() {
     let budget = Duration::from_secs(30);
@@ -534,7 +693,10 @@ async fn a_materialized_row_release_waits_for_bulk_room_beside_other_input_and_c
         .assured("the holder releases the row");
     assert!(matches!(
         released,
-        PartitionClaimOutcome::Released(ReleasedKey::Row(_))
+        PartitionClaimOutcome::Released {
+            key: ReleasedKey::Row(_),
+            ..
+        }
     ));
     holder
         .task
@@ -1155,6 +1317,30 @@ async fn a_materialized_unit_deletes_the_row_of_the_branch_its_partition_removes
     .assured("the state task stops");
 }
 
+/// What the state task of the relay's one unit runs with, outside a partition transition.
+fn whole_relay_run(
+    runtime: &Runtime,
+    domain: &DomainName,
+    relay: RelayName,
+    state: MaterializedRelayStateOriginator,
+) -> RelayStateRun {
+    let unit = NodeUnitRef::new(NodeRef::new(ModelKind::Relay, &relay), Unit::SINGLE);
+    let frozen = DomainNodeUnitRef::new(unit.node.in_domain(domain), unit.unit);
+    RelayStateRun {
+        runtime: runtime.clone(),
+        domain: domain.clone(),
+        relay,
+        unit: Unit::SINGLE,
+        partitioning: RelayPartitioning::Whole,
+        state,
+        parametrizer: Some(named("by_tenant")),
+        moves: None,
+        freeze: OwnershipHandoffFreezeWatch::for_unit(runtime, frozen),
+        counters: runtime.unit_quiesce_counters(domain, unit),
+        sought: None,
+    }
+}
+
 /// The partition removes acme while a batch of acme reaches its materialized relay unit, which
 /// already holds acme's row. Whichever comes first, once the unit has followed the removal it holds
 /// no row of acme: a write taken before the removal is deleted with the branch, and a write taken
@@ -1208,16 +1394,7 @@ fn shuttle_a_materialized_relay_keeps_no_row_of_a_branch_its_partition_removed()
                 let mut changes = runtime
                     .branch_partition_changes(&domain, &named("by_tenant"), Unit::SINGLE)
                     .assured("the test partition is installed");
-                let mut run = RelayStateRun {
-                    runtime: runtime.clone(),
-                    domain: domain.clone(),
-                    relay,
-                    unit: Unit::SINGLE,
-                    partitioning: RelayPartitioning::Whole,
-                    state,
-                    parametrizer: Some(named("by_tenant")),
-                    moves: None,
-                };
+                let mut run = whole_relay_run(&runtime, &domain, relay, state);
                 let remover = nervix_primitives::task::spawn(async move {
                     partition.publish(
                         2,
@@ -1283,16 +1460,7 @@ async fn a_materialized_relay_keeps_its_rows_while_its_partition_table_cannot_be
         .take()
         .expect("the unit can update the relay rows");
     let read = state.read().clone();
-    let mut run = RelayStateRun {
-        runtime: runtime.clone(),
-        domain: domain.clone(),
-        relay,
-        unit: Unit::SINGLE,
-        partitioning: RelayPartitioning::Whole,
-        state,
-        parametrizer: Some(named("by_tenant")),
-        moves: None,
-    };
+    let mut run = whole_relay_run(&runtime, &domain, relay, state);
     let batch = RelayRecordBatch::single(schema, acme.clone(), relay_row(1, 1), AckSet::empty())
         .expect("the row builds");
 

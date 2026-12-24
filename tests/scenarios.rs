@@ -335,6 +335,7 @@ mod session_settings;
 mod session_tls;
 mod standalone_transaction;
 mod start_placement;
+mod state_changes;
 mod storage_keys;
 mod storage_keys_metadata;
 mod store_encodings;
@@ -878,6 +879,10 @@ struct ScenarioWorld {
     background_plexus: Option<AbortOnDropHandle<Result<String, String>>>,
     /// A DESCRIBE a client runs in the background, with the parts it streamed so far.
     background_describe: Option<describe_summary::BackgroundDescribe>,
+    /// A change of state rows a client runs in the background, which a step can interrupt.
+    background_state_change: Option<state_changes::BackgroundStateChange>,
+    /// Events tenants post beside the statements of the scenario, and then what arrived of them.
+    posted_events: Option<state_changes::PostedEvents>,
     /// Background Plexus executions a scenario names, so that several statements can wait at
     /// once, such as a STOP and a change that both wait for one node.
     named_background_plexus: BTreeMap<String, AbortOnDropHandle<Result<String, String>>>,
@@ -38877,6 +38882,35 @@ async fn when_http_payload_is_posted_to_node(
         .expect("failed to post http payload");
 }
 
+/// Posts each line of the step's text as one payload to `node_id`, the next one once the endpoint has
+/// answered the last.
+#[when(
+    expr = "http payloads are posted in order to node {string} with host {string} path {string}"
+)]
+async fn when_http_payloads_are_posted_in_order_to_node(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    host: String,
+    path: String,
+    #[step] step: &Step,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let payloads = expand_placeholders(world, docstring(step));
+    append_cucumber_log_line(&format!(
+        "http publish in order: node={node_id} host={host} path={path} payloads={payloads:?}"
+    ));
+    for payload in payloads.lines().map(str::trim) {
+        nervix_primitives::task::consume_budget().await;
+        world
+            .cluster()
+            .publish_http(&node_id, &host, &path, payload)
+            .await
+            .expect("failed to post http payload");
+    }
+}
+
 /// How long a post the endpoint answered as temporarily unavailable waits before it asks again.
 const UNAVAILABLE_HTTP_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -43973,6 +44007,13 @@ impl IcebergTableFixture {
                 false,
             )));
         }
+        if column_type.starts_with("DECIMAL<") {
+            let fields = client_producers::expected_fields(&format!("value {column_type}"));
+            return nervix_models::SchemaField::arrow_schema(&fields)
+                .field(0)
+                .data_type()
+                .clone();
+        }
         match column_type {
             "STRING" => ArrowDataType::Utf8,
             "I32" => ArrowDataType::Int32,
@@ -44101,6 +44142,10 @@ fn iceberg_array_value(
         )),
         ArrowDataType::Timestamp(ArrowTimeUnit::Microsecond, _) => Ok(serde_json::Value::from(
             iceberg_array::<TimestampMicrosecondArray>(array, field_name)?.value(row_index),
+        )),
+        ArrowDataType::Decimal128(_, _) => Ok(serde_json::Value::from(
+            iceberg_array::<arrow_array::Decimal128Array>(array, field_name)?
+                .value_as_string(row_index),
         )),
         ArrowDataType::List(_) => iceberg_list_values(
             iceberg_array::<ListArray>(array, field_name)?.value(row_index),

@@ -224,6 +224,14 @@ Inherited transitions locate retained keys and materialized rows on demand by th
 origins and epochs. They retain holding units across subsequent topology changes and select the
 newest installed copy before reading or resuming a key.
 
+`DELETE ... STATE` changes a key once, in whichever partition holds its state when the statement
+reaches it. The statement asks the partitions that still hold moving keys first and the partitions
+the keys belong in after them, and waits for a key that is being handed over. Where a producer
+places the keys, two partitions can each keep rows of one key, and the statement changes both. [While
+The Partition Count Changes](state-inspection.md#while-the-partition-count-changes) describes the
+order. A statement that was already running when the partition count changes ends as cancelled
+instead.
+
 `SHOW DEDUPLICATOR ... STATE` and `SHOW WINDOW PROCESSOR ... STATE` list a moving key under
 exactly one partition: its holder until the claimant installs the key, and the claimant from then
 on. The holder's retained checkpoint remains available for transfer until forget completes, and
@@ -523,6 +531,8 @@ Current semantics:
 - persisted snapshots are replicated to scheduler-selected state replicas
 - when the parametrizer partition removes a branch, by its TTL or by the limit, Nervix deletes the
   branch's materialized entry and replicates that deletion
+- [`DELETE RELAY ... MATERIALIZED STATE record`](#delete-materialized-records) deletes entries while
+  their branches live on, and the next record of a branch creates its entry again
 
 Because watermark and timestamp metadata travel alongside rows inside relay batches, batching does not change `LAST BY TIMESTAMP` semantics. Materialized state still compares records using the preserved runtime metadata for each row.
 
@@ -631,6 +641,40 @@ state when the domain is stopped. The count request has a row limit of zero. An 
 answer produces a refusal for each count, such as `partition 2: rows: unavailable (owner_unavailable)`.
 If the buffer-metrics request fails, the description still shows the state summary and marks buffer
 metrics as unavailable.
+
+### Delete Materialized Records
+
+A wrong record stays the relay's newest record of its branch until the source sends a newer one.
+Delete it to take it away at once:
+
+```plexus
+DELETE RELAY events MATERIALIZED STATE record WHERE branch.tenant = 'alpha';
+```
+
+The relay drops the records the condition selects. The branches live on, and records already on their
+way through the relay are not touched. The condition reads the columns that [`SHOW RELAY ...
+MATERIALIZED STATE record`](#inspect-materialized-state) lists, so the same condition in a `SHOW`
+lists beforehand the records that will go. Without `WHERE` every branch loses its record. A relay
+without materialized state refuses the statement.
+
+A branch without a record is one whose first record has not arrived yet. A consumer with `REQUIRED
+WAIT` holds its next message until a record arrives, one with `REQUIRED SKIP` skips the message, one
+with `DEFAULT` takes its default, and a generator finds nothing to sample. The next record of the
+branch creates the entry again, whatever its timestamp is, because nothing is left to compare it
+with. A record that arrives between the check of the condition and the removal stays when it is the
+newer one.
+
+The reply says how many records went in all, and gives one line for each partition where the relay
+has partitions, with the branches it examined and the records that went. The statement waits while
+the domain is stopped and for a partition whose node is gone. Ctrl-C, the end of the session or
+`CANCEL AFTER <duration>` ends it early. The records that went by then stay deleted, and the reply
+names the partitions that did not finish. The records go from memory at once and from the saved
+state with the next snapshot, so a record can come back when the node that ran the partition is lost
+before that. [Changing State](state-inspection.md#changing-state) describes this, alterations and
+moves that meet the statement, and the complete reply. The statement cannot be part of a `BEGIN ...
+COMMIT` transaction.
+
+### Describe A Relay's State
 
 `DESCRIBE RELAY <relay> WHERE (...)` is answered only by the current owner of the key's partition
 and reports owner-authoritative branch existence and buffer metrics. A partitioned relay
