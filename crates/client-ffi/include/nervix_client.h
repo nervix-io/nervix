@@ -719,7 +719,7 @@ typedef enum nx_sync_wait_kind {
     /* A server to run it: none did. */
     NX_SYNC_WAIT_NO_OWNER = 1,
     /* The server that runs it, which had not begun to save it: it took the partition over, started
-     * it, or could not be reached. */
+     * it, handed it to another server, or could not be reached. */
     NX_SYNC_WAIT_OWNER = 2,
     /* The server that runs it, which was saving some of its states. */
     NX_SYNC_WAIT_SAVE = 3,

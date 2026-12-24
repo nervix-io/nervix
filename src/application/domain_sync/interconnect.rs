@@ -31,7 +31,7 @@ use nervix_interconnect::{
     domain_sync::{UnitCopyRequest, UnitCopyStatus, UnitSyncRequest, UnitSyncStatus},
 };
 use nervix_models::{
-    CheckpointLineage, ClusterNodeName, CoordinationIdentity, DomainName, NodeUnitRef,
+    ClusterNodeName, CoordinationIdentity, DomainName, NodeUnitRef, PartitionOwnership,
     PartitionSyncLevel, SyncWait,
 };
 use nervix_primitives::sync::watch;
@@ -50,8 +50,8 @@ use crate::{
 pub(super) struct AskedUnit<'a> {
     pub(super) domain: &'a DomainName,
     pub(super) unit: &'a NodeUnitRef,
-    /// The history the server owns the unit under.
-    pub(super) lineage: CheckpointLineage,
+    /// How the server owns the unit.
+    pub(super) ownership: PartitionOwnership,
     pub(super) level: PartitionSyncLevel,
 }
 
@@ -172,7 +172,7 @@ impl SessionServiceImpl {
                 server: self.inner.consensus.local_node_id(),
                 domain: asked.domain,
                 unit: asked.unit,
-                lineage: asked.lineage,
+                ownership: asked.ownership,
                 durable: asked.level.is_durable(),
             };
             let saved = self
@@ -287,7 +287,7 @@ impl SessionServiceImpl {
         let asked = AskedUnit {
             domain: &request.domain,
             unit: &request.unit,
-            lineage: request.lineage,
+            ownership: request.ownership,
             level: request.level,
         };
         self.sync_unit(asked, progress).await;

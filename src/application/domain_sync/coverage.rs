@@ -29,8 +29,8 @@ use meticulous::OptionExt as _;
 use nervix_consensus::CommittedDomain;
 use nervix_models::{
     CheckpointLineage, ClusterNodeIncarnation, ClusterNodeName, DomainSchedule, DomainStatus,
-    NodeRef, NodeUnitRef, OwnershipStateComponent, OwnershipStateRecoveryOutcome,
-    OwnershipTransition, ParametrizerName, PartitionSyncLevel, ScheduledNode, ScheduledUnit,
+    NodeRef, NodeUnitRef, OwnershipStateComponent, OwnershipStateRecoveryOutcome, ParametrizerName,
+    PartitionOwnership, PartitionSyncLevel, ScheduledNode, ScheduledUnit,
 };
 
 /// One partition a `SYNC` covers.
@@ -57,8 +57,8 @@ impl CoveredPartition {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PartitionQuestion {
     pub(super) server: ClusterNodeName,
-    /// The history the server owns the partition's state under.
-    pub(super) lineage: CheckpointLineage,
+    /// How the server owns the partition.
+    pub(super) ownership: PartitionOwnership,
     pub(super) level: PartitionSyncLevel,
     /// The round of questions this one belongs to.
     round: u64,
@@ -71,6 +71,8 @@ pub(super) enum PartitionNeed {
     Ask(PartitionQuestion),
     /// No server runs the partition. `last` did before, and saved it when it gave it up.
     Nobody { last: Option<ClusterNodeName> },
+    /// The partition is what `server` keeps, and that server has not committed its run yet.
+    NotBegun { server: ClusterNodeName },
     /// The level counts copies only, and no other server ever copies what `server` keeps.
     Nothing { server: ClusterNodeName },
     /// `last` ran the partition, and what replaced it need not hold what `last` held.
@@ -83,7 +85,7 @@ struct AskedServer {
     server: ClusterNodeName,
     /// The run of the server. What it holds in memory ends with it.
     run: ClusterNodeIncarnation,
-    lineage: CheckpointLineage,
+    ownership: PartitionOwnership,
     /// The latest hand-over the schedule records of the partition. A later one has another id.
     handover: Option<String>,
 }
@@ -159,31 +161,6 @@ impl PartitionPlace {
         }
     }
 
-    /// Where a partition is that was `former` and that the committed revision puts on `server`, when
-    /// it is known to go on from what the server asked before held.
-    fn continued(
-        former: Option<AskedServer>,
-        server: Option<&ClusterNodeName>,
-        lineage: Option<CheckpointLineage>,
-        handover: Option<&OwnershipTransition>,
-        runs: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
-    ) -> Self {
-        // A server without a committed run, or a partition without a history, is one whose owner has
-        // not committed itself yet. Another look follows when it does.
-        if let Some(server) = server
-            && let Some(run) = runs.get(server)
-            && let Some(lineage) = lineage
-        {
-            return Self::On(AskedServer {
-                server: server.clone(),
-                run: *run,
-                lineage,
-                handover: handover.map(|handover| handover.id.clone()),
-            });
-        }
-        Self::Nowhere { last: former }
-    }
-
     /// Where a unit is that one server runs at a time.
     fn of_unit(
         former: Option<Self>,
@@ -221,14 +198,28 @@ impl PartitionPlace {
                 };
             }
         }
-        Self::continued(asked, server, lineage, handover, runs)
+        // A server without a committed run, or a unit without a history, is one whose owner has not
+        // committed itself yet. Another look follows when it does.
+        if let Some(server) = server
+            && let Some(run) = runs.get(server)
+            && let Some(lineage) = lineage
+        {
+            return Self::On(AskedServer {
+                server: server.clone(),
+                run: *run,
+                ownership: PartitionOwnership::OneServer { lineage },
+                handover: handover.map(|handover| handover.id.clone()),
+            });
+        }
+        Self::Nowhere { last: asked }
     }
 
-    /// Where the part is that `server` keeps of a unit every server runs.
+    /// Where the part is that `server` keeps of a unit every server runs. The one history the cluster
+    /// commits for such a unit is that of its first server by name, and starts over with that server,
+    /// so it says nothing about this part.
     fn of_server_part(
         former: Option<Self>,
         server: &ClusterNodeName,
-        lineage: Option<CheckpointLineage>,
         runs: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
     ) -> Self {
         let asked = match former {
@@ -244,7 +235,17 @@ impl PartitionPlace {
                 last: asked.server.clone(),
             };
         }
-        Self::continued(asked, Some(server), lineage, None, runs)
+        // A server without a committed run has not committed itself yet. Another look follows when it
+        // does.
+        let Some(run) = runs.get(server) else {
+            return Self::Nowhere { last: asked };
+        };
+        Self::On(AskedServer {
+            server: server.clone(),
+            run: *run,
+            ownership: PartitionOwnership::EveryServer,
+            handover: None,
+        })
     }
 }
 
@@ -326,8 +327,8 @@ impl SyncCoverage {
                 let on_every_server = placed.node.executes_on_every_cluster_node();
                 for (unit, placement) in &placed.placement.units {
                     let unit = NodeUnitRef::new(identity.clone(), *unit);
-                    let lineage = committed.lineages.get(&unit).copied();
                     if !on_every_server {
+                        let lineage = committed.lineages.get(&unit).copied();
                         let partition = CoveredPartition::Unit(unit);
                         let former = formerly.remove(&partition);
                         let place = PartitionPlace::of_unit(former, placement, lineage, runs);
@@ -343,7 +344,7 @@ impl SyncCoverage {
                             server: server.clone(),
                         };
                         let former = formerly.remove(&partition);
-                        let place = PartitionPlace::of_server_part(former, server, lineage, runs);
+                        let place = PartitionPlace::of_server_part(former, server, runs);
                         self.partitions.insert(partition, place);
                     }
                 }
@@ -442,8 +443,14 @@ impl SyncCoverage {
         let asked = match place {
             PartitionPlace::On(asked) => asked,
             PartitionPlace::Nowhere { last } => {
-                let last = last.as_ref().map(|last| last.server.clone());
-                return PartitionNeed::Nobody { last };
+                return match partition {
+                    CoveredPartition::Unit(_) => PartitionNeed::Nobody {
+                        last: last.as_ref().map(|last| last.server.clone()),
+                    },
+                    CoveredPartition::ServerPart { server, .. } => PartitionNeed::NotBegun {
+                        server: server.clone(),
+                    },
+                };
             }
             PartitionPlace::Lost { last } => return PartitionNeed::Lost { last: last.clone() },
         };
@@ -464,7 +471,7 @@ impl SyncCoverage {
         };
         PartitionNeed::Ask(PartitionQuestion {
             server: asked.server.clone(),
-            lineage: asked.lineage,
+            ownership: asked.ownership,
             level,
             round,
         })

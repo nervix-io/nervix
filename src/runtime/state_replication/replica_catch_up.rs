@@ -514,6 +514,11 @@ impl Runtime {
             .await
         {
             Ok(Some(received)) => received,
+            // A state begins at revision zero, and a guest that has not saved yet has no copy to
+            // give. Its first save comes with a later revision, which this node then asks for.
+            Ok(None) if step.target.lsm == 0 => {
+                return StepOutcome::Settled(Held::NothingSaved(step.target));
+            }
             Ok(None) => return StepOutcome::Settled(held),
             Err(error) => {
                 warn!(error = %format_args!("{error:#}"), "failed to sync replicated branch state");

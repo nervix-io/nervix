@@ -2,9 +2,9 @@
 //! them, through the bounded production wire codec.
 //!
 //! Layer: test harness.
-//! - **Owns.** Bounded current unit sync and unit copy questions of every level, readings of every
-//!   wait, every settling answer and refusal, their full-value oracles, and the damage done to
-//!   each encoded message.
+//! - **Owns.** Bounded current unit sync questions of every level to a unit's only owner and to one
+//!   of the servers that all run it, unit copy questions, readings of every wait, every settling
+//!   answer and refusal, their full-value oracles, and the damage done to each encoded message.
 //! - **Depends on.** The sync wire contracts, the drain exchange's frames, typed identities and
 //!   the bounded executor.
 //! - **Must not know.** How a server saves or copies a unit, or how the statement judges it.
@@ -19,7 +19,7 @@ use std::{collections::BTreeSet, num::NonZeroU32};
 use meticulous::ResultExt as _;
 use nervix_execution::Executor;
 use nervix_models::{
-    ClusterNodeName, InferencerModelFingerprint, ModelKind, ModelName, NodeRef,
+    CheckpointLineage, ClusterNodeName, InferencerModelFingerprint, ModelKind, ModelName, NodeRef,
     OwnershipStateComponent, SchemaFingerprint, Unit, WasmStateGeneration,
 };
 
@@ -40,7 +40,7 @@ const ENTITY_KINDS: [ModelKind; 4] = [
 ];
 
 /// The states a wait can name: every state a replica copies.
-const COPIED_STATES: [OwnershipStateComponent; 8] = [
+const COPIED_STATES: [OwnershipStateComponent; 9] = [
     OwnershipStateComponent::BranchAggregated,
     OwnershipStateComponent::BranchLifecycle,
     OwnershipStateComponent::Deduplicator,
@@ -49,6 +49,7 @@ const COPIED_STATES: [OwnershipStateComponent; 8] = [
     OwnershipStateComponent::WasmProcessor,
     OwnershipStateComponent::WindowProcessor,
     OwnershipStateComponent::Inferencer,
+    OwnershipStateComponent::ReordererRows,
 ];
 
 #[derive(Debug, bolero::TypeGenerator)]
@@ -61,8 +62,8 @@ struct SyncWireCase {
     lineage: u64,
     replicas: u32,
     /// Which states a mark or a wait names, one bit for each.
-    states: u8,
-    numbers: [u64; 8],
+    states: u16,
+    numbers: [u64; 9],
     cursor: [u64; 2],
     schema: [u8; 32],
     model: [u8; 32],
@@ -116,8 +117,18 @@ impl SyncWireCase {
         ]
     }
 
+    /// The ways in which a server can own the unit it is asked about.
+    fn ownerships(&self) -> [PartitionOwnership; 2] {
+        [
+            PartitionOwnership::OneServer {
+                lineage: CheckpointLineage::new(self.lineage),
+            },
+            PartitionOwnership::EveryServer,
+        ]
+    }
+
     /// Those of `choices` this case selects.
-    fn selected<Choice>(&self, choices: [Choice; 8]) -> Vec<Choice> {
+    fn selected<Choice>(&self, choices: [Choice; 9]) -> Vec<Choice> {
         choices
             .into_iter()
             .enumerate()
@@ -127,7 +138,7 @@ impl SyncWireCase {
     }
 
     /// The states a mark can name, each laid out as this case says.
-    fn marked_states(&self) -> [RuntimeState; 8] {
+    fn marked_states(&self) -> [RuntimeState; 9] {
         let schema = SchemaFingerprint::from_digest(self.schema);
         [
             RuntimeState::BranchAggregated,
@@ -144,6 +155,7 @@ impl SyncWireCase {
                 schema,
                 model: InferencerModelFingerprint::from_digest(self.model),
             },
+            RuntimeState::Reorderer { schema },
         ]
     }
 
@@ -194,16 +206,18 @@ impl SyncWireCase {
     fn questions(&self) -> Vec<DrainQuestion> {
         let mut questions = Vec::new();
         for unit in self.units() {
-            for level in self.levels() {
-                questions.push(DrainQuestion::Watch(DrainWatch::UnitSync(
-                    UnitSyncRequest {
-                        coordination: self.coordination(),
-                        domain: self.domain(),
-                        unit: unit.clone(),
-                        lineage: CheckpointLineage::new(self.lineage),
-                        level,
-                    },
-                )));
+            for ownership in self.ownerships() {
+                for level in self.levels() {
+                    questions.push(DrainQuestion::Watch(DrainWatch::UnitSync(
+                        UnitSyncRequest {
+                            coordination: self.coordination(),
+                            domain: self.domain(),
+                            unit: unit.clone(),
+                            ownership,
+                            level,
+                        },
+                    )));
+                }
             }
             for marks in self.marks() {
                 for durable in [false, true] {

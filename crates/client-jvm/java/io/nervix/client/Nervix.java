@@ -204,7 +204,7 @@ public final class Nervix {
     public enum SyncWaitKind implements Coded {
         /** A server to run it: none did. */
         NO_OWNER(1),
-        /** The server that runs it, which had not begun to save it: it took the partition over, started it, or could not be reached. */
+        /** The server that runs it, which had not begun to save it: it took the partition over, started it, handed it to another server, or could not be reached. */
         OWNER(2),
         /** The server that runs it, which was saving some of its states. */
         SAVE(3),

@@ -17,7 +17,7 @@ use std::{pin::pin, task::Poll};
 
 use futures_util::poll;
 use meticulous::ResultExt as _;
-use nervix_models::{CheckpointRevision, ModelName, NodeRef, Unit};
+use nervix_models::{CheckpointLineage, CheckpointRevision, ModelName, NodeRef, Unit};
 use nervix_primitives::time::timeout;
 
 use super::{
@@ -66,7 +66,9 @@ impl SyncedServer {
             server: &self.local,
             domain: &self.domain,
             unit,
-            lineage: self.lineage(unit),
+            ownership: PartitionOwnership::OneServer {
+                lineage: self.lineage(unit),
+            },
             durable,
         }
     }
@@ -290,7 +292,9 @@ async fn a_unit_this_server_does_not_run_yet_is_saved_once_it_does() {
         server: &server.local,
         domain: &server.domain,
         unit: &ledger,
-        lineage: CheckpointLineage::new(0),
+        ownership: PartitionOwnership::OneServer {
+            lineage: CheckpointLineage::new(0),
+        },
         durable: false,
     };
     {
@@ -334,26 +338,35 @@ async fn an_ingestor_that_has_not_started_yet_is_waited_for() {
 }
 
 /// The committed schedule a sync reads can be ahead of the one this server installed. What the
-/// server would save then belongs to an earlier history of the unit.
+/// server would save then belongs to an earlier history of the unit, or to another unit altogether.
 #[nervix_primitives::test]
-async fn a_unit_under_another_history_is_not_saved_for_the_sync() {
+async fn a_unit_the_server_owns_otherwise_is_not_saved_for_the_sync() {
     let server = SyncedServer::start(OWNER).await;
     server.install(&[]).await;
     server.work().await;
     let latest = unit(ModelKind::Relay, "latest");
     let CheckpointLineage(installed) = server.lineage(&latest);
-    let mut waits = Vec::new();
-    {
-        let mut asked = server.asked(&latest, false);
-        asked.lineage = CheckpointLineage::new(
+    let later = PartitionOwnership::OneServer {
+        lineage: CheckpointLineage::new(
             installed
                 .checked_add(1)
                 .assured("a test's history is far from the last one"),
-        );
-        let mut save = pin!(server.runtime.save_unit(asked, |wait| waits.push(wait)));
-        assert!(poll!(&mut save).is_pending());
+        ),
+    };
+    // A graph node can also have been replaced by one of the same name that every server runs.
+    for ownership in [later, PartitionOwnership::EveryServer] {
+        let mut waits = Vec::new();
+        {
+            let mut asked = server.asked(&latest, false);
+            asked.ownership = ownership;
+            let mut save = pin!(server.runtime.save_unit(asked, |wait| waits.push(wait)));
+            assert!(
+                poll!(&mut save).is_pending(),
+                "the server owns it otherwise"
+            );
+        }
+        assert_eq!(waits, [SyncWait::Owner]);
     }
-    assert_eq!(waits, [SyncWait::Owner]);
     assert_eq!(
         server.stored(&latest, RuntimeStateKind::MaterializedRelay),
         None,
@@ -374,23 +387,26 @@ async fn a_server_saves_its_part_of_a_unit_every_server_runs_whatever_the_first_
         NodeRef::new(ModelKind::Ingestor, named::<ModelName>("listener")),
         Unit::SINGLE,
     );
-    let CheckpointLineage(installed) = server.lineage(&listener);
-    let mut asked = server.asked(&listener, true);
-    asked.lineage = CheckpointLineage::new(
-        installed
-            .checked_add(1)
-            .assured("a test's history is far from the last one"),
-    );
-    timeout(WAIT, server.runtime.save_unit(asked, |_| {}))
+    // Under its only history this server would have to own the whole unit.
+    let alone = server.asked(&listener, true);
+    {
+        let mut save = pin!(server.runtime.save_unit(alone, |_| {}));
+        assert!(poll!(&mut save).is_pending());
+    }
+    let its_part = UnitSave {
+        ownership: PartitionOwnership::EveryServer,
+        ..alone
+    };
+    timeout(WAIT, server.runtime.save_unit(its_part, |_| {}))
         .await
         .assured("the server saves its part in time")
         .assured("the server saves its part");
 }
 
 /// A processor without a parametrizer tells its replicas of its one branch as the branch appears,
-/// before the list that names it is stored. An enforced stop ends the processor without another
-/// save, and the next start goes on with the list this server still has in memory. The sync finds
-/// a list the replicas were told of and no disk has.
+/// before the list that names it is stored. An enforced stop that finds the processor at work cuts it
+/// off without another save, and the next start goes on with the list this server still has in
+/// memory. The sync finds a list the replicas were told of and no disk has.
 #[nervix_primitives::test]
 async fn a_sync_stores_the_list_an_enforced_stop_left_in_memory_alone() {
     let server = SyncedServer::start(OWNER).await;
@@ -402,6 +418,7 @@ async fn a_sync_stores_the_list_an_enforced_stop_left_in_memory_alone() {
         .assured("the replicas are told of the branch as it appears");
     assert_eq!(server.stored(&ledger, RuntimeStateKind::BranchLru), None);
 
+    server.cut_off(&ledger).await;
     server.enforce_stop(&[]).await;
     server.start_again(&[]).await;
     server.save(&ledger, true).await;

@@ -3297,7 +3297,7 @@ request, and nothing takes the place of a part that a graph node keeps on every 
 | `waiting_for` | What a cancelled partition still waited for |
 | --- | --- |
 | `SyncWaitNoOwner` | A server to run it. |
-| `SyncWaitOwner` | The server that runs it to begin the save: it takes the partition over, starts it, or cannot be reached. |
+| `SyncWaitOwner` | The server that runs it to begin the save: it takes the partition over, starts it, hands it to another server, or cannot be reached. |
 | `SyncWaitSave` | Its server to save the listed `states`. |
 | `SyncWaitCapacity` | Memory or a free worker on its server to save the listed `states` with. |
 | `SyncWaitServers` | More servers to keep a copy: `assigned` of them do, fewer than the level asks for. |

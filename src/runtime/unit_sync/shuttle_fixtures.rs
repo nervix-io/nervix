@@ -29,7 +29,8 @@ use nervix_execution::Executor;
 use nervix_models::{
     CheckpointLineage, CheckpointRevision, ClusterNodeName, ClusterParameterChange,
     ClusterParameterUpdates, ClusterParameterValues, ClusterSchedule, DataPlaneSettingOverrides,
-    DataPlaneSettings, DomainName, Model, ModelKind, NodeRef, NodeUnitRef, RelayName, Unit,
+    DataPlaneSettings, DomainName, Model, ModelKind, NodeRef, NodeUnitRef, PartitionOwnership,
+    RelayName, Unit,
 };
 use nervix_primitives::{
     sync::{Arc, blocking, watch},
@@ -464,7 +465,7 @@ impl CheckedServer {
             server: &self.name,
             domain: &self.domain,
             unit: &self.unit,
-            lineage: history,
+            ownership: PartitionOwnership::OneServer { lineage: history },
             durable: false,
         }
     }

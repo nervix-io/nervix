@@ -556,7 +556,7 @@ The leader runs every `SYNC`, so another node answers `known to the leader` ther
 | What it waits for | When |
 | --- | --- |
 | `a server to run it` | No server runs the partition |
-| `its owner to begin` | The owner takes the partition over or starts it, has not answered yet, or is no longer among the servers the cluster sees as live |
+| `its owner to begin` | The owner takes the partition over, starts it or hands it to another server, has not answered yet, or is no longer among the servers the cluster sees as live |
 | `its owner to save <states>` | The owner saves these states. A processor that could not bring its branches back on that server has nothing to save there: the server's log says why, and the statement waits until the processor moves |
 | `capacity on its owner to save <states>` | The owner has no free worker or no memory for the save until other work returns some |
 | `more servers to keep copies (<n> assigned)` | The cluster has too few servers for the replicas the level asks for. A cluster of one server waits for a second one, for example |

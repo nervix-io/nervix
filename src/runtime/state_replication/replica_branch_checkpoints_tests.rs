@@ -606,6 +606,49 @@ async fn a_new_state_this_node_holds_nothing_of_is_lacking() {
     assert_eq!(replica.look_again_at_lacking(&lifecycle).await, 0);
 }
 
+/// An owner lists the state of a branch as the branch begins, at revision zero. A guest that has not
+/// saved by then has no copy to give, so its replica is as complete as it can be, until the owner
+/// lists the first save.
+#[nervix_primitives::test]
+async fn a_state_without_a_save_is_lacking_from_its_first_save_on() {
+    let catalog = BranchCheckpointCatalog::with_epoch(1);
+    let acme = tenant("acme");
+    let guest = guest_state(generation(1));
+    let lifecycle = named(std::slice::from_ref(&acme));
+    let entry = catalog.register(acme.clone(), guest, 0);
+    let mut replica = ReplicaBranchCheckpoints::default();
+    replica.follow_lifecycle(None, &lifecycle);
+    read_catalog(&mut replica, &catalog);
+    assert_eq!(
+        replica.look_again_at_lacking(&lifecycle).await,
+        1,
+        "this node has not asked for the state yet"
+    );
+    for planned in replica.plan(&lifecycle) {
+        replica.settle(planned, StepOutcome::Settled(Held::NothingSaved(rev(0))));
+    }
+    assert_eq!(replica.look_again_at_lacking(&lifecycle).await, 0);
+    assert_eq!(replica.plan(&lifecycle), Vec::new());
+
+    entry.record(1);
+    read_catalog(&mut replica, &catalog);
+    assert_eq!(
+        replica.look_again_at_lacking(&lifecycle).await,
+        1,
+        "the guest has saved something meanwhile"
+    );
+    let first_save = BranchStep {
+        state: guest,
+        ..step(&acme, Some(Held::NothingSaved(rev(0))), 1)
+    };
+    assert_eq!(replica.plan(&lifecycle), vec![first_save]);
+    assert_eq!(
+        Held::NothingSaved(rev(0)).after_revision(),
+        None,
+        "this node asks for the first save as one that holds nothing"
+    );
+}
+
 /// A sync waits until no branch the owner listed is missing on the replica. A round can end with
 /// one missing: its step failed, or the owner had nothing newer to give when it was asked.
 #[nervix_primitives::test]

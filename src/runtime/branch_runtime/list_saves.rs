@@ -50,7 +50,7 @@ impl BranchExecutionRuntime {
             nervix::lifecycle_call,
             "a sync has the entry point save its branch list once; the record path does not \
              invoke it",
-            save_branch_list(
+            save_asked_branch_list(
                 runtime_handle,
                 domain,
                 template,
@@ -150,6 +150,38 @@ fn save_last_branch_list(
     } else {
         Ok(LastListSave::NotOffered)
     }
+}
+
+/// Saves the branch list `instances` form for a sync, which counts the list as saved only once this
+/// node's store holds it.
+///
+/// A unit can take a list for saved that only this node's memory holds. A processor without a
+/// parametrizer tells its replicas of its one branch before it stores the list that names it, and an
+/// enforced stop can cut the processor off in between. The next start restores the list from memory
+/// and goes on from the revision the replicas were told of.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "a sync has a unit save its branch list once; the record path does not invoke it"
+    )
+)]
+pub(in crate::runtime) fn save_asked_branch_list<V>(
+    runtime: &Runtime,
+    domain: &DomainName,
+    template: &BranchTemplate,
+    instances: &BranchRegistry<Option<BranchKey>, V>,
+    last_persisted_lsm: &mut u64,
+) -> error_stack::Result<(), BranchLruSnapshotError> {
+    let lsm = instances.version();
+    if lsm > 0 && lsm <= *last_persisted_lsm {
+        let placement = branch_lru_placement(runtime, domain, template)
+            .change_context(BranchLruSnapshotError::Unplaced)?;
+        if !runtime.stores_branch_list(&placement, lsm)? {
+            *last_persisted_lsm = 0;
+        }
+    }
+    save_branch_list(runtime, domain, template, instances, last_persisted_lsm)
 }
 
 /// Saves the branch list `instances` form, for a sync or for the unit that just restored it. A unit

@@ -263,6 +263,9 @@ impl SyncRun<'_> {
                     (Some(question), waiting(owner, SyncWait::Owner))
                 }
                 PartitionNeed::Nobody { last } => (None, waiting(last, SyncWait::NoOwner)),
+                PartitionNeed::NotBegun { server } => {
+                    (None, waiting(Some(server), SyncWait::Owner))
+                }
                 PartitionNeed::Nothing { server } => {
                     let progress = PartitionProgress {
                         owner: Some(server),
@@ -413,7 +416,7 @@ async fn ask_until_save_fails(
     let asked = AskedUnit {
         domain: &sync.domain,
         unit: partition.unit(),
-        lineage: question.lineage,
+        ownership: question.ownership,
         level: question.level,
     };
     if question.server == *service.inner.consensus.local_node_id() {
@@ -425,7 +428,7 @@ async fn ask_until_save_fails(
             coordination,
             domain: asked.domain.clone(),
             unit: asked.unit.clone(),
-            lineage: asked.lineage,
+            ownership: asked.ownership,
             level: asked.level,
         };
         let observe = |reading| {

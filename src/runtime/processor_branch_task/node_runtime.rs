@@ -15,7 +15,7 @@
 use super::*;
 use crate::runtime::{
     branch_lru_state::BranchLruSnapshotError,
-    branch_runtime::{handoff_branch_lru_snapshot, save_branch_list},
+    branch_runtime::{handoff_branch_lru_snapshot, save_asked_branch_list},
     lifecycle_offers::LifecycleOffers,
 };
 
@@ -63,7 +63,7 @@ impl AskedBranchSyncs {
             if response.is_closed() {
                 continue;
             }
-            let list = save_branch_list(
+            let list = save_asked_branch_list(
                 &context.runtime_handle,
                 &context.domain,
                 template,

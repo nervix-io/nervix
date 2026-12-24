@@ -20,7 +20,7 @@
 )]
 
 use nervix_models::{
-    CheckpointLineage, CheckpointRevision, CoordinationIdentity, DomainName, NodeUnitRef,
+    CheckpointRevision, CoordinationIdentity, DomainName, NodeUnitRef, PartitionOwnership,
     PartitionSyncLevel, SyncWait,
 };
 use rkyv::{Archive, Deserialize, Serialize};
@@ -35,10 +35,10 @@ pub struct UnitSyncRequest {
     pub coordination: CoordinationIdentity,
     pub domain: DomainName,
     pub unit: NodeUnitRef,
-    /// The history the asked server owns the unit under. A server that does not run the unit under
-    /// it, because it has not taken the unit over yet or has given it up, waits. The asking server
-    /// reads what became of the unit in the committed schedule, and withdraws the question then.
-    pub lineage: CheckpointLineage,
+    /// How the asked server owns the unit. A server that does not own it so, because it has not
+    /// taken the unit over yet or has given it up, waits. The asking server reads what became of the
+    /// unit in the committed schedule, and withdraws the question then.
+    pub ownership: PartitionOwnership,
     pub level: PartitionSyncLevel,
 }
 

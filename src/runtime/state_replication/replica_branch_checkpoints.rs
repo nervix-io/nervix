@@ -92,6 +92,9 @@ struct HeldCheckpoint {
 pub(super) enum Held {
     /// This node holds no checkpoint of the state.
     Nothing,
+    /// The owner catalogued the state at this revision, the first one, and had saved nothing of it
+    /// when this node asked. So there was nothing to copy, and this node lacks nothing up to there.
+    NothingSaved(CheckpointRevision),
     /// This node holds the checkpoint at this revision.
     Revision(CheckpointRevision),
 }
@@ -148,16 +151,16 @@ impl Held {
     /// The revision a request for a newer checkpoint names, nothing when this node holds none.
     pub(super) fn after_revision(self) -> Option<CheckpointRevision> {
         match self {
-            Self::Nothing => None,
+            Self::Nothing | Self::NothingSaved(_) => None,
             Self::Revision(revision) => Some(revision),
         }
     }
 
-    /// Whether this is `revision` or a newer checkpoint.
+    /// Whether this node lacks nothing the owner had of the state up to `revision`.
     pub(super) fn covers(self, revision: CheckpointRevision) -> bool {
         match self {
             Self::Nothing => false,
-            Self::Revision(held) => held >= revision,
+            Self::NothingSaved(held) | Self::Revision(held) => held >= revision,
         }
     }
 }

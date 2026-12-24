@@ -6,7 +6,7 @@
 //! - **Owns.** Finding who saves each state of a unit this server runs, asking all of them at once,
 //!   forcing what they saved to disk, and naming what a copy of the unit has to reach.
 //! - **Depends on.** The states a unit declares it keeps, the writers of its placement and of its
-//!   branches, its branch list and the state store.
+//!   branches, its branch list, the planned moves that freeze it and the state store.
 //! - **Must not know.** The replicas' answers, how the question reached this server, or the
 //!   statement behind it.
 
@@ -30,8 +30,8 @@ use meticulous::OptionExt as _;
 use nervix_checkpoint_replication::SaveAnswer;
 use nervix_interconnect::domain_sync::{StateMark, UnitCopyMarks};
 use nervix_models::{
-    CheckpointLineage, ClusterNodeName, DomainName, IngestorName, ModelKind, NodeUnitRef,
-    OwnershipStateComponent, SyncWait,
+    ClusterNodeName, DomainName, IngestorName, ModelKind, NodeUnitRef, OwnershipStateComponent,
+    PartitionOwnership, SyncWait,
 };
 use nervix_primitives::sync::{StdArc, mpsc, oneshot};
 use thiserror::Error;
@@ -39,8 +39,9 @@ use tracing::debug;
 
 use super::{AskedUnitSave, UnitSaves, UnitSignals};
 use crate::runtime::{
-    DomainNodeUnitRef, Runtime, RuntimeStateKind, RuntimeStateStore,
-    processor_branch_task::ProcessorNodeCommand, state_assignment::ScheduledStateAssignment,
+    DomainNodeUnitRef, OwnershipHandoffFreezeWatch, Runtime, RuntimeStateKind, RuntimeStateStore,
+    entity_gate::OwnershipHandoffFreeze, processor_branch_task::ProcessorNodeCommand,
+    state_assignment::ScheduledStateAssignment,
 };
 
 /// Why a server could not save a unit it runs.
@@ -75,8 +76,8 @@ pub(crate) struct UnitSave<'a> {
     pub(crate) server: &'a ClusterNodeName,
     pub(crate) domain: &'a DomainName,
     pub(crate) unit: &'a NodeUnitRef,
-    /// The history the server owns the unit under.
-    pub(crate) lineage: CheckpointLineage,
+    /// How the server owns the unit.
+    pub(crate) ownership: PartitionOwnership,
     /// Whether what was saved is also forced to disk, so that a power failure leaves it.
     pub(crate) durable: bool,
 }
@@ -103,18 +104,26 @@ impl SavedUnit {
 /// whatever the unit does afterwards starts from what was saved.
 #[derive(Debug, Clone)]
 struct UnitStanding {
-    /// The unit's history and the identity its state is stored under, such as the schema it is laid
-    /// out by, as this server installed them.
+    /// How this server owns the unit.
+    ownership: PartitionOwnership,
+    /// The identity the unit's state is stored under, such as the schema it is laid out by, as this
+    /// server installed it.
     assignment: StdArc<ScheduledStateAssignment>,
     /// The states the unit keeps that have a saved form.
     states: BTreeSet<OwnershipStateComponent>,
+    /// How many planned moves had begun to freeze the unit. Such a move has the unit's branches
+    /// publish what its next owner takes over, which is not all they hold, and what they publish is
+    /// what this server stores next. So what was saved before a move no longer says what is stored,
+    /// also when the move is given up and the unit stays.
+    moves_begun: u64,
 }
 
 impl UnitStanding {
-    /// Whether what a unit held under this standing is what it goes on from under `current`.
+    /// Whether what a unit held under this standing is what it goes on from under `current`, which
+    /// was found for the same ownership.
     fn continues_as(&self, current: &Self) -> bool {
         self.states == current.states
-            && self.assignment.checkpoint_lineage == current.assignment.checkpoint_lineage
+            && self.moves_begun == current.moves_begun
             && self.assignment.identity == current.assignment.identity
     }
 }
@@ -124,6 +133,40 @@ struct RunningUnit {
     standing: UnitStanding,
     /// The servers that keep a copy of what the unit saves.
     replicas: BTreeSet<ClusterNodeName>,
+}
+
+/// Everything whose change can start or end this server's run of a unit, or what was saved of it.
+/// It is all registered before any of it is read, so no change is missed.
+struct OwnerSignals<'moves> {
+    installed: UnitSignals,
+    /// Whether a planned move freezes the unit now.
+    freeze: OwnershipHandoffFreeze<'moves>,
+}
+
+impl<'moves> OwnerSignals<'moves> {
+    fn subscribe(
+        runtime: &Runtime,
+        domain: &DomainName,
+        moves: &'moves OwnershipHandoffFreezeWatch,
+    ) -> Self {
+        Self {
+            installed: UnitSignals::subscribe(runtime, domain),
+            freeze: moves.observe(),
+        }
+    }
+
+    /// Wait until any of it changed since it was registered.
+    async fn changed(self) {
+        let Self {
+            mut installed,
+            freeze,
+        } = self;
+        nervix_primitives::select! {
+            biased;
+            () = installed.changed() => {}
+            () = freeze.changed() => {}
+        }
+    }
 }
 
 /// Whoever saves what a unit holds.
@@ -256,9 +299,9 @@ impl Runtime {
     /// a copy of the unit has to reach.
     ///
     /// Everything that changed the unit before this call is in what it saves. It waits until this
-    /// server runs the unit under the history the sync names, starts over when the unit's tasks are
-    /// replaced meanwhile, and tells `waiting` what it waits for. Dropping the future withdraws the
-    /// saves nobody else asked for.
+    /// server owns the unit as the sync says and no planned move freezes it, starts over when the
+    /// unit's tasks are replaced or a move freezes it meanwhile, and tells `waiting` what it waits
+    /// for. Dropping the future withdraws the saves nobody else asked for.
     pub(crate) async fn save_unit(
         &self,
         asked: UnitSave<'_>,
@@ -267,19 +310,33 @@ impl Runtime {
         let Some(store) = &self.inner.state_store else {
             return Err(Report::new(UnitSaveError::NoStore));
         };
+        let UnitSave {
+            server,
+            domain,
+            unit,
+            ownership,
+            ..
+        } = asked;
+        let moves = self.planned_moves_of(domain, unit);
         loop {
             nervix_primitives::task::consume_budget().await;
-            let mut signals = UnitSignals::subscribe(self, asked.domain);
-            let running = self.running_unit(asked.server, asked.domain, asked.unit, asked.lineage);
+            let signals = OwnerSignals::subscribe(self, domain, &moves);
+            let running = self.running_unit(server, domain, unit, ownership, &signals.freeze);
             let ending = match running {
-                Some(unit) => {
-                    self.save_running_unit(store, asked, unit.standing, &mut waiting)
+                Some(running) => {
+                    self.save_running_unit(store, asked, running.standing, &mut waiting)
                         .await?
                 }
                 None => SaveEnding::NotRunning,
             };
             match ending {
-                SaveEnding::Saved(saved) => return Ok(saved),
+                SaveEnding::Saved(saved) => {
+                    // A move that froze the unit meanwhile may have had this save store what the
+                    // branches hand over instead of what they hold.
+                    if moves.observe().begun() == saved.standing.moves_begun {
+                        return Ok(saved);
+                    }
+                }
                 SaveEnding::WriterReplaced => {}
                 SaveEnding::NotRunning => {
                     waiting(SyncWait::Owner);
@@ -291,7 +348,8 @@ impl Runtime {
 
     /// Wait until the servers that keep a copy of `saved` are others than `known`, and answer with
     /// them. It answers with nothing once what was saved no longer stands for the unit, because this
-    /// server gave the unit up or the unit starts from something else, so it has to be saved again.
+    /// server gave the unit up, the unit starts from something else, or a planned move began to hand
+    /// it over, so it has to be saved again.
     pub(crate) async fn replicas_of_saved(
         &self,
         saved: &SavedUnit,
@@ -304,11 +362,12 @@ impl Runtime {
             standing,
             marks,
         } = saved;
-        let lineage = standing.assignment.checkpoint_lineage;
+        let moves = self.planned_moves_of(domain, unit);
         loop {
             nervix_primitives::task::consume_budget().await;
-            let mut signals = UnitSignals::subscribe(self, domain);
-            let running = self.running_unit(server, domain, unit, lineage)?;
+            let signals = OwnerSignals::subscribe(self, domain, &moves);
+            let ownership = standing.ownership;
+            let running = self.running_unit(server, domain, unit, ownership, &signals.freeze)?;
             if !standing.continues_as(&running.standing) {
                 return None;
             }
@@ -326,21 +385,45 @@ impl Runtime {
         }
     }
 
-    /// The unit when this server, `server`, runs it under `lineage`: both the state assignment it
-    /// published and the execution it installed say so. During a change one of the two is ahead of
-    /// the other, and the unit's tasks are those of neither.
+    /// The planned moves that freeze `unit` on this server while they hand it over.
+    fn planned_moves_of(
+        &self,
+        domain: &DomainName,
+        unit: &NodeUnitRef,
+    ) -> OwnershipHandoffFreezeWatch {
+        let unit = DomainNodeUnitRef::new(unit.node.in_domain(domain), unit.unit);
+        OwnershipHandoffFreezeWatch::for_unit(self, unit)
+    }
+
+    /// The unit when this server, `server`, runs it and owns it as `ownership` says: both the state
+    /// assignment it published and the execution it installed say so. During a change one of the two
+    /// is ahead of the other, and the unit's tasks are those of neither. A unit that a planned move
+    /// freezes, as `freeze` found it, runs nowhere until the move has ended: its branches hold what
+    /// they hand over.
     fn running_unit(
         &self,
         server: &ClusterNodeName,
         domain: &DomainName,
         unit: &NodeUnitRef,
-        lineage: CheckpointLineage,
+        ownership: PartitionOwnership,
+        freeze: &OwnershipHandoffFreeze<'_>,
     ) -> Option<RunningUnit> {
-        let assignment = self.installed_assignment(domain, unit)?;
-        let scheduled = DomainNodeUnitRef::new(unit.node.in_domain(domain), unit.unit);
-        if assignment.checkpoint_lineage != lineage || !self.runs_in_history(&scheduled, lineage) {
+        if freeze.is_frozen() {
             return None;
         }
+        let assignment = self.installed_assignment(domain, unit)?;
+        let on_every_server = match ownership {
+            PartitionOwnership::OneServer { lineage } => {
+                let scheduled = DomainNodeUnitRef::new(unit.node.in_domain(domain), unit.unit);
+                if assignment.checkpoint_lineage != lineage
+                    || !self.runs_in_history(&scheduled, lineage)
+                {
+                    return None;
+                }
+                false
+            }
+            PartitionOwnership::EveryServer => true,
+        };
         let owners = assignment.checkpoint_owners.as_ref()?;
         if !owners.executors.contains(server) {
             return None;
@@ -351,7 +434,9 @@ impl Runtime {
             return None;
         }
         let node = execution.revision.nodes.get(&unit.node)?;
-        if !node.unit_executes_on(unit.unit, server) {
+        if node.executes_on_every_cluster_node != on_every_server
+            || !node.unit_executes_on(unit.unit, server)
+        {
             return None;
         }
         let mut states = BTreeSet::new();
@@ -359,7 +444,12 @@ impl Runtime {
             states.insert(state);
         }
         Some(RunningUnit {
-            standing: UnitStanding { assignment, states },
+            standing: UnitStanding {
+                ownership,
+                assignment,
+                states,
+                moves_begun: freeze.begun(),
+            },
             replicas,
         })
     }
@@ -595,16 +685,24 @@ impl Runtime {
     }
 
     /// How an attempt ends in which something that saves `asked.unit` failed with `error`: a failure
-    /// of this server's storage, unless the server gave the unit up meanwhile, or the unit now starts
-    /// from something else. Whoever saves then belongs to a unit that is no longer asked about.
+    /// of this server's storage, unless the server gave the unit up meanwhile, the unit now starts
+    /// from something else, or a planned move began to hand it over. Whoever saves then belongs to a
+    /// unit that is no longer asked about.
     fn failed_save(
         &self,
         asked: UnitSave<'_>,
         standing: &UnitStanding,
         error: Report<UnitSaveError>,
     ) -> error_stack::Result<SaveEnding, UnitSaveError> {
-        let lineage = standing.assignment.checkpoint_lineage;
-        let current = self.running_unit(asked.server, asked.domain, asked.unit, lineage);
+        let UnitSave {
+            server,
+            domain,
+            unit,
+            ownership,
+            ..
+        } = asked;
+        let moves = self.planned_moves_of(domain, unit);
+        let current = self.running_unit(server, domain, unit, ownership, &moves.observe());
         if let Some(current) = current
             && standing.continues_as(&current.standing)
         {
@@ -612,10 +710,10 @@ impl Runtime {
         }
         debug!(
             error = %format_args!("{error:#}"),
-            domain = asked.domain.as_str(),
-            node_kind = asked.unit.node.kind.as_str(),
-            node = asked.unit.node.identifier.as_str(),
-            unit = ?asked.unit.unit,
+            domain = domain.as_str(),
+            node_kind = unit.node.kind.as_str(),
+            node = unit.node.identifier.as_str(),
+            unit = ?unit.unit,
             "a save for a sync failed while its unit was replaced; the sync asks again"
         );
         Ok(SaveEnding::NotRunning)

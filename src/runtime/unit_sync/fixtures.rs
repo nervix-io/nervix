@@ -289,8 +289,15 @@ impl SyncedServer {
         self.install_revision(None).await;
     }
 
-    /// End the domain as an enforced stop does, which waits for no task and lets none of them save
-    /// once more. The domain keeps its schedule, and runs nothing of it.
+    /// Cut off the task of the processor unit `unit` where it is, as an enforced stop does with one
+    /// that is still at work when the stop reaches it.
+    pub(super) async fn cut_off(&self, unit: &NodeUnitRef) {
+        self.with_processor(unit, |processor| processor.task.abort());
+        until(|| self.with_processor(unit, |processor| processor.task.is_finished())).await;
+    }
+
+    /// End the domain as an enforced stop does, which waits for no task: one that is still at work
+    /// saves nothing more. The domain keeps its schedule, and runs nothing of it.
     pub(super) async fn enforce_stop(&self, replicas: &[&str]) {
         let enforced = StopEnding::Enforced {
             by: StopRequestId::Licensing,
@@ -330,19 +337,7 @@ impl SyncedServer {
     /// Have the branches of the processor unit `unit` leave what they hold ready for its next owner,
     /// as a planned move does once it has frozen the unit.
     pub(super) async fn hand_over(&self, unit: &NodeUnitRef) {
-        let commands = {
-            let execution = self
-                .runtime
-                .inner
-                .executions
-                .get(&self.domain)
-                .assured("the graph is installed");
-            let task = execution
-                .node_tasks
-                .get(unit)
-                .assured("the server runs the processor");
-            task.commands.clone()
-        };
+        let commands = self.with_processor(unit, |processor| processor.commands.clone());
         let handed_over = ScheduledNodeTask::checkpoint_via(
             &commands,
             ProcessorCheckpointPurpose::OwnershipHandoff,
@@ -351,6 +346,21 @@ impl SyncedServer {
             .await
             .assured("the unit answers the move in time")
             .assured("the unit leaves its state ready");
+    }
+
+    /// What `read` finds of the task that runs the processor unit `unit`.
+    fn with_processor<T>(&self, unit: &NodeUnitRef, read: impl Fn(&ScheduledNodeTask) -> T) -> T {
+        let execution = self
+            .runtime
+            .inner
+            .executions
+            .get(&self.domain)
+            .assured("the graph is installed");
+        let processor = execution
+            .node_tasks
+            .get(unit)
+            .assured("the server runs the processor");
+        read(processor)
     }
 
     async fn install_revision(&self, scheduled: Option<ScheduledDomain>) {

@@ -255,6 +255,30 @@ impl Runtime {
         offered.lineage == placement.checkpoint_lineage.current() && offered.lsm >= lsm
     }
 
+    /// Whether this node's store keeps the branch lifecycle `placement` places at `lsm`, or a newer
+    /// one, in the history of the run `placement` belongs to.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a sync asks the store once for the list a unit counts as saved"
+        )
+    )]
+    pub(in crate::runtime) fn stores_branch_list(
+        &self,
+        placement: &RuntimeStatePlacement,
+        lsm: u64,
+    ) -> error_stack::Result<bool, BranchLruSnapshotError> {
+        let Some(store) = self.inner.state_store.as_ref() else {
+            return Ok(false);
+        };
+        let stored = store
+            .latest_checkpoint_revision(placement)
+            .change_context(BranchLruSnapshotError::Read)?;
+        let lineage = placement.checkpoint_lineage.current();
+        Ok(stored >= Some(nervix_models::CheckpointRevision::new(lineage, lsm)))
+    }
+
     /// Store and publish the branch list `placement` places as the last reader of a suspended
     /// ingestor left it, unless this node's store and its replicas can read it already. Nothing
     /// changes the list while the ingestor's plan suspends it, and the schedule may have carried it
@@ -277,17 +301,9 @@ impl Runtime {
             return Ok(());
         };
         let RestorableBranchLifecycle { snapshot, .. } = kept;
-        let revision = nervix_models::CheckpointRevision::new(
-            placement.checkpoint_lineage.current(),
-            snapshot.lsm,
-        );
-        let stored = match self.inner.state_store.as_ref() {
-            Some(store) => store
-                .latest_checkpoint_revision(&placement)
-                .change_context(BranchLruSnapshotError::Read)?,
-            None => None,
-        };
-        if stored >= Some(revision) && self.publishes_branch_list(&placement, snapshot.lsm) {
+        if self.stores_branch_list(&placement, snapshot.lsm)?
+            && self.publishes_branch_list(&placement, snapshot.lsm)
+        {
             return Ok(());
         }
         let _publication = self.backup_publication(&placement.domain);

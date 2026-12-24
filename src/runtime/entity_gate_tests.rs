@@ -117,13 +117,17 @@ fn bolero_freeze_sequences_publish_exact_coordination_owners() {
         let state = Arc::new(OwnershipHandoffFreezeState::default());
         let watch = OwnershipHandoffFreezeWatch::over(state.clone());
         let mut expected = BTreeMap::new();
+        let mut begun = 0_u64;
         for step in steps {
             let owner = coordination("coordinator", 1, u64::from((step / 3) % 8) + 1);
             match step % 3 {
                 0 => {
                     state.insert(owner.clone());
-                    // A move that copied the unit already keeps its copy.
-                    expected.entry(owner).or_insert(FrozenUnit::Drained);
+                    // A move that copied the unit already keeps its copy, and begins only once.
+                    if !expected.contains_key(&owner) {
+                        expected.insert(owner, FrozenUnit::Drained);
+                        begun += 1;
+                    }
                 }
                 1 => {
                     let still_freezes = expected.contains_key(&owner);
@@ -137,8 +141,10 @@ fn bolero_freeze_sequences_publish_exact_coordination_owners() {
                     expected.remove(&owner);
                 }
             }
-            assert_eq!(&**state.published.load(), &expected);
-            assert_eq!(watch.observe().is_frozen(), !expected.is_empty());
+            assert_eq!(state.published.load().moves, expected);
+            let observed = watch.observe();
+            assert_eq!(observed.is_frozen(), !expected.is_empty());
+            assert_eq!(observed.begun(), begun);
             assert_eq!(
                 state.is_copied(),
                 expected.values().any(|unit| *unit == FrozenUnit::Copied)

@@ -13,8 +13,9 @@
 use nervix_models::{
     DomainConfig, DomainName, DomainPace, DomainStartPoint, DomainState, EndpointIngestMode,
     HttpEndpointIngestor, IngestQuiesceMode, IngestorInput, Model, ModelKind, NodeSchedule,
-    ParametrizerPartitionEpoch, PartitionEpochNumber, PartitionTransition, ResolvedParametrization,
-    ResolvedParametrizerPartitions, ScheduledDomain, SchemaDefinition, Unit,
+    OwnershipTransition, ParametrizerPartitionEpoch, PartitionEpochNumber, PartitionTransition,
+    ResolvedParametrization, ResolvedParametrizerPartitions, ScheduledDomain, SchemaDefinition,
+    Unit,
 };
 use nonzero_ext::nonzero;
 
@@ -153,7 +154,9 @@ fn need_of(coverage: &SyncCoverage, unit: &NodeUnitRef) -> Option<PartitionNeed>
 fn asks(server: &str, lineage: u64) -> Option<PartitionNeed> {
     Some(PartitionNeed::Ask(PartitionQuestion {
         server: node_named(server),
-        lineage: CheckpointLineage(lineage),
+        ownership: PartitionOwnership::OneServer {
+            lineage: CheckpointLineage(lineage),
+        },
         level: ONE_REPLICA,
         round: 1,
     }))
@@ -403,7 +406,7 @@ fn a_node_on_every_server_is_asked_once_for_each_server_of_the_request() {
             let need = if saves {
                 PartitionNeed::Ask(PartitionQuestion {
                     server: node_named(server),
-                    lineage: CheckpointLineage(1),
+                    ownership: PartitionOwnership::EveryServer,
                     level: PartitionSyncLevel::Durable { replicas: 0 },
                     round: 1,
                 })
@@ -484,8 +487,8 @@ fn a_part_whose_server_has_not_committed_its_run_yet_waits_alone() {
     let coverage = SyncCoverage::of_request(ONE_REPLICA, &committed);
     assert_eq!(
         need_about(&coverage, &listener_part("intake", "node-1")),
-        Some(PartitionNeed::Nobody {
-            last: Some(node_named("node-1"))
+        Some(PartitionNeed::NotBegun {
+            server: node_named("node-1")
         })
     );
     let second = listener_part("intake", "node-2");
@@ -653,7 +656,9 @@ fn partitions_are_asked_once_more_for_each_time_their_keys_may_have_moved() {
     assert_eq!(rounds(&mut coverage), 2, "keys were moving at the request");
     let asked_again = PartitionNeed::Ask(PartitionQuestion {
         server: node_named("node-1"),
-        lineage: CheckpointLineage(1),
+        ownership: PartitionOwnership::OneServer {
+            lineage: CheckpointLineage(1),
+        },
         level: ONE_REPLICA,
         round: 2,
     });

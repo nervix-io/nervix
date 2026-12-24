@@ -503,9 +503,9 @@ impl SessionShared {
         queued
     }
 
-    /// Encodes a reply. A reply carrying an impact report can be large, so it is encoded behind the
-    /// control semaphore under the bulk memory class; every other reply is small and encoded in
-    /// place.
+    /// Encodes a reply. A reply carrying an impact report or the partitions of a sync can be large,
+    /// so it is encoded behind the control semaphore under the bulk memory class; every other reply
+    /// is small and encoded in place.
     async fn encode_reply(
         &self,
         reply: Reply,
@@ -527,6 +527,7 @@ impl SessionShared {
                 outcome.inspection.is_some()
                     || outcome.state.is_some()
                     || outcome.node_inspection.is_some()
+                    || outcome.sync_report.is_some()
             }
             _ => false,
         };
