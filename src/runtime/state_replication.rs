@@ -2894,6 +2894,9 @@ mod held_rows_handoff_tests;
 )]
 mod relay_writer_tests;
 
+#[cfg(test)]
+mod replica_and_owner_fixtures;
+
 #[cfg(all(test, not(feature = "loom")))]
 mod schedule_installation_tests;
 

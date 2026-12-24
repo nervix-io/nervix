@@ -18,7 +18,8 @@ use nervix_primitives::time::{sleep, timeout};
 use super::*;
 use crate::runtime::{
     kafka_offset_state::KafkaOffsetStateRead,
-    test_fixtures::{ReplicaAndOwner, domain, named, publish_state_identity, string_branch_key},
+    state_replication::replica_and_owner_fixtures::ReplicaAndOwner,
+    test_fixtures::{domain, named, publish_state_identity, string_branch_key},
 };
 
 /// How long a test waits for something that has to happen.

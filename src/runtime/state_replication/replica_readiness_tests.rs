@@ -27,10 +27,10 @@ use crate::{
     runtime::{
         kafka_offset_state::KafkaOffsetStateOriginator,
         state_checkpoint_transfer::CheckpointTransferError,
+        state_replication::replica_and_owner_fixtures::ReplicaAndOwner,
         test_fixtures::{
-            ReplicaAndOwner, branch_lifecycle_snapshot, domain, loopback_member, named,
-            scheduled_model, string_branch_key, tenant_parametrizer_schedule,
-            test_execution_revision,
+            branch_lifecycle_snapshot, domain, loopback_member, named, scheduled_model,
+            string_branch_key, tenant_parametrizer_schedule, test_execution_revision,
         },
     },
 };
