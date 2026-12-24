@@ -6406,10 +6406,10 @@ A few soak entries need explanation:
   relay it writes into while the junction still holds a
   record](https://app.clickup.com/t/1k5v1m797qr), so a node that closes a relay before the rows
   meant for it have left cannot return unnoticed. It joins soak shard 9, one of the lightest, with 12
-  minutes. On a developer worker, a run against an image with the defect took under six minutes
-  without the verifier self-check, which a suite runs once for every entry. Two of them went to the
-  wait for orders that never arrive there. The first runs on the CI worker against the image of the
-  fix measure it again.
+  minutes. On a loaded developer worker, runs against images with the defect took five and a half to
+  six and a quarter minutes without the verifier self-check, which a suite runs once for every
+  entry. Two of them went to the wait for orders that never arrive there. The first runs on the CI
+  worker against the image of the fix measure it again.
 - **`relocated-chain`.** The chaos reproduction of [Keep every row when one RELOCATE moves two graph
   nodes that feed each other](https://app.clickup.com/t/1k5v1m78y2z), so a planned move that leaves
   rows behind cannot return unnoticed. It joins the lightest shard with 15 minutes. On a developer
