@@ -330,7 +330,7 @@
         },
         {
           "id": "moved-timers",
-          "shard": 9,
+          "shard": 8,
           "budget_minutes": 12,
           "note": "the chaos reproduction of results that both servers of a moved window sent",
           "run": ["moved-timers", "--nodes", "3"]
@@ -945,6 +945,13 @@
           "budget_minutes": 12,
           "note": "the chaos reproduction of Branch Ownership 15",
           "run": ["crowded-relays"]
+        },
+        {
+          "id": "many-rows",
+          "shard": 9,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Node Memory 38",
+          "run": ["many-rows"]
         },
         {
           "id": "inferencer-errors",
