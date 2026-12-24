@@ -671,6 +671,7 @@ pub(super) fn install_unpaced_test_domain(runtime: &super::Runtime, domain: &Dom
 
 /// Applies the committed `revision`, in which `domain` has `status`, as the node does when a change,
 /// a backup or an operator brings the domain to rest or has it go on.
+#[cfg(feature = "shuttle")]
 pub(super) fn apply_test_domain_status(
     runtime: &super::Runtime,
     domain: &DomainName,
