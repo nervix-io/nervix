@@ -32,7 +32,7 @@ fn withdraw_plan(runtime: &Runtime, domain: &DomainName) {
 /// Queues one record of `branch` in front of the unit, and returns what its source learns of it.
 async fn queue_record(
     fixture: &OpenWindowFixture,
-    input: &ReadersOnlyRelay,
+    input: &ProcessorFeed,
     branch: &Option<BranchKey>,
     latency: i64,
 ) -> AckCompletion {
@@ -65,7 +65,7 @@ async fn a_unit_told_to_stop_after_its_domains_plan_left_the_node_ends() {
     attach_loopback_cluster(&runtime, &named::<ClusterNodeName>("node-1")).await;
     let partition = parametrize(&mut fixture, &runtime, &domain);
     fixture.publish_schemas(&runtime, &domain);
-    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
+    let input = fixture.feed(&runtime, &domain);
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     processor.restored_lifecycle().await;
     let acme = string_branch_key("tenant", "acme");
@@ -73,7 +73,8 @@ async fn a_unit_told_to_stop_after_its_domains_plan_left_the_node_ends() {
     place(&partition, &acme, 1).await;
 
     withdraw_plan(&runtime, &domain);
-    // The unit takes the first record before its stop and the others while it drains.
+    // Acme's branch asks about its first record and the unit about globex's, and nobody can learn
+    // whom to ask, so all three records still wait when the unit is told to stop.
     let named_before = queue_record(&fixture, &input, &acme, 10).await;
     let unnamed = queue_record(&fixture, &input, &globex, 20).await;
     let named_after = queue_record(&fixture, &input, &acme, 30).await;
@@ -112,7 +113,7 @@ async fn a_unit_told_to_stop_while_its_partitions_owner_does_not_answer_ends() {
         [(acme.clone().expect("the fixture's branches have keys"), 3)],
     );
     fixture.publish_schemas(&runtime, &domain);
-    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
+    let input = fixture.feed(&runtime, &domain);
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     processor.restored_lifecycle().await;
 
@@ -139,7 +140,7 @@ async fn a_unit_that_is_not_stopping_keeps_its_record_until_it_learns_the_owner(
     attach_loopback_cluster(&runtime, &named::<ClusterNodeName>("node-1")).await;
     let partition = parametrize(&mut fixture, &runtime, &domain);
     fixture.publish_schemas(&runtime, &domain);
-    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
+    let input = fixture.feed(&runtime, &domain);
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     processor.restored_lifecycle().await;
     let acme = string_branch_key("tenant", "acme");

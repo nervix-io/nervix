@@ -973,7 +973,7 @@ impl ProcessorPartitionMoves {
             if self.has_installed(parts, &key) && self.table_names(runtime, domain, parts, &key) {
                 let branch = Some(key.clone());
                 self.settle_claim(runtime, domain, key, holder);
-                relays.let_read(parts, &branch);
+                relays.let_read_at_unit_end(parts, &branch);
             }
         }
     }

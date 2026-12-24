@@ -23,6 +23,14 @@ pub(crate) struct ReportLogRecord {
     pub(crate) fields: BTreeMap<String, String>,
 }
 
+impl ReportLogRecord {
+    fn reports(&self, message: &str) -> bool {
+        self.fields
+            .get("message")
+            .is_some_and(|value| value == message)
+    }
+}
+
 impl Visit for ReportLogRecord {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
         self.fields
@@ -74,15 +82,26 @@ impl ReportLogObserver {
 
     pub(crate) fn next(&mut self, message: &str) -> ReportLogRecord {
         while let Ok(record) = self.records.try_recv() {
-            if record
-                .fields
-                .get("message")
-                .is_some_and(|value| value == message)
-            {
+            if record.reports(message) {
                 return record;
             }
         }
         panic!("the observed boundary did not emit {message:?}")
+    }
+
+    /// Waits until the observed boundary reports `message`.
+    pub(crate) async fn until(&mut self, message: &str) -> ReportLogRecord {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let record = self
+                .records
+                .recv()
+                .await
+                .assured("the observer keeps the dispatcher that holds its sender");
+            if record.reports(message) {
+                return record;
+            }
+        }
     }
 }
 

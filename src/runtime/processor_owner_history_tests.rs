@@ -79,7 +79,7 @@ struct OwnedUnit {
     fixture: OpenWindowFixture,
     runtime: Runtime,
     domain: DomainName,
-    input: ReadersOnlyRelay,
+    input: ProcessorFeed,
     _directory: tempfile::TempDir,
 }
 
@@ -89,11 +89,12 @@ impl OwnedUnit {
         let directory = tempfile::tempdir().expect("the state directory opens");
         let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
         fixture.publish_schemas(&runtime, &domain);
+        let input = fixture.feed(&runtime, &domain);
         let unit = Self {
             fixture,
             runtime,
             domain,
-            input: ReadersOnlyRelay::with_capacity(nonzero_capacity(4)),
+            input,
             _directory: directory,
         };
         let schedule = unit.learn_owner(LOCAL, FIRST_HISTORY);
@@ -170,8 +171,6 @@ impl OwnedUnit {
     }
 
     fn start(&self) -> RunningProcessor {
-        // The stop of the unit's run before this one withdrew that run's reader.
-        self.input.end_readers();
         self.fixture
             .start(&self.runtime, &self.domain, &self.input, Vec::new())
     }

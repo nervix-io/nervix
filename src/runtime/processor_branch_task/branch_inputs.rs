@@ -292,6 +292,18 @@ impl UnitRelays {
         activity: Arc<BranchActivity>,
         task: &ProcessorBranchTask,
     ) -> bool {
+        self.begin_reading_asking(self.question.clone(), key, incarnation, activity, task)
+    }
+
+    /// The same for a task that asks `question` about each batch before it takes it, or nobody.
+    fn begin_reading_asking(
+        &self,
+        question: Option<Arc<BranchQuestion>>,
+        key: &Option<BranchKey>,
+        incarnation: u64,
+        activity: Arc<BranchActivity>,
+        task: &ProcessorBranchTask,
+    ) -> bool {
         // Whoever takes the offer attaches the task, so it is attached once.
         let Some(offer) = task.reading.take() else {
             return true;
@@ -328,7 +340,7 @@ impl UnitRelays {
             .send(BranchReading {
                 inputs: BranchInputs { inputs, next: 0 },
                 activity,
-                question: self.question.clone(),
+                question,
             })
             .means_peer_left("processor branch task");
         true
@@ -337,6 +349,27 @@ impl UnitRelays {
     /// Lets the branch `key`, whose part the unit holds, read for itself, unless an earlier lifetime
     /// of the key still holds this unit's part: its batches run first.
     pub(in crate::runtime) fn let_read(&self, parts: &ProcessorParts, key: &Option<BranchKey>) {
+        self.let_read_asking(self.question.clone(), parts, key);
+    }
+
+    /// The same for a unit that ends and has found the branch in this node's own table. The branch
+    /// asks its partition's owner nothing about what waits for it: a domain's teardown takes the
+    /// execution, which names the owner, out of the node before the units end, so a branch that
+    /// waited for the answer would never end, and neither would its unit.
+    pub(in crate::runtime) fn let_read_at_unit_end(
+        &self,
+        parts: &ProcessorParts,
+        key: &Option<BranchKey>,
+    ) {
+        self.let_read_asking(None, parts, key);
+    }
+
+    fn let_read_asking(
+        &self,
+        question: Option<Arc<BranchQuestion>>,
+        parts: &ProcessorParts,
+        key: &Option<BranchKey>,
+    ) {
         let Some(part) = parts.part(key) else {
             return;
         };
@@ -344,7 +377,7 @@ impl UnitRelays {
             return;
         }
         if let Some(task) = part.slot.live() {
-            self.begin_reading(key, part.incarnation, part.activity.clone(), task);
+            self.begin_reading_asking(question, key, part.incarnation, part.activity.clone(), task);
         }
     }
 
