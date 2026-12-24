@@ -630,7 +630,7 @@ impl PlannedMove {
         &self,
         moved: &MovedKey,
         step: PartitionClaimStep,
-    ) -> Result<PartitionClaimOutcome, RemoteOperationFailure> {
+    ) -> Result<PartitionTransitionAnswer, RemoteOperationFailure> {
         self.runtime
             .answer_parametrizer_partition_claim(
                 &PartitionClaimSubject {
@@ -1034,13 +1034,9 @@ impl NextOwner {
                 let asking = asking.clone();
                 let mut releasing = releasing.clone();
                 async move {
-                    let BranchClaimRequest(PartitionTransitionRequest::Claim { step, .. }) =
-                        request
-                    else {
-                        panic!("a declared count says which partition holds a key");
-                    };
-                    let outcome = match step {
-                        PartitionClaimStep::Release => {
+                    let BranchClaimRequest(request) = request;
+                    let answer = match request {
+                        PartitionTransitionRequest::Release { .. } => {
                             asking.send_replace(true);
                             let branch = releasing
                                 .wait_for(Option::is_some)
@@ -1048,16 +1044,20 @@ impl NextOwner {
                                 .expect("the test keeps node-2 for as long as it runs")
                                 .clone()
                                 .expect("the wait ends with a branch");
-                            PartitionClaimOutcome::Released {
+                            PartitionTransitionAnswer::Claim(PartitionClaimOutcome::Released {
                                 key: ReleasedKey::Branch(branch),
                                 start: holder_start(1),
-                            }
+                            })
                         }
-                        PartitionClaimStep::Forget => PartitionClaimOutcome::Forgotten,
+                        PartitionTransitionRequest::Forget { .. } => {
+                            PartitionTransitionAnswer::Forgotten
+                        }
+                        PartitionTransitionRequest::Locate { .. }
+                        | PartitionTransitionRequest::CatalogShard { .. } => {
+                            panic!("a declared count says which partition holds a key")
+                        }
                     };
-                    PartitionTransitionResponse {
-                        result: Ok(PartitionTransitionAnswer::Claim(outcome)),
-                    }
+                    PartitionTransitionResponse { result: Ok(answer) }
                 }
             })
             .expect("node-2 answers claims once");
@@ -2446,7 +2446,12 @@ async fn a_partition_releases_no_key_once_its_registry_was_copied_for_a_move() {
     planned.give_up().await;
     let released = planned.claim(&moved, PartitionClaimStep::Release).await;
     assert!(
-        matches!(released, Ok(PartitionClaimOutcome::Released { .. })),
+        matches!(
+            released,
+            Ok(PartitionTransitionAnswer::Claim(
+                PartitionClaimOutcome::Released { .. }
+            ))
+        ),
         "the owner that stays releases the key: {released:?}"
     );
 }
@@ -2478,7 +2483,7 @@ async fn a_partition_forgets_no_key_once_its_registry_was_copied_for_a_move() {
     planned.give_up().await;
     let forgotten = planned.claim(&moved, PartitionClaimStep::Forget).await;
     assert!(
-        matches!(forgotten, Ok(PartitionClaimOutcome::Forgotten)),
+        matches!(forgotten, Ok(PartitionTransitionAnswer::Forgotten)),
         "the owner that stays forgets the key: {forgotten:?}"
     );
     assert!(!Registry::of(&holder).await.names(&moved.key));
