@@ -237,9 +237,12 @@ Only the leader runs a `SYNC`, so only a session on the leader finds one in thes
 - `ENFORCE '<id>';` ends the stop at once, as an `ENFORCE AFTER` that came due would. Every request
   of that stop answers, names the request that was enforced and lists what was cut. The `ENFORCE`
   itself answers with the same typed stop report.
-- `CANCEL '<id>';` calls off a `SYNC`, and only that one. The `SYNC` fails and says how far each
-  partition came, and what was saved stays saved. The `CANCEL` answers with what the statement was
-  waiting for. `ENFORCE '<id>';` refuses a `SYNC`, because a copy that is missing cannot be forced.
+- `CANCEL '<id>';` calls off a `SYNC`, and only that one. The `SYNC` fails at once and says how far
+  each partition came, and what was saved stays saved. The `CANCEL` answers with what the statement
+  was waiting for. Its own answer comes once [every live node has applied
+  it](command-completion.md#all-live-node-barriers), as for every durable command, so it can take
+  longer while a server that was just lost still counts as live. `ENFORCE '<id>';` refuses a `SYNC`,
+  because a copy that is missing cannot be forced.
 
 Each id ends exactly once: a cancel, an enforce and the stop's own completion are decided in one
 order by the cluster, and a command that comes after the decision is refused because the operation
