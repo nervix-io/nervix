@@ -1,8 +1,8 @@
 //! A node that runs a whole domain, and the change of that domain in place.
 //!
 //! Layer: test harness.
-//! - **Owns.** Building a running domain from a schedule, applying the next schedule to it the way a
-//!   node does, and how its parts are parametrized by the fixtures' one parametrizer.
+//! - **Owns.** Building a running domain from a schedule, applying the next schedule to it the way
+//!   a node does, and how its parts are parametrized by the fixtures' one parametrizer.
 //! - **Depends on.** The production rebuild and swap, and the runtime's other fixtures.
 //! - **Must not know.** What a test expects of the change.
 
