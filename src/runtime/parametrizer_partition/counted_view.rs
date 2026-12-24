@@ -161,10 +161,12 @@ impl ViewCounts<'_> {
         entry: Option<&BranchViewEntry>,
         incarnation: u64,
     ) -> BranchWork {
-        let known = entry
-            .and_then(|entry| entry.work(incarnation))
-            .or_else(|| self.former.work(key, incarnation));
-        match known {
+        if let Some(entry) = entry
+            && let Some(work) = entry.work(incarnation)
+        {
+            return work.clone();
+        }
+        match self.former.work(key, incarnation) {
             Some(work) => work.clone(),
             None => BranchWork::new(key.clone(), incarnation, self.view, self.clock.clone()),
         }
@@ -329,6 +331,13 @@ impl ParametrizerPartitionService {
     ///
     /// This node gives a view up once another owner has the partition in the same epoch. It goes by
     /// the view of an earlier epoch beside the next one, for the nodes that still run that epoch.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a partition's next service takes the branches over once, as it is installed"
+        )
+    )]
     pub(super) fn begin_next(
         &self,
         subject: &BranchPartitionSubject,
@@ -352,6 +361,14 @@ impl ParametrizerPartitionService {
 
     /// Give this view up: the cluster has retired its partition epoch, or the service was taken
     /// back. A branch that no other table on this node holds is over with it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a view is given up once, as its partition epoch retires or its service is \
+                      taken back"
+        )
+    )]
     pub(super) fn give_up(&self) {
         let mut used = self.view_updates.0.lock();
         *used = ViewUse::GivenUp;
@@ -362,6 +379,13 @@ impl ParametrizerPartitionService {
     }
 
     /// Go by this view again, because the service `installed` after this one is being taken back.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a change of the schedule that failed returns to each earlier view once"
+        )
+    )]
     pub(super) fn resume(&self, installed: Option<&Arc<Self>>) {
         {
             let mut used = self.view_updates.0.lock();
