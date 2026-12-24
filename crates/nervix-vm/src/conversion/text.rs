@@ -5,9 +5,10 @@
 //! - **Owns.** Which text reads as an integer, a float, a `BOOL` and a `DATETIME`, the range check
 //!   of each value read, and the text a number, a `BOOL` and a `DATETIME` are written as. Surrounding
 //!   spaces are never read as part of a value.
-//! - **Depends on.** The standard library's integer and float readers, which turn checked digits
-//!   into a value and report a number outside the type's range, `itoa` for integer text, chrono for
-//!   RFC 3339 instants, Arrow string arrays and the bounded column builder.
+//! - **Depends on.** The standard library's integer reader, which refuses a number outside the
+//!   type's range, `lexical-core`'s float reader, which returns an infinity or a zero for one,
+//!   `itoa` for integer text, chrono for RFC 3339 instants, Arrow string arrays and the bounded
+//!   column builder.
 //! - **Must not know.** Programs, registers, spans, or how a failed row is reported.
 //!
 //! An integer is an optional `+` or `-` followed by decimal digits, and `-0` is zero for an

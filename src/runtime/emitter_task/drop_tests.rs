@@ -4,26 +4,31 @@
 //! - **Owns.** The fixture that runs the task of one planned emitter, and what a drop answers and
 //!   tells the sources of the rows the task took from its relay and has not answered yet, wherever
 //!   the task holds them.
-//! - **Depends on.** The Plexus parser, the domain's planner, the emitter task and the drop handle
-//!   its coordinator holds, and the executor whose permits a test keeps busy and whose memory a
-//!   client delivery holds while it waits for a consumer.
-//! - **Must not know.** How a connector encodes or sends a record, beyond that memory, or how a
-//!   statement reaches a drop.
+//! - **Depends on.** The Plexus parser, the domain's planner, the emitter task with the drop handle
+//!   and the stop command its coordinator holds, the domain's flush commands, the relay that feeds
+//!   the task, the failure and retry the task publishes for the node, the node's runtime events,
+//!   the host's resolver, the executor whose permits a test keeps busy and whose memory a client
+//!   delivery holds while it waits for a consumer, and the places a client's `MAX REQUESTS` gives
+//!   the node.
+//! - **Must not know.** How a connector encodes or sends a record, beyond that memory and those
+//!   places, or how a statement reaches a drop.
 
 #![cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::{future::Future, time::Duration};
+use std::{future::Future, num::NonZeroU32, time::Duration};
 
 use nervix_models::{Model, NodeRef, ScheduledDomain};
-use nervix_primitives::time::timeout;
+use nervix_primitives::time::{Instant, timeout};
 
 use super::*;
 use crate::{
     runtime::{
         emitter_supervision::EmitterInput,
+        events::{RuntimeErrorEvent, RuntimeEvent},
+        shared_clients::LeasedPooledClient,
         test_fixtures::{
             FilledCpuPlace, assert_no_runtime_events, domain, emitter_context, input_batch_with,
             install_test_domain_revision, named, nonzero_capacity, offloaded_vm_settings,
@@ -37,10 +42,14 @@ use crate::{
 /// How long a test waits for something that happens as soon as the task runs.
 const OBSERVATION: Duration = Duration::from_secs(10);
 
+/// The deadline of the stop a test asks for, which no drain a test ends reaches.
+const STOP_DEADLINE: Duration = Duration::from_secs(600);
+
 /// What every fixture domain declares beside the emitter a test writes. The relay `settings`
-/// materializes state and never holds any, and no client reaches a destination: the node has no
-/// resolver, so a connector that dials by name never opens.
-const DOMAIN: [&str; 9] = [
+/// materializes state and never holds any, and no client reaches a destination: every host a client
+/// names ends in `.invalid`, and the node has no resolver unless a test gives it the host's, so a
+/// connector that dials by name either never opens or finds no such host.
+const DOMAIN: [&str; 10] = [
     "CREATE SCHEMA order (tenant STRING, amount I64, divisor I64);",
     "CREATE SCHEMA setting (label STRING);",
     "CREATE WIRE JSON SCHEMA order_wire MODE STRICT (tenant string, amount integer, divisor \
@@ -55,7 +64,16 @@ const DOMAIN: [&str; 9] = [
     "CREATE SQS CLIENT queues CONFIG { 'endpoint' = 'http://destination.invalid', 'region' = \
      'us-east-1', 'access_key_id' = 'fixture', 'secret_access_key' = 'fixture', 'timeout_ms' = \
      1000 };",
+    "CREATE CLICKHOUSE CLIENT warehouse MAX REQUESTS 1 CONFIG { 'addr' = \
+     'http://destination.invalid:8123', 'timeout_ms' = 1000 };",
 ];
+
+/// A client emitter nobody reads, whose batches wait in its buffer for a flush cadence no test
+/// reaches: the first publish of a batch is the one a test starts.
+const A_CLIENT_THAT_HOLDS_ITS_BATCHES: &str =
+    "CREATE CLIENT CONSUMER EMITTER published FROM orders TO SCHEMA order MODE ACK SEQUENTIAL ACK \
+     TIMEOUT 10m RETRY POLICY BACKOFF 10m MAX 10m INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB \
+     FLUSH EACH 10m MAX BATCH SIZE 1MiB;";
 
 /// One emitter named `published` that reads the relay `orders`, and what its programs run on.
 struct EmitterSetup<'a> {
@@ -65,17 +83,42 @@ struct EmitterSetup<'a> {
     vm: nervix_vm::VmSettings,
     /// The settings the programs of its error arms run with.
     arms_vm: nervix_vm::VmSettings,
+    /// The node's resolver, absent for a node that has none.
+    dns: Option<nervix_dns::DnsResolver>,
 }
 
 /// The running task of a planned emitter, and the relay that feeds it.
 struct RunningEmitter {
     runtime: Runtime,
     executor: Executor,
+    domain: DomainName,
     schema: Arc<CompiledSchema>,
     orders: RelayBroadcast<RelayRecordBatch>,
     counters: Arc<NodeQuiesceCounters>,
+    /// What the emitter holds and has not finished, as its task publishes it for the node.
+    held: Arc<EmitterHeldMessages>,
+    /// Where the node keeps what the emitter's task publishes.
+    key: DomainNodeUnitRef,
     task: ScheduledEmitterTask,
     _shutdown: watch::Sender<bool>,
+}
+
+/// Where the task tells the stop a test asked for how its drain ended.
+type StopAnswer = nervix_primitives::sync::oneshot::Receiver<EmitterRuntimeResult<()>>;
+
+/// What starts the publish a test drops a client emitter in.
+#[derive(Clone, Copy)]
+enum PublishStart {
+    /// The buffer releases the batch on its own, as it reaches its flush boundary or its flush
+    /// deadline passes.
+    Buffer,
+    /// A stop drains what the emitter holds.
+    Stop,
+    /// A flush command, which a drain or an alteration of the domain asks for, publishes what the
+    /// emitter holds.
+    FlushCommand,
+    /// The relay the emitter reads ends, and the emitter flushes everything it holds.
+    EndedRelay,
 }
 
 /// One row the fixture delivered: what its source hears, and the share another consumer of the
@@ -146,7 +189,21 @@ impl<'a> EmitterSetup<'a> {
             executor: single_worker_executor(),
             vm: nervix_vm::VmSettings::default(),
             arms_vm: nervix_vm::VmSettings::default(),
+            dns: None,
         }
+    }
+
+    /// The same emitter on a node with the host's resolver, as every running node has one: its
+    /// connectors open, and then find that the hosts their clients name do not exist.
+    async fn resolving(mut self) -> Self {
+        let dns = nervix_dns::DnsResolver::load(
+            nervix_dns::DnsConfiguration::system(),
+            nervix_dns::DnsSettings::default(),
+        )
+        .await
+        .assured("the host's resolver configuration loads");
+        self.dns = Some(dns);
+        self
     }
 
     /// Plans the emitter with its domain and starts its task, as an installation does.
@@ -156,6 +213,7 @@ impl<'a> EmitterSetup<'a> {
             executor,
             vm,
             arms_vm,
+            dns,
         } = self;
         let domain = domain("edge");
         let emitter = named::<EmitterName>("published");
@@ -164,7 +222,10 @@ impl<'a> EmitterSetup<'a> {
         let mut runtime_settings = RuntimeSettings::default();
         runtime_settings.vm = vm;
         let runtime = Runtime::with_environment(
-            RuntimeEnvironment::transient(executor.clone()),
+            RuntimeEnvironment {
+                dns,
+                ..RuntimeEnvironment::transient(executor.clone())
+            },
             runtime_settings,
         )
         .assured("the test executor is valid");
@@ -273,12 +334,25 @@ impl<'a> EmitterSetup<'a> {
             &domain,
             NodeUnitRef::new(NodeRef::new(ModelKind::Emitter, &emitter), Unit::SINGLE),
         );
+        let key = DomainNodeUnitRef::new(
+            DomainNodeRef::node_in(domain.clone(), ModelKind::Emitter, emitter),
+            Unit::SINGLE,
+        );
+        let held = runtime
+            .inner
+            .emitter_buffers
+            .get(&key)
+            .map(|held| Arc::clone(held.value()))
+            .assured("a started emitter publishes what it holds for its node");
         RunningEmitter {
             runtime,
             executor,
+            domain,
             schema,
             orders: broadcast,
             counters,
+            held,
+            key,
             task,
             _shutdown: shutdown,
         }
@@ -339,6 +413,65 @@ impl RunningEmitter {
             emitter.executor.snapshot().data_path.waiting >= 2
         })
         .await;
+    }
+
+    /// The failure the emitter shows and the retry it waits for, which its task publishes for the
+    /// node once it runs.
+    fn status(&self) -> Arc<task_status::TaskStatus<EmitterRetryStatus>> {
+        self.runtime
+            .inner
+            .emitter_statuses
+            .get(&self.key)
+            .map(|status| Arc::clone(status.value()))
+            .assured("a running emitter publishes its failures for its node")
+    }
+
+    /// Waits until the emitter holds `messages` messages it has not finished.
+    async fn wait_until_it_holds(&self, messages: usize) {
+        self.wait_until("the emitter holds the delivered records", |emitter| {
+            emitter.held.held() == messages
+        })
+        .await;
+    }
+
+    /// Starts the publish `start` names, and answers where the task tells a stop how its drain
+    /// ended, for a stop.
+    async fn start_publishing(&self, start: PublishStart) -> Option<StopAnswer> {
+        match start {
+            PublishStart::Buffer => None,
+            PublishStart::Stop => Some(self.request_stop().await),
+            PublishStart::FlushCommand => {
+                self.request_a_flush_command();
+                None
+            }
+            PublishStart::EndedRelay => {
+                self.orders.close_receivers();
+                None
+            }
+        }
+    }
+
+    /// Asks the task to stop as a planned operation does, by a deadline no test reaches, and
+    /// answers where the task tells the stop how its drain ended.
+    async fn request_stop(&self) -> StopAnswer {
+        let (response, answer) = nervix_primitives::sync::oneshot::channel();
+        let deadline = Instant::now() + STOP_DEADLINE;
+        assert!(
+            self.task
+                .commands
+                .send(EmitterTaskCommand::Stop { deadline, response })
+                .await
+                .is_ok(),
+            "the running task takes its stop"
+        );
+        self.task.stop_signal.send_replace(Some(deadline));
+        answer
+    }
+
+    /// Asks the domain's every graph node to publish what it holds, as a drain or an alteration of
+    /// the domain does.
+    fn request_a_flush_command(&self) {
+        self.runtime.force_flush_domain(&self.domain);
     }
 
     /// Drops the emitter as the coordinator of a `DROP` does and answers what it released as done.
@@ -575,18 +708,21 @@ fn a_drop_releases_the_given_up_records_an_error_arm_waits_for() {
 }
 
 /// The task of the client emitter `statement` creates, which nobody reads, dropped while a publish
-/// of the batch `orders` waits for a consumer to take it.
+/// of the batch `orders` waits for a consumer to take it, once `start` began that publish.
 ///
-/// The drop ends the publish and releases the batch's records like every other, and the publish
-/// gives back what it held for the payload. The drop then closes the emitter's open client without
-/// a finish, which is how a dropped emitter ends, not a failure the node reports.
-fn assert_a_waiting_publish_releases_its_batch(statement: &'static str) {
+/// The drop ends the publish, and the drain or flush that waits for it, and releases the batch's
+/// records like every other, and the publish gives back what it held for the payload. The drop then
+/// closes the emitter's open client without a finish, which is how a dropped emitter ends, not a
+/// failure the node reports. A stop whose drain the drop ended never hears that it finished.
+fn assert_a_waiting_publish_releases_its_batch(statement: &'static str, start: PublishStart) {
     on_a_node_worker_stack(async move {
         let emitter = EmitterSetup::new(statement).start().await;
         let executor = emitter.executor.clone();
         // The node outlives the emitter it drops, and so does the channel its events arrive on.
         let runtime = emitter.runtime.clone();
         let rows = emitter.deliver(&[PLAIN, PLAIN, PLAIN]).await;
+        emitter.wait_until_it_holds(3).await;
+        let stop = emitter.start_publishing(start).await;
         // A client delivery takes the payload's memory as its publish begins and keeps it until a
         // consumer answers, and nothing else of the emitter takes memory of that class.
         emitter
@@ -606,6 +742,12 @@ fn assert_a_waiting_publish_releases_its_batch(statement: &'static str) {
         );
         assert_each_row_released_once(rows).await;
         assert_no_runtime_events(&mut events).await;
+        if let Some(stop) = stop {
+            assert!(
+                !matches!(stop.await, Ok(Ok(()))),
+                "the stop never hears that the drain the drop ended finished"
+            );
+        }
         let returned = async {
             while executor.snapshot().bulk_memory.reserved_bytes > 0 {
                 nervix_primitives::task::consume_budget().await;
@@ -627,6 +769,7 @@ fn a_drop_ends_a_publish_that_waits_for_a_consumer_and_closes_the_open_client() 
         "CREATE CLIENT CONSUMER EMITTER published FROM orders TO SCHEMA order MODE ACK SEQUENTIAL \
          ACK TIMEOUT 10m RETRY POLICY BACKOFF 10m MAX 10m INHERIT ALL BATCH MAX MESSAGES 16 MAX \
          SIZE 1MiB FLUSH EACH 10m MAX BATCH SIZE 1B;",
+        PublishStart::Buffer,
     );
 }
 
@@ -638,7 +781,270 @@ fn a_drop_ends_a_timed_flush_that_waits_for_a_consumer() {
         "CREATE CLIENT CONSUMER EMITTER published FROM orders TO SCHEMA order MODE ACK SEQUENTIAL \
          ACK TIMEOUT 10m RETRY POLICY BACKOFF 10m MAX 10m INHERIT ALL BATCH MAX MESSAGES 16 MAX \
          SIZE 1MiB FLUSH IMMEDIATE;",
+        PublishStart::Buffer,
     );
+}
+
+/// A stop drains what the emitter holds before it finishes the emitter's client. A drop ends that
+/// drain while its publish waits for a consumer.
+#[test]
+fn a_drop_ends_a_stops_drain_that_waits_for_a_consumer() {
+    assert_a_waiting_publish_releases_its_batch(
+        A_CLIENT_THAT_HOLDS_ITS_BATCHES,
+        PublishStart::Stop,
+    );
+}
+
+/// A flush command, which a drain or an alteration of the domain asks for, publishes what the
+/// emitter holds whatever its cadence. A drop ends it while its publish waits for a consumer.
+#[test]
+fn a_drop_ends_a_flush_command_that_waits_for_a_consumer() {
+    assert_a_waiting_publish_releases_its_batch(
+        A_CLIENT_THAT_HOLDS_ITS_BATCHES,
+        PublishStart::FlushCommand,
+    );
+}
+
+/// Once the relay an emitter reads ends, the emitter flushes everything it holds. A drop ends that
+/// flush while its publish waits for a consumer.
+#[test]
+fn a_drop_ends_the_flush_after_its_relay_ended_that_waits_for_a_consumer() {
+    assert_a_waiting_publish_releases_its_batch(
+        A_CLIENT_THAT_HOLDS_ITS_BATCHES,
+        PublishStart::EndedRelay,
+    );
+}
+
+/// An emitter whose connector could not use its destination opens it again once its retry is due.
+/// A drop that arrives while that reopen waits for a place under its client's `MAX REQUESTS` ends
+/// the reopen and releases the batch the emitter holds until the connector opens. The reopen the
+/// drop ended is no failed reconnect: the emitter counts no failed attempt and publishes no retry,
+/// and still shows the failure it reconnected after.
+///
+/// The emitter's first look-up of its table finds no such host, so the batch it takes waits in its
+/// buffer for the connector. The test then holds the client's only place on the node, so the next
+/// reopen waits for that place before it asks anything of the network.
+#[test]
+fn a_drop_ends_a_reopen_that_waits_for_a_place_of_its_client() {
+    on_a_node_worker_stack(async move {
+        let emitter = EmitterSetup::new(
+            "CREATE CLICKHOUSE TABLE EMITTER published FROM orders TO warehouse TABLE 'orders' \
+             MODE ACK RETRY POLICY BACKOFF 10ms MAX 10ms ON LOST IN FLIGHT RESEND VALUES { \
+             \"amount\" = input.amount } BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;",
+        )
+        .resolving()
+        .await
+        .start()
+        .await;
+        // The node outlives the emitter it drops, and so do its client's places and its events.
+        let runtime = emitter.runtime.clone();
+        let domain = emitter.domain.clone();
+        let warehouse = named::<ClientName>("warehouse");
+        let rows = emitter.deliver(&[PLAIN, PLAIN, PLAIN]).await;
+        // The task takes input only once the first open of its connector, the first look-up
+        // included, has ended.
+        emitter.wait_until_it_holds(3).await;
+        let LeasedPooledClient {
+            pooled: places,
+            interest: _interest,
+        } = runtime
+            .lease_request_places(&domain, &warehouse, NonZeroU32::MIN)
+            .await
+            .assured("the client's places are the ones the emitter leased");
+        let place = places.acquire().await;
+        emitter
+            .wait_until("a reopen waits for the client's only place", |emitter| {
+                matches!(
+                    emitter.runtime.client_request_places(&domain, &warehouse),
+                    Some(used) if used.waiting == 1
+                )
+            })
+            .await;
+        // The status outlives the emitter's task, which takes it off the node as it ends.
+        let status = emitter.status();
+        let shown = status.snapshot();
+        let mut events = runtime.subscribe_events();
+
+        let released = emitter.drop_it().await;
+
+        assert_eq!(
+            released,
+            undelivered(3),
+            "the drop counts every record the emitter held for its connector, once"
+        );
+        assert_each_row_released_once(rows).await;
+        assert_no_runtime_events(&mut events).await;
+        assert_eq!(
+            status.snapshot(),
+            shown,
+            "the drop publishes no retry: the emitter still shows the failure it reconnected after"
+        );
+        assert_eq!(
+            places.used().waiting,
+            0,
+            "the ended reopen gave up its place in line"
+        );
+        drop(place);
+    });
+}
+
+/// An emitter that gives two batches up at once hands each to its error arms in turn. A drop that
+/// ends the arm waiting for the first record of the first batch releases that record, the records
+/// behind it and the whole second batch, which no arm has seen yet.
+///
+/// Both batches wait in the buffer for a flush cadence the test never reaches, until a flush command
+/// publishes them. The publish finds no such host, and that one failed attempt starts the
+/// `GIVE UP AFTER 0s` of both, so the emitter gives both up together.
+#[test]
+fn a_drop_releases_a_second_given_up_batch_once_it_ended_the_arm_of_the_first() {
+    on_a_node_worker_stack(async move {
+        let mut setup = EmitterSetup::new(
+            "CREATE HTTP REQUEST EMITTER published FROM orders TO api METHOD 'POST' PATH \
+             '/orders' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY MODE ACK RETRY POLICY BACKOFF 10m \
+             MAX 10m GIVE UP AFTER 0s WITHOUT BODY FLUSH EACH 10m MAX BATCH SIZE 1MiB ON \
+             UNAVAILABLE ERROR WHERE input.amount > 0 LOG;",
+        )
+        .resolving()
+        .await;
+        setup.arms_vm = offloaded_vm_settings();
+        let emitter = setup.start().await;
+        let executor = emitter.executor.clone();
+        // The node outlives the emitter it drops, and so does the channel its events arrive on.
+        let runtime = emitter.runtime.clone();
+        let filled =
+            FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
+        let mut rows = emitter.deliver(&[PLAIN, PLAIN, PLAIN]).await;
+        emitter.wait_until_it_holds(3).await;
+        rows.extend(emitter.deliver(&[PLAIN, PLAIN]).await);
+        emitter.wait_until_it_holds(5).await;
+        emitter.request_a_flush_command();
+        emitter.wait_until_a_program_waits().await;
+        let mut events = runtime.subscribe_events();
+
+        let released = emitter.drop_it().await;
+
+        assert_eq!(
+            released,
+            undelivered(5),
+            "the drop counts the record the arm waits for, the two behind it and the two records \
+             of the second batch, each once"
+        );
+        assert_each_row_released_once(rows).await;
+        assert_no_runtime_events(&mut events).await;
+        filled.release().await;
+    });
+}
+
+/// How many records the batch of `a_drop_between_two_given_up_records_logs_none_behind_it` carries:
+/// more than its error arm logs before the emitter's task lets the node's other tasks run.
+const LONG_BATCH: usize = 128;
+
+/// An emitter whose error arm only logs hands the records of a batch it gave up to that arm one by
+/// one, and every so often lets the node's other tasks run between two of them. A drop that arrives
+/// then reaches no record behind it: none of them is logged, the emitter reports no failure, and
+/// each is released as done and counted.
+///
+/// The batch waits in the buffer for a flush cadence the test never reaches, until a flush command
+/// publishes it. The publish finds no such host, and `GIVE UP AFTER 0s` gives the batch up at once.
+/// The test hears the arm log its first record and runs again only once the task lets other tasks
+/// run, so its drop arrives between two records.
+#[test]
+fn a_drop_between_two_given_up_records_logs_none_behind_it() {
+    on_a_node_worker_stack(async move {
+        let emitter = EmitterSetup::new(
+            "CREATE HTTP REQUEST EMITTER published FROM orders TO api METHOD 'POST' PATH \
+             '/orders' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY MODE ACK RETRY POLICY BACKOFF 10m \
+             MAX 10m GIVE UP AFTER 0s WITHOUT BODY FLUSH EACH 10m MAX BATCH SIZE 1MiB ON \
+             UNAVAILABLE ERROR LOG;",
+        )
+        .resolving()
+        .await
+        .start()
+        .await;
+        // The node outlives the emitter it drops, and so does the channel its events arrive on.
+        let runtime = emitter.runtime.clone();
+        let mut events = runtime.subscribe_events();
+        let rows = emitter.deliver(&[PLAIN; LONG_BATCH]).await;
+        emitter.wait_until_it_holds(LONG_BATCH).await;
+        emitter.request_a_flush_command();
+        assert!(
+            timeout(OBSERVATION, next_logged_record(&mut events))
+                .await
+                .is_ok(),
+            "the arm logs the first record it is handed"
+        );
+
+        let released = emitter.drop_it().await;
+
+        let logged = logged_records(&mut events)
+            .await
+            .checked_add(1)
+            .assured("one batch logs fewer records than usize::MAX");
+        assert!(
+            logged < LONG_BATCH,
+            "the drop arrives between two records, and no record behind it reaches the arm: \
+             {logged} of {LONG_BATCH} logged"
+        );
+        let behind = u64::try_from(
+            LONG_BATCH
+                .checked_sub(logged)
+                .assured("the arm logs only records of the batch"),
+        )
+        .assured("one batch holds fewer records than u64::MAX");
+        assert_eq!(
+            released,
+            undelivered(behind),
+            "the drop counts every record the arm did not log, once"
+        );
+        assert_each_row_released_once(rows).await;
+    });
+}
+
+/// Waits for the first event the node raises, which reports the error of a record, as an error
+/// arm's `LOG` raises it.
+async fn next_logged_record(events: &mut broadcast::Receiver<RuntimeEvent>) {
+    let event = events
+        .recv()
+        .await
+        .assured("the test reads every event the node raises");
+    assert!(
+        is_logged_record(&event),
+        "the node raises nothing before the arm logs its first record: {event:?}"
+    );
+}
+
+/// Counts the events the node raised since `events` was last read, without waiting for more. Each
+/// reports the error of a record, as an error arm's `LOG` raises it: the emitter reports no failure
+/// of its own. The cooperative budget would read the channel as empty once the test spent it, so
+/// each read is made outside it.
+async fn logged_records(events: &mut broadcast::Receiver<RuntimeEvent>) -> usize {
+    let mut logged = 0_usize;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let mut received = std::pin::pin!(nervix_primitives::task::unconstrained(events.recv()));
+        match futures_util::poll!(received.as_mut()) {
+            std::task::Poll::Pending => return logged,
+            std::task::Poll::Ready(event) => {
+                let event = event.assured("the test reads every event the node raises");
+                assert!(
+                    is_logged_record(&event),
+                    "the node raises only the records the arm logs: {event:?}"
+                );
+                logged = logged
+                    .checked_add(1)
+                    .assured("one batch logs fewer records than usize::MAX");
+            }
+        }
+    }
+}
+
+/// Whether `event` reports the error of a record, which an error arm's `LOG` raises, rather than a
+/// failure that is no classified error, such as the connector's.
+fn is_logged_record(event: &RuntimeEvent) -> bool {
+    matches!(
+        event,
+        RuntimeEvent::Error(RuntimeErrorEvent { error: Some(_), .. })
+    )
 }
 
 /// The buffer takes a batch as its publish is called. So a drop that was requested before the
@@ -706,8 +1112,8 @@ mod shuttle_checks {
     /// record once, the emitter answers its share of each once and as done, and no program is left
     /// waiting for a permit.
     ///
-    /// Shuttle models no broadcast channel, which a node reports its events on, and a client that
-    /// cannot open is such an event. A client emitter opens without a network.
+    /// A client emitter opens without a network, so no client that cannot open takes part in the
+    /// race.
     #[test]
     fn shuttle_a_drop_racing_a_batch_the_emitter_prepares_accounts_for_each_record_once() {
         // The task's fair `select!` polling requests modeled random data, which a depth-first

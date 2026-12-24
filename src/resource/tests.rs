@@ -731,7 +731,7 @@ async fn cancelled_archive_install_removes_staging() {
 
     install.abort();
     match install.await {
-        Err(error) if error.is_cancelled() => {}
+        Err(nervix_primitives::task::Cancelled) => {}
         result => panic!("the install task should be cancelled, got {result:?}"),
     }
     nervix_primitives::time::timeout(Duration::from_secs(5), async {

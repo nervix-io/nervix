@@ -56,6 +56,7 @@ use arrow_select::{
     take::take,
 };
 use base64_simd::AsOut as _;
+use bigdecimal::num_bigint::BigInt;
 use chrono::{DateTime, FixedOffset};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -112,11 +113,11 @@ mod syslog;
 #[cfg(test)]
 mod transforming_codec_properties;
 
-#[cfg(test)]
-pub(crate) use arrow_body::write_ipc_stream;
 pub(crate) use arrow_body::{
     ArrowBodyError, SNAPSHOT_SECTION_KEPT_BYTES_PER_ENCODED_BYTE, SectionDecoding, SectionEncoding,
 };
+#[cfg(test)]
+pub(crate) use arrow_body::{granted_relay_body, write_ipc_stream};
 pub(crate) use batch_container::{
     BatchContainerError, BatchMember, BatchMemberEncoding, BoundedBatchEncoding,
 };
@@ -726,10 +727,6 @@ pub(crate) enum CodecContractError {
         found: String,
         expected: String,
     },
-    /// The job that unfolded a payload behind the data-path semaphore panicked; the executor's
-    /// report of it is the cause beneath.
-    #[error("the payload's unfolding panicked behind the data-path semaphore")]
-    UnfoldingPanicked,
     /// A codec with an ON INGESTION program decodes a payload value by value through its
     /// payload decoding, never in one call.
     #[error("a codec with an ON INGESTION program decodes a payload through its payload decoding")]
@@ -767,6 +764,8 @@ pub(crate) enum FieldDecodeError {
     },
     #[error("CBOR tag is not a schemaful value")]
     CborTag,
+    #[error("CBOR decimal needs two items: an integer exponent and an integer or bignum mantissa")]
+    CborDecimalShape,
     #[error("CBOR map key must be text")]
     CborNonTextKey,
     #[error("CBOR map has duplicate key '{key}'")]
@@ -801,6 +800,10 @@ pub(crate) enum FieldEncodeError {
     RequiredNull,
     #[error("field is not a {expected} column")]
     ColumnType { expected: ParseAsType },
+    #[error("the decimal value does not fit {digits}")]
+    DecimalValue { digits: DecimalType },
+    #[error("the wire schema has no decimal type for this value")]
+    DecimalWireType,
     /// The field's rule cannot write the `DURATION`; the conversion's refusal lies beneath.
     #[error("the DURATION does not fit its rule")]
     DurationWrite,
@@ -1091,17 +1094,6 @@ impl CompiledCodec {
     /// `field` of this codec's schema failing to decode because of `issue`.
     fn field_decode_failure(&self, field: &str, issue: FieldDecodeError) -> Report<CodecError> {
         Report::new(issue).change_context(self.parse_field(field))
-    }
-
-    /// The job that unfolded a payload through this codec behind the node's data-path semaphore
-    /// panicking, with the executor's report of it beneath.
-    pub(crate) fn unfolding_panicked<C: error_stack::Context>(
-        &self,
-        panic: Report<C>,
-    ) -> Report<CodecError> {
-        panic
-            .change_context(CodecContractError::UnfoldingPanicked)
-            .change_context(self.invalid())
     }
 
     /// Whether this codec reads a payload in pieces: a JAQ JSON or CBOR codec with an ON INGESTION
@@ -2927,10 +2919,15 @@ pub enum RuntimeSchemaError {
         expected: ParseAsType,
         found: RuntimeValueKind,
     },
-    /// A codec reached a `DECIMAL` field, which no codec reads or writes; the registry refuses a
-    /// codec, and a JAQ or protobuf view, whose schema holds one before any of it is compiled.
-    #[error("{location} is a DECIMAL, which no codec reads or writes")]
+    /// A codec without a native decimal type reached a `DECIMAL` field.
+    #[error("{location} is a DECIMAL, which this codec format does not read or write")]
     CodecDecimal { location: RuntimeValueLocation },
+    /// The decoded number falls outside the field's decimal precision or scale.
+    #[error("{location} does not fit {digits}")]
+    WireDecimal {
+        location: RuntimeValueLocation,
+        digits: DecimalType,
+    },
     /// A decimal column holds a value with more digits than its type's precision, which Arrow does
     /// not check when it builds a column.
     #[error("field '{field}' holds a value at row {row} with more digits than {expected}")]
@@ -4026,8 +4023,44 @@ impl<'a> ArrowCodecValue<'a> {
                 let array = self.encoded_array::<BinaryArray>()?;
                 Ok(AvroValue::Bytes(array.value(self.row_index).to_vec()))
             }
+            AvroType::Decimal(digits) => {
+                let value = self.decimal_value(*digits)?;
+                let bytes = value.unscaled().to_be_bytes();
+                // Keep the first byte that contributes a bit, including the sign bit for the
+                // two's complement representation. A single byte represents zero.
+                let padding = bytes
+                    .windows(2)
+                    .take_while(|pair| {
+                        matches!(pair, [0x00, next] if next & 0x80 == 0)
+                            || matches!(pair, [0xff, next] if next & 0x80 != 0)
+                    })
+                    .count();
+                Ok(AvroValue::Decimal(apache_avro::Decimal::from(
+                    &bytes[padding..],
+                )))
+            }
             AvroType::Array(item) => self.to_avro_array(item, duration),
         }
+    }
+
+    fn decimal_value(&self, digits: DecimalType) -> error_stack::Result<DecimalValue, CodecError> {
+        let expected = ParseAsType::Decimal(digits);
+        if *self.ty != expected {
+            return Err(self.encode_failure(FieldEncodeError::ColumnType { expected }));
+        }
+        let unscaled = match digits.width() {
+            DecimalWidth::Bits128 => {
+                let array = self.encoded_array::<Decimal128Array>()?;
+                i256::from_i128(array.value(self.row_index))
+            }
+            DecimalWidth::Bits256 => {
+                let array = self.encoded_array::<Decimal256Array>()?;
+                array.value(self.row_index)
+            }
+        };
+        DecimalValue::new(unscaled, digits.digits())
+            .change_context(FieldEncodeError::DecimalValue { digits })
+            .change_context_lazy(|| self.encode_context())
     }
 
     /// This `DURATION` as the Avro value its form writes: a `long`, a `double` or ISO 8601 text.
@@ -4212,7 +4245,7 @@ impl Serialize for ArrowCodecValue<'_> {
             }
             // The registry refuses a JAQ or protobuf view of a schema that holds a DECIMAL.
             ParseAsType::Decimal(_) => Err(serde::ser::Error::custom(format!(
-                "field '{}' is a DECIMAL, which no codec writes",
+                "field '{}' is a DECIMAL, which has no JSON codec representation",
                 self.field
             ))),
             ParseAsType::F32 => serialize_primitive!(Float32Array, serialize_f32),
@@ -4988,6 +5021,37 @@ fn avro_duration_value(value: &AvroValue) -> Option<WireValue<'_>> {
     }
 }
 
+/// Appends the exact value a native wire decimal names, held to the field's digits before it
+/// enters Arrow.
+fn append_wire_decimal(
+    builder: &mut dyn ArrayBuilder,
+    digits: DecimalType,
+    coefficient: BigInt,
+    scale: i128,
+    location: &RuntimeValueLocationRef<'_>,
+) -> error_stack::Result<(), RuntimeSchemaError> {
+    let value = DecimalValue::from_coefficient(coefficient, scale, digits.digits())
+        .change_context_lazy(|| RuntimeSchemaError::WireDecimal {
+            location: location.to_runtime_location(),
+            digits,
+        })?;
+    let expected = digits.arrow_data_type();
+    match digits.width() {
+        DecimalWidth::Bits128 => {
+            let unscaled = value
+                .unscaled_i128()
+                .verified("a decimal of up to 38 digits fits i128");
+            typed_arrow_builder::<Decimal128Builder>(builder, &expected, location)?
+                .append_value(unscaled);
+        }
+        DecimalWidth::Bits256 => {
+            typed_arrow_builder::<Decimal256Builder>(builder, &expected, location)?
+                .append_value(value.unscaled());
+        }
+    }
+    Ok(())
+}
+
 fn append_avro_value_to_arrow(
     builder: &mut dyn ArrayBuilder,
     ty: &ParseAsType,
@@ -5066,9 +5130,18 @@ fn append_avro_value_to_arrow(
             }
             Ok(())
         }
-        ParseAsType::Decimal(_) => Err(Report::new(RuntimeSchemaError::CodecDecimal {
-            location: location.to_runtime_location(),
-        })),
+        ParseAsType::Decimal(digits) => {
+            let AvroValue::Decimal(value) = value else {
+                return Err(incompatible());
+            };
+            append_wire_decimal(
+                builder,
+                *digits,
+                BigInt::from(value.clone()),
+                i128::from(digits.scale()),
+                location,
+            )
+        }
         ParseAsType::Duration => {
             let Some(wire_value) = avro_duration_value(value) else {
                 return Err(incompatible());
@@ -5798,6 +5871,7 @@ impl CompiledAvroWireSchema {
                     | AvroType::Int
                     | AvroType::Float
                     | AvroType::Bytes
+                    | AvroType::Decimal(_)
                     | AvroType::Array(_) => None,
                 };
                 (
@@ -5840,12 +5914,18 @@ impl CompiledAvroWireSchema {
         })
     }
 
-    /// One field type's schema: a primitive type's name, or an array of its declared items.
+    /// One field or array item's Avro schema.
     fn type_declaration(ty: &AvroType) -> JsonValue {
         match ty {
             AvroType::Array(item) => serde_json::json!({
                 "type": "array",
                 "items": Self::type_declaration(item),
+            }),
+            AvroType::Decimal(digits) => serde_json::json!({
+                "type": "bytes",
+                "logicalType": "decimal",
+                "precision": digits.precision(),
+                "scale": digits.scale(),
             }),
             primitive => JsonValue::String(primitive.to_string()),
         }
@@ -7608,27 +7688,6 @@ mod tests {
                 format!("codec 'orders_codec' failed to encode field 'amount': {reason}")
             );
         }
-    }
-
-    #[test]
-    fn an_unfolding_that_panicked_keeps_its_failure_beneath_the_codec() {
-        let codec = compiled_syslog_codec();
-
-        let report = codec.unfolding_panicked(Report::new(io::Error::other("the worker stopped")));
-
-        assert!(matches!(
-            report.current_context(),
-            CodecError::InvalidCodec { codec } if codec == "syslog_codec"
-        ));
-        assert!(matches!(
-            report.downcast_ref::<CodecContractError>(),
-            Some(CodecContractError::UnfoldingPanicked)
-        ));
-        assert_eq!(
-            format!("{report:#}"),
-            "codec 'syslog_codec' is incompatible: the payload's unfolding panicked behind the \
-             data-path semaphore: the worker stopped"
-        );
     }
 
     /// One field of an Avro codec fixture: its name, internal type and optionality, and the wire

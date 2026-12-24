@@ -32,8 +32,9 @@ use thiserror::Error;
 use tracing::debug;
 
 use crate::{
-    Envelope, InterconnectDuplexRequest, InterconnectRequest, PoolClass, RemoteRequestFailure,
-    RequestError, Transport, TransportError, TransportOptions, connection::MemberLink,
+    Envelope, InterconnectDuplexRequest, InterconnectRequest, InterconnectStreamRequest, PoolClass,
+    RemoteRequestFailure, RequestError, Transport, TransportError, TransportOptions,
+    connection::MemberLink,
 };
 
 /// The pause before each retry towards another node: the first delay, doubling after each pause
@@ -341,6 +342,25 @@ impl Transport {
 
     /// The retries of a request of kind `M` to `node`, sent until `node` answers it.
     pub fn retry<'a, M: InterconnectRequest>(&'a self, node: &'a ClusterNodeName) -> PeerRetry<'a> {
+        PeerRetry {
+            transport: self,
+            node,
+            request: M::NAME,
+            class: M::CLASS,
+            requires_live_target: M::REQUIRES_LIVE_TARGET,
+            run: None,
+            caller_stop: None,
+        }
+    }
+
+    /// The retries of a stream request of kind `M` to `node`, sent until `node` answers it with
+    /// its whole stream: a stream that fails on the way, or an opening the peer refused because it
+    /// has not registered the stream's handler yet, is requested again as a failed request is sent
+    /// again.
+    pub fn retry_stream<'a, M: InterconnectStreamRequest>(
+        &'a self,
+        node: &'a ClusterNodeName,
+    ) -> PeerRetry<'a> {
         PeerRetry {
             transport: self,
             node,

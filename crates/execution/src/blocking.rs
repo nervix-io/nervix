@@ -399,15 +399,14 @@ async fn run<T: Send + 'static>(
     let outcome = AbortOnDropHandle::new(job).await;
     waiting.0 = None;
     armed.obligation.disarm();
+    // A job's panic is never its outcome: joining the job re-raises it, which a process with a
+    // panic endpoint never reaches. The join's only error is the runtime dropping the job.
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(cause) => {
-            let context = if cause.is_panic() {
-                ExecutionError::JobPanicked { class: operation }
-            } else {
-                ExecutionError::PoolClosed { class: operation }
-            };
-            return Err(Report::new(cause).change_context(context));
+            return Err(
+                Report::new(cause).change_context(ExecutionError::PoolClosed { class: operation })
+            );
         }
     };
     Ok(outcome.assured("only a caller that stops waiting can withdraw a queued blocking job"))

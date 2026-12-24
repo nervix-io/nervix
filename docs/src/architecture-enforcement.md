@@ -44,7 +44,10 @@ Product source owns the policy: the [source contracts](#source-contracts) and th
 expectations at the operations they cover. The tooling owns recognition and evidence, and nothing it
 generates is read back as policy. `just validate-typed-errors` is a separate source rule without a
 count: it rejects `Result<_, String>` in product code outright, and
-[Errors And Diagnostics](errors-and-diagnostics.md) owns it.
+[Errors And Diagnostics](errors-and-diagnostics.md) owns it. `just validate-panic-boundaries` is
+another: it reads every product source file as text, code behind an inactive `cfg` and the bodies
+of `macro_rules!` included, and rejects a panic catch, rethrow or hook outside a declared panic
+boundary. [Panics End The Process](errors-and-diagnostics.md#panics-end-the-process) owns it.
 
 Connector declaration checks are separate from the Rust source and compiler rules.
 `just validate-connector-matrix` compares generated manual regions with the vocabulary's compiled
@@ -67,6 +70,7 @@ contract and a violated contract require different corrections.
 | `bare_error_signatures` | A Nervix failure contract carries its complete contextual report. [Errors](errors-and-diagnostics.md) owns outcome, library and foreign-interface classifications. | `Result<T, Report<DomainError>>`; an exact reason-bearing outcome contract. | An owned failure in an alias, inferred future or stream without its report. | Compiler `bare_error_signature`; associated-output, alias, inference, metadata and report-carrier fixtures. |
 | `discarded_results` | Preserve a failure or classify recovery at its consuming operation; a replacement retains an informative cause. | A propagated failure, contextualized cause or the recovery owner's explicit `Discarded` operation. | A failed outcome discarded through a binding, projection or `drop`, or replaced with a fresh error that loses its cause. | Compiler `discarded_outcome` and `replaced_error`; complete and partial-discard, replacement, outcome, alias, macro and metadata fixtures. |
 | `partial_report_fields` | A report recorded as a tracing field renders its whole context chain. [Errors](errors-and-diagnostics.md#rendering) owns the rendering contract. | `error = %format_args!("{error:#}")`; a debug field; `%error` over an error that is not a report. | `%error`, `%self.error` or a written-out `display` field over a report, directly or through a borrow, box or shared owner. | Compiler `partial_report_field`; assigned, shorthand, owner-field, explicit and renamed `display`, alias, authored-macro, unrelated same-named type and function, and exact-expectation fixtures. |
+| `caught_panics` | A panic ends the process where it starts; only a function declaring its own panic boundary observes one, and only as its kind allows. [Errors](errors-and-diagnostics.md#panics-end-the-process) owns the kinds. | The executable's endpoint setting the panic hook; a client binding's entry catching a panic to raise the fatal client error; the task join re-raising a task's panic in its awaiting task. | `catch_unwind`, directly or through an alias, a qualified path, a function value or a future's adapter; `resume_unwind`; a panic hook; a task join error's panic accessors; a boundary of another kind or on a module. | Compiler `caught_panic`; alias, qualified-path, function-value, future-adapter, catch-and-rethrow, join-recovery, hook, and wide and malformed boundary fixtures; `just validate-panic-boundaries` for inactive `cfg` code and macro bodies. |
 | `bare_unwrap_and_expect` | A canonical Option/Result panic needs a construction or checked guarantee, expressed through meticulous. | `verified` after checking the condition; an unrelated object's method named `expect`. | Canonical `unwrap` or `expect`, including aliases and UFCS. | Compiler `bare_panic`; canonical/custom methods, dereference and call-form fixtures. |
 | `model_matches_in_data_plane` | Configuration Models stay inside their owning boundary; data plane and connector engines consume plans. | A vocabulary Model or a typed connector plan. | A forbidden Model in a body, normalized interface or nested aggregate. | Compiler `model_in_data_plane`; source `layer`, `value` and `input` contracts, cross-crate and projection fixtures. |
 | `connector_dependencies_in_decisions` | Planning reads vocabulary and the shared connector contract. The server's composition code converts the decided plan for the implementation. | A decision returning a vocabulary policy, or composition naming a concrete connector plan. | A decision importing a connector implementation or carrying one of its types. | Compiler `connector_dependency`; cross-crate implementation metadata, renamed imports, qualified references, resolved types, and composition and harness controls. |
@@ -120,6 +124,7 @@ kind its annotation does not accept fails as `nervix::invalid_contract`.
 | `identity(node)` | vocabulary type, field, parameter, type alias or callable return | A node identity | [Typed States](typed-states.md#source-owned-identity-and-installation-contracts) |
 | `state(installed\|mutable)` | field | An installation-only field, or a genuinely replaceable one with its lifetime | [Typed States](typed-states.md#source-owned-identity-and-installation-contracts) |
 | `error_boundary(outcome\|library)` | exact error type or function return contract | An ordinary outcome or a modeled library error contract | [Errors And Diagnostics](errors-and-diagnostics.md) |
+| `panic_boundary(process\|client\|guest\|join)` | callable | The one function that observes a panic for its kind: the endpoint, a client binding's entry, the WASM guest SDK's export wrapper or the task join | [Panics End The Process](errors-and-diagnostics.md#panics-end-the-process) |
 | `constant(fixed)` | `const` item | A constant fixed by a wire format, RFC, persisted layout, ABI or invariant | [Hidden Tunables](#hidden-tunables) and [Node Settings](node-settings.md) |
 | `timer(<kind>)` | one timer operation or its binding | Why time is an input to the wait, and the operation's retry setting when needed | [Declared timers](#declared-timers) |
 | `timer(caller)` | callable or timer trait method | The caller supplies the interval or deadline and declares the purpose at each call | [Declared timers](#declared-timers) |
@@ -415,21 +420,20 @@ compiled with `testing` in a product owner declares what it simulates.
 ## Host Memory Admission
 
 An analysis compilation needs about the memory of rustc's own check of its target, and the server
-library's dwarfs every other. Its analysis peaks at 3.9 GiB in CI in every configuration, the
-diagnostic ones included, while other crates stay below the 4 GiB threshold. Its 5 GiB reservation,
-the smallest whole reservation above the threshold, accounts for that peak when the host admits
-compilations. Every configuration builds in a directory of its own. The ratchet's recipes ask the
-sizing owner, `scripts/build_parallelism.py`, how many CPUs the run may use right before the
-analysis starts, and one configuration analyzes at once for every four CPUs it grants, rounded up,
-which keeps four on the idle 16-CPU validation runner. `--jobs` or `NERVIX_TYPED_RATCHET_JOBS` sets
-the count explicitly instead. The evidence keeps the declared order whatever order they end in,
-and once one analysis fails no configuration starts another.
-Configurations at once, and validations in several worktrees of one host, would hold several server
-analyses at a time, and nothing else admits them against the host's memory: kache, the compiler
-wrapper the host configures, runs a chain with a workspace wrapper directly, outside its own
-memory-weighted scheduler. Each worktree analyzes several configurations at once, so the
-validations of several worktrees together can fill a host's memory, and the kernel's out-of-memory
-killer then ends one of them.
+library's dwarfs every other. Its analysis peaks between 4.6 and 5.03 GiB in CI, highest in the
+testing configuration, while other crates stay below the 4 GiB threshold. Its 6 GiB reservation, the
+smallest whole reservation above that peak, accounts for it when the host admits compilations. Every
+configuration builds in a directory of its own. The ratchet's recipes ask the sizing owner,
+`scripts/build_parallelism.py`, how many CPUs the run may use right before the analysis starts, and
+one configuration analyzes at once for every four CPUs it grants, rounded up, which keeps four on
+the idle 16-CPU validation runner. `--jobs` or `NERVIX_TYPED_RATCHET_JOBS` sets the count explicitly
+instead. The evidence keeps the declared order whatever order they end in, and once one analysis
+fails no configuration starts another. Configurations at once, and validations in several worktrees
+of one host, would hold several server analyses at a time, and nothing else admits them against the
+host's memory: kache, the compiler wrapper the host configures, runs a chain with a workspace
+wrapper directly, outside its own memory-weighted scheduler. Each worktree analyzes several
+configurations at once, so the validations of several worktrees together can fill a host's memory,
+and the kernel's out-of-memory killer then ends one of them.
 
 `tools/nervix-lint/configurations.toml` declares the admission: a threshold, a wait limit and a
 reservation for every compilation, by crate and target kind, that peaks above the threshold. The

@@ -12,6 +12,9 @@
     nervix::layer(vocabulary, reason = "owns the vocabulary boundary declared above")
 )]
 
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+use serde::{Deserialize, Serialize};
+
 use crate::{
     BuiltinFunctionName, CodecWireFormat, CreateRelay, EmitterEntityKind, FieldName,
     IngestorEntityKind, IngestorReferenceKind, ModelKind, NodeRef, ParametrizerName, RelayName,
@@ -19,8 +22,20 @@ use crate::{
     WindowStateLimit, WireSchemaName,
 };
 
-/// The graph node named by a `SHOW <kind> <name> [MATERIALIZED] STATE` statement.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// The graph node a statement names as `<kind> <name> [MATERIALIZED] STATE` to read or change one
+/// of its state tables.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
 pub enum StateTableTarget {
     MaterializedRelay(RelayName),
     Processor(StateInspectedProcessor),

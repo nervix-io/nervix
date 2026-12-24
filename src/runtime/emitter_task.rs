@@ -2082,14 +2082,14 @@ impl EmitterTaskLoop<'_> {
                                     );
                             }
                         });
-                        let reopened = {
-                            let reopening =
-                                std::pin::pin!(measure_client_capacity_wait(measure_wait, reopen));
-                            self.batch_context.node_drop.cut(reopening).await
-                        };
-                        let Some(((), waited)) = reopened else {
+                        // A drop cancels the emitter's work, which ends the reopen wherever it
+                        // waits. A reopen the drop ended failed for the drop, not for the
+                        // destination, so the loop ends here, before it counts a failed
+                        // reconnect and publishes a retry for an emitter that is going away.
+                        let ((), waited) = measure_client_capacity_wait(measure_wait, reopen).await;
+                        if self.batch_context.node_drop.is_requested() {
                             break EmitterEnding::Discard;
-                        };
+                        }
                         self.state.buffer.exclude_client_wait(waited);
                         self.state
                             .buffer

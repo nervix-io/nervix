@@ -68,6 +68,30 @@ fn a_new_owner_history_discards_high_old_progress_and_late_acknowledgements() {
     );
 }
 
+/// The installation of an owner history and the publication of a state that carries one can reach a
+/// replication in either order, so an earlier history can arrive last.
+#[test]
+fn an_earlier_owner_history_leaves_the_later_ones_offers_and_progress_in_place() {
+    let replication = CheckpointReplication::new();
+    let later = CheckpointLineage::new(11);
+    replication.set_lineage(later);
+    replication.record_in_line(&node("node-3"), CheckpointRevision::new(later, 2));
+    let mut announcer = replication
+        .offer(2)
+        .assured("nothing was offered in the later history yet");
+
+    replication.set_lineage(CheckpointLineage::new(10));
+
+    assert_eq!(
+        replication.with_progress(|progress| progress.held(&node("node-3"))),
+        Some(2)
+    );
+    assert_eq!(
+        announcer.next(&nodes(&["node-2", "node-3"])),
+        offered(2, &["node-2"])
+    );
+}
+
 #[test]
 fn one_announcer_offers_the_newest_revision_to_the_replicas_that_lack_it() {
     let replication = CheckpointReplication::new();
@@ -700,7 +724,9 @@ fn bolero_replica_progress_follows_owner_history_after_crash_and_replacement() {
                         );
                     }
                     2 => {
-                        // An acknowledgement sent before the transition arrives afterward.
+                        // The history before the transition arrives late, and so does an
+                        // acknowledgement sent in it.
+                        replication.set_lineage(CheckpointLineage::new(lineage - 1));
                         replication.record_in_line(
                             &replica,
                             CheckpointRevision::new(

@@ -3,8 +3,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Focused tests and Shuttle checks of a unit's two step lanes, of the input of a
-//!   branch a step is changing, and of the branches an expiry or an eviction selects or passes
-//!   over.
+//!   branch a step is changing, of the branches an expiry or an eviction selects or passes over,
+//!   and of a stop that finds the unit asking about the branch of a batch.
 //! - **Depends on.** The production step owner, the processor dispatch path and the runtime's test
 //!   fixtures.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
@@ -16,8 +16,11 @@
 
 use std::time::Duration;
 
-use nervix_interconnect::PartitionClaimStep;
-use nervix_models::{ModelKind, ModelName, NodeRef, ParseAsType, RelayName, WasmStateResetScope};
+use nervix_interconnect::{BranchDecisionKind, PartitionClaimStep};
+use nervix_models::{
+    ModelKind, ModelName, NodeRef, ParseAsType, PartitionEpochNumber, RelayName,
+    ResolvedParametrizerPartitions, WasmStateResetScope,
+};
 use nervix_primitives::{
     sync::{mpsc, oneshot},
     time::timeout,
@@ -28,9 +31,10 @@ use crate::{
     runtime::{
         partition_claims::UnitPartitionTransition,
         processor_partition_moves::{
-            HolderKeyRequest, HolderStepStart, ReleasedProcessorBranch, begin_holder_step,
-            finish_forget,
+            ClaimProgress, HolderKeyRequest, HolderStepStart, ProcessorPartitionMoves,
+            ReleasedProcessorBranch, begin_holder_step, finish_forget,
         },
+        test_fixtures::{holder_start, inherited_tenant_key},
     },
     runtime_ack::AckSet,
     runtime_schema::{RuntimeValue, test_runtime_row},
@@ -114,7 +118,8 @@ fn held_branch() -> HeldBranch {
             commands,
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
-            continued_window: false,
+            continued_copy: None,
+            claimed: None,
         },
         took,
         told_to_stop,
@@ -140,6 +145,16 @@ fn batch_for(
     key: &Option<BranchKey>,
 ) -> ProcessorBranchInput {
     let (acks, _completion) = AckSet::root();
+    acknowledged_batch_for(runtime, domain, key, acks)
+}
+
+/// [`batch_for`] with `acks`, through which its source learns what became of it.
+fn acknowledged_batch_for(
+    runtime: &Runtime,
+    domain: &DomainName,
+    key: &Option<BranchKey>,
+    acks: AckSet,
+) -> ProcessorBranchInput {
     let batch = RelayRecordBatch::single(
         test_schema(&[("value", ParseAsType::I64)]),
         key.clone(),
@@ -300,12 +315,14 @@ async fn a_branch_an_expiry_stops_holds_its_input_while_its_sibling_takes_input(
         .assured("the step tells alpha to stop at once")
         .assured("alpha reports being told to stop");
 
+    let (_domain, stop) = watch::channel(false);
     let dispatch = ProcessorNodeDispatchContext {
         runtime_handle: &runtime,
         domain: &domain,
         template: &template,
         domain_clock: &domain_clock,
         held_rows: &continuing_held_rows(),
+        stop: &stop,
     };
     let input = batch_for(&runtime, &domain, &beta);
     let dispatched = dispatch_processor_node_input_beside_builds(
@@ -561,43 +578,61 @@ async fn an_eviction_counts_and_stops_no_branch_a_step_holds() {
 /// The answer a claimant waits for from a holding unit.
 type HolderAnswer = Result<PartitionClaimOutcome, RemoteOperationFailure>;
 
-/// Unit 5 of a tenant junction whose parametrizer grows from four partitions to eight, holding keys
-/// for claimants in its transition's first epoch after the initial one, with the runtime and the
-/// clock of its domain.
+/// One unit of a tenant junction whose parametrizer grows from four partitions to eight, holding
+/// keys for claimants in its transition's first epoch after the initial one, with the runtime and
+/// the clock of its domain.
 struct Holder {
     context: ProcessorRuntimeContext,
     template: Arc<BranchTemplate>,
     clock: DomainClock,
+    /// The moves the unit began once it had restored its branches.
+    moves: ProcessorPartitionMoves,
 }
 
 impl Holder {
+    /// Unit 5 of a parametrizer whose count places each key.
     fn new() -> Self {
+        Self::of(
+            Unit::partition(5),
+            ResolvedParametrizerPartitions::Direct,
+            &ProcessorBranches::new(),
+        )
+    }
+
+    /// The unit `unit`, which restored `restored`, of a parametrizer whose partitions `partitions`
+    /// makes from their count.
+    fn of(
+        unit: Unit,
+        partitions: fn(std::num::NonZeroU16) -> ResolvedParametrizerPartitions,
+        restored: &ProcessorBranches,
+    ) -> Self {
         let runtime = Runtime::default();
         let domain = domain("default");
         install_unpaced_test_domain(&runtime, &domain);
         let clock = runtime
             .bind_domain_clock(&domain)
             .assured("the fixture installs a running unpaced clock");
-        let partitions = |count: u16| {
-            nervix_models::ResolvedParametrizerPartitions::Direct(
-                std::num::NonZeroU16::new(count).assured("the test counts are positive"),
-            )
+        let transition = UnitPartitionTransition {
+            parametrizer: named("by_tenant"),
+            epoch: PartitionEpochNumber::FIRST.next(),
+            current: RelayPartitioning::of_partitions(partitions(nonzero_ext::nonzero!(8u16))),
+            previous: RelayPartitioning::of_partitions(partitions(nonzero_ext::nonzero!(4u16))),
+            unit,
         };
-        let unit = Unit::partition(5);
         let mut template = junction_branch_template("route_orders", "orders");
         template.owner = NodeUnitRef::new(template.owner.node.clone(), unit);
         template.parametrizer = Some(named("by_tenant"));
-        template.partition_transition = Some(UnitPartitionTransition {
-            parametrizer: named("by_tenant"),
-            epoch: nervix_models::PartitionEpochNumber::FIRST.next(),
-            current: RelayPartitioning::of_partitions(partitions(8)),
-            previous: RelayPartitioning::of_partitions(partitions(4)),
-            unit,
-        });
+        template.partition_transition = Some(transition.clone());
+        // No test reads what the unit's claims report.
+        let (commands, _reports) = mpsc::channel(1);
+        let moves = ProcessorPartitionMoves::begin(
+            &runtime, &domain, &template, transition, restored, commands, 4,
+        );
         Self {
             context: ProcessorRuntimeContext::new(runtime, domain),
             template: Arc::new(template),
             clock,
+            moves,
         }
     }
 
@@ -631,12 +666,13 @@ impl Holder {
         restoring: bool,
         request: HolderKeyRequest,
     ) -> HolderStepStart {
+        let moves = if restoring { None } else { Some(&self.moves) };
         begin_holder_step(
             &self.context,
             &self.template,
             instances,
             steps,
-            restoring,
+            moves,
             &self.clock,
             request,
         )
@@ -701,6 +737,7 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
             last_activity: long_ago(),
             incarnation: 1,
             checkpoints: Vec::new(),
+            start: holder_start(6),
         }),
     ));
     drop(instances.insert_restored(
@@ -744,9 +781,13 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
     );
     let (request, answer) = holder.request(&released, PartitionClaimStep::Release);
     let released_again = holder.answer_at_once(&mut instances, &mut steps, false, request, answer);
-    assert!(
-        matches!(released_again, Ok(PartitionClaimOutcome::Released(_))),
-        "a released key answers with its released state again"
+    let Ok(PartitionClaimOutcome::Released { start, .. }) = released_again else {
+        panic!("a released key answers with its released state again");
+    };
+    assert_eq!(
+        start,
+        holder_start(6),
+        "the released state names the start that released it"
     );
     let (request, answer) = holder.request(&released, PartitionClaimStep::Forget);
     let forgotten = holder.answer_at_once(&mut instances, &mut steps, false, request, answer);
@@ -859,9 +900,110 @@ async fn a_holder_forgets_a_running_key_once_its_branch_has_stopped() {
     );
 }
 
+/// The external partition a key left can still hold older records of it. One of them begins a new
+/// branch of the key in the unit the key left, after another unit took over the former one. The
+/// forget of that claim may arrive only then, as after a backup that held it back, and leaves the
+/// new branch. It still ends the branch it means: the former one, which a timer's record can have
+/// resumed here, and any branch of a key the unit has yet to locate.
+#[nervix_primitives::test]
+async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim() {
+    let epoch = PartitionEpochNumber::FIRST.next();
+    let unit = Unit::partition(1);
+    let key = |name: &str| inherited_tenant_key(name, 1, epoch);
+    let mut instances = ProcessorBranches::new();
+    for (name, incarnation) in [
+        ("renewed", 2),
+        ("resumed", 1),
+        ("replaced", 1),
+        ("unlocated", 2),
+    ] {
+        drop(instances.insert_restored(
+            Some(key(name)),
+            just_now(),
+            incarnation,
+            ProcessorBranchSlot::Live(held_branch().task),
+        ));
+    }
+    let mut holder = Holder::of(unit, ResolvedParametrizerPartitions::Inherited, &instances);
+    for name in ["renewed", "resumed", "replaced"] {
+        let located = holder.moves.progress(
+            &holder.context,
+            &holder.template,
+            &mut instances,
+            ClaimProgress::Located {
+                key: key(name),
+                result: Ok(Some(unit)),
+            },
+        );
+        assert!(
+            located.install.is_none(),
+            "the branch of a key found in this unit runs already"
+        );
+    }
+
+    // Until the node knows its partition's table, nothing says whose branch runs here.
+    let renewed = Some(key("renewed"));
+    let assert_kept = |instances: &mut ProcessorBranches, why: &str| {
+        let (request, answer) = holder.request(&renewed, PartitionClaimStep::Forget);
+        let answer =
+            holder.answer_at_once(instances, &mut UnitSteps::new(), false, request, answer);
+        assert!(
+            matches!(answer, Ok(PartitionClaimOutcome::Forgotten)),
+            "the claimant has nothing left to ask"
+        );
+        let slot = instances.get(&renewed).assured("the key stays in the unit");
+        assert!(slot.live().is_some(), "{why}");
+    };
+    assert_kept(
+        &mut instances,
+        "a branch stays while the node does not know the table",
+    );
+
+    let partition = holder
+        .context
+        .runtime_handle
+        .install_test_branch_partition_of_epoch(
+            &holder.context.domain,
+            &named("by_tenant"),
+            unit,
+            epoch,
+            named("node-1"),
+        );
+    partition.replace(
+        1,
+        [
+            (key("renewed"), 2),
+            (key("resumed"), 1),
+            (key("replaced"), 2),
+            (key("unlocated"), 2),
+        ],
+    );
+    partition.publish(2, [(key("resumed"), 1, BranchDecisionKind::Drain)]);
+    assert_kept(
+        &mut instances,
+        "the partition names the branch that runs here, which began since the claim",
+    );
+    for (name, why) in [
+        ("resumed", "its partition gave this very branch away"),
+        (
+            "replaced",
+            "its partition names a later branch than this one",
+        ),
+        ("unlocated", "no input has found the key in this unit"),
+    ] {
+        let (request, _answer) = holder.request(&Some(key(name)), PartitionClaimStep::Forget);
+        let started = holder.take(&mut instances, &mut UnitSteps::new(), false, request);
+        assert!(
+            matches!(started, HolderStepStart::Started),
+            "the forget ends the branch: {why}"
+        );
+    }
+}
+
 #[cfg(feature = "shuttle")]
 mod shuttle_checks {
     use super::*;
+    use crate::{runtime::test_fixtures::schedule_parametrizer, runtime_ack::AckOutcome};
 
     /// The loop hands a branch an expiry stops to the expiry's step and goes on dispatching input
     /// while the step stops that branch. Whenever the branch ends relative to that input, it takes
@@ -923,12 +1065,14 @@ mod shuttle_checks {
                         .means_peer_left("a stopped test branch that already ended");
                 });
 
+                let (_domain, stop) = watch::channel(false);
                 let dispatch = ProcessorNodeDispatchContext {
                     runtime_handle: &runtime,
                     domain: &domain,
                     template: &template,
                     domain_clock: &domain_clock,
                     held_rows: &continuing_held_rows(),
+                    stop: &stop,
                 };
                 let input = batch_for(&runtime, &domain, &beta);
                 let dispatched = dispatch_processor_node_input_beside_builds(
@@ -980,6 +1124,116 @@ mod shuttle_checks {
                 assert_eq!(held.batch.key, alpha, "the held batch is alpha's own");
             });
         });
+    }
+
+    /// A teardown takes the domain's plan from the node and then tells the unit to stop, while the
+    /// unit asks who owns the branch of a batch. Every question fails in this model, which has no
+    /// owner to ask, and the pause before the next one ends at once, so a unit that missed the stop
+    /// would ask without end, which the check's step limit reports. Wherever the stop finds the
+    /// question, the unit runs a batch whose branch its node's table names and refuses one whose
+    /// branch it does not name.
+    #[test]
+    fn shuttle_a_stop_ends_a_units_question_about_a_branch_wherever_it_waits() {
+        use nervix_model_harness::shuttle::{check_pct, check_random};
+
+        const PCT_DEPTH: usize = 3;
+        const PCT_ITERATIONS: usize = 1_000;
+        const RANDOM_ITERATIONS: usize = 1_000;
+
+        for tenant in ["acme", "globex"] {
+            // The raced teardown starts after a random number of turns, which a depth-first search
+            // refuses, so random and PCT schedules explore the race.
+            let race =
+                move || shuttle::future::block_on(a_teardown_racing_a_units_question(tenant));
+            check_random(race, RANDOM_ITERATIONS);
+            check_pct(race, PCT_ITERATIONS, PCT_DEPTH);
+        }
+    }
+
+    async fn a_teardown_racing_a_units_question(tenant: &str) {
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        install_unpaced_test_domain(&runtime, &domain);
+        schedule_parametrizer(&runtime, &domain);
+        let domain_clock = runtime
+            .bind_domain_clock(&domain)
+            .assured("the fixture installs a running unpaced clock");
+        let acme = string_branch_key("tenant", "acme");
+        let _partition = runtime.install_test_branch_partition(
+            &domain,
+            &named("by_tenant"),
+            Unit::SINGLE,
+            named("node-1"),
+            acme.clone().map(|key| (key, 1)),
+        );
+        let template = Arc::new(BranchTemplate {
+            parametrizer: Some(named("by_tenant")),
+            ..junction_branch_template("route_orders", "orders")
+        });
+        let HeldBranch {
+            task,
+            mut took,
+            told_to_stop: _told_to_stop,
+            may_end: _may_end,
+        } = held_branch();
+        let mut instances = ProcessorBranches::new();
+        drop(instances.insert_restored(
+            acme.clone(),
+            just_now(),
+            1,
+            ProcessorBranchSlot::Live(task),
+        ));
+
+        let (stopping, stop) = watch::channel(false);
+        let teardown = nervix_primitives::task::spawn({
+            let runtime = runtime.clone();
+            let domain = domain.clone();
+            async move {
+                crate::runtime::test_fixtures::let_the_raced_work_go_on().await;
+                drop(runtime.inner.executions.remove(&domain));
+                stopping.send_replace(true);
+                // A teardown keeps its signal until the units it waits for have ended.
+                stopping
+            }
+        });
+        let key = string_branch_key("tenant", tenant);
+        let (acks, completion) = AckSet::root();
+        let input = acknowledged_batch_for(&runtime, &domain, &key, acks);
+        let dispatched = dispatch_processor_node_input_beside_builds(
+            &ProcessorNodeDispatchContext {
+                runtime_handle: &runtime,
+                domain: &domain,
+                template: &template,
+                domain_clock: &domain_clock,
+                held_rows: &continuing_held_rows(),
+                stop: &stop,
+            },
+            &mut instances,
+            input.relay,
+            input.batch,
+            input.work,
+        )
+        .await;
+
+        assert!(
+            matches!(dispatched, DispatchedInput::Done),
+            "the unit is done with the batch once it was told to stop"
+        );
+        let _stopping = teardown
+            .await
+            .assured("a panicking check task fails its Shuttle execution");
+        if key == acme {
+            let batch = took
+                .recv()
+                .await
+                .assured("the branch the node's table names takes its batch");
+            assert_eq!(batch.key, key, "the branch takes its own batch");
+        } else {
+            assert!(
+                matches!(completion.wait().await, AckOutcome::NoAck(_)),
+                "the source of a batch whose branch the table does not name sends it again"
+            );
+        }
     }
 
     /// The supervisor waits for its steps in a select beside its other events, and drops that wait

@@ -432,7 +432,7 @@ relocated_chain_verify() {
                 || relocated_chain_fail observation "the accepted-input ledger of the ${source} source could not be read"
             cat "${case_dir}/accepted-${source}.ndjson" >>"${case_dir}/${window}-accepted.ndjson"
         done
-        jq -sc -f "${script_dir}/relocated-chain-expected.jq" "${case_dir}/${window}-accepted.ndjson" \
+        jq -sc -f "${script_dir}/window-readings-expected.jq" "${case_dir}/${window}-accepted.ndjson" \
             >"${case_dir}/${window}-expected.ndjson"
         end="$(topic_end_offset "chaos_${window}_totals")" \
             || relocated_chain_fail observation "the result boundary of the ${window} window could not be read"
@@ -451,7 +451,7 @@ relocated_chain_verify() {
         ((status <= 1)) || relocated_chain_fail observation "the result ledger of the ${window} window could not be verified"
         jq -nc --slurpfile accepted "${case_dir}/${window}-accepted.ndjson" \
             --slurpfile totals "${case_dir}/${window}-totals.ndjson" \
-            -f "${script_dir}/relocated-chain-lost.jq" >"${case_dir}/${window}-lost.json" \
+            -f "${script_dir}/window-readings-lost.jq" >"${case_dir}/${window}-lost.json" \
             || relocated_chain_fail observation "the readings the ${window} window passed over could not be read"
     done
     status=0

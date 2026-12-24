@@ -91,6 +91,12 @@ live fails, and so does a cut whose schedule places such an entity on no node, a
 that could host it is cordoned or down, and a quiesced cut, before it pauses, while a node that
 runs the domain's work is not reported live, so the archive of a quiesced or stopped cut never
 lacks a placement's state.
+
+A backup can be sent while a parametrizer's [partition count
+changes](./partitioned-branches.md#repartitioning). Neither the backup nor its pause waits for the
+branches that still have to move. A quiesced cut holds every branch, those on their way between two
+partitions included, and the change goes on when the domain runs again.
+
 A `WITHOUT PAUSE` capture holds no lease, and a placement that failover or relocation moves while it
 runs can be left out. Send the backup again once the node is back, or once failover has moved its
 placements; with replicas, failover promotes one as soon as the failed cut has released its lease.
@@ -101,6 +107,14 @@ every window retains and each inferencer branch's published tensors. Each owner 
 node's bulk memory budget is archived within it. [The Quiesced
 Cut](./backup-and-restore-architecture.md#the-quiesced-cut) and [Capture On The
 Owners](./backup-and-restore-architecture.md#capture-on-the-owners) describe each step.
+
+The rows a reorderer holds back are not in the archive yet, although its node and replicas save
+them. A quiesced cut waits until the reorderer has released them, as it waits for every message in
+motion, or fails at its `TIMEOUT`. An archive taken `WITHOUT PAUSE` lacks the rows held at that
+moment, and the archive of a domain whose stop was enforced lacks the rows of its last snapshot.
+Such a row is in the restored domain only when its source sends it again, as a Kafka source does
+for every message that was not acknowledged. [Graceful Lifecycle
+05](https://app.clickup.com/t/86bd1jrzn) adds these rows to the archive.
 
 An unavailable emitter keeps its publish and ACK counts outstanding until `TIMEOUT` expires; the
 failed backup reports those counts and resumes the domain. A leader change during a cut refuses

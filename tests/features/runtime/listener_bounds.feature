@@ -318,6 +318,86 @@ Feature: Declared public listener bounds
       | 1            | node-1      |
       | 3            | node-2      |
 
+  # A WebSocket client is not idle while the endpoint still has to take or answer the frame it sent.
+  # One frame is sent during a pause and answered after it. The other is sent after the pause and
+  # waits for its ingestor's next copy. Each waits longer than the idle deadline.
+  @websocket_endpoint_held_past_idle
+  Scenario Outline: A WebSocket frame held past the idle deadline is taken and answered on <cluster_size> nodes
+    Given <intake_node> starts with public-listener-io-idle-timeout = 5s
+    And <intake_node> starts with client-session-grpc-server-keepalive-ping-interval = 500ms
+    And a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge idle-frame-{{test_id}}.example.com;
+      CREATE SIGNALING PROTOCOL greeting FORMAT JSON
+        ON CONNECT ACCEPT DATA SEND JAQ '{"ready":true}' WAIT JAQ '.ready == true' TIMEOUT 2m;
+      CREATE WEBSOCKETS ENDPOINT answered ON edge PATH '/answered' WITH SIGNALING PROTOCOL greeting;
+      CREATE WEBSOCKETS ENDPOINT INGESTOR answered_source FROM answered MODE ACK MAX 8 ACK TIMEOUT 2m
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE WEBSOCKETS ENDPOINT streamed ON edge PATH '/streamed';
+      CREATE WEBSOCKETS ENDPOINT INGESTOR streamed_source FROM streamed MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observed TO events;
+      START;
+      """
+    When the teardown of domain "{{domain}}" on node "<intake_node>" holds
+    And the ingestor start of domain "{{domain}}" on node "<intake_node>" holds
+    And these Plexus commands begin executing in the background
+      """
+      ALTER PARAMETRIZER by_tenant SET MAX BRANCHES 2048;
+      """
+    Then the teardown of domain "{{domain}}" on node "<intake_node>" reaches its hold
+    When endpoint websocket "answered" is opened on node "<intake_node>" host "idle-frame-{{test_id}}.example.com" path "/answered"
+    Then endpoint websocket "answered" receives a JSON frame
+      """
+      {"ready":true}
+      """
+    When a payload is sent on endpoint websocket "answered"
+      """
+      {"ready":true}
+      """
+    And a payload is sent on endpoint websocket "answered"
+      """
+      {"tenant":"eta","seq":1}
+      """
+    And physical time passes for "8s"
+    And the teardown of domain "{{domain}}" on node "<intake_node>" leaves its hold
+    # The pause has ended on the intake node, and no ingestor's next copy has started there.
+    Then the ingestor start of domain "{{domain}}" on node "<intake_node>" reaches its hold
+    When endpoint websocket "streamed" is opened on node "<intake_node>" host "idle-frame-{{test_id}}.example.com" path "/streamed"
+    And a payload is sent on endpoint websocket "streamed"
+      """
+      {"tenant":"acme","seq":1}
+      """
+    And physical time passes for "8s"
+    And the ingestor start of domain "{{domain}}" on node "<intake_node>" leaves its hold
+    Then endpoint websocket "answered" acknowledges with "completed" cause "none"
+    And endpoint websocket "streamed" answers a ping within "30s"
+    And within "90s" the background Plexus execution reaches a successful outcome
+    And within "60s" the relay subscription receives the "seq" values of each "tenant" exactly once in order
+      """
+      eta: 1
+      acme: 1
+      """
+    And the relay subscription does not receive a payload within "2s"
+
+    Examples:
+      | cluster_size | intake_node |
+      | 1            | node-1      |
+      | 3            | node-2      |
+
   Scenario Outline: A stalled console TLS handshake ends at its declared deadline on <cluster_size> nodes
     Given the web console listener is configured for HTTPS
     And node-1 starts with public-listener-tls-handshake-timeout = 500ms

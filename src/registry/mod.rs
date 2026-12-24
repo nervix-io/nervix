@@ -35,6 +35,7 @@ mod error;
 mod execution_revision;
 mod graph;
 mod graph_loop;
+mod hostname_transfer;
 mod inferencer_archive_plan;
 mod ingestor_delivery;
 mod ingestor_plan;
@@ -52,6 +53,7 @@ mod partition_epochs;
 mod partition_topology;
 mod placement;
 mod processor_plan;
+mod publication_rehearsal;
 mod rate_limit_plan;
 mod record_carriers;
 mod references;
@@ -68,7 +70,7 @@ pub(crate) use scheduler::uniform_records;
 mod unit_placement;
 pub(crate) use scheduler::{DomainSchedulingInputs, assign_server_listener_nodes};
 #[cfg(test)]
-mod test_fixtures;
+pub(crate) mod test_fixtures;
 mod transaction;
 mod validation;
 mod view;
@@ -79,7 +81,8 @@ pub(crate) use branch_state_schemas::{
 };
 pub(crate) use creation_order::creation_order;
 pub(crate) use domain_activation_plan::{
-    DomainActivationPlan, PlannedCodec, PlannedCodecWireFormat, PlannedSignalingProtocol,
+    DomainActivationPlan, PlannedCodec, PlannedCodecWireFormat, PlannedEndpoint,
+    PlannedSignalingProtocol,
 };
 pub(crate) use entity_gate::{
     EntityGateEngagementOrder, EntityGatePlan, entity_pause_relays_for_schedule, gate_boundary,
@@ -96,13 +99,15 @@ pub(crate) use entrypoint_plan::{
 /// `pub(in crate::registry)` or narrower, so the control plane reaches the registry only through
 /// the names below.
 pub(crate) use error::RegistryError;
-#[cfg(test)]
-pub(crate) use execution_revision::ExecutionRevisionError;
 pub(crate) use execution_revision::{
-    DynamicExecutionUpdate, EntitySwapExecution, ExecutionDelta, ExecutionNode, ExecutionRevision,
-    ExecutionUnit, InstalledSchedule, PlannedClusterRevision, inferencer_model_fingerprint,
+    CommittedRevision, DynamicExecutionUpdate, EntitySwapExecution, ExecutionDelta, ExecutionNode,
+    ExecutionRevision, ExecutionRevisionError, ExecutionUnit, InstalledSchedule,
+    PlannedClusterRevision, PlannedDomainChange, inferencer_model_fingerprint,
 };
 pub(crate) use graph::{ActiveGraph, EdgeKind};
+pub(crate) use hostname_transfer::{
+    HeldHostname, HostnameTransfers, ServedHostnames, UnfinishedPass, UnfinishedPassQuestion,
+};
 pub(crate) use ingestor_plan::{
     ClientIngestorPlan, ClientIngestorStartPlan, EndpointIntakeStartPlan, EndpointRequestPlan,
     HttpEndpointIngestorStartPlan, HttpIngestorStartPlan, HttpRequestIngestorStartPlan,
@@ -126,8 +131,7 @@ pub(crate) use node_rules::{
     NodeRuleJudgement, NodeRuleMemberPlan, NodeRulePlan, NodeRuleUnitCounts, ScheduleActivity,
     StandingNodeRules, UnitRuleState,
 };
-pub(in crate::registry) use ownership_fingerprint::OwnedModels;
-pub(crate) use ownership_fingerprint::OwnershipFingerprints;
+pub(crate) use ownership_fingerprint::{OwnedModels, OwnershipFingerprints};
 pub(crate) use partition_topology::{
     KafkaPartitionSourcePlan, PartitionSourcePlan, PartitionSourceSpec, PulsarPartitionSourcePlan,
     decide as decide_partition_topology, source_specs as partition_source_specs,
@@ -144,6 +148,10 @@ pub(crate) use processor_plan::{
 };
 #[cfg(any(test, feature = "benchmarks"))]
 pub(crate) use processor_plan::{PlannedModel, parametrized_node_specs_from_models};
+pub(crate) use publication_rehearsal::{
+    CopyChain, CopyPhase, DividedState, PublicationRehearsal, TakenOverState, TakenOverUnit,
+    UnitCopy,
+};
 pub(crate) use rate_limit_plan::{
     IngestorRateLimitPlan, LoweredMeasure, RateLimitCharge, RateLimitClauseIssue,
     RateLimitClausePlan, clause_quota,

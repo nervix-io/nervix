@@ -84,19 +84,20 @@ Feature: Web console visual schema and branch creation
       | wire-json-schema | JSON   | integer | INTEGER        | 5          |
       | wire-json-schema | JSON   | boolean | BOOLEAN        | 5          |
       | wire-json-schema | JSON   | array   | ARRAY          | 5          |
-      | wire-cbor-schema | CBOR   | integer | INTEGER        | 6          |
-      | wire-cbor-schema | CBOR   | float   | FLOAT          | 6          |
-      | wire-cbor-schema | CBOR   | boolean | BOOLEAN        | 6          |
-      | wire-cbor-schema | CBOR   | text    | TEXT           | 6          |
-      | wire-cbor-schema | CBOR   | bytes   | BYTES          | 6          |
-      | wire-cbor-schema | CBOR   | array   | ARRAY          | 6          |
-      | wire-avro-schema | AVRO   | boolean | BOOLEAN        | 7          |
-      | wire-avro-schema | AVRO   | int     | INT            | 7          |
-      | wire-avro-schema | AVRO   | long    | LONG           | 7          |
-      | wire-avro-schema | AVRO   | float   | FLOAT          | 7          |
-      | wire-avro-schema | AVRO   | double  | DOUBLE         | 7          |
-      | wire-avro-schema | AVRO   | string  | STRING         | 7          |
-      | wire-avro-schema | AVRO   | bytes   | BYTES          | 7          |
+      | wire-cbor-schema | CBOR   | integer | INTEGER        | 7          |
+      | wire-cbor-schema | CBOR   | float   | FLOAT          | 7          |
+      | wire-cbor-schema | CBOR   | boolean | BOOLEAN        | 7          |
+      | wire-cbor-schema | CBOR   | text    | TEXT           | 7          |
+      | wire-cbor-schema | CBOR   | bytes   | BYTES          | 7          |
+      | wire-cbor-schema | CBOR   | array   | ARRAY          | 7          |
+      | wire-cbor-schema | CBOR   | decimal | DECIMAL        | 7          |
+      | wire-avro-schema | AVRO   | boolean | BOOLEAN        | 8          |
+      | wire-avro-schema | AVRO   | int     | INT            | 8          |
+      | wire-avro-schema | AVRO   | long    | LONG           | 8          |
+      | wire-avro-schema | AVRO   | float   | FLOAT          | 8          |
+      | wire-avro-schema | AVRO   | double  | DOUBLE         | 8          |
+      | wire-avro-schema | AVRO   | string  | STRING         | 8          |
+      | wire-avro-schema | AVRO   | bytes   | BYTES          | 8          |
 
   @visual_wire_schema_create
   Scenario: The AVRO form builds an array from the item type it wraps
@@ -129,6 +130,41 @@ Feature: Web console visual schema and branch creation
     And selector ".prompt-row input" is filled with "SHOW CREATE WIRE AVRO SCHEMA visual_avro_arrays;"
     And selector ".prompt-row input" is pressed with "Enter"
     Then selector ".terminal" contains "matrix ARRAY<DOUBLE>" exactly 2 times
+
+  @visual_wire_schema_create @decimal_wire_schemas
+  Scenario: The AVRO form keeps decimal digits inside a wire array
+    Given a 1 node nervix cluster is started
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE DOMAIN {{domain}};
+      """
+    And the web console is opened on the leader node
+    Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
+    And selector ".topbar-status .pill.ok" contains "CONNECTED"
+    When selector ".create-menu-button" is clicked
+    And selector ".create-menu [data-create-kind='wire-avro-schema']" is clicked
+    And selector ".create-name" is filled with "visual_amounts"
+    And selector ".create-mode-options [data-value='STRICT']" is clicked
+    And selector ".create-add-field" is clicked
+    And selector ".create-field-name" is filled with "amounts"
+    And selector ".create-field-type [data-type='long']" is clicked
+    And selector ".create-add-wire-array" is clicked
+    Then selector ".create-preview" contains "amounts ARRAY<LONG>"
+    And selector ".create-field-type [data-type='decimal']" exists
+    When selector ".create-field-type [data-type='decimal']" is clicked
+    And selector ".create-decimal-precision" is filled with "10"
+    And selector ".create-decimal-scale" is filled with "11"
+    And selector ".create-submit" is clicked
+    Then selector ".create-validation" contains "needs a DECIMAL precision from 1 to 76 and a scale from 0 to the precision"
+    When selector ".create-decimal-scale" is filled with "2"
+    Then selector ".create-preview" contains "amounts ARRAY<DECIMAL<10, 2>>"
+    When selector ".create-submit" is clicked
+    Then selector ".create-status" contains "Completed"
+    When selector ".create-close" is clicked
+    And selector ".prompt-row input" is filled with "SHOW CREATE WIRE AVRO SCHEMA visual_amounts;"
+    And selector ".prompt-row input" is pressed with "Enter"
+    Then selector ".terminal" contains "amounts ARRAY<DECIMAL<10, 2>>" exactly 2 times
 
   Scenario: Wire formats retain separate identities when their names coincide
     Given a 1 node nervix cluster is started

@@ -295,6 +295,36 @@ mod tests {
         assert_eq!(format_source(&once).expect("must format"), once);
     }
 
+    /// `INPUTS` reads a leading `state.<field>` as the whole value, so a longer expression keeps
+    /// its parentheses, and parentheses around the field alone go.
+    #[test]
+    fn a_parenthesized_state_field_in_a_model_input_formats() {
+        for (value, formatted_value) in [
+            ("(state.total)", "state.total"),
+            ("(state.total) * 2", "(state.total * 2)"),
+        ] {
+            let input = format!(
+                "CREATE INFERENCER running FROM events USING RESOURCE model VERSION 1 FILE \
+                 'running_sum.onnx' WORKING MEMORY RELEASED INPUTS {{ 'state_in' DENSE \
+                 TENSOR<F32>[2] = {value} }} STATE SCHEMA running_state INITIALIZE {{ total = \
+                 ZEROS }} SAVE {{ total = 'state_out' DENSE TENSOR<F32>[2] }} OUTPUT SCHEMA {{ \
+                 'score' DENSE TENSOR<F32>[1] }} UNPARAMETRIZED TO scores SET score = score FLUSH \
+                 IMMEDIATE;\n"
+            );
+            let formatted = format_source(&input).expect("must format");
+            assert!(
+                formatted.contains(&format!(
+                    "'state_in' DENSE TENSOR<F32>[2] = {formatted_value}\n"
+                )),
+                "{formatted}"
+            );
+            assert!(
+                is_formatted(&formatted).expect("must format"),
+                "{formatted}"
+            );
+        }
+    }
+
     #[test]
     fn a_single_blank_line_between_statements_is_kept() {
         assert_eq!(

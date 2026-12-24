@@ -31,17 +31,19 @@ pub unsafe extern "C" fn nx_decimal_text(
     text_capacity: usize,
     text_len: *mut usize,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe {
-        write_text(
-            words,
-            words_len,
-            precision,
-            scale,
-            text,
-            text_capacity,
-            text_len,
-        )
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe {
+            write_text(
+                words,
+                words_len,
+                precision,
+                scale,
+                text,
+                text_capacity,
+                text_len,
+            )
+        })
     })
 }
 
@@ -98,8 +100,10 @@ pub unsafe extern "C" fn nx_decimal_words(
     words: *mut u8,
     words_len: usize,
 ) -> *mut Failure {
-    // SAFETY: the header's contract is this function's.
-    abi::outcome(unsafe { write_words(text, text_len, precision, scale, words, words_len) })
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_words(text, text_len, precision, scale, words, words_len) })
+    })
 }
 
 /// # Safety

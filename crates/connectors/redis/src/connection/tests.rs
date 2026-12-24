@@ -370,10 +370,11 @@ async fn cancelling_a_lookup_leaves_the_next_connection_a_new_answer() {
         .await
         .assured("the first lookup asks the authority");
         attempting.abort();
-        let Err(stopped) = attempting.await else {
-            panic!("the cancelled lookup stops");
-        };
-        assert!(stopped.is_cancelled());
+        assert_eq!(
+            attempting.await.err(),
+            Some(nervix_primitives::task::Cancelled),
+            "the cancelled lookup stops"
+        );
         fixture.answer(&name, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
         let stream = timeout(WITHIN, connect(&server, &fixture.dns, dialling))
             .await

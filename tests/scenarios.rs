@@ -183,6 +183,7 @@ use crate::common::{
     node_trace_export::{CollectorProvisioning, NodeTraceExport, TraceExportLaunch},
     peer_addressing::{FixtureAnswer, PeerAddressing},
     phase_deadline::{BeforeDeadline, PhaseDeadline},
+    process_observation::PipeWait,
     process_program::{
         ProcessProgram, SERVER_PROGRAM, build_tools_directory, dependency_lifecycle_helper_command,
         scenario_executable, server_command,
@@ -265,9 +266,11 @@ mod inferencer_describe;
 mod inferencer_state_benchmark;
 mod ingestion_time;
 mod ingestor_instances;
+mod ingestor_intake;
 mod ingestor_payload;
 mod ingestor_rate_limit;
 mod inherited_partitions;
+mod installation_waits;
 mod kafka_metadata;
 mod kafka_producers;
 mod licensing;
@@ -303,6 +306,8 @@ mod postgres_fixtures;
 mod postgres_rules;
 mod process_cluster;
 mod process_fatal_shutdown;
+mod process_local_database;
+mod process_native_panic;
 mod process_node_files;
 mod processor_state_inspection;
 mod pulsar_delivery;
@@ -330,6 +335,7 @@ mod session_settings;
 mod session_tls;
 mod standalone_transaction;
 mod start_placement;
+mod state_changes;
 mod storage_keys;
 mod storage_keys_metadata;
 mod store_encodings;
@@ -596,6 +602,8 @@ struct ScenarioWorld {
     active_session_has_subscription: bool,
     endpoint_websockets: BTreeMap<String, endpoint_intake::EndpointWebsocket>,
     endpoint_requests: endpoint_intake::requests::EndpointRequests,
+    /// The tag of the last request a route set step posted, so every such request has its own.
+    route_set_tag: u64,
     websocket_peer: Option<websocket_lifecycle::WebsocketPeer>,
     websocket_handoff_peer: Option<websocket_lifecycle::HandoffPeer>,
     transaction_clients: BTreeMap<String, Client>,
@@ -871,6 +879,10 @@ struct ScenarioWorld {
     background_plexus: Option<AbortOnDropHandle<Result<String, String>>>,
     /// A DESCRIBE a client runs in the background, with the parts it streamed so far.
     background_describe: Option<describe_summary::BackgroundDescribe>,
+    /// A change of state rows a client runs in the background, which a step can interrupt.
+    background_state_change: Option<state_changes::BackgroundStateChange>,
+    /// Events tenants post beside the statements of the scenario, and then what arrived of them.
+    posted_events: Option<state_changes::PostedEvents>,
     /// Background Plexus executions a scenario names, so that several statements can wait at
     /// once, such as a STOP and a change that both wait for one node.
     named_background_plexus: BTreeMap<String, AbortOnDropHandle<Result<String, String>>>,
@@ -943,6 +955,10 @@ struct ScenarioWorld {
     last_server_signal_at: Option<Instant>,
     /// The instant a test asked a real process to end one of its services.
     fatal_service_triggered_at: Option<Instant>,
+    /// The instant a test asked a real process to panic, or to begin the stop that panics.
+    native_panic_triggered_at: Option<Instant>,
+    /// The directory holding the guest a real process's trapping WASM processor uploaded.
+    trapping_guest_fixture: Option<tempfile::TempDir>,
     /// The cross-language client probe a scenario started, until a step reads its report.
     client_probe: Option<ClientProbe>,
     /// The host suite a scenario started on its cluster tier, until a step reads its results.
@@ -5222,7 +5238,7 @@ async fn when_server_process_tls_read_never_returns(world: &mut ScenarioWorld) {
         .send_signal(nix::sys::signal::Signal::SIGHUP)
         .unwrap_or_else(|error| panic!("{error}"));
     process
-        .wait_for_a_thread_opening_a_fifo()
+        .wait_for_a_thread_held_by_a_pipe(PipeWait::Open)
         .await
         .unwrap_or_else(|error| panic!("{error}"));
 }
@@ -5248,13 +5264,9 @@ async fn when_nervix_server_process_is_started_with_written_option(
     start_server_process_without_waiting(world, ServerProcessLaunch::Direct, &[option]).await;
 }
 
-/// Starts the server process with every option of the table, each written exactly as its row gives
-/// it. The first row names the columns.
-#[given("a nervix-server process is started with these command-line options")]
-async fn given_nervix_server_process_is_started_with_these_options(
-    world: &mut ScenarioWorld,
-    #[step] step: &Step,
-) {
+/// The options a step's table lists, each written exactly as its row gives it. The first row names
+/// the columns.
+fn written_server_options(step: &Step) -> Vec<ServerProcessOption> {
     let table = step
         .table
         .as_ref()
@@ -5269,7 +5281,16 @@ async fn given_nervix_server_process_is_started_with_these_options(
             value: value.clone(),
         });
     }
-    start_ready_server_process(world, &options).await;
+    options
+}
+
+/// Starts the server process with every option of the step's table.
+#[given("a nervix-server process is started with these command-line options")]
+async fn given_nervix_server_process_is_started_with_these_options(
+    world: &mut ScenarioWorld,
+    #[step] step: &Step,
+) {
+    start_ready_server_process(world, &written_server_options(step)).await;
 }
 
 /// Starts a real server with an environment value, an option, or both. The table order is the
@@ -13931,7 +13952,7 @@ fn uninitialized_output_wasm_fixture(output_relay: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-fn trapping_wasm_fixture() -> &'static [u8] {
+pub(crate) fn trapping_wasm_fixture() -> &'static [u8] {
     br#"(module
       (import "env" "nervix_domain_time_nanos" (func $domain_time (result i64)))
       (import "env" "nervix_timeout_after_nanos" (func $timeout (param i64) (result i64)))
@@ -16067,6 +16088,55 @@ async fn when_runtime_installation_is_released_on_every_node(world: &mut Scenari
     }
 }
 
+/// Holds the next runtime installation a node begins between two of its domains: once it applied
+/// the first domain the revision changes, before it applies the next one.
+#[when(expr = "runtime installation on node {string} is paused after its first changed domain")]
+async fn when_runtime_installation_is_paused_after_a_domain(
+    world: &mut ScenarioWorld,
+    node_id: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .pause_runtime_installation_after_a_domain_on(crate::common::cluster::node_name(&node_id));
+}
+
+#[then(
+    expr = "within {string} node {string} reaches its runtime installation pause after its first \
+            changed domain"
+)]
+async fn then_runtime_installation_is_paused_after_a_domain(
+    world: &mut ScenarioWorld,
+    within: String,
+    node_id: String,
+) {
+    let bound = parse_duration_text(&within).assured("the step's bound is a valid duration");
+    let node_id = expand_placeholders(world, &node_id);
+    nervix_primitives::time::timeout(
+        bound,
+        world
+            .fault_injection
+            .wait_for_runtime_installation_domain_pause(&crate::common::cluster::node_name(
+                &node_id,
+            )),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("node '{node_id}' did not pause between two domains of an installation in {within}")
+    });
+}
+
+#[when(expr = "runtime installation on node {string} is released after its first changed domain")]
+fn when_runtime_installation_is_released_after_a_domain(
+    world: &mut ScenarioWorld,
+    node_id: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    world
+        .fault_injection
+        .release_runtime_installation_domain_pause(&crate::common::cluster::node_name(&node_id));
+}
+
 #[when(expr = "runtime preparation on node {string} is paused")]
 async fn when_runtime_preparation_is_paused(world: &mut ScenarioWorld, node_id: String) {
     let node_id = expand_placeholders(world, &node_id);
@@ -16767,6 +16837,82 @@ async fn when_accepted_work_classes_stay_full(world: &mut ScenarioWorld, duratio
     when_accepted_work_class_released(world).await;
 }
 
+/// Counts the messages the deduplicator first parks on `REQUIRED WAIT`, without slowing its reads.
+#[given(expr = "deduplicator {string} counts the messages it parks on its materialized state")]
+async fn given_deduplicator_counts_parked_messages(
+    world: &mut ScenarioWorld,
+    deduplicator: String,
+) {
+    let deduplicator =
+        materialized_read_processor(world, nervix_models::ModelKind::Deduplicator, &deduplicator);
+    world
+        .fault_injection
+        .delay_materialized_dependency_reads(deduplicator, Duration::ZERO);
+}
+
+/// Waits until the deduplicator, whose parks the scenario counts, has parked that many messages on
+/// `REQUIRED WAIT`.
+#[then(expr = "deduplicator {string} has parked {int} messages on its materialized state")]
+async fn then_deduplicator_parked_messages(
+    world: &mut ScenarioWorld,
+    deduplicator: String,
+    messages: u64,
+) {
+    let deduplicator =
+        materialized_read_processor(world, nervix_models::ModelKind::Deduplicator, &deduplicator);
+    nervix_primitives::time::timeout(
+        Duration::from_secs(60),
+        world
+            .fault_injection
+            .wait_for_materialized_waits(&deduplicator, messages),
+    )
+    .await
+    .expect("the deduplicator parks the messages on their materialized state");
+}
+
+/// Waits until the deduplicator, whose parks the scenario counts, goes `window` without beginning a
+/// read of its materialized state: a parked message is read again only when what it waits for
+/// changes, so once the reads that follow its park end, it costs no read while nothing changes.
+#[then(expr = "deduplicator {string} eventually reads its materialized state no more for {string}")]
+async fn then_deduplicator_stops_reading_materialized_state(
+    world: &mut ScenarioWorld,
+    deduplicator: String,
+    window: String,
+) {
+    let deduplicator =
+        materialized_read_processor(world, nervix_models::ModelKind::Deduplicator, &deduplicator);
+    let window = parse_duration_text(&window).expect("step duration must be a valid duration");
+    let faults = world.fault_injection.clone();
+    nervix_primitives::time::timeout(Duration::from_secs(60), async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let began = faults.materialized_reads(&deduplicator);
+            nervix_primitives::time::sleep(window).await;
+            if faults.materialized_reads(&deduplicator) == began {
+                return;
+            }
+        }
+    })
+    .await
+    .expect(
+        "the deduplicator stops reading its materialized state while nothing it waits for changes",
+    );
+}
+
+/// The relay processor of `kind` that `name` names, as the materialized read seam keys it.
+fn materialized_read_processor(
+    world: &ScenarioWorld,
+    kind: nervix_models::ModelKind,
+    name: &str,
+) -> nervix_models::DomainNodeRef {
+    let name = expand_placeholders(world, name);
+    let domain = nervix_models::DomainName::try_from(world.domain.as_str())
+        .assured("the scenario domain is an identifier-shaped name");
+    let name = nervix_models::ModelName::try_from(name.as_str())
+        .assured("the scenario processor is an identifier-shaped name");
+    nervix_models::DomainNodeRef::node_in(domain, kind, name)
+}
+
 /// The relay processor `junction` names, as the materialized read seam keys it.
 fn materialized_read_junction(
     world: &ScenarioWorld,
@@ -16805,10 +16951,10 @@ async fn then_junction_parked_messages(world: &mut ScenarioWorld, junction: Stri
     .expect("the junction parks the messages on their materialized state");
 }
 
-/// A junction reads the state its parked messages wait for again, at its recheck interval and as
-/// state changes. This waits until that many of its reads, which the scenario slowed, run at once,
-/// so the step that follows meets the junction while it reads. With no input on its way, each of
-/// them reads for a message the junction has parked.
+/// A junction reads the state its parked messages wait for again once that state changes. This
+/// waits until that many of its reads, which the scenario slowed, run at once, so the step that
+/// follows meets the junction while it reads. With no input on its way, each of them reads for a
+/// message the junction has parked.
 #[then(expr = "junction {string} is reading its materialized state for {int} parked messages")]
 async fn then_junction_reads_for_parked_messages(
     world: &mut ScenarioWorld,
@@ -19025,9 +19171,9 @@ fn scenario_domain_teardown(
     (crate::common::cluster::node_name(&node_id), domain)
 }
 
-/// Holds the next rebuild of the domain that the node begins once the rebuild has stopped the
-/// domain's ingestors and taken its execution out of the node, before it ends the execution's
-/// tasks.
+/// Holds the next teardown of the domain that the node begins, by a rebuild or by its own stop, once
+/// it has stopped the domain's ingestors and taken its execution out of the node, before it ends the
+/// execution's tasks.
 #[given(expr = "the teardown of domain {string} on node {string} holds")]
 #[when(expr = "the teardown of domain {string} on node {string} holds")]
 async fn given_domain_teardown_hold_on_node(
@@ -19055,7 +19201,7 @@ async fn then_domain_teardown_hold_is_reached_on_node(
     .await;
     assert!(
         reached.is_ok(),
-        "the rebuild of domain {domain} on node {node} did not reach its armed teardown hold \
+        "the teardown of domain {domain} on node {node} did not reach its armed teardown hold \
          within sixty seconds"
     );
 }
@@ -19227,6 +19373,192 @@ async fn given_next_remote_acknowledgement_send_fails(
     );
 }
 
+/// One step of the way back a record acknowledgement takes from the node that resolved the record to
+/// the node that registered it, as a step's text names it.
+struct RemoteAcknowledgementHop {
+    resolver: nervix_models::ClusterNodeName,
+    registrar: nervix_models::ClusterNodeName,
+    before: nervix_server::RemoteAcknowledgementStep,
+}
+
+impl RemoteAcknowledgementHop {
+    fn named(world: &ScenarioWorld, resolver: &str, registrar: &str, before: &str) -> Self {
+        Self {
+            resolver: crate::common::cluster::node_name(&expand_placeholders(world, resolver)),
+            registrar: crate::common::cluster::node_name(&expand_placeholders(world, registrar)),
+            before: before
+                .parse::<nervix_server::RemoteAcknowledgementStep>()
+                .unwrap_or_else(|_| {
+                    panic!("a record acknowledgement is held before no step '{before}'")
+                }),
+        }
+    }
+}
+
+#[given(
+    expr = "every record acknowledgement node {string} returns to node {string} is held before it \
+            is {word}"
+)]
+async fn given_remote_acknowledgements_are_held(
+    world: &mut ScenarioWorld,
+    resolver: String,
+    registrar: String,
+    before: String,
+) {
+    let hop = RemoteAcknowledgementHop::named(world, &resolver, &registrar, &before);
+    world
+        .fault_injection
+        .hold_remote_acknowledgements(hop.resolver, hop.registrar, hop.before);
+}
+
+#[then(
+    expr = "a record acknowledgement node {string} returns to node {string} waits before it is \
+            {word}"
+)]
+async fn then_remote_acknowledgement_is_held(
+    world: &mut ScenarioWorld,
+    resolver: String,
+    registrar: String,
+    before: String,
+) {
+    let hop = RemoteAcknowledgementHop::named(world, &resolver, &registrar, &before);
+    nervix_primitives::time::timeout(
+        Duration::from_secs(60),
+        world.fault_injection.wait_for_held_remote_acknowledgement(
+            &hop.resolver,
+            &hop.registrar,
+            hop.before,
+        ),
+    )
+    .await
+    .unwrap_or_else(|error| {
+        panic!(
+            "no record acknowledgement from node '{}' to node '{}' waited before it was {before}: \
+             {error}",
+            hop.resolver.as_str(),
+            hop.registrar.as_str()
+        )
+    });
+}
+
+#[when(
+    expr = "every record acknowledgement node {string} returns to node {string} is released to be \
+            {word}"
+)]
+async fn when_remote_acknowledgements_are_released(
+    world: &mut ScenarioWorld,
+    resolver: String,
+    registrar: String,
+    before: String,
+) {
+    let hop = RemoteAcknowledgementHop::named(world, &resolver, &registrar, &before);
+    world.fault_injection.release_remote_acknowledgements(
+        &hop.resolver,
+        &hop.registrar,
+        hop.before,
+    );
+}
+
+/// The way back from a replica to the owner of the state it copied, as a step's text names the two
+/// nodes. Over it the replica acknowledges the copies it holds.
+struct ReplicaAcknowledgementLink {
+    replica: nervix_models::ClusterNodeName,
+    owner: nervix_models::ClusterNodeName,
+}
+
+impl ReplicaAcknowledgementLink {
+    fn named(world: &ScenarioWorld, replica: &str, owner: &str) -> Self {
+        Self {
+            replica: crate::common::cluster::node_name(&expand_placeholders(world, replica)),
+            owner: crate::common::cluster::node_name(&expand_placeholders(world, owner)),
+        }
+    }
+}
+
+/// From now on, `replica` holds back every acknowledgement that tells `owner` which copy of its
+/// state it holds, until a later step releases them.
+#[when(
+    expr = "every replica acknowledgement node {string} returns to node {string} is held before \
+            it is sent"
+)]
+async fn when_replica_acknowledgements_are_held(
+    world: &mut ScenarioWorld,
+    replica: String,
+    owner: String,
+) {
+    let link = ReplicaAcknowledgementLink::named(world, &replica, &owner);
+    world
+        .fault_injection
+        .hold_replica_acknowledgements(link.replica, link.owner);
+}
+
+#[then(
+    expr = "a replica acknowledgement node {string} returns to node {string} waits before it is \
+            sent"
+)]
+async fn then_replica_acknowledgement_is_held(
+    world: &mut ScenarioWorld,
+    replica: String,
+    owner: String,
+) {
+    let link = ReplicaAcknowledgementLink::named(world, &replica, &owner);
+    nervix_primitives::time::timeout(
+        Duration::from_secs(60),
+        world
+            .fault_injection
+            .wait_for_held_replica_acknowledgement(&link.replica, &link.owner),
+    )
+    .await
+    .unwrap_or_else(|error| {
+        panic!(
+            "no replica acknowledgement from node '{}' to node '{}' waited before it was sent: \
+             {error}",
+            link.replica.as_str(),
+            link.owner.as_str()
+        )
+    });
+}
+
+#[when(
+    expr = "every replica acknowledgement node {string} returns to node {string} is released to \
+            be sent"
+)]
+async fn when_replica_acknowledgements_are_released(
+    world: &mut ScenarioWorld,
+    replica: String,
+    owner: String,
+) {
+    let link = ReplicaAcknowledgementLink::named(world, &replica, &owner);
+    world
+        .fault_injection
+        .release_replica_acknowledgements(&link.replica, &link.owner);
+}
+
+#[then(
+    expr = "a replica acknowledgement node {string} returned to node {string} ended undelivered"
+)]
+async fn then_replica_acknowledgement_ended_undelivered(
+    world: &mut ScenarioWorld,
+    replica: String,
+    owner: String,
+) {
+    let link = ReplicaAcknowledgementLink::named(world, &replica, &owner);
+    nervix_primitives::time::timeout(
+        Duration::from_secs(60),
+        world
+            .fault_injection
+            .wait_for_undelivered_replica_acknowledgement(&link.replica, &link.owner),
+    )
+    .await
+    .unwrap_or_else(|error| {
+        panic!(
+            "no replica acknowledgement from node '{}' to node '{}' ended undelivered: {error}",
+            link.replica.as_str(),
+            link.owner.as_str()
+        )
+    });
+}
+
 /// Opens a gap for `missing` in the live view `observer`'s acknowledgement watchers read, holds it
 /// until one of those watchers has read it, and closes it again: the run of `missing` was absent
 /// for exactly one look, as a failure detector that briefly suspects a slow node leaves it.
@@ -19287,23 +19619,15 @@ async fn then_remote_acknowledgement_send_failed(
     });
 }
 
-/// Arms a node to take all of its free relay memory just before it charges the acknowledgement
-/// watches of the next delivery another node sends it, so that delivery finds the relay budget
-/// full exactly when it needs room for its watches.
-#[when(
-    expr = "node {string} fills its relay memory before it charges its next acknowledgement \
-            watches"
-)]
-async fn when_node_fills_relay_memory_before_acknowledgement_watches(
-    world: &mut ScenarioWorld,
-    node_id: String,
-) {
+/// Arms a node to take all of its free relay memory just before it decodes the next delivery
+/// another node sends it, so that delivery finds nothing of the relay budget beyond what its grant
+/// took. The fill waits for a delivery whose rows the node reports the acknowledgements of.
+#[when(expr = "node {string} fills its relay memory before it decodes its next delivery")]
+async fn when_node_fills_relay_memory_before_decoding(world: &mut ScenarioWorld, node_id: String) {
     let node_id = expand_placeholders(world, &node_id);
     world
         .fault_injection
-        .fill_relay_memory_before_next_acknowledgement_watches_on(
-            crate::common::cluster::node_name(&node_id),
-        );
+        .fill_relay_memory_before_next_decoding_on(crate::common::cluster::node_name(&node_id));
 }
 
 #[then(expr = "within {string} node {string} has filled its relay memory")]
@@ -19539,8 +19863,11 @@ async fn hold_relay_batch_for_drop(world: &mut ScenarioWorld, domain: String, pl
             )
             .await
             .expect("the owner finished handing the batch to both remote nodes");
+            let admissions = faults
+                .capability_relay_admissions(&domain)
+                .verified("this step armed the pause before the grant above");
             let mut receipts = Vec::new();
-            for (node, rows, _) in faults.capability_relay_admissions(&domain) {
+            for (node, rows, _) in admissions {
                 receipts.push((node.as_str().to_owned(), rows));
             }
             receipts.sort_unstable();
@@ -21596,11 +21923,17 @@ fn avro_declared_schema(ty: &nervix_models::AvroType) -> serde_json::Value {
         AvroType::Double => serde_json::json!("double"),
         AvroType::Bytes => serde_json::json!("bytes"),
         AvroType::String => serde_json::json!("string"),
+        AvroType::Decimal(digits) => serde_json::json!({
+            "type": "bytes",
+            "logicalType": "decimal",
+            "precision": digits.precision(),
+            "scale": digits.scale(),
+        }),
     }
 }
 
 /// A JSON fixture value written as the declared wire type: an integer as the `int` or `long` the
-/// declaration names, a float as its `float` or `double`, a `bytes` value from base64 text, and an
+/// declaration names, a float as its `float` or `double`, bytes and decimals from text, and an
 /// array element by element as its items.
 fn avro_declared_value(
     value: &serde_json::Value,
@@ -21667,6 +22000,14 @@ fn avro_declared_value(
                         panic!("an avro fixture bytes value must be base64: {value}")
                     }),
             )
+        }
+        AvroType::Decimal(digits) => {
+            let text = value
+                .as_str()
+                .expect("an Avro decimal fixture is exact decimal text");
+            let value = nervix_models::DecimalValue::read(text, digits.digits())
+                .expect("the fixture decimal fits the declared digits");
+            AvroValue::Decimal(apache_avro::Decimal::from(value.unscaled().to_be_bytes()))
         }
     }
 }
@@ -25866,6 +26207,7 @@ async fn maintenance_passes(world: &ScenarioWorld, node: &str) -> Vec<f64> {
         "membership",
         "archive_retention",
         "restore_staging",
+        "runtime_installation",
     ] {
         nervix_primitives::task::consume_budget().await;
         let count = world
@@ -33964,12 +34306,75 @@ async fn then_node_observability_metric_with_labels_is_eventually_absent(
         .expect("observability endpoint kept reporting the removed metric");
 }
 
+/// What a metric has to total over the cluster's nodes.
+#[derive(Debug, Clone, Copy)]
+enum ExpectedTotal {
+    Exactly(i64),
+    AtLeast(i64),
+}
+
+impl ExpectedTotal {
+    fn is_met_by(self, total: f64) -> bool {
+        match self {
+            Self::Exactly(expected) => {
+                let expected: f64 = expected.approx_into();
+                total == expected
+            }
+            Self::AtLeast(minimum) => {
+                let minimum: f64 = minimum.approx_into();
+                total >= minimum
+            }
+        }
+    }
+}
+
 #[then(expr = "cluster observability metric {string} with labels eventually totals {int}")]
 async fn then_cluster_observability_metric_eventually_totals(
     world: &mut ScenarioWorld,
     metric_name: String,
     expected: i64,
     #[step] step: &Step,
+) {
+    wait_for_cluster_observability_total(
+        world,
+        common::status_request::STATUS_WAIT_BUDGET,
+        &metric_name,
+        ExpectedTotal::Exactly(expected),
+        step,
+    )
+    .await;
+}
+
+/// For a counter that may go on rising before the step reads it, so that no exact total is sure to
+/// be seen.
+#[then(
+    expr = "within {string} cluster observability metric {string} with labels eventually totals \
+            at least {int}"
+)]
+async fn then_within_duration_cluster_observability_metric_eventually_totals_at_least(
+    world: &mut ScenarioWorld,
+    duration: String,
+    metric_name: String,
+    minimum: i64,
+    #[step] step: &Step,
+) {
+    let wait = parse_duration_text(&duration).assured("the scenario gives a valid wait duration");
+    wait_for_cluster_observability_total(
+        world,
+        wait,
+        &metric_name,
+        ExpectedTotal::AtLeast(minimum),
+        step,
+    )
+    .await;
+}
+
+async fn wait_for_cluster_observability_total(
+    world: &ScenarioWorld,
+    wait: Duration,
+    metric_name: &str,
+    expected: ExpectedTotal,
+    step: &Step,
 ) {
     let expanded = expand_placeholders(world, docstring(step));
     let labels = expanded
@@ -33978,45 +34383,43 @@ async fn then_cluster_observability_metric_eventually_totals(
         .filter(|line| !line.is_empty())
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    let expected: f64 = expected.approx_into();
     // A node that exposes no such family counts nothing, since it never ran an instance the family
     // counts; at least one node must expose it, so a misspelled family still fails.
     let mut observed = BTreeMap::new();
-    let outcome =
-        nervix_primitives::time::timeout(common::status_request::STATUS_WAIT_BUDGET, async {
-            loop {
+    let outcome = nervix_primitives::time::timeout(wait, async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            observed.clear();
+            let mut total = 0.0;
+            let mut exposed = false;
+            for node in world.cluster().node_ids() {
                 nervix_primitives::task::consume_budget().await;
-                observed.clear();
-                let mut total = 0.0;
-                let mut exposed = false;
-                for node in world.cluster().node_ids() {
-                    nervix_primitives::task::consume_budget().await;
-                    let value = match world
-                        .cluster()
-                        .sum_declared_observability_metric(&node, &metric_name, &labels)
-                        .await
-                    {
-                        Ok(value) => value,
-                        Err(error) => {
-                            panic!("node '{node}' did not report '{metric_name}': {error}")
-                        }
-                    };
-                    if let Some(value) = value {
-                        exposed = true;
-                        total += value;
+                let value = match world
+                    .cluster()
+                    .sum_declared_observability_metric(&node, metric_name, &labels)
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(error) => {
+                        panic!("node '{node}' did not report '{metric_name}': {error}")
                     }
-                    observed.insert(node, value);
+                };
+                if let Some(value) = value {
+                    exposed = true;
+                    total += value;
                 }
-                if exposed && total == expected {
-                    break;
-                }
-                nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+                observed.insert(node, value);
             }
-        })
-        .await;
+            if exposed && expected.is_met_by(total) {
+                break;
+            }
+            nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
     assert!(
         outcome.is_ok(),
-        "metric '{metric_name}' with labels {labels:?} did not total {expected} (a node without \
+        "metric '{metric_name}' with labels {labels:?} did not total {expected:?} (a node without \
          the family shows None): {observed:?}"
     );
 }
@@ -38419,6 +38822,30 @@ async fn when_encoded_http_payload_is_posted(
         .expect("failed to post encoded http payload");
 }
 
+#[when(expr = "hex-encoded {string} bytes are posted to host {string} path {string}")]
+async fn when_wire_fixture_is_posted(
+    world: &mut ScenarioWorld,
+    wire_format: String,
+    host: String,
+    path: String,
+    #[step] step: &Step,
+) {
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let body = decode_hex_payload(docstring(step).trim());
+    world
+        .cluster()
+        .publish_http_bytes(
+            "node-1",
+            &host,
+            &path,
+            &body,
+            http_content_type_for_codec(&wire_format),
+        )
+        .await
+        .expect("failed to post the wire fixture");
+}
+
 #[when(
     expr = "http CBOR payload with byte string field {string} is posted to host {string} path \
             {string}"
@@ -38877,6 +39304,35 @@ async fn when_http_payload_is_posted_to_node(
         .expect("failed to post http payload");
 }
 
+/// Posts each line of the step's text as one payload to `node_id`, the next one once the endpoint has
+/// answered the last.
+#[when(
+    expr = "http payloads are posted in order to node {string} with host {string} path {string}"
+)]
+async fn when_http_payloads_are_posted_in_order_to_node(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    host: String,
+    path: String,
+    #[step] step: &Step,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let payloads = expand_placeholders(world, docstring(step));
+    append_cucumber_log_line(&format!(
+        "http publish in order: node={node_id} host={host} path={path} payloads={payloads:?}"
+    ));
+    for payload in payloads.lines().map(str::trim) {
+        nervix_primitives::task::consume_budget().await;
+        world
+            .cluster()
+            .publish_http(&node_id, &host, &path, payload)
+            .await
+            .expect("failed to post http payload");
+    }
+}
+
 /// How long a post the endpoint answered as temporarily unavailable waits before it asks again.
 const UNAVAILABLE_HTTP_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -39176,20 +39632,35 @@ async fn then_named_client_receives_subscription_payload(
         .assured("the scenario subscription deadline is a valid duration");
     let client_name = expand_placeholders(world, &client_name);
     let expected = expand_placeholders(world, docstring(step));
+    let payload = next_named_client_payload(world, &client_name, duration).await;
+    assert!(
+        payload_matches_expected(&payload, &expected),
+        "client '{client_name}' expected subscription payload {expected:?}, got {payload:?}"
+    );
+    world.last_subscription_payload = Some(payload);
+}
+
+/// The next row a named client's subscriptions deliver, as the client displays it, which has to
+/// arrive within `duration`.
+async fn next_named_client_payload(
+    world: &mut ScenarioWorld,
+    client_name: &str,
+    duration: Duration,
+) -> String {
     let client = world
         .transaction_clients
-        .get(&client_name)
+        .get(client_name)
         .unwrap_or_else(|| panic!("client '{client_name}' must be connected"))
         .clone();
     let deadline = Instant::now() + duration;
-    let payload = loop {
+    loop {
         nervix_primitives::task::consume_budget().await;
         let pending = world
             .client_subscription_rows
-            .entry(client_name.clone())
+            .entry(client_name.to_owned())
             .or_default();
         if let Some(payload) = pending.pop_front() {
-            break payload;
+            return payload;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         let event = nervix_primitives::time::timeout(remaining, client.next_subscription())
@@ -39222,12 +39693,7 @@ async fn then_named_client_receives_subscription_payload(
             .display_lines()
             .unwrap_or_else(|error| panic!("client '{client_name}' rows do not render: {error}"));
         pending.extend(lines);
-    };
-    assert!(
-        payload_matches_expected(&payload, &expected),
-        "client '{client_name}' expected subscription payload {expected:?}, got {payload:?}"
-    );
-    world.last_subscription_payload = Some(payload);
+    }
 }
 
 /// Posts the docstring to one node, once a second, until the active session's subscription
@@ -39829,15 +40295,21 @@ async fn then_within_duration_repeatedly_posting_https_payload_yields_subscripti
     let ca_pem = resource_directory_ca_pem(world, &ca_resource_directory);
     let deadline = Instant::now() + duration;
 
+    let mut accepted = 0_usize;
     loop {
         nervix_primitives::task::consume_budget().await;
         let publish = world
             .cluster()
             .publish_https("node-1", &host, &path, &payload, &ca_pem)
             .await;
+        if publish.is_ok() {
+            accepted = accepted
+                .checked_add(1)
+                .assured("a step posts a few payloads a second for a few seconds");
+        }
 
         if try_capture_any_subscription_payload(world, Duration::from_millis(350)).await {
-            return;
+            break;
         }
 
         assert!(
@@ -39847,6 +40319,32 @@ async fn then_within_duration_repeatedly_posting_https_payload_yields_subscripti
              {publish:?}"
         );
         nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        accepted > 0,
+        "the relay subscription held a payload before host '{host}' accepted a post of this step"
+    );
+
+    // The endpoint accepts a post before its payload crosses the graph, so on a slow host several
+    // posts are on their way when the first payload arrives. Each of them yields one too. A payload
+    // left behind would answer the next step, which may follow a change to what the graph does, so
+    // this step takes them all and requires every one to equal the first.
+    let first = world.last_subscription_payload.clone();
+    for received in 1..accepted {
+        let arrived = try_capture_any_subscription_payload(
+            world,
+            deadline.saturating_duration_since(Instant::now()),
+        )
+        .await;
+        assert!(
+            arrived,
+            "host '{host}' accepted {accepted} posts to path '{path}', but only {received} of \
+             their payloads reached the relay subscription in time"
+        );
+        assert_eq!(
+            world.last_subscription_payload, first,
+            "the posts of one step carry the same payload, so every one is answered alike"
+        );
     }
 }
 
@@ -43931,6 +44429,13 @@ impl IcebergTableFixture {
                 false,
             )));
         }
+        if column_type.starts_with("DECIMAL<") {
+            let fields = client_producers::expected_fields(&format!("value {column_type}"));
+            return nervix_models::SchemaField::arrow_schema(&fields)
+                .field(0)
+                .data_type()
+                .clone();
+        }
         match column_type {
             "STRING" => ArrowDataType::Utf8,
             "I32" => ArrowDataType::Int32,
@@ -44059,6 +44564,10 @@ fn iceberg_array_value(
         )),
         ArrowDataType::Timestamp(ArrowTimeUnit::Microsecond, _) => Ok(serde_json::Value::from(
             iceberg_array::<TimestampMicrosecondArray>(array, field_name)?.value(row_index),
+        )),
+        ArrowDataType::Decimal128(_, _) => Ok(serde_json::Value::from(
+            iceberg_array::<arrow_array::Decimal128Array>(array, field_name)?
+                .value_as_string(row_index),
         )),
         ArrowDataType::List(_) => iceberg_list_values(
             iceberg_array::<ListArray>(array, field_name)?.value(row_index),
@@ -45914,6 +46423,9 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                 world.fault_injection.release_all_held_applications();
                 let backup_gates_released = world.fault_injection.release_all_backup_cut_pauses();
                 world.fault_injection.release_all_wasm_checkpoint_pauses();
+                world.fault_injection.release_all_ingestor_intake_pauses();
+                world.fault_injection.release_all_iceberg_staging_removals();
+                world.fault_injection.release_all_replica_acknowledgements();
                 // A step that failed while any semaphore was held full leaves no node's work parked
                 // behind its shutdown.
                 world.fault_injection.release_all_execution();
@@ -45999,11 +46511,11 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                 if backup_gates_released > 0 {
                     world.finish_background_backups(cleanup_deadline).await;
                 }
-                if let Some(Err(error)) = world.cancel_background_backup().await
-                    && !error.is_cancelled()
+                if let Some(common::harness_join::HarnessJoin::Panicked(message)) =
+                    world.cancel_background_backup().await
                 {
                     append_cucumber_log_line(&format!(
-                        "scenario teardown failed: background CLI backup task: {error}"
+                        "scenario teardown failed: background CLI backup task panicked: {message}"
                     ));
                 }
                 let cluster_cleanup = match world.cluster.take() {

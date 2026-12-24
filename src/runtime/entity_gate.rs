@@ -388,6 +388,19 @@ impl EntityGateOperation {
         matches!(*self.lease.lock(), EntityGateLeaseState::Ended)
     }
 
+    /// Waits until the hold ended.
+    async fn wait_until_ended(&self) {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            // Registered before the read, so an end after the read wakes this wait.
+            let changed = self.lease_changed.notified();
+            if self.has_ended() {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     /// Whether the lease runs at `now`.
     fn lease_runs_at(&self, now: Instant) -> bool {
         match *self.lease.lock() {
@@ -550,7 +563,7 @@ impl EntityGateTasks {
         &self,
         task: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> JoinHandle<()> {
-        self.tracker.spawn(task)
+        nervix_primitives::task::spawn(self.tracker.track_future(task))
     }
 
     /// Whether the runtime has stopped, after which this node engages no new gate.
@@ -601,8 +614,9 @@ pub(crate) struct DomainDrainStatus {
 }
 
 impl DomainDrainStatus {
-    /// Whether the paused domain's work in flight on this node is gone: no ingestor admits, no
-    /// generator produces, no acknowledgement root is unresolved and no emitter holds a message.
+    /// Whether the paused domain's work in flight on this node is gone: no ingestor admits or has
+    /// rows it took in left to hand on, no generator produces, no acknowledgement root is
+    /// unresolved and no emitter holds a message.
     /// The coordinator judges this from the reading each node announces, and the checks of the
     /// node's question judge it here.
     #[cfg(all(test, feature = "shuttle"))]
@@ -762,6 +776,20 @@ impl NodeQuiesceCounters {
         self.admitted.load(Ordering::Acquire)
     }
 
+    /// The admitted work this node holds, for an observation that has just read the intake as
+    /// quiesced.
+    ///
+    /// An ingestor counts what it admits before it reads whether it may. Read-modify-writes of one
+    /// count are totally ordered, and each reads what the one before it left. So what was counted
+    /// before this read is in it, and what is counted after it acquires this read, observes the
+    /// quiesce and is not admitted. A plain load would leave a gap: it may return a count from
+    /// before an increment that preceded it, although that admission read the intake as still open.
+    /// A drain that joins the count with [`DrainCount::synchronize`] once its side quiesced the
+    /// intake has closed that gap, and reads [`Self::admitted_work`].
+    pub(super) fn admitted_work_after_quiesce(&self) -> usize {
+        self.admitted.read()
+    }
+
     /// Messages this node holds parked on required materialized state.
     pub(super) fn parked_work(&self) -> usize {
         self.parked.load(Ordering::Acquire)
@@ -813,6 +841,12 @@ impl NodeQuiesceCounters {
     /// sends it on at once.
     pub(super) fn is_drain_observed(&self) -> bool {
         self.admitted.is_observed() || self.outstanding.is_observed()
+    }
+
+    /// Waits until no drain waits for this node's work. Every drain registers with the admitted
+    /// work, whatever else it reads.
+    pub(super) async fn undrained(&self) {
+        self.admitted.unobserved().await;
     }
 
     /// Counts `items` of work this node has admitted.
@@ -1208,6 +1242,7 @@ impl OwnershipHandoffFreezeState {
     }
 }
 
+#[derive(Clone)]
 pub(in crate::runtime) struct OwnershipHandoffFreezeWatch {
     state: Arc<OwnershipHandoffFreezeState>,
 }
@@ -1271,6 +1306,18 @@ impl OwnershipHandoffFreezeWatch {
         let changed = self.state.changed.notified();
         let frozen = self.state.is_frozen();
         OwnershipHandoffFreeze { frozen, changed }
+    }
+
+    /// Waits until the unit is not frozen.
+    pub(in crate::runtime) async fn thawed(&self) {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let freeze = self.observe();
+            if !freeze.is_frozen() {
+                return;
+            }
+            freeze.changed().await;
+        }
     }
 }
 
@@ -1606,6 +1653,16 @@ impl Runtime {
                 let engaged_scope = scope.clone();
                 let stopping = self.inner.entity_gate_tasks.stopping();
                 drop(self.inner.entity_gate_tasks.spawn(async move {
+                    // What the domain runs on only for a hostname it gave up ends before a relay
+                    // closes for a statement that rewires the domain. It ends whole, also when this
+                    // runtime stops meanwhile.
+                    match engaged_scope.purpose {
+                        EntityGatePurpose::ModelAlteration | EntityGatePurpose::PartitionChange => {
+                            runtime.end_released_ingestors(&engaged_scope.domain).await;
+                        }
+                        EntityGatePurpose::OwnershipHandoff
+                        | EntityGatePurpose::WasmStateReset(_) => {}
+                    }
                     let completion = runtime.clone().complete_entity_gate_engagement(
                         held_for.clone(),
                         engaged_scope,
@@ -1807,6 +1864,7 @@ impl Runtime {
                     )
                     .await
                 else {
+                    operation.end_lease();
                     let failure = EntityGateOperationError::RelayFenceDeadline {
                         domain: domain.clone(),
                     };
@@ -1842,6 +1900,7 @@ impl Runtime {
                 ),
         };
         if !gates.wait_quiescent().await {
+            operation.end_lease();
             gates.release();
             let failure = EntityGateOperationError::RelayFenceDeadline {
                 domain: domain.clone(),
@@ -2116,6 +2175,48 @@ impl Runtime {
         })
     }
 
+    /// Resolves once no operation holds `unit` on this node: no change of the graph that replaces
+    /// the unit, and no planned move of it.
+    ///
+    /// Such an operation drains the unit once. What it does to the unit after that, the unit's own
+    /// counts no longer show, so work that must not meet it waits for the end of the hold.
+    pub(in crate::runtime) async fn until_no_operation_holds(&self, unit: &DomainNodeUnitRef) {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let Some(operation) = self.operation_holding(unit) else {
+                return;
+            };
+            operation.wait_until_ended().await;
+        }
+    }
+
+    /// Whether an operation holds `unit` on this node.
+    ///
+    /// A hold is registered before anything reads the counts of its units. So work that was counted
+    /// before this read finds no hold is seen by the drain of every hold that follows.
+    pub(in crate::runtime) fn is_held_by_an_operation(&self, unit: &DomainNodeUnitRef) -> bool {
+        self.operation_holding(unit).is_some()
+    }
+
+    /// An operation that holds `unit` on this node, if one does. A node has one hold for each
+    /// change and each planned move in flight that it takes part in, and none of them reads this
+    /// on the path of a message.
+    fn operation_holding(&self, unit: &DomainNodeUnitRef) -> Option<Arc<EntityGateOperation>> {
+        let member = NodeUnitRef::new(unit.entity.node.clone(), unit.unit);
+        for entry in self.inner.entity_gate_holds.iter() {
+            let operation = entry.value();
+            let scope = operation.scope();
+            // A hold whose lease ended is on its way out of the registry and holds nothing up.
+            if scope.domain == unit.entity.domain
+                && scope.targets.contains(&member)
+                && !operation.has_ended()
+            {
+                return Some(operation.clone());
+            }
+        }
+        None
+    }
+
     /// Asks for the end of the hold `held_for` keeps on this node, which lasts until
     /// [`Self::release_entity_gate_operation`]. Answers whether this call asked for it, rather than
     /// one before it.
@@ -2335,11 +2436,14 @@ impl Runtime {
                 ),
                 quiesced.unit,
             );
-            if !ingestors.contains_key(&key)
+            // The quiesce of an endpoint's ingestor ends with the ingestor. The hold can end first,
+            // at its deadline, and what the quiesce kept until then is the next copy's to deliver.
+            if !quiesced.control.outlives_its_copies()
+                && !ingestors.contains_key(&key)
                 && let Some((_, control)) = ingestor_quiescence
                     .remove_if(&key, |_, current| Arc::ptr_eq(current, &quiesced.control))
             {
-                control.terminate();
+                control.terminate(IngestorQuiesceEnd::Stopped);
             }
         }
         hold.gates.release();
@@ -2378,6 +2482,25 @@ impl Runtime {
             }
         }
         counters
+    }
+
+    /// The quiesce controls of the ingestors among `units` that run on this node.
+    fn ingestor_controls_of(
+        &self,
+        domain: &DomainName,
+        units: &[NodeUnitRef],
+    ) -> Vec<Arc<IngestorQuiesceControl>> {
+        let mut controls = Vec::new();
+        for member in units {
+            if member.node.kind != ModelKind::Ingestor {
+                continue;
+            }
+            let key = DomainNodeUnitRef::new(member.node.in_domain(domain), member.unit);
+            if let Some(control) = self.inner.ingestor_quiescence.get(&key) {
+                controls.push(control.value().clone());
+            }
+        }
+        controls
     }
 
     /// The batches `relays` hold on this node, in transit and queued for any of their readers, in the
@@ -2438,6 +2561,13 @@ impl Runtime {
         let held_for_move = moving.held();
         let units = self.entity_gate_units(domain, targets);
         let queued = self.queued_for_moved_units(domain, &units, &moving);
+        // What a read returns counts as its ingestor's work before the read ends, so the reads come
+        // before that work.
+        let finishing_reads = self
+            .ingestor_controls_of(domain, &units)
+            .iter()
+            .map(|control| control.finishing_reads())
+            .sum::<usize>();
         let counted_work = self
             .quiesce_counters_of(domain, &units)
             .iter()
@@ -2452,9 +2582,10 @@ impl Runtime {
             })
             .map(|messages| messages.held())
             .sum::<usize>();
-        let node_work_items = counted_work
-            .checked_add(emitter_messages)
-            .assured("both counts total work this node already holds in memory");
+        let node_work_items = finishing_reads
+            .checked_add(counted_work)
+            .and_then(|items| items.checked_add(emitter_messages))
+            .assured("every count totals reads and work this node already holds in memory");
         let outstanding_acks = units
             .iter()
             .filter(|member| member.node.kind == ModelKind::Ingestor)
@@ -2668,18 +2799,26 @@ impl Runtime {
             .await;
     }
 
+    /// Whether a paused domain still waits for `ingestor`: until it stopped admitting, and then
+    /// until the rows it took in left its open group. No acknowledgement root shows those rows
+    /// before.
+    fn ingestor_is_active(&self, ingestor: &DomainNodeUnitRef) -> bool {
+        if !self.ingestor_has_stopped_admitting(ingestor) {
+            return true;
+        }
+        match self.inner.node_quiesce_counters.get(ingestor) {
+            Some(counters) => counters.admitted_work() != 0,
+            None => false,
+        }
+    }
+
     pub(crate) fn domain_drain_status(&self, domain: &DomainName) -> DomainDrainStatus {
         let active_ingestors = self
             .inner
             .ingestors
             .iter()
             .filter(|entry| {
-                &entry.key().entity.domain == domain
-                    && self
-                        .inner
-                        .ingestor_quiescence
-                        .get(entry.key())
-                        .is_none_or(|control| !control.is_quiesced())
+                &entry.key().entity.domain == domain && self.ingestor_is_active(entry.key())
             })
             .count();
         let active_generators = match self.inner.generator_activity_by_domain.get(domain) {
@@ -2786,4 +2925,4 @@ mod tests;
 
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "entity_gate_shuttle_tests.rs"]
-mod shuttle_tests;
+pub(in crate::runtime) mod shuttle_tests;

@@ -132,6 +132,9 @@ families for ingestors and emitters. Nervix also records these raw metric famili
   operation it has produced, and its series leave with the node. Decode and `RATE LIMIT`
   rejections count here under their ingestor beside their own families. No label carries a branch
   key or a payload value.
+- `nervix_state_rows_changed_total{domain,node_kind,node,table,operation,outcome}`: total rows of a
+  graph node's state that statements changed on the physical node, described under [Changed State
+  Rows](#changed-state-rows)
 - `nervix_placement_violating_units{domain}`: units of the domain whose live owner a winning
   `REQUIRE NODES` rule does not admit, as the physical node observes the committed schedule and
   node records
@@ -436,7 +439,8 @@ or `bulk` — and the execution class on admission series — `management`, `com
 `semaphore` names a CPU semaphore: `data_path`, `password` or `control`. Execution byte-limit
 series use `operation` values `relay_encoded`, `relay_decoded`, `relay_scratch` and `bulk_chunk`.
 On transport series, `operation` is the reserved request subquota: `shared`, `append`, `resource`, `snapshot`,
-`discovery`, `liveness`, `progress`, `admission`, `cancellation`, `terminal`, or `branch_table`.
+`discovery`, `liveness`, `progress`, `admission`, `cancellation`, `terminal`, `state_claim`,
+`branch_claim`, `branch_publication` or `branch_table`.
 
 Transport pools:
 
@@ -472,17 +476,21 @@ Relay admission:
   has not been retired, and transfer grants issued and not yet spent. These aggregate bounded
   authenticated peer owners. Ending a peer releases its protocol capacity immediately, including
   when the application still borrows an admitted intake; that intake's retained metadata stays
-  charged to relay memory until its last borrow ends. A delivery the receiver holds back because
-  its relay memory has no room for the delivery's acknowledgement watches stays an unresolved
-  attempt here, with its relay memory near `nervix_execution_memory_capacity_bytes`, and counts no
-  rejection until it is admitted
+  charged to relay memory until its last borrow ends. A delivery whose grant waits for relay memory
+  has no attempt here yet. It counts below as a grant refused for `memory` once that wait ends, with
+  the receiver's relay memory near `nervix_execution_memory_capacity_bytes`
 - `nervix_interconnect_relay_grant_refusals_total`: relay grants refused, by `direction` and
   `reason`. `direction="inbound"` counts the grants this node refused other nodes and
   `direction="outbound"` the refusals this node received for its own deliveries. The capacity
   reasons, `memory`, `queue_item`, `terminal_outcome` and `channel_busy`, hold the delivery back,
   and its sender asks again; a count of them that keeps rising on a sender means its deliveries are
   waiting for the receiver's room, and its ingestors are held with them. A stopping node also refuses
-  with `queue_item`, from the end of its relay intake until its interconnect stops. Every other reason
+  with `queue_item`, from the end of its relay intake until its interconnect stops. `receive_bounds`
+  asks the sender for the batch in smaller parts, because it exceeds the receiver's receive bounds or
+  because the receiver's whole relay memory could never hold the delivery. `row_descriptions` asks
+  for smaller parts too, because the batch has more rows than the receiver reads about in one
+  message. A sender that cannot describe so many rows itself cuts the batch before it asks, which
+  counts nothing here. Every other reason
   fails the delivery at once. See [Held Deliveries](./interconnect.md#held-deliveries)
 - `nervix_interconnect_relay_admissions_total` and
   `nervix_interconnect_relay_admission_wait_seconds_total`: attempts resolved, by `outcome`
@@ -592,9 +600,11 @@ Control-plane configuration:
 - `nervix_control_plane_maintenance_passes_total{loop="..."}` counts the passes each of the scraped
   node's control-plane maintenance loops ran since it started. Its fixed `loop` values are `leader`
   (leadership, resumption, recovery and expiry), `membership`,
-  `archive_retention` and `restore_staging`. A loop runs a pass only when an event changed what
-  it would do or something it keeps became due. Once an idle node has settled, the counts stay
-  steady.
+  `archive_retention`, `restore_staging` and `runtime_installation` (each attempt to install the
+  committed runtime state). A loop runs a pass only when an event changed what it would do or
+  something it keeps became due. Once an idle node has settled, the counts stay steady. While one
+  node cannot apply a revision, its `runtime_installation` count grows with every retry, and the
+  counts of the nodes that wait for it stay steady.
 - `nervix_control_plane_node_loss_proposals_total{ruling="...",outcome="..."}` counts the changes
   to the recorded node loss verdicts that the scraped node's loss judge proposed while it led, since
   it started. `ruling` is `record` (a member's recorded run is lost) or `withdraw` (that verdict),
@@ -1165,6 +1175,40 @@ of branches does not name them; every row their copies held is lost`, and its `b
 how many ended. The `branches` of the recovery event includes them, because their windows did come
 back from copies.
 
+## Changed State Rows
+
+`DELETE ... STATE` removes rows of a deduplicator's keys or of a materialized relay's records
+([Changing State](state-inspection.md#changing-state)).
+`nervix_state_rows_changed_total{domain,node_kind,node,table,operation,outcome}` counts those rows
+on the physical node that ran the partition when they went. `node_kind` is the kind of the graph
+node in its snake_case name (`deduplicator`, `relay`), `table` the table the statement named (`keys`,
+`record`) and `operation` what it did (`delete`). `outcome` says how the statement's part on that
+physical node ended:
+
+- `applied`: it reached every branch it was asked for, or its partition moved to another physical
+  node, which went on with the rest;
+- `cancelled`: the client, the statement's `CANCEL AFTER` or a change of the graph node ended it
+  early;
+- `failed`: at least one branch could not be changed, or the physical node refused the change.
+
+Rows count under `cancelled` and `failed` as well, because what a statement removed before it ended
+stays removed. A graph node exposes a series only for an outcome that removed a row, and its series
+leave with the graph node. They stay when the graph node is altered, and rows that a physical node
+removed before a partition left it stay in the count of that physical node. No label carries a branch
+key or a value of a row.
+
+`DESCRIBE DEDUPLICATOR` and `DESCRIBE RELAY` show the same counts as each physical node that runs
+the graph node reports them:
+
+```text
+state_changes:
+  state_rows_changed_total table=keys operation=delete outcome=applied physical_node=node-1 total=17
+```
+
+Each statement also writes one `info` event on the node that served it, with the target, the table,
+the counts and how the statement ended. The event carries neither the condition nor a value of a row,
+because both can be sensitive.
+
 ## Branch Lifecycle Signals
 
 Prometheus exposes branch lifecycle state without a branch-key label:
@@ -1250,8 +1294,8 @@ transition as `transition_from=<former owner> state_recovery=<outcome>`. A plann
 `complete`. A forced recovery reports `unverified` when it staged the checkpoints that survived, and
 `reset` when it recreated state, followed by `resets=` and each reset as `<component>:<cause>`. The
 components a replica keeps are `branch_aggregated`, `branch_lifecycle`, `deduplicator`,
-`kafka_offsets`, `materialized_relay`, `wasm_processor`, `window_processor` and `inferencer`. The
-components only an owner holds are `reorderer_rows`, `correlator_records`,
+`kafka_offsets`, `materialized_relay`, `wasm_processor`, `window_processor`, `inferencer` and
+`reorderer_rows`. The components only an owner holds are `correlator_records`,
 `required_wait_messages`, `emitter_uncommitted_records`, `iceberg_staged_rows` and
 `rate_limit_allowances`; [What Each Graph Node Keeps](control-plane.md#what-each-graph-node-keeps)
 lists them by kind. The causes are `missing_checkpoint`, `invalid_checkpoint`,

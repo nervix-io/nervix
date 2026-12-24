@@ -1256,11 +1256,10 @@ mod tests {
             .expect("the read-ahead entered its first read");
         assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, charged);
         awaiting.abort();
-        assert!(
-            awaiting
-                .await
-                .expect_err("the awaiting task was aborted")
-                .is_cancelled()
+        assert_eq!(
+            awaiting.await.err(),
+            Some(nervix_primitives::task::Cancelled),
+            "the awaiting task was aborted"
         );
         assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, charged);
         release

@@ -230,6 +230,9 @@ async fn branch_task(
                 Some(ProcessorBranchCommand::Checkpoint { .. }) => {
                     panic!("the model never asks its branch for a checkpoint between batches");
                 }
+                Some(ProcessorBranchCommand::ChangeState(_)) => {
+                    panic!("no statement changes what a reorderer holds");
+                }
             },
             changed = held_rows.changed(), if watching_ordering => {
                 if changed.is_err() {
@@ -344,7 +347,8 @@ impl ModelBranch {
             commands: commands.clone(),
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(None),
-            continued_window: false,
+            continued_copy: None,
+            claimed: None,
         });
         let (batches, batch_requests) = mpsc::channel(1);
         let (held_rows, held_rows_receiver) = watch::channel(HeldRowOrdering::Continues);

@@ -56,6 +56,17 @@ STABLE_VALUES: tuple[tuple[SupportsInt, int], ...] = (
     (nx.StopCutReason.ENFORCEMENT, 1),
     (nx.StopCutReason.NOT_SAVED_YET, 2),
     (nx.StopCutReason.SESSION_ENDED, 3),
+    (nx.StateChangeOperation.DELETE, 1),
+    (nx.PartitionChangeOutcome.APPLIED, 1),
+    (nx.PartitionChangeOutcome.CANCELLED, 2),
+    (nx.PartitionChangeOutcome.FAILED, 3),
+    (nx.StateChangeCancellation.REQUESTED, 1),
+    (nx.StateChangeCancellation.LIMIT_PASSED, 2),
+    (nx.StateChangeCancellation.TARGET_CHANGED, 3),
+    (nx.StateChangeFailure.CONDITION_FAILED, 1),
+    (nx.StateChangeFailure.ROWS_TOO_LARGE, 2),
+    (nx.StateChangeFailure.INTERRUPTED, 3),
+    (nx.StateChangeFailure.REFUSED, 4),
     (nx.FailureKind.INVALID_ARGUMENT, 1),
     (nx.FailureKind.CONNECT, 2),
     (nx.FailureKind.TRANSPORT, 3),
@@ -69,6 +80,7 @@ STABLE_VALUES: tuple[tuple[SupportsInt, int], ...] = (
     (nx.FailureKind.CLOSED, 11),
     (nx.FailureKind.INTERRUPTED, 12),
     (nx.FailureKind.REOPEN_REQUIRED, 13),
+    (nx.FailureKind.FATAL, 14),
     (nx.Disposition.COMPLETED, 1),
     (nx.Disposition.FAILED, 2),
     (nx.Disposition.NOT_LEADER, 3),
@@ -244,8 +256,9 @@ def test_every_failure_kind_has_its_exception_class_under_client_error() -> None
         nx.ClosedError,
         nx.ConsumerInterruptedError,
         nx.ReopenRequiredError,
+        nx.FatalError,
     )
     assert issubclass(nx.ClientError, Exception)
     for exception in classes:
         assert issubclass(exception, nx.ClientError), exception
-    assert len(set(classes)) == 13
+    assert len(set(classes)) == 14

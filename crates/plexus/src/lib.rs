@@ -28,6 +28,7 @@ pub mod continuation_secret;
 pub mod correlator;
 pub mod create_resource;
 pub mod deduplicator;
+mod delete_state;
 pub mod describe_client;
 pub mod describe_cluster;
 pub mod describe_correlator;

@@ -240,9 +240,11 @@ after the freeze ends. The leader's backup coordinator runs it in this order:
    cluster's own revision budget allows.
 5. **Drain.** The coordinator asks every live node and every node the schedule assigns the domain's
    work to, all at once, for each of three steps.
-   A node reads the admitted work it still holds: admitting ingestors and generators, outstanding
-   ingestor acknowledgement roots, relays that admitted a batch while the node read its view, relay
-   and node buffers, and emitter buffers and publishes. That is the view the shutdown drain uses.
+   A node reads the admitted work it still holds: ingestors still admitting or [finishing the read
+   they were in](./data-plane-concurrency.md#when-an-ingestor-has-stopped-admitting), admitting
+   generators, outstanding ingestor acknowledgement roots, relays that admitted a batch while the
+   node read its view, relay and node buffers, and emitter buffers and publishes. That is the view
+   the shutdown drain uses.
    The node registers with the owners of that work before it reads it, and reads again whenever one
    of them announces that work left, so it answers within one read of the moment it reaches the
    step, and a slow node delays only its own answer. A question installs no runtime state: the
@@ -282,7 +284,9 @@ after the freeze ends. The leader's backup coordinator runs it in this order:
    configuration at the applied revision, which becomes the revision and Raft log entry the archive
    records, and asks every scheduled state owner to capture at that revision, as described in
    [Capture On The Owners](#capture-on-the-owners). It refuses the cut when one of them is no
-   longer reported live, and checks its tenure again afterwards.
+   longer reported live, and checks its tenure again afterwards. Keys may go on moving between the
+   owners meanwhile; [Keys That Move During The Cut](#keys-that-move-during-the-cut) says how the
+   archive holds each of them.
 7. **Resume.** The coordinator always resumes the domain, outside the deadline, and records the
    release time and the quiesce counters.
 8. **Release.** It always releases the lease, and checks its tenure a last time.
@@ -333,6 +337,44 @@ after it can change that view. A live capture does not close the generation. [Da
 Concurrency](./data-plane-concurrency.md) defines the fence's orderings; its Loom models are listed
 under [Qualification Evidence](#qualification-evidence).
 
+### Keys That Move During The Cut
+
+While a parametrizer's [partition count changes](./partitioned-branches.md#repartitioning), keys
+move between the nodes that are captured. A backup neither waits for the change to end nor stops it.
+The pause holds intake only. A unit goes on taking over the keys its catalog names, and a
+processor's timer can still emit a record that needs a key from another unit.
+
+Each owner captures in its own time. So one owner can capture before it takes a key over, and the
+owner the key came from can capture after it forgot the key. Neither capture would hold the key, and
+a restore would begin its branch anew.
+
+A quiesced capture therefore leaves a key where it came from. From the moment a node begins its
+capture until the domain runs again, the node makes no new request to forget a key:
+
+- A key whose former unit was asked before that moment is already stored on this node, so this node's
+  capture holds it. That request goes on, and is sent again if it fails.
+- A key the node takes over later stays in its former unit as well. The capture of that unit holds
+  it, however late it is taken. Where an inherited key lies in several units, the newest copy stays
+  and an outdated one can go.
+
+The coordinator resumes the domain once every owner has captured, or once the cut failed. The archive
+needs no further capture by then. As each node applies the resume, its units ask for the forgets they
+withheld, and the count change goes on and ends.
+
+The hold begins with a node's own capture and not with the pause, because a drain can depend on a
+key that is moving. The former partition of an inherited key refuses the key's older records from
+its release until it forgot the key, and the drain waits for such a record.
+
+A partition's capture waits until the partition has finished what it is doing at that moment:
+reading the other partitions' lists of keys, or taking one key over. During the hold neither a
+partition nor a unit of a materialized relay begins to take over a key that no record needs. So the
+pause does not wait for the keys that still have to move.
+
+An archive can hold a key in both units for this reason. A restore keeps the copy in the key's own
+unit, as [State Installation](#state-installation) describes. [Data-Plane
+Concurrency](./data-plane-concurrency.md#partition-transitions-and-key-claims) owns the steps of a
+claim. A cut `WITHOUT PAUSE` has no such hold.
+
 ## Capture On The Owners
 
 A parametrizer partition is a scheduled state owner. Its branch registry is stored as the
@@ -346,7 +388,11 @@ stored as a second source of truth.
 The coordinator sends one capture request, naming the domain, the cut revision and whether the cut
 is quiesced, to every node the committed schedule names as the primary of a placement whose state
 the archive captures: a WASM guest save, Kafka domain offsets, the branch lifecycle of an ingestor,
-a reingestor or a processor, a materialized relay, a deduplicator keyspace or a window. A live cut
+a reingestor or a processor, a materialized relay, a deduplicator keyspace or a window. The rows a
+reorderer holds are the one state of a branch task that is replicated and not captured: after a
+restore their source sends again every row it was not answered for, so an archived row would come
+out twice. [Graceful Lifecycle 05](https://app.clickup.com/t/86bd1jrzn) archives them together with
+their acknowledgements. A live cut
 holds no lease, so the schedule can move a placement while it runs; it sends the request to every
 other live node as well, and each owner stages what its own applied schedule assigns it. A cut
 whose scheduled state owner the cluster does not report live fails, naming the domain, the entity
@@ -789,16 +835,16 @@ restored layout and stages every piece of the key's state for its authoritative 
 - each unit of a materialized relay holds the archived rows of the keys it owns, regrouped from
   every archived unit into the unit's own checkpoint.
 
-A backup cut while the branch's keys moved between units can hold a claimed key twice: in the unit the
-count current at the cut places it in, where its claim installed it, and in the unit that released
-it and had not forgotten it yet. The restore keeps the copy in the key's own unit, since the
-released copy stopped changing when it was released; a lifecycle entry archived in neither keeps the
-one last active. A direct parametrizer begins its first partition epoch with every key in its
-partition. An inherited parametrizer's `partitions.rkyv` restores the captured external
-observations, partition epochs, holding units and installed intake counts before discovery. Copy
-selection retains the newest admitted origin; equal-authority ambiguity is refused. A retained
-direct key during an inherited transition stays in the actual holding unit the capture records until
-a later input claims it.
+A backup cut [while the branch's keys moved between units](#keys-that-move-during-the-cut) can hold a
+claimed key twice: in the unit the count current at the cut places it in, where its claim installed
+it, and in the unit that released it and had not forgotten it yet. The restore keeps the copy in the
+key's own unit, since the released copy stopped changing when it was released; a lifecycle entry
+archived in neither keeps the one last active. A direct parametrizer begins its first partition
+epoch with every key in its partition. An inherited parametrizer's `partitions.rkyv` restores the
+captured external observations, partition epochs, holding units and installed intake counts before
+discovery. Copy selection retains the newest admitted origin; equal-authority ambiguity is refused.
+A retained direct key during an inherited transition stays in the actual holding unit the capture
+records until a later input claims it.
 
 Running generators enumerate only their own source partition and keep remote source views only in
 their task-local read cache. They describe
@@ -991,11 +1037,11 @@ runs on a timer, so a node where nothing changes scans nothing. A round runs:
   whatever the outcome, because what nothing retains any more can then lie anywhere in the
   domain's restored namespaces;
 - as a targeted reclamation when the last hold on a checkpoint chunk set is released, as when a
-  receive, a prepared handoff or forced recovery, or a copy offered to another node ends. It removes
-  exactly those chunk sets, each only where it lies in its domain's active namespace, nothing holds
-  it again and no header selects it, rather than sweeping the store. A released chunk set in any
-  other restored namespace stays for the whole sweep that reclaims that namespace once nothing
-  retains it.
+  receive, a prepared handoff or forced recovery, or a copy offered to another node ends. A chunk
+  write that still runs at that end holds the set until it landed. The reclamation removes exactly
+  those chunk sets, each only where it lies in its domain's active namespace, nothing holds it again
+  and no header selects it, rather than sweeping the store. A released chunk set in any other
+  restored namespace stays for the whole sweep that reclaims that namespace once nothing retains it.
 
 Each round also reports as reclaimed the chunk sets a header switch removed when a newer checkpoint
 replaced them. A round that fails is reported, and the next of these inputs runs another; a whole
@@ -1173,6 +1219,9 @@ Backup and restore guarantee that:
   archive;
 - a quiesced cut reflects every input acknowledged before it, with no admitted work at the cut, and
   freezes the domain only for one drain and one publication round;
+- a quiesced cut made while a partition count changes holds every branch at least once with its
+  state, its materialized rows included, wherever its key was on its way. Only a branch whose TTL or
+  limit ended it before its owner captured is missing, as it is from the running domain;
 - a quiesced or stopped cut archives the state of every placement its committed schedule assigns,
   each from its scheduled primary, or fails naming the domain, the entity and the node it could not
   reach, and refuses while its schedule places an entity whose state it archives on no node; it
@@ -1285,6 +1334,7 @@ header switches removed. Every archive retention pass publishes `nervix_restore_
 | --- | --- |
 | Archive fidelity | Registered Bolero properties over complete archives, records and descriptors, streamed records against rkyv's encoding, Arrow groups, native lifecycle and Kafka conversion, the capture section mapping, and the restore installation and staging records, each with a malformed-input target; [Property Testing And Fuzzing](./property-testing-and-fuzzing.md) lists them. |
 | Cut and capture | `backup.feature` and `backup_wait.feature` on one and three nodes: configuration-only, stopped, live and quiesced cuts, a quiesced cut of an idle domain taken as soon as every node confirms it is quiet and one taken as soon as the publish its drain waited for completes, parked `REQUIRED WAIT` work, including work whose every re-evaluation reads its state slowly, a drain whose every node holds its runtime installation, an unavailable emitter, alone and after a pause application held for most of the cut's budget, whose drain is refused at the cut's own deadline, a committing transaction's lease, also after a lapsed leader lease refused that commit's first publication, a leader change during a cut and between cuts, and a leader change while the leader holds a backup's outcome before recording it, after which the backup runs again under its reference, holds its delayed cuts again and returns the second domain's expiry again; `backup_owners.feature` on three nodes, where a quiesced and a stopped cut, with no replica and with one, refuse once their deduplicator's scheduled owner has stopped and the leader no longer reports it live, a quiesced cut refuses before it pauses once the deduplicator's owner, or a node that only runs the domain's work, has stopped, and a quiesced and a live cut refuse while no node can host the deduplicator; `backup_stored_branch_capture.feature`, `backup_metadata.feature` and `backup_guest_saves.feature` for stored and large state within the bulk budget. |
+| Keys that move during a cut | `backup_moving_keys.feature` on three nodes: during a partition count change one node captures, then its units take keys over, and only then does the node they came from capture, once for the parametrizer's partitions and once for a materialized relay; the restored domain drops the repeated record of every key and has every row; the owner tests of partitions, processors and materialized relays that take a key over during a capture; the Shuttle checks that one of two partitions' copies holds a key taken over, or demanded by a record, around a pause, and that the hold of a capture ends with its pause; the external chaos entry [`backup-moving-keys`](./cluster-chaos.md#backup-moving-keys). |
 | Capture fence | The Loom models `server.backup.cut-includes-publication` and `server.backup.cut-generation`, each qualified by weakenings that must fail, and the Shuttle checks of the fence, of forced deduplicator and window publication at the cut, and of materialized capture against eviction. |
 | Downloads and retention | `backup.feature` and `backup_delivery.feature`, and the Shuttle checks that a download stays bounded, a lost client releases its hold once, and concurrent downloads collect an archive once. |
 | Restore progress | `restore.feature` on one and three nodes: verification refusals, a failed step, an interrupted upload, joined retries and a leader change while applying; the Shuttle checks that a resumed restore never repeats a recorded effect, an abandoned upload releases its quota once, concurrent retries join one execution, and a restore that ended releases its archive's quota once, after any read still in progress. |
@@ -1362,6 +1412,11 @@ restored schedule remains the restore planner's contract, exercised by the publi
   resource and guest byte before the restored domain starts, then proves later `START` behavior and
   two-branch isolation. It asserts domain renaming, the stopped lifecycle and the new guest lifetime
   explicitly; capture metadata belongs to each new backup.
+- The moving-keys outline on three nodes changes a parametrizer from four to eight partitions and
+  holds the takeovers of one entity. A quiesced backup is held before one node's copy, the other node
+  makes its copy, and only then do that node's units take the moved keys over. The held node copies
+  last. The restored domain must drop a repeated record of every key and show every materialized row,
+  while the count change of the source domain ends after the backup.
 - The materialized one-node and three-node restore scenario re-exports the stopped domain before
   `START`, comparing every descriptor field, identity and Arrow byte, including generations larger
   than the bulk budget. Its acknowledged materialized inputs keep an explicit event timestamp across

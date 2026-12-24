@@ -198,6 +198,13 @@
           "run": ["alteration-handover", "--nodes", "3"]
         },
         {
+          "id": "hostname-handover",
+          "shard": 8,
+          "budget_minutes": 12,
+          "note": "a node that was cut off installs a hostname's release and its claim together, with every route under traffic",
+          "run": ["hostname-handover", "--nodes", "3"]
+        },
+        {
           "id": "alteration-handover-error-arm",
           "shard": 17,
           "budget_minutes": 12,
@@ -292,6 +299,62 @@
           "budget_minutes": 12,
           "note": "posts to an HTTP endpoint while statements pause and rebuild its domain",
           "run": ["paused-endpoint", "--nodes", "3"]
+        },
+        {
+          "id": "stopped-requests-1",
+          "shard": 18,
+          "budget_minutes": 12,
+          "note": "domain STOPs while the node has acknowledged HTTP requests in hand",
+          "run": ["stopped-requests", "--nodes", "1"]
+        },
+        {
+          "id": "stopped-requests-3",
+          "shard": 10,
+          "budget_minutes": 12,
+          "note": "domain STOPs while every node has an acknowledged HTTP request in hand",
+          "run": ["stopped-requests", "--nodes", "3"]
+        },
+        {
+          "id": "stopped-confirmations",
+          "shard": 7,
+          "budget_minutes": 12,
+          "note": "domain STOPs whose deliveries another node acknowledges to the source over a slow link",
+          "run": ["stopped-confirmations", "--nodes", "3"]
+        },
+        {
+          "id": "iceberg-commit-drop-1",
+          "shard": 15,
+          "budget_minutes": 8,
+          "note": "drops an Iceberg emitter while the commit its catalog applied waits to remove its staging file",
+          "run": ["iceberg-commit-drop", "--nodes", "1"]
+        },
+        {
+          "id": "iceberg-commit-drop-3",
+          "shard": 11,
+          "budget_minutes": 8,
+          "note": "drops an Iceberg emitter while the commit its catalog applied waits to remove its staging file",
+          "run": ["iceberg-commit-drop", "--nodes", "3"]
+        },
+        {
+          "id": "paused-subscriber",
+          "shard": 6,
+          "budget_minutes": 12,
+          "note": "a client that follows a relay through a node that freezes and stays a member",
+          "run": ["paused-subscriber", "--nodes", "3"]
+        },
+        {
+          "id": "kept-connections-1",
+          "shard": 4,
+          "budget_minutes": 12,
+          "note": "WebSocket and HTTP clients while statements rebuild their domain and drop its ingestors",
+          "run": ["kept-connections", "--nodes", "1"]
+        },
+        {
+          "id": "kept-connections-3",
+          "shard": 3,
+          "budget_minutes": 15,
+          "note": "WebSocket and HTTP clients while alterations outlast the pause of their ingestors and statements rebuild their domain and drop its ingestors",
+          "run": ["kept-connections", "--nodes", "3"]
         },
         {
           "id": "mixed-seed-136",
@@ -574,6 +637,20 @@
           "run": ["restore-volume"]
         },
         {
+          "id": "traded-keys",
+          "shard": 10,
+          "budget_minutes": 12,
+          "note": "a chaos reproduction of Branch Ownership 14; budget estimated before the first CI measurement",
+          "run": ["traded-keys", "--nodes", "3"]
+        },
+        {
+          "id": "database-failure-node-volume",
+          "shard": 5,
+          "budget_minutes": 20,
+          "note": "the chaos reproduction of Fatal Stops 02 on the node database",
+          "run": ["database-failure", "--fault", "node-volume"]
+        },
+        {
           "id": "backup-under-leader-crash",
           "shard": 11,
           "budget_minutes": 14,
@@ -602,6 +679,13 @@
           "shard": 11,
           "budget_minutes": 19,
           "run": ["restore-fault", "--fault", "reclamation-owner-crash"]
+        },
+        {
+          "id": "replaced-owner",
+          "shard": 11,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of a former owner that returns as the replica and takes its own outdated list of branches for the newest one",
+          "run": ["replaced-owner"]
         },
         {
           "id": "endpoints-1",
@@ -754,6 +838,13 @@
           "run": ["repartition", "--partitioning", "inherited", "--growth", "sequential", "--fault", "leader-crash"]
         },
         {
+          "id": "backup-moving-keys",
+          "shard": 16,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Branch Ownership 20; budget estimated before the first CI measurement",
+          "run": ["backup-moving-keys"]
+        },
+        {
           "id": "ingestor-metrics-owner-crash",
           "shard": 17,
           "budget_minutes": 10,
@@ -785,6 +876,20 @@
           "budget_minutes": 12,
           "note": "the chaos reproduction of records lost by a STOP while their ingestor held them",
           "run": ["stopped-intake", "--nodes", "3"]
+        },
+        {
+          "id": "stopped-poll-1",
+          "shard": 6,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of samples lost by a STOP while their ingestor still read them",
+          "run": ["stopped-poll", "--nodes", "1"]
+        },
+        {
+          "id": "stopped-poll-3",
+          "shard": 7,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of samples lost by a STOP while their ingestor still read them",
+          "run": ["stopped-poll", "--nodes", "3"]
         },
         {
           "id": "correlator-comparison",
@@ -842,10 +947,38 @@
           "run": ["acknowledgements", "--nodes", "3"]
         },
         {
+          "id": "crowded-relays",
+          "shard": 9,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Branch Ownership 15",
+          "run": ["crowded-relays"]
+        },
+        {
+          "id": "many-rows",
+          "shard": 9,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Node Memory 38",
+          "run": ["many-rows"]
+        },
+        {
           "id": "inferencer-errors",
           "shard": 18,
           "budget_minutes": 8,
           "run": ["inferencer-errors", "--nodes", "3"]
+        },
+        {
+          "id": "state-defaults",
+          "shard": 6,
+          "budget_minutes": 8,
+          "note": "the chaos reproduction of Conversions 04; budget estimated before the first CI measurement",
+          "run": ["state-defaults", "--nodes", "3"]
+        },
+        {
+          "id": "slow-replica",
+          "shard": 11,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of WASM State 2",
+          "run": ["slow-replica", "--nodes", "3"]
         },
         {
           "id": "returning-branch",
@@ -855,11 +988,53 @@
           "run": ["returning-branch", "--nodes", "3"]
         },
         {
+          "id": "moved-branch",
+          "shard": 1,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of the claims that asked a holder to forget a branch before the new partition's saved list named it",
+          "run": ["moved-branch", "--nodes", "3"]
+        },
+        {
+          "id": "replaced-state",
+          "shard": 13,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of a replica that got no more copies once a graph node's state was replaced: by a schema change taken back, a new deduplication key, another model version or a guest state reset",
+          "run": ["replaced-state"]
+        },
+        {
+          "id": "held-rows",
+          "shard": 15,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of State Replication 03",
+          "run": ["held-rows", "--nodes", "3"]
+        },
+        {
           "id": "repartition-holder-loss",
           "shard": 18,
           "budget_minutes": 24,
           "note": "the holding units lose their state without a replica; budget estimated before the first CI measurement",
           "run": ["repartition", "--fault", "holder-crash", "--state-replicas", "0"]
+        },
+        {
+          "id": "new-keys",
+          "shard": 18,
+          "budget_minutes": 12,
+          "note": "a chaos reproduction of Branch Ownership 14; budget estimated before the first CI measurement",
+          "run": ["new-keys", "--nodes", "3"]
+        },
+        {
+          "id": "database-failure-consensus-volume",
+          "shard": 12,
+          "budget_minutes": 20,
+          "note": "the chaos reproduction of Fatal Stops 02 on the consensus database",
+          "run": ["database-failure", "--fault", "consensus-volume"]
+        },
+        {
+          "id": "node-file-failure",
+          "shard": 16,
+          "budget_minutes": 12,
+          "note": "qualifies fatal writes to the resource store and restore staging on packaged images",
+          "run": ["node-file-failure"]
         }
       ]
     }

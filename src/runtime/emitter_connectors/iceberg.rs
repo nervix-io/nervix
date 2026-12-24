@@ -53,6 +53,12 @@ impl EmitterComposition for IcebergTableEmitterPlan {
             batch: self.batch,
             commit: self.commit.connector_policy(),
             writer: unit.context.emitter.as_str().to_string(),
+            staging_removal_hold: unit
+                .context
+                .runtime
+                .inner
+                .fault_injection
+                .iceberg_staging_removal_hold(&unit.context.emitter),
         })
     }
 }

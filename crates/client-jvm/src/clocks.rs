@@ -58,7 +58,12 @@ fn clock_event_kind<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jint, crate::error::Error> {
-    Ok(marshal::clock_kind(value!(handle).clock_event()?.kind()))
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(marshal::clock_kind(value!(handle).clock_event()?.kind())),
+    )
 }
 native!(clock_event_domain(handle: long) -> JString);
 
@@ -67,7 +72,12 @@ fn clock_event_domain<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jni::objects::JString<'local>, crate::error::Error> {
-    Ok(env.new_string(value!(handle).clock_event()?.domain().as_str())?)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(env.new_string(value!(handle).clock_event()?.domain().as_str())?),
+    )
 }
 native!(clock_event_generation(handle: long) -> long);
 
@@ -76,7 +86,12 @@ fn clock_event_generation<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jlong, crate::error::Error> {
-    Ok(value!(handle).clock_event()?.generation()?.cast_signed())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(value!(handle).clock_event()?.generation()?.cast_signed()),
+    )
 }
 native!(clock_event_state(handle: long) -> int);
 
@@ -85,7 +100,12 @@ fn clock_event_state<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jint, crate::error::Error> {
-    Ok(marshal::clock_state(value!(handle).clock_event()?.state()?))
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(marshal::clock_state(value!(handle).clock_event()?.state()?)),
+    )
 }
 native!(clock_event_paced(handle: long) -> JObject);
 
@@ -94,8 +114,15 @@ fn clock_event_paced<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jni::objects::JObject<'local>, crate::error::Error> {
-    let event = value!(handle).clock_event()?;
-    paced(env, event.generation()?, event.paced()?)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let event = value!(handle).clock_event()?;
+            paced(env, event.generation()?, event.paced()?)
+        },
+    )
 }
 native!(clock_event_tick(handle: long) -> JObject);
 
@@ -104,7 +131,12 @@ fn clock_event_tick<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jni::objects::JObject<'local>, crate::error::Error> {
-    tick(env, value!(handle).clock_event()?.tick()?)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || tick(env, value!(handle).clock_event()?.tick()?),
+    )
 }
 native!(clock_event_end(handle: long) -> int);
 
@@ -113,9 +145,16 @@ fn clock_event_end<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jint, crate::error::Error> {
-    Ok(marshal::clock_end(
-        value!(handle).clock_event()?.end_reason()?,
-    ))
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            Ok(marshal::clock_end(
+                value!(handle).clock_event()?.end_reason()?,
+            ))
+        },
+    )
 }
 native!(clock_event_restoration(handle: long) -> JObject);
 
@@ -124,16 +163,23 @@ fn clock_event_restoration<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jni::objects::JObject<'local>, crate::error::Error> {
-    let event = value!(handle).clock_event()?;
-    match event.domain_clock_event() {
-        DomainClockEvent::RestorationFailed(failure) => crate::events::restoration(
-            env,
-            event.restoration_cause()?,
-            &failure.message,
-            failure.wait,
-        ),
-        _ => Ok(JObject::null()),
-    }
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let event = value!(handle).clock_event()?;
+            match event.domain_clock_event() {
+                DomainClockEvent::RestorationFailed(failure) => crate::events::restoration(
+                    env,
+                    event.restoration_cause()?,
+                    &failure.message,
+                    failure.wait,
+                ),
+                _ => Ok(JObject::null()),
+            }
+        },
+    )
 }
 native!(clock_domain(handle: long) -> JString);
 
@@ -142,7 +188,12 @@ fn clock_domain<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jni::objects::JString<'local>, crate::error::Error> {
-    Ok(env.new_string(value!(handle).clock()?.domain().as_str())?)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(env.new_string(value!(handle).clock()?.domain().as_str())?),
+    )
 }
 native!(clock_generation(handle: long) -> long);
 
@@ -151,7 +202,12 @@ fn clock_generation<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jlong, crate::error::Error> {
-    Ok(value!(handle).clock()?.generation().cast_signed())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(value!(handle).clock()?.generation().cast_signed()),
+    )
 }
 native!(clock_state(handle: long) -> int);
 
@@ -160,7 +216,12 @@ fn clock_state<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jint, crate::error::Error> {
-    Ok(marshal::clock_state(value!(handle).clock()?.state()))
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(marshal::clock_state(value!(handle).clock()?.state())),
+    )
 }
 native!(clock_paced(handle: long) -> JObject);
 
@@ -169,8 +230,15 @@ fn clock_paced<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jni::objects::JObject<'local>, crate::error::Error> {
-    let clock = value!(handle).clock()?;
-    paced(env, clock.generation(), clock.paced()?)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let clock = value!(handle).clock()?;
+            paced(env, clock.generation(), clock.paced()?)
+        },
+    )
 }
 native!(clock_tick(handle: long) -> JObject);
 
@@ -179,10 +247,15 @@ fn clock_tick<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jni::objects::JObject<'local>, crate::error::Error> {
-    match value!(handle).clock()?.tick() {
-        Some(value) => tick(env, value),
-        None => Ok(JObject::null()),
-    }
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || match value!(handle).clock()?.tick() {
+            Some(value) => tick(env, value),
+            None => Ok(JObject::null()),
+        },
+    )
 }
 native!(clock_logical(handle: long, utc: long) -> long);
 
@@ -192,10 +265,17 @@ fn clock_logical<'local>(
     handle: jlong,
     utc: jlong,
 ) -> Result<jlong, crate::error::Error> {
-    Ok(value!(handle)
-        .clock()?
-        .logical_time_at(Timestamp::from_unix_nanos(utc))?
-        .unix_nanos())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            Ok(value!(handle)
+                .clock()?
+                .logical_time_at(Timestamp::from_unix_nanos(utc))?
+                .unix_nanos())
+        },
+    )
 }
 native!(clock_wait(handle: long, utc: long, target: long) -> long);
 
@@ -206,13 +286,20 @@ fn clock_wait<'local>(
     utc: jlong,
     target: jlong,
 ) -> Result<jlong, crate::error::Error> {
-    Ok(value!(handle)
-        .clock()?
-        .wall_nanos_until(
-            Timestamp::from_unix_nanos(utc),
-            Timestamp::from_unix_nanos(target),
-        )?
-        .cast_signed())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            Ok(value!(handle)
+                .clock()?
+                .wall_nanos_until(
+                    Timestamp::from_unix_nanos(utc),
+                    Timestamp::from_unix_nanos(target),
+                )?
+                .cast_signed())
+        },
+    )
 }
 native!(clock_window(handle: long, utc: long) -> [long]);
 
@@ -222,19 +309,24 @@ fn clock_window<'local>(
     handle: jlong,
     utc: jlong,
 ) -> Result<jni::objects::JLongArray<'local>, crate::error::Error> {
-    match value!(handle)
-        .clock()?
-        .admission_window(Timestamp::from_unix_nanos(utc))?
-    {
-        Some(window) => marshal::longs(
-            env,
-            &[
-                window.earliest_center().unix_nanos(),
-                window.latest_center().unix_nanos(),
-            ],
-        ),
-        None => Ok(JLongArray::null()),
-    }
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || match value!(handle)
+            .clock()?
+            .admission_window(Timestamp::from_unix_nanos(utc))?
+        {
+            Some(window) => marshal::longs(
+                env,
+                &[
+                    window.earliest_center().unix_nanos(),
+                    window.latest_center().unix_nanos(),
+                ],
+            ),
+            None => Ok(JLongArray::null()),
+        },
+    )
 }
 native!(clock_admits(handle: long, utc: long, event: long) -> boolean);
 
@@ -245,10 +337,17 @@ fn clock_admits<'local>(
     utc: jlong,
     event: jlong,
 ) -> Result<jboolean, crate::error::Error> {
-    Ok(value!(handle).clock()?.admits(
-        Timestamp::from_unix_nanos(utc),
-        Timestamp::from_unix_nanos(event),
-    )?)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            Ok(value!(handle).clock()?.admits(
+                Timestamp::from_unix_nanos(utc),
+                Timestamp::from_unix_nanos(event),
+            )?)
+        },
+    )
 }
 
 #[cfg(all(test, feature = "jvm-tests"))]

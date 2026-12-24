@@ -59,7 +59,7 @@ async fn transports_with_a_full_application_queue() -> ConnectedTransports {
 }
 
 /// Read the control that filled the application queue.
-async fn take_the_queued_control(incoming: &mut mpsc::Receiver<ReceivedEnvelope>) {
+async fn take_the_queued_control(incoming: &mut IncomingEnvelopes) {
     let received = timeout(Duration::from_secs(2), incoming.recv())
         .await
         .expect("the queued control should reach the application")

@@ -20,6 +20,7 @@ use nervix_server::application::AppError;
 use thiserror::Error;
 
 use super::{
+    harness_join::{HarnessJoin, recording_panic},
     phase_deadline::PhaseDeadline,
     status_request::{StatusEndpoint, StatusRequestEnding, StatusRequestError},
 };
@@ -305,19 +306,19 @@ impl fmt::Display for ReadinessProbeOutcome {
 pub(crate) enum NodeTaskTerminalOutcome {
     CleanApplicationExit,
     ApplicationError(Report<AppError>),
-    Panic(nervix_primitives::task::JoinError),
-    Cancellation(nervix_primitives::task::JoinError),
+    /// The node's task panicked, with this message; the harness records it rather than let the
+    /// join re-raise it.
+    Panic(String),
+    Cancellation,
 }
 
 impl NodeTaskTerminalOutcome {
-    fn from_join(
-        result: Result<Result<(), Report<AppError>>, nervix_primitives::task::JoinError>,
-    ) -> Self {
+    fn from_join(result: HarnessJoin<Result<(), Report<AppError>>>) -> Self {
         match result {
-            Ok(Ok(())) => Self::CleanApplicationExit,
-            Ok(Err(error)) => Self::ApplicationError(error),
-            Err(error) if error.is_panic() => Self::Panic(error),
-            Err(error) => Self::Cancellation(error),
+            HarnessJoin::Finished(Ok(())) => Self::CleanApplicationExit,
+            HarnessJoin::Finished(Err(error)) => Self::ApplicationError(error),
+            HarnessJoin::Panicked(message) => Self::Panic(message),
+            HarnessJoin::Cancelled => Self::Cancellation,
         }
     }
 }
@@ -327,8 +328,8 @@ impl fmt::Display for NodeTaskTerminalOutcome {
         match self {
             Self::CleanApplicationExit => formatter.write_str("clean application exit"),
             Self::ApplicationError(error) => write!(formatter, "application error: {error:?}"),
-            Self::Panic(error) => write!(formatter, "panic: {error}"),
-            Self::Cancellation(error) => write!(formatter, "cancellation: {error}"),
+            Self::Panic(message) => write!(formatter, "panic: {message}"),
+            Self::Cancellation => formatter.write_str("cancellation"),
         }
     }
 }
@@ -404,7 +405,7 @@ impl OwnedNodeTask {
                 NodeTaskTerminalOutcome::ApplicationError(error) => Some(error),
                 NodeTaskTerminalOutcome::CleanApplicationExit
                 | NodeTaskTerminalOutcome::Panic(_)
-                | NodeTaskTerminalOutcome::Cancellation(_) => None,
+                | NodeTaskTerminalOutcome::Cancellation => None,
             },
             Self::NotStarted | Self::Running(_) | Self::LeftStopping => None,
         }
@@ -429,7 +430,9 @@ impl OwnedNodeTask {
         }
         // The handle stays with this owner across the join, so a caller that stops polling here
         // leaves a task that is still owned.
-        let outcome = Arc::new(NodeTaskTerminalOutcome::from_join(task.await));
+        let outcome = Arc::new(NodeTaskTerminalOutcome::from_join(
+            recording_panic(task).await,
+        ));
         *self = Self::Terminal(outcome.clone());
         NodeTaskState::Terminal(outcome)
     }
@@ -448,7 +451,7 @@ impl OwnedNodeTask {
             }
             Self::Running(task) => task,
         };
-        let joined = match timeout(deadline.remaining(), task).await {
+        let joined = match timeout(deadline.remaining(), recording_panic(task)).await {
             Ok(joined) => joined,
             Err(_) => return NodeTaskWaitOutcome::StillRunning,
         };
@@ -478,7 +481,7 @@ impl OwnedNodeTask {
         // The keeper is the task's owner from here on. Nothing joins the keeper: it ends when the
         // node does, or with the runtime that runs them both.
         nervix_primitives::task::spawn(async move {
-            let outcome = NodeTaskTerminalOutcome::from_join(task.await);
+            let outcome = NodeTaskTerminalOutcome::from_join(recording_panic(task).await);
             ended(&outcome);
         });
         true

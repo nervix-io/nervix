@@ -345,6 +345,7 @@ fn outcome(disposition: CommandDisposition) -> CommandOutcome {
         restore: None,
         drop_report: None,
         stop_report: None,
+        state_change: None,
     }
 }
 

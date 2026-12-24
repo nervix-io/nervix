@@ -228,6 +228,43 @@ impl ServerProcessCluster {
         self.member(node)?.trigger_fatal_service_exit(service)
     }
 
+    /// Every member that has exited, with its status, without waiting for any of them.
+    pub(crate) fn exited_members(&mut self) -> io::Result<Vec<(String, ExitStatus)>> {
+        let mut exited = Vec::new();
+        for (node_id, process) in &mut self.nodes {
+            if let Some(status) = process.exit_status_now()? {
+                exited.push((node_id.clone(), status));
+            }
+        }
+        Ok(exited)
+    }
+
+    pub(crate) fn trigger_native_panic(&self, node: &str, owner: &str) -> io::Result<()> {
+        self.member(node)?.trigger_native_panic(owner)
+    }
+
+    pub(crate) fn trigger_local_database_failure(
+        &self,
+        node: &str,
+        background: bool,
+    ) -> io::Result<()> {
+        self.member(node)?
+            .trigger_local_database_failure(background)
+    }
+
+    /// A running member that does not lead, so the cluster keeps its leader while that member
+    /// stops.
+    pub(crate) async fn follower(&self) -> io::Result<String> {
+        let (leader, _) = self.leader_entry().await?;
+        self.nodes
+            .iter()
+            .find(|(node_id, process)| {
+                *node_id != leader && !process.has_exited() && !self.frozen.contains(*node_id)
+            })
+            .map(|(node_id, _)| node_id.clone())
+            .ok_or_else(|| io::Error::other("the process cluster has no running follower"))
+    }
+
     pub(crate) fn fail_next_node_file(
         &self,
         node: &str,

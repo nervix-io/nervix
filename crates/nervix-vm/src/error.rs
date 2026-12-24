@@ -794,8 +794,6 @@ pub enum RuntimeError {
     UnsupportedColumnType { data_type: DataType },
     #[error("the node's bounded execution did not admit the program")]
     ExecutionNotAdmitted,
-    #[error("the program panicked on an executor worker")]
-    ExecutionPanicked,
     #[error("the caller stopped waiting for the program between two of its instructions")]
     ExecutionCancelled,
     #[error("function '{function}' requires caller-supplied values")]

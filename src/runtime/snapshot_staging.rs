@@ -326,8 +326,9 @@ impl StagedSnapshotWriter {
                 let result = if cancellation.is_cancelled() {
                     Err(Report::new(SnapshotStagingError::Cancelled))
                 } else {
+                    // NamedTempFile's Write implementation hides the operating system error code.
                     match files.attempt(NodeFile::StagedArtifact, Op::Write, || {
-                        file.write_all(chunk.as_ref())
+                        file.as_file_mut().write_all(chunk.as_ref())
                     }) {
                         Ok(()) => {
                             hasher.update(chunk.as_ref());

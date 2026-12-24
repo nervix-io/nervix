@@ -221,6 +221,44 @@ async fn processor_partition_follows_its_upstream_partition(
     );
 }
 
+/// Two partitions with different owners, so that moving every unit of one owner leaves the other
+/// partition where it is.
+#[then(
+    expr = "the last cluster status places partitions {int} and {int} of {word} {string} on \
+            different owners"
+)]
+async fn partitions_have_different_owners(
+    world: &mut ScenarioWorld,
+    first: u64,
+    second: u64,
+    kind: String,
+    name: String,
+) {
+    let name = expand_placeholders(world, &name);
+    let status = world
+        .last_command_output
+        .as_deref()
+        .assured("SHOW CLUSTER STATUS ran before its partition assertion");
+    let placements = UnitPlacements::from_status(status, &world.domain, &kind, &name, "partition:");
+    let mut owners = BTreeSet::new();
+    for partition in [first, second] {
+        let owner = placements
+            .owners
+            .get(&partition)
+            .unwrap_or_else(|| panic!("{kind} {name} schedules partition {partition}: {status}"));
+        assert_ne!(
+            owner, "-",
+            "partition {partition} of {kind} {name} has an owner: {status}"
+        );
+        owners.insert(owner);
+    }
+    assert_eq!(
+        owners.len(),
+        2,
+        "partitions {first} and {second} of {kind} {name} must have different owners: {status}"
+    );
+}
+
 #[then(
     expr = "the owner of every partition of {word} {string} is saved with placeholder prefix \
             {string}"

@@ -84,7 +84,8 @@ async fn topology_changed(
     }
 }
 
-/// Retained Raft leadership and membership observation.
+/// Retained Raft leadership and membership observation. It reports what changes after it was
+/// taken: the leadership and membership it starts from count as seen.
 pub struct RaftTopologyWatcher {
     metrics: RaftTopologyMetrics,
     /// Whether the server metrics changed since the last change this watcher reported.
@@ -97,15 +98,18 @@ impl RaftTopologyWatcher {
     }
 
     /// A watcher of the server metrics `server` and the complete metrics `complete` one Raft
-    /// publishes.
+    /// publishes, starting from what they hold now. OpenRaft hands out receivers that have seen
+    /// nothing, so a first wait on them would report an election from before the subscription.
     pub(crate) fn observing(
         server: WatchReceiverOf<TypeConfig, RaftServerMetrics<TypeConfig>>,
         complete: WatchReceiverOf<TypeConfig, RaftMetrics<TypeConfig>>,
     ) -> Self {
-        Self {
+        let mut watcher = Self {
             metrics: RaftTopologyMetrics { server, complete },
             unreported: false,
-        }
+        };
+        watcher.mark_seen();
+        watcher
     }
 
     /// The current leader and term once Raft's complete metrics report its committed election.
@@ -138,6 +142,31 @@ impl RaftTopologyWatcher {
             }
         }
         true
+    }
+
+    /// The tenure `node` leads once Raft's complete metrics show one other than `refused`, or
+    /// nothing once the Raft core has stopped.
+    ///
+    /// A new leader's peers can follow it before its own metrics show its election. So a node that
+    /// is asked for what only the leader answers waits here instead of refusing.
+    pub(crate) async fn next_tenure_of(
+        &mut self,
+        node: &ClusterNodeName,
+        refused: Option<&LeaderTenure>,
+    ) -> Option<LeaderTenure> {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let observed = LeaderTenure::observed(&self.metrics.complete.borrow_watched());
+            if let Some(tenure) = observed
+                && tenure.leader_id() == node
+                && Some(&tenure) != refused
+            {
+                return Some(tenure);
+            }
+            if !self.changed().await {
+                return None;
+            }
+        }
     }
 
     /// Waits for a change of this node's server state, leader, vote or membership, which every

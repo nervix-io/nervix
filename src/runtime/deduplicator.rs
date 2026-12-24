@@ -6,13 +6,14 @@
 
 use std::{io::Write, mem::MaybeUninit, time::Duration};
 
+use arrow_buffer::BooleanBuffer;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_branches::{BranchLifetime, StateOpening, StateRemoval};
-use nervix_execution::{Cancellation, Executor};
+use nervix_execution::{Cancellation, CooperativeUnits, Executor};
 use nervix_expiry_map::ExpiryMap;
 use nervix_models::{ModelName, Timestamp, i256};
-use nervix_primitives::sync::Arc;
+use nervix_primitives::sync::{Arc, StdArc};
 use nervix_vm::CompiledProgram as VmCompiledProgram;
 use ordered_float::OrderedFloat;
 use rkyv::{
@@ -770,6 +771,86 @@ impl DeduplicatorKeyspace {
         }
         self.measure_index();
         self.state.generations.mark_live_dirty();
+    }
+
+    /// Publish the keys the branch remembers at `now`, and return that publication, for a statement
+    /// that judges them outside the branch's task.
+    pub(super) fn capture(
+        &mut self,
+        now: Timestamp,
+        max_time: Duration,
+    ) -> StdArc<Generation<PublishedKeys>> {
+        self.prune_expired(now, max_time);
+        self.measure_index();
+        self.publish();
+        self.state.generations.load()
+    }
+
+    /// Forget the keys of the publication `captured` that `selected` marks, publish what is left,
+    /// and return how many keys went.
+    ///
+    /// A key the branch has forgotten since then is not counted. A key that expired since then and
+    /// that a newer row brought back is that row's: it stays.
+    pub(super) async fn forget(
+        &mut self,
+        captured: &Generation<PublishedKeys>,
+        selected: &BooleanBuffer,
+    ) -> u64 {
+        // The branch may be stopped between two of the units below, so its keys count as changed
+        // from the first one on.
+        self.state.generations.mark_live_dirty();
+        let mut units = CooperativeUnits::new();
+        let mut forgotten = 0_u64;
+        for position in selected.set_indices() {
+            units.item().await;
+            let key = &captured
+                .value
+                .keys
+                .get(position)
+                .assured("a selection has one bit for each key of the publication it was judged on")
+                .key;
+            let Some((held, _)) = self.recent_keys.get_shared(key) else {
+                continue;
+            };
+            if !Arc::ptr_eq(held, key) {
+                continue;
+            }
+            self.recent_keys.remove(key);
+            forgotten = forgotten
+                .checked_add(1)
+                .assured("a branch holds fewer than 2^64 keys");
+        }
+        self.measure_index();
+        self.publish();
+        forgotten
+    }
+
+    /// Forget every key the branch remembers at `now`, publish that none is left, and return how
+    /// many keys went.
+    pub(super) async fn forget_all(&mut self, now: Timestamp, max_time: Duration) -> u64 {
+        self.prune_expired(now, max_time);
+        if self.recent_keys.is_empty() {
+            self.measure_index();
+            self.publish();
+            return 0;
+        }
+        // The branch may be stopped between two of the units below, so its keys count as changed
+        // from the first one on.
+        self.state.generations.mark_live_dirty();
+        let mut units = CooperativeUnits::new();
+        let mut forgotten = 0_u64;
+        while self.recent_keys.remove_oldest().is_some() {
+            units.item().await;
+            forgotten = forgotten
+                .checked_add(1)
+                .assured("a branch holds fewer than 2^64 keys");
+        }
+        // An emptied map keeps the table it grew to; a new one gives that memory back.
+        self.recent_keys = ExpiryMap::new();
+        self.index_capacity = 0;
+        self.measure_index();
+        self.publish();
+        forgotten
     }
 
     /// Publish the keys this branch holds when they changed after the last publication.

@@ -32,6 +32,7 @@ fn outcome(drop_report: DropReport, stop_report: StopReport) -> host::Outcome {
         restore: None,
         drop_report: Some(Box::new(drop_report)),
         stop_report: Some(Box::new(stop_report)),
+        state_change: None,
     })
 }
 

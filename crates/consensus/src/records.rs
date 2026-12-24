@@ -19,14 +19,18 @@ use error_stack::{Report, ResultExt as _};
 use imbl::{OrdMap, ordmap::DiffItem};
 use meticulous::ResultExt as _;
 use nervix_models::{
-    DomainName, EntityLabels, ResourceCatalogKey, ResourceId, ResourceName, ResourceNodeState,
-    ResourceNodeStatus, ResourceReplicaKey, ResourceUpload, ResourceUploadKey, ResourceUploadState,
-    ResourceUploads, ResourceVersion, ResourceVersionCounter, ResourceVersionStatus,
+    DomainName, EntityLabels, LocalDatabaseFailures, LocalDatabaseOperation, LocalDatabaseStore,
+    ResourceCatalogKey, ResourceId, ResourceName, ResourceNodeState, ResourceNodeStatus,
+    ResourceReplicaKey, ResourceUpload, ResourceUploadKey, ResourceUploadState, ResourceUploads,
+    ResourceVersion, ResourceVersionCounter, ResourceVersionStatus,
 };
 use nervix_primitives::sync::Arc;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::durable_batch::{DurableBatch, StorageDecode, StorageEncode, StorageFailure};
+use crate::{
+    durable_batch::{DurableBatch, StorageDecode, StorageEncode, StorageFailure},
+    local_database::LocalDatabaseResultExt as _,
+};
 
 /// Each leaf shares its record too: copying a tree path never copies unrelated record contents.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,14 +234,26 @@ where
         Ok(())
     }
 
-    /// Every record stored under `tag`, refusing a key or a value no mutation writes.
-    pub(crate) fn load(tag: u8, keyspace: &fjall::Keyspace) -> io::Result<Self>
+    /// Every record stored under `tag` of the state machine's `keyspace`, refusing a key or a value
+    /// no mutation writes. A read that fails reports a genuine failure through `failures`.
+    pub(crate) fn load(
+        tag: u8,
+        keyspace: &fjall::Keyspace,
+        failures: &LocalDatabaseFailures,
+    ) -> io::Result<Self>
     where
         V: StoredUnder<K>,
     {
         let mut records = Self::default();
         for item in keyspace.prefix([tag]) {
-            let (stored_key, stored_value) = item.into_inner().map_err(io::Error::other)?;
+            let (stored_key, stored_value) = item
+                .into_inner()
+                .stop_on_failure(
+                    failures,
+                    LocalDatabaseStore::ConsensusStateMachine,
+                    LocalDatabaseOperation::Iterate,
+                )
+                .map_err(io::Error::other)?;
             let key = Self::decode_key(tag, &stored_key)?;
             let value: V = crate::storage_decode(&stored_value)?;
             if !value.is_stored_under(&key) {

@@ -18,8 +18,8 @@
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "a signaling protocol is compiled while its domain is built or an ingestor that \
-                  opens with it is composed"
+        reason = "a signaling protocol is compiled while its domain is built or takes a revision, \
+                  or an ingestor that opens with it is composed"
     )
 )]
 
@@ -33,19 +33,44 @@ use nervix_models::{SignalingProtobufConfig, SignalingStep, SignalingWaitStep};
 
 use super::*;
 
-/// The signaling protocols a domain's execution compiled when it was built.
+/// The signaling protocols a domain's execution compiled when it was built, and those that endpoints
+/// declared since open with.
 #[derive(Clone, Default)]
 pub(super) struct DomainSignalingProtocols {
     installed: HashMap<SignalingProtocolName, InstalledSignalingProtocol>,
 }
 
 /// One protocol a domain's execution compiled, beside the plan it was compiled from.
-#[derive(Clone)]
-struct InstalledSignalingProtocol {
+///
+/// Two are equal when their plans are. Every execution compiles its protocols anew, so a protocol no
+/// statement changed is still the one an open connection signaled with.
+#[derive(Debug, Clone)]
+pub(super) struct InstalledSignalingProtocol {
     /// Shared with the revision that planned it and the start plans that carry it.
     planned: Arc<PlannedSignalingProtocol>,
     /// Shared with the endpoints and ingestors that open with it.
     compiled: Arc<CompiledSignalingProtocol>,
+}
+
+impl PartialEq for InstalledSignalingProtocol {
+    fn eq(&self, other: &Self) -> bool {
+        self.planned == other.planned
+    }
+}
+
+impl Eq for InstalledSignalingProtocol {}
+
+impl InstalledSignalingProtocol {
+    pub(super) fn new(
+        planned: Arc<PlannedSignalingProtocol>,
+        compiled: Arc<CompiledSignalingProtocol>,
+    ) -> Self {
+        Self { planned, compiled }
+    }
+
+    pub(super) fn compiled(&self) -> &Arc<CompiledSignalingProtocol> {
+        &self.compiled
+    }
 }
 
 impl DomainSignalingProtocols {
@@ -57,17 +82,16 @@ impl DomainSignalingProtocols {
     ) {
         self.installed.insert(
             planned.name.clone(),
-            InstalledSignalingProtocol { planned, compiled },
+            InstalledSignalingProtocol::new(planned, compiled),
         );
     }
 
     /// The protocol the execution compiled under `name`.
-    pub(super) fn compiled(
+    pub(super) fn installed(
         &self,
         name: &SignalingProtocolName,
-    ) -> Option<&Arc<CompiledSignalingProtocol>> {
-        let installed = self.installed.get(name)?;
-        Some(&installed.compiled)
+    ) -> Option<&InstalledSignalingProtocol> {
+        self.installed.get(name)
     }
 
     /// The protocol the execution compiled from exactly this plan. A protocol declared again under
@@ -168,8 +192,8 @@ impl Runtime {
     /// The protocol the execution of `domain` compiled from exactly the plan `planned`, while it
     /// holds one.
     ///
-    /// Declaring a protocol changes nothing a running domain executes, so the execution holds no
-    /// protocol declared since it was built.
+    /// Declaring a protocol alone changes nothing a running domain executes, so the execution holds
+    /// one declared since it was built only once an endpoint names it.
     pub(super) fn installed_signaling_protocol(
         &self,
         domain: &DomainName,

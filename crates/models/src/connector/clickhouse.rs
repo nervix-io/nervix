@@ -27,7 +27,7 @@ use crate::{
     EmitterBodyForm, EmitterClientReference, EmitterDeclaration, EmitterEntityBody,
     EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind, EmitterValueMapping,
     EmitterValueMappings, LocatorDeclaration, LocatorName, ScalarEncoding, StoreEncoding,
-    StoreEncodings, StoreScalar,
+    StoreEncodings, StorePrecision, StoreScalar,
 };
 
 configured_client!(ClickHouse: request_limit, config CLIENT_CONFIG, CreateClientClickHouse => ClickHouseConfigEntry);
@@ -107,9 +107,7 @@ pub const CLICKHOUSE_STORE_ENCODINGS: StoreEncodings = {
         ),
         ScalarEncoding::new(
             S::Decimal,
-            E::Rejected {
-                reason: "a ClickHouse emitter writes no DECIMAL",
-            },
+            E::narrowed("Decimal(P, S)", StorePrecision::DestinationDecimal),
         ),
     ];
     StoreEncodings::new(VALUES, "ClickHouse Array", VALUES)

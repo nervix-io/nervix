@@ -249,3 +249,197 @@ Feature: Row emitters store each value exactly or refuse its row
       CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
       VALUES { 'id' = input.id, 'counts' = input.counts } FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
+
+  @decimal_store @client_ingestor
+  Scenario Outline: ClickHouse stores decimals in the column's width and refuses rows that cannot fit
+    Given ClickHouse is running
+    And a <cluster_size> node nervix cluster is started
+    And ClickHouse table "decimal_values_{{test_id}}" exists with columns "id String, small Decimal(9,2), fee Nullable(Decimal(18,2)), medium Decimal(38,4), wide Decimal(76,4), amounts Array(Decimal(76,4))"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA reading (
+        id STRING, small DECIMAL< 20, 4 >, fee DECIMAL< 18, 2 > OPTIONAL,
+        medium DECIMAL< 38, 4 >, wide DECIMAL< 76, 4 >
+      );
+      CREATE SCHEMA refusal (id STRING, error_message STRING);
+      CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;
+      CREATE RELAY refusals SCHEMA refusal UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR readings_in
+        FROM SCHEMA reading MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
+        RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO readings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE CLICKHOUSE CLIENT db CONFIG {
+        'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000'
+      };
+      CREATE CLICKHOUSE TABLE EMITTER readings_out FROM readings TO db TABLE 'decimal_values_{{test_id}}'
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
+        VALUES {
+          'id' = input.id, 'small' = input.small, 'fee' = input.fee, 'medium' = input.medium,
+          'wide' = input.wide, 'amounts' = vec(input.wide)
+        }
+        BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE
+        ON VALIDATION ERROR SEND TO refusals SET id = input.id, error_message = error.message;
+      CREATE SUBSCRIPTION refusals_subscription TO refusals;
+      START;
+      """
+    And client "app" is connected to the leader node
+    When client "app" opens producer "readings" on ingestor "readings_in" expecting fields "id STRING, small DECIMAL< 20, 4 >, fee DECIMAL< 18, 2 > OPTIONAL, medium DECIMAL< 38, 4 >, wide DECIMAL< 76, 4 >"
+    And producer "readings" submits batch "decimals" with rows
+      | id        | small         | fee  | medium                                   | wide                                                                           |
+      | positive  | 19.9100       | 7.25 | 9999999999999999999999999999999999.5678  | 999999999999999999999999999999999999999999999999999999999999999999999999.1234  |
+      | precision | 19.9101       |      | 1.2345                                   | 1.2345                                                                         |
+      | range     | 10000000.0000 |      | 1.2345                                   | 1.2345                                                                         |
+      | negative  | -19.9100      |      | -9999999999999999999999999999999999.5678 | -999999999999999999999999999999999999999999999999999999999999999999999999.1234 |
+    Then batch "decimals" completes
+    And within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "id":"precision" | VALUES column 'small' | cannot be stored exactly
+      "id":"range" | VALUES column 'small' | is outside the range
+      """
+    And the ClickHouse table "decimal_values_{{test_id}}" eventually holds exactly these rows of "id, small, fee, medium, wide, amounts"
+      """
+      positive | 19.91 | 7.25 | 9999999999999999999999999999999999.5678 | 999999999999999999999999999999999999999999999999999999999999999999999999.1234 | [999999999999999999999999999999999999999999999999999999999999999999999999.1234]
+      negative | -19.91 | NULL | -9999999999999999999999999999999999.5678 | -999999999999999999999999999999999999999999999999999999999999999999999999.1234 | [-999999999999999999999999999999999999999999999999999999999999999999999999.1234]
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @decimal_store @client_ingestor
+  Scenario Outline: MongoDB writes native Decimal128 documents and refuses types with more than 34 digits
+    Given MongoDB is running
+    And a <cluster_size> node nervix cluster is started
+    And MongoDB collection "decimal_values_{{test_id}}" exists
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA reading (
+        id STRING, amount DECIMAL< 34, 2 >, fee DECIMAL< 18, 2 > OPTIONAL,
+        unrepresentable DECIMAL< 35, 2 >
+      );
+      CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR readings_in
+        FROM SCHEMA reading MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
+        RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO readings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG {
+        'addr' = '{{mongodb_addr}}', 'database' = 'nervix'
+      };
+      CREATE MONGODB COLLECTION EMITTER readings_out FROM readings TO db COLLECTION 'decimal_values_{{test_id}}'
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        VALUES { 'id' = input.id, 'amount' = input.amount, 'fee' = input.fee, 'amounts' = vec(input.amount) }
+        BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE;
+      START;
+      """
+    And client "app" is connected to the leader node
+    When client "app" opens producer "readings" on ingestor "readings_in" expecting fields "id STRING, amount DECIMAL< 34, 2 >, fee DECIMAL< 18, 2 > OPTIONAL, unrepresentable DECIMAL< 35, 2 >"
+    And producer "readings" submits batch "decimals" with rows
+      | id       | amount                               | fee   | unrepresentable |
+      | positive | 99999999999999999999999999999999.89  | 19.90 | 0               |
+      | negative | -99999999999999999999999999999999.89 |       | 0               |
+    Then batch "decimals" completes
+    And the MongoDB collection eventually holds exactly these extended JSON documents
+      """
+      {"id":"positive","amount":{"$numberDecimal":"99999999999999999999999999999999.89"},"fee":{"$numberDecimal":"19.90"},"amounts":[{"$numberDecimal":"99999999999999999999999999999999.89"}]}
+      {"id":"negative","amount":{"$numberDecimal":"-99999999999999999999999999999999.89"},"fee":null,"amounts":[{"$numberDecimal":"-99999999999999999999999999999999.89"}]}
+      """
+    When these Plexus commands fail with "elements, but MONGODB COLLECTION holds at most 34 decimal digits"
+      """
+      CREATE MONGODB COLLECTION EMITTER invalid FROM readings TO db COLLECTION 'decimal_values_{{test_id}}'
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        VALUES { 'amounts' = vec(input.unrepresentable) }
+        BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE;
+      """
+    Then the last command error contains
+      """
+      VALUES key 'amounts'
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @decimal_store @client_ingestor
+  Scenario Outline: Iceberg stores decimals in the table's exact type and refuses another scale
+    Given Iceberg dependencies are running
+    And a <cluster_size> node nervix cluster is started
+    And Iceberg table "decimal_values_{{test_id}}" exists at "s3://nervix-iceberg/tables/decimal_values_{{test_id}}" with columns
+      """
+      id STRING REQUIRED
+      amount <amount_type> REQUIRED
+      fee <fee_type>
+      amounts <list_type> REQUIRED
+      """
+    And Iceberg table "incompatible_decimals_{{test_id}}" exists at "s3://nervix-iceberg/tables/incompatible_decimals_{{test_id}}" with columns
+      """
+      amount <incompatible_type> REQUIRED
+      """
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA reading (
+        id STRING, amount DECIMAL< 38, 2 >, fee DECIMAL< 18, 2 > OPTIONAL,
+        unrepresentable DECIMAL< 39, 2 > OPTIONAL
+      );
+      CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR readings_in
+        FROM SCHEMA reading MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
+        RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO readings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE S3 CLIENT s3_main CONFIG {
+        'endpoint' = '{{rustfs_addr}}', 'region' = 'us-east-1', 'access_key_id' = 'rustfsadmin',
+        'secret_access_key' = 'rustfsadmin', 'path_style_access' = true
+      };
+      CREATE ICEBERG_REST CLIENT iceberg_catalog CONFIG {
+        'uri' = '{{iceberg_rest_addr}}', 'warehouse' = 's3://nervix-iceberg/warehouse'
+      };
+      CREATE ICEBERG TABLE EMITTER readings_out FROM readings TO s3_main
+        TABLE 'decimal_values_{{test_id}}' NAMESPACE '{{domain}}'
+        LOCATION 's3://nervix-iceberg/tables/decimal_values_{{test_id}}' CATALOG iceberg_catalog
+        COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        VALUES { 'id' = input.id, 'amount' = input.amount, 'fee' = input.fee, 'amounts' = vec(input.amount) }
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      CREATE ICEBERG TABLE EMITTER incompatible_scale FROM readings DETACHED TO s3_main
+        TABLE 'incompatible_decimals_{{test_id}}' NAMESPACE '{{domain}}'
+        LOCATION 's3://nervix-iceberg/tables/incompatible_decimals_{{test_id}}' CATALOG iceberg_catalog
+        COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        VALUES { 'amount' = input.amount } FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      START;
+      """
+    And client "app" is connected to the leader node
+    When client "app" opens producer "readings" on ingestor "readings_in" expecting fields "id STRING, amount DECIMAL< 38, 2 >, fee DECIMAL< 18, 2 > OPTIONAL, unrepresentable DECIMAL< 39, 2 > OPTIONAL"
+    And producer "readings" submits batch "decimals" with rows
+      | id       | amount                                   | fee   | unrepresentable |
+      | positive | 999999999999999999999999999999999999.87  | 19.90 |                 |
+      | negative | -999999999999999999999999999999999999.87 |       |                 |
+    Then batch "decimals" completes
+    And within "30s" the Iceberg table "decimal_values_{{test_id}}" holds exactly these rows
+      """
+      {"id":"positive","amount":"999999999999999999999999999999999999.87","fee":"19.90","amounts":["999999999999999999999999999999999999.87"]}
+      {"id":"negative","amount":"-999999999999999999999999999999999999.87","fee":null,"amounts":["-999999999999999999999999999999999999.87"]}
+      """
+    And within "30s" DESCRIBE EMITTER "incompatible_scale" on the leader node contains
+      """
+      mapped column 'amount' has Iceberg type decimal(38, 2), but the table requires decimal(38, 3)
+      """
+    When these Plexus commands fail with "but ICEBERG TABLE holds at most 38 decimal digits"
+      """
+      CREATE ICEBERG TABLE EMITTER invalid FROM readings TO s3_main
+        TABLE 'decimal_values_{{test_id}}' NAMESPACE '{{domain}}'
+        LOCATION 's3://nervix-iceberg/tables/decimal_values_{{test_id}}' CATALOG iceberg_catalog
+        COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        VALUES { 'amount' = input.unrepresentable } FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      """
+    Then the last command error contains
+      """
+      VALUES key 'amount'
+      """
+
+    Examples:
+      | cluster_size | amount_type   | fee_type      | list_type           | incompatible_type |
+      | 1            | DECIMAL<38,2> | DECIMAL<18,2> | LIST<DECIMAL<38,2>> | DECIMAL<38,3>     |
+      | 3            | DECIMAL<38,2> | DECIMAL<18,2> | LIST<DECIMAL<38,2>> | DECIMAL<38,3>     |

@@ -25,7 +25,7 @@ use crate::{
     backup::capture_properties::{assert_round_trip, property_runtime},
 };
 
-const WAIT_KINDS: [StopWaitKind; 12] = [
+const WAIT_KINDS: [StopWaitKind; 13] = [
     StopWaitKind::AdmittingIngestor,
     StopWaitKind::ActiveGenerator,
     StopWaitKind::NodeWork,
@@ -33,6 +33,7 @@ const WAIT_KINDS: [StopWaitKind; 12] = [
     StopWaitKind::AdmittingRelay,
     StopWaitKind::EmitterBuffer,
     StopWaitKind::PublishOnTheWire,
+    StopWaitKind::AcknowledgementOnTheWay,
     StopWaitKind::RequiredWait,
     StopWaitKind::EmitterRetry,
     StopWaitKind::RelayBatchesHeld,
@@ -70,8 +71,8 @@ struct StopWireCase {
     fence: u64,
     start_version: u64,
     counters: [u64; 3],
-    items: [u64; 12],
-    cut_items: [u64; 14],
+    items: [u64; WAIT_KINDS.len()],
+    cut_items: [u64; CUT_KINDS.len()],
     entity: u8,
 }
 
@@ -99,7 +100,7 @@ impl StopWireCase {
 
     /// A view with one entry of every kind, each for an entity or, for the first, the whole
     /// domain, with the case's counts.
-    fn view(&self, items: [u64; 12], counters: [u64; 3]) -> StopDrainStatus {
+    fn view(&self, items: [u64; WAIT_KINDS.len()], counters: [u64; 3]) -> StopDrainStatus {
         let mut entries = Vec::new();
         for (index, kind) in WAIT_KINDS.into_iter().enumerate() {
             entries.push(StopWaitEntry {
@@ -165,8 +166,8 @@ fn bolero_domain_stop_messages_round_trip() {
                 }
                 let mut views = vec![StopDrainStatus::default()];
                 for (items, counters) in [
-                    ([0; 12], [0; 3]),
-                    ([u64::MAX; 12], [u64::MAX; 3]),
+                    ([0; WAIT_KINDS.len()], [0; 3]),
+                    ([u64::MAX; WAIT_KINDS.len()], [u64::MAX; 3]),
                     (case.items, case.counters),
                 ] {
                     views.push(case.view(items, counters));

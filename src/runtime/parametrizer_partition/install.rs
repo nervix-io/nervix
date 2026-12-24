@@ -13,18 +13,8 @@
 
 use std::time::Duration;
 
-use error_stack::ResultExt as _;
-
 use super::*;
 use crate::registry::ExecutionNode;
-
-fn retain_scheduled_peers(owner: &mut ParametrizerPartition, peers: &[ClusterNodeName]) {
-    for peer in peers {
-        if !owner.peers.contains(peer) {
-            owner.peers.push(peer.clone());
-        }
-    }
-}
 
 impl Runtime {
     /// Apply a changed share before a scheduled owner resumes. A new owner has no local view yet;
@@ -52,7 +42,10 @@ impl Runtime {
                 }
             }
         }
-        self.persist_partition_registry(owner)?;
+        // The nodes that follow this owner need its decisions even when a later owner's registry
+        // stays stored.
+        let (RegistrySave::Stored | RegistrySave::Superseded) =
+            self.persist_partition_registry(owner)?;
         if let Some(service) = service {
             service.publish(&publication);
         }
@@ -66,7 +59,11 @@ impl Runtime {
             reason = "a committed schedule moves stale partition services once per installation"
         )
     )]
-    fn move_stale_partition_services(&self, domain: &DomainName, expected: &[DomainNodeUnitRef]) {
+    pub(super) fn move_stale_partition_services(
+        &self,
+        domain: &DomainName,
+        expected: &[DomainNodeUnitRef],
+    ) {
         let stale = self
             .inner
             .parametrizer_partitions
@@ -77,11 +74,7 @@ impl Runtime {
             .map(|service| service.key().clone())
             .collect::<Vec<_>>();
         for key in stale {
-            if let Some((_, service)) = self.inner.parametrizer_partitions.remove(&key) {
-                self.inner
-                    .previous_parametrizer_partitions
-                    .insert((key, service.subject.epoch), service);
-            }
+            self.set_partition_service_aside(&key);
         }
     }
 
@@ -95,7 +88,7 @@ impl Runtime {
         retained: Option<(Vec<BranchSnapshotEntry<BranchKey>>, u64)>,
     ) -> error_stack::Result<ParametrizerPartition, BranchOwnershipError> {
         let placement = self
-            .state_placement_for_unit(
+            .run_state_placement_for_unit(
                 &subject.domain,
                 RuntimeStateKind::BranchLru,
                 ModelKind::Parametrizer,
@@ -110,6 +103,7 @@ impl Runtime {
             ttl,
             peers.to_vec(),
             BranchRegistry::new(),
+            placement.checkpoint_lineage.clone(),
         );
         let restored = self
             .restorable_branch_lru_snapshot(&placement)
@@ -146,15 +140,8 @@ impl Runtime {
             owner.last_persisted_lsm = lsm;
             self.release_restored_branch_lru_snapshot(restored);
         }
-        owner.needs_resync = true;
-        owner.transition = UnitPartitionTransition::of(node, subject.unit);
-        if let Some(transition) = owner.transition.as_ref() {
-            owner.holdings = Some(HoldingsTracker::begin(
-                self,
-                partition_key(subject),
-                transition,
-                owner.registry.branches().map(|(key, _)| Some(key.clone())),
-            ));
+        if let Some(unit) = UnitPartitionTransition::of(node, subject.unit) {
+            owner.transition = Some(OwnerTransition::begin(self, subject, unit, &owner.registry));
         }
         self.enforce_installed_partition_limit(&mut owner, None)?;
         self.register_branch_lifecycle_metrics(&subject.domain, Some(&subject.parametrizer));
@@ -236,7 +223,11 @@ impl Runtime {
                     .get(&service_key)
                     .map(|service| service.value().clone());
                 let mut retained = None;
+                // Held until the next service is installed, so that no claim ends in an owner
+                // that no longer decides.
+                let mut _claiming = None;
                 if let Some(existing) = &existing {
+                    _claiming = Some(existing.claims.lock().await);
                     let mut current = existing.owner.lock().await;
                     if let Some(current) = current.as_mut()
                         && current.subject == subject
@@ -245,12 +236,11 @@ impl Runtime {
                     {
                         current.limit = limit;
                         current.ttl = ttl;
-                        current.needs_resync = true;
                         current.limit_needs_trim = true;
                         // An ingress node can keep using an existing branch without another
                         // place request. Keep its publication subscription across a revision
                         // that leaves this owner in place.
-                        retain_scheduled_peers(current, &peers);
+                        current.followers.reschedule(&peers);
                         self.enforce_installed_partition_limit(current, Some(existing))?;
                         continue;
                     }

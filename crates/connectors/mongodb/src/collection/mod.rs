@@ -55,9 +55,9 @@ use std::{
 };
 
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, FixedSizeListArray, Float32Array, Float64Array,
-    Int8Array, Int16Array, Int32Array, Int64Array, ListArray, RecordBatch, StringArray,
-    TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    Array, ArrayRef, BinaryArray, BooleanArray, Decimal128Array, FixedSizeListArray, Float32Array,
+    Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, ListArray, RecordBatch,
+    StringArray, TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use async_trait::async_trait;
 use chrono::DateTime;
@@ -65,7 +65,7 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use mongodb::{
     Client as DriverClient, Collection, Namespace,
-    bson::{Binary, Bson, Document, RawDocumentBuf, doc, spec::BinarySubtype},
+    bson::{Binary, Bson, Decimal128, Document, RawDocumentBuf, doc, spec::BinarySubtype},
     error::{
         BulkWriteError, Error as DriverError, ErrorKind, InsertManyError, PartialBulkWriteResult,
         WriteConcernError, WriteFailure,
@@ -1370,6 +1370,15 @@ enum UnencodableMappedValue {
          range"
     )]
     UnsignedIntegerRange { field: String },
+    #[error(
+        "{} VALUES field '{field}' has no exact BSON Decimal128 value",
+        MongoDbCollectionEmitter::KIND
+    )]
+    Decimal {
+        field: String,
+        #[source]
+        cause: mongodb::bson::decimal128::ParseError,
+    },
 }
 
 impl UnencodableMappedValue {
@@ -1384,7 +1393,9 @@ impl UnencodableMappedValue {
         occurred_at: Timestamp,
     ) -> RejectedEmitterMember<EmitterRecordPosition> {
         let field = match self {
-            Self::UnsupportedColumn { field, .. } | Self::UnsignedIntegerRange { field } => field,
+            Self::UnsupportedColumn { field, .. }
+            | Self::UnsignedIntegerRange { field }
+            | Self::Decimal { field, .. } => field,
         };
         let connector = MongoDbCollectionEmitter::connector_name();
         let mut path = format!("{connector}.{field}");
@@ -1472,6 +1483,7 @@ enum MappedBsonColumn<'a> {
     /// Octets, written as generic BSON binary data.
     Bytes(&'a BinaryArray),
     Datetime(&'a TimestampNanosecondArray),
+    Decimal(&'a Decimal128Array),
     List {
         offsets: &'a ListArray,
         elements: Box<MappedBsonColumn<'a>>,
@@ -1542,12 +1554,15 @@ impl<'a> MappedBsonColumn<'a> {
                 elements: Box::new(elements),
             });
         }
-        let values = array.as_any().downcast_ref::<ListArray>()?;
-        let elements = Self::new(values.values())?;
-        Some(Self::List {
-            offsets: values,
-            elements: Box::new(elements),
-        })
+        if let Some(values) = array.as_any().downcast_ref::<ListArray>() {
+            let elements = Self::new(values.values())?;
+            return Some(Self::List {
+                offsets: values,
+                elements: Box::new(elements),
+            });
+        }
+        let values = array.as_any().downcast_ref::<Decimal128Array>()?;
+        Some(Self::Decimal(values))
     }
 
     /// The BSON value one row carries, read from the column that holds it.
@@ -1587,6 +1602,16 @@ impl<'a> MappedBsonColumn<'a> {
             Self::Datetime(values) => Bson::DateTime(mongodb::bson::DateTime::from_millis(
                 DateTime::from_timestamp_nanos(values.value(row)).timestamp_millis(),
             )),
+            Self::Decimal(values) => {
+                let text = values.value_as_string(row);
+                let decimal = text.parse::<Decimal128>().map_err(|cause| {
+                    UnencodableMappedValue::Decimal {
+                        field: field.to_owned(),
+                        cause,
+                    }
+                })?;
+                Bson::Decimal128(decimal)
+            }
             Self::List { offsets, elements } => {
                 let offsets = offsets.value_offsets();
                 let non_negative = "Arrow builds list offsets as non-negative element positions";
@@ -1639,6 +1664,7 @@ impl<'a> MappedBsonColumn<'a> {
             Self::String(values) => values.is_null(row),
             Self::Bytes(values) => values.is_null(row),
             Self::Datetime(values) => values.is_null(row),
+            Self::Decimal(values) => values.is_null(row),
             Self::List { offsets, .. } => offsets.is_null(row),
             Self::FixedList { list, .. } => list.is_null(row),
         }

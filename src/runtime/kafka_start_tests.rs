@@ -153,6 +153,51 @@ impl Fixture {
         }
     }
 
+    /// The schedule of this domain with one instance of the source fewer: the last unit is gone,
+    /// and every other one stays where it is.
+    fn smaller_layout(&self) -> ScheduledDomain {
+        let retired = self
+            .states
+            .last()
+            .assured("the fixture schedules a unit of the source")
+            .placement();
+        let mut desired = self.schedule.clone();
+        let mut scheduled_source = desired
+            .take_node(&retired.unit_ref().entity.node)
+            .assured("the fixture schedules the source");
+        let units = scheduled_source
+            .placement
+            .units
+            .keys()
+            .copied()
+            .filter(|unit| *unit != retired.unit)
+            .collect::<Vec<_>>();
+        let Model::Ingestor(ingestor) = scheduled_source.node.config.as_mut() else {
+            panic!("the source is an ingestor");
+        };
+        let IngestorInput::Transport(input) = &mut ingestor.input else {
+            panic!("the source uses a transport");
+        };
+        let IngestorEntity::Kafka(KafkaIngestor::Topic(kafka)) = &mut input.source else {
+            panic!("the source reads a Kafka topic");
+        };
+        kafka.instances = IngestorInstances::Count(
+            u64::try_from(units.len())
+                .ok()
+                .and_then(std::num::NonZeroU64::new)
+                .assured("a smaller layout keeps at least one unit"),
+        );
+        let scheduled_source = scheduled_source.with_units(&units);
+        desired
+            .placement
+            .place(scheduled_source.identity(), scheduled_source.placement);
+        desired
+            .schedule
+            .nodes
+            .insert(scheduled_source.node.identity(), scheduled_source.node);
+        desired
+    }
+
     fn persisted(&self, index: usize) -> KafkaOffsetStateRead {
         let placement = self.states[index].placement().clone();
         let checkpoint = self
@@ -207,28 +252,10 @@ async fn regroup_reinstalls_prepared_offsets(
     let incarnation = dispatcher.local_node_incarnation();
     let retired = &fixture.states[2];
     let retired_unit = NodeUnitRef::new(unit_ref.entity.node.clone(), retired.placement().unit);
-    let mut desired = fixture.schedule.clone();
+    let mut desired = fixture.smaller_layout();
     let mut scheduled_source = desired
         .take_node(&unit_ref.entity.node)
-        .assured("the fixture schedules the source");
-    let Model::Ingestor(ingestor) = scheduled_source.node.config.as_mut() else {
-        panic!("the source is an ingestor");
-    };
-    let IngestorInput::Transport(input) = &mut ingestor.input else {
-        panic!("the source uses a transport");
-    };
-    let IngestorEntity::Kafka(KafkaIngestor::Topic(kafka)) = &mut input.source else {
-        panic!("the source reads a Kafka topic");
-    };
-    kafka.instances = IngestorInstances::Count(nonzero_ext::nonzero!(2u64));
-    let units = scheduled_source
-        .placement
-        .units
-        .keys()
-        .copied()
-        .filter(|unit| *unit != retired_unit.unit)
-        .collect::<Vec<_>>();
-    let mut scheduled_source = scheduled_source.with_units(&units);
+        .assured("the smaller layout schedules the source");
     // The switch of the regroup's move places the retained unit under the move's transition.
     let regroup = nervix_models::MoveId::from_u128(1);
     scheduled_source
@@ -373,6 +400,96 @@ async fn regroup_reinstalls_prepared_offsets(
     runtime.shutdown().await;
 }
 
+/// The swap that installs the source's smaller layout beside a changed relay, and its revision.
+fn swap_to_smaller_layout(fixture: &Fixture) -> (Arc<ExecutionRevision>, EntitySwapExecution) {
+    let revision = ExecutionRevision::from_scheduled(&fixture.smaller_layout())
+        .assured("the smaller layout has a complete execution plan");
+    let entities = SortedSet::from_unsorted(vec![relay_of_the_source(), source_node()]).into_vec();
+    let held =
+        crate::registry::entity_pause_relays_for_schedule(&fixture.schedule.schedule, &entities);
+    let change = EntitySwapExecution {
+        stop_order: SwapStopOrder::plan(&fixture.schedule.schedule, &entities, &held),
+        entities,
+        reassignments: Vec::new(),
+        dynamic_updates: Vec::new(),
+        state_purges: BTreeMap::new(),
+        gate_relays: Vec::new(),
+        forced_recovery_relays: Vec::new(),
+    };
+    (revision, change)
+}
+
+fn source_node() -> NodeRef {
+    NodeRef::new(ModelKind::Ingestor, named::<ModelName>("source"))
+}
+
+fn relay_of_the_source() -> NodeRef {
+    NodeRef::new(ModelKind::Relay, named::<ModelName>("events"))
+}
+
+/// A change drops a unit of the source and replaces its relay, and the swap fails at the relay.
+/// The dropped unit runs again then, with the offsets it had, which its replicas still learn of.
+#[cfg(feature = "testing")]
+#[nervix_primitives::test]
+async fn a_failed_swap_keeps_the_offsets_of_a_unit_it_would_have_dropped() {
+    let fixture = Fixture::new(3).await;
+    let runtime = &fixture.runtime;
+    let node = ClusterNodeName::parse("node-1").assured("the loopback node has a valid name");
+    let retired = fixture.states[2].placement().clone();
+    let (revision, change) = swap_to_smaller_layout(&fixture);
+    runtime
+        .inner
+        .fault_injection
+        .fail_entity_swaps_while_replacing_on(&node, &fixture.domain, relay_of_the_source());
+
+    let error = runtime
+        .swap_scheduled_nodes(&fixture.domain, revision, &change)
+        .await
+        .expect_err("the armed relay fails the swap");
+    assert!(
+        format!("{error:#}").ends_with("injected entity-level schedule apply failure"),
+        "everything the swap changed came back: {error:#}"
+    );
+
+    let route = runtime
+        .inner
+        .state_replication_routing
+        .resolve(&retired)
+        .assured("the offsets of the unit that came back have a route to their replicas");
+    assert!(route.is_current());
+    runtime.shutdown().await;
+}
+
+/// The same change ends what this node keeps for the dropped unit once the swap applies.
+#[nervix_primitives::test]
+async fn a_swap_ends_the_offsets_of_a_unit_it_drops() {
+    let fixture = Fixture::new(3).await;
+    let runtime = &fixture.runtime;
+    let retired = fixture.states[2].placement().clone();
+    let (revision, change) = swap_to_smaller_layout(&fixture);
+
+    runtime
+        .swap_scheduled_nodes(&fixture.domain, revision, &change)
+        .await
+        .assured("the smaller layout applies");
+
+    assert!(!runtime.runtime_state_placement_is_current(&retired));
+    assert!(
+        !runtime
+            .inner
+            .replicated_kafka_offset_states
+            .contains_key(&retired),
+        "the offsets of the dropped unit end with it"
+    );
+    for kept in &fixture.states[..2] {
+        assert!(
+            runtime.runtime_state_placement_is_current(kept.placement()),
+            "the other units stay"
+        );
+    }
+    runtime.shutdown().await;
+}
+
 /// A swap replaces the replicas of both units and fails while it places the second one, whose
 /// stored offsets do not read. It had bound the first unit's offsets to their new replica by then,
 /// and the restore binds them back. The first unit keeps running throughout, so both bindings hand
@@ -394,6 +511,7 @@ async fn a_failed_swap_refuses_no_commit_of_a_unit_it_kept_running() {
         unit_ref.clone(),
         IngestorRuntime {
             shutdown: StdArc::new(shutdown),
+            cut: CancellationToken::new(),
             parametrized: Vec::new(),
             tasks: Vec::new(),
             endpoint_intake: None,

@@ -53,6 +53,18 @@ fn a_charge_held_as_a_line_shows_its_bytes_wherever_the_charge_goes() {
     assert_eq!(figures(), (6_000, 6_000));
 
     let mut charged = crate::ChargedBytes::from_owned(vec![7; 100], body);
+    let lent = charged
+        .lend(5_900)
+        .expect("the body lends the room beyond its own bytes");
+    assert_eq!(
+        figures(),
+        (6_000, 6_000),
+        "a lent part keeps showing where its charge does"
+    );
+    charged
+        .take_back(lent)
+        .expect("the lent part joins the charge it came from");
+    assert_eq!(figures(), (6_000, 6_000), "and is not counted twice");
     charged.keep_charge_for(400);
     assert_eq!(
         figures(),

@@ -63,7 +63,11 @@ async fn start_with_blocked_logs(world: &mut ScenarioWorld, bound: String) {
     start_processes(world, 1, &options).await;
 }
 
-async fn start_processes(world: &mut ScenarioWorld, nodes: usize, options: &[ServerProcessOption]) {
+pub(crate) async fn start_processes(
+    world: &mut ScenarioWorld,
+    nodes: usize,
+    options: &[ServerProcessOption],
+) {
     crate::initialize_scenario_identity(world);
     #[cfg(feature = "deloxide")]
     let cluster = ServerProcessCluster::start_diagnostic_with_options(nodes, options).await;
@@ -175,7 +179,12 @@ fn end_vital_service(world: &mut ScenarioWorld, service: String, node: String) {
     expr = "process node {string} exits with failure between {string} and {string} after the \
             service trigger"
 )]
-async fn verify_exit(world: &mut ScenarioWorld, node: String, minimum: String, maximum: String) {
+pub(crate) async fn verify_exit(
+    world: &mut ScenarioWorld,
+    node: String,
+    minimum: String,
+    maximum: String,
+) {
     let node = crate::expand_placeholders(world, &node);
     let minimum = parse_duration_text(&minimum).expect("the minimum is a duration");
     let maximum = parse_duration_text(&maximum).expect("the maximum is a duration");

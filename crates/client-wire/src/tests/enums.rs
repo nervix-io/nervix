@@ -40,6 +40,9 @@ use crate::{
         ALL_RESTORE_UPLOAD_FAILURES,
     },
     row::ALL_SCALAR_TYPES,
+    state_change::{
+        ALL_STATE_CHANGE_CANCELLATIONS, ALL_STATE_CHANGE_FAILURES, ALL_STATE_CHANGE_OPERATIONS,
+    },
     subscription::{ALL_ROWS_SKIPPED_CAUSES, ALL_SUBSCRIPTION_END_REASONS, ALL_SUBSCRIPTION_TYPES},
     upload::ALL_UPLOAD_FAILURES,
     wire,
@@ -119,6 +122,18 @@ fn every_enum_maps_exactly_to_its_schema_enum() {
         wire::DiscardedWorkKind::ENUM_VALUES,
     );
     assert_exact_mapping(ALL_STOP_CUT_KINDS, wire::StopCutKind::ENUM_VALUES);
+    assert_exact_mapping(
+        ALL_STATE_CHANGE_OPERATIONS,
+        wire::StateChangeOperation::ENUM_VALUES,
+    );
+    assert_exact_mapping(
+        ALL_STATE_CHANGE_CANCELLATIONS,
+        wire::StateChangeCancellation::ENUM_VALUES,
+    );
+    assert_exact_mapping(
+        ALL_STATE_CHANGE_FAILURES,
+        wire::StateChangeFailure::ENUM_VALUES,
+    );
     assert_exact_mapping(ALL_DOMAIN_STATUSES, wire::DomainStatus::ENUM_VALUES);
     assert_exact_mapping(
         ALL_WAITING_OPERATION_KINDS,

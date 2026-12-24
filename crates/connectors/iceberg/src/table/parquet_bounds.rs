@@ -61,10 +61,14 @@ mod tests {
     //!   Bolero, `tempfile` and the primitives boundary's shared pointer.
     //! - **Must not know.** Catalogs, commits, acknowledgements or the host.
 
-    use arrow_array::{Int64Array, RecordBatch, StringArray};
+    use arrow_array::{Decimal128Array, Int64Array, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field, Schema};
+    use bytes::Bytes;
     use nervix_primitives::sync::StdArc;
-    use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
+    use parquet::{
+        arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder},
+        file::properties::WriterProperties,
+    };
 
     use super::{super::staging, measured_file_size};
 
@@ -81,6 +85,7 @@ mod tests {
                 let schema = StdArc::new(Schema::new(vec![
                     Field::new("user_id", DataType::Int64, false),
                     Field::new("action", DataType::Utf8, false),
+                    Field::new("amount", DataType::Decimal128(38, 2), true),
                 ]));
                 let ids = (0..values.len())
                     .map(|id| i64::try_from(id).expect("at most eight generated rows"))
@@ -89,11 +94,26 @@ mod tests {
                     .iter()
                     .map(|value| String::from_utf8_lossy(value).into_owned())
                     .collect::<Vec<_>>();
+                let mut amounts = Vec::with_capacity(values.len());
+                for value in values {
+                    if value.is_empty() {
+                        amounts.push(None);
+                        continue;
+                    }
+                    let mut bytes = [0; 16];
+                    let prefix = value.get(..bytes.len()).unwrap_or(value);
+                    bytes[..prefix.len()].copy_from_slice(prefix);
+                    amounts.push(Some(i128::from_le_bytes(bytes) % 10_i128.pow(38)));
+                }
+                let decimals = Decimal128Array::from(amounts.clone())
+                    .with_precision_and_scale(38, 2)
+                    .expect("every generated value fits the Iceberg decimal");
                 let batch = RecordBatch::try_new(
                     schema.clone(),
                     vec![
                         StdArc::new(Int64Array::from(ids)),
                         StdArc::new(StringArray::from(actions)),
+                        StdArc::new(decimals),
                     ],
                 )
                 .expect("generated rows match their staged schema");
@@ -124,9 +144,37 @@ mod tests {
                 )
                 .expect("the projected schema can write a Parquet file");
                 writer.write(&loaded[0]).expect("the rows write to Parquet");
-                let actual = u64::try_from(writer.into_inner().expect("the footer closes").len())
-                    .expect("a bounded test file fits u64");
-                assert_eq!(measured, actual);
+                let file = writer.into_inner().expect("the footer closes");
+                assert_eq!(
+                    measured,
+                    u64::try_from(file.len()).expect("the test file fits u64")
+                );
+                let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(file))
+                    .expect("the written Parquet file opens");
+                let minimum = amounts.iter().flatten().copied().min();
+                let maximum = amounts.iter().flatten().copied().max();
+                if let (Some(minimum), Some(maximum)) = (minimum, maximum) {
+                    let bounds = reader
+                        .metadata()
+                        .row_group(0)
+                        .column(2)
+                        .statistics()
+                        .expect("the Parquet writer emits statistics for the decimal column");
+                    assert_eq!(
+                        bounds.min_bytes_opt(),
+                        Some(minimum.to_be_bytes().as_slice())
+                    );
+                    assert_eq!(
+                        bounds.max_bytes_opt(),
+                        Some(maximum.to_be_bytes().as_slice())
+                    );
+                }
+                let readback = reader
+                    .build()
+                    .expect("the Parquet reader accepts the schema")
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .expect("the Parquet reader decodes every value");
+                assert_eq!(readback, vec![batch]);
             });
     }
 }

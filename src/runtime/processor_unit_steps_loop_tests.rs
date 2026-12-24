@@ -251,7 +251,7 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
         .expect("the release is answered once alpha has stopped")
         .expect("the processor keeps the claimant's response");
     assert!(
-        matches!(outcome, Ok(PartitionClaimOutcome::Released(_))),
+        matches!(outcome, Ok(PartitionClaimOutcome::Released { .. })),
         "the claimant receives alpha's released state, found {outcome:?}"
     );
     assert_eq!(

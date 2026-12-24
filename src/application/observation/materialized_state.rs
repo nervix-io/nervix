@@ -27,10 +27,10 @@ use nervix_interconnect::{
 };
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, CreateRelay, CreateSchema,
-    DomainName, DomainNodeRef, Expression, FieldName, MATERIALIZED_RELAY_STATE_TABLE, ModelKind,
-    NodeRef, NodeSchedule, RelayName, ResolvedParametrization, ShowRelayMaterializedState,
-    StateInspectionBranchSelection, StateInspectionCounts, StateInspectionOrigin,
-    StateInspectionPageRequest, StateInspectionPosition, StateInspectionRejection, Unit, UnitKind,
+    DomainName, DomainNodeRef, Expression, FieldName, ModelKind, NodeRef, NodeSchedule, RelayName,
+    ResolvedParametrization, ShowRelayMaterializedState, StateInspectionBranchSelection,
+    StateInspectionCounts, StateInspectionOrigin, StateInspectionPageRequest,
+    StateInspectionPosition, StateInspectionRejection, StateTable, Unit, UnitKind,
     expression_to_plexus,
 };
 use nervix_primitives::{
@@ -365,7 +365,7 @@ impl SessionServiceImpl {
         units: &[Unit],
         answers: &mpsc::Sender<SummaryPart>,
     ) {
-        let record_table = FieldName::parse(MATERIALIZED_RELAY_STATE_TABLE)
+        let record_table = FieldName::parse(StateTable::Record.name())
             .assured("record is a valid state table name");
         let plan = match self.inspection_plan(
             state,
@@ -488,7 +488,7 @@ impl SessionServiceImpl {
                 StateInspectionRejection::NotMaterialized,
             ));
         }
-        if table.as_str() != MATERIALIZED_RELAY_STATE_TABLE {
+        if ModelKind::Relay.state_table(table.as_str()).is_none() {
             return Err(StateInspectionRefusal::with_detail(
                 StateInspectionRejection::UnknownTable,
                 unknown_table_detail(ModelKind::Relay, table),
@@ -1077,14 +1077,11 @@ impl SessionServiceImpl {
                 .runtime
                 .state_inspection_domain_time(&request.domain)
                 .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?;
-            let payload_columns = schema.fields.len();
             Some(MaterializedStateTableFilter {
                 filter,
                 partition: partition_number_of_unit(request.unit),
                 now,
-                payload_columns,
-                low_watermark_col: payload_columns,
-                high_watermark_col: payload_columns + 1,
+                payload_columns: schema.fields.len(),
             })
         } else {
             None

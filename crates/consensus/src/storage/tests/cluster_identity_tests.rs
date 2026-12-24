@@ -121,8 +121,9 @@ async fn incomplete_or_disagreeing_identity_storage_cannot_open_as_a_new_cluster
                 harness.store.inner.sm.remove(KEY_LICENSING)?;
             }
             StorageDamage::MetadataDisagrees => {
-                let mut metadata = StateMetadata::read(&harness.store.inner.sm)?
-                    .verified("applying the identity wrote metadata");
+                let mut metadata =
+                    StateMetadata::read(&harness.store.inner.sm, &harness.store.inner.failures)?
+                        .verified("applying the identity wrote metadata");
                 metadata.cluster_identity = Some(candidate(0x22).cluster_uid());
                 let encoded =
                     DurableBatch::encode(&StateMetadataRecord::from(&metadata), 16 * 1024)?;

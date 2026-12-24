@@ -56,6 +56,7 @@ pub fn read_native_checkpoint_values(
         database,
         Executor::default(),
         RestoreStagingMaxBytes::default_value(&()).as_u64(),
+        nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
     )
     .change_context(BackupStateCaptureError::Storage)?;
     let entries = store

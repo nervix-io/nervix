@@ -1,8 +1,10 @@
 //! A bounded TCP byte pacer for public follower catch-up checks.
 //!
 //! Outside the layer order: a test harness.
-//! - **Owns.** One scenario listener, its opaque inbound byte cadence and connection lifetimes.
-//! - **Depends on.** Primitive sockets, tasks, cancellation and timers, and the cluster harness.
+//! - **Owns.** One scenario listener, the lifetimes of its connections and the counts of what they
+//!   forwarded.
+//! - **Depends on.** Primitive sockets, tasks and cancellation, the paced direction of a connection,
+//!   and the cluster harness.
 //! - **Must not know.** TLS records, HTTP/2 frames, Raft entries or product timeout policy.
 
 use std::{io, net::SocketAddr};
@@ -15,11 +17,9 @@ use nervix_primitives::{
         atomic::{AtomicU64, Ordering},
     },
     task::{JoinHandle, JoinSet},
-    time::{Instant, sleep_until},
 };
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use super::{Cluster, byte_pace::BytePace, paced_connection::PacedConnection};
+use super::{Cluster, paced_connection::PacedConnection, paced_upstream::PacedUpstream};
 
 #[derive(Debug, Default)]
 struct TransferCounts {
@@ -155,36 +155,19 @@ async fn forward(
         observed.connect_failures.fetch_add(1, Ordering::Relaxed);
     })?;
     observed.connected.fetch_add(1, Ordering::Relaxed);
-    let (mut incoming_read, mut incoming_write) = incoming.into_split();
-    let (mut outgoing_read, mut outgoing_write) = outgoing.into_split();
-    let upstream = async {
-        let mut buffer = [0_u8; 1024];
-        let mut forwarded = 0_u64;
-        let mut pace = BytePace::new(bytes_per_second);
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let count = incoming_read.read(&mut buffer).await?;
-            if count == 0 {
-                return outgoing_write.shutdown().await;
-            }
-            // Delaying each bounded chunk before writing prevents an initial unpaced burst.
-            if !released.is_cancelled() {
-                nervix_primitives::select! {
-                    _ = released.cancelled() => {},
-                    _ = sleep_until(pace.deadline(count, Instant::now())) => {},
-                }
-            }
-            outgoing_write.write_all(&buffer[..count]).await?;
-            let count_bytes = u64::try_from(count).expect("the read fits its bounded buffer");
-            forwarded = forwarded.saturating_add(count_bytes);
+    let (incoming_read, mut incoming_write) = incoming.into_split();
+    let (mut outgoing_read, outgoing_write) = outgoing.into_split();
+    let mut connection_bytes = 0_u64;
+    let upstream = PacedUpstream::new(incoming_read, outgoing_write, bytes_per_second, released)
+        .forward(|chunk_bytes| {
+            connection_bytes = connection_bytes.saturating_add(chunk_bytes);
             observed
                 .total_forwarded
-                .fetch_add(count_bytes, Ordering::Relaxed);
+                .fetch_add(chunk_bytes, Ordering::Relaxed);
             observed
                 .maximum_forwarded
-                .fetch_max(forwarded, Ordering::Relaxed);
-        }
-    };
+                .fetch_max(connection_bytes, Ordering::Relaxed);
+        });
     let downstream = tokio::io::copy(&mut outgoing_read, &mut incoming_write);
     tokio::try_join!(upstream, downstream)?;
     Ok(())

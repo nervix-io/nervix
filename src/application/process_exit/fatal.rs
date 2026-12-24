@@ -90,6 +90,20 @@ pub(in crate::application) fn supervise(
     Ok(())
 }
 
+/// Keeps the thread that met a failure the process exits for from going on, once this process's
+/// watchdog will exit it: the caller may not turn the failure into a retry, a warning or an
+/// acknowledgement before the exit. A node without a process watchdog, such as one a test runs in
+/// its own process, records the failure and returns its error instead.
+pub(in crate::application) fn hold_until_exit() {
+    if PROCESS_SHUTDOWN.get().is_none() {
+        return;
+    }
+    loop {
+        // The native watchdog exits even when the reporting thread cannot write to stderr.
+        thread::park();
+    }
+}
+
 fn stop_after_entropy_failure() -> ! {
     let Some(shutdown) = PROCESS_SHUTDOWN.get() else {
         ServerProcess.exit(libc::EXIT_FAILURE);

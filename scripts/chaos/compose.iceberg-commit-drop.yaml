@@ -1,0 +1,158 @@
+# The overlay of the iceberg-commit-drop scenario.
+#
+# Every node keeps its temporary files, where an Iceberg emitter stages its rows, on a filesystem of
+# its own that storage-faults.sh prepared under CHAOS_STORAGE_DIR before the nodes started: the
+# node's `node` directory of it is the node's temporary directory. The run can then freeze one
+# node's staging and nothing else of the node.
+#
+# The run's Iceberg destination runs beside the cluster: RustFS serves the bucket, the AWS CLI
+# creates it once, and the Iceberg REST fixture serves the catalog on top of it. iceberg-catalog.py
+# provisions and reads the table in the pinned Python image. The client posts each record once,
+# from one worker per record, and waits for its answer.
+x-staging-environment: &staging-environment
+  NERVIX_NODE_TEMP_DIRECTORY: /var/lib/nervix-staging
+
+x-run-labels: &run-labels
+  io.nervix.chaos.run: ${CHAOS_RUN_ID:?CHAOS_RUN_ID is required}
+
+x-destination-logging: &destination-logging
+  driver: local
+  options:
+    max-file: "2"
+    max-size: 8m
+
+services:
+  nervix-1:
+    environment: *staging-environment
+    volumes:
+      - ${CHAOS_STORAGE_DIR:?CHAOS_STORAGE_DIR is required}/nervix-1/node:/var/lib/nervix-staging
+
+  nervix-2:
+    environment: *staging-environment
+    volumes:
+      - ${CHAOS_STORAGE_DIR:?CHAOS_STORAGE_DIR is required}/nervix-2/node:/var/lib/nervix-staging
+
+  nervix-3:
+    environment: *staging-environment
+    volumes:
+      - ${CHAOS_STORAGE_DIR:?CHAOS_STORAGE_DIR is required}/nervix-3/node:/var/lib/nervix-staging
+
+  object-store:
+    image: ${CHAOS_OBJECT_STORE_IMAGE:?CHAOS_OBJECT_STORE_IMAGE is required}
+    profiles:
+      - iceberg-commit-drop
+    hostname: object-store
+    restart: "no"
+    command:
+      - /data
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: destination
+    environment:
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_ACCESS_KEY: rustfsadmin
+      RUSTFS_SECRET_KEY: rustfsadmin
+    logging: *destination-logging
+    networks:
+      - chaos
+
+  # Creates the bucket once the object store answers, and exits.
+  object-store-init:
+    image: ${CHAOS_AWS_CLI_IMAGE:?CHAOS_AWS_CLI_IMAGE is required}
+    profiles:
+      - iceberg-commit-drop
+    restart: "no"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - >-
+        until aws --endpoint-url http://object-store:9000 s3api create-bucket --bucket nervix-iceberg
+        2>/tmp/create-bucket || grep -q BucketAlready /tmp/create-bucket; do cat /tmp/create-bucket; sleep 1; done
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: destination
+    environment:
+      AWS_ACCESS_KEY_ID: rustfsadmin
+      AWS_SECRET_ACCESS_KEY: rustfsadmin
+      AWS_DEFAULT_REGION: us-east-1
+    logging: *destination-logging
+    networks:
+      - chaos
+
+  catalog:
+    image: ${CHAOS_ICEBERG_CATALOG_IMAGE:?CHAOS_ICEBERG_CATALOG_IMAGE is required}
+    profiles:
+      - iceberg-commit-drop
+    hostname: catalog
+    restart: "no"
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: destination
+    environment:
+      AWS_ACCESS_KEY_ID: rustfsadmin
+      AWS_SECRET_ACCESS_KEY: rustfsadmin
+      AWS_REGION: us-east-1
+      CATALOG_WAREHOUSE: s3://nervix-iceberg/warehouse
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://object-store:9000
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+    logging: *destination-logging
+    networks:
+      - chaos
+
+  iceberg-catalog-client:
+    image: ${CHAOS_PYTHON_IMAGE:?CHAOS_PYTHON_IMAGE is required}
+    profiles:
+      - iceberg-commit-drop
+    entrypoint:
+      - python3
+      - -I
+      - /opt/chaos/iceberg-catalog.py
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: observer
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/iceberg-catalog.py:/opt/chaos/iceberg-catalog.py:ro
+    networks:
+      - chaos
+
+  # Posts every record once, from one worker per record, so every post waits for its answer at the
+  # same time. The ledger of posts goes to its log.
+  iceberg-commit-drop-load:
+    image: ${CHAOS_PYTHON_IMAGE:?CHAOS_PYTHON_IMAGE is required}
+    profiles:
+      - iceberg-commit-drop
+    entrypoint:
+      - python3
+      - -I
+      - /opt/chaos/endpoint-client.py
+      - posts
+      - --host
+      - chaos-iceberg.example
+      - --path
+      - /records
+      - --targets
+      - ${CHAOS_ENDPOINT_TARGETS:-nervix-1:8080}
+      - --workers
+      - ${CHAOS_ICEBERG_COMMIT_DROP_WORKERS:-8}
+      - --interval-ms
+      - "0"
+      - --attempt-timeout-seconds
+      - "600"
+      - --input
+      - /opt/chaos/endpoints/iceberg-input.ndjson
+      - --control
+      - /opt/chaos/endpoints/control
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: load
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/endpoint-client.py:/opt/chaos/endpoint-client.py:ro
+      - ${CHAOS_ENDPOINT_DIR:?CHAOS_ENDPOINT_DIR is required}:/opt/chaos/endpoints:ro
+    logging:
+      driver: local
+      options:
+        max-file: "2"
+        max-size: 8m
+    networks:
+      - chaos

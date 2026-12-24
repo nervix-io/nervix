@@ -21,9 +21,7 @@ use std::{future::Future as _, num::NonZeroUsize, task::Poll};
 use meticulous::ResultExt as _;
 use nervix_primitives::sync::oneshot;
 
-use crate::{
-    CpuPermitCounts, CpuSemaphore, ExecutionConfig, ExecutionError, Executor, MemoryClass,
-};
+use crate::{CpuPermitCounts, CpuSemaphore, ExecutionConfig, Executor, MemoryClass};
 
 /// An executor whose semaphores have one permit each, so one held job fills a semaphore.
 fn executor() -> Executor {
@@ -94,33 +92,31 @@ async fn a_job_runs_behind_each_semaphore_off_the_async_worker_and_gives_its_per
     }
 }
 
+/// A job's panic is never its outcome. A process's panic endpoint ends it first; where none is
+/// installed, as in this test, the caller's join re-raises the panic with its payload, and the test
+/// catches it.
 #[nervix_primitives::test]
-async fn a_job_that_panics_is_reported_by_its_semaphore_and_gives_its_permit_back() {
+async fn a_job_that_panics_re_raises_its_panic_in_its_caller() {
+    use futures_util::FutureExt as _;
+
     let executor = executor();
     let charge = executor
         .try_reserve(MemoryClass::Relay, CHARGE_BYTES)
         .assured("an untouched class has room for one small charge");
-    let outcome = executor
-        .run_behind(
-            CpuSemaphore::DataPath,
-            charge,
-            |_charge, _cancellation| -> u32 { panic!("the operator code panics") },
-        )
-        .await;
-    let Err(report) = outcome else {
-        panic!("a job that panicked produces no value");
+    let outcome = std::panic::AssertUnwindSafe(executor.run_behind(
+        CpuSemaphore::DataPath,
+        charge,
+        |_charge, _cancellation| -> u32 { std::panic::panic_any("the operator code panics") },
+    ))
+    .catch_unwind()
+    .await;
+    let Err(payload) = outcome else {
+        panic!("a job's panic never becomes its outcome");
     };
-    assert!(
-        matches!(
-            report.current_context(),
-            ExecutionError::JobPanicked { class: "data_path" }
-        ),
-        "{report:?}"
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"the operator code panics")
     );
-    let state = executor.snapshot().semaphore(CpuSemaphore::DataPath);
-    assert_eq!(state.running, 0);
-    assert_eq!(state.completed, 1);
-    assert_eq!(reserved_bytes(&executor, CpuSemaphore::DataPath), 0);
 }
 
 /// The only data-path permit, held by a job until the test lets it exit.

@@ -24,6 +24,8 @@ pub(crate) enum MaintenanceLoop {
     ArchiveRetention,
     /// Restore staging reclamation.
     RestoreStaging,
+    /// Installation of the committed runtime state on this node.
+    RuntimeInstallation,
 }
 
 impl MaintenanceLoop {
@@ -33,6 +35,7 @@ impl MaintenanceLoop {
             Self::Membership => "membership",
             Self::ArchiveRetention => "archive_retention",
             Self::RestoreStaging => "restore_staging",
+            Self::RuntimeInstallation => "runtime_installation",
         }
     }
 }
@@ -61,6 +64,7 @@ impl MaintenanceMetrics {
             MaintenanceLoop::Membership,
             MaintenanceLoop::ArchiveRetention,
             MaintenanceLoop::RestoreStaging,
+            MaintenanceLoop::RuntimeInstallation,
         ] {
             // Every loop's series exists from startup, so a loop that never ran reports zero.
             passes.with_label_values(&[maintenance.as_str()]).reset();

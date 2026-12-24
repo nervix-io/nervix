@@ -21,7 +21,7 @@ use nervix_models::{
 };
 use nervix_primitives::sync::mpsc;
 
-use super::{DEADLINE, client_on, detached_exchange, domain, reply_frame, verified};
+use super::{DEADLINE, client_on, detached_exchange, domain, install, reply_frame, verified};
 use crate::{
     Client, ClientError, DomainClockEvent, DomainClockInterruption, DomainClockRestorationCause,
     DomainClockRestorationFailure, RestorationWait,
@@ -232,7 +232,7 @@ async fn an_attachment_moved_before_its_old_session_ends_keeps_the_tick_it_repor
     let current = client.inner.exchange.lock().await;
     let installing = {
         let client = client.clone();
-        nervix_primitives::task::spawn(async move { client.install(replacement).await })
+        nervix_primitives::task::spawn(async move { install(&client, replacement).await })
     };
     let restore = new.next_request().await;
     assert!(
@@ -284,7 +284,7 @@ async fn a_detach_sent_while_a_refused_restoration_waits_releases_the_clock_for_
     let (client, mut old) = ServedExchange::connect();
     attach(&client, &mut old, unpaced()).await;
     let (replacement, mut new) = ServedExchange::reopen(&client);
-    client.install(replacement).await;
+    install(&client, replacement).await;
     assert_eq!(
         next_event(&client).await,
         DomainClockEvent::Interrupted(DomainClockInterruption {
@@ -406,7 +406,7 @@ async fn a_detach_the_old_session_answers_during_a_reconnect_stays_released_on_t
     let current = client.inner.exchange.lock().await;
     let installing = {
         let client = client.clone();
-        nervix_primitives::task::spawn(async move { client.install(replacement).await })
+        nervix_primitives::task::spawn(async move { install(&client, replacement).await })
     };
     // The paused clock moves only once every task waits, so the install has gone as far as it can
     // before it replaces the old exchange.
@@ -463,7 +463,7 @@ async fn a_restoration_left_unanswered_past_the_request_timeout_wakes_the_waitin
     let (client, mut old) = ServedExchange::connect();
     attach(&client, &mut old, unpaced()).await;
     let (replacement, mut new) = ServedExchange::reopen(&client);
-    client.install(replacement).await;
+    install(&client, replacement).await;
     assert_eq!(
         next_event(&client).await,
         DomainClockEvent::Interrupted(DomainClockInterruption {
@@ -529,7 +529,7 @@ async fn a_detach_refused_during_a_reconnect_leaves_the_clock_restored_on_the_ne
     let current = client.inner.exchange.lock().await;
     let installing = {
         let client = client.clone();
-        nervix_primitives::task::spawn(async move { client.install(replacement).await })
+        nervix_primitives::task::spawn(async move { install(&client, replacement).await })
     };
     // The paused clock moves only once every task waits, so the install has gone as far as it can
     // before it replaces the old exchange.
@@ -595,7 +595,7 @@ async fn a_clock_attached_while_a_reconnect_opens_its_exchange_is_attached_again
     let current = client.inner.exchange.lock().await;
     let installing = {
         let client = client.clone();
-        nervix_primitives::task::spawn(async move { client.install(replacement).await })
+        nervix_primitives::task::spawn(async move { install(&client, replacement).await })
     };
     // The paused clock moves only once every task waits, so the install has attached the clocks
     // the client followed when it began before the old session answers.
@@ -644,7 +644,7 @@ async fn a_clock_restoration_refused_in_a_transaction_attaches_again_when_it_end
     let (client, mut old) = ServedExchange::connect();
     attach(&client, &mut old, unpaced()).await;
     let (replacement, mut new) = ServedExchange::reopen(&client);
-    client.install(replacement).await;
+    install(&client, replacement).await;
     assert!(matches!(
         next_event(&client).await,
         DomainClockEvent::Interrupted(_)
@@ -682,7 +682,7 @@ async fn a_clock_restoration_refused_with_no_transaction_open_attaches_again_at_
     let (client, mut old) = ServedExchange::connect();
     attach(&client, &mut old, unpaced()).await;
     let (replacement, mut new) = ServedExchange::reopen(&client);
-    client.install(replacement).await;
+    install(&client, replacement).await;
     assert!(matches!(
         next_event(&client).await,
         DomainClockEvent::Interrupted(_)

@@ -517,7 +517,7 @@ impl Runtime {
                     })?
             };
             let placement = self
-                .state_placement_for_unit(
+                .run_state_placement_for_unit(
                     domain,
                     RuntimeStateKind::BranchLru,
                     entity.kind,
@@ -530,7 +530,7 @@ impl Runtime {
                     identifier: entity.identifier.clone(),
                 })?;
             self.persist_branch_lru_snapshot(placement, snapshot)
-                .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?;
+                .change_context(OwnershipHandoffError::Persistence)?;
         }
         Ok(())
     }
@@ -596,6 +596,7 @@ impl Runtime {
                 | RuntimeStateKind::Inferencer => Some(RestoreStagingKind::BranchState),
                 RuntimeStateKind::BranchAggregated
                 | RuntimeStateKind::Correlator
+                | RuntimeStateKind::Reorderer
                 | RuntimeStateKind::KafkaOffset
                 | RuntimeStateKind::BranchLru => None,
             };
@@ -998,7 +999,11 @@ impl Runtime {
                             ),
                     });
                 }
-                RuntimeStateKind::BranchAggregated | RuntimeStateKind::Correlator => {}
+                // A backup leaves out the rows a reorderer holds, as the declaration of its state
+                // says.
+                RuntimeStateKind::BranchAggregated
+                | RuntimeStateKind::Correlator
+                | RuntimeStateKind::Reorderer => {}
             }
         }
         let materialized = match status {
@@ -1121,7 +1126,7 @@ impl Runtime {
             Self::native_metadata_kinds(kind)
                 .into_iter()
                 .filter_map(move |state| {
-                    let Ok(placement) = self.state_placement_for_unit(
+                    let Ok(placement) = self.owner_state_placement_for_unit(
                         domain,
                         state,
                         kind,

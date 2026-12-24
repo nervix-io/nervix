@@ -69,8 +69,10 @@ pub(crate) enum GeneratedDomain {
     /// has no JSON spelling; a `DURATION` travels under a rule that carries every value exactly.
     Json,
     /// Every value an Arrow batch of a codec's schema holds, a `DURATION` under a rule that
-    /// carries every value exactly. The schemaful `CBOR` codec promises to preserve each of them.
+    /// carries every value exactly. Transformations in the common codec domain admit no decimal.
     Codec,
+    /// The values of a `CBOR` wire schema, including scalar decimals.
+    Cbor,
     /// The values the schemaful `AVRO` codec promises to preserve. A field holds only a type an
     /// Avro wire type binds, at every list depth, and a field name is an Avro name.
     Avro,
@@ -78,12 +80,12 @@ pub(crate) enum GeneratedDomain {
 
 impl GeneratedDomain {
     /// Whether a schema field in this domain may declare `ty`. An Avro item binds an element as a
-    /// field of its type would, so the Avro domain admits a list only of what a field may hold, and
-    /// no codec carries a `DECIMAL` at any depth.
+    /// field of its type would. CBOR's bare arrays cannot declare decimal elements.
     fn admits_field_type(self, ty: &ParseAsType) -> bool {
         match self {
             Self::Arrow => true,
             Self::Json | Self::Codec => !ty.holds_decimal(),
+            Self::Cbor => !ty.holds_decimal() || matches!(ty, ParseAsType::Decimal(_)),
             Self::Avro => matches!(
                 ty.innermost_element(),
                 ParseAsType::Bool
@@ -95,6 +97,7 @@ impl GeneratedDomain {
                     | ParseAsType::Datetime
                     | ParseAsType::Duration
                     | ParseAsType::Bytes
+                    | ParseAsType::Decimal(_)
             ),
         }
     }
@@ -102,7 +105,7 @@ impl GeneratedDomain {
     /// Whether a float in this domain may hold a non-finite bit pattern.
     fn admits_non_finite_floats(self) -> bool {
         match self {
-            Self::Arrow | Self::Codec | Self::Avro => true,
+            Self::Arrow | Self::Codec | Self::Cbor | Self::Avro => true,
             Self::Json => false,
         }
     }
@@ -136,7 +139,9 @@ impl GeneratedDomain {
     /// rule; an Avro field holds an Avro name.
     fn field_name(self, arbitrary: &mut Arbitrary<'_>, fields: &[SchemaField]) -> FieldName {
         let drawn = match self {
-            Self::Arrow | Self::Json | Self::Codec => arbitrary.rule_name::<FieldName>(),
+            Self::Arrow | Self::Json | Self::Codec | Self::Cbor => {
+                arbitrary.rule_name::<FieldName>()
+            }
             Self::Avro => arbitrary.name::<FieldName>(),
         };
         let taken = fields.iter().any(|field| field.name == drawn);
@@ -161,9 +166,8 @@ impl GeneratedDomain {
         self.codec_bound(ty)
     }
 
-    /// `ty` with its innermost element replaced by a type this codec domain binds: a `DECIMAL`,
-    /// which no codec carries, by an `I64`, and in the Avro domain a narrow or unsigned integer by
-    /// the signed integer an Avro `int` or `long` binds, since Avro declares neither at any depth.
+    /// `ty` with its unsupported type replaced by one this domain can carry. Decimals become
+    /// `I64`. Avro binds narrow or unsigned integers through the corresponding signed width.
     fn codec_bound(self, ty: ParseAsType) -> ParseAsType {
         match ty {
             ParseAsType::Array { element, len } => ParseAsType::Array {

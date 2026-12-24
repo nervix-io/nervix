@@ -39,23 +39,27 @@ impl DropReport {
 #[pymethods]
 impl DropReport {
     #[getter]
-    fn entities(&self) -> Vec<DroppedEntity> {
-        self.owner
-            .entities()
-            .iter()
-            .map(|entity| DroppedEntity {
-                entity: entity.clone(),
-            })
-            .collect()
+    fn entities(&self) -> PyResult<Vec<DroppedEntity>> {
+        crate::errors::guarded_value(None, || {
+            self.owner
+                .entities()
+                .iter()
+                .map(|entity| DroppedEntity {
+                    entity: entity.clone(),
+                })
+                .collect()
+        })
     }
 
     #[getter]
-    fn unreported(&self) -> Vec<&str> {
-        self.owner
-            .unreported()
-            .iter()
-            .map(|node| node.as_str())
-            .collect()
+    fn unreported(&self) -> PyResult<Vec<&str>> {
+        crate::errors::guarded_value(None, || {
+            self.owner
+                .unreported()
+                .iter()
+                .map(|node| node.as_str())
+                .collect()
+        })
     }
 }
 
@@ -68,22 +72,24 @@ pub(crate) struct DroppedEntity {
 #[pymethods]
 impl DroppedEntity {
     #[getter]
-    fn kind(&self) -> &str {
-        self.entity.kind()
+    fn kind(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.entity.kind())
     }
 
     #[getter]
-    fn name(&self) -> &str {
-        self.entity.name()
+    fn name(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.entity.name())
     }
 
     #[getter]
     fn discarded<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let discarded = PyDict::new(py);
-        for work in self.entity.discarded() {
-            discarded.set_item(DiscardedWorkKind::from(work.kind), work.items)?;
-        }
-        Ok(discarded)
+        crate::errors::guarded(None, || {
+            let discarded = PyDict::new(py);
+            for work in self.entity.discarded() {
+                discarded.set_item(DiscardedWorkKind::from(work.kind), work.items)?;
+            }
+            Ok(discarded)
+        })
     }
 }
 
@@ -102,29 +108,33 @@ impl StopReport {
 #[pymethods]
 impl StopReport {
     #[getter]
-    fn domain(&self) -> &str {
-        self.owner.domain()
+    fn domain(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.owner.domain())
     }
 
     #[getter]
-    fn ending(&self) -> StopEnding {
-        self.owner.ending().into()
+    fn ending(&self) -> PyResult<StopEnding> {
+        crate::errors::guarded_value(None, || self.owner.ending().into())
     }
 
     #[getter]
-    fn enforcing_request(&self) -> Option<&str> {
-        self.owner
-            .enforcing_request()
-            .map(|reference| reference.as_str())
+    fn enforcing_request(&self) -> PyResult<Option<&str>> {
+        crate::errors::guarded_value(None, || {
+            self.owner
+                .enforcing_request()
+                .map(|reference| reference.as_str())
+        })
     }
 
     #[getter]
-    fn nodes(&self) -> Vec<StopNode> {
-        self.owner
-            .nodes()
-            .iter()
-            .map(|node| StopNode { node: node.clone() })
-            .collect()
+    fn nodes(&self) -> PyResult<Vec<StopNode>> {
+        crate::errors::guarded_value(None, || {
+            self.owner
+                .nodes()
+                .iter()
+                .map(|node| StopNode { node: node.clone() })
+                .collect()
+        })
     }
 }
 
@@ -137,18 +147,20 @@ pub(crate) struct StopNode {
 #[pymethods]
 impl StopNode {
     #[getter]
-    fn node(&self) -> &str {
-        self.node.node()
+    fn node(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.node.node())
     }
 
     #[getter]
-    fn cuts(&self) -> Option<Vec<StopCut>> {
-        let cuts = self.node.cuts()?;
-        Some(
-            cuts.iter()
-                .map(|cut| StopCut { cut: cut.clone() })
-                .collect(),
-        )
+    fn cuts(&self) -> PyResult<Option<Vec<StopCut>>> {
+        crate::errors::guarded_value(None, || {
+            let cuts = self.node.cuts()?;
+            Some(
+                cuts.iter()
+                    .map(|cut| StopCut { cut: cut.clone() })
+                    .collect(),
+            )
+        })
     }
 }
 
@@ -161,27 +173,27 @@ pub(crate) struct StopCut {
 #[pymethods]
 impl StopCut {
     #[getter]
-    fn entity_kind(&self) -> &str {
-        self.cut.entity_kind()
+    fn entity_kind(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.cut.entity_kind())
     }
 
     #[getter]
-    fn entity(&self) -> &str {
-        self.cut.entity()
+    fn entity(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.cut.entity())
     }
 
     #[getter]
-    fn kind(&self) -> StopCutKind {
-        self.cut.kind.into()
+    fn kind(&self) -> PyResult<StopCutKind> {
+        crate::errors::guarded_value(None, || self.cut.kind.into())
     }
 
     #[getter]
-    fn reason(&self) -> StopCutReason {
-        self.cut.reason.into()
+    fn reason(&self) -> PyResult<StopCutReason> {
+        crate::errors::guarded_value(None, || self.cut.reason.into())
     }
 
     #[getter]
-    fn items(&self) -> u64 {
-        self.cut.items
+    fn items(&self) -> PyResult<u64> {
+        crate::errors::guarded_value(None, || self.cut.items)
     }
 }

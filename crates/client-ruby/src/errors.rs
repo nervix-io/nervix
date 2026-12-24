@@ -7,7 +7,7 @@
 
 use magnus::{Error, Exception, RModule, RObject, Ruby, module::Attr, prelude::*};
 use meticulous::ResultExt as _;
-use nervix_client_host::{Failure, FailureKind};
+use nervix_client_host::{Failure, FailureKind, SessionBoundary};
 
 pub(crate) fn register(ruby: &Ruby, module: RModule) -> Result<(), Error> {
     let base = module.define_error("ClientError", ruby.exception_standard_error())?;
@@ -25,6 +25,7 @@ pub(crate) fn register(ruby: &Ruby, module: RModule) -> Result<(), Error> {
         "ClosedError",
         "ConsumerInterruptedError",
         "ReopenRequiredError",
+        "FatalError",
     ] {
         module.define_error(name, base)?;
     }
@@ -32,6 +33,28 @@ pub(crate) fn register(ruby: &Ruby, module: RModule) -> Result<(), Error> {
     base.define_attr("execution_reference", Attr::Read)?;
     base.define_attr("open_refusal", Attr::Read)?;
     Ok(())
+}
+
+/// What a panic in a call names in the fatal failure.
+const CALL: &str = "a call of the Ruby binding";
+
+/// Runs one registered method under the client boundary: a call on a poisoned session raises
+/// `FatalError`, and so does a panic in the call, which poisons `session` when the call has one.
+/// A panic never reaches the interpreter.
+pub(crate) fn guarded<T>(
+    session: Option<SessionBoundary>,
+    call: impl FnOnce() -> Result<T, Error>,
+) -> Result<T, Error> {
+    nervix_client_host::enter(session.as_ref(), CALL, raise, call)
+}
+
+/// Runs one registered method that has no failure of its own under the client boundary, as
+/// [`guarded`] does.
+pub(crate) fn guarded_value<T>(
+    session: Option<SessionBoundary>,
+    call: impl FnOnce() -> T,
+) -> Result<T, Error> {
+    guarded(session, || Ok(call()))
 }
 
 pub(crate) fn raise(failure: Failure) -> Error {
@@ -57,6 +80,7 @@ fn annotated(ruby: &Ruby, failure: &Failure) -> Result<Error, Error> {
         FailureKind::Closed => "ClosedError",
         FailureKind::Interrupted => "ConsumerInterruptedError",
         FailureKind::ReopenRequired => "ReopenRequiredError",
+        FailureKind::Fatal => "FatalError",
     };
     let module: RModule = ruby.class_object().const_get("Nervix")?;
     let module: RModule = module.const_get("Client")?;

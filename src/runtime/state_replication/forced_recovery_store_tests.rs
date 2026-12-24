@@ -25,6 +25,7 @@ fn forced_recovery_refuses_missing_or_stale_preparation_without_changing_state()
         db,
         Executor::default(),
         RestoreStagingMaxBytes::default_value(&()).as_u64(),
+        nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
     )
     .expect("state store should open");
     let domain = domain("default");

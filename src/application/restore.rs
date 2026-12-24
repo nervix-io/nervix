@@ -502,8 +502,7 @@ impl SessionServiceImpl {
                     error!(
                         reference = %execution.reference,
                         error = %unfinished.result.message,
-                        "failed to record the end of a restore whose archive no retry can send; \
-                         not retried until a later tenure or a restart"
+                        "failed to record the end of a restore whose archive no retry can send"
                     );
                 }
                 self.broadcast_error(format!(

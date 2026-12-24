@@ -289,6 +289,10 @@ pub(super) struct RequestIntake {
     pub(super) parametrized_senders: HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
     pub(super) metrics: MessageMetricsHandle,
     pub(super) quiesce: Arc<IngestorQuiesceControl>,
+    /// The work the ingestor's execution unit holds. A request its quiesce lets in counts among it
+    /// from before that decision until its rows are in the graph, so a drain, an ownership handoff
+    /// and a graceful stop wait for it.
+    pub(super) work: Arc<NodeQuiesceCounters>,
 }
 
 impl RequestIntake {
@@ -1607,7 +1611,9 @@ impl Runtime {
         )
     )]
     /// Hands `batch` to the owner of the unit of `relay` its key lands in: this node's owner buffer
-    /// of that unit when this node owns it, and otherwise a delivery to the unit's owner.
+    /// of that unit when this node owns it, and otherwise a delivery to the unit's owner. `entry`
+    /// says how it passes the relay's gates on either way: a producer's batch as a producer, and a
+    /// batch another node delivered to the relay's owner here as what the relay already accepted.
     ///
     /// A route change can move the unit while a delivery to its former owner has not reached that
     /// owner. The rows no owner admitted then follow the unit to its owner on the new route once
@@ -1620,6 +1626,7 @@ impl Runtime {
         relay: &RelayName,
         services: &RelayBoundaryServices,
         batch: &RelayRecordBatch,
+        entry: OwnerEntry,
     ) -> RelayDispatchResult {
         // A producer on another node sent this batch before it applied the drop that removed the
         // relay, with every producer and consumer of it: the batch counts as done.
@@ -1645,11 +1652,20 @@ impl Runtime {
                 None => batch,
             };
             if self.owns_relay_unit(services, unit) {
-                return services.enqueue_owner_batch(pending, unit).await;
+                return services.enqueue_owner_batch_as(pending, unit, entry).await;
             }
-            let delivery = services
-                .dispatch_to_owner(domain, relay, pending, unit)
-                .await;
+            let delivery = match entry {
+                OwnerEntry::Produced => {
+                    services
+                        .dispatch_to_owner(domain, relay, pending, unit)
+                        .await
+                }
+                OwnerEntry::Accepted => {
+                    services
+                        .forward_accepted_to_owner(domain, relay, pending, unit)
+                        .await
+                }
+            };
             match delivery {
                 OwnerDelivery::Admitted => return Ok(()),
                 OwnerDelivery::Failed(rejection) => return Err(rejection),
@@ -2478,7 +2494,8 @@ impl Runtime {
 
 impl RequestIntake {
     /// Runs one validated client batch through its ingestor as one ingest group, then forwards
-    /// the routed rows to their branch entrypoints.
+    /// the routed rows to their branch entrypoints. The caller counts the batch among the
+    /// ingestor's work while this runs.
     ///
     /// Like [`Runtime::flush_ingest_collector`], every failure after the rows entered the group is
     /// reported as the ingestor's batch failure or handled by its error arms before it is
@@ -2501,6 +2518,12 @@ impl RequestIntake {
             acks.ack_success();
             return Ok(());
         }
+        #[cfg(feature = "testing")]
+        runtime
+            .inner
+            .fault_injection
+            .pause_ingestor_dispatch_if_armed(&self.context.domain, &self.context.ingestor)
+            .await;
         let fields = ClientBatchMetadata {
             user,
             payload_bytes,

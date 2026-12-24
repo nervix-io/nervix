@@ -16,6 +16,7 @@ static VM: OnceLock<JavaVM> = OnceLock::new();
 mod inspection_fixture;
 
 mod command_reports;
+mod state_change;
 
 fn inspection_object<'local>(
     env: &mut Env<'local>,
@@ -175,6 +176,7 @@ fn vm() -> &'static JavaVM {
                 crate::inspection::SECTION_METHODS,
                 crate::inspection::TABLE_METHODS,
                 crate::sessions::METHODS,
+                crate::state_change::METHODS,
             ] {
                 // SAFETY: Every descriptor comes from native_method!'s checked static export,
                 // with JClass as its second argument. Registering this harness's implementations
@@ -249,7 +251,7 @@ fn check_failure(env: &mut Env<'_>, kind: FailureKind, index: usize) -> jni::err
         .i()?;
     assert_eq!(
         code,
-        i32::try_from(index + 1).assured("thirteen failure kinds fit i32")
+        i32::try_from(index + 1).assured("fourteen failure kinds fit i32")
     );
     let text = exception.get_message(env)?;
     assert_eq!(text.to_string(), message);
@@ -272,6 +274,7 @@ fn every_failure_kind_keeps_its_classification_and_message() {
         FailureKind::Closed,
         FailureKind::Interrupted,
         FailureKind::ReopenRequired,
+        FailureKind::Fatal,
     ];
     vm().attach_current_thread(|env| -> jni::errors::Result<()> {
         for (index, kind) in kinds.into_iter().enumerate() {
@@ -280,6 +283,22 @@ fn every_failure_kind_keeps_its_classification_and_message() {
         Ok(())
     })
     .assured("every host failure projects to its Java class");
+}
+
+#[test]
+fn a_panic_in_a_native_call_becomes_the_fatal_failure() {
+    let guarded = crate::error::guarded(None, || -> Result<(), crate::error::Error> {
+        panic!("injected panic in a native call")
+    });
+    let Err(crate::error::Error::Host(failure)) = guarded else {
+        panic!("a panic in a native call ends it with a host failure");
+    };
+    assert_eq!(failure.kind(), FailureKind::Fatal);
+    assert_eq!(
+        failure.message(),
+        "a defect in the Nervix client ended this session in a call of the Java binding; the \
+         session cannot be used again, and the process should stop"
+    );
 }
 
 /// A test-owned allocation is an independent native lease for the duration of its JNI call.

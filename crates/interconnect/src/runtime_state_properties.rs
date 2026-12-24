@@ -29,7 +29,8 @@ use crate::{
     EntityDrainStatusEnvelope, EntityDrainStep, EntityGatePurpose, EntityGateReleaseRequest,
     EntityGateRequest, OwnershipHandoffFailure, OwnershipHandoffResponse,
     PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PausedDomainDrainRequest,
-    PrepareOwnershipHandoffStateRequest, RecordDeliveryRequest, RemoteOperationSubject,
+    PrepareOwnershipHandoffStateRequest, PublicationRehearsalRequest, PublicationRehearsalStep,
+    RecordDeliveryRequest, RehearsedParkedRecords, RehearsedShare, RemoteOperationSubject,
     TransportError, UnitPartitionHoldings,
     backup::{BackupCutDrainRequest, BackupCutDrainStep, BackupDrainStatus},
     domain_stop::{
@@ -67,6 +68,8 @@ enum Message {
     ForcedDiscard(crate::DiscardForcedOwnershipRecoveryRequest),
     KafkaStart(crate::KafkaStartRequest),
     KafkaStartResponse(Result<crate::KafkaStartResponse, RemoteOperationFailure>),
+    UnitsAwaited(MaterializedUnitsAwaitedRequest),
+    UnitsChanged(MaterializedUnitsAwaitedResponse),
 }
 
 struct Messages<'a> {
@@ -113,6 +116,17 @@ impl<'a> Messages<'a> {
         self.arbitrary.entropy().any_u64()
     }
 
+    fn unit_branches(&mut self) -> MaterializedUnitBranches {
+        if self.arbitrary.entropy().flag() {
+            MaterializedUnitBranches::Held {
+                instance: self.number(),
+                branch_changes: self.number(),
+            }
+        } else {
+            MaterializedUnitBranches::Absent
+        }
+    }
+
     fn digest(&mut self) -> [u8; 32] {
         std::array::from_fn(|_| self.arbitrary.entropy().byte())
     }
@@ -128,7 +142,7 @@ impl<'a> Messages<'a> {
     }
 
     fn state(&mut self) -> RuntimeState {
-        let variant = self.arbitrary.entropy().byte() % 9;
+        let variant = self.arbitrary.entropy().byte() % 10;
         let schema = SchemaFingerprint::from_digest(self.digest());
         match variant {
             0 => RuntimeState::BranchAggregated,
@@ -149,6 +163,7 @@ impl<'a> Messages<'a> {
                 schema,
                 model: nervix_models::InferencerModelFingerprint::from_digest(self.digest()),
             },
+            8 => RuntimeState::Reorderer { schema },
             _ => RuntimeState::BranchLru { schema },
         }
     }
@@ -234,6 +249,13 @@ impl<'a> Messages<'a> {
                 sources,
             }
         }
+    }
+
+    fn entity(&mut self) -> nervix_models::NodeRef {
+        nervix_models::NodeRef::new(
+            self.arbitrary.model_kind(),
+            self.arbitrary.rule_name::<ModelName>(),
+        )
     }
 
     fn placement(&mut self) -> StatePlacementEnvelope {
@@ -600,6 +622,37 @@ impl<'a> Messages<'a> {
                 };
                 Message::ForcedPrepared(response)
             }
+            19 => {
+                let count = self.arbitrary.entropy().count(4);
+                let mut units = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let known = if self.arbitrary.entropy().flag() {
+                        Some(self.unit_branches())
+                    } else {
+                        None
+                    };
+                    units.push(AwaitedMaterializedUnit {
+                        domain: self.arbitrary.rule_name(),
+                        entity: self.entity(),
+                        unit: self.unit(),
+                        known,
+                    });
+                }
+                Message::UnitsAwaited(MaterializedUnitsAwaitedRequest { units })
+            }
+            20 => {
+                let count = self.arbitrary.entropy().count(4);
+                let mut changed = Vec::with_capacity(count);
+                for _ in 0..count {
+                    changed.push(ChangedMaterializedUnit {
+                        domain: self.arbitrary.rule_name(),
+                        entity: self.entity(),
+                        unit: self.unit(),
+                        branches: self.unit_branches(),
+                    });
+                }
+                Message::UnitsChanged(MaterializedUnitsAwaitedResponse { changed })
+            }
             _ => {
                 let nanos = self
                     .arbitrary
@@ -785,6 +838,14 @@ impl Message {
                     assert_checkpoint_keys(actual, expected);
                 }
             }
+            // The units are named by domain, relay and unit, which carry no branch key, so the
+            // round trip's complete equality is the whole oracle.
+            Self::UnitsAwaited(m) => {
+                round_trip(executor, MaterializedUnitsAwaitedRequest::CLASS, m).await;
+            }
+            Self::UnitsChanged(m) => {
+                round_trip(executor, MaterializedUnitsAwaitedRequest::CLASS, m).await;
+            }
         }
     }
 
@@ -822,6 +883,8 @@ impl Message {
             }
             Self::Confirm(m) => damaged!(m, ConfirmOwnershipHandoffStateRequest::CLASS),
             Self::CaptureResponse(m) => damaged!(m, CaptureOwnershipHandoffStateRequest::CLASS),
+            Self::UnitsAwaited(m) => damaged!(m, MaterializedUnitsAwaitedRequest::CLASS),
+            Self::UnitsChanged(m) => damaged!(m, MaterializedUnitsAwaitedRequest::CLASS),
         }
     }
 }
@@ -948,6 +1011,7 @@ fn runtime_state_wire_variant_boundaries() {
             model: nervix_models::InferencerModelFingerprint::from_digest([0xa5; 32]),
         },
         RuntimeState::BranchLru { schema },
+        RuntimeState::Reorderer { schema },
     ];
     let values = [
         Value::U8(u8::MAX),
@@ -1247,7 +1311,71 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
             let delivery = DrainWatch::RecordDelivery(RecordDeliveryRequest {
                 coordination: coordination.clone(),
                 domain: domain.clone(),
-                graph_nodes,
+                graph_nodes: graph_nodes.clone(),
+            });
+            let parked = if messages.arbitrary.entropy().flag() {
+                RehearsedParkedRecords::LeftParked
+            } else {
+                RehearsedParkedRecords::Awaited
+            };
+            let rehearsed_records = DrainWatch::PublicationRehearsal(PublicationRehearsalRequest {
+                coordination: coordination.clone(),
+                domain: domain.clone(),
+                revision: messages.number(),
+                step: PublicationRehearsalStep::FinishRecords {
+                    graph_nodes,
+                    parked,
+                },
+            });
+            let shares =
+                match std::num::NonZeroU32::new(u32::from(messages.arbitrary.entropy().byte())) {
+                    Some(shares) => shares,
+                    None => std::num::NonZeroU32::MAX,
+                };
+            let handed_over = (0..=messages.arbitrary.entropy().byte() % 3)
+                .map(|_| {
+                    nervix_models::NodeUnitRef::new(
+                        NodeRef::new(
+                            messages.arbitrary.model_kind(),
+                            messages.arbitrary.rule_name::<ModelName>(),
+                        ),
+                        nervix_models::Unit::partition(u32::from(
+                            messages.arbitrary.entropy().byte(),
+                        )),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let share = if messages.arbitrary.entropy().flag() {
+                RehearsedShare::Whole
+            } else {
+                RehearsedShare::Empty
+            };
+            let first = handed_over
+                .first()
+                .verified("the range names at least one unit")
+                .clone();
+            let rehearsed_state = [
+                PublicationRehearsalStep::CopyState {
+                    unit: first.clone(),
+                    share,
+                },
+                PublicationRehearsalStep::ReadState {
+                    units: handed_over,
+                    shares,
+                    recipient: messages.arbitrary.cluster_node(),
+                },
+                PublicationRehearsalStep::MergeState {
+                    unit: first.clone(),
+                },
+                PublicationRehearsalStep::RecordUnit { unit: first },
+            ]
+            .map(|step| {
+                DrainWatch::PublicationRehearsal(PublicationRehearsalRequest {
+                    coordination: coordination.clone(),
+                    domain: domain.clone(),
+                    revision: messages.number(),
+                    step,
+                })
             });
             let cancel = DrainQuestion::Cancel(coordination.clone());
             let publishing = EmitterPublishingDrainStatusEnvelope {
@@ -1334,6 +1462,7 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                 DrainStatus::StopReport(StopReportAnswer::Unknown),
                 DrainStatus::PartitionTransition(transition_status),
                 DrainStatus::PartitionTransition(PartitionTransitionDrainStatus::default()),
+                DrainStatus::PublicationRehearsal,
             ];
             let failed = messages.failure();
             let release = EntityGateReleaseRequest {
@@ -1371,7 +1500,11 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                     stop_report,
                     transition,
                     delivery,
-                ] {
+                    rehearsed_records,
+                ]
+                .into_iter()
+                .chain(rehearsed_state)
+                {
                     round_trip_drain_frame(&codec, DrainQuestion::Watch(watch)).await;
                 }
                 round_trip_drain_frame(&codec, cancel).await;

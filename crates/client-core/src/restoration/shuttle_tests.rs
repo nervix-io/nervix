@@ -121,6 +121,7 @@ impl Restoring {
                 limits: SessionLimits::DEFAULT,
                 frames,
                 pending: pending.clone(),
+                poison: crate::poison::Poison::default(),
             }),
             // Every timer under a year ends at once in a Shuttle check; the request's silence must
             // never be the event that ends a wait here.

@@ -23,6 +23,9 @@
 # its settings only through a graceful stop and an explicit start of the same container, so every
 # restart keeps its image, volume and address, and every restart and Docker event check applies.
 
+# shellcheck source=utc-time.sh
+source "${script_dir}/utc-time.sh"
+
 # shellcheck source=recovery-scenario.sh
 source "${script_dir}/recovery-scenario.sh"
 # shellcheck source=node-faults.sh
@@ -101,7 +104,7 @@ node_launch_settings() {
     fi
     chmod 0644 "${staged}"
     mv "${staged}" "${directory}/settings.env"
-    jq -nc --arg host "${host}" --arg at "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" \
+    jq -nc --arg host "${host}" --arg at "$(utc_now_rfc3339_ms)" \
         --argjson settings "$(printf '%s\n' "$@" | jq -R 'select(length > 0)' | jq -sc .)" \
         '{host: $host, at: $at, settings: $settings}' >>"${node_launch_dir}/changes.ndjson"
 }
@@ -176,7 +179,7 @@ node_settings_parameter_change() {
     local statement="$2"
     local prefix="$3"
     local started_at started_ms
-    started_at="$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"
+    started_at="$(utc_now_rfc3339_ms)"
     started_ms="$(epoch_ms)"
     local status=0
     cli_host="${host}"

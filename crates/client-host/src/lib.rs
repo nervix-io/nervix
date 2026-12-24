@@ -43,6 +43,7 @@
 mod arrow;
 mod batch;
 mod batch_builder;
+mod boundary;
 mod cancel;
 mod clock_event;
 mod command_reports;
@@ -68,12 +69,14 @@ mod outcome;
 mod producer;
 mod schema;
 mod session;
+mod state_change;
 mod submission;
 mod suggestions;
 
 pub use arrow::ExportedArray;
 pub use batch::Batch;
 pub use batch_builder::BatchBuilder;
+pub use boundary::{SessionBoundary, enter, enter_infallible};
 pub use cancel::Cancel;
 pub use clock_event::{ClockEndReason, ClockEvent, ClockEventKind, ClockState};
 pub use consumer::Consumer;
@@ -93,6 +96,10 @@ pub use outcome::{Disposition, Outcome, RestoreSummary, UploadFailure};
 pub use producer::{Admission, Producer};
 pub use schema::{FieldType, Part, Schema, TypeKind, TypeLevels};
 pub use session::{Execution, Session};
+pub use state_change::{
+    FailedBranchChange, PartitionChangeOutcome, PartitionStateChange, StateChangeCancellation,
+    StateChangeFailure, StateChangeOperation, StateChangeReport,
+};
 pub use submission::{
     BatchDefect, ProcessingFailure, SubmissionOutcome, SubmissionRefusal, SubmissionResult,
     Uncertainty,

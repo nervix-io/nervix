@@ -1780,6 +1780,9 @@ mod tests {
             "SHOW DEDUPLICATOR seen STATE keys WHERE state.txn_id = 21234;",
             "SHOW WINDOW PROCESSOR latency STATE rows WHERE partition = 3 AND state.latency > \
              1000;",
+            "DELETE DEDUPLICATOR seen STATE keys WHERE state.txn_id = 21234;",
+            "DELETE RELAY orders MATERIALIZED STATE record WHERE branch.tenant = 'acme' CANCEL \
+             AFTER 30s;",
             "LOOKUP sites KEY 'edge-7';",
             "ALTER PLACEMENT scoring SET RANK 2;",
             "ALTER PLACEMENT scoring SET POLICY NEUTRAL, DROP RANK;",
@@ -2079,6 +2082,48 @@ mod tests {
                 "{where_input:?} should offer {expected:?}, got {where_suggestions:?}"
             );
         }
+        // A change offers only the tables that accept it, and filters rows with the same scopes.
+        for (input, offered) in [
+            ("DELETE RELAY events MATERIALIZED STATE ", vec!["record"]),
+            ("DELETE DEDUPLICATOR seen STATE ", vec!["keys"]),
+            ("DELETE REORDERER held STATE ", Vec::new()),
+            ("DELETE CORRELATOR settle STATE ", Vec::new()),
+            ("DELETE WINDOW PROCESSOR latency STATE ", Vec::new()),
+            ("DELETE INFERENCER score STATE ", Vec::new()),
+        ] {
+            let mut tables = Vec::new();
+            for offer in offered {
+                tables.push(CompletionExpectation::Literal(offer.to_string()));
+            }
+            assert_eq!(
+                suggest_client_expectations(input, input.len()),
+                tables,
+                "{input:?}"
+            );
+        }
+        let delete_input = "DELETE DEDUPLICATOR seen STATE keys WHERE ";
+        assert_eq!(
+            suggest_client_expectations(delete_input, delete_input.len()),
+            where_suggestions,
+            "a delete selects rows with what a read filters by"
+        );
+        for (input, offered) in [
+            (
+                "DELETE DEDUPLICATOR seen STATE keys ",
+                vec![";", "CANCEL AFTER", "WHERE"],
+            ),
+            (
+                "DELETE DEDUPLICATOR seen STATE keys WHERE state.txn_id = 1 ",
+                vec![";", "CANCEL AFTER"],
+            ),
+        ] {
+            assert_eq!(
+                suggest_client_statement(input, input.len()),
+                offered,
+                "{input:?}"
+            );
+        }
+
         let udf_input = "SHOW DEDUPLICATOR seen STATE keys WHERE UDF::";
         assert!(
             suggest_client_expectations(udf_input, udf_input.len()).contains(

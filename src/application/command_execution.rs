@@ -54,6 +54,7 @@ use super::{
     domain_clock::{current_timestamp, subtract_timestamp_duration},
     maintenance::{LeaderPass, LeaderWork, StepFailure},
     model_mutation::command_error,
+    session::admission::CallingOff,
     session_service::{SessionServiceImpl, conflicting_reference, expired_reference},
     statement_routing::is_persistent_statement,
     subscription::{PendingSessionCommand, SessionCommandOperation, SessionSubscriptions},
@@ -578,8 +579,7 @@ impl SessionServiceImpl {
             if failure.is_fatal() {
                 error!(
                     error = %format_args!("{error:#}"),
-                    "failed to reclaim retained command execution history; not retried until a \
-                     later tenure or a restart"
+                    "failed to reclaim retained command execution history"
                 );
             } else {
                 warn!(error = %format_args!("{error:#}"), "failed to reclaim retained command execution history");
@@ -657,8 +657,7 @@ impl SessionServiceImpl {
                 error!(
                     reference = %execution.reference,
                     error = %result.message,
-                    "failed to resume command execution; not retried until a later tenure or a \
-                     restart"
+                    "failed to resume command execution"
                 );
             }
             return Some(failure);
@@ -673,8 +672,7 @@ impl SessionServiceImpl {
                     error!(
                         reference = %execution.reference,
                         error = %unfinished.result.message,
-                        "failed to record resumed command execution; not retried until a later \
-                         tenure or a restart"
+                        "failed to record resumed command execution"
                     );
                 }
                 if !command_awaits_recovery(&unfinished.result) {
@@ -1084,6 +1082,11 @@ impl SessionServiceImpl {
                 existed_at_admission,
                 state,
             } => {
+                #[cfg(all(
+                    feature = "testing",
+                    not(any(feature = "shuttle", feature = "turmoil"))
+                ))]
+                super::process::panic_testing::panic_creating_domain_if_asked(state.id.as_str());
                 let Some(mutation) = execution.domain_mutation(&state.id) else {
                     return command_error(format!(
                         "durable domain creation lost mutation ownership for '{}'",
@@ -1221,6 +1224,7 @@ impl SessionServiceImpl {
                     return Box::pin(self.process_session_command_operations(
                         vec![SessionCommandOperation::Execute(command)],
                         subscriptions,
+                        CallingOff::Never,
                         &mut super::command_result::discard_command_record,
                     ))
                     .await;

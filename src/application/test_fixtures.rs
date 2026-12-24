@@ -24,7 +24,7 @@ use nervix_consensus::{
 };
 use nervix_execution::Executor;
 use nervix_interconnect::{
-    ReceivedEnvelope, TlsConfigBundle, Transport, TransportClock, TransportOptions,
+    IncomingEnvelopes, TlsConfigBundle, Transport, TransportClock, TransportOptions,
 };
 use nervix_models::{
     AckMode, ClusterNodeName, CommandExecutionReference, CreateDeduplicator, CreateEmitter,
@@ -38,7 +38,7 @@ use nervix_models::{
 };
 use nervix_primitives::{
     collections::DashMap,
-    sync::{Arc, CancellationToken, StdArc, mpsc},
+    sync::{Arc, CancellationToken, StdArc},
     unmodeled::sync::atomic::{AtomicU64, Ordering},
 };
 use nonzero_ext::nonzero;
@@ -233,7 +233,7 @@ impl TestCertificateAuthority {
         addr: SocketAddr,
         options: TransportOptions,
         executor: Executor,
-    ) -> (Transport, mpsc::Receiver<ReceivedEnvelope>) {
+    ) -> (Transport, IncomingEnvelopes) {
         let files = self.issue(cluster_id, node_id);
         let tls = TlsConfigBundle::from_pem_files(
             &files.ca,
@@ -450,6 +450,7 @@ fn test_session_service(
             client_endpoint_availability,
             interconnect,
             drain_peers: Default::default(),
+            state_change_runs: Default::default(),
             completion_exchanges: super::completion::CompletionExchanges::new(),
             domain_clock_attachments: super::domain_clock::DomainClockAttachments::new(
                 application_progress.identity(),
@@ -833,6 +834,9 @@ pub(in crate::application) async fn build_test_service_inner(
         raft_timings: RaftTimings::resolve(Some(Duration::from_millis(25)))
             .expect("the fixture's Raft heartbeat is valid"),
         raft_retention: RaftRetentionSettings::default(),
+        database_failures: nervix_models::LocalDatabaseFailures::unowned(
+            nervix_models::LocalDatabase::Consensus,
+        ),
         largest_membership: crate::cluster::LARGEST_MEMBERSHIP,
     };
     #[cfg(feature = "testing")]

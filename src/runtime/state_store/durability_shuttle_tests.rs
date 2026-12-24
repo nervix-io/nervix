@@ -13,7 +13,6 @@
 
 // Unmodeled atomics are not Shuttle scheduling points, so each record below changes in the same
 // scheduling step as the operation it records.
-use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_primitives::{
@@ -26,7 +25,10 @@ use nervix_primitives::{
 use nervix_recovery::Discarded as _;
 
 use super::{DurabilityBarrier, DurabilityRound};
-use crate::runtime::state_store::RuntimePersistenceError;
+use crate::{
+    local_database::{StoreFailures, testing::RecordedFailures},
+    runtime::state_store::RuntimePersistenceError,
+};
 
 const MODEL_TASK_JOINS: &str =
     "Shuttle fails the whole execution when a model task panics, so no join observes one";
@@ -57,6 +59,8 @@ struct BarrierRecord {
     /// The storage jobs started so far, which the model joins before it ends, as no job outlives
     /// the node that runs it.
     jobs: Mutex<Vec<JoinHandle<()>>>,
+    /// What the rounds reported to the node about failed flushes.
+    reported: StdArc<RecordedFailures>,
 }
 
 impl BarrierRecord {
@@ -69,6 +73,27 @@ impl BarrierRecord {
             failing,
             failed: StdAtomicBool::new(false),
             jobs: Mutex::new(Vec::new()),
+            reported: RecordedFailures::new(),
+        }
+    }
+
+    /// A round whose flush failed reported it once, whether or not any writer still waited for
+    /// it, and no other round reported anything.
+    fn assert_reported(&self) {
+        let reported = self.reported.failures();
+        match self.failing {
+            FailingRound::None => {
+                assert_eq!(reported, [], "a round reported a flush that succeeded")
+            }
+            FailingRound::First => {
+                let [failure] = reported[..] else {
+                    panic!("the failed flush is reported exactly once: {reported:?}");
+                };
+                assert_eq!(
+                    failure.operation,
+                    nervix_models::LocalDatabaseOperation::Sync
+                );
+            }
         }
     }
 
@@ -94,16 +119,22 @@ impl BarrierRecord {
         let started = self.started.fetch_add(1, StdOrdering::SeqCst);
         nervix_primitives::task::yield_now().await;
         drop(running);
+        let failures = StoreFailures::new(
+            self.reported.handle(nervix_models::LocalDatabase::Node),
+            nervix_models::LocalDatabaseStore::RuntimeState,
+        );
         if started == 0
             && let FailingRound::First = self.failing
         {
             self.failed.store(true, StdOrdering::SeqCst);
-            round.failed();
-            return Err(Report::new(RuntimePersistenceError::Synchronize));
+            // The production outcome of a flush the disk failed: reported, then refused.
+            let flushed = Err(fjall::Error::Io(std::io::Error::from_raw_os_error(
+                libc::EIO,
+            )));
+            return round.finish(flushed, &failures);
         }
         self.durable.fetch_max(covered_writes, StdOrdering::SeqCst);
-        round.succeeded();
-        Ok(())
+        round.finish(Ok(()), &failures)
     }
 }
 
@@ -233,6 +264,7 @@ fn writers_share_synchronizations(failing: FailingRound) {
                 "a write after a failed synchronization was reported durable"
             );
         }
+        record.assert_reported();
     });
 }
 
@@ -327,6 +359,7 @@ fn a_synchronization_outliving_its_abandoned_writer_keeps_the_barrier(failing: F
         abandoning.await.assured(MODEL_TASK_JOINS);
         waiting.await.assured(MODEL_TASK_JOINS);
         record.join_jobs().await;
+        record.assert_reported();
     });
 }
 

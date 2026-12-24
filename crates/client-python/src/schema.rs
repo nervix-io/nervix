@@ -30,46 +30,53 @@ pub(crate) struct Level {
 impl Level {
     #[new]
     #[pyo3(signature = (field_type, length = 0, precision = None, scale = None))]
-    fn new(field_type: FieldType, length: u32, precision: Option<u8>, scale: Option<u8>) -> Self {
-        Self {
+    fn new(
+        field_type: FieldType,
+        length: u32,
+        precision: Option<u8>,
+        scale: Option<u8>,
+    ) -> PyResult<Self> {
+        crate::errors::guarded_value(None, || Self {
             field_type,
             length,
             precision,
             scale,
-        }
+        })
     }
 
     #[getter(r#type)]
-    fn field_type(&self) -> FieldType {
-        self.field_type
+    fn field_type(&self) -> PyResult<FieldType> {
+        crate::errors::guarded_value(None, || self.field_type)
     }
 
     #[getter]
-    fn length(&self) -> u32 {
-        self.length
+    fn length(&self) -> PyResult<u32> {
+        crate::errors::guarded_value(None, || self.length)
     }
 
     /// The digits a `DECIMAL` level holds in all, or `None` for any other level.
     #[getter]
-    fn precision(&self) -> Option<u8> {
-        self.precision
+    fn precision(&self) -> PyResult<Option<u8>> {
+        crate::errors::guarded_value(None, || self.precision)
     }
 
     /// The digits after the point a `DECIMAL` level holds, or `None` for any other level.
     #[getter]
-    fn scale(&self) -> Option<u8> {
-        self.scale
+    fn scale(&self) -> PyResult<Option<u8>> {
+        crate::errors::guarded_value(None, || self.scale)
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        let field_type = Bound::new(py, self.field_type)?;
-        let field_type = field_type.as_any().repr()?;
-        if let (Some(precision), Some(scale)) = (self.precision, self.scale) {
-            return Ok(format!(
-                "Level({field_type}, precision={precision}, scale={scale})"
-            ));
-        }
-        Ok(format!("Level({field_type}, {})", self.length))
+        crate::errors::guarded(None, || {
+            let field_type = Bound::new(py, self.field_type)?;
+            let field_type = field_type.as_any().repr()?;
+            if let (Some(precision), Some(scale)) = (self.precision, self.scale) {
+                return Ok(format!(
+                    "Level({field_type}, precision={precision}, scale={scale})"
+                ));
+            }
+            Ok(format!("Level({field_type}, {})", self.length))
+        })
     }
 }
 
@@ -102,42 +109,48 @@ pub(crate) struct Field {
 #[pymethods]
 impl Field {
     #[getter]
-    fn name(&self) -> &str {
-        self.field.name.as_str()
+    fn name(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.field.name.as_str())
     }
 
     /// The type of the field's own level: its scalar, or the kind of list it is.
     #[getter(r#type)]
-    fn field_type(&self) -> FieldType {
-        FieldType::from(host::FieldType::from(&self.field.ty))
+    fn field_type(&self) -> PyResult<FieldType> {
+        crate::errors::guarded_value(None, || {
+            FieldType::from(host::FieldType::from(&self.field.ty))
+        })
     }
 
     /// The levels of the field's type, from the field's own type down to its innermost scalar.
     #[getter]
-    fn levels(&self) -> Vec<Level> {
-        let mut levels = Vec::new();
-        let mut ty = &self.field.ty;
-        loop {
-            levels.push(Level::of(ty));
-            match ty {
-                ParseAsType::Array { element, .. } | ParseAsType::Vec { element } => ty = element,
-                _ => return levels,
+    fn levels(&self) -> PyResult<Vec<Level>> {
+        crate::errors::guarded_value(None, || {
+            let mut levels = Vec::new();
+            let mut ty = &self.field.ty;
+            loop {
+                levels.push(Level::of(ty));
+                match ty {
+                    ParseAsType::Array { element, .. } | ParseAsType::Vec { element } => {
+                        ty = element
+                    }
+                    _ => return levels,
+                }
             }
-        }
+        })
     }
 
     #[getter]
-    fn nullable(&self) -> bool {
-        self.field.optional
+    fn nullable(&self) -> PyResult<bool> {
+        crate::errors::guarded_value(None, || self.field.optional)
     }
 
     #[getter]
-    fn sensitive(&self) -> bool {
-        self.field.sensitive
+    fn sensitive(&self) -> PyResult<bool> {
+        crate::errors::guarded_value(None, || self.field.sensitive)
     }
 
-    fn __repr__(&self) -> String {
-        format!("Field({:?})", self.field.name.as_str())
+    fn __repr__(&self) -> PyResult<String> {
+        crate::errors::guarded_value(None, || format!("Field({:?})", self.field.name.as_str()))
     }
 }
 
@@ -171,20 +184,20 @@ impl Schema {
 impl Schema {
     /// The fields of every row.
     #[getter]
-    fn fields(&self) -> Vec<Field> {
-        self.part(Part::Rows)
+    fn fields(&self) -> PyResult<Vec<Field>> {
+        crate::errors::guarded_value(None, || self.part(Part::Rows))
     }
 
     /// The fields of the branch key, which an unparametrized relay's rows do not have.
     #[getter]
-    fn key_fields(&self) -> Vec<Field> {
-        self.part(Part::BranchKey)
+    fn key_fields(&self) -> PyResult<Vec<Field>> {
+        crate::errors::guarded_value(None, || self.part(Part::BranchKey))
     }
 
     /// The name of the parametrizer the rows' branch belongs to, or `None` for an unparametrized relay.
     #[getter]
-    fn parametrizer(&self) -> Option<&str> {
-        self.schema.parametrizer()
+    fn parametrizer(&self) -> PyResult<Option<&str>> {
+        crate::errors::guarded_value(None, || self.schema.parametrizer())
     }
 }
 
@@ -206,10 +219,10 @@ impl Fields {
 #[pymethods]
 impl Fields {
     #[new]
-    fn new() -> Self {
-        Self {
+    fn new() -> PyResult<Self> {
+        crate::errors::guarded_value(None, || Self {
             fields: host::Fields::default(),
-        }
+        })
     }
 
     /// Starts a field whose type begins with `field_type`. Only a fixed-size list has a length.
@@ -223,29 +236,33 @@ impl Fields {
         nullable: bool,
         sensitive: bool,
     ) -> PyResult<()> {
-        let added = self.fields.add(
-            name,
-            host::FieldType::from(field_type),
-            length,
-            nullable,
-            sensitive,
-        );
-        match added {
-            Ok(()) => Ok(()),
-            Err(failure) => Err(errors::raise(py, failure)),
-        }
+        crate::errors::guarded(None, || {
+            let added = self.fields.add(
+                name,
+                host::FieldType::from(field_type),
+                length,
+                nullable,
+                sensitive,
+            );
+            match added {
+                Ok(()) => Ok(()),
+                Err(failure) => Err(errors::raise(py, failure)),
+            }
+        })
     }
 
     /// Adds the element of the innermost list of the last field.
     #[pyo3(signature = (field_type, length = 0))]
     fn element(&mut self, py: Python<'_>, field_type: FieldType, length: u32) -> PyResult<()> {
-        let added = self
-            .fields
-            .element(host::FieldType::from(field_type), length);
-        match added {
-            Ok(()) => Ok(()),
-            Err(failure) => Err(errors::raise(py, failure)),
-        }
+        crate::errors::guarded(None, || {
+            let added = self
+                .fields
+                .element(host::FieldType::from(field_type), length);
+            match added {
+                Ok(()) => Ok(()),
+                Err(failure) => Err(errors::raise(py, failure)),
+            }
+        })
     }
 
     /// Adds a field of a `DECIMAL` of `precision` digits, `scale` of them after the point.
@@ -259,22 +276,26 @@ impl Fields {
         nullable: bool,
         sensitive: bool,
     ) -> PyResult<()> {
-        let added = self
-            .fields
-            .add_decimal(name, precision, scale, nullable, sensitive);
-        match added {
-            Ok(()) => Ok(()),
-            Err(failure) => Err(errors::raise(py, failure)),
-        }
+        crate::errors::guarded(None, || {
+            let added = self
+                .fields
+                .add_decimal(name, precision, scale, nullable, sensitive);
+            match added {
+                Ok(()) => Ok(()),
+                Err(failure) => Err(errors::raise(py, failure)),
+            }
+        })
     }
 
     /// Adds a `DECIMAL` of `precision` digits, `scale` of them after the point, as the element of
     /// the innermost list of the last field.
     fn element_decimal(&mut self, py: Python<'_>, precision: u8, scale: u8) -> PyResult<()> {
-        match self.fields.element_decimal(precision, scale) {
-            Ok(()) => Ok(()),
-            Err(failure) => Err(errors::raise(py, failure)),
-        }
+        crate::errors::guarded(None, || {
+            match self.fields.element_decimal(precision, scale) {
+                Ok(()) => Ok(()),
+                Err(failure) => Err(errors::raise(py, failure)),
+            }
+        })
     }
 }
 

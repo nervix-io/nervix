@@ -2,20 +2,22 @@
 //! partition and its repair interrupt them.
 //!
 //! Layer: test harness outside the product layer order.
-//! - **Owns.** One holding unit's owner and one claimant exchanging the production
-//!   partition-transition requests, the holder's kept and forgotten key, the reply hold and
-//!   partition between them, and the claim outcomes the claimant observes.
+//! - **Owns.** One holding relay unit's owner and one claimant exchanging the production state claims
+//!   and the holdings question, the holder's kept and forgotten key, the reply hold and partition
+//!   between them, and the claim outcomes the claimant observes.
 //! - **Depends on.** The authenticated transport fixture and the production claim shapes and their
 //!   deadline.
 //! - **Must not know.** How a server parks input, stops a branch or installs moved state.
 
 use nervix_interconnect::{
-    PartitionClaimOutcome, PartitionClaimStep, PartitionClaimSubject, PartitionTransitionAnswer,
-    PartitionTransitionRequest, PartitionTransitionResponse, ReleasedKey, ReleasedRow,
+    PartitionClaimOutcome, PartitionClaimStep, PartitionClaimSubject, PartitionHoldingsRequest,
+    PartitionHoldingsResponse, PartitionTransitionAnswer, PartitionTransitionRequest,
+    PartitionTransitionResponse, ReleasedKey, ReleasedRow, StateClaimRequest,
+    UnitPartitionHoldings,
 };
 use nervix_models::{
-    NodeRef, ParametrizerName, PartitionEpochNumber, RemoteRuntimeField,
-    RemoteRuntimeRecordMetadata, RemoteRuntimeValue, Timestamp, Unit,
+    CheckpointLineage, HolderStart, NodeRef, ParametrizerName, PartitionEpochNumber,
+    RemoteRuntimeField, RemoteRuntimeRecordMetadata, RemoteRuntimeValue, Timestamp, Unit,
 };
 use nervix_primitives::time::Instant;
 
@@ -80,22 +82,28 @@ fn key() -> nervix_models::RemoteBranchKey {
     }]))
 }
 
-fn claim(step: PartitionClaimStep) -> PartitionTransitionRequest {
-    PartitionTransitionRequest::Claim {
+fn claim(step: PartitionClaimStep) -> StateClaimRequest {
+    StateClaimRequest(PartitionTransitionRequest::Claim {
         subject: subject(),
         key: key(),
         step,
-    }
+    })
 }
 
 /// The row the holder releases: the same every time it is asked, since it keeps the row until it
-/// is told to forget it.
-fn released_row() -> ReleasedRow {
-    ReleasedRow {
-        batch: vec![0xff, 0xff, 0xff, 0xff, 7, 11, 13],
-        metadata: RemoteRuntimeRecordMetadata {
-            ingested_at_low_watermark: Timestamp::from_unix_nanos(10),
-            ingested_at_high_watermark: Timestamp::from_unix_nanos(20),
+/// is told to forget it and does not start anew meanwhile.
+fn released_row() -> PartitionClaimOutcome {
+    PartitionClaimOutcome::Released {
+        key: ReleasedKey::Row(ReleasedRow {
+            batch: vec![0xff, 0xff, 0xff, 0xff, 7, 11, 13],
+            metadata: RemoteRuntimeRecordMetadata {
+                ingested_at_low_watermark: Timestamp::from_unix_nanos(10),
+                ingested_at_high_watermark: Timestamp::from_unix_nanos(20),
+            },
+        }),
+        start: HolderStart {
+            lineage: CheckpointLineage::new(4),
+            sequence: 1,
         },
     }
 }
@@ -215,8 +223,8 @@ fn claim_through_hold_and_partition(run: ScenarioRun) -> Result<(), SimulationEr
                     let (first_reply_held, first_reply_held_rx) = watch::channel(true);
                     let handled = holding.clone();
                     transport
-                        .register_handler::<PartitionTransitionRequest, _, _>(
-                            move |_context, request| {
+                        .register_handler::<StateClaimRequest, _, _>(
+                            move |_context, StateClaimRequest(request)| {
                                 let holding = handled.clone();
                                 let mut held = first_reply_held_rx.clone();
                                 async move {
@@ -242,11 +250,7 @@ fn claim_through_hold_and_partition(run: ScenarioRun) -> Result<(), SimulationEr
                                                     .assured("the holder keeps its reply hold");
                                             }
                                             if kept {
-                                                PartitionTransitionAnswer::Claim(
-                                                    PartitionClaimOutcome::Released(
-                                                        ReleasedKey::Row(released_row()),
-                                                    ),
-                                                )
+                                                PartitionTransitionAnswer::Claim(released_row())
                                             } else {
                                                 PartitionTransitionAnswer::Claim(
                                                     PartitionClaimOutcome::NotHeld,
@@ -265,19 +269,6 @@ fn claim_through_hold_and_partition(run: ScenarioRun) -> Result<(), SimulationEr
                                                 PartitionClaimOutcome::Forgotten,
                                             )
                                         }
-                                        PartitionTransitionRequest::Holdings { .. } => {
-                                            let pending = u64::from(holding.borrow().kept);
-                                            PartitionTransitionAnswer::Holdings(vec![
-                                                nervix_interconnect::UnitPartitionHoldings {
-                                                    entity: subject().entity,
-                                                    unit: subject().holder,
-                                                    counts: nervix_models::UnitPartitionCounts {
-                                                        held: pending,
-                                                        ..Default::default()
-                                                    },
-                                                },
-                                            ])
-                                        }
                                         PartitionTransitionRequest::CatalogShard { .. } => {
                                             PartitionTransitionAnswer::CatalogShard(
                                                 nervix_interconnect::PartitionCatalogShard {
@@ -292,6 +283,26 @@ fn claim_through_hold_and_partition(run: ScenarioRun) -> Result<(), SimulationEr
                             },
                         )
                         .assured("the fixture registers its claim handler once");
+                    let observed = holding.clone();
+                    transport
+                        .register_handler::<PartitionHoldingsRequest, _, _>(
+                            move |_context, _request| {
+                                let held = u64::from(observed.borrow().kept);
+                                async move {
+                                    PartitionHoldingsResponse {
+                                        units: vec![UnitPartitionHoldings {
+                                            entity: subject().entity,
+                                            unit: subject().holder,
+                                            counts: nervix_models::UnitPartitionCounts {
+                                                held,
+                                                ..Default::default()
+                                            },
+                                        }],
+                                    }
+                                }
+                            },
+                        )
+                        .assured("the fixture registers its holdings handler once");
                     answer_liveness(&transport);
                     transport.replace_live_nodes(&live());
                     ready.send_replace(true);
@@ -388,9 +399,7 @@ fn claim_through_hold_and_partition(run: ScenarioRun) -> Result<(), SimulationEr
                     };
                     assert_eq!(
                         released.result,
-                        Ok(PartitionTransitionAnswer::Claim(
-                            PartitionClaimOutcome::Released(ReleasedKey::Row(released_row()))
-                        )),
+                        Ok(PartitionTransitionAnswer::Claim(released_row())),
                         "a release asked again answers the row the holder kept"
                     );
                     trace.record(CLAIMANT, "takes the kept row from a second release");
@@ -440,7 +449,7 @@ fn claim_through_hold_and_partition(run: ScenarioRun) -> Result<(), SimulationEr
                     let holdings = transport
                         .request(
                             &holder,
-                            PartitionTransitionRequest::Holdings {
+                            PartitionHoldingsRequest {
                                 domain: subject().domain,
                                 parametrizer: ParametrizerName::parse("by_tenant")
                                     .assured("valid fixture branch"),
@@ -449,10 +458,8 @@ fn claim_through_hold_and_partition(run: ScenarioRun) -> Result<(), SimulationEr
                         )
                         .await
                         .assured("the repaired holder answers its holdings");
-                    let Ok(PartitionTransitionAnswer::Holdings(units)) = holdings.result else {
-                        panic!("the holder answered its holdings with another answer");
-                    };
-                    let pending = units
+                    let pending = holdings
+                        .units
                         .iter()
                         .map(|unit| {
                             unit.counts

@@ -5,8 +5,7 @@
 //!   which each takes it, the execution budgets the nodes register to be filled at once, and the
 //!   memory each fill holds.
 //! - **Depends on.** Vocabulary identities and the node's execution budgets.
-//! - **Must not know.** Relays, deliveries, acknowledgement watches, record storage or the
-//!   interconnect protocol.
+//! - **Must not know.** Relays, deliveries, record storage or the interconnect protocol.
 
 use meticulous::OptionExt as _;
 use nervix_execution::{Executor, MemoryClass, Reservation};
@@ -30,9 +29,9 @@ pub(super) enum RelayMemoryFill {
 /// Where in its relay work a node takes the free relay memory an armed fill names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RelayMemoryFillPoint {
-    /// Just before the node charges the acknowledgement watches of the next delivery another node
-    /// sends it.
-    AcknowledgementWatches,
+    /// Just before the node decodes the next delivery another node sends it whose rows it reports
+    /// the acknowledgements of. The delivery's grant already took all the relay memory it needs.
+    Decoding,
     /// Just before the node stores the acknowledgement records of the next delivery it sends
     /// another node.
     RecordStorage,
@@ -58,16 +57,13 @@ impl FaultInjection {
             .insert(node_id.clone(), executor.clone());
     }
 
-    /// Arms `node_id` to take all of its free relay memory just before it charges the
-    /// acknowledgement watches of the next delivery another node sends it, and to hold that memory
+    /// Arms `node_id` to take all of its free relay memory just before it decodes the next delivery
+    /// another node sends it whose rows it reports the acknowledgements of, and to hold that memory
     /// until the scenario releases it.
-    pub fn fill_relay_memory_before_next_acknowledgement_watches_on(
-        &self,
-        node_id: ClusterNodeName,
-    ) {
+    pub fn fill_relay_memory_before_next_decoding_on(&self, node_id: ClusterNodeName) {
         self.inner.relay_memory_fills.insert(
             node_id,
-            RelayMemoryFill::Armed(RelayMemoryFillPoint::AcknowledgementWatches),
+            RelayMemoryFill::Armed(RelayMemoryFillPoint::Decoding),
         );
     }
 
@@ -121,27 +117,23 @@ impl FaultInjection {
     }
 
     /// Takes all of `node_id`'s free relay memory, once, when a scenario armed the fill before the
-    /// node charges acknowledgement watches.
+    /// node decodes a delivery.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
             bounded,
-            reason = "the scenario fills a node's relay memory only before the first watches the \
-                      node charges after the fill was armed",
+            reason = "the scenario fills a node's relay memory only before the first delivery the \
+                      node decodes after the fill was armed",
             key = "one test node's armed relay memory fill",
             bound = "one keyed entry and one charge of the free room; no guard across await"
         )
     )]
-    pub(crate) fn fill_relay_memory_before_acknowledgement_watches_if_armed(
+    pub(crate) fn fill_relay_memory_before_decoding_if_armed(
         &self,
         node_id: &ClusterNodeName,
         executor: &Executor,
     ) {
-        self.fill_relay_memory_at(
-            node_id,
-            executor,
-            RelayMemoryFillPoint::AcknowledgementWatches,
-        );
+        self.fill_relay_memory_at(node_id, executor, RelayMemoryFillPoint::Decoding);
     }
 
     /// Takes all of `node_id`'s free relay memory, once, when a scenario armed the fill before the

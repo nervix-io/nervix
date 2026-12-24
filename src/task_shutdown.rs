@@ -2,80 +2,68 @@
 //!
 //! Layer: data plane and control plane, over the tasks both of them spawn.
 //!
-//! - **Owns.** The one reading of a [`JoinError`] a shutdown path is allowed to make: which
-//!   outcomes the shutdown asked for, and which one is a defect that has to stay visible.
-//! - **Depends on.** Tokio's join handles and the tracing macros. Nothing about what the joined
-//!   task was doing.
+//! - **Owns.** Joining a task a shutdown path stopped: accepting its cancellation, and recording
+//!   how the task it names ended.
+//! - **Depends on.** The primitive boundary's join handles and the tracing macros. Nothing about
+//!   what the joined task was doing.
 //! - **Must not know.** Domains, branches, relays, or any entity a task belongs to. A caller that
 //!   needs those in the record logs them itself.
 //!
-//! Awaiting a handle can fail two ways, and they are not the same failure. A handle that was
-//! aborted resolves to a cancellation, which is precisely the outcome the abort asked for and
-//! carries nothing a caller did not already know. A panic is the opposite: the task died on its
-//! own, the join is the last place that fact exists, and discarding it loses the only evidence the
-//! node has that its own invariant broke.
-//!
-//! Dropping the join result with `let _` collapses the two into silence. These methods keep them
-//! apart.
+//! Awaiting a handle ends in what the task finished with, or in its cancellation, which is
+//! precisely the outcome an abort asked for and carries nothing a caller did not already know. A
+//! task's panic is never an outcome of the join: it ends the process where it starts, and where no
+//! panic endpoint is installed the join re-raises it in the task that awaits it.
 
-use nervix_primitives::task::{JoinError, JoinHandle};
-use tracing::error;
+use nervix_primitives::task::{AbortOnDropHandle, Cancelled, JoinHandle};
+use tracing::trace;
 
 /// Joining a task the node is stopping on purpose.
 pub(crate) trait JoinShutdown {
-    /// Await a task that has been asked to stop, reporting a panic and accepting a cancellation.
-    ///
-    /// `task` names what was joined so the report identifies it without the caller having to log
-    /// separately.
+    /// Await a task that has been asked to stop, accepting its cancellation. `task` names what was
+    /// joined in the trace record of its end.
     async fn join_after_shutdown(self, task: &str);
 }
 
 impl<T> JoinShutdown for JoinHandle<T> {
     async fn join_after_shutdown(self, task: &str) {
-        if let Err(error) = self.await {
-            report_join_failure(&error, task);
-        }
+        record_end(&self.await, task);
     }
 }
 
 impl<T> JoinShutdown for &mut JoinHandle<T> {
     async fn join_after_shutdown(self, task: &str) {
-        if let Err(error) = self.await {
-            report_join_failure(&error, task);
-        }
+        record_end(&self.await, task);
+    }
+}
+
+impl<T> JoinShutdown for &mut AbortOnDropHandle<T> {
+    async fn join_after_shutdown(self, task: &str) {
+        record_end(&self.await, task);
     }
 }
 
 /// Joining a task the node is stopping on purpose, for what it finished with.
 pub(crate) trait JoinOutputShutdown<T> {
-    /// Await a task that has been asked to stop and return what it finished with, reporting a
-    /// panic and accepting a cancellation. `None` when it finished with neither, because it was
-    /// cancelled or it panicked.
+    /// Await a task that has been asked to stop and return what it finished with, or `None` when
+    /// it was cancelled first.
     async fn output_after_shutdown(self, task: &str) -> Option<T>;
 }
 
 impl<T> JoinOutputShutdown<T> for JoinHandle<T> {
     async fn output_after_shutdown(self, task: &str) -> Option<T> {
-        match self.await {
-            Ok(output) => Some(output),
-            Err(error) => {
-                report_join_failure(&error, task);
-                None
-            }
-        }
+        let joined = self.await;
+        record_end(&joined, task);
+        joined.ok()
     }
 }
 
-/// Report a join failure at the severity its cause deserves.
-///
-/// A cancellation is the shutdown working, so it is left unreported. A panic escaped a task the
-/// node owns, which is a broken invariant the node could not turn into an error, and `error` is
-/// the level that says so.
-fn report_join_failure(error: &JoinError, task: &str) {
-    if error.is_cancelled() {
-        return;
+/// Records how a stopped task ended. A cancellation is the shutdown working, so neither ending is
+/// more than a trace.
+fn record_end<T>(joined: &Result<T, Cancelled>, task: &str) {
+    match joined {
+        Ok(_) => trace!(task, "joined a task that finished before it stopped"),
+        Err(Cancelled) => trace!(task, "joined a task its cancellation stopped"),
     }
-    error!(%error, task, "task panicked before the node could join it");
 }
 
 #[cfg(test)]
@@ -118,23 +106,6 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn a_panicking_task_is_reported_when_it_is_joined() {
-        let handle = nervix_primitives::task::spawn(async {
-            panic!("the task broke its own invariant");
-        });
-
-        let logs = join_capturing(handle, "panicking task").await;
-        assert!(
-            logs.contains("task panicked before the node could join it"),
-            "a panic must survive the join, got: {logs}"
-        );
-        assert!(
-            logs.contains("panicking task"),
-            "the report must name the task, got: {logs}"
-        );
-    }
-
-    #[nervix_primitives::test]
     async fn a_task_that_finished_is_joined_without_a_report() {
         let handle = nervix_primitives::task::spawn(async {});
 
@@ -155,24 +126,5 @@ mod tests {
         let aborted = capture(aborted.output_after_shutdown("aborted task")).await;
         assert_eq!(aborted.output, None);
         assert_eq!(aborted.logs, "", "a cancellation is the shutdown working");
-
-        fn broken_invariant() -> u8 {
-            panic!("the task broke its own invariant");
-        }
-        let panicking = nervix_primitives::task::spawn(async { broken_invariant() });
-        let panicking = capture(panicking.output_after_shutdown("panicking task")).await;
-        assert_eq!(panicking.output, None);
-        assert!(
-            panicking
-                .logs
-                .contains("task panicked before the node could join it"),
-            "a panic must survive the join, got: {}",
-            panicking.logs
-        );
-        assert!(
-            panicking.logs.contains("panicking task"),
-            "the report must name the task, got: {}",
-            panicking.logs
-        );
     }
 }

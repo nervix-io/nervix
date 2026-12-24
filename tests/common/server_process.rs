@@ -72,7 +72,7 @@ use super::{
     node_startup::{NODE_START_ATTEMPTS, StartupPorts},
     phase_deadline::PhaseDeadline,
     port_pool::{next_port, next_ports, release_test_ports},
-    process_observation::ProcessObservation,
+    process_observation::{PipeWait, ProcessObservation},
     process_program::{SERVER_PROGRAM, scenario_executable, server_command},
     process_report::reported_context,
     server_executable::{PreparedExecutable, ServerExecutable},
@@ -186,6 +186,14 @@ pub(crate) enum ServerProcessOption {
     ShutdownTimeout(Duration),
     /// Arm both service-ending controls at separate paths in each child process's private directory.
     FatalShutdownTriggers,
+    /// Arm the native panic controls: each child process watches its private directory for the
+    /// owner a scenario asks to panic.
+    NativePanicTriggers,
+    /// Let a scenario fail `operation`, a local database operation named
+    /// `<database>:<store>:<operation>`, once in the process it chooses, and break a flush of that
+    /// process's node database in the background. Both wait for their trigger in the process's
+    /// private directory.
+    LocalDatabaseFailures { operation: Option<String> },
     /// Arm, in each child process's private directory, the trigger whose file holds the first
     /// registry view build of the next start between two domains.
     RegistryViewBuildHold,
@@ -251,6 +259,10 @@ pub(crate) enum TraceCollectorEndpoint {
     /// `NERVIX_NODE_TRACE_EXPORT_OTLP_ENDPOINT`, the option's environment twin.
     EnvironmentTwin(String),
 }
+
+/// The private trigger files of [`ServerProcessOption::LocalDatabaseFailures`].
+const LOCAL_DATABASE_TRIGGER: &str = "fail-local-database";
+const LOCAL_DATABASE_BACKGROUND_TRIGGER: &str = "fail-local-database-background";
 
 /// The option that provisions the default user's initial password, which the fixture writes
 /// unless a scenario writes it itself.
@@ -339,6 +351,23 @@ impl ServerProcessOption {
                     .env(
                         "NERVIX_TEST_NODE_FILE_FAULT_TRIGGER",
                         root.join(NODE_FILE_FAULT_TRIGGER),
+                    );
+            }
+            Self::NativePanicTriggers => {
+                command.env("NERVIX_TEST_PANIC_TRIGGERS", root);
+            }
+            Self::LocalDatabaseFailures { operation } => {
+                if let Some(operation) = operation {
+                    command.env("NERVIX_TEST_LOCAL_DATABASE_FAILURE", operation);
+                }
+                command
+                    .env(
+                        "NERVIX_TEST_LOCAL_DATABASE_TRIGGER",
+                        root.join(LOCAL_DATABASE_TRIGGER),
+                    )
+                    .env(
+                        "NERVIX_TEST_LOCAL_DATABASE_BACKGROUND_TRIGGER",
+                        root.join(LOCAL_DATABASE_BACKGROUND_TRIGGER),
                     );
             }
             Self::RegistryViewBuildHold => {
@@ -1613,19 +1642,18 @@ impl ServerProcess {
         nix::unistd::mkfifo(key, Mode::S_IRUSR | Mode::S_IWUSR).map_err(io::Error::from)
     }
 
-    /// Waits until a thread of the process waits to open a FIFO that nothing writes to, in the
-    /// kernel's `wait_for_partner`, for at most the log budget.
-    pub(crate) async fn wait_for_a_thread_opening_a_fifo(&self) -> io::Result<()> {
+    /// Waits until a pipe holds a thread of the process as `wait` says, for at most the log budget.
+    pub(crate) async fn wait_for_a_thread_held_by_a_pipe(&self, wait: PipeWait) -> io::Result<()> {
         let deadline = PhaseDeadline::after(LOG_TIMEOUT);
         loop {
             nervix_primitives::task::consume_budget().await;
             let observation = ProcessObservation::of(self.process_id()?).await;
-            if observation.threads_waiting_in("wait_for_partner") > 0 {
+            if observation.threads_waiting_in(wait) > 0 {
                 return Ok(());
             }
             if deadline.has_passed() {
                 return Err(io::Error::other(format!(
-                    "no thread of nervix-server waited to open a FIFO within {}\n{observation}\n{}",
+                    "no thread of nervix-server waited {wait} within {}\n{observation}\n{}",
                     humantime::format_duration(LOG_TIMEOUT),
                     self.log_tail()
                 )));
@@ -1663,6 +1691,39 @@ impl ServerProcess {
             }
         };
         std::fs::write(self.root.path().join(file), b"")
+    }
+
+    /// Asks the process to make one of its owners panic: `detached task`, `executor job`,
+    /// `blocking job` or `main thread`.
+    pub(crate) fn trigger_native_panic(&self, owner: &str) -> io::Result<()> {
+        let file = match owner {
+            "detached task" => "detached-task",
+            "executor job" => "executor-job",
+            "blocking job" => "blocking-job",
+            "main thread" => "main-thread",
+            _ => {
+                return Err(io::Error::other(format!(
+                    "unknown native panic test owner {owner:?}"
+                )));
+            }
+        };
+        std::fs::write(self.root.path().join(file), b"")
+    }
+
+    /// Fails the next local database operation [`ServerProcessOption::LocalDatabaseFailures`]
+    /// armed in this process, or with `background`, a flush of its node database.
+    pub(crate) fn trigger_local_database_failure(&self, background: bool) -> io::Result<()> {
+        let file = if background {
+            LOCAL_DATABASE_BACKGROUND_TRIGGER
+        } else {
+            LOCAL_DATABASE_TRIGGER
+        };
+        std::fs::write(self.root.path().join(file), b"")
+    }
+
+    /// The process's exit status if it has exited, without waiting for it.
+    pub(crate) fn exit_status_now(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.observe_exit()
     }
 
     /// Arms one injected I/O error in the server's next `operation` on a node-owned `file`, as

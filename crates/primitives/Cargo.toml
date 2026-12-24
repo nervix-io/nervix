@@ -18,6 +18,7 @@ native = [
   "dep:arc-swap",
   "dep:concurrent-queue",
   "dep:dashmap",
+  "dep:libc",
   "dep:nervix-primitives-macros",
   "dep:parking_lot",
   "dep:tokio",
@@ -82,6 +83,9 @@ concurrent-queue = { workspace = true, optional = true }
 dashmap = { workspace = true, optional = true }
 deloxide = { workspace = true, optional = true }
 error-stack = { workspace = true, optional = true }
+# The panic endpoint writes its record and ends the process without the standard library's
+# locks or exit handlers.
+libc = { workspace = true, optional = true }
 loom = { workspace = true, optional = true }
 nervix-primitives-macros = { workspace = true, optional = true }
 socket2 = { workspace = true, optional = true, features = ["all"] }

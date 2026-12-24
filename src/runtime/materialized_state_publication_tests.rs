@@ -581,7 +581,7 @@ mod shuttle_checks {
     use nervix_primitives::{task, thread};
 
     use super::*;
-    use crate::runtime::*;
+    use crate::runtime::{materialized_wait::MaterializedStateWait, *};
 
     fn capture_update_eviction() {
         let state = Arc::new(ReplicatedMaterializedRelayState::new(
@@ -755,20 +755,22 @@ mod shuttle_checks {
                         .assured("current writer publishes");
                 }
             });
+            let dependencies = [nervix_models::MaterializedStateDependency {
+                relay: relay.clone(),
+                policy: nervix_models::MaterializedStatePolicy::RequiredWait,
+            }];
+            let mut registration = None;
             loop {
-                let (resolution, changed) = runtime
-                    .observe_materialized_dependencies(
+                let resolution = runtime
+                    .resolve_materialized_dependencies(
                         &routing,
                         &placed.domain,
                         &None,
-                        &[nervix_models::MaterializedStateDependency {
-                            relay: relay.clone(),
-                            policy: nervix_models::MaterializedStatePolicy::RequiredWait,
-                        }],
+                        &dependencies,
                         Timestamp::from_unix_nanos(8),
                     )
                     .await
-                    .assured("the required observation succeeds");
+                    .assured("the required read succeeds");
                 match resolution {
                     MaterializedDependencyResolution::Ready(values) => {
                         assert_eq!(
@@ -777,7 +779,23 @@ mod shuttle_checks {
                         );
                         break;
                     }
-                    MaterializedDependencyResolution::Wait => changed.await,
+                    MaterializedDependencyResolution::Wait => {
+                        let scope = runtime.materialized_wait_scope(
+                            &routing,
+                            &placed.domain,
+                            &None,
+                            &dependencies,
+                        );
+                        if let Some(registered) = MaterializedStateWait::covering(
+                            &mut registration,
+                            &runtime,
+                            &placed.domain,
+                            scope,
+                        ) {
+                            registered.changed().await;
+                            registered.arm();
+                        }
+                    }
                     MaterializedDependencyResolution::Skip => {
                         panic!("REQUIRED WAIT must retain its input")
                     }
@@ -917,4 +935,189 @@ fn materialized_memory_follows_replaced_and_removed_records_while_a_capture_hold
     drop(capture);
     assert_eq!(state_bytes(), 0);
     assert_eq!(total(), 0);
+}
+
+/// A message that `REQUIRED WAIT` parks on a materialized relay unit wakes when a branch's first row
+/// or its removal is published there, and not for a newer row of a branch that already holds one;
+/// a burst of first rows wakes it once, and its registration stays armed for the next change.
+#[nervix_primitives::test]
+async fn a_required_wait_wakes_for_a_branch_that_appears_or_leaves_and_not_for_a_newer_row() {
+    use futures_util::FutureExt as _;
+
+    use crate::runtime::{materialized_wait::MaterializedStateWait, *};
+
+    let runtime = Runtime::default();
+    let placed = placement();
+    let relay = RelayName::parse("profiles").assured("valid relay");
+    publish_state_identity(
+        &runtime,
+        &placed.domain,
+        ModelKind::Relay,
+        placed.identifier.clone(),
+    );
+    let state_schema = row(1, 1, 1).arrow_schema();
+    let mut assignment = runtime.replicated_materialized_stream_state(
+        placed.clone(),
+        state_schema.clone(),
+        None,
+        Vec::new(),
+        None,
+    );
+    let mut originator = assignment.originator.take().assured("local origination");
+    let specs = HashMap::from_iter([(
+        relay.clone(),
+        RuntimeMaterializedRelaySpec::new(
+            state_schema,
+            VmSchemaSensitivity::default(),
+            ResolvedParametrization::unparametrized(),
+        ),
+    )]);
+    let routing = DomainRoutingSnapshot {
+        materialized_stream_reads: runtime.materialized_relay_publications(
+            &placed.domain,
+            &specs,
+            &HashMap::default(),
+        ),
+        materialized_stream_specs: specs,
+        ..DomainRoutingSnapshot::default()
+    };
+    runtime
+        .apply_materialized_stream_records(&mut originator, &key("acme"), [row(1, 1, 1)])
+        .await
+        .assured("current writer publishes");
+    let dependencies = [nervix_models::MaterializedStateDependency {
+        relay,
+        policy: nervix_models::MaterializedStatePolicy::RequiredWait,
+    }];
+    let scope = runtime.materialized_wait_scope(&routing, &placed.domain, &None, &dependencies);
+    let mut registration = MaterializedStateWait::register(&runtime, &placed.domain, scope);
+
+    runtime
+        .apply_materialized_stream_records(&mut originator, &key("acme"), [row(2, 2, 2)])
+        .await
+        .assured("current writer publishes");
+    assert!(
+        registration.changed().now_or_never().is_none(),
+        "a newer row of a branch that holds one wakes nobody"
+    );
+
+    for tenant in ["beta", "gamma", "delta"] {
+        runtime
+            .apply_materialized_stream_records(&mut originator, &key(tenant), [row(3, 3, 3)])
+            .await
+            .assured("current writer publishes");
+    }
+    assert!(
+        registration.changed().now_or_never().is_some(),
+        "a branch's first row wakes the unit's waiters"
+    );
+    registration.arm();
+    assert!(
+        registration.changed().now_or_never().is_none(),
+        "a burst of first rows wakes a waiter once"
+    );
+
+    runtime
+        .delete_materialized_stream_key(&mut originator, &key("beta"))
+        .assured("current writer deletes");
+    assert!(
+        registration.changed().now_or_never().is_some(),
+        "a branch's removal wakes the unit's waiters"
+    );
+}
+
+/// The owner of a materialized relay unit answers a node that has learned nothing of the unit at
+/// once, holds a question that names the branches it holds until a branch's first row is
+/// published, holds it through a newer row of a branch that holds one, and answers a question it
+/// holds while it stops with nothing, so the asking node asks the owner's next run instead.
+#[nervix_primitives::test]
+async fn the_owner_answers_a_held_unit_question_once_its_branches_change() {
+    use std::time::Duration;
+
+    use futures_util::FutureExt as _;
+    use nervix_interconnect::{
+        AwaitedMaterializedUnit, MaterializedUnitBranches, MaterializedUnitsAwaitedRequest,
+    };
+    use nervix_primitives::time::timeout;
+
+    use crate::runtime::{local_save::NodeSave, *};
+
+    let runtime = Runtime::default();
+    let placed = placement();
+    publish_state_identity(
+        &runtime,
+        &placed.domain,
+        ModelKind::Relay,
+        placed.identifier.clone(),
+    );
+    let mut assignment = runtime.replicated_materialized_stream_state(
+        placed.clone(),
+        row(1, 1, 1).arrow_schema(),
+        None,
+        Vec::new(),
+        None,
+    );
+    let mut originator = assignment.originator.take().assured("local origination");
+    let question = |known| MaterializedUnitsAwaitedRequest {
+        units: vec![AwaitedMaterializedUnit {
+            domain: placed.domain.clone(),
+            entity: nervix_models::NodeRef::new(ModelKind::Relay, placed.identifier.clone()),
+            unit: placed.unit,
+            known,
+        }],
+    };
+    let only_answer = |response: nervix_interconnect::MaterializedUnitsAwaitedResponse| {
+        let [changed] = <[_; 1]>::try_from(response.changed)
+            .assured("the question names one unit, which changed");
+        changed.branches
+    };
+
+    let first = runtime
+        .materialized_units_changed(question(None))
+        .now_or_never()
+        .assured("a unit the asking node learned nothing of is answered at once");
+    let empty = only_answer(first);
+    let MaterializedUnitBranches::Held { instance, .. } = empty else {
+        panic!("the owner holds the unit's state");
+    };
+
+    let mut held = Box::pin(runtime.materialized_units_changed(question(Some(empty))));
+    assert!(
+        (&mut held).now_or_never().is_none(),
+        "nothing changed, so the owner holds the question"
+    );
+    runtime
+        .apply_materialized_stream_records(&mut originator, &key("acme"), [row(2, 2, 2)])
+        .await
+        .assured("current writer publishes");
+    let acme = only_answer(
+        timeout(Duration::from_secs(30), held)
+            .await
+            .assured("a branch's first row answers the held question"),
+    );
+    assert_eq!(
+        acme,
+        MaterializedUnitBranches::Held {
+            instance,
+            branch_changes: 1,
+        }
+    );
+
+    let mut held = Box::pin(runtime.materialized_units_changed(question(Some(acme))));
+    runtime
+        .apply_materialized_stream_records(&mut originator, &key("acme"), [row(3, 3, 3)])
+        .await
+        .assured("current writer publishes");
+    assert!(
+        (&mut held).now_or_never().is_none(),
+        "a newer row of a branch that holds one changes nothing the question names"
+    );
+    runtime.inner.node_save.send_replace(NodeSave::Saving);
+    let stopping = timeout(Duration::from_secs(30), held)
+        .await
+        .assured("the owner's stop answers the held question");
+    assert!(
+        stopping.changed.is_empty(),
+        "a stopping owner answers nothing, so the asking node asks its next run"
+    );
 }

@@ -43,12 +43,13 @@ diff determines the effective impact: an intermediate change can be cancelled, a
 recreation can change the schema or wiring, and several individually valid operations can jointly
 require a wider pause.
 
-No in-between state of a run ever runs, so none is judged. Nervix applies every statement of the run
-to the candidate Models first. Only the checks that concern the Models a statement addresses follow
-the written order: a `CREATE` of a name already taken, an `ALTER` or `DROP` of a missing one, an
-alteration its entity cannot take, and a `DROP` followed by a `CREATE` of the same name. The run's
-graph is then built once, from the result, and every other check reads that graph or the Models it
-is built from. The order of the statements therefore never decides the verdict:
+Nervix applies every statement in a model run to the candidate Models in written order. Checks on
+the Models a statement addresses happen as it runs, including duplicate names, missing targets,
+and supported alterations. This is also how a `DROP` followed by a `CREATE` of the same name
+replaces that entity. Only the completed run can supply Models to the graph builder. Nervix builds
+one graph from that result and validates the resulting configuration, including loops and references
+to entities the run drops. Two orders of statements that both apply and leave the same Models
+receive the same graph verdict.
 
 - Creating `b → a` and dropping `a → b` reverses a link, whichever statement comes first. A run that
   leaves a loop is refused in either order, and the refusal names the loop.
@@ -56,6 +57,10 @@ is built from. The order of the statements therefore never decides the verdict:
   `ALTER PLACEMENT` that stops naming it, or a relay before the graph node that reads it. A run
   whose result still uses an entity it drops is refused in either order, and the refusal names every
   remaining user, the ones the run itself creates included.
+
+A resource step ends the preceding model run. That run must leave a valid graph because its
+result is published and can run before the resource step. A model run after the resource step
+produces a separate graph and receives its own verdict. A reset step likewise separates runs.
 
 A failure before publication writes none of the run's candidate Models. Other steps retain their own
 atomic effect boundaries; the transaction as a whole is **not** atomic. Commit stops at the first
@@ -177,10 +182,13 @@ empty, and a later phase gates the second one. Such a phase pauses no node. When
 than one cluster node, each phase waits until every one of them handed on what it held before it asks
 whether they drained, so a row one node hands on to another cannot slip past the next phase.
 
-Each phase, and then the full hold, engages the cluster nodes one after another. One that hands
-batches to the owner of a gated relay on another cluster node goes before that owner, so the batches
-it still has on their way enter the relay rather than hold its own part of the hold back
-([Data-Plane Concurrency](data-plane-concurrency.md#dispatch-gate-engagement)).
+Each phase, and then the full hold, engages the cluster nodes one after another. The ones that own
+none of the gated relays go first, and an owner that hands batches to another owner goes before it,
+so the batches a node still has on their way enter the relay rather than hold its own part of the
+hold back ([Data-Plane Concurrency](data-plane-concurrency.md#dispatch-gate-engagement)). A node can
+still run an ingestor that the domain dropped, because it answers a hostname until the hostname's next
+owner does. It ends that ingestor before its part of the first hold
+([Execution Plans](execution-plans.md#hostnames-that-pass-between-domains)).
 
 Every phase stays engaged until the full subgraph hold is, so neither admission nor a gate reopens
 between the phases. They share the alteration's physical deadline and retain separate exact

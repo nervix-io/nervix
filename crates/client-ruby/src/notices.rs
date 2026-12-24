@@ -25,23 +25,23 @@ impl Notice {
     pub(crate) fn new(notice: host::Notice) -> Self {
         Self { notice }
     }
-    fn level(&self) -> i32 {
-        enums::NoticeLevel::code(self.notice.level())
+    fn level(&self) -> Result<i32, Error> {
+        crate::errors::guarded_value(None, || enums::NoticeLevel::code(self.notice.level()))
     }
-    fn kind(&self) -> i32 {
-        enums::NoticeKind::code(self.notice.kind())
+    fn kind(&self) -> Result<i32, Error> {
+        crate::errors::guarded_value(None, || enums::NoticeKind::code(self.notice.kind()))
     }
-    fn message(&self) -> &str {
-        self.notice.message()
+    fn message(&self) -> Result<&str, Error> {
+        crate::errors::guarded_value(None, || self.notice.message())
     }
-    fn error_class(&self) -> Option<&'static str> {
-        self.notice.error_class()
+    fn error_class(&self) -> Result<Option<&'static str>, Error> {
+        crate::errors::guarded_value(None, || self.notice.error_class())
     }
-    fn error_node_kind(&self) -> Option<&'static str> {
-        self.notice.error_node_kind()
+    fn error_node_kind(&self) -> Result<Option<&'static str>, Error> {
+        crate::errors::guarded_value(None, || self.notice.error_node_kind())
     }
-    fn error_node(&self) -> Option<&str> {
-        self.notice.error_node()
+    fn error_node(&self) -> Result<Option<&str>, Error> {
+        crate::errors::guarded_value(None, || self.notice.error_node())
     }
 }
 

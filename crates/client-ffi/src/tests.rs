@@ -53,6 +53,7 @@ mod field_descriptors;
 mod inspections;
 mod notices;
 mod properties;
+mod state_change;
 
 const ROWS: i32 = 1;
 const BRANCH_KEY: i32 = 2;
@@ -69,6 +70,21 @@ fn failure_kind(failure: *mut crate::Failure) -> FailureKind {
         nx_error_free(failure);
         kind
     }
+}
+
+#[test]
+fn a_panic_in_a_call_returns_the_fatal_failure_or_a_neutral_value() {
+    let failed = crate::abi::guarded(None, || panic!("injected panic in a fallible call"));
+    assert_eq!(failure_kind(failed), FailureKind::Fatal);
+    let count: u64 = crate::abi::guarded_value(None, || panic!("injected panic in a count"));
+    assert_eq!(count, 0);
+    let flag: bool = crate::abi::guarded_value(None, || panic!("injected panic in a flag"));
+    assert!(!flag);
+    let kind: EventKind = crate::abi::guarded_value(None, || panic!("injected panic in a kind"));
+    assert_eq!(kind, EventKind::Interrupted);
+    let handle: *mut Event =
+        crate::abi::guarded_value(None, || panic!("injected panic in a handle"));
+    assert!(handle.is_null());
 }
 
 fn succeeded(failure: *mut crate::Failure) {
@@ -1089,6 +1105,7 @@ fn command_outcome(disposition: CommandDisposition, subscription: bool) -> Comma
         restore: None,
         drop_report: None,
         stop_report: None,
+        state_change: None,
     }
 }
 

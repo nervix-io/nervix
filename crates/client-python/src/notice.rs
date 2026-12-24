@@ -31,41 +31,41 @@ impl Notice {
 impl Notice {
     /// How urgently the notice asks for an operator's attention.
     #[getter]
-    fn level(&self) -> NoticeLevel {
-        NoticeLevel::from(self.notice.level())
+    fn level(&self) -> PyResult<NoticeLevel> {
+        crate::errors::guarded_value(None, || NoticeLevel::from(self.notice.level()))
     }
 
     /// What the notice reports, which a host routes it by.
     #[getter]
-    fn kind(&self) -> NoticeKind {
-        NoticeKind::from(self.notice.kind())
+    fn kind(&self) -> PyResult<NoticeKind> {
+        crate::errors::guarded_value(None, || NoticeKind::from(self.notice.kind()))
     }
 
     /// The notice's display text, which a host shows and never routes by.
     #[getter]
-    fn message(&self) -> &str {
-        self.notice.message()
+    fn message(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.notice.message())
     }
 
     /// The class of the error a runtime notice reports, as its lower-case name such as
     /// `evaluation`, or `None` for a notice that reports no classified error of a graph node.
     #[getter]
-    fn error_class(&self) -> Option<&'static str> {
-        self.notice.error_class()
+    fn error_class(&self) -> PyResult<Option<&'static str>> {
+        crate::errors::guarded_value(None, || self.notice.error_class())
     }
 
     /// The kind of the graph node that produced the reported error, as its snake_case name such as
     /// `junction`, or `None` for a notice that reports no classified error of a graph node.
     #[getter]
-    fn error_node_kind(&self) -> Option<&'static str> {
-        self.notice.error_node_kind()
+    fn error_node_kind(&self) -> PyResult<Option<&'static str>> {
+        crate::errors::guarded_value(None, || self.notice.error_node_kind())
     }
 
     /// The name of the graph node that produced the reported error, or `None` for a notice that
     /// reports no classified error of a graph node.
     #[getter]
-    fn error_node(&self) -> Option<&str> {
-        self.notice.error_node()
+    fn error_node(&self) -> PyResult<Option<&str>> {
+        crate::errors::guarded_value(None, || self.notice.error_node())
     }
 }
 

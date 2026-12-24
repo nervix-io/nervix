@@ -30,16 +30,18 @@ impl NodeInspection {
 #[pymethods]
 impl NodeInspection {
     #[getter]
-    fn names(&self) -> Vec<&str> {
-        self.owner
-            .nodes()
-            .iter()
-            .map(|node| node.name.as_str())
-            .collect()
+    fn names(&self) -> PyResult<Vec<&str>> {
+        crate::errors::guarded_value(None, || {
+            self.owner
+                .nodes()
+                .iter()
+                .map(|node| node.name.as_str())
+                .collect()
+        })
     }
 
     #[getter]
-    fn json(&self) -> &str {
-        self.owner.json()
+    fn json(&self) -> PyResult<&str> {
+        crate::errors::guarded_value(None, || self.owner.json())
     }
 }

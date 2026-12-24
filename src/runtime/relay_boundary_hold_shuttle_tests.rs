@@ -133,8 +133,8 @@ async fn hold_while_batches_are_on_their_way(
         consumer
     });
 
-    // The owner's receiving lane: it answers a batch's admission, puts the batch into the relay,
-    // and only then takes the writer's next batch.
+    // The owner's receiving lane: it counts a batch as the relay's, answers its admission, puts the
+    // batch into the relay as what the relay accepted, and only then takes the writer's next batch.
     let (lane, mut arrivals) = mpsc::unbounded_channel::<(RelayRecordBatch, oneshot::Sender<()>)>();
     let admitting = services.clone();
     let lane_task = nervix_primitives::task::spawn(async move {
@@ -143,10 +143,11 @@ async fn hold_while_batches_are_on_their_way(
                 .recv()
                 .await
                 .assured("the writer sends every batch");
+            let entering = admitting.inject_owner_delivery(Unit::SINGLE, &batch);
             admitted
                 .send(())
                 .assured("the writer waits for its batch's admission");
-            let entered = admitting.enqueue_owner_batch(&batch, Unit::SINGLE).await;
+            let entered = entering.await;
             // The writer's own share, as the route resolves it after its dispatch.
             batch.ack_success();
             assert!(

@@ -1,11 +1,13 @@
-//! Tests of what a planned handoff's commit counts on, of the transitions a planned move's switch
-//! writes, of what its destination checks before it prepares the moved state, before it confirms a
-//! prepared move and before it activates one, and of which recorded move a command's run continues.
+//! Tests of what a planned handoff's commit counts on, of the nodes a publication checks for it, of
+//! the transitions a planned move's switch writes, of what its destination checks before it
+//! prepares the moved state, before it confirms a prepared move and before it activates one, and of
+//! which recorded move a command's run continues.
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** Coverage of the runs a handoff's commit counts on, of the transitions that name a
-//!   handoff's move, of what a failed schedule write says about the move it commits, of a
+//! - **Owns.** Coverage of the runs a handoff's commit counts on, of the nodes a publication checks
+//!   for its handoff beforehand, of the transitions that name a handoff's move, of what a failed
+//!   schedule write says about the move it commits, of a
 //!   destination's refusal to become a new placement destination while its own process incarnation
 //!   is terminating, at preparation and at confirmation, of its judging an activation by the
 //!   move's record, whichever of its runs prepared the copy, and of a command's later run, which
@@ -55,7 +57,7 @@ use super::{
     MoveParts, PlannedMoveCommit, mark_complete_ownership_transitions, new_move_id,
     planned_handoff_dependencies, planned_ownership_moves,
 };
-use crate::runtime::OwnershipHandoffError;
+use crate::{registry::PublicationRehearsal, runtime::OwnershipHandoffError};
 
 fn conflict() -> ConsensusError {
     ConsensusError::Conflict(ConsensusConflict::Reason(
@@ -225,6 +227,45 @@ fn a_regrouped_ingestor_counts_on_every_node_that_captures_or_prepares_its_state
             .is_empty(),
         "a schedule that moves nothing counts on no run"
     );
+}
+
+/// A topology publication checks these nodes before it closes a gate. It must name the ones the
+/// handoff behind the gate refuses to go on without: no fewer, or the refusal costs a pause, and no
+/// more, or a node the handoff does not need holds the publication up.
+#[test]
+fn a_publication_counts_on_exactly_the_nodes_its_handoff_needs() {
+    let regrouped = [
+        &["node-1", "node-4"][..],
+        &["node-2"],
+        &["node-3", "node-5"],
+    ];
+    for (case, planned) in [
+        ("another set of instances", &regrouped[..]),
+        (
+            "one instance elsewhere",
+            &[&["node-1"][..], &["node-3", "node-5"]],
+        ),
+        ("the same placement", &[&["node-1"][..], &["node-2"]]),
+        (
+            "a new instance without an owner",
+            &[&["node-1"][..], &["node-2"], &[]],
+        ),
+    ] {
+        let current = instanced_ingestor_domain(&[&["node-1"], &["node-2"]]);
+        let planned = instanced_ingestor_domain(planned);
+        let moves = planned_ownership_moves(Some(&current), Some(&planned));
+        let mut needed = BTreeSet::new();
+        let mut units = Vec::new();
+        for moved in &moves {
+            needed.extend(moved.source_nodes().into_iter().cloned());
+            needed.extend(moved.preparation_nodes().into_iter().cloned());
+            units.push(NodeUnitRef::new(moved.entity.clone(), moved.unit));
+        }
+
+        let rehearsal = PublicationRehearsal::of(&current, &planned, None, units);
+
+        assert_eq!(rehearsal.handoff_nodes(), &needed, "{case}");
+    }
 }
 
 /// The transitions a planned move's switch writes name that move, and nothing else does: a copy a

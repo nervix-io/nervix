@@ -773,9 +773,10 @@ callback at a time, in this order:
    of every other input the callback decided: inputs carried into output rows, `acked` inputs,
    handled message errors, and inputs the processor's own arms handle after a failed callback.
    Output reaches downstream nodes, and can reach emitters, while its checkpoint is still on
-   its way; only the acknowledgement waits. Until the checkpoint ends, Nervix reports the inputs it
-   holds back alive to their ingestor, so an ingestor's `ACK TIMEOUT` shorter than the checkpoint does
-   not deliver them again.
+   its way; only the acknowledgement waits. Until the checkpoint ends, Nervix reports these inputs
+   alive to their ingestor, and also the ones the guest has not decided yet, because the guest can
+   decide none of them before its next callback. An ingestor's `ACK TIMEOUT` shorter than the
+   checkpoint therefore delivers none of them again.
 4. It saves the guest with `nervix_dump_state`. The saved state is **captured** and stamped with the
    branch's next revision.
 5. It writes that revision to the node's stable storage and waits until the storage is
@@ -810,12 +811,12 @@ callbacks.
 
 ### When A Checkpoint Fails
 
-A checkpoint fails when the guest cannot save (`state snapshot`), when this node cannot write or
-synchronize it (`local state persistence`), when an assigned replica does not hold it within the
-deadline or the schedule assigns fewer replicas than it was captured for (`state replication`), and
-when the branch's state generation or ownership has moved on (`state authority check`). Each
-failure is reported as a runtime error at its [stage](#failure-diagnostics), whatever the
-processor's error arms, and then:
+A checkpoint fails when the guest cannot save (`state snapshot`), when this node cannot admit or
+run the storage work that writes or synchronizes it (`local state persistence`), when an assigned
+replica does not hold it within the deadline or the schedule assigns fewer replicas than it was
+captured for (`state replication`), and when the branch's state generation or ownership has moved
+on (`state authority check`). Each failure is reported as a runtime error at its
+[stage](#failure-diagnostics), whatever the processor's error arms, and then:
 
 - Every input the callback decided, and every input the guest still buffers, is negatively
   acknowledged. An ingestor with acknowledgements redelivers them.
@@ -823,6 +824,12 @@ processor's error arms, and then:
 - The guest instance is discarded with the state nothing committed, together with its buffered
   input, pending output and timeouts. The branch never continues from that state: its next input
   instantiates the guest again from the committed checkpoint.
+
+A write or a synchronization that the node's database itself fails is not such a checkpoint
+failure. It is a [local database failure](shutdown.md#local-database-failures): the node exits at
+once, before it acknowledges or negatively acknowledges anything, and whether the checkpoint
+reached the disk is decided when a node next recovers the branch from what the disk holds. An
+ingestor with acknowledgements redelivers the inputs the callback decided.
 
 `SHOW WASM PROCESSOR <processor> STATE` reads each unit's scheduled binding and state lifetime at
 the unit's owner, beside a read-only sample of that owner's current checkpoints, and

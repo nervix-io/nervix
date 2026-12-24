@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Sourced by run-baseline.sh after the external cluster and graph are ready.
 
+# shellcheck source=utc-time.sh
+source "${script_dir}/utc-time.sh"
+
 # shellcheck source=crash-scenario.sh
 source "${script_dir}/crash-scenario.sh"
 # shellcheck source=consumer-group.sh
@@ -40,7 +43,7 @@ partition_finding() {
         --arg case "${case_dir##*/}" \
         --arg message "$*" \
         --arg phase "${current_phase}" \
-        --arg at "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" \
+        --arg at "$(utc_now_rfc3339_ms)" \
         '{case:$case,phase:$phase,message:$message,at:$at}' \
         | tee -a "${case_dir}/findings.ndjson" >>"${artifact_dir}/results/partition-findings.ndjson"
 }
@@ -223,7 +226,7 @@ partition_node_status() {
         --arg gossip "$(status_gossip_live "${file}")" \
         --arg peers "$(status_peers "${file}")" \
         --arg warnings "$(status_warnings "${file}")" \
-        --arg observed_at "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" '
+        --arg observed_at "$(utc_now_rfc3339_ms)" '
         def lines: split("\n") | map(select(length > 0));
         {host: $host, node: $node, observed_at: $observed_at, leader: $leader, state: $state,
          term: ($term | tonumber), last_log_index: ($last_log | tonumber),
@@ -283,7 +286,7 @@ partition_canary() {
     local container_name="${project_name}-canary-${name}"
     local started_at started_ms ended_ms
     local status=0
-    started_at="$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"
+    started_at="$(utc_now_rfc3339_ms)"
     started_ms="$(epoch_ms)"
     run_bounded "${limit}" docker compose "${compose_args[@]}" run --rm --no-deps \
         --name "${container_name}" admin \
@@ -512,7 +515,7 @@ start_injector() {
         --arg injector_id "${injector_id}" \
         --arg image "${pumba_image_id}" \
         --arg run_id "${run_id}" \
-        --arg started_at "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" \
+        --arg started_at "$(utc_now_rfc3339_ms)" \
         --argjson lifetime "${partition_injector_lifetime}" \
         --argjson fault "${fault_json}" \
         '{host:$host,kind:$kind,target:$container,target_id:$container_id,injector:$injector,injector_id:$injector_id,pumba_image_id:$image,command:(["pumba","--label","io.nervix.chaos.run="+$run_id,"--label","io.nervix.chaos.role=node",$kind,"--duration",($lifetime|tostring)+"s"] + $fault + [$container]),started_at:$started_at}' \

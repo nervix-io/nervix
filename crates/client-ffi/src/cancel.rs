@@ -12,7 +12,7 @@ use crate::abi;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nx_cancel_new() -> *mut Cancel {
-    abi::into_handle(Cancel::default())
+    abi::guarded_value(None, || abi::into_handle(Cancel::default()))
 }
 
 /// # Safety
@@ -23,8 +23,10 @@ pub unsafe extern "C" fn nx_cancel_with_deadline(
     deadline_millis: u64,
     out: *mut *mut Cancel,
 ) -> *mut Failure {
-    // SAFETY: the header requires a writable `out`.
-    abi::outcome(unsafe { write_with_deadline(deadline_millis, out) })
+    abi::guarded(None, || {
+        // SAFETY: the header requires a writable `out`.
+        abi::outcome(unsafe { write_with_deadline(deadline_millis, out) })
+    })
 }
 
 /// # Safety
@@ -43,8 +45,10 @@ unsafe fn write_with_deadline(deadline_millis: u64, out: *mut *mut Cancel) -> Re
 /// `cancel` is a live token this library returned.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_cancel_trigger(cancel: *const Cancel) {
-    // SAFETY: the header requires a live token.
-    unsafe { abi::accessor(cancel) }.trigger();
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires a live token.
+        unsafe { abi::accessor(cancel) }.trigger();
+    })
 }
 
 /// # Safety
@@ -53,6 +57,8 @@ pub unsafe extern "C" fn nx_cancel_trigger(cancel: *const Cancel) {
 /// still waiting on it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_cancel_free(cancel: *mut Cancel) {
-    // SAFETY: the header requires an unreleased token or null.
-    unsafe { abi::release(cancel) };
+    abi::guarded_value(None, || {
+        // SAFETY: the header requires an unreleased token or null.
+        unsafe { abi::release(cancel) };
+    })
 }

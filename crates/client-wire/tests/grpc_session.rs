@@ -212,6 +212,7 @@ fn answer(frame: &VerifiedFrame<ClientFrame>) -> Option<Reply> {
             restore: None,
             drop_report: None,
             stop_report: None,
+            state_change: None,
         })),
         ClientRequest::InspectTransaction(_) => ReplyBody::Inspection(inspection()),
         _ => ReplyBody::Rejected(RequestRejected {

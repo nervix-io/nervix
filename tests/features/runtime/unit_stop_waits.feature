@@ -246,7 +246,14 @@ Feature: A stop waits for every part of the graph it ends, however long that par
       """
       {"tenant":"globex","tier":"silver"}
       """
-    And http payload is posted to node "node-1" with host "slow-state-{{test_id}}.example.com" path "/orders"
+    # The orders take another way through the graph than the tiers, and REQUIRED SKIP drops an order
+    # that gets there before its tier. The relay holds both tiers before the first order is sent.
+    Then within "60s" node "node-1" eventually reports materialized state for relay "tiers" containing
+      """
+      {"branch":{"tenant":"acme"},"fields":{"tenant":"acme","tier":"gold"}}
+      {"branch":{"tenant":"globex"},"fields":{"tenant":"globex","tier":"silver"}}
+      """
+    When http payload is posted to node "node-1" with host "slow-state-{{test_id}}.example.com" path "/orders"
       """
       {"tenant":"acme","id":"a1"}
       """
@@ -260,7 +267,9 @@ Feature: A stop waits for every part of the graph it ends, however long that par
       key={"tenant":"globex"} | "id":"g1" | "tier":"silver"
       """
     # A new processor in a running domain rebuilds the domain's execution, which ends every state
-    # task of the materialized relay and starts it again from the relay's last checkpoint.
+    # task of the materialized relay and starts it again from the relay's last checkpoint. The
+    # orders that follow wait for nothing: the rebuilt domain must hold both tiers on its own, and
+    # an order whose tier it lost would be dropped.
     When these Plexus commands are executed on the leader node
       """
       CREATE RELAY copies SCHEMA tiered_order PARAMETRIZED BY by_tenant;
@@ -441,6 +450,133 @@ Feature: A stop waits for every part of the graph it ends, however long that par
     Then the last command output contains
       """
       status: stopped
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # Every data-path permit is held for the rest of the scenario, so the polled row can never go on to
+  # its route.
+  @unit_stop_waits_enforced_source
+  Scenario Outline: STOP ENFORCE AFTER ends a polling ingestor whose row waits for a data-path permit that never returns on <cluster_size> nodes
+    Given node-1 starts with vm-inline-row-limit = 0
+    And node-2 starts with vm-inline-row-limit = 0
+    And node-3 starts with vm-inline-row-limit = 0
+    And the HTTP mock server is running
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA polled_event ( user_id I64 );
+      CREATE WIRE JSON SCHEMA polled_wire MODE STRICT ( user_id integer );
+      CREATE WIRE JSON CODEC polled_codec FROM WIRE SCHEMA polled_wire TO SCHEMA polled_event;
+      CREATE RELAY polled_events SCHEMA polled_event UNPARAMETRIZED;
+      CREATE HTTP CLIENT polled_http CONFIG {
+        'endpoint' = '{{mock_http_addr}}/http/{{test_id}}',
+        'timeout_ms' = 5000,
+        'idle_timeout_ms' = 5000
+      };
+      CREATE HTTP REQUEST INGESTOR polled_source
+        FROM polled_http METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
+        MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
+        TO polled_events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      """
+    When data-path execution is saturated on every node
+    And these Plexus commands are executed
+      """
+      START;
+      DESCRIBE INGESTOR polled_source;
+      """
+    Then the last command output owner is saved as placeholder "row_owner"
+    And the HTTP mock eventually answers a poll with its payload
+    And within "30s" a data-path job waits for a place on node "{{row_owner}}"
+    And node "{{row_owner}}" eventually reports held memory "ingest" between 15 and 64 bytes
+    When these Plexus commands begin executing in the background
+      """
+      STOP ENFORCE AFTER 2s;
+      """
+    Then within "60s" the background Plexus execution reaches a successful outcome
+    And the last command output contains
+      """
+      ingestor 'polled_source': steps and batches in hand (1)
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # The stop ends the ingestor with the first message in hand. The subject delivers it only once, so
+  # nothing brings it back, and the restarted ingestor goes on with the next message.
+  @unit_stop_waits_enforced_source
+  Scenario Outline: STOP ENFORCE AFTER ends a subscribed ingestor whose row waits for a data-path permit that never returns, and START runs it again on <cluster_size> nodes
+    Given node-1 starts with vm-inline-row-limit = 0
+    And node-2 starts with vm-inline-row-limit = 0
+    And node-3 starts with vm-inline-row-limit = 0
+    And NATS is running
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA subject_event ( user_id I64 );
+      CREATE WIRE JSON SCHEMA subject_wire MODE STRICT ( user_id integer );
+      CREATE WIRE JSON CODEC subject_codec FROM WIRE SCHEMA subject_wire TO SCHEMA subject_event;
+      CREATE RELAY subject_events SCHEMA subject_event UNPARAMETRIZED;
+      CREATE NATS CLIENT subject_client CONFIG {
+        'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
+      };
+      CREATE NATS SUBJECT INGESTOR subject_source
+        FROM subject_client SUBJECT 'enforced_rows_{{test_id}}'
+        QUEUE GROUP 'enforced_rows_{{test_id}}' INSTANCES 1 MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST DECODE USING subject_codec
+        TO subject_events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION subject_subscription TO subject_events;
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "subject_source" on the leader node contains
+      """
+      ready: true
+      """
+    And the last command output owner is saved as placeholder "row_owner"
+    When data-path execution is saturated on every node
+    And One NATS message is published to subject "enforced_rows_{{test_id}}"
+      """
+      {"user_id":42}
+      """
+    Then within "30s" a data-path job waits for a place on node "{{row_owner}}"
+    And node "{{row_owner}}" eventually reports held memory "ingest" between 15 and 64 bytes
+    When these Plexus commands begin executing in the background
+      """
+      STOP ENFORCE AFTER 2s;
+      """
+    Then within "60s" the background Plexus execution reaches a successful outcome
+    And the last command output contains
+      """
+      ingestor 'subject_source': steps and batches in hand (1)
+      """
+    When data-path execution is released on every node
+    And these Plexus commands are executed
+      """
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "subject_source" on the leader node contains
+      """
+      ready: true
+      """
+    When One NATS message is published to subject "enforced_rows_{{test_id}}"
+      """
+      {"user_id":43}
+      """
+    Then within "30s" the relay subscription receives a payload
+      """
+      "user_id":43
       """
 
     Examples:

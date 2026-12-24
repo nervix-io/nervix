@@ -36,6 +36,7 @@ use crate::{
     compile_program_with_options_for_bindings_with_sensitivity,
     program::{BinaryOp, CastFailure, FunctionName, Span},
     test_support::parse_program,
+    window::{CompiledWindowRoute, WindowRouteSchemas, lower_window_assignments},
 };
 
 /// The operation every conversion below is recorded against.
@@ -959,5 +960,51 @@ fn a_field_assigned_without_leak_checks_shows_only_what_its_assigned_value_discl
             "PARSE text is not an integer".to_owned(),
         ]],
         "a sensitive value copied into a field that is not sensitive keeps its value hidden"
+    );
+}
+
+#[test]
+fn a_window_argument_error_shows_only_a_value_that_is_not_sensitive() {
+    let input_schema = schema(vec![
+        Field::new("public", DataType::Utf8, false),
+        Field::new("secret", DataType::Utf8, false),
+    ]);
+    let output_schema = schema(vec![
+        Field::new("highest_public", DataType::Int64, false),
+        Field::new("highest_secret", DataType::Int64, false),
+    ]);
+    let construction = nervix_plexus::parse_route_construction(
+        "SET highest_public = MAX(PARSE::<I64>(input.public)), highest_secret = \
+         MAX(PARSE::<I64>(input.secret))",
+    )
+    .expect("the window construction must parse");
+    let program = lower_window_assignments(&construction, output_schema.as_ref())
+        .expect("the window construction must lower");
+    let route = CompiledWindowRoute::compile(
+        &program.inner,
+        WindowRouteSchemas {
+            input: &input_schema,
+            input_sensitivity: &SchemaSensitivity::from_sensitive_fields(["secret"]),
+            readable: &[],
+            output: &output_schema,
+            output_sensitivity: &SchemaSensitivity::from_sensitive_fields(["highest_secret"]),
+        },
+        &CompileOptions::default(),
+    )
+    .expect("an aggregate over a sensitive argument fills a sensitive field");
+
+    let arguments = &route.argument_program;
+    let batch = TypedBatch::try_new(
+        arguments.input_schema.clone(),
+        vec![texts(vec![Some("public-1")]), texts(vec![Some("secret-2")])],
+    )
+    .expect("the argument program reads the two input fields in order");
+    let output = execute_program_sync(arguments, &batch).expect("execution must succeed");
+    assert_eq!(
+        reason_texts(output.errors()),
+        [vec![
+            "PARSE text 'public-1' is not an integer".to_owned(),
+            "PARSE text is not an integer".to_owned(),
+        ]]
     );
 }

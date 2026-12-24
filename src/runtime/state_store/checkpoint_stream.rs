@@ -13,6 +13,8 @@
 
 use std::io::Read;
 
+use nervix_models::LocalDatabaseOperation;
+
 use super::{generation::*, *};
 
 /// A periodic writer pins its namespace before it waits for the executor's workers.
@@ -101,18 +103,8 @@ impl CheckpointStreamWriter {
         let writer = &self.writer;
         writer.with_installation(|| {
             check()?;
-            let namespace = backup::active_namespace(
-                &writer.namespace_view,
-                &writer.restore_publications,
-                &placement.domain,
-            )?;
-            if namespace
-                != backup::active_namespace(
-                    &writer.db.snapshot(),
-                    &writer.restore_publications,
-                    &placement.domain,
-                )?
-            {
+            let namespace = writer.active_namespace(&writer.namespace_view, &placement.domain)?;
+            if namespace != writer.active_namespace(&writer.db.snapshot(), &placement.domain)? {
                 return Ok(());
             }
             let placement_key = namespace.key(placement)?;
@@ -142,9 +134,12 @@ impl CheckpointStreamWriter {
                 key.extend_from_slice(&offset.to_be_bytes());
                 let mut batch = writer.db.batch();
                 batch.insert(&self.chunks, key, &buffer[..size]);
-                batch.commit().map_err(|cause| {
-                    Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
-                })?;
+                batch
+                    .commit()
+                    .stop_on_failure(&self.writer.failures, LocalDatabaseOperation::Write)
+                    .map_err(|cause| {
+                        Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
+                    })?;
                 offset = offset
                     .checked_add(u64::try_from(size).verified("bounded chunk fits"))
                     .ok_or(RuntimePersistenceError::InvalidCheckpointChunks)?;
@@ -206,6 +201,7 @@ pub(super) mod tests {
                 .assured("database opens"),
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .assured("store opens");
         let placement = RuntimeStatePlacement {
@@ -350,6 +346,7 @@ pub(super) mod tests {
                 .assured("database reopens"),
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .assured("store reopens");
         let mut actual = Vec::new();

@@ -20,10 +20,10 @@ impl ScenarioWorld {
     /// task's child is killed when its output future is dropped, even if the task never polled.
     pub(crate) async fn cancel_background_backup(
         &mut self,
-    ) -> Option<Result<Output, nervix_primitives::task::JoinError>> {
+    ) -> Option<crate::common::harness_join::HarnessJoin<Output>> {
         let task = self.background_backup.take()?;
         task.abort();
-        Some(task.await)
+        Some(crate::common::harness_join::recording_panic(task).await)
     }
 }
 
@@ -34,7 +34,7 @@ async fn when_background_backup_is_cancelled(world: &mut ScenarioWorld) {
         .await
         .assured("a preceding step started a background backup");
     assert!(
-        matches!(ended, Err(error) if error.is_cancelled()),
+        matches!(ended, crate::common::harness_join::HarnessJoin::Cancelled),
         "the paused background backup task must end through cancellation"
     );
 }

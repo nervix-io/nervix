@@ -111,7 +111,7 @@ fn transaction_commit_preserves_mutation_conflict_reason() {
 
 #[test]
 fn transaction_commit_message_uses_the_owning_error_without_a_nested_cause() {
-    let error = Report::new(super::TransactionCommitError::TaskJoin {
+    let error = Report::new(super::TransactionCommitError::ShutdownCancelled {
         id: "tx-join".to_string(),
     });
     assert_eq!(
@@ -120,7 +120,7 @@ fn transaction_commit_message_uses_the_owning_error_without_a_nested_cause() {
     );
     assert_eq!(
         super::transaction_commit_error_message(&error),
-        "transaction 'tx-join' commit task failed"
+        "transaction 'tx-join' commit was cancelled because the node's shutdown deadline passed"
     );
 }
 

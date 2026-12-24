@@ -26,8 +26,15 @@ macro_rules! unit_string {
     ($name:ident, $($accessor:tt)+) => {
         native!($name(handle: long, unit: int) -> JString);
         fn $name<'local>(env: &mut Env<'local>, _class: JClass<'local>, handle: jlong, unit: jint) -> Result<JString<'local>, Error> {
-            let text = unit!(handle, unit).$($accessor)+;
-            Ok(env.new_string(text)?)
+            crate::error::guarded(
+                // SAFETY: the native call's contract keeps the handle's allocation alive, and
+                // the lookup's borrow ends before the call borrows it.
+                unsafe { crate::handles::Value::boundary_of(handle) },
+                || {
+                    let text = unit!(handle, unit).$($accessor)+;
+                    Ok(env.new_string(text)?)
+                },
+            )
         }
     };
 }
@@ -42,10 +49,17 @@ fn inspection_unit_kind<'local>(
     handle: jlong,
     unit: jint,
 ) -> Result<jint, Error> {
-    let kind = value!(handle)
-        .inspection()?
-        .unit_kind(marshal::size(unit, "unit")?)?;
-    Ok(marshal::inspection_unit_kind(kind))
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let kind = value!(handle)
+                .inspection()?
+                .unit_kind(marshal::size(unit, "unit")?)?;
+            Ok(marshal::inspection_unit_kind(kind))
+        },
+    )
 }
 
 native!(inspection_unit_index(handle: long, unit: int) -> JObject);
@@ -55,10 +69,17 @@ fn inspection_unit_index<'local>(
     handle: jlong,
     unit: jint,
 ) -> Result<JObject<'local>, Error> {
-    let index = value!(handle)
-        .inspection()?
-        .unit_index(marshal::size(unit, "unit")?)?;
-    super::optional_unsigned(env, index)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let index = value!(handle)
+                .inspection()?
+                .unit_index(marshal::size(unit, "unit")?)?;
+            super::optional_unsigned(env, index)
+        },
+    )
 }
 
 native!(inspection_unit_replicas(handle: long, unit: int) -> [JObject]);
@@ -68,22 +89,34 @@ fn inspection_unit_replicas<'local>(
     handle: jlong,
     unit: jint,
 ) -> Result<JObjectArray<'local>, Error> {
-    let replicas = &unit!(handle, unit).replicas;
-    marshal::count(replicas.len())?;
-    let values = JObjectArray::<JObject>::new(env, replicas.len(), JObject::null())?;
-    for (index, node) in replicas.iter().enumerate() {
-        let text = Auto::new(env.new_string(node.as_str())?);
-        let object: &JObject<'_> = text.as_ref();
-        values.set_element(env, index, object)?;
-    }
-    Ok(values)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            let replicas = &unit!(handle, unit).replicas;
+            marshal::count(replicas.len())?;
+            let values = JObjectArray::<JObject>::new(env, replicas.len(), JObject::null())?;
+            for (index, node) in replicas.iter().enumerate() {
+                let text = Auto::new(env.new_string(node.as_str())?);
+                let object: &JObject<'_> = text.as_ref();
+                values.set_element(env, index, object)?;
+            }
+            Ok(values)
+        },
+    )
 }
 
 macro_rules! unit_unsigned {
     ($name:ident, $($accessor:tt)+) => {
         native!($name(handle: long, unit: int) -> long);
         fn $name<'local>(_env: &mut Env<'local>, _class: JClass<'local>, handle: jlong, unit: jint) -> Result<jlong, Error> {
-            Ok(unit!(handle, unit).$($accessor)+.cast_signed())
+            crate::error::guarded(
+                // SAFETY: the native call's contract keeps the handle's allocation alive, and
+                // the lookup's borrow ends before the call borrows it.
+                unsafe { crate::handles::Value::boundary_of(handle) },
+                || Ok(unit!(handle, unit).$($accessor)+.cast_signed()),
+            )
         }
     };
 }
@@ -101,7 +134,12 @@ fn inspection_unit_origin_fingerprint<'local>(
     handle: jlong,
     unit: jint,
 ) -> Result<JByteArray<'local>, Error> {
-    Ok(env.byte_array_from_slice(&unit!(handle, unit).origin.fingerprint)?)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(env.byte_array_from_slice(&unit!(handle, unit).origin.fingerprint)?),
+    )
 }
 
 native!(inspection_unit_origin_stage(handle: long, unit: int) -> int);
@@ -111,7 +149,12 @@ fn inspection_unit_origin_stage<'local>(
     handle: jlong,
     unit: jint,
 ) -> Result<jint, Error> {
-    Ok(marshal::inspection_stage(unit!(handle, unit).origin.stage))
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(marshal::inspection_stage(unit!(handle, unit).origin.stage)),
+    )
 }
 
 native!(inspection_unit_counts(handle: long, unit: int) -> JObject);
@@ -121,7 +164,12 @@ fn inspection_unit_counts<'local>(
     handle: jlong,
     unit: jint,
 ) -> Result<JObject<'local>, Error> {
-    super::counts(env, Some(unit!(handle, unit).counts))
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || super::counts(env, Some(unit!(handle, unit).counts)),
+    )
 }
 
 native!(inspection_sections_len(handle: long, unit: int) -> int);
@@ -131,7 +179,12 @@ fn inspection_sections_len<'local>(
     handle: jlong,
     unit: jint,
 ) -> Result<jint, Error> {
-    marshal::count(unit!(handle, unit).sections.len())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || marshal::count(unit!(handle, unit).sections.len()),
+    )
 }
 
 #[cfg(all(test, feature = "jvm-tests"))]

@@ -95,11 +95,23 @@ pub(super) enum ReadOutcome<M> {
     Failed(Report<IngestorError>),
 }
 
+impl<M> ReadOutcome<M> {
+    fn has_messages(&self) -> bool {
+        match self {
+            Self::TakeIn(messages) => !messages.is_empty(),
+            Self::ResumeRequired | Self::Closed | Self::Failed(_) => false,
+        }
+    }
+}
+
 impl<M> BrokerRead<M> {
     /// What the loop does with this read. A batch the ingestor contract forbids, an empty one or an
     /// interruption the host did not ask for, is reported, and what it carries is still taken in.
     /// Payloads the ingestor dropped for their size are counted, and the loop reads again.
-    pub(super) fn into_outcome(self, host: &IngestorLoopHost) -> ReadOutcome<M> {
+    ///
+    /// A read that leaves nothing to take in ends here, before the loop waits for anything else. One
+    /// that returned messages goes on until the host took them in.
+    pub(super) fn into_outcome(self, host: &mut IngestorLoopHost) -> ReadOutcome<M> {
         let outcome = match &self.batch {
             Ok(IngestorBatch::Messages(messages)) if !messages.is_empty() => {
                 IngestorReadOutcome::Delivered
@@ -109,7 +121,7 @@ impl<M> BrokerRead<M> {
             Ok(_) => IngestorReadOutcome::Empty,
         };
         host.record_read(outcome);
-        match self.batch {
+        let outcome = match self.batch {
             Ok(IngestorBatch::Messages(messages)) => {
                 if messages.is_empty() {
                     host.report_error("ingestor returned an empty message batch".to_string());
@@ -136,7 +148,11 @@ impl<M> BrokerRead<M> {
             Ok(IngestorBatch::ResumeRequired) => ReadOutcome::ResumeRequired,
             Ok(IngestorBatch::Closed) => ReadOutcome::Closed,
             Err(error) => ReadOutcome::Failed(error),
+        };
+        if !outcome.has_messages() {
+            host.end_read();
         }
+        outcome
     }
 }
 

@@ -160,7 +160,11 @@ Feature: Interconnect relay admission
     And the remote relay admission pause for branch '{"tenant":"blocked"}' in domain "branches_{{test_id}}" is released
     Then the background http publish succeeds
 
-  Scenario: Evicting a branch cancels its waiting remote admission
+  # The limit of one branch evicts the evicted tenant's branch while its record waits for the relay
+  # owner's admission on another node. The entry point keeps that branch until its delivery ends, so
+  # the record arrives once the admission goes on, after the replacement's, and is not lost although
+  # the ingestor acknowledges nothing.
+  Scenario: A branch the limit evicts still delivers the record its remote admission waits for
     Given the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     And ZeroMQ emission endpoint "{{zeromq_emit_addr}}" is observed
@@ -168,9 +172,9 @@ Feature: Interconnect relay admission
       """
       CORDON NODE node-2;
       CORDON NODE node-3;
-      CREATE UNPACED DOMAIN cancellation_{{test_id}};
+      CREATE UNPACED DOMAIN eviction_{{test_id}};
       """
-    Given the active domain is "cancellation_{{test_id}}"
+    Given the active domain is "eviction_{{test_id}}"
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA event (
@@ -191,7 +195,7 @@ Feature: Interconnect relay admission
         'bind' = 'false',
         'max_message_size' = '16777216'
       };
-      CREATE VHOST edge cancellation-{{test_id}}.example.com;
+      CREATE VHOST edge eviction-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR ingestor
         FROM ingress MODE NO ACK
@@ -209,17 +213,17 @@ Feature: Interconnect relay admission
       UNCORDON NODE node-2;
       UNCORDON NODE node-3;
       """
-    Then node "node-3" eventually forwards http traffic for host "cancellation-{{test_id}}.example.com" path "/events" to the observed broker
+    Then node "node-3" eventually forwards http traffic for host "eviction-{{test_id}}.example.com" path "/events" to the observed broker
       """
       {"tenant":"warmup","seq":0}
       """
-    Given remote relay admission for branch '{"tenant":"cancelled"}' in domain "cancellation_{{test_id}}" is paused
-    When http payload begins posting in the background to node "node-3" with host "cancellation-{{test_id}}.example.com" path "/events"
+    Given remote relay admission for branch '{"tenant":"evicted"}' in domain "eviction_{{test_id}}" is paused
+    When http payload begins posting in the background to node "node-3" with host "eviction-{{test_id}}.example.com" path "/events"
       """
-      {"tenant":"cancelled","seq":1}
+      {"tenant":"evicted","seq":1}
       """
-    Then the remote relay admission pause for branch '{"tenant":"cancelled"}' in domain "cancellation_{{test_id}}" is reached
-    When http payload is posted to node "node-3" with host "cancellation-{{test_id}}.example.com" path "/events"
+    Then the remote relay admission pause for branch '{"tenant":"evicted"}' in domain "eviction_{{test_id}}" is reached
+    When http payload is posted to node "node-3" with host "eviction-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"replacement","seq":2}
       """
@@ -228,8 +232,12 @@ Feature: Interconnect relay admission
       {"tenant":"replacement","seq":2}
       """
     And the background http publish succeeds
-    When the remote relay admission pause for branch '{"tenant":"cancelled"}' in domain "cancellation_{{test_id}}" is released
-    Then the observed broker does not receive a payload within "500ms"
+    When the remote relay admission pause for branch '{"tenant":"evicted"}' in domain "eviction_{{test_id}}" is released
+    Then the observed broker receives a payload
+      """
+      {"tenant":"evicted","seq":1}
+      """
+    And the observed broker does not receive a payload within "500ms"
 
   # Both relays share the branch key, under parametrizers with different TTLs. On node-3 the endpoint
   # ingestors hold both branches, and both relays have their owner on node-1. The expiring branch

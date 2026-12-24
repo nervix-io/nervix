@@ -365,10 +365,11 @@ async fn an_abandoned_execution_stops_at_its_next_instruction() {
         .await
         .expect("the first call announces itself");
     execution.abort();
-    let aborted = execution
-        .await
-        .expect_err("the aborted execution task does not complete");
-    assert!(aborted.is_cancelled());
+    assert_eq!(
+        execution.await.err(),
+        Some(nervix_primitives::task::Cancelled),
+        "the aborted execution task does not complete"
+    );
     // The job still runs the first call, and keeps its permit and charge, until the test releases
     // it.
     assert_eq!(

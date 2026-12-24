@@ -877,6 +877,7 @@ fn forced_recovery_replay_preserves_source_offsets_and_branch_processor_state() 
             db,
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should open");
         store
@@ -945,6 +946,7 @@ fn forced_recovery_replay_preserves_source_offsets_and_branch_processor_state() 
             db,
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should reopen");
         let replayed_kafka_recovery = ForcedRuntimeStateRecoveryTransition {
@@ -1054,6 +1056,7 @@ fn runtime_state_store_persists_latest_snapshot_with_monotonic_lsm() {
         db,
         Executor::default(),
         RestoreStagingMaxBytes::default_value(&()).as_u64(),
+        nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
     )
     .expect("state store should open");
     let placement = RuntimeStatePlacement {
@@ -1388,6 +1391,7 @@ fn runtime_state_store_purges_only_stale_schema_fingerprints() {
         db,
         Executor::default(),
         RestoreStagingMaxBytes::default_value(&()).as_u64(),
+        nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
     )
     .expect("state store should open");
     let base = RuntimeStatePlacement {
@@ -1462,6 +1466,7 @@ fn runtime_state_store_purges_only_the_requested_entity() {
         db,
         Executor::default(),
         RestoreStagingMaxBytes::default_value(&()).as_u64(),
+        nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
     )
     .expect("state store should open");
     let removed = RuntimeStatePlacement {
@@ -1522,6 +1527,7 @@ fn kafka_offset_state_roundtrips_partition_schedule_through_fjall() {
         db,
         Executor::default(),
         RestoreStagingMaxBytes::default_value(&()).as_u64(),
+        nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
     )
     .expect("state store should open");
     let placement = RuntimeStatePlacement {
@@ -1956,8 +1962,8 @@ fn a_replaced_owners_in_flight_state_keeps_its_original_history() {
     runtime
         .inner
         .checkpoint_lineages
-        .insert(unit.clone(), placement.checkpoint_lineage.clone());
-    let revision_plan = PlannedClusterRevision::between(None, &ClusterSchedule::default())
+        .insert(unit.clone(), placement.checkpoint_lineage.clone().into());
+    let revision_plan = PlannedClusterRevision::of(&ClusterSchedule::default())
         .expect("an empty schedule has a complete revision plan");
     let local = ClusterNodeName::parse("node-1").expect("the local node name is valid");
 
@@ -1967,14 +1973,20 @@ fn a_replaced_owners_in_flight_state_keeps_its_original_history() {
         &local,
     );
     assert_eq!(placement.checkpoint_lineage.current(), former);
+    let histories = runtime
+        .inner
+        .checkpoint_lineages
+        .get(&unit)
+        .expect("the node keeps the histories of a unit it lost");
     assert_eq!(
-        runtime
-            .inner
-            .checkpoint_lineages
-            .get(&unit)
-            .expect("the new placement keeps a handle")
-            .current(),
+        histories.of(UnitHistory::CommittedOwner).current(),
         current,
+        "whatever this node keeps for the new owner is in the new owner's history"
+    );
+    assert_eq!(
+        histories.of(UnitHistory::LocalRun).current(),
+        former,
+        "whatever the replaced run still forms or looks up is in its own history"
     );
 }
 
@@ -2080,7 +2092,7 @@ fn an_owner_lists_the_branch_checkpoints_of_the_states_it_owns(#[case] kind: Mod
     );
 
     let revision = match &state {
-        PublishedBranchState::Inferencer(_) => {
+        PublishedBranchState::Inferencer(_) | PublishedBranchState::Reorderer(_) => {
             unreachable!("this fixture constructs deduplicator and window publications")
         }
         PublishedBranchState::Deduplicator(state) => {
@@ -2511,6 +2523,7 @@ fn schema_bound_state_is_placed_only_under_a_published_identity() {
         RuntimeStateKind::WasmProcessor,
         RuntimeStateKind::WindowProcessor,
         RuntimeStateKind::BranchLru,
+        RuntimeStateKind::Reorderer,
     ] {
         let unpublished =
             place(state).expect_err("replicated state needs a published owner history");
@@ -2681,6 +2694,9 @@ fn guest_state_placement(
 
 #[path = "recovery_lifetime_tests.rs"]
 mod recovery_lifetime_tests;
+
+#[path = "returned_identity_tests.rs"]
+mod returned_identity_tests;
 
 #[path = "tests/placement_tests.rs"]
 mod placement_tests;

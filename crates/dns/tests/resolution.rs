@@ -448,7 +448,7 @@ async fn lookups_beyond_the_concurrency_bound_wait_and_cancellation_frees_their_
         holder.abort();
     }
     for holder in holders {
-        assert!(holder.await.is_err_and(|error| error.is_cancelled()));
+        assert_eq!(holder.await.err(), Some(nervix_primitives::task::Cancelled));
     }
     assert_eq!(
         fixture.resolve("waiting.nervix.test.").await,

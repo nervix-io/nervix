@@ -570,6 +570,10 @@ impl Runtime {
                 .metrics
                 .describe_global_target(domain, kind, identifier.clone()),
         };
+        if let Ok(kind) = kind.to_ascii_lowercase().parse::<ModelKind>() {
+            let node = NodeRef::new(kind, identifier.clone());
+            lines.extend(self.describe_state_changes(domain, &node));
+        }
         if kind.eq_ignore_ascii_case(ModelKind::Emitter.as_str()) {
             let key = DomainNodeRef::node_in(domain.clone(), ModelKind::Emitter, identifier);
             let mut destination = self.inner.metrics.describe_emitter_interactions(&key);
@@ -1443,6 +1447,7 @@ mod tests {
                 db,
                 Executor::default(),
                 RestoreStagingMaxBytes::default_value(&()).as_u64(),
+                nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
             )
             .expect("state store should open");
             let metrics = RuntimeMetrics::default();
@@ -1515,6 +1520,7 @@ mod tests {
             db.clone(),
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should open");
         let persisted_metrics = RuntimeMetrics::default();
@@ -1677,6 +1683,7 @@ mod tests {
             db.clone(),
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should open");
         let persisted_metrics = RuntimeMetrics::default();

@@ -1927,3 +1927,74 @@ Feature: Kafka ingestion
       | cluster_size |
       | 1            |
       | 3            |
+
+  # A position the domain keeps is committed once the ingestor's replica holds it, and the ingestor
+  # reads its next record after that. What a node kept for the dropped ingestor is gone with it, so the
+  # ingestor created again offers its own positions to the replica.
+  @state_identity_changes
+  Scenario Outline: A Kafka ingestor with domain-owned offsets goes on committing after it was dropped and created again while its domain was stopped, on <cluster_size> nodes
+    Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And Kafka topic "returned_offsets_{{test_id}}" exists with 1 partitions
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus statements are executed on the leader node
+      """
+      CREATE PLACEMENT one_node DOMAIN WIDE PREFER NODES WHERE node.name = 'node-1';
+      CREATE SCHEMA metric (value I32, tenant STRING);
+      CREATE WIRE JSON SCHEMA metric_wire MODE STRICT (value integer, tenant string);
+      CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
+      CREATE RELAY raw_metrics SCHEMA metric UNPARAMETRIZED;
+      CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR metric_ingestor
+        FROM kafka_main TOPIC 'returned_offsets_{{test_id}}'
+        OFFSET BY DOMAIN MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING metric_codec
+        TO raw_metrics INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      START;
+      """
+    And Kafka message is published to topic "returned_offsets_{{test_id}}"
+      """
+      {"value":1,"tenant":"acme"}
+      """
+    Then cluster observability metric "nervix_ingestor_transport_acknowledgements_total" with labels eventually totals 1
+      """
+      domain="{{domain}}"
+      ingestor="metric_ingestor"
+      operation="acknowledge"
+      outcome="succeeded"
+      """
+    When these Plexus statements are executed on the leader node
+      """
+      STOP;
+      DROP INGESTOR metric_ingestor;
+      CREATE KAFKA TOPIC INGESTOR metric_ingestor
+        FROM kafka_main TOPIC 'returned_offsets_{{test_id}}'
+        OFFSET BY DOMAIN MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING metric_codec
+        TO raw_metrics INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      START;
+      CREATE SUBSCRIPTION raw_metrics_subscription TO raw_metrics;
+      """
+    And these Kafka messages are rapidly published to topic "returned_offsets_{{test_id}}"
+      """
+      {"value":2,"tenant":"acme"}
+      {"value":3,"tenant":"beta"}
+      """
+    Then within "60s" the relay subscription receives payloads containing all fragments
+      """
+      "value":2
+      "value":3
+      """
+    When the CLI backs up "domain {{domain}} --timeout 60s" from node "node-1" into "offsets.nvxb" reporting JSON
+    Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
+    When the CLI describes backup archive "offsets.nvxb" as json
+    Then the described backup records Kafka domain offset 3 for ingestor "metric_ingestor"
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 1             |

@@ -52,11 +52,17 @@ fn inspected_processor<'src>()
     ))
 }
 
+/// `<kind> <name> STATE`: the stateful processor one of whose state tables a statement reads or
+/// changes.
+pub(crate) fn processor_state_head<'src>()
+-> impl Parser<'src, &'src [Token], StateInspectedProcessor, extra::Err<ParseError<'src>>> + Clone {
+    inspected_processor().then_ignore(kw(Identifier::State))
+}
+
 pub fn show_processor_state_parser<'src>()
 -> impl Parser<'src, &'src [Token], ShowProcessorState, extra::Err<ParseError<'src>>> + Clone {
     kw(Identifier::Show)
-        .ignore_then(inspected_processor())
-        .then_ignore(kw(Identifier::State))
+        .ignore_then(processor_state_head())
         .then(state_table_clauses())
         .map(|(processor, clauses)| ShowProcessorState {
             processor,
@@ -70,8 +76,7 @@ pub fn show_processor_state_parser<'src>()
 /// Reads the processor head and optional table name from a statement prefix for completion.
 pub(crate) fn state_table_head(tokens: &[Token]) -> Option<(StateTableTarget, Option<FieldName>)> {
     kw(Identifier::Show)
-        .ignore_then(inspected_processor())
-        .then_ignore(kw(Identifier::State))
+        .ignore_then(processor_state_head())
         .then(state_table_ref().or_not())
         .then_ignore(any().repeated())
         .then_ignore(end())

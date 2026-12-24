@@ -6,6 +6,9 @@
 # traffic boundary. The partition-recovery scenario sources it too, for the administration batches
 # and the label probe its follower case carries.
 
+# shellcheck source=utc-time.sh
+source "${script_dir}/utc-time.sh"
+
 # shellcheck source=partition-scenario.sh
 source "${script_dir}/partition-scenario.sh"
 # shellcheck source=label-probe.sh
@@ -48,7 +51,7 @@ recovery_finding() {
         --arg scenario "${scenario}" \
         --arg message "$*" \
         --arg phase "${current_phase}" \
-        --arg at "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" \
+        --arg at "$(utc_now_rfc3339_ms)" \
         '{scenario:$scenario,phase:$phase,message:$message,at:$at}' \
         | tee -a "${case_dir}/findings.ndjson" >>"${recovery_findings_ledger}"
 }
@@ -300,7 +303,7 @@ consensus_record() {
         && "${requests}" =~ ^[0-9]+$ ]] || return 1
     jq -n \
         --arg host "${host}" \
-        --arg observed_at "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" \
+        --arg observed_at "$(utc_now_rfc3339_ms)" \
         --argjson last "${last}" \
         --argjson snapshot "${snapshot}" \
         --argjson purged "${purged}" \
@@ -428,14 +431,17 @@ configured_settings() {
 }
 
 # Records the Docker identity of every run-owned node volume to OUTPUT: its name, creation time and
-# mount point. A volume recreated under the same name would show another creation time.
+# mount point. A volume recreated under the same name would show another creation time. A run owns
+# one volume per node, and a database-failure run also the volumes its deployment isolates a
+# database on, which run_volume_count counts.
 record_node_volumes() {
     local output="$1"
+    local expected_volumes="${run_volume_count:-${node_count}}"
     local volumes=()
     mapfile -t volumes < <(run_bounded 20 docker volume ls --quiet \
         --filter "label=io.nervix.chaos.run=${run_id}")
-    ((${#volumes[@]} == node_count)) \
-        || recovery_fail controller "expected ${node_count} run-owned node volumes, found ${#volumes[@]}"
+    ((${#volumes[@]} == expected_volumes)) \
+        || recovery_fail controller "expected ${expected_volumes} run-owned node volumes, found ${#volumes[@]}"
     run_bounded 20 docker volume inspect "${volumes[@]}" \
         | jq '[.[] | {name: .Name, created_at: .CreatedAt, mountpoint: .Mountpoint}] | sort_by(.name)' \
         >"${output}"

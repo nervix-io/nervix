@@ -8,12 +8,13 @@
 //! portable atomic family, and `blocking` holds the primitives that block the calling thread.
 //!
 //! A Shuttle build takes Shuttle's modeled Tokio for the locks, semaphores, one-time cells and the
-//! `mpsc`, `oneshot` and `broadcast` channels. `Notify` and `watch` are this crate's own, with
+//! `mpsc` and `oneshot` channels. `Notify`, `watch` and `broadcast` are this crate's own, with
 //! Tokio's semantics and a scheduling point before every waiter registration, because Shuttle's
-//! keep their registrations out of the scheduler's sight. The waker registration runs each
-//! operation between two scheduling points, and the cancellation token wraps Shuttle's to give it
-//! Tokio Util's clone identity and owned operations. Loom models none of these: a Loom build takes
-//! the ordinary libraries, outside every model, and its model code may not name them.
+//! `Notify` and `watch` keep their registrations out of the scheduler's sight and its `broadcast`
+//! has no implementation. The waker registration runs each operation between two scheduling points,
+//! and the cancellation token wraps Shuttle's to give it Tokio Util's clone identity and owned
+//! operations. Loom models none of these: a Loom build takes the ordinary libraries, outside every
+//! model, and its model code may not name them.
 //!
 //! Shared ownership is the same in every mode and on every target, portable like the atomics.
 //! [`Arc`] is `triomphe`'s, the reference Nervix-owned state is shared through; [`StdArc`] and
@@ -40,6 +41,8 @@ pub use tokio_util::sync::{CancellationToken, DropGuard, WaitForCancellationFutu
 pub use triomphe::{Arc, ArcUnion, ArcUnionBorrow};
 
 #[cfg(all(feature = "native", feature = "shuttle", not(feature = "loom")))]
+pub mod broadcast;
+#[cfg(all(feature = "native", feature = "shuttle", not(feature = "loom")))]
 mod cancellation;
 #[cfg(all(feature = "native", feature = "shuttle", not(feature = "loom")))]
 mod notify;
@@ -55,7 +58,7 @@ pub use notify::Notify;
 #[cfg(all(feature = "native", feature = "shuttle", not(feature = "loom")))]
 pub use shuttle_tokio::sync::{
     AcquireError, Mutex, MutexGuard, OnceCell, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore,
-    SemaphorePermit, TryAcquireError, broadcast, mpsc, oneshot,
+    SemaphorePermit, TryAcquireError, mpsc, oneshot,
 };
 #[cfg(all(feature = "native", feature = "shuttle", not(feature = "loom")))]
 pub use shuttle_tokio_util::sync::{DropGuard, WaitForCancellationFutureOwned};

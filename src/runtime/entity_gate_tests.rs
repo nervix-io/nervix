@@ -293,6 +293,7 @@ async fn entity_gate_hold_quiesces_an_ingestor_without_stopping_it() {
         key.clone(),
         IngestorRuntime {
             shutdown: StdArc::new(shutdown_tx),
+            cut: CancellationToken::new(),
             parametrized: Vec::new(),
             tasks: vec![task],
             endpoint_intake: None,
@@ -667,6 +668,7 @@ async fn runtime_shutdown_ends_an_entity_gate_lease_held_past_its_stop() {
         key.clone(),
         IngestorRuntime {
             shutdown: StdArc::new(shutdown_tx),
+            cut: CancellationToken::new(),
             parametrized: Vec::new(),
             tasks: vec![task],
             endpoint_intake: None,
@@ -987,11 +989,10 @@ async fn receiver_finishes_engagement_after_the_coordinator_request_is_cancelled
     }
 
     request.abort();
-    assert!(
-        request
-            .await
-            .expect_err("the simulated coordinator request should be cancelled")
-            .is_cancelled()
+    assert_eq!(
+        request.await.err(),
+        Some(nervix_primitives::task::Cancelled),
+        "the simulated coordinator request should be cancelled"
     );
     drop(dispatch);
 

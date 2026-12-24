@@ -138,8 +138,11 @@ full range of supported totals and partition counts. [Kani Proofs](./kani-proofs
 A full partition evicts its own least recently used branch, and nothing evicts a branch of another
 partition to make room. The scheduled parametrizer partition owner applies its share and publishes
 the removal. The ingestor or reingestor entry point, processors, generators, relay owners and
-materialized relays follow that one decision; an emitter keeps no branch state of its own. A new
-key of partition 0 never pushes out a branch of partition 1 to make room.
+materialized relays follow that one decision; an emitter keeps no branch state of its own. An
+entry point that is still handing a retired branch's batch to the relay finishes that delivery and
+the deliveries queued behind it before it ends the branch, so the limit never refuses a record a
+source already handed over. A new key of partition 0 never pushes out a branch of partition 1 to
+make room.
 
 Every partition needs room for at least one branch. A declaration whose `MAX BRANCHES` is smaller
 than its partition count is refused before it is stored, by `CREATE PARAMETRIZER`,
@@ -179,8 +182,11 @@ partition's share in the same revision. While keys move to the partitions of a n
 partition applies the share of the count that schedules it: a partition of the new count its share
 under the new count, and a partition kept only for the keys the previous count placed there its
 share under the previous count. A key that still lies outside its partition counts toward the
-partition that holds it until it moves. A partition that neither count schedules holds only keys
-waiting to move or expire; it takes no new key, so no share applies to it.
+partition that holds it until it moves. A key that a partition took over stays there until its former
+partition has let it go, even as the least recently used one. Until then a full partition can hold a
+few branches more than its share, and its next new key or maintenance pass brings it back. A partition
+that neither count schedules holds only keys waiting to move or expire; it takes no new key, so no
+share applies to it.
 
 ### Changing the partition count
 
@@ -208,13 +214,23 @@ state, its inferencer's declared state and its materialized row. A direct materi
 claims every row the partitions of the previous count hold for it as soon as it starts, since a row
 is read far more often than it is written. A record that a `REQUIRED WAIT` dependency held in the old partition
 when the key moved is refused, and its source sends it again to the key's new partition. A key that
-never reappears expires by the branch's TTL in the partition that held it. A materialized read of a
+never reappears expires by the branch's TTL, and everything a partition holds for it leaves with it. A materialized read of a
 key that may still lie in its old partition reads the old partition when the new one has no row, so
-`REQUIRED SKIP` and defaults apply only to a row that exists in neither.
+`REQUIRED SKIP` and defaults apply only to a row that exists in neither. The rows a reorderer holds
+do not move with their key: the change cuts them, as [Held Rows When A Node Is
+Lost](processors.md#held-rows-when-a-node-is-lost) describes.
 
 Inherited transitions locate retained keys and materialized rows on demand by their admitted
 origins and epochs. They retain holding units across subsequent topology changes and select the
 newest installed copy before reading or resuming a key.
+
+`DELETE ... STATE` changes a key once, in whichever partition holds its state when the statement
+reaches it. The statement asks the partitions that still hold moving keys first and the partitions
+the keys belong in after them, and waits for a key that is being handed over. Where a producer
+places the keys, two partitions can each keep rows of one key, and the statement changes both. [While
+The Partition Count Changes](state-inspection.md#while-the-partition-count-changes) describes the
+order. A statement that was already running when the partition count changes ends as cancelled
+instead.
 
 `SHOW DEDUPLICATOR ... STATE` and `SHOW WINDOW PROCESSOR ... STATE` list a moving key under
 exactly one partition: its holder until the claimant installs the key, and the claimant from then
@@ -297,10 +313,12 @@ described in [Metrics And Observability](metrics-and-observability.md). A backup
 restores every key into the partition the restored count places it in, and the restored parametrizer
 begins its first partition epoch with no keys pending.
 
-A parametrizer none of whose entities keeps state per key, no deduplicator, window or WASM processor, no
-inferencer that declares state and no materialized relay, has nothing to move: its new count applies at once and its epoch has no
-transition. [Data-Plane Concurrency](data-plane-concurrency.md#partition-transitions-and-key-claims)
-owns the claim protocol and its bounds.
+The parametrizer's own partitions hold the lifetime of every branch, which moves with its key, so
+every count change begins a transition. When none of its entities keeps state per key, no
+deduplicator, window or WASM processor, no inferencer that declares state and no materialized relay,
+only the lines of the parametrizer's partitions show keys to move.
+[Data-Plane Concurrency](data-plane-concurrency.md#partition-transitions-and-key-claims) owns the
+claim protocol and its bounds.
 
 ## Altering Relays
 
@@ -394,8 +412,8 @@ partition waits once its owner buffer and the fixed dispatch slots leading to it
 the relay's other partitions keep flowing. A producer waits for room in a full owner buffer before
 its batch enters the relay, so a change that fences the relay never waits for a producer that waits
 for the owner. A producer on another node also
-waits while the owner has no relay memory left for the acknowledgement watches of the rows it
-sends, until the owner has reported enough earlier rows, or for the grant of its next delivery, and
+waits while the owner has no relay memory left to grant its next delivery, whose charge covers the
+acknowledgement watches of the rows it sends, until the owner has reported enough earlier rows, and
 while its own node has no relay memory left to store the acknowledgements of the rows it sends; see
 [Capacity Planning](./capacity-planning.md) and
 [Held Deliveries](./interconnect.md#held-deliveries).
@@ -482,7 +500,9 @@ TTL is the expiration boundary; releasing the expired branch is a separate maint
 parametrizer partition that runs on the physical clock. A branch is never released before its TTL has elapsed in the domain's
 clock, and it is released at the first scan after that boundary. The scan interval is therefore
 release latency added on top of the TTL, never early expiry, and accelerating `TIME RATE` shortens
-the TTL in real time without changing the scan interval.
+the TTL in real time without changing the scan interval. While a change of the partition count runs,
+a branch that has to move to another partition can stay longer, as
+[Repartitioning](partitioned-branches.md#repartitioning) describes.
 
 ## Materialized State
 
@@ -500,10 +520,18 @@ Current semantics:
 - a parametrized relay holds one materialized entry per branch key
 - an unparametrized relay holds one entry for the relay
 - each entry holds the latest full record according to record metadata watermarks
+- an entry is stored beside the relay's delivery, and neither an accepted request nor a record's
+  acknowledgement waits for it. A processor that reads the relay can therefore receive a record of
+  the same branch through another relay before the entry is readable, and its
+  [dependency policy](processors.md#materialized-relay-state) decides what happens then:
+  `REQUIRED WAIT` holds the record until the entry is there, `REQUIRED SKIP` drops it, and `DEFAULT`
+  binds its constants
 - materialized state is persisted to Fjall
 - persisted snapshots are replicated to scheduler-selected state replicas
 - when the parametrizer partition removes a branch, by its TTL or by the limit, Nervix deletes the
   branch's materialized entry and replicates that deletion
+- [`DELETE RELAY ... MATERIALIZED STATE record`](#delete-materialized-records) deletes entries while
+  their branches live on, and the next record of a branch creates its entry again
 
 Because watermark and timestamp metadata travel alongside rows inside relay batches, batching does not change `LAST BY TIMESTAMP` semantics. Materialized state still compares records using the preserved runtime metadata for each row.
 
@@ -612,6 +640,40 @@ state when the domain is stopped. The count request has a row limit of zero. An 
 answer produces a refusal for each count, such as `partition 2: rows: unavailable (owner_unavailable)`.
 If the buffer-metrics request fails, the description still shows the state summary and marks buffer
 metrics as unavailable.
+
+### Delete Materialized Records
+
+A wrong record stays the relay's newest record of its branch until the source sends a newer one.
+Delete it to take it away at once:
+
+```plexus
+DELETE RELAY events MATERIALIZED STATE record WHERE branch.tenant = 'alpha';
+```
+
+The relay drops the records the condition selects. The branches live on, and records already on their
+way through the relay are not touched. The condition reads the columns that [`SHOW RELAY ...
+MATERIALIZED STATE record`](#inspect-materialized-state) lists, so the same condition in a `SHOW`
+lists beforehand the records that will go. Without `WHERE` every branch loses its record. A relay
+without materialized state refuses the statement.
+
+A branch without a record is one whose first record has not arrived yet. A consumer with `REQUIRED
+WAIT` holds its next message until a record arrives, one with `REQUIRED SKIP` skips the message, one
+with `DEFAULT` takes its default, and a generator finds nothing to sample. The next record of the
+branch creates the entry again, whatever its timestamp is, because nothing is left to compare it
+with. A record that arrives between the check of the condition and the removal stays when it is the
+newer one.
+
+The reply says how many records went in all, and gives one line for each partition where the relay
+has partitions, with the branches it examined and the records that went. The statement waits while
+the domain is stopped and for a partition whose node is gone. Ctrl-C, the end of the session or
+`CANCEL AFTER <duration>` ends it early. The records that went by then stay deleted, and the reply
+names the partitions that did not finish. The records go from memory at once and from the saved
+state with the next snapshot, so a record can come back when the node that ran the partition is lost
+before that. [Changing State](state-inspection.md#changing-state) describes this, alterations and
+moves that meet the statement, and the complete reply. The statement cannot be part of a `BEGIN ...
+COMMIT` transaction.
+
+### Describe A Relay's State
 
 `DESCRIBE RELAY <relay> WHERE (...)` is answered only by the current owner of the key's partition
 and reports owner-authoritative branch existence and buffer metrics. A partitioned relay

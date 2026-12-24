@@ -67,6 +67,25 @@ module RubySuite
           NX::StopCutReason::NOT_SAVED_YET => 2,
           NX::StopCutReason::SESSION_ENDED => 3,
         },
+        NX::StateChangeOperation => {
+          NX::StateChangeOperation::DELETE => 1,
+        },
+        NX::PartitionChangeOutcome => {
+          NX::PartitionChangeOutcome::APPLIED => 1,
+          NX::PartitionChangeOutcome::CANCELLED => 2,
+          NX::PartitionChangeOutcome::FAILED => 3,
+        },
+        NX::StateChangeCancellation => {
+          NX::StateChangeCancellation::REQUESTED => 1,
+          NX::StateChangeCancellation::LIMIT_PASSED => 2,
+          NX::StateChangeCancellation::TARGET_CHANGED => 3,
+        },
+        NX::StateChangeFailure => {
+          NX::StateChangeFailure::CONDITION_FAILED => 1,
+          NX::StateChangeFailure::ROWS_TOO_LARGE => 2,
+          NX::StateChangeFailure::INTERRUPTED => 3,
+          NX::StateChangeFailure::REFUSED => 4,
+        },
         NX::FailureKind => {
           NX::FailureKind::INVALID_ARGUMENT => 1,
           NX::FailureKind::CONNECT => 2,
@@ -81,6 +100,7 @@ module RubySuite
           NX::FailureKind::CLOSED => 11,
           NX::FailureKind::INTERRUPTED => 12,
           NX::FailureKind::REOPEN_REQUIRED => 13,
+          NX::FailureKind::FATAL => 14,
         },
         NX::Disposition => {
           NX::Disposition::COMPLETED => 1,
@@ -305,6 +325,7 @@ module RubySuite
         NX::ClosedError,
         NX::ConsumerInterruptedError,
         NX::ReopenRequiredError,
+        NX::FatalError,
       ]
       classes.each { |klass| assert_operator klass, :<, NX::ClientError }
     end

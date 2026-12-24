@@ -17,6 +17,31 @@ use nervix_primitives::sync::StdArc;
 use super::*;
 
 #[test]
+fn mapped_bson_preserves_the_decimal_exponent_even_for_zero() {
+    use arrow_array::Decimal128Array;
+
+    let array: ArrayRef = StdArc::new(
+        Decimal128Array::from(vec![Some(1990), Some(-50), Some(0), None])
+            .with_precision_and_scale(34, 2)
+            .assured("the fixture has at most two fractional places"),
+    );
+    let column = MappedBsonColumn::new(&array).assured("the declared decimal type maps");
+    for (row, expected) in ["19.90", "-0.50", "0.00"].into_iter().enumerate() {
+        let value = column
+            .value(row, "amount")
+            .assured("the value fits Decimal128");
+        let Bson::Decimal128(decimal) = value else {
+            panic!("the stored value must have the BSON decimal tag");
+        };
+        assert_eq!(decimal.to_string(), expected);
+    }
+    assert_eq!(
+        column.value(3, "amount").assured("the field may be null"),
+        Bson::Null
+    );
+}
+
+#[test]
 fn mapped_bson_uses_exact_integer_widths_and_native_dates() {
     let cases: Vec<(ArrayRef, Bson)> = vec![
         (
@@ -80,11 +105,13 @@ struct BsonCase {
     small_float_bits: u32,
     instant: i64,
     octets: [u8; 8],
+    decimal_coefficient: i128,
+    decimal_scale: u8,
 }
 
 #[test]
 fn bolero_mapped_documents_preserve_bson_types_values_nulls_and_sizes() {
-    use arrow_array::types::Int32Type;
+    use arrow_array::{Decimal128Array, types::Int32Type};
     use arrow_schema::{Field, Schema};
 
     bolero::check!()
@@ -95,6 +122,15 @@ fn bolero_mapped_documents_preserve_bson_types_values_nulls_and_sizes() {
             let unsigned = case.unsigned >> 1;
             let number = f64::from_bits(case.float_bits);
             let small_number = f32::from_bits(case.small_float_bits);
+            let coefficient = case.decimal_coefficient % 10_i128.pow(34);
+            let places = case.decimal_scale % 35;
+            let scale = i8::try_from(places).assured("Decimal128 holds at most 34 places");
+            let decimal = Decimal128Array::from(vec![Some(coefficient), None])
+                .with_precision_and_scale(34, scale)
+                .assured("the generated coefficient and scale fit Decimal128");
+            let expected_decimal = format!("{coefficient}E-{places}")
+                .parse::<mongodb::bson::Decimal128>()
+                .assured("the independent scientific spelling is an exact BSON decimal");
             let text = format!("value-{:x}", case.unsigned);
             let list = ListArray::from_iter_primitive::<Int32Type, _, _>([
                 Some(vec![Some(case.small_signed), None]),
@@ -119,6 +155,7 @@ fn bolero_mapped_documents_preserve_bson_types_values_nulls_and_sizes() {
                 StdArc::new(BinaryArray::from(vec![Some(case.octets.as_slice()), None])),
                 StdArc::new(StringArray::from(vec![Some(text.as_str()), None])),
                 StdArc::new(list),
+                StdArc::new(decimal),
             ];
             let expected = vec![
                 Bson::Boolean(case.boolean),
@@ -143,6 +180,7 @@ fn bolero_mapped_documents_preserve_bson_types_values_nulls_and_sizes() {
                 }),
                 Bson::String(text),
                 Bson::Array(vec![Bson::Int32(case.small_signed), Bson::Null]),
+                Bson::Decimal128(expected_decimal),
             ];
             let mut names: Vec<String> = (0..values.len())
                 .map(|index| format!("field_{index}"))

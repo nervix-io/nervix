@@ -16,8 +16,8 @@
 )]
 
 use nervix_models::{
-    FieldName, MATERIALIZED_RELAY_STATE_TABLE, Model, ModelKind, NodeRef, ProcessorStateSection,
-    SchemaField, StateInspectedProcessor, StateTableTarget,
+    FieldName, Model, ModelKind, NodeRef, ProcessorStateSection, SchemaField,
+    StateInspectedProcessor, StateTableTarget,
 };
 
 use super::CompletionSnapshot;
@@ -147,9 +147,7 @@ impl CompletionSnapshot<'_> {
         name: &nervix_models::RelayName,
         table: &FieldName,
     ) -> Option<Vec<String>> {
-        if table.as_str() != MATERIALIZED_RELAY_STATE_TABLE {
-            return None;
-        }
+        ModelKind::Relay.state_table(table.as_str())?;
         let relay = self.models.relay(name)?;
         relay.materialized_state.as_ref()?;
         let mut names = field_name_strings(self.schema_fields(&relay.schema)?);

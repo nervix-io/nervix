@@ -3,7 +3,8 @@
 //! Layer: test harness, outside the product layer order.
 //! - **Owns.** Domain-scoped gates a backup cut reaches once it holds its lease, while the cluster
 //!   applies its pause, once its pause commits, once its domain is paused, and before its owners
-//!   capture state, and how each gate holds every cut or node wait that reaches it.
+//!   capture state; node-scoped gates at the start and the end of one owner's copy; and how each
+//!   gate holds every cut, node wait or copy that reaches it.
 //! - **Depends on.** Execution-sensitive watch channels, timers and cooperative budget, and
 //!   vocabulary identities.
 //! - **Must not know.** Archive contents, the nodes a cut must reach or backup recovery policy.
@@ -13,19 +14,22 @@
 //! outcome a scenario observes must be held as the scenario declares. A timed hold counts from
 //! each cut's own arrival and ends on the cut's own task, so neither the scenario runner nor the
 //! step that timed it decides when a cut continues.
+//!
+//! The owners of a cut's state copy it at once, each on its own node. A scenario orders two of
+//! those copies by holding one owner before its copy until it saw another owner end its own.
 
 #![cfg_attr(
     nervix_lint,
     nervix::context(
         outside,
-        reason = "owns test backup cut gates and the holds they apply to each arriving cut"
+        reason = "owns test backup cut gates and the holds they apply to each arriving cut or copy"
     )
 )]
 
 use std::{collections::BTreeMap, time::Duration};
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_models::{DomainName, DomainState, DomainStatus};
+use nervix_models::{ClusterNodeName, DomainName, DomainState, DomainStatus};
 use nervix_primitives::{
     sync::{Arc, watch},
     time::Instant,
@@ -62,11 +66,30 @@ pub enum BackupCutBoundary {
     Capture,
 }
 
-/// The gate of one domain's backup cuts at one boundary.
+/// Which end of one owner's copy of its state a gate stands at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum BackupCopyBoundary {
+    /// Once the owner applied the cut's revision and knows what it copies, before it saves or
+    /// reads any of it.
+    Start,
+    /// Once the owner holds its complete copy, before it answers the cut.
+    End,
+}
+
+/// What one gate stands in the way of.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct BackupCutGateKey {
-    domain: DomainName,
-    boundary: BackupCutBoundary,
+pub(super) enum BackupCutGateKey {
+    /// One domain's backup cuts, at one boundary.
+    Cut {
+        domain: DomainName,
+        boundary: BackupCutBoundary,
+    },
+    /// The copies one owner makes of its state for one domain's cuts, at one of their ends.
+    Copy {
+        domain: DomainName,
+        owner: ClusterNodeName,
+        boundary: BackupCopyBoundary,
+    },
 }
 
 /// How a gate holds a cut that reaches it.
@@ -87,7 +110,8 @@ struct BackupCutGateState {
     first_arrival: Option<Instant>,
 }
 
-/// Holds every backup cut of one domain that reaches one boundary, as its scenario declares.
+/// Holds every backup cut of one domain, or every copy of one owner, that reaches one boundary, as
+/// its scenario declares.
 #[derive(Debug)]
 pub(super) struct BackupCutGate {
     state: watch::Sender<BackupCutGateState>,
@@ -165,19 +189,79 @@ impl BackupCutGate {
 
 impl FaultInjection {
     pub(crate) fn backup_alteration_is_armed(&self, domain: &DomainName) -> bool {
-        self.inner.backup_cut_gates.contains_key(&BackupCutGateKey {
-            domain: domain.clone(),
-            boundary: BackupCutBoundary::AlterationGuard,
-        })
+        self.inner
+            .backup_cut_gates
+            .contains_key(&BackupCutGateKey::Cut {
+                domain: domain.clone(),
+                boundary: BackupCutBoundary::AlterationGuard,
+            })
     }
 
     /// Arms the gate of `domain`'s cuts at `boundary`: every cut that reaches it waits there until
     /// the scenario releases the gate or times its holds.
     pub fn pause_backup_cut_on(&self, domain: DomainName, boundary: BackupCutBoundary) {
         self.inner.backup_cut_gates.insert(
-            BackupCutGateKey { domain, boundary },
+            BackupCutGateKey::Cut { domain, boundary },
             Arc::new(BackupCutGate::default()),
         );
+    }
+
+    /// Holds every copy `owner` makes of its state for a cut of `domain` before it begins, until
+    /// [`Self::release_backup_copy`].
+    pub fn hold_backup_copy(&self, domain: DomainName, owner: ClusterNodeName) {
+        self.inner.backup_cut_gates.insert(
+            BackupCutGateKey::Copy {
+                domain,
+                owner,
+                boundary: BackupCopyBoundary::Start,
+            },
+            Arc::new(BackupCutGate::default()),
+        );
+    }
+
+    /// Resolves once `owner`, whose copies for `domain` are held, is about to begin one.
+    pub async fn wait_for_held_backup_copy(&self, domain: &DomainName, owner: &ClusterNodeName) {
+        let gate = self.armed_backup_cut_gate(&BackupCutGateKey::Copy {
+            domain: domain.clone(),
+            owner: owner.clone(),
+            boundary: BackupCopyBoundary::Start,
+        });
+        gate.first_arrival().await;
+    }
+
+    /// Lets every held copy of `owner` for `domain` begin, and every later one pass.
+    pub fn release_backup_copy(&self, domain: &DomainName, owner: &ClusterNodeName) {
+        self.armed_backup_cut_gate(&BackupCutGateKey::Copy {
+            domain: domain.clone(),
+            owner: owner.clone(),
+            boundary: BackupCopyBoundary::Start,
+        })
+        .release();
+    }
+
+    /// Watches for the end of a copy `owner` makes of its state for a cut of `domain`, which it
+    /// holds up nowhere.
+    pub fn watch_backup_copy(&self, domain: DomainName, owner: ClusterNodeName) {
+        let gate = BackupCutGate::default();
+        gate.release();
+        self.inner.backup_cut_gates.insert(
+            BackupCutGateKey::Copy {
+                domain,
+                owner,
+                boundary: BackupCopyBoundary::End,
+            },
+            Arc::new(gate),
+        );
+    }
+
+    /// Resolves once `owner`, whose copies for `domain` are watched, holds a complete one.
+    pub async fn wait_for_backup_copy(&self, domain: &DomainName, owner: &ClusterNodeName) {
+        let gate = self.armed_backup_cut_gate(&BackupCutGateKey::Copy {
+            domain: domain.clone(),
+            owner: owner.clone(),
+            boundary: BackupCopyBoundary::End,
+        });
+        gate.first_arrival().await;
     }
 
     /// Holds every cut that reaches the armed gate, one already waiting there included, for
@@ -206,9 +290,9 @@ impl FaultInjection {
         self.backup_cut_gate(domain, boundary).release();
     }
 
-    /// Releases every armed lease, committed-pause, pause-application, drain and capture gate before
-    /// forgetting them. Cuts and waits that already borrowed a gate observe its release; those that arrive
-    /// later find no gate to hold them. Returns how many gates cleanup released.
+    /// Releases every armed gate, of a cut or of one owner's copies, before forgetting them. Cuts,
+    /// waits and copies that already borrowed a gate observe its release; those that arrive later
+    /// find no gate to hold them. Returns how many gates cleanup released.
     pub fn release_all_backup_cut_pauses(&self) -> usize {
         let released = self.inner.backup_cut_gates.len();
         for gate in &self.inner.backup_cut_gates {
@@ -238,14 +322,34 @@ impl FaultInjection {
         domain: &DomainName,
         boundary: BackupCutBoundary,
     ) {
-        let key = BackupCutGateKey {
+        self.hold_at_backup_cut_gate(&BackupCutGateKey::Cut {
             domain: domain.clone(),
             boundary,
-        };
+        })
+        .await;
+    }
+
+    /// Holds the copy `owner` makes of its state for a cut of `domain` at `boundary`, as the
+    /// scenario armed it.
+    pub(crate) async fn pause_backup_copy_if_armed(
+        &self,
+        domain: &DomainName,
+        owner: &ClusterNodeName,
+        boundary: BackupCopyBoundary,
+    ) {
+        self.hold_at_backup_cut_gate(&BackupCutGateKey::Copy {
+            domain: domain.clone(),
+            owner: owner.clone(),
+            boundary,
+        })
+        .await;
+    }
+
+    async fn hold_at_backup_cut_gate(&self, key: &BackupCutGateKey) {
         let Some(gate) = self
             .inner
             .backup_cut_gates
-            .get(&key)
+            .get(key)
             .map(|gate| gate.value().clone())
         else {
             return;
@@ -258,12 +362,15 @@ impl FaultInjection {
         domain: &DomainName,
         boundary: BackupCutBoundary,
     ) -> Arc<BackupCutGate> {
-        let key = BackupCutGateKey {
+        self.armed_backup_cut_gate(&BackupCutGateKey::Cut {
             domain: domain.clone(),
             boundary,
-        };
-        let Some(gate) = self.inner.backup_cut_gates.get(&key) else {
-            panic!("the backup cut gate of domain '{domain}' at {boundary:?} is not armed");
+        })
+    }
+
+    fn armed_backup_cut_gate(&self, key: &BackupCutGateKey) -> Arc<BackupCutGate> {
+        let Some(gate) = self.inner.backup_cut_gates.get(key) else {
+            panic!("no scenario armed the backup cut gate {key:?}");
         };
         gate.value().clone()
     }

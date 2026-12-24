@@ -203,6 +203,114 @@ fn charged_bytes_keep_their_own_size_and_the_room_their_only_holder_keeps() {
     assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, 0);
 }
 
+/// Bytes that arrived under a charge for more than themselves lend the rest to work on them. The
+/// class counts the lent part once, and has to hold nothing more for it, so a full class cannot
+/// hold the work back.
+#[test]
+fn charged_bytes_lend_the_room_beyond_their_own_size_while_their_class_is_full() {
+    let executor = Executor::default();
+    let relay = || executor.memory(MemoryClass::Relay);
+    let operation = executor
+        .try_reserve(MemoryClass::Relay, 1000)
+        .expect("an empty relay budget takes a small operation");
+    let mut body = crate::ChargedBytes::from_owned(vec![7; 100], operation);
+    let others = executor
+        .try_reserve(MemoryClass::Relay, relay().available_bytes())
+        .expect("other work takes all the room the operation left");
+
+    let lent = body
+        .lend(900)
+        .expect("a body lends all the room its own charge holds");
+    assert_eq!(lent.bytes(), 900);
+    assert_eq!(relay().reserved_bytes, relay().capacity_bytes);
+    let refusal = body
+        .lend(1)
+        .expect_err("the charge for the bytes themselves is never lent");
+    assert_eq!(
+        refusal.current_context(),
+        &AdmissionError::ExceedsBudget {
+            class: MemoryClass::Relay.as_str(),
+            requested: 1,
+            capacity: 0,
+        }
+    );
+
+    body.take_back(lent)
+        .expect("the lent part joins the charge it came from");
+    assert_eq!(relay().reserved_bytes, relay().capacity_bytes);
+    assert_eq!(&*body, &[7; 100][..]);
+    body.keep_charge_for(250);
+    assert_eq!(
+        relay().available_bytes(),
+        650,
+        "the body keeps its bytes and the room asked for, the lent part included"
+    );
+
+    drop(others);
+    drop(body);
+    assert_eq!(relay().reserved_bytes, 0);
+}
+
+#[test]
+fn charged_bytes_another_handle_shares_lend_nothing_and_take_nothing_back() {
+    let executor = Executor::default();
+    let relay = || executor.memory(MemoryClass::Relay);
+    let operation = executor
+        .try_reserve(MemoryClass::Relay, 1000)
+        .expect("an empty relay budget takes a small operation");
+    let mut body = crate::ChargedBytes::from_owned(vec![7; 100], operation);
+
+    let shared = body.clone();
+    let refusal = body
+        .lend(1)
+        .expect_err("another handle may still need the room");
+    assert!(matches!(
+        refusal.current_context(),
+        AdmissionError::ExceedsBudget {
+            requested: 1,
+            capacity: 0,
+            ..
+        }
+    ));
+    assert_eq!(relay().reserved_bytes, 1000);
+    drop(shared);
+
+    let lent = body
+        .lend(400)
+        .expect("the only handle lends its room again");
+    let shared = body.clone();
+    let refusal = body
+        .take_back(lent)
+        .expect_err("a charge another handle shares does not change");
+    assert!(matches!(
+        refusal.current_context(),
+        AdmissionError::ExceedsBudget {
+            requested: 400,
+            capacity: 0,
+            ..
+        }
+    ));
+    assert_eq!(
+        relay().reserved_bytes,
+        600,
+        "a part that cannot join its charge returns to the class"
+    );
+    drop(shared);
+
+    let foreign = executor
+        .try_reserve(MemoryClass::Bulk, 10)
+        .expect("an empty bulk budget takes a small charge");
+    let refusal = body
+        .take_back(foreign)
+        .expect_err("a charge of another class never joins");
+    assert!(matches!(
+        refusal.current_context(),
+        AdmissionError::DifferentBudget { .. }
+    ));
+    assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
+    assert_eq!(relay().reserved_bytes, 600);
+}
+
 #[test]
 fn charged_bytes_hand_back_their_allocation_and_charge_only_to_their_only_whole_holder() {
     let executor = Executor::default();
@@ -1435,26 +1543,32 @@ mod simulation_checks {
     }
 }
 
+/// A driver's panic is never the outcome of its connector call. A process's panic endpoint ends it
+/// first; where none is installed, as in this test, the caller's join re-raises the panic with its
+/// payload, and the test catches it.
 #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
 #[nervix_primitives::test]
-async fn a_panicking_connector_call_returns_its_permit_and_charge() {
+async fn a_panicking_connector_call_re_raises_in_its_caller() {
+    use futures_util::FutureExt as _;
+
     let executor = small_executor();
     let charge = executor
         .reserve(MemoryClass::Commands, 64)
         .await
         .expect("the test job fits its budget");
-    let failure = executor
-        .connector_blocking_permit()
-        .await
-        .run::<()>(charge, |_, _| panic!("the test simulates a driver panic"))
-        .await
-        .expect_err("the caller receives a typed failure");
-    assert!(matches!(
-        failure.current_context(),
-        crate::ExecutionError::JobPanicked { .. }
-    ));
-    assert_eq!(executor.connector_blocking().available, 1);
-    assert_eq!(executor.memory(MemoryClass::Commands).reserved_bytes, 0);
+    let permit = executor.connector_blocking_permit().await;
+    let outcome = std::panic::AssertUnwindSafe(permit.run::<()>(charge, |_, _| {
+        std::panic::panic_any("the test simulates a driver panic")
+    }))
+    .catch_unwind()
+    .await;
+    let Err(payload) = outcome else {
+        panic!("a driver's panic never becomes the call's outcome");
+    };
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"the test simulates a driver panic")
+    );
 }
 
 #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
@@ -2111,6 +2225,11 @@ async fn an_operation_limit_stops_a_writer_before_its_class_does() {
     let mut buffer = crate::BudgetedBuffer::with_limit(reservation, 100 * 1024);
     let chunk = vec![3_u8; 64 * 1024];
     buffer.write_all(&chunk).expect("the first chunk fits");
+    assert_eq!(
+        buffer.limit_exceeded(),
+        None,
+        "a writer within its limit has nothing to report"
+    );
     let error = buffer
         .write_all(&chunk)
         .expect_err("the second chunk crosses the operation limit");
@@ -2122,6 +2241,19 @@ async fn an_operation_limit_stops_a_writer_before_its_class_does() {
     assert!(
         error.to_string().contains("102400"),
         "the failure names the operation limit: {error}"
+    );
+    assert_eq!(
+        buffer.limit_exceeded(),
+        Some(BufferLimitExceeded {
+            limit: 100 * 1024,
+            required: 128 * 1024,
+        }),
+        "a serializer that drops its writer's error leaves the cause on the buffer"
+    );
+    assert_eq!(
+        buffer.shortfall(),
+        None,
+        "no larger charge would let the write through"
     );
     assert!(
         executor.snapshot().relay_memory.reserved_bytes < 100 * 1024,
@@ -2170,6 +2302,11 @@ async fn a_typed_append_tells_a_full_class_from_an_operation_limit() {
         "an io::Write writer reports the class's own refusal: {error}"
     );
     assert_eq!(buffer.len(), 4096, "a refused write keeps nothing");
+    assert_eq!(
+        buffer.limit_exceeded(),
+        None,
+        "a full class is not the operation's limit"
+    );
 
     drop(occupied);
     buffer

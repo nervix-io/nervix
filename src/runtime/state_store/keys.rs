@@ -241,6 +241,13 @@ fn stored_runtime_state(
                 branch_start,
             }
         }
+        RuntimeStateKind::Reorderer => {
+            let (schema, branch_start) = stored_schema_fingerprint(key, start)?;
+            StoredRuntimeState {
+                state: RuntimeState::Reorderer { schema },
+                branch_start,
+            }
+        }
     };
     Ok(stored)
 }

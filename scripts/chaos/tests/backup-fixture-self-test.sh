@@ -2,6 +2,7 @@
 set -euo pipefail
 
 chaos_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+script_dir="${chaos_dir}"
 # shellcheck source=../backup-scenario.sh
 source "${chaos_dir}/backup-scenario.sh"
 
@@ -47,5 +48,22 @@ status=0
 refused="$(backup_graph_fixture "${baseline_graph}"$'\n'"${baseline_graph}")" || status=$?
 [[ "${status}" -ne 0 && -z "${refused}" ]] \
     || fail 'a graph with two consumer-group clauses produced a backup graph'
+
+# A cut's engagement and release compare to the millisecond whatever part of its second each falls
+# in. A date whose narrower nanosecond widths are not zero-padded read an engagement 36 ms into a
+# second as 360 ms and a later release in the same second as preceding it.
+cut_report="$(mktemp)"
+trap 'rm -f "${cut_report}"' EXIT
+printf '{"domains":[{"cut":{"engaged_at":"%s","released_at":"%s"}}]}\n' \
+    '2026-12-22 04:51:47.036010157 UTC' '2026-12-22 04:51:47.179187747 UTC' >"${cut_report}"
+backup_cut_window "${cut_report}" \
+    || fail 'a release 143 ms after the engagement in the same second reads as preceding it'
+[[ "${backup_engaged_ms}" == 1797915107036 && "${backup_released_ms}" == 1797915107179 ]] \
+    || fail "the cut window reads ${backup_engaged_ms} to ${backup_released_ms}, expected 1797915107036 to 1797915107179"
+printf '{"domains":[{"cut":{"engaged_at":"%s","released_at":"%s"}}]}\n' \
+    '2026-12-22 04:51:47.179187747 UTC' '2026-12-22 04:51:47.036010157 UTC' >"${cut_report}"
+status=0
+backup_cut_window "${cut_report}" 2>/dev/null || status=$?
+[[ "${status}" -ne 0 ]] || fail 'a release before the engagement passed'
 
 printf 'backup fixture self-test passed\n'

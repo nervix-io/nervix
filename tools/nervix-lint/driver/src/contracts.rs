@@ -548,6 +548,7 @@ impl Flow {
                                 "context"
                                     | "dispatch"
                                     | "error_boundary"
+                                    | "panic_boundary"
                                     | "layer"
                                     | "value"
                                     | "identity"
@@ -591,6 +592,9 @@ impl Flow {
                     }
                     if is_contract(item, "error_boundary") {
                         crate::errors::validate_boundary(cx, node, item);
+                    }
+                    if is_contract(item, "panic_boundary") {
+                        crate::panics::validate_boundary(cx, node, item);
                     }
                     if is_contract(item, "timer") {
                         self.timers.declare(cx, node, item);

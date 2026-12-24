@@ -328,7 +328,9 @@ pub enum ResourceStoreError {
     RenameResourceDir,
     #[error("failed to delete installed resource")]
     DeleteResourceDir,
-    #[error("resource installation task failed")]
+    /// The blocking task was cancelled before it ended, as the node stopped. Its panic ends the
+    /// process.
+    #[error("resource installation task was cancelled")]
     JoinBlockingTask,
     #[error("resource path escapes bundle root")]
     InvalidResourcePath,

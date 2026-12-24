@@ -362,7 +362,7 @@ Feature: Tolerant conversions
       | 1            | 0             | DENSE TENSOR<F32> |
       | 3            | 0             | DENSE TENSOR<F32> |
 
-  Scenario Outline: A materialized-state default converts only deterministic values
+  Scenario Outline: A materialized-state default takes its fields' types and converts only deterministic values
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -372,7 +372,10 @@ Feature: Tolerant conversions
       """
       CREATE SCHEMA reading (
         id STRING,
-        amount I64 OPTIONAL
+        amount I64 OPTIONAL,
+        level U8 OPTIONAL,
+        ratio F32 OPTIONAL,
+        unread I64 OPTIONAL
       );
       CREATE RELAY readings SCHEMA reading UNPARAMETRIZED;
       CREATE RELAY latest_readings SCHEMA reading UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
@@ -382,11 +385,17 @@ Feature: Tolerant conversions
         UNPARAMETRIZED
         USING MATERIALIZED STATE latest_readings DEFAULT {
           id = 'none',
-          amount = TRY_PARSE('42')
+          amount = TRY_PARSE('42'),
+          level = 5,
+          ratio = -0.5,
+          unread = TRY_PARSE('not a number')
         }
         TO enriched_readings
           SET id = input.id,
-              amount = relay_state.latest_readings.amount
+              amount = relay_state.latest_readings.amount,
+              level = relay_state.latest_readings.level,
+              ratio = relay_state.latest_readings.ratio,
+              unread = coalesce(relay_state.latest_readings.unread, -1)
           FLUSH IMMEDIATE;
       """
     And these Plexus commands fail with "materialized-state DEFAULT for 'latest_readings' must use deterministic side-effect-free expressions"
@@ -422,7 +431,7 @@ Feature: Tolerant conversions
       """
     Then within "30s" the relay subscription receives exactly one payload for each fragment set
       """
-      "id":"no-state" | "amount":42
+      "id":"no-state" | "amount":42 | "level":5 | "ratio":-0.5 | "unread":-1
       """
 
     Examples:

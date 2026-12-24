@@ -266,6 +266,8 @@ verdict() {
         | first // empty' "${work}/steps.ndjson")"
     [[ -z "${problem}" ]] || invalid "${problem}"
 
+    # The strict symptoms name every distinct error event, more than one argument of a process can
+    # hold when a run reports thousands. So the verdict reads them as a file.
     jq -n "${grammar_args[@]}" \
         --slurpfile steps "${work}/steps.ndjson" \
         --slurpfile nodes_before "${nodes_before}" \
@@ -273,7 +275,7 @@ verdict() {
         --slurpfile events "${node_events}" \
         --slurpfile roles_before "${roles_before}" \
         --slurpfile roles_after "${roles_after}" \
-        --argjson delivery "${delivery_json}" \
+        --slurpfile delivery <(printf '%s' "${delivery_json}") \
         --arg delivery_file "${delivery}" \
         "${log_grammar}"'
         def target($document; $host): [($document // {targets: []}).targets[] | select(.host == $host)] | first;
@@ -377,6 +379,7 @@ verdict() {
             else empty end]) as $cluster_symptoms
         | (($step_symptoms + $cluster_symptoms)
            | sort_by(.name as $name | symptom_order | index($name))) as $own
+        | $delivery[0] as $delivery
         | ($own + (if $delivery == null then [] else $delivery.symptoms end)) as $symptoms
         | {scenario: "credential-renewal",
            verdict: (if ($symptoms | length) == 0 then "pass" else "fail" end),

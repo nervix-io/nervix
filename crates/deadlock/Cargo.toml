@@ -12,7 +12,7 @@ workspace = true
 default = []
 deloxide-order = ["deloxide", "nervix-primitives/deloxide-order"]
 deloxide-stress = ["deloxide", "nervix-primitives/deloxide-stress"]
-report-tool = ["dep:clap"]
+report-tool = ["dep:clap", "nervix-primitives/native"]
 shuttle = [
   "nervix-primitives/native",
   "nervix-primitives/shuttle",
