@@ -517,8 +517,8 @@ fn whole_nodes_offer_copies_again_to_a_replica_that_was_ready_while_its_owner_wa
         name: "an owner offers its newest copy to a replica that became ready while it was away",
         fault_plan: "have a replica refuse the checkpoint of a WASM branch, break its link to the \
                      owner and block gossip about the owner until each drops the other, let the \
-                     replica take copies again meanwhile, then mend the link and require the owner \
-                     to count the copy without a newer checkpoint",
+                     replica take copies again meanwhile, then mend the link and require the \
+                     owner to count the copy without a newer checkpoint",
         seeds: &[41],
     }
     .check(configuration, |run| {
