@@ -55,6 +55,42 @@ fn compile_assignment(
 }
 
 #[test]
+fn decimal_constants_are_prepared_as_typed_literals() {
+    let target = DataType::Decimal128(10, 2);
+    let program = compile_assignment("PARSE::<DECIMAL<10, 2>>('19.990')", target.clone())
+        .expect("a constant decimal parses when the program compiles");
+    assert!(program.instructions.iter().any(|instruction| matches!(
+        &instruction.kind,
+        InstructionKind::Literal { dst, .. } if dst.ty.data_type() == target
+    )));
+    assert!(
+        !program
+            .instructions
+            .iter()
+            .any(|instruction| matches!(instruction.kind, InstructionKind::Cast { .. }))
+    );
+
+    let missing = compile_assignment("TRY_PARSE::<DECIMAL<10, 2>>('1e2')", target.clone())
+        .expect("a tolerant conversion prepares a typed null");
+    assert!(missing.instructions.iter().any(|instruction| matches!(
+        &instruction.kind,
+        InstructionKind::NullLiteral { data_type, .. } if data_type == &target
+    )));
+
+    let error = compile_assignment(
+        "CASE WHEN FALSE THEN PARSE::<DECIMAL<10, 2>>('1e2') ELSE PARSE::<DECIMAL<10, 2>>('1') END",
+        target,
+    )
+    .expect_err("the written strict constant is checked even in an unselected arm");
+    assert!(
+        error
+            .current_context()
+            .message
+            .contains("is not a decimal number")
+    );
+}
+
+#[test]
 fn every_new_builtin_has_its_declared_result_width() {
     let signatures = [
         ("sign(input.u8)", DataType::UInt8),

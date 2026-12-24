@@ -1039,7 +1039,7 @@ Feature: WASM processor runtime behavior
 
   @execution_resource_plan @slots_2
   Scenario Outline: WASM processor restores guest state after cluster restart
-    Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    Given runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has WASM processor fixture resource directory "wasm_processor"

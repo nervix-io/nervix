@@ -38,9 +38,9 @@ pub(in crate::application) enum StagingRound {
 /// Runs restore staging maintenance on this node until `shutdown`.
 ///
 /// A round runs when committed restore retention changes, when this node's store stages or
-/// publishes restored state or releases the last hold on a chunk set, and once at startup for
-/// what a previous run left. A round skipped because bulk memory had no room owes the declared
-/// memory retry, since nothing announces that room returned.
+/// publishes restored state, releases the last hold on a chunk set or purges its header, and once
+/// at startup for what a previous run left. A round skipped because bulk memory had no room owes
+/// the declared memory retry, since nothing announces that room returned.
 pub(in crate::application) async fn run_restore_staging_maintenance(
     service: SessionServiceImpl,
     shutdown: CancellationToken,
@@ -51,7 +51,7 @@ pub(in crate::application) async fn run_restore_staging_maintenance(
     let mut signals = service.inner.runtime.subscribe_restore_staging_signals();
     // The first round sweeps everything: leftovers of the previous run announce nothing.
     let mut sweep_owed = true;
-    // Released chunk sets taken from the store and not reclaimed yet.
+    // Released and purged chunk sets taken from the store and not reclaimed yet.
     let mut released = BTreeSet::new();
     loop {
         nervix_primitives::task::consume_budget().await;
