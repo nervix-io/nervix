@@ -69,8 +69,13 @@ leaving sibling calls and their shared parent token intact.
 Cancelling a waiter never rolls back admitted work. Prepare a durable command once and execute
 the same handle again to recover an uncertain, cancelled or expired attempt. Session-local
 subscription and clock commands have no durable outcome identity: a repeat can be refused after
-the first took effect, so the application inspects its state or events. Cancelling a producer
+the first took effect, so the application inspects its state or events. A `DELETE ... STATE` has none
+either. After its wait was cancelled it goes on until it is done, its `CANCEL AFTER` passes or its
+session closes, the session's next command waits behind it, and executing it again deletes the rows
+that match then. Cancelling a producer
 outcome wait leaves its submission with the producer; releasing a delivery never settles it.
+Cancelling a call that has just reopened the session leaves the session's restoration running, so
+every subscription, clock, producer and consumer the session held is opened there again.
 The endpoint distinctions are specified in
 [Client Ingestors And Emitters](client-io-architecture.md#completion-attempts-and-replay).
 
@@ -188,7 +193,7 @@ and the exchange then ends every request waiting on it with the fatal failure.
 | Python | `FatalError`, from any method or getter. |
 | Ruby | `FatalError`, from any method; a panic in work run without the GVL never crosses Ruby's C frames. |
 | JVM | `FatalException`, from any native call; a panic in JNI's own part of a call throws it too. |
-| Rust | `ClientError::Fatal` for every waiting and later call. A panic in a call the application itself awaits keeps unwinding into the application, as Rust panics do. |
+| Rust | `ClientError::Fatal` for every waiting and later call, beneath `ProducerError::Fatal` where a producer is handed a batch. A batch the producer already held gets its outcome: not admitted when it was never sent, unknown when it was sent. A panic in a call the application itself awaits keeps unwinding into the application, as Rust panics do. |
 
 A call on a value that belongs to no session, such as a batch the application built, fails with
 the fatal kind and poisons nothing. Nothing is installed process-wide: no binding sets a panic hook
@@ -252,6 +257,15 @@ node's held memory. Each held-memory line names its holder there by its schema n
 node's `State` line to the figure the text of the same reply shows, after a materialized relay keeps
 a row.
 
+`Outcome::cluster_status()` supplies an independently retained `ClusterStatus` for
+`SHOW CLUSTER STATUS`: the node that answered, the revision whose graphs it loaded, the refused
+revision with its domain and reason, and the lossless JSON of the same envelope. An absent loaded
+revision stays absent in every host, never zero, because it says the node runs no graph. Python and
+Ruby objects share the retained view, Java reads a copied record whose revisions keep unsigned bits,
+and C borrows names from a handle it frees. No binding derives the status from the display message.
+Each binding's owner test reads a node that refused its graphs and one that loaded them, and the
+registered host suites hold the typed node and revision to the text of the same reply.
+
 `Outcome::drop_report()` and `Outcome::stop_report()` supply independently retained views of the
 typed reports a `DROP` and a `STOP` return beside their text. Every native binding exposes the same
 facts: each dropped entity with its kind, its name and a full-width count per discarded kind, and the
@@ -263,6 +277,15 @@ copied records whose counts keep unsigned bits, and C borrows names from a handl
 derives either report from the display message. The registered host property rebuilds both complete
 reports from the views, the JVM and Python properties read them back through JNI and pyo3, and the
 Ruby and C owner tests read every variant.
+
+`Outcome::state_change()` supplies the retained report of a statement that changed state rows, which
+an outcome carries whether or not the statement finished. Every native binding exposes the same
+facts: the graph node's kind and name, the table, the operation, each partition with its four
+full-width counts and its outcome, cancellation and failure, the named failed branches with their
+32-byte fingerprints, and the count of those not shown. A partition of a graph node that runs as one
+unit, and the branch of one without branches, are absent in the host's own way, never zero. The
+registered host property rebuilds the complete report from the views, the JVM and Python properties
+read it back through JNI and pyo3, and the Ruby and C owner tests read every variant.
 
 `Outcome::state_inspection()` supplies the existing owned `Inspection`. Its state is the
 verified `StateInspection`, and its cached JSON is that envelope's lossless serialization.
@@ -491,7 +514,7 @@ Installation stays in the recipes: no test runs Cargo, a compiler or a package m
 | --- | --- | --- |
 | Host suite | One library behaves as its guide documents, in its host's idiom: values and typed failures, refused subscription and clock restorations with cause/message/wait and subsequent recovery, context managers, try-with-resources and blocks, `__repr__`, `toString` and `inspect`, equality and hashing, optional values, threads and cancellation from another thread, lifetimes under collection, packaging, and a reference to every public member | How another runtime reads the protocol, conversions of generated values, and whether a referenced member's whole behaviour is asserted |
 | Conformance probe | Every runtime prints one expected report on one and three nodes: typed rows and operation outcomes for every runtime, the independent Go and TypeScript clients included, and attached clocks, generations and producer and consumer exchange for every binding host | The library surface and host idioms beyond that report |
-| Bolero property | A conversion its owner performs keeps every bounded generated value: the shared host's Arrow interface, the C, JNI and Ruby column and field boundaries, the typed inspection views, and the drop and stop report views with their Python and Java projections | Behaviour against a cluster |
+| Bolero property | A conversion its owner performs keeps every bounded generated value: the shared host's Arrow interface, the C, JNI and Ruby column and field boundaries, the typed inspection views, and the drop, stop and state change report views with their Python and Java projections | Behaviour against a cluster |
 | Binding owner test | What a live cluster cannot provoke on demand, such as a domain-removed clock end or a settlement whose answer was lost | That an application reaches it through the published API in a separate process |
 
 ### Limits Of The Suites

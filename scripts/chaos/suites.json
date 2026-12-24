@@ -351,7 +351,7 @@
         },
         {
           "id": "kept-records",
-          "shard": 16,
+          "shard": 4,
           "budget_minutes": 12,
           "note": "An MQTT load while alterations outlast the pause of the ingestor that reads it",
           "run": ["kept-records"]
@@ -831,6 +831,13 @@
           "run": ["repartition", "--partitioning", "inherited", "--growth", "sequential", "--fault", "leader-crash"]
         },
         {
+          "id": "backup-moving-keys",
+          "shard": 16,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Branch Ownership 20; budget estimated before the first CI measurement",
+          "run": ["backup-moving-keys"]
+        },
+        {
           "id": "ingestor-metrics-owner-crash",
           "shard": 17,
           "budget_minutes": 10,
@@ -940,10 +947,31 @@
           "run": ["crowded-relays"]
         },
         {
+          "id": "many-rows",
+          "shard": 9,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Node Memory 38",
+          "run": ["many-rows"]
+        },
+        {
           "id": "inferencer-errors",
           "shard": 18,
           "budget_minutes": 8,
           "run": ["inferencer-errors", "--nodes", "3"]
+        },
+        {
+          "id": "state-defaults",
+          "shard": 6,
+          "budget_minutes": 8,
+          "note": "the chaos reproduction of Conversions 04; budget estimated before the first CI measurement",
+          "run": ["state-defaults", "--nodes", "3"]
+        },
+        {
+          "id": "slow-replica",
+          "shard": 11,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of WASM State 2",
+          "run": ["slow-replica", "--nodes", "3"]
         },
         {
           "id": "returning-branch",
@@ -958,6 +986,13 @@
           "budget_minutes": 15,
           "note": "the chaos reproduction of the claims that asked a holder to forget a branch before the new partition's saved list named it",
           "run": ["moved-branch", "--nodes", "3"]
+        },
+        {
+          "id": "replaced-state",
+          "shard": 13,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of a replica that got no more copies once a graph node's state was replaced: by a schema change taken back, a new deduplication key, another model version or a guest state reset",
+          "run": ["replaced-state"]
         },
         {
           "id": "held-rows",
@@ -986,6 +1021,13 @@
           "budget_minutes": 20,
           "note": "the chaos reproduction of Fatal Stops 02 on the consensus database",
           "run": ["database-failure", "--fault", "consensus-volume"]
+        },
+        {
+          "id": "node-file-failure",
+          "shard": 16,
+          "budget_minutes": 12,
+          "note": "qualifies fatal writes to the resource store and restore staging on packaged images",
+          "run": ["node-file-failure"]
         }
       ]
     }

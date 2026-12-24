@@ -119,6 +119,38 @@ public final class Nervix {
         public int code() { return code; }
         static StopCutReason of(int code) { return decode(values(), code); }
     }
+    /** What a statement does with the rows of a state table it selects. */
+    public enum StateChangeOperation implements Coded {
+        DELETE(1);
+        private final int code;
+        StateChangeOperation(int code) { this.code = code; }
+        public int code() { return code; }
+        static StateChangeOperation of(int code) { return decode(values(), code); }
+    }
+    /** How a statement's change of one partition ended. */
+    public enum PartitionChangeOutcome implements Coded {
+        APPLIED(1), CANCELLED(2), FAILED(3);
+        private final int code;
+        PartitionChangeOutcome(int code) { this.code = code; }
+        public int code() { return code; }
+        static PartitionChangeOutcome of(int code) { return decode(values(), code); }
+    }
+    /** Why a statement did not finish its change of a partition. */
+    public enum StateChangeCancellation implements Coded {
+        REQUESTED(1), LIMIT_PASSED(2), TARGET_CHANGED(3);
+        private final int code;
+        StateChangeCancellation(int code) { this.code = code; }
+        public int code() { return code; }
+        static StateChangeCancellation of(int code) { return decode(values(), code); }
+    }
+    /** Why a branch, or a partition as a whole, could not be changed. */
+    public enum StateChangeFailure implements Coded {
+        CONDITION_FAILED(1), ROWS_TOO_LARGE(2), INTERRUPTED(3), REFUSED(4);
+        private final int code;
+        StateChangeFailure(int code) { this.code = code; }
+        public int code() { return code; }
+        static StateChangeFailure of(int code) { return decode(values(), code); }
+    }
     /** A typed refusal to read graph state; an empty page has no refusal. */
     public enum InspectionRejection implements Coded {
         UNKNOWN_ENTITY(1), NOT_MATERIALIZED(2), INVALID_SELECTION(3), INVALID_LIMIT(4), STALE_CONTINUATION(5), OWNER_UNAVAILABLE(6), NOT_READY(7), DEADLINE(8), REPLY_TOO_LARGE(9), UNKNOWN_TABLE(10), UNKNOWN_COLUMN(11), INVALID_CONDITION(12);
@@ -621,6 +653,111 @@ public final class Nervix {
             this(entityKind, entity, StopCutKind.of(Math.toIntExact(numbers[0])), StopCutReason.of(Math.toIntExact(numbers[1])), numbers[2]);
         }
     }
+    /**
+     * What a statement that changes a state table did, whether or not it finished. Counts retain
+     * unsigned bits.
+     *
+     * @param entityKind the graph node's kind as Plexus names it, such as DEDUPLICATOR
+     * @param entity the graph node's name
+     * @param table the state table by the name its statements use, such as keys
+     * @param operation what the statement does with the rows it selects
+     * @param partitions one entry for each partition of the graph node, in partition order
+     * @param failedBranches the first branches on which the change went wrong, at most a hundred,
+     *     ordered by partition and then by fingerprint
+     * @param failedBranchesNotShown how many more branches the change went wrong on
+     */
+    public record StateChangeReport(
+        String entityKind, String entity, String table, StateChangeOperation operation,
+        List<PartitionStateChange> partitions, List<FailedBranchChange> failedBranches, long failedBranchesNotShown
+    ) {
+        StateChangeReport(Object[] fields) {
+            this((String) fields[0], (String) fields[1], (String) fields[2], (long[]) fields[3], (Object[]) fields[4], (Object[]) fields[5]);
+        }
+        private StateChangeReport(String entityKind, String entity, String table, long[] numbers, Object[] partitions, Object[] failedBranches) {
+            this(
+                entityKind, entity, table, StateChangeOperation.of(Math.toIntExact(numbers[0])),
+                Arrays.stream(partitions).map(change -> new PartitionStateChange((Object[]) change)).toList(),
+                Arrays.stream(failedBranches).map(failed -> new FailedBranchChange((Object[]) failed)).toList(),
+                numbers[1]
+            );
+        }
+    }
+    /**
+     * What a statement changed in one partition of the graph node. Counts retain unsigned bits.
+     *
+     * @param partition the partition's number, or null for a graph node that runs as one unit,
+     *     because it has no branches or its parametrizer declares one partition
+     * @param branchesExamined branches the statement reached, whether or not it selected a row of
+     *     theirs; a graph node without branches counts as one
+     * @param branchesChanged branches of which at least one row changed
+     * @param rowsChanged rows the statement changed
+     * @param rowsInFlight selected rows the statement left alone because a message that brought them
+     *     is still in flight
+     * @param outcome how the change of the partition ended
+     * @param cancellation why the statement ended before it reached every branch, or null for every
+     *     other outcome
+     * @param failure the first failed branch's reason, or why the partition as a whole could not be
+     *     changed, or null for every other outcome
+     */
+    public record PartitionStateChange(
+        Long partition, long branchesExamined, long branchesChanged, long rowsChanged, long rowsInFlight,
+        PartitionChangeOutcome outcome, StateChangeCancellation cancellation, StateChangeFailure failure
+    ) {
+        PartitionStateChange(Object[] fields) {
+            this((Long) fields[0], (long[]) fields[1]);
+        }
+        private PartitionStateChange(Long partition, long[] numbers) {
+            this(
+                partition, numbers[0], numbers[1], numbers[2], numbers[3],
+                PartitionChangeOutcome.of(Math.toIntExact(numbers[4])),
+                optional(StateChangeCancellation.values(), Math.toIntExact(numbers[5])),
+                optional(StateChangeFailure.values(), Math.toIntExact(numbers[6]))
+            );
+        }
+    }
+    /**
+     * One branch on which the change went wrong. A branch key can be sensitive, so its fingerprint
+     * names the branch.
+     *
+     * @param partition the number of the partition that ran the branch, or null for a graph node
+     *     that runs as one unit
+     * @param branch the branch's opaque 32-byte fingerprint, or null for a graph node without
+     *     branches
+     * @param failure why the branch could not be changed
+     */
+    public record FailedBranchChange(Long partition, byte[] branch, StateChangeFailure failure) {
+        FailedBranchChange(Object[] fields) {
+            this((Long) fields[0], (byte[]) fields[1], StateChangeFailure.of(Math.toIntExact(((long[]) fields[2])[0])));
+        }
+    }
+    /**
+     * What a cluster status says of the node that answered it. A revision retains unsigned bits.
+     *
+     * @param node the node that answered
+     * @param loadedRevision the runtime revision whose graphs the node loaded last, or null while it
+     *     has loaded none since it started and runs no graph
+     * @param refused the newest revision whose graphs the node could not load, or null
+     * @param json one lossless JSON document of the same facts
+     */
+    public record ClusterStatus(String node, Long loadedRevision, RefusedGraphs refused, String json) {
+        ClusterStatus(Object[] fields) {
+            this(
+                (String) fields[0],
+                fields[1] == null ? null : (Long) ((long[]) fields[1])[0],
+                fields[2] == null ? null : new RefusedGraphs((Object[]) fields[2]),
+                (String) fields[3]);
+        }
+    }
+    /**
+     * A committed revision whose graphs a node could not load. The revision retains unsigned bits.
+     *
+     * @param revision the runtime revision
+     * @param domain the domain that does not build on the node
+     * @param reason why it does not, as the node describes it
+     */
+    public record RefusedGraphs(long revision, String domain, String reason) {
+        RefusedGraphs(Object[] fields) { this(((long[]) fields[0])[0], (String) fields[1], (String) fields[2]); }
+    }
     public record PacedClock(long generation, long periodNanos, long skewNanos, long logicalOrigin, long utcAnchor, double rate) {}
     public record Tick(long generation, long id, long logicalBoundary, long authorityUtc, long servingLogical) {}
     public record AdmissionWindow(long earliestCenter, long latestCenter) {}
@@ -920,6 +1057,17 @@ public final class Nervix {
         /** How the stop this command requested ended and what it cut, or null for another command. */
         public StopReport stopReport() {
             return read(p -> { Object[] fields = Native.outcomeStopReport(p); return fields == null ? null : new StopReport(fields); });
+        }
+        /**
+         * What this statement changed in a state table, or null for another command and for a
+         * statement that was refused before it changed anything.
+         */
+        public StateChangeReport stateChange() {
+            return read(p -> { Object[] fields = Native.outcomeStateChange(p); return fields == null ? null : new StateChangeReport(fields); });
+        }
+        /** What a cluster status says of the node that answered it, or null for another command. */
+        public ClusterStatus clusterStatus() {
+            return read(p -> { Object[] fields = Native.outcomeClusterStatus(p); return fields == null ? null : new ClusterStatus(fields); });
         }
         public EntityLabelsInspection entityLabels() {
             return read(p -> { long handle = Native.outcomeEntityLabels(p); return handle == 0 ? null : new EntityLabelsInspection(handle); });

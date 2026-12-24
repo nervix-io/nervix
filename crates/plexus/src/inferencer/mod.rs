@@ -44,7 +44,7 @@ fn input_source<'src>()
         .map(InferencerInputSource::State);
     choice((
         state,
-        embedded_expression("value_expression").map(InferencerInputSource::Expression),
+        embedded_expression("value_expression").map(InferencerInputSource::from),
     ))
 }
 
@@ -733,6 +733,54 @@ mod tests {
                 .expect("an expression input parses");
             assert_eq!(parsed.inputs[1].state_field(), None, "{state_input}");
             assert!(parsed.inputs[1].expression().is_some(), "{state_input}");
+        }
+    }
+
+    /// Parentheses around a state field leave it the binding it is without them. A longer
+    /// expression that begins with one is an ordinary input, and its canonical text keeps the
+    /// parentheses that let it read back as one.
+    #[test]
+    fn a_model_input_reads_back_as_itself_whatever_parentheses_surround_a_state_field() {
+        let complete = "STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = \
+                        'state_out' DENSE TENSOR<F32>[2] }";
+        let bound = "state.total";
+        for (value, canonical_value) in [
+            ("state.total", bound),
+            ("(state.total)", bound),
+            ("((state.total))", bound),
+            ("(state.total * 2)", "(state.total * 2)"),
+            ("(state.total) * 2 + 1", "(state.total * 2 + 1)"),
+            ("(state.total) IN (1, 2)", "(state.total IN (1, 2))"),
+            (
+                "(state.total) BETWEEN 1 AND 2",
+                "(state.total BETWEEN 1 AND 2)",
+            ),
+            ("abs(state.total)", "abs(state.total)"),
+        ] {
+            let text = stateful_statement(
+                &format!("'state_in' DENSE TENSOR<F32>[2] = {value}"),
+                complete,
+            );
+            let parsed = parse_create_inferencer(&text).expect("every one of these values parses");
+            let canonical = nervix_models::Model::Inferencer(parsed.body.clone())
+                .to_canonical_plexus()
+                .expect("the current inferencer renders");
+            assert_eq!(
+                parse_create_inferencer(&canonical).expect("the canonical declaration reparses"),
+                parsed,
+                "{value}: {canonical}"
+            );
+            assert!(
+                canonical.contains(&format!(
+                    "'state_in' DENSE TENSOR<F32>[2] = {canonical_value}\n"
+                )),
+                "{value}: {canonical}"
+            );
+            assert_eq!(
+                parsed.inputs[1].state_field().is_some(),
+                canonical_value == bound,
+                "{value}"
+            );
         }
     }
 

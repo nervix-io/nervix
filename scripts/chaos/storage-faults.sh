@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Owns the storage stall a chaos run injects: a filesystem of its own for a node's temporary files,
-# frozen and thawed through the kernel. Each filesystem is an ext4 image under the run's storage
-# directory, mounted through a loop device by a privileged helper container of the pinned storage
-# image, and shared with the host by mount propagation, so a node container binds its `node`
-# directory as the node's temporary directory. Freezing it holds every write to it, a file's
-# removal included, inside the kernel until it is thawed: the node's process is not touched, and
-# nothing is added to the image. The `probe` directory beside `node` belongs to the runner, which
-# proves a thaw by writing there, never in the node's directory.
+# Owns the storage stall a chaos run injects: a filesystem of its own for one directory of a node,
+# such as its temporary files or its database, frozen and thawed through the kernel. Each filesystem
+# is an ext4 image under the run's storage directory, mounted through a loop device by a privileged
+# helper container of the pinned storage image, and shared with the host by mount propagation, so a
+# node container binds its `node` directory as that directory of the node. Freezing it holds every
+# write to it, a file's removal included, inside the kernel until it is thawed: the node's process is
+# not touched, and nothing is added to the image. The `probe` directory beside `node` belongs to the
+# runner, which proves a thaw by writing there, never in the node's directory.
 #
 # A freeze is proven by the kernel refusing a second freeze of the same filesystem as busy, and a
 # thaw by the kernel refusing a second thaw as invalid, followed by a write and a removal in the
@@ -18,7 +18,8 @@ usage() {
     cat >&2 <<'EOF'
 usage:
   storage-faults.sh preflight --run-id RUN_ID --image IMAGE --probe IMAGE --directory DIR --output DIR
-  storage-faults.sh prepare --run-id RUN_ID --image IMAGE --directory DIR --name NAME --owner UID:GID --output FILE
+  storage-faults.sh prepare --run-id RUN_ID --image IMAGE --directory DIR --name NAME --owner UID:GID \
+                            [--size-mib MIB] --output FILE
   storage-faults.sh freeze --run-id RUN_ID --image IMAGE --directory DIR --name NAME --output FILE
   storage-faults.sh thaw --run-id RUN_ID --image IMAGE --directory DIR --name NAME --output FILE
   storage-faults.sh heal --run-id RUN_ID --image IMAGE --directory DIR --output FILE
@@ -32,10 +33,6 @@ bounded() {
     timeout --foreground --kill-after=5s "${seconds}s" "$@"
 }
 
-# The size of each filesystem. The scenario stages a few kilobytes, and ext4 needs a few megabytes
-# of its own.
-storage_size_mib=64
-
 command_name="${1:-}"
 [[ -n "${command_name}" ]] || { usage; exit 2; }
 shift
@@ -45,10 +42,13 @@ probe_image=""
 directory=""
 name=""
 owner=""
+# The size of each filesystem unless --size-mib names another: room for a few kilobytes of staged
+# files beside the few megabytes ext4 needs of its own.
+size_mib=64
 output=""
 while [[ "$#" -gt 0 ]]; do
     case "$1" in
-        --run-id | --image | --probe | --directory | --name | --owner | --output)
+        --run-id | --image | --probe | --directory | --name | --owner | --size-mib | --output)
             [[ "$#" -ge 2 ]] || { usage; exit 2; }
             case "$1" in
                 --run-id) run_id="$2" ;;
@@ -57,6 +57,7 @@ while [[ "$#" -gt 0 ]]; do
                 --directory) directory="$2" ;;
                 --name) name="$2" ;;
                 --owner) owner="$2" ;;
+                --size-mib) size_mib="$2" ;;
                 --output) output="$2" ;;
             esac
             shift 2
@@ -74,6 +75,7 @@ done
 if [[ -n "${name}" ]]; then
     [[ "${name}" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || { printf 'invalid storage name: %s\n' "${name}" >&2; exit 2; }
 fi
+[[ "${size_mib}" =~ ^[1-9][0-9]{0,4}$ ]] || { printf 'invalid storage size in MiB: %s\n' "${size_mib}" >&2; exit 2; }
 
 run_label="io.nervix.chaos.run=${run_id}"
 
@@ -97,8 +99,8 @@ host_mount_point() {
     [[ "$(stat -c %d "${path}")" != "$(stat -c %d "${path}/..")" ]]
 }
 
-# Creates the filesystem NAME: an ext4 image of storage_size_mib, mounted at DIRECTORY/NAME with
-# its node directory owned by OWNER and its probe directory owned by root.
+# Creates the filesystem NAME: an ext4 image of SIZE_MIB, mounted at DIRECTORY/NAME with its node
+# directory owned by OWNER and its probe directory owned by root.
 prepare() {
     [[ -n "${name}" && "${owner}" =~ ^[0-9]+:[0-9]+$ ]] || { usage; exit 2; }
     mkdir -p "${directory}"
@@ -126,7 +128,7 @@ prepare() {
         mkdir -p "${mount_point}/node" "${mount_point}/probe"
         chown "$3" "${mount_point}/node"
         findmnt --noheadings --output SOURCE,FSTYPE,OPTIONS "${mount_point}"
-    ' "${name}" "${storage_size_mib}" "${owner}" >"${output}" 2>&1 || status=$?
+    ' "${name}" "${size_mib}" "${owner}" >"${output}" 2>&1 || status=$?
     ((status == 0)) || { printf 'the storage %s could not be prepared; see %s\n' "${name}" "${output}" >&2; exit 1; }
     host_mount_point "${directory}/${name}" \
         || { printf 'the storage %s is not mounted on the host: its mount did not propagate\n' "${name}" >&2; exit 1; }

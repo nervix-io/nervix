@@ -339,7 +339,7 @@ The `just deps` stack includes Quickwit and Jaeger for local trace storage and v
 The observability listener exposes health and graph metrics:
 
 - `/livez` reports process liveness
-- `/readyz` reports readiness once a leader is known
+- `/readyz` reports readiness once a leader is known and the node has loaded the committed graphs
 - `/metrics` reports raw Prometheus text metrics for graph nodes and relays
 
 `DESCRIBE` commands include the same graph-node and relay metric labels, plus local derived values such as counter rates and histogram percentiles. See [Metrics And Observability](metrics-and-observability.md) for the metric families, labels, and rate semantics.
@@ -1417,7 +1417,7 @@ request without the label still checks the book's structure and its tooling.
 
 ### Credential Storage Release Note
 
-This revision requires the `raft_523bf76f0004386d_*` consensus namespace
+This revision requires the `raft_d5955017820e0961_*` consensus namespace
 and `ClusterState` encoding 111. A stored state with a different namespace or encoding fails with
 `invalid consensus record storage; recreate the node's stored state` before user records or log
 entries are decoded. Recreate the node's stored state; no credential conversion is performed.

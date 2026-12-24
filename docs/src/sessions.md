@@ -283,7 +283,9 @@ exposes it as `Client::open_ingestor`; see [Client Library](client-library.md#pr
 - When the session ends, its producers detach. Admitted batches continue through the graph with
   nobody left to answer them, so a client reports them as of unknown outcome. The Rust client keeps
   the producer handle and restores a fresh attachment if the domain generation and endpoint
-  contract still match; it does not resend those uncertain batches.
+  contract still match; it does not resend those uncertain batches. A batch the server holds nothing
+  of, because it was never sent or was refused as its producer's attachment ended, stays with the
+  handle: the client reopens the session for it and sends it on the fresh attachment.
 
 ## Emitter consumers
 
@@ -570,6 +572,12 @@ source lifetime, committed control revision or captured row set refuses a resume
 [the protocol](./client-session-protocol.md#state-inspection-envelope) for wire ownership and reply
 bounds. A WASM processor state read returns the same envelope with typed guest-state facts per
 unit; see [WASM State And Recovery](./wasm-state.md#observability).
+
+`DELETE ... STATE` returns the typed `CommandOutcome.state_change` report: what the statement changed
+in each partition and the branches it could not change. A session that ends while the statement runs
+cancels it, as `CANCEL AFTER` and Ctrl-C do, and what it changed by then stays changed. See
+[Changing State](./state-inspection.md#changing-state) and [State Change
+Report](./client-session-protocol.md#state-change-report).
 
 ## Listener Lifetimes
 
