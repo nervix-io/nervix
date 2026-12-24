@@ -72,13 +72,13 @@ impl Customer {
     /// The customer whose key is `key`.
     fn of(key: &BranchKey) -> Self {
         Self::all()
-            .find(|customer| customer.from_partition(0, PartitionEpochNumber::FIRST) == *key)
+            .find(|customer| customer.key_in_partition(0, PartitionEpochNumber::FIRST) == *key)
             .assured("the tests place no other keys")
     }
 
     /// This customer's key in a record of the topic's partition `partition`, which arrived in
     /// `epoch`.
-    fn from_partition(self, partition: u32, epoch: PartitionEpochNumber) -> BranchKey {
+    fn key_in_partition(self, partition: u32, epoch: PartitionEpochNumber) -> BranchKey {
         BranchKey::from_inherited_fields(
             [
                 (
@@ -255,7 +255,7 @@ impl Partition {
         for number in held {
             let customer = Customer::numbered(usize::from(*number) % CUSTOMERS);
             // The topic's partition 3 lay in this partition until the topic had more than two.
-            let key = customer.from_partition(3, before.number);
+            let key = customer.key_in_partition(3, before.number);
             partition.now += 1;
             let placed = partition.owner.place(ordered(key), at(partition.now));
             partition.publish(placed.publication);
@@ -325,7 +325,7 @@ impl Partition {
 
     /// The key a record of `customer` names now.
     fn key(&self, customer: Customer) -> BranchKey {
-        customer.from_partition(1, self.epoch.number)
+        customer.key_in_partition(1, self.epoch.number)
     }
 
     fn record(
@@ -339,7 +339,7 @@ impl Partition {
             return None;
         }
         // The topic's partitions 1, 5 and 9 lie in this partition once the topic has four.
-        let key = customer.from_partition(1 + 4 * partition, self.epoch.number);
+        let key = customer.key_in_partition(1 + 4 * partition, self.epoch.number);
         let now = at(self.now);
         match self.owner.registry.incarnation_of(&key) {
             Some(incarnation) if !asks => self.owner.report(&key, incarnation, now).1,
@@ -498,7 +498,7 @@ fn a_table_of_many_branches_keeps_their_order_while_most_of_them_go() {
 /// A customer's key as a peer may send it: often with one thing wrong about it.
 fn peer_key(arbitrary: &mut Arbitrary<'_>) -> RemoteBranchKey {
     let customer = Customer::numbered(arbitrary.entropy().count(CUSTOMERS - 1));
-    let key = customer.from_partition(1, PartitionEpochNumber::FIRST);
+    let key = customer.key_in_partition(1, PartitionEpochNumber::FIRST);
     let origin = key.inherited_origin();
     let parts = BranchKey::to_remote_key(&Some(key)).into_parts();
     let (fields, _) = parts.assured("a customer has a key");
@@ -540,8 +540,8 @@ fn peer_key(arbitrary: &mut Arbitrary<'_>) -> RemoteBranchKey {
 /// does not take keeps the whole change, or the whole table, out of the view.
 #[test]
 fn bolero_a_view_takes_exactly_the_keys_its_parametrizer_declares() {
-    let first = Customer::numbered(0).from_partition(1, PartitionEpochNumber::FIRST);
-    let last = Customer::numbered(CUSTOMERS - 1).from_partition(1, PartitionEpochNumber::FIRST);
+    let first = Customer::numbered(0).key_in_partition(1, PartitionEpochNumber::FIRST);
+    let last = Customer::numbered(CUSTOMERS - 1).key_in_partition(1, PartitionEpochNumber::FIRST);
     let entry = |key: RemoteBranchKey| BranchTableEntryWire {
         key,
         incarnation: 7,

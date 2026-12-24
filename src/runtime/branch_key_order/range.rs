@@ -253,6 +253,8 @@ impl BranchSortKey {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
+    use std::slice;
+
     use imbl::{GenericOrdMap, shared_ptr::DefaultSharedPtr};
     use meticulous::OptionExt as _;
     use nervix_arbitrary::{Arbitrary, Domain};
@@ -344,7 +346,7 @@ mod tests {
         assert_eq!(found(&[], Bound::Unbounded, Bound::Unbounded).len(), 50);
         assert!(
             order
-                .range(&[three.clone()], Bound::Unbounded, Bound::Unbounded)
+                .range(slice::from_ref(&three), Bound::Unbounded, Bound::Unbounded)
                 .is_none(),
             "a tenant is no number"
         );

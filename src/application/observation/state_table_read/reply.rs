@@ -242,11 +242,11 @@ impl<'a> TableReply<'a> {
                 PageAnswer::Unexamined => return Ok(Round::Unexamined),
                 PageAnswer::TooLarge => return Ok(Round::TooLarge),
             };
-            bytes = match bytes.checked_sub(written.bytes) {
-                Some(bytes) => bytes,
-                // One row took more than what was meant for the units that are left.
-                None => 0,
-            };
+            bytes = nervix_primitives::expect_lint!(
+                nervix::clamped_arithmetic,
+                "one row may take what was meant for the units that are left, down to nothing",
+                bytes.saturating_sub(written.bytes)
+            );
             if let StateTableReach::Branch(position) = &written.page.reached {
                 until = position.branch.clone();
             }

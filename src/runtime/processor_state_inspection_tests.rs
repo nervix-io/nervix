@@ -124,6 +124,11 @@ fn taken(batches: impl IntoIterator<Item = Range<u64>>, width: usize) -> Reorder
     buffer
 }
 
+/// One batch with the rows `sequences`, as the only one of its route.
+fn one_batch(sequences: Range<u64>) -> [Range<u64>; 1] {
+    [sequences]
+}
+
 /// What a branch shows of one route that took `batches` and has not released them.
 fn route(batches: &[Range<u64>], flush: RouteFlush) -> ReordererRouteHeld {
     ReordererRouteHeld {
@@ -440,14 +445,14 @@ async fn a_reorderers_rows_stand_by_branch_by_route_and_by_arrival() {
     let unit = HoldingUnit::of_tenants(ModelKind::Reorderer, ["acme", "beta", "gamma"]);
     // The second route of acme let go of the first batch already. Beta holds nothing.
     let both = [0..2, 2..5];
-    let later = [2..5];
+    let later = one_batch(2..5);
     let acme = [
         route(&both, RouteFlush::Unarmed),
         route(&later, RouteFlush::Unarmed),
     ];
     let _acme = unit.run("acme", held_back(acme));
     let _beta = unit.run("beta", held_back([route(&[], RouteFlush::Unarmed)]));
-    let alone = [7..8];
+    let alone = one_batch(7..8);
     let gamma = [
         route(&[], RouteFlush::Unarmed),
         route(&alone, RouteFlush::Unarmed),
@@ -615,7 +620,7 @@ async fn a_unit_still_restoring_its_branches_refuses_without_asking_one() {
     );
 
     unit.node.restore.send_replace(UnitRestore::Finished);
-    let held = [0..3];
+    let held = one_batch(0..3);
     let (_shown, view) = watch::channel(held_back([route(&held, RouteFlush::Unarmed)]));
     nervix_primitives::task::spawn(answer(commands, view));
     assert_eq!(unit.pending(usize::MAX).await, unarmed("acme", 0, &held));
@@ -629,14 +634,15 @@ async fn a_unit_still_restoring_its_branches_refuses_without_asking_one() {
 async fn a_branch_that_ends_while_it_is_asked_leaves_its_key_to_the_next_one() {
     let names = ["acme", "beta", "gamma"];
     let unit = HoldingUnit::of_tenants(ModelKind::Reorderer, names);
-    let held = [0..2];
+    let held = one_batch(0..2);
     let ended = |running: &Running, key: Option<BranchKey>| {
         running.lock().remove(&key);
     };
     let begun_again = |running: &Running, key: Option<BranchKey>| {
         running.lock().remove(&key);
         let commands = list(running, key);
-        let (_shown, view) = watch::channel(held_back([route(&[4..5], RouteFlush::Unarmed)]));
+        let (_shown, view) =
+            watch::channel(held_back([route(&one_batch(4..5), RouteFlush::Unarmed)]));
         nervix_primitives::task::spawn(answer(commands, view));
     };
     let run_all = || {
@@ -644,7 +650,7 @@ async fn a_branch_that_ends_while_it_is_asked_leaves_its_key_to_the_next_one() {
         unit.run_until_asked("beta", begun_again);
         unit.run("gamma", held_back([route(&held, RouteFlush::Unarmed)]))
     };
-    let mut expected = unarmed("beta", 0, &[4..5]);
+    let mut expected = unarmed("beta", 0, &one_batch(4..5));
     expected.extend(unarmed("gamma", 0, &held));
     let _gamma = run_all();
     assert_eq!(unit.pending(usize::MAX).await, expected);
@@ -735,7 +741,10 @@ async fn a_count_adds_up_what_the_branches_of_a_reorderer_hold() {
     };
     let routes = [on_route(), on_route()];
     let _acme = unit.run("acme", held_back(routes));
-    let _beta = unit.run("beta", held_back([route(&[5..6], RouteFlush::Unarmed)]));
+    let _beta = unit.run(
+        "beta",
+        held_back([route(&one_batch(5..6), RouteFlush::Unarmed)]),
+    );
 
     let counts = unit
         .node
@@ -750,7 +759,7 @@ async fn a_count_adds_up_what_the_branches_of_a_reorderer_hold() {
         .assured("a reorderer tells what its rows keep in memory");
     let mut expected = StateMemoryMeasure::default();
     held_back([on_route()]).measure_memory(&mut expected);
-    held_back([route(&[5..6], RouteFlush::Unarmed)]).measure_memory(&mut expected);
+    held_back([route(&one_batch(5..6), RouteFlush::Unarmed)]).measure_memory(&mut expected);
     assert_eq!(memory, expected.report());
 }
 
@@ -845,7 +854,7 @@ fn holding(width: usize) -> [Holding; 2] {
     let reorderer = HoldingUnit::of_tenants(ModelKind::Reorderer, names);
     let correlator = HoldingUnit::of_tenants(ModelKind::Correlator, names);
     for name in names {
-        reorderer.run(name, held_view(&mut taken([0..EACH], width)));
+        reorderer.run(name, held_view(&mut taken(one_batch(0..EACH), width)));
         let mut state = CorrelatorBranchState::default();
         wait_on(&mut state, CorrelatorSide::Left, 0..EACH, width);
         correlator.run(name, HeldRowsView::correlator(&mut state, MAX_TIME));

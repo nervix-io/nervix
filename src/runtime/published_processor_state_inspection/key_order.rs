@@ -24,7 +24,7 @@
     nervix::layer(data_plane, reason = "owns the boundary declared above")
 )]
 
-use std::time::Duration;
+use std::{cmp::Reverse, time::Duration};
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{COOPERATIVE_UNIT_ITEMS, CooperativeUnits};
@@ -348,7 +348,7 @@ impl<'a> Iterator for KeyWalk<'a> {
             return None;
         }
         self.found
-            .sort_unstable_by(|key, other| other.position.cmp(&key.position));
+            .sort_unstable_by_key(|found| Reverse(found.position));
         self.listing = true;
         Some(RowStep::Passed { bytes: 0 })
     }
