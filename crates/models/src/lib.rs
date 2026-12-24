@@ -29,6 +29,7 @@ mod client_consumer;
 mod client_producer;
 mod cluster_node;
 mod cluster_parameters;
+mod cluster_status;
 mod command;
 mod completion;
 mod connector;
@@ -64,6 +65,7 @@ mod model_index;
 mod name_spelling;
 mod names;
 mod node_capabilities;
+mod node_definition;
 pub use database_settings::*;
 mod checkpoint_lineage;
 mod node_endpoint;
@@ -82,7 +84,9 @@ mod password_credential;
 mod placement;
 mod prerequisites;
 pub use node_operations::*;
-pub use node_state::{OwnershipStateComponent, StateReplication};
+pub use node_state::{
+    OwnershipStateComponent, StateChangeOperation, StateOrigin, StateReplication, StateTable,
+};
 pub use password_credential::{
     PasswordCost, PasswordCredential, PasswordProfileError, UserPassword,
 };
@@ -109,6 +113,7 @@ mod shutdown_settings;
 pub use shutdown_settings::*;
 mod show_wasm_state;
 mod state_branch_selection;
+mod state_change;
 mod state_inspection;
 mod state_inspection_catalog;
 mod state_inspection_settings;
@@ -146,6 +151,7 @@ pub use client_producer::{
 };
 pub use cluster_node::{ClusterNodeIdentity, ClusterNodeIncarnation, CoordinationIdentity};
 pub use cluster_parameters::*;
+pub use cluster_status::{ClusterStatus, NodeGraphs, RefusedGraphs};
 pub use command::{
     CommandExecutionReference, CommandExecutionReferenceError,
     CommandExecutionReferenceTimestampError,
@@ -302,7 +308,7 @@ pub use connector::{
     SqsQueueEmitterMode, SqsQueueIngestor, SqsQueueIngestorAlteration, SqsQueueIngestorChange,
     SqsQueueName, SqsQueuePublishingMode, SqsReceiveMax, SqsReceiveMaxError, SqsSend,
     StoreEncoding, StoreEncodings, StorePrecision, StoreScalar, StoreTypePosition,
-    SyslogCollectorClient, SyslogCollectorEmitter, SyslogCollectorEmitterChange,
+    StoreTypeRefusal, SyslogCollectorClient, SyslogCollectorEmitter, SyslogCollectorEmitterChange,
     SyslogCollectorEmitterMode, SyslogCollectorPublishingMode, SyslogCollectorTransport,
     SyslogConfigEntry, SyslogEmitter, SyslogEmitterChange, SyslogEmitterEntity, SyslogFrameLimits,
     SyslogFraming, SyslogIngestMode, SyslogIngestor, SyslogIngestorEntity, SyslogListenerClient,
@@ -405,6 +411,7 @@ pub use node_capabilities::{
     DnsCapabilities, EngineCapabilities, InterconnectCapabilities, MembershipCapabilities,
     NodeCapabilities, NodeCapabilityRecord, PeerReceiveBounds, ShutdownCapabilities,
 };
+pub use node_definition::NodeDefinitionFingerprint;
 pub use node_endpoint::{
     NodeEndpoint, NodeEndpointParseError, NodeServiceUrl, NodeServiceUrlParseError,
 };
@@ -424,7 +431,9 @@ pub use parametrizer_partitions::{
     BranchShareGroup, BranchShares, ParametrizerPartitions, ParametrizerPartitionsKind,
     ResolvedParametrizerPartitions,
 };
-pub use partition_epoch::{ParametrizerPartitionEpoch, PartitionEpochNumber, PartitionTransition};
+pub use partition_epoch::{
+    HolderStart, ParametrizerPartitionEpoch, PartitionEpochNumber, PartitionTransition,
+};
 pub use partition_topology::{
     ExternalPartition, ExternalPartitionAssignment, ExternalPartitionRead, ExternalPartitionSet,
     InheritedPartitionLayout, InheritedPartitionOrigin, PartitionSourceFingerprint,
@@ -528,13 +537,17 @@ pub use show_wasm_state::{ShowWasmProcessorState, WasmStateInspectionFormat};
 pub use state_branch_selection::{
     ResolvedStateBranchSelection, StateBranchField, StateBranchSelection, StateBranchSelectionError,
 };
+pub use state_change::{
+    DeleteState, FailedBranchChange, FailedBranchChanges, KeyVisit, PartitionChangeOutcome,
+    PartitionStateChange, StateChangeCancellation, StateChangeCounts, StateChangeFailure,
+    StateChangeReport,
+};
 pub use state_inspection::{
-    CORRELATION_KEY_SCOPE, MATERIALIZED_RELAY_STATE_TABLE, ORDERING_KEY_SCOPE,
-    PartitionTransitionTotals, ProcessorStateSection, ResidentStateMemory,
-    RotateContinuationSecret, StateInspectionBranchSelection, StateInspectionCounts,
-    StateInspectionEntity, StateInspectionOrigin, StateInspectionPosition, StateInspectionRefusal,
-    StateInspectionRejection, StateInspectionStage, StateTableColumn, StateTableColumnScope,
-    StateTableKeyScope, UnitPartitionCounts, fixed_state_tables,
+    CORRELATION_KEY_SCOPE, ORDERING_KEY_SCOPE, PartitionTransitionTotals, ProcessorStateSection,
+    ResidentStateMemory, RotateContinuationSecret, StateInspectionBranchSelection,
+    StateInspectionCounts, StateInspectionEntity, StateInspectionOrigin, StateInspectionPosition,
+    StateInspectionRefusal, StateInspectionRejection, StateInspectionStage, StateTableColumn,
+    StateTableColumnScope, StateTableKeyScope, UnitPartitionCounts,
 };
 pub use state_inspection_catalog::{StateInspectionFingerprints, StateInspectionKeyCatalog};
 pub use state_inspection_settings::{

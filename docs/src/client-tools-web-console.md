@@ -271,11 +271,12 @@ fixed arrays; each fixed array needs a positive length. Choosing `DECIMAL` asks 
 scale, and the form is refused until both are within
 [their bounds](schemas-and-codecs.md#decimals). Optional and sensitive flags are separate
 controls. Wire fields select the types of their chosen format and an explicit `STRICT` or `LOOSE`
-mode. JSON offers `string`, `number`, `integer`, `boolean`, and `array`; CBOR offers `integer`,
-`float`, `boolean`, `text`, `bytes`, and `array`, with native byte strings for `bytes`. AVRO offers
-the item types `boolean`, `int`, `long`, `float`, `double`, `string`, and `bytes`, and wraps the
-picked item type in one array per added layer, building `array<item>` the way an internal field
-builds vectors and fixed arrays; a layer can be removed again. Codec field encoding controls
+mode. JSON offers `string`, `number`, `integer`, `boolean`, and `array`. CBOR offers `integer`,
+`float`, `boolean`, `text`, `bytes`, `decimal`, and `array`. Its `decimal` choice uses the native
+decimal fraction. AVRO offers the item types `boolean`, `int`, `long`, `float`, `double`,
+`string`, `bytes`, and `decimal`. AVRO decimal fields take precision and scale in the same bounds
+as internal decimal fields. The form wraps the chosen item type in an `array<item>` per layer.
+Codec field encoding controls
 select `RFC3339` or `BASE64` for explicit text interchange, as described in
 [Schemas And Codecs](schemas-and-codecs.md#codecs).
 A wire schema's format is part of its identity, so JSON, CBOR, and AVRO definitions may
@@ -789,6 +790,12 @@ its progress and downloads its archive. A typed `RESTORE` opens the dialog's res
 statement's options, because the browser cannot read the path the statement names. `BACKUP`,
 `RESTORE`, and `DESCRIBE BACKUP` must each be sent on their own, and `DESCRIBE BACKUP`, which reads
 an archive file on the client's machine, runs only in `nervix-cli`.
+
+A typed `DELETE ... STATE` shows what it deleted in each partition once it is done. It waits while the
+domain is stopped or the node of a partition is gone, and the console's next command waits behind it.
+No control ends a waiting one: it ends with the `CANCEL AFTER <duration>` it was written with, or with
+the console's session when the page is closed or reloaded. So write a `CANCEL AFTER` where it may
+wait ([Changing State](./state-inspection.md#changing-state)).
 
 The REPL renders attachment outcomes, domain-clock state and tick frames, and attachment ends.
 Tick entries include the id, boundary, authority UTC observation, and serving node's logical

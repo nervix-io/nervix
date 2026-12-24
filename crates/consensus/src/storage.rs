@@ -144,7 +144,7 @@ const KEY_LAST_PURGED: &[u8] = b"last_purged";
 /// And Replication chapter states the convention.
 macro_rules! consensus_keyspace_name {
     ($role:literal) => {
-        concat!("raft_", "7107968ff00c1ec1", "_", $role)
+        concat!("raft_", "bd3b5a39b7c32cd3", "_", $role)
     };
 }
 
@@ -2642,6 +2642,48 @@ impl crate::ConsensusTestProbe {
         path: &std::path::Path,
         edit: impl FnOnce(&mut crate::LicensingRecord),
     ) -> io::Result<()> {
+        Self::rewrite_stopped_state(path, |state, failures| {
+            let mut record =
+                read_key::<crate::LicensingRecord>(state, failures, STATE_MACHINE, KEY_LICENSING)?
+                    .ok_or_else(|| io::Error::other("current licensing singleton is absent"))?;
+            edit(&mut record);
+            Self::put_stopped_record(state, KEY_LICENSING, &record)
+        })
+    }
+
+    /// Edit the committed Models of `domain` only while the scenario owns a stopped database, as
+    /// a server with other validation rules would have committed them. The record keeps its
+    /// generation, so the node differs from its peers in nothing but the edited Models. The harness
+    /// calls this from its bounded off-runner inspection owner.
+    pub fn rewrite_stopped_domain_models(
+        path: &std::path::Path,
+        domain: &nervix_models::DomainName,
+        edit: impl FnOnce(&mut nervix_models::DomainSchedule),
+    ) -> io::Result<()> {
+        Self::rewrite_stopped_state(path, |state, failures| {
+            let key = ScheduleRecords::stored_models_key(domain)?;
+            let mut record = read_key::<crate::schedule_records::ModelsRecord>(
+                state,
+                failures,
+                STATE_MACHINE,
+                &key,
+            )?
+            .ok_or_else(|| io::Error::other("the domain never had committed Models"))?;
+            let schedule = record
+                .schedule
+                .as_mut()
+                .ok_or_else(|| io::Error::other("the domain has no committed Models"))?;
+            edit(schedule);
+            Self::put_stopped_record(state, &key, &record)
+        })
+    }
+
+    /// Opens the state machine of a stopped node's database for `rewrite`, and synchronizes what
+    /// it wrote.
+    fn rewrite_stopped_state(
+        path: &std::path::Path,
+        rewrite: impl FnOnce(&Keyspace, &LocalDatabaseFailures) -> io::Result<()>,
+    ) -> io::Result<()> {
         let database = Database::builder(path).open().map_err(io::Error::other)?;
         if !database
             .list_keyspace_names()
@@ -2656,25 +2698,24 @@ impl crate::ConsensusTestProbe {
             .keyspace(KEYSPACE_STATE_MACHINE, KeyspaceCreateOptions::default)
             .map_err(io::Error::other)?;
         // The harness edits a stopped database no node serves from, so its failures stay its own.
-        let mut record = read_key::<crate::LicensingRecord>(
-            &state,
-            &LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Consensus),
-            STATE_MACHINE,
-            KEY_LICENSING,
-        )?
-        .ok_or_else(|| io::Error::other("current licensing singleton is absent"))?;
-        edit(&mut record);
+        let failures = LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Consensus);
+        rewrite(&state, &failures)?;
+        database
+            .persist(fjall::PersistMode::SyncAll)
+            .map_err(io::Error::other)
+    }
+
+    fn put_stopped_record(
+        state: &Keyspace,
+        key: &[u8],
+        record: &impl crate::durable_batch::StorageEncode,
+    ) -> io::Result<()> {
         let encoded = DurableBatch::encode(
-            &record,
+            record,
             nervix_execution::OperationLimits::default()
                 .command_bytes
                 .as_u64(),
         )?;
-        state
-            .insert(KEY_LICENSING, encoded)
-            .map_err(io::Error::other)?;
-        database
-            .persist(fjall::PersistMode::SyncAll)
-            .map_err(io::Error::other)
+        state.insert(key, encoded).map_err(io::Error::other)
     }
 }

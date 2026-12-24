@@ -96,7 +96,8 @@ including the disposition, message, diagnostics and execution reference. A serve
 
 An exception does not roll back an admitted command. Keep its `Execution` and execute that same
 object again to recover the outcome under the same identity. Preparing again would create another
-command.
+command. A `DELETE ... STATE` keeps no outcome, and executing it again deletes again: see [Read What
+A State Change Did](#read-what-a-state-change-did).
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/commands_test.rb:recover}}
@@ -141,6 +142,18 @@ each live node's held memory and committed records.
 {{#include ../../tests/client_conformance/ruby/suite/cluster/inspection_test.rb:node_inspection}}
 ```
 
+### Read The Cluster Status
+
+`outcome.cluster_status` holds a `ClusterStatus` after `SHOW CLUSTER STATUS`, and is `nil`
+otherwise. It describes the `node` that answered. `loaded_revision` is `nil` while that node has
+loaded no committed graph since it started and runs none. `refused` holds a `RefusedGraphs` while a
+newer revision does not build on the node, with its `revision`, the `domain` and the `reason`.
+`json` is one lossless document of the same facts. The status outlives the outcome.
+
+```ruby
+{{#include ../../tests/client_conformance/ruby/suite/cluster/inspection_test.rb:cluster_status}}
+```
+
 ### Read Drop And Stop Reports
 
 `outcome.drop_report` holds a `DropReport` after a `DROP`, or the `COMMIT` of a transaction, that
@@ -163,6 +176,30 @@ Reports](client-session-protocol.md#drop-and-stop-reports)).
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/command_reports_test.rb:stop_report}}
+```
+
+### Read What A State Change Did
+
+`outcome.state_change` holds a `StateChangeReport` after a `DELETE ... STATE <table>` that began,
+also when it was cancelled or failed on part of the table, and is `nil` otherwise. The disposition is
+`COMPLETED` only when every partition was changed as asked; otherwise it is `FAILED`, and what the
+report counts as changed stays changed. Each `PartitionStateChange` has its `partition`, or `nil` for
+a graph node that runs as one unit, how many branches the statement examined and changed, how many
+rows it changed, how many it left alone because a message that brought them is still in flight, and
+its `outcome` with the `cancellation` or the `failure` behind it. `failed_branches` names at most a
+hundred branches by fingerprint, each with a `StateChangeFailure` constant, and
+`failed_branches_not_shown` counts the others ([Changing State](state-inspection.md#changing-state)).
+The report outlives the outcome.
+
+A token, a deadline or a Ruby interrupt ends only your wait. The statement goes on, and the session's
+next command waits behind it, until it is done, its `CANCEL AFTER` passes or the session is closed.
+The cluster keeps no outcome of it: executing the same `Execution` again deletes the rows that match
+then, and a `SHOW` with the same condition lists what is left. A statement that meets a stopped
+domain or a partition whose node is gone waits for it, so write a `CANCEL AFTER <duration>` where
+that must end.
+
+```ruby
+{{#include ../../tests/client_conformance/ruby/suite/cluster/command_reports_test.rb:state_change}}
 ```
 
 ### Inspect Materialized State
@@ -437,7 +474,9 @@ for and takes their outcome. A batch beyond the grant waits for credit, so suppl
 ```
 
 After session loss an admitted submission may be `OUTCOME_UNKNOWN`. The client restores the
-producer but never resends that batch; decide your recovery using its typed uncertainty.
+producer but never resends that batch; decide your recovery using its typed uncertainty. A batch the
+client had not sent when the session ended stays with its producer. The client reopens the session
+for it without another call and sends it there.
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/endpoints_test.rb:outcome_unknown}}

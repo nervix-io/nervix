@@ -34,8 +34,10 @@ SUITE_RELEASE(nx_suggestions, nx_suggestions_free)
 SUITE_RELEASE(nx_inspection, nx_inspection_free)
 SUITE_RELEASE(nx_entity_labels, nx_entity_labels_free)
 SUITE_RELEASE(nx_node_inspection, nx_node_inspection_free)
+SUITE_RELEASE(nx_cluster_status, nx_cluster_status_free)
 SUITE_RELEASE(nx_drop_report, nx_drop_report_free)
 SUITE_RELEASE(nx_stop_report, nx_stop_report_free)
+SUITE_RELEASE(nx_state_change_report, nx_state_change_report_free)
 SUITE_RELEASE(nx_event, nx_event_release)
 SUITE_RELEASE(nx_clock_event, nx_clock_event_release)
 SUITE_RELEASE(nx_domain_clock, nx_domain_clock_release)
@@ -885,6 +887,14 @@ static void test_boundary_public_enumeration_domains(void) {
         NX_STOP_CUT_INGESTOR_PAUSE_BUFFER);
     DOMAIN(nx_stop_cut_reason, NX_STOP_CUT_REASON_ENFORCEMENT, NX_STOP_CUT_REASON_NOT_SAVED_YET,
         NX_STOP_CUT_REASON_SESSION_ENDED);
+    DOMAIN(nx_state_change_operation, NX_STATE_CHANGE_DELETE);
+    DOMAIN(nx_partition_change_outcome, NX_PARTITION_CHANGE_APPLIED, NX_PARTITION_CHANGE_CANCELLED,
+        NX_PARTITION_CHANGE_FAILED);
+    DOMAIN(nx_state_change_cancellation, NX_STATE_CHANGE_CANCELLATION_REQUESTED,
+        NX_STATE_CHANGE_CANCELLATION_LIMIT_PASSED, NX_STATE_CHANGE_CANCELLATION_TARGET_CHANGED);
+    DOMAIN(nx_state_change_failure, NX_STATE_CHANGE_FAILURE_CONDITION_FAILED,
+        NX_STATE_CHANGE_FAILURE_ROWS_TOO_LARGE, NX_STATE_CHANGE_FAILURE_INTERRUPTED,
+        NX_STATE_CHANGE_FAILURE_REFUSED);
 }
 #undef DOMAIN
 
@@ -1401,6 +1411,37 @@ static void test_node_preview_retains_committed_facts(void) {
     REQUIRE(nodes == NULL);
 }
 
+static void test_cluster_status_names_the_node_and_the_graphs_it_loaded(void) {
+    nx_session *session = suite_connect(NULL, NULL);
+    // ANCHOR: cluster_status
+    nx_outcome *outcome = suite_completed(session, "SHOW CLUSTER STATUS;");
+    nx_cluster_status *status = NULL;
+    suite_check(nx_outcome_cluster_status(outcome, &status));
+    HOLD(nx_cluster_status, status);
+    const uint8_t *node = NULL, *json = NULL;
+    size_t node_len = 0, json_len = 0;
+    uint64_t loaded = 0;
+    nx_cluster_status_node(status, &node, &node_len);
+    REQUIRE(nx_cluster_status_loaded_revision(status, &loaded));
+    REQUIRE(!nx_cluster_status_refused_graphs(status, NULL, NULL, NULL, NULL, NULL));
+    nx_cluster_status_json(status, &json, &json_len);
+    REQUIRE(suite_contains(json, json_len, "\"refused\":null"));
+    // ANCHOR_END: cluster_status
+    const uint8_t *message = NULL;
+    size_t message_len = 0;
+    char shown[256];
+    snprintf(shown, sizeof shown, "- node=%.*s loaded_revision=%llu", (int)node_len,
+             (const char *)node, (unsigned long long)loaded);
+    nx_outcome_message(outcome, &message, &message_len);
+    REQUIRE(suite_contains(message, message_len, shown));
+    suite_drop(outcome);
+    suite_drop(status);
+    status = NULL;
+    nx_outcome *other = suite_completed(session, "DESCRIBE LICENSE;");
+    suite_kind(nx_outcome_cluster_status(other, &status), NX_ERROR_INVALID_ARGUMENT);
+    REQUIRE(status == NULL);
+}
+
 /* Reads the decimal number after the next `marker` at or after `*at`, and moves `*at` past it. */
 static bool suite_next_number(const uint8_t *data, size_t length, const char *marker, size_t *at,
                               uint64_t *number) {
@@ -1699,6 +1740,156 @@ static void test_stop_report_says_how_the_stop_ended_and_what_it_cut(void) {
     REQUIRE(nx_outcome_execution_reference(enforced, &reference, &reference_len));
     REQUIRE(nx_stop_report_enforcing_request(report, &text, &text_len));
     REQUIRE(text_len == reference_len && memcmp(text, reference, text_len) == 0);
+}
+
+/* Deduplicator c_seen has let one reading of each of four sensors through and remembers it in the
+ * sensor's own branch. The first sensor's reading is zero. */
+static void suite_readings_seen_by_a_deduplicator(nx_session *session, const char *domain) {
+    suite_completed(session, "CREATE SCHEMA c_signal ( sensor U32, reading I64 );");
+    suite_completed(session, "CREATE SCHEMA c_sensor ( sensor U32 );");
+    suite_completed(session, "CREATE SCHEMA c_reading_key ( reading I64 );");
+    suite_completed(session,
+        "CREATE PARAMETRIZER c_by_sensor SCHEMA c_sensor TTL 1h PARTITIONS 2 MAX BRANCHES 64 "
+        "EVICT LRU;");
+    suite_completed(session, "CREATE RELAY c_signals SCHEMA c_signal PARAMETRIZED BY c_by_sensor;");
+    suite_completed(session, "CREATE RELAY c_fresh SCHEMA c_signal PARAMETRIZED BY c_by_sensor;");
+    suite_completed(session,
+        "CREATE CLIENT PRODUCER INGESTOR c_signals_in FROM SCHEMA c_signal "
+        "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
+        "TIMESTAMP NOW TO c_signals INHERIT ALL "
+        "PARAMETRIZED BY c_by_sensor SET sensor = message.sensor FLUSH IMMEDIATE;");
+    suite_completed(session,
+        "CREATE DEDUPLICATOR c_seen FROM c_signals "
+        "DEDUPLICATE ON SCHEMA c_reading_key INHERIT reading MAX TIME 1h "
+        "PARAMETRIZED BY c_by_sensor TO c_fresh INHERIT ALL FLUSH IMMEDIATE;");
+    nx_fields *fields = nx_fields_new();
+    HOLD(nx_fields, fields);
+    suite_check(nx_fields_add(fields, suite_bytes("sensor"), 6, NX_TYPE_U32, 0, false, false));
+    suite_check(nx_fields_add(fields, suite_bytes("reading"), 7, NX_TYPE_I64, 0, false, false));
+    nx_producer *producer = NULL;
+    const char *name = "c_signals_in";
+    suite_check(nx_session_open_ingestor(session, suite_bytes(domain), strlen(domain),
+                  suite_bytes(name), strlen(name), fields, 1, 1u << 20,
+                  suite_deadline(120000), &producer));
+    HOLD(nx_producer, producer);
+    nx_schema *schema = NULL;
+    suite_check(nx_producer_schema(producer, &schema));
+    HOLD(nx_schema, schema);
+    nx_batch_builder *builder = NULL;
+    suite_check(nx_batch_builder_new(schema, 4, &builder));
+    HOLD(nx_batch_builder, builder);
+    uint32_t sensors[] = {1, 2, 3, 4};
+    suite_check(nx_batch_builder_fixed(builder, 0, 0, sensors, sizeof sensors));
+    int64_t readings[] = {0, 4, 5, 8};
+    suite_check(nx_batch_builder_fixed(builder, 1, 0, readings, sizeof readings));
+    nx_batch *batch = NULL;
+    suite_check(nx_batch_builder_finish(builder, &batch));
+    HOLD(nx_batch, batch);
+    uint64_t submission = suite_submit(producer, batch);
+    REQUIRE(nx_submission_outcome_result(suite_rejoin(producer, submission)) == NX_SUBMISSION_COMPLETED);
+    suite_check(nx_producer_close(producer, suite_deadline(120000)));
+    suite_drop(producer);
+}
+
+/* How every partition of a report ended, when they all ended alike, and the rows they changed. */
+static uint64_t suite_changed_rows(const nx_state_change_report *report,
+                                   nx_partition_change_outcome expected) {
+    uint64_t rows = 0;
+    REQUIRE(nx_state_change_report_partition_count(report) == 2);
+    for (size_t index = 0; index < 2; ++index) {
+        bool numbered = false;
+        uint32_t partition = 0;
+        uint64_t examined = 0, changed = 0, rows_changed = 0, in_flight = 0;
+        REQUIRE(nx_state_change_report_partition(report, index, &numbered, &partition, &examined,
+                                                 &changed, &rows_changed, &in_flight));
+        REQUIRE(numbered && partition == index && changed <= examined && in_flight == 0);
+        nx_partition_change_outcome outcome = NX_PARTITION_CHANGE_FAILED;
+        nx_state_change_cancellation cancellation = NX_STATE_CHANGE_CANCELLATION_REQUESTED;
+        REQUIRE(nx_state_change_report_partition_outcome(report, index, &outcome, &cancellation,
+                                                         NULL));
+        REQUIRE(outcome == expected);
+        /* The cancellation is written only for a partition that was cancelled. */
+        REQUIRE(cancellation == (expected == NX_PARTITION_CHANGE_CANCELLED
+                                     ? NX_STATE_CHANGE_CANCELLATION_LIMIT_PASSED
+                                     : NX_STATE_CHANGE_CANCELLATION_REQUESTED));
+        rows += rows_changed;
+    }
+    return rows;
+}
+
+static void test_state_change_report_says_what_each_partition_changed(void) {
+    nx_session *session = suite_connect(NULL, NULL);
+    suite_readings_seen_by_a_deduplicator(session, suite_env("NERVIX_PROBE_DOMAIN"));
+    // ANCHOR: state_change
+    /* One sensor's reading is zero, so the condition cannot be evaluated in that sensor's branch,
+     * which keeps its key. The other three sensors' keys go. */
+    nx_outcome *outcome = suite_execute(session,
+        "DELETE DEDUPLICATOR c_seen STATE keys WHERE 100 / state.reading > 10;");
+    REQUIRE(nx_outcome_disposition(outcome) == NX_DISPOSITION_FAILED);
+    nx_state_change_report *report = NULL;
+    suite_check(nx_outcome_state_change(outcome, &report));
+    HOLD(nx_state_change_report, report);
+    suite_drop(outcome); /* The report is independent of its outcome. */
+    const uint8_t *kind = NULL, *name = NULL, *fingerprint = NULL;
+    size_t kind_len = 0, name_len = 0, fingerprint_len = 0;
+    nx_state_change_report_entity(report, &kind, &kind_len, &name, &name_len);
+    REQUIRE(suite_equal(kind, kind_len, "DEDUPLICATOR") && suite_equal(name, name_len, "c_seen"));
+    nx_state_change_report_table(report, &name, &name_len);
+    REQUIRE(suite_equal(name, name_len, "keys"));
+    REQUIRE(nx_state_change_report_operation(report) == NX_STATE_CHANGE_DELETE);
+    bool numbered = false;
+    uint32_t failed_partition = 0;
+    nx_state_change_failure failure = NX_STATE_CHANGE_FAILURE_REFUSED;
+    REQUIRE(nx_state_change_report_failed_branch_count(report) == 1);
+    REQUIRE(nx_state_change_report_failed_branch(report, 0, &numbered, &failed_partition, &failure));
+    REQUIRE(numbered && failure == NX_STATE_CHANGE_FAILURE_CONDITION_FAILED);
+    REQUIRE(nx_state_change_report_failed_branch_fingerprint(report, 0, &fingerprint,
+                                                             &fingerprint_len));
+    REQUIRE(fingerprint_len == 32); /* A branch key can be sensitive, so its fingerprint names it. */
+    REQUIRE(nx_state_change_report_failed_branches_not_shown(report) == 0);
+    uint64_t deleted = 0;
+    for (size_t index = 0; index < nx_state_change_report_partition_count(report); ++index) {
+        uint32_t partition = 0;
+        uint64_t examined = 0, changed = 0, rows = 0, in_flight = 0;
+        REQUIRE(nx_state_change_report_partition(report, index, &numbered, &partition, &examined,
+                                                 &changed, &rows, &in_flight));
+        nx_partition_change_outcome ending = NX_PARTITION_CHANGE_CANCELLED;
+        nx_state_change_cancellation cancellation = NX_STATE_CHANGE_CANCELLATION_REQUESTED;
+        REQUIRE(nx_state_change_report_partition_outcome(report, index, &ending, &cancellation,
+                                                         &failure));
+        REQUIRE(ending == (partition == failed_partition ? NX_PARTITION_CHANGE_FAILED
+                                                         : NX_PARTITION_CHANGE_APPLIED));
+        deleted += rows;
+    }
+    REQUIRE(deleted == 3);
+    // ANCHOR_END: state_change
+    REQUIRE(!nx_state_change_report_partition(report, 2, &numbered, &failed_partition, NULL, NULL,
+                                              NULL, NULL));
+    REQUIRE(!nx_state_change_report_partition_outcome(report, 2, NULL, NULL, NULL));
+    REQUIRE(!nx_state_change_report_failed_branch(report, 1, &numbered, &failed_partition, &failure));
+    REQUIRE(!nx_state_change_report_failed_branch_fingerprint(report, 1, &fingerprint,
+                                                              &fingerprint_len));
+    suite_drop(report);
+
+    nx_outcome *cancelled = suite_execute(session,
+        "DELETE DEDUPLICATOR c_seen STATE keys CANCEL AFTER 0s;");
+    REQUIRE(nx_outcome_disposition(cancelled) == NX_DISPOSITION_FAILED);
+    report = NULL;
+    suite_check(nx_outcome_state_change(cancelled, &report));
+    HOLD(nx_state_change_report, report);
+    REQUIRE(suite_changed_rows(report, NX_PARTITION_CHANGE_CANCELLED) == 0);
+    REQUIRE(nx_state_change_report_failed_branch_count(report) == 0);
+
+    nx_outcome *applied = suite_completed(session, "DELETE DEDUPLICATOR c_seen STATE keys;");
+    report = NULL;
+    suite_check(nx_outcome_state_change(applied, &report));
+    HOLD(nx_state_change_report, report);
+    REQUIRE(suite_changed_rows(report, NX_PARTITION_CHANGE_APPLIED) == 1);
+
+    nx_outcome *other = suite_completed(session, "SHOW NODES;");
+    nx_state_change_report *none = NULL;
+    suite_kind(nx_outcome_state_change(other, &none), NX_ERROR_INVALID_ARGUMENT);
+    REQUIRE(none == NULL);
 }
 
 static void test_inspection_retains_typed_state_after_its_outcome_is_released(void) {
@@ -2872,10 +3063,12 @@ static void test_b1_an_upload_completes_again_under_its_identity_and_refuses_ano
     {"cluster", "test_completion_pages_have_utf8_byte_ranges", test_completion_pages_have_utf8_byte_ranges}, \
     {"cluster", "test_entity_labels_retain_exact_values_and_revision_views", test_entity_labels_retain_exact_values_and_revision_views}, \
     {"cluster", "test_node_preview_retains_committed_facts", test_node_preview_retains_committed_facts}, \
+    {"cluster", "test_cluster_status_names_the_node_and_the_graphs_it_loaded", test_cluster_status_names_the_node_and_the_graphs_it_loaded}, \
     {"cluster", "test_state_memory_is_the_state_line_of_the_node_that_holds_it", test_state_memory_is_the_state_line_of_the_node_that_holds_it}, \
     {"cluster", "test_drop_report_says_what_the_dropped_entity_discarded", test_drop_report_says_what_the_dropped_entity_discarded}, \
     {"cluster", "test_decimal_columns_carry_their_digits_through_a_producer", test_decimal_columns_carry_their_digits_through_a_producer}, \
     {"cluster", "test_stop_report_says_how_the_stop_ended_and_what_it_cut", test_stop_report_says_how_the_stop_ended_and_what_it_cut}, \
+    {"cluster", "test_state_change_report_says_what_each_partition_changed", test_state_change_report_says_what_each_partition_changed}, \
     {"cluster", "test_inspection_retains_typed_state_after_its_outcome_is_released", test_inspection_retains_typed_state_after_its_outcome_is_released}, \
     {"cluster", "test_b7_subscription_gap_end_and_variant_accessors", test_b7_subscription_gap_end_and_variant_accessors}, \
     {"cluster", "test_b7_refused_subscription_restoration_reports_its_cause_and_recovers", test_b7_refused_subscription_restoration_reports_its_cause_and_recovers}, \

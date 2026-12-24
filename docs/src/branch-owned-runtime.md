@@ -35,7 +35,10 @@ A replica promoted in place of a partition's owner keeps only the branches its c
 partition's registry names, and the parts of every other branch end with their state. So the owner
 stores its registry and offers it to its replicas as it creates branches, at most once every
 `--runtime-state-publication-interval`, as [Naming a new branch to its
-replicas](data-plane-concurrency.md#naming-a-new-branch-to-its-replicas) describes.
+replicas](data-plane-concurrency.md#naming-a-new-branch-to-its-replicas) describes. A registry
+belongs to the time in which its owner owned the partition, also one that an owner stores after
+another node replaced it. An owner that comes back as a replica therefore takes its successor's
+registry, as [When The Former Owner Is Gone](shutdown.md#when-the-former-owner-is-gone) describes.
 
 Before a route of an entry point or a processor unit takes a record, it asks the partition's owner
 about the record's branch: the route has the owner place the key, and both tell the owner that the
@@ -60,9 +63,9 @@ The routes of an ingestor end while the plan is still there. Such a route still 
 no more than once for each record: when that question fails, the table decides as well.
 
 A route that ends in a change of a running domain keeps asking, since such a change refuses nothing
-the domain accepted. It turns to the table only when the owner's node has left the cluster or its
-own node's transport has stopped: no answer can come then, and the change that waits for the route
-is what installs the owner's successor.
+the domain accepted. It turns to the table only when the owner's node has left the cluster or [runs
+no graph](control-plane.md#a-node-that-runs-no-graph), or its own node's transport has stopped: no
+answer can come then, and the change that waits for the route is what installs the owner's successor.
 
 The
 [repository rule](https://github.com/nervix-io/nervix/blob/main/AGENTS.md#a-branch-owns-its-runtime)

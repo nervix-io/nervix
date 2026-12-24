@@ -181,8 +181,6 @@ pub(in crate::runtime) enum RuntimeVmCompileError {
     CompileKeyProjection { target: KeyProjectionTarget },
     #[error("constant expression is invalid")]
     InvalidConstantExpression,
-    #[error("constant expression type inference failed")]
-    InferConstantExpression,
     #[error("constant expression compile failed")]
     CompileConstantExpression,
     #[error("failed to build the constant expression input batch")]
@@ -191,6 +189,11 @@ pub(in crate::runtime) enum RuntimeVmCompileError {
     ExecuteConstantExpression,
     #[error("constant expression did not produce exactly one row")]
     ConstantExpressionRowCount,
+    #[error("constant expression recorded {} at {span}", .code.as_str())]
+    ConstantExpressionFailed {
+        code: nervix_vm::ErrorCode,
+        span: VmSpan,
+    },
     #[error("failed to read field '{field}' from the constant expression output")]
     ReadConstantOutput { field: FieldName },
     #[error("constant expression produced NULL")]
@@ -1696,26 +1699,26 @@ pub(super) fn compile_named_key_projection(
 
 const CONSTANT_OUTPUT_NAMESPACE: &str = "constant";
 
-pub(super) fn lower_constant_expression_vm(
-    expression: &nervix_models::Expression,
-    target: DeclaredResult<'_>,
-) -> RuntimeVmCompileResult<SpannedExpr> {
-    lower_assignment_value(
-        expression,
-        SemanticScopePolicy::read_write("input", CONSTANT_OUTPUT_NAMESPACE),
-        target,
-    )
-    .change_context(RuntimeVmCompileError::InvalidConstantExpression)
-}
-
+/// Evaluates `expression`, which reads no field, as the value of a field of the type `declared`.
+///
+/// The program is compiled against that type, as it was when the statement was applied, so a
+/// literal has the type it was accepted with. A value that comes out null is `None`, for the caller
+/// to hold against its field. A value whose operation fails is an error, never a null.
 pub(super) async fn evaluate_constant_expression_vm(
     executor: &Executor,
-    value: SpannedExpr,
+    expression: &nervix_models::Expression,
+    declared: &ArrowDataType,
     udfs: Option<&UdfExecutor>,
     execution_now: Timestamp,
     vm_settings: nervix_vm::VmSettings,
-) -> RuntimeVmCompileResult<RuntimeValue> {
+) -> RuntimeVmCompileResult<Option<RuntimeValue>> {
     const OUTPUT_FIELD: &str = "value";
+    let value = lower_assignment_value(
+        expression,
+        SemanticScopePolicy::read_write("input", CONSTANT_OUTPUT_NAMESPACE),
+        DeclaredResult::Type(declared),
+    )
+    .change_context(RuntimeVmCompileError::InvalidConstantExpression)?;
     let parsed = Program::single_assignment(
         FieldRef {
             relay: CONSTANT_OUTPUT_NAMESPACE.to_owned(),
@@ -1723,25 +1726,11 @@ pub(super) async fn evaluate_constant_expression_vm(
         },
         value,
     );
-    let empty_schema = StdArc::new(arrow_schema::Schema::empty());
-    let infer_bindings = vec![
-        VmCompileBinding::readonly("input", empty_schema.clone()),
-        VmCompileBinding::writeonly(CONSTANT_OUTPUT_NAMESPACE, empty_schema),
-    ];
-    let inferred = infer_vm_set_expr_types_for_bindings_with_udfs(
-        &parsed,
-        infer_bindings,
-        runtime_udf_signatures(udfs),
-    )
-    .change_context(RuntimeVmCompileError::InferConstantExpression)?;
-    let output_schema = StdArc::new(arrow_schema::Schema::new(
-        inferred
-            .into_iter()
-            .map(|inferred| {
-                arrow_schema::Field::new(inferred.field, inferred.data_type, inferred.nullable)
-            })
-            .collect::<Vec<_>>(),
-    ));
+    let output_schema = StdArc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+        OUTPUT_FIELD,
+        declared.clone(),
+        true,
+    )]));
     let bindings = vec![
         VmCompileBinding::readonly("input", StdArc::new(arrow_schema::Schema::empty())),
         VmCompileBinding::writeonly(CONSTANT_OUTPUT_NAMESPACE, output_schema.clone()),
@@ -1790,16 +1779,20 @@ pub(super) async fn evaluate_constant_expression_vm(
             RuntimeVmCompileError::ConstantExpressionRowCount,
         ));
     }
-    let output_field = FieldName::parse(OUTPUT_FIELD)
-        .assured("value is a language-defined constant output field name");
-    vm_output_value(&result.batch, 0, OUTPUT_FIELD)
-        .map_err(|reason| {
-            Report::new(RuntimeVmCompileError::ReadConstantOutput {
-                field: output_field,
-            })
-            .attach_printable(reason)
-        })?
-        .ok_or_else(|| Report::new(RuntimeVmCompileError::NullConstantExpression))
+    if let Some(side_error) = result.batch.errors().row(0).first() {
+        return Err(Report::new(
+            RuntimeVmCompileError::ConstantExpressionFailed {
+                code: side_error.code(),
+                span: side_error.span,
+            },
+        ));
+    }
+    vm_output_value(&result.batch, 0, OUTPUT_FIELD).change_context_lazy(|| {
+        RuntimeVmCompileError::ReadConstantOutput {
+            field: FieldName::parse(OUTPUT_FIELD)
+                .assured("value is a language-defined constant output field name"),
+        }
+    })
 }
 
 pub(super) fn compile_reorderer_program(

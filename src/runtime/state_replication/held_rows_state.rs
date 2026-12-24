@@ -4,8 +4,8 @@
 //! Layer: data plane.
 //! - **Owns.** Which stored or transferred copy a starting branch continues from, the charge that
 //!   covers reading it, and storing the newest publication before another node is offered it.
-//! - **Depends on.** Replicated held rows and waiting records, the state store, snapshot staging and the replication
-//!   routing.
+//! - **Depends on.** Replicated held rows and waiting records, the state store, snapshot staging and
+//!   the replication routing.
 //! - **Must not know.** How a copy is encoded, when a branch publishes or releases its rows, or
 //!   where a unit is placed.
 
@@ -45,6 +45,28 @@ impl HeldRowsState {
         match self {
             Self::Correlator(state) => &state.placement,
             Self::Reorderer(state) => &state.placement,
+        }
+    }
+
+    /// The copy a handoff of the branch carries: it holds no row, because the freeze gives every row
+    /// the branch holds back to its source.
+    pub(super) async fn empty_checkpoint(
+        &self,
+        executor: &Executor,
+    ) -> error_stack::Result<PersistedRuntimeStateEntry, RuntimePersistenceError> {
+        match self {
+            Self::Correlator(state) => {
+                let payload = ReplicatedCorrelatorState::empty_copy(0, executor)
+                    .change_context(RuntimePersistenceError::CorrelatorSnapshot)?;
+                Ok(PersistedRuntimeStateEntry {
+                    lineage: state.placement.checkpoint_lineage.current(),
+                    lsm: 0,
+                    payload,
+                })
+            }
+            Self::Reorderer(state) => {
+                ReplicatedReordererState::empty_snapshot(&state.placement, executor).await
+            }
         }
     }
 
@@ -160,7 +182,10 @@ impl Runtime {
     /// The held rows or waiting records this node's replication route for `placement` leads to,
     /// whether or not the unit's assignment still names them. A handoff that missed them would carry
     /// the last saved copy, with rows the freeze has just given back to their sources.
-    fn routed_held_rows(&self, placement: &RuntimeStatePlacement) -> Option<HeldRowsState> {
+    pub(super) fn routed_held_rows(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> Option<HeldRowsState> {
         let route = self.inner.state_replication_routing.resolve(placement)?;
         let routed = route.state()?;
         HeldRowsState::of(routed.as_ref())

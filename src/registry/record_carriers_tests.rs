@@ -279,3 +279,102 @@ fn a_hold_without_an_ingestor_asks_no_cluster_node() {
         RecordCarriers::default()
     );
 }
+
+/// What a hold covers and which relays it closes, and where its drain can find work.
+struct DrainCase {
+    case: &'static str,
+    held: &'static [(ModelKind, &'static str)],
+    closed: &'static [&'static str],
+    asked: &'static [(&'static str, &'static [(ModelKind, &'static str)])],
+}
+
+#[test]
+fn a_drain_finds_work_wherever_its_hold_left_any() {
+    let running = placed(
+        "drained",
+        "CREATE JUNCTION first FROM incoming UNPARAMETRIZED
+           TO between INHERIT ALL FLUSH IMMEDIATE;
+         CREATE JUNCTION second FROM between, elsewhere UNPARAMETRIZED
+           TO result INHERIT ALL FLUSH IMMEDIATE;",
+        &[
+            ("first", "node-1"),
+            ("second", "node-2"),
+            ("between", "node-3"),
+        ],
+    );
+    for DrainCase {
+        case,
+        held,
+        closed,
+        asked,
+    } in [
+        DrainCase {
+            case: "an ingestor's own work, and its records wherever they are",
+            held: &[(ModelKind::Ingestor, "source")],
+            closed: &[],
+            asked: &[
+                ("source-node", &[(ModelKind::Ingestor, "source")]),
+                (
+                    "node-1",
+                    &[
+                        (ModelKind::Junction, "first"),
+                        (ModelKind::Relay, "incoming"),
+                    ],
+                ),
+                (
+                    "node-2",
+                    &[
+                        (ModelKind::Junction, "second"),
+                        (ModelKind::Relay, "between"),
+                    ],
+                ),
+            ],
+        },
+        DrainCase {
+            case: "a processor's own work",
+            held: &[(ModelKind::Junction, "second")],
+            closed: &[],
+            asked: &[("node-2", &[(ModelKind::Junction, "second")])],
+        },
+        DrainCase {
+            case: "the batches of a closed relay, there and where they are read",
+            held: &[],
+            closed: &["between"],
+            asked: &[
+                ("node-3", &[(ModelKind::Relay, "between")]),
+                (
+                    "node-2",
+                    &[
+                        (ModelKind::Junction, "second"),
+                        (ModelKind::Relay, "between"),
+                    ],
+                ),
+            ],
+        },
+        DrainCase {
+            case: "a hold of nothing",
+            held: &[],
+            closed: &[],
+            asked: &[],
+        },
+    ] {
+        let mut units = BTreeSet::new();
+        for (kind, name) in held {
+            units.insert(node(*kind, name));
+        }
+        let closed = closed.iter().map(|relay| named(relay)).collect();
+
+        let carriers = RecordCarriers::of_drained_work(&running, &units, &closed);
+
+        let expected = expected(asked);
+        assert_eq!(carriers, expected, "{case}");
+        for cluster_node in ["source-node", "node-1", "node-2", "node-3", "node-4"] {
+            let cluster_node = named::<ClusterNodeName>(cluster_node);
+            assert_eq!(
+                carriers.on(&cluster_node),
+                expected.graph_nodes.get(&cluster_node),
+                "{case}: {cluster_node}"
+            );
+        }
+    }
+}

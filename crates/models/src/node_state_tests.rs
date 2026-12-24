@@ -1,10 +1,11 @@
 use std::collections::BTreeSet;
 
+use meticulous::OptionExt as _;
 use strum::IntoEnumIterator as _;
 
 use crate::{
     ModelKind, OwnershipStateComponent, OwnershipStateReset, OwnershipStateResetCause,
-    StateReplication,
+    ProcessorStateSection, StateChangeOperation, StateOrigin, StateReplication, StateTable,
 };
 
 #[test]
@@ -169,4 +170,172 @@ fn a_failover_reports_a_state_no_replica_keeps_as_kept_by_none() {
             "{component:?}"
         );
     }
+}
+
+/// The tables a statement reads of each kind, in the order an answer lists them. A name or an order
+/// that changes here changes what operators type and what every client receives.
+#[test]
+fn every_kind_offers_exactly_its_own_state_tables() {
+    for kind in ModelKind::iter() {
+        let expected: &[&str] = match kind {
+            ModelKind::Relay => &["record"],
+            ModelKind::Deduplicator => &["keys"],
+            ModelKind::Reorderer => &["pending"],
+            ModelKind::Correlator => &["left", "right"],
+            ModelKind::WindowProcessor => &["rows", "header", "accumulators"],
+            ModelKind::Inferencer => &["header", "state"],
+            ModelKind::Schema
+            | ModelKind::WireJsonSchema
+            | ModelKind::WireCborSchema
+            | ModelKind::WireAvroSchema
+            | ModelKind::Codec
+            | ModelKind::Client
+            | ModelKind::Vhost
+            | ModelKind::Parametrizer
+            | ModelKind::Endpoint
+            | ModelKind::SignalingProtocol
+            | ModelKind::Generator
+            | ModelKind::Ingestor
+            | ModelKind::Reingestor
+            | ModelKind::Lookup
+            | ModelKind::Junction
+            | ModelKind::WasmProcessor
+            | ModelKind::Emitter
+            | ModelKind::Placement
+            | ModelKind::Udf => &[],
+        };
+        let mut offered = Vec::new();
+        for table in kind.state_tables() {
+            offered.push(table.name());
+            assert_eq!(
+                kind.state_table(table.name()),
+                Some(table),
+                "{kind:?} resolves each table it offers"
+            );
+        }
+        assert_eq!(offered, expected, "{kind:?}");
+        assert_eq!(kind.state_table("unknown"), None, "{kind:?}");
+    }
+    assert_eq!(
+        ModelKind::Correlator.state_table("keys"),
+        None,
+        "a kind resolves no table of another kind"
+    );
+}
+
+/// A refusal names the state behind a table, so each table belongs to exactly one state of its kind,
+/// and a table of another kind belongs to none.
+#[test]
+fn a_table_reads_one_state_of_its_own_kind() {
+    for kind in ModelKind::iter() {
+        for table in kind.state_tables() {
+            let state = kind
+                .state_read_as(table)
+                .assured("a kind keeps the state each of its tables reads");
+            assert!(kind.kept_states().contains(&state), "{kind:?} {table:?}");
+            for other in kind.kept_states() {
+                assert_eq!(
+                    other.tables().contains(&table),
+                    *other == state,
+                    "{kind:?} reads {table:?} from one state"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        ModelKind::Deduplicator.state_read_as(StateTable::Record),
+        None
+    );
+}
+
+#[test]
+fn a_section_resolves_from_the_table_name_of_its_own_kind_alone() {
+    for kind in ModelKind::iter() {
+        for table in kind.state_tables() {
+            let section = ProcessorStateSection::from_table_name(kind, table.name());
+            match table {
+                StateTable::Section(expected) => assert_eq!(section, Some(expected), "{kind:?}"),
+                StateTable::Record => assert_eq!(section, None, "a relay's record is no section"),
+            }
+        }
+    }
+    assert_eq!(
+        ProcessorStateSection::from_table_name(ModelKind::Deduplicator, "pending"),
+        None
+    );
+}
+
+/// Every state is either what a graph node's work built or messages it has still to deliver, and
+/// deciding wrongly would let a statement destroy a message.
+#[test]
+fn exactly_the_states_that_hold_undelivered_messages_wait_to_be_sent() {
+    let mut waiting = Vec::new();
+    for component in OwnershipStateComponent::iter() {
+        match component.origin() {
+            StateOrigin::BuiltByWork => {}
+            StateOrigin::WaitingToBeSent => waiting.push(component),
+        }
+    }
+    assert_eq!(
+        waiting,
+        [
+            OwnershipStateComponent::ReordererRows,
+            OwnershipStateComponent::CorrelatorRecords,
+            OwnershipStateComponent::RequiredWaitMessages,
+            OwnershipStateComponent::EmitterUncommittedRecords,
+            OwnershipStateComponent::IcebergStagedRows,
+        ]
+    );
+}
+
+#[test]
+fn no_statement_changes_rows_that_wait_to_be_sent() {
+    for component in OwnershipStateComponent::iter() {
+        for table in component.tables() {
+            for operation in StateChangeOperation::iter() {
+                assert!(
+                    component.origin() == StateOrigin::BuiltByWork || !table.accepts(operation),
+                    "{component:?} holds messages, so {table:?} accepts no {operation:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn exactly_a_deduplicators_keys_and_a_relays_record_accept_a_delete() {
+    let mut accepting = Vec::new();
+    for kind in ModelKind::iter() {
+        for table in kind.state_tables() {
+            if table.accepts(StateChangeOperation::Delete) {
+                accepting.push((kind, table));
+            }
+        }
+    }
+    assert_eq!(
+        accepting,
+        [
+            (ModelKind::Relay, StateTable::Record),
+            (
+                ModelKind::Deduplicator,
+                StateTable::Section(ProcessorStateSection::Keys)
+            ),
+        ]
+    );
+}
+
+#[test]
+fn every_operation_begins_a_statement_with_its_own_keyword() {
+    let mut keywords = BTreeSet::new();
+    let mut operations = 0;
+    for operation in StateChangeOperation::iter() {
+        assert_eq!(
+            operation.keyword(),
+            operation.as_str().to_ascii_uppercase(),
+            "the metric label and the keyword name one operation"
+        );
+        keywords.insert(operation.keyword());
+        operations += 1;
+    }
+    assert_eq!(keywords.len(), operations);
 }

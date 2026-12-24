@@ -239,7 +239,7 @@ impl TakingOver {
     /// Where the copies of the branch of `key` are kept.
     fn placement(&self, key: Option<BranchKey>) -> RuntimeStatePlacement {
         self.runtime
-            .state_placement_for_unit(
+            .run_state_placement_for_unit(
                 &self.domain,
                 RuntimeStateKind::Correlator,
                 ModelKind::Correlator,

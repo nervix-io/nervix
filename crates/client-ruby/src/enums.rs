@@ -67,6 +67,29 @@ host_enum! { StopCutReason from StopCutReason {
     SessionEnded = 3 as "SESSION_ENDED",
 } }
 
+host_enum! { StateChangeOperation from StateChangeOperation {
+    Delete = 1 as "DELETE",
+} }
+
+host_enum! { PartitionChangeOutcome from PartitionChangeOutcome {
+    Applied = 1 as "APPLIED",
+    Cancelled = 2 as "CANCELLED",
+    Failed = 3 as "FAILED",
+} }
+
+host_enum! { StateChangeCancellation from StateChangeCancellation {
+    Requested = 1 as "REQUESTED",
+    LimitPassed = 2 as "LIMIT_PASSED",
+    TargetChanged = 3 as "TARGET_CHANGED",
+} }
+
+host_enum! { StateChangeFailure from StateChangeFailure {
+    ConditionFailed = 1 as "CONDITION_FAILED",
+    RowsTooLarge = 2 as "ROWS_TOO_LARGE",
+    Interrupted = 3 as "INTERRUPTED",
+    Refused = 4 as "REFUSED",
+} }
+
 host_enum! { InspectionRejection from InspectionRejection {
     UnknownEntity = 1 as "UNKNOWN_ENTITY",
     NotMaterialized = 2 as "NOT_MATERIALIZED",
@@ -393,6 +416,10 @@ fn register_reports(module: RModule) -> Result<(), Error> {
     StopEnding::register(module)?;
     StopCutKind::register(module)?;
     StopCutReason::register(module)?;
+    StateChangeOperation::register(module)?;
+    PartitionChangeOutcome::register(module)?;
+    StateChangeCancellation::register(module)?;
+    StateChangeFailure::register(module)?;
     Ok(())
 }
 

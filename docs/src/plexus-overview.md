@@ -424,7 +424,10 @@ is refused at once and the transaction keeps what it holds, so run them after `C
 A statement that waits with no time limit, such as `STOP`, is ended by its id from any session:
 `CANCEL '<id>';` calls it off and `ENFORCE '<id>';` forces it through. `SHOW OPERATIONS;` lists every
 operation that waits, with its id and what it waits for. See [Ending A Waiting Operation By
-Hand](domains-and-time.md#ending-a-waiting-operation-by-hand).
+Hand](domains-and-time.md#ending-a-waiting-operation-by-hand). A `DELETE ... STATE` can wait too, but
+it has no id: it ends with Ctrl-C in the command line client, with the session that sent it, or after
+the `CANCEL AFTER <duration>` it was written with ([Ending A Change
+Early](state-inspection.md#ending-a-change-early)).
 `SHOW TRANSACTIONS;` and `DESCRIBE TRANSACTION` run separately beside an attached
 transaction without entering its queue or changing its binding. Use `SHOW TRANSACTIONS;`
 to inspect live transactions and retained outcomes. See
@@ -663,8 +666,8 @@ of Plexus.
 
 Supported expression surface:
 
-- [literals](filter-map-functions.md#literals): `I64` integers, `F64` floats, `BOOL`, `STRING`,
-  `DURATION`, and `NULL`
+- [literals](filter-map-functions.md#literals): integers and floats, which take their type from
+  their place, `BOOL`, `STRING`, `DURATION`, and `NULL`
 - identifiers: field references from the current row
 - arithmetic: `+`, `-`, `*`, `/`, `%`
 - [equality](filter-map-functions.md#comparison-and-equality): `=`, `!=`, `IS DISTINCT FROM`,
@@ -682,9 +685,7 @@ Supported expression surface:
 - [JSON extraction](filter-map-functions.md#json-documents) from `STRING` values holding JSON:
   `JSON_VALUE(doc, '$.path')`, which fails a message whose document or value does not read as its
   type, `TRY_JSON_VALUE(doc, '$.path')`, which yields a typed null for it instead, and
-  `JSON_EXISTS(doc, '$.path')`. As for a conversion, the type comes from the field the read is
-  assigned to, or is written as `JSON_VALUE::<TYPE>(doc, '$.path')`, and may be a scalar,
-  `VEC<...>`, or `ARRAY<..., n>` type
+  `JSON_EXISTS(doc, '$.path')`. It reads a scalar, `VEC<...>`, or `ARRAY<..., n>` type
 
 [Expression Functions](filter-map-functions.md) owns the semantics of every form above, including
 conditional typing, the [reserved words](filter-map-functions.md#reserved-words), and the rules for
@@ -699,10 +700,11 @@ Expression types match the full Nervix internal schema type set:
   type](schemas-and-codecs.md#decimals)
 - lists: `ARRAY<...>` and `VEC<...>`
 
-A conversion that is the whole value assigned to a declared field can use the field's type. For
-example, `SET code = PARSE(input.code_text)` reads a value of the type declared for `code`.
-Elsewhere, write a type in the function's type argument, as in `PARSE::<U8>(input.code_text)`.
-[Conversions](filter-map-functions.md#conversions) lists the accepted spellings and pairs.
+A conversion or a JSON read that is the whole value assigned to a declared field takes the field's
+type. For example, `SET code = PARSE(input.code_text)` reads a value of the type declared for
+`code`. Elsewhere, write the type after the function's name, as in `PARSE::<U8>(input.code_text)`.
+[Conversions](filter-map-functions.md#conversions) owns the rule and lists the accepted spellings
+and pairs.
 The duration functions below convert a duration to or from counts of its units.
 
 Supported built-ins include string, null-handling, numeric, regex, and contextual functions such as:
@@ -1131,6 +1133,22 @@ domain, outside domain transactions; continuations issued before it are refused 
 
 A relocation `<selection>` is a kind-qualified list, `<kind> <name>[, ...]`, or a directed corridor,
 `FROM <kind> <name>[, ...] TO <kind> <name>[, ...]`.
+
+State statements, which change rows a running graph keeps:
+
+```plexus,ignore
+DELETE DEDUPLICATOR <name> STATE keys [WHERE <condition>] [CANCEL AFTER <duration>];
+DELETE RELAY <name> MATERIALIZED STATE record [WHERE <condition>] [CANCEL AFTER <duration>];
+```
+
+The condition is that of `<state table clauses>`, so a `SHOW` with the same condition lists beforehand
+the rows that will go, and without `WHERE` every row of every branch goes. The graph keeps running,
+and the reply reports each partition by itself. `CANCEL AFTER <duration>` ends the statement early and
+leaves the work it did in place. The statement runs on any node and outside a transaction, and any
+other state table refuses it. See [Delete Remembered
+Keys](processors.md#delete-remembered-keys), [Delete Materialized
+Records](relay.md#delete-materialized-records) and [Changing
+State](state-inspection.md#changing-state).
 
 For a wire schema, `<kind>` is the exact multi-word kind: `WIRE JSON SCHEMA`, `WIRE CBOR SCHEMA`,
 or `WIRE AVRO SCHEMA`. The same exact kind is required by `DROP`.

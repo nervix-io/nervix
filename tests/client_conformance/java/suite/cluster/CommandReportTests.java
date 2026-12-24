@@ -13,8 +13,8 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 /**
- * The typed reports of a DROP and a STOP: what a dropped entity discarded, and how a stop ended and
- * what it cut. Each test creates the graph it drops or stops.
+ * The typed reports of a DROP, a STOP and a DELETE of state rows: what a dropped entity discarded, how
+ * a stop ended and what it cut, and what each partition changed. Each test creates its own graph.
  */
 @Tag("cluster")
 public final class CommandReportTests {
@@ -89,6 +89,121 @@ public final class CommandReportTests {
             try (var outcome = owner.command("STOP ENFORCE AFTER 0s;", cancel)) {
                 assertEquals(Nervix.StopEnding.ENFORCED_BY_OPERATOR, outcome.stopReport().ending());
                 assertEquals(outcome.executionReference(), outcome.stopReport().enforcingRequest());
+            }
+        }
+    }
+
+    @Test
+    void aStateChangeReportSaysWhatEachPartitionChanged() throws Exception {
+        var cluster = new Cluster();
+        String deduplicator = cluster.unique("seen");
+        try (var session = cluster.connect(); var cancel = deadline()) {
+            readingsSeenByADeduplicator(session, cluster.domain, deduplicator);
+            // ANCHOR: state_change
+            // One sensor's reading is zero, so the condition cannot be evaluated in that sensor's
+            // branch, which keeps its key. The other three sensors' keys go.
+            Nervix.StateChangeReport report;
+            try (var outcome = session.command(
+                    "DELETE DEDUPLICATOR " + deduplicator + " STATE keys WHERE 100 / state.reading > 10;", cancel)) {
+                assertEquals(Nervix.Disposition.FAILED, outcome.disposition());
+                report = outcome.stateChange();
+            }
+            assertNotNull(report);
+            assertEquals("DEDUPLICATOR", report.entityKind());
+            assertEquals(deduplicator, report.entity());
+            assertEquals("keys", report.table());
+            assertEquals(Nervix.StateChangeOperation.DELETE, report.operation());
+            assertEquals(1, report.failedBranches().size());
+            Nervix.FailedBranchChange failed = report.failedBranches().getFirst();
+            assertEquals(Nervix.StateChangeFailure.CONDITION_FAILED, failed.failure());
+            // A branch key can be sensitive, so its fingerprint names the branch.
+            assertEquals(32, failed.branch().length);
+            assertEquals(0, report.failedBranchesNotShown());
+            long deleted = 0;
+            for (Nervix.PartitionStateChange change : report.partitions()) {
+                if (change.partition().equals(failed.partition())) {
+                    assertEquals(Nervix.PartitionChangeOutcome.FAILED, change.outcome());
+                    assertEquals(Nervix.StateChangeFailure.CONDITION_FAILED, change.failure());
+                } else {
+                    assertEquals(Nervix.PartitionChangeOutcome.APPLIED, change.outcome());
+                    assertNull(change.failure());
+                }
+                deleted += change.rowsChanged();
+            }
+            assertEquals(3, deleted);
+            // ANCHOR_END: state_change
+            assertEquals(List.of(0L, 1L), report.partitions().stream().map(Nervix.PartitionStateChange::partition).toList());
+            assertEquals(4, report.partitions().stream().mapToLong(Nervix.PartitionStateChange::branchesExamined).sum());
+            assertEquals(3, report.partitions().stream().mapToLong(Nervix.PartitionStateChange::branchesChanged).sum());
+            for (Nervix.PartitionStateChange change : report.partitions()) {
+                assertEquals(0, change.rowsInFlight());
+                assertNull(change.cancellation());
+            }
+
+            try (var outcome = session.command("DELETE DEDUPLICATOR " + deduplicator + " STATE keys CANCEL AFTER 0s;", cancel)) {
+                assertEquals(Nervix.Disposition.FAILED, outcome.disposition());
+                assertEquals(List.of(), outcome.stateChange().failedBranches());
+                assertEquals(2, outcome.stateChange().partitions().size());
+                for (Nervix.PartitionStateChange change : outcome.stateChange().partitions()) {
+                    assertEquals(Nervix.PartitionChangeOutcome.CANCELLED, change.outcome());
+                    assertEquals(Nervix.StateChangeCancellation.LIMIT_PASSED, change.cancellation());
+                    assertEquals(0, change.branchesExamined());
+                }
+            }
+            try (var outcome = session.command("DELETE DEDUPLICATOR " + deduplicator + " STATE keys;", cancel)) {
+                assertEquals(Nervix.Disposition.COMPLETED, outcome.disposition());
+                long rest = 0;
+                for (Nervix.PartitionStateChange change : outcome.stateChange().partitions()) {
+                    assertEquals(Nervix.PartitionChangeOutcome.APPLIED, change.outcome());
+                    rest += change.rowsChanged();
+                }
+                assertEquals(1, rest);
+            }
+            try (var outcome = session.command("SHOW NODES;", cancel)) {
+                assertNull(outcome.stateChange());
+            }
+        }
+    }
+
+    /**
+     * Has {@code deduplicator} let one reading of each of four sensors through, which it remembers in
+     * the sensor's own branch. The first sensor's reading is zero.
+     */
+    private static void readingsSeenByADeduplicator(Nervix.Session session, String domain, String deduplicator) {
+        for (String statement : List.of(
+                "CREATE SCHEMA signal_" + deduplicator + " ( sensor U32, reading I64 );",
+                "CREATE SCHEMA sensor_" + deduplicator + " ( sensor U32 );",
+                "CREATE SCHEMA reading_key_" + deduplicator + " ( reading I64 );",
+                "CREATE PARAMETRIZER by_sensor_" + deduplicator + " SCHEMA sensor_" + deduplicator
+                    + " TTL 1h PARTITIONS 2 MAX BRANCHES 64 EVICT LRU;",
+                "CREATE RELAY signals_" + deduplicator + " SCHEMA signal_" + deduplicator
+                    + " PARAMETRIZED BY by_sensor_" + deduplicator + ";",
+                "CREATE RELAY fresh_" + deduplicator + " SCHEMA signal_" + deduplicator
+                    + " PARAMETRIZED BY by_sensor_" + deduplicator + ";",
+                "CREATE CLIENT PRODUCER INGESTOR signals_in_" + deduplicator + " FROM SCHEMA signal_" + deduplicator + " "
+                    + "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
+                    + "TIMESTAMP NOW TO signals_" + deduplicator + " INHERIT ALL "
+                    + "PARAMETRIZED BY by_sensor_" + deduplicator + " SET sensor = message.sensor FLUSH IMMEDIATE;",
+                "CREATE DEDUPLICATOR " + deduplicator + " FROM signals_" + deduplicator + " "
+                    + "DEDUPLICATE ON SCHEMA reading_key_" + deduplicator + " INHERIT reading MAX TIME 1h "
+                    + "PARAMETRIZED BY by_sensor_" + deduplicator + " TO fresh_" + deduplicator
+                    + " INHERIT ALL FLUSH IMMEDIATE;")) {
+            completed(session, statement);
+        }
+        try (var fields = new Nervix.Fields(); var cancel = deadline()) {
+            fields.add("sensor", Nervix.FieldType.U32, 0, false, false);
+            fields.add("reading", Nervix.FieldType.I64, 0, false, false);
+            try (var writing = session.openProducer(domain, "signals_in_" + deduplicator, fields, 1, BYTES, cancel);
+                    var schema = writing.schema(); var builder = new Nervix.BatchBuilder(schema, 4)) {
+                var sensors = ByteBuffer.allocate(16).order(ByteOrder.nativeOrder());
+                var readings = ByteBuffer.allocate(32).order(ByteOrder.nativeOrder());
+                for (int sensor = 1; sensor <= 4; sensor++) sensors.putInt(sensor);
+                for (long reading : new long[] {0, 4, 5, 8}) readings.putLong(reading);
+                builder.fixed(0, 0, sensors.array());
+                builder.fixed(1, 0, readings.array());
+                try (var batch = builder.finish(); var outcome = writing.rejoin(writing.submit(batch, cancel), cancel)) {
+                    assertEquals(Nervix.SubmissionResult.COMPLETED, outcome.info().result());
+                }
             }
         }
     }

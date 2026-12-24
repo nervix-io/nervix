@@ -17,7 +17,7 @@ reported and its sensitivity and log-level rules. This chapter defines metric su
 The observability listener exposes:
 
 - `/livez`: process liveness
-- `/readyz`: readiness once a leader is known
+- `/readyz`: readiness, described below
 - `/metrics`: Prometheus text output for graph, connector, command history, interconnection and allocator metrics
 
 Use the node's observability address, not the data-plane HTTP listener:
@@ -25,6 +25,21 @@ Use the node's observability address, not the data-plane HTTP listener:
 ```bash
 curl http://127.0.0.1:<observability-port>/metrics
 ```
+
+`/readyz` answers 200 with `ready` once all of these hold, and 503 with the first one that does not:
+
+| What the node needs | The body of its 503 answer |
+| --- | --- |
+| It has installed the cluster's committed parameters and finished initializing | `waiting for live cluster parameters` |
+| It knows a Raft leader | `leader unknown` |
+| It has loaded the committed graphs once since it started | `no graph loaded; SHOW CLUSTER STATUS on this node says why` |
+
+A node that starts from a graph its own version refuses therefore stays unready until every
+committed graph builds on it, so a rolling update stops at it. Once a node has loaded the graphs,
+only losing its leader makes it unready: a later revision it cannot load leaves its graphs running,
+and leaves it ready. [The Registry View](control-plane.md#the-registry-view) says when a node loads
+the graphs. The answer names no domain and gives no reason, because the endpoint asks for no
+credentials.
 
 Prometheus metrics are intentionally branch-aggregated. They aggregate across concrete relay
 branches and do not include a branch key label. This keeps Prometheus cardinality bounded when a
@@ -132,6 +147,9 @@ families for ingestors and emitters. Nervix also records these raw metric famili
   operation it has produced, and its series leave with the node. Decode and `RATE LIMIT`
   rejections count here under their ingestor beside their own families. No label carries a branch
   key or a payload value.
+- `nervix_state_rows_changed_total{domain,node_kind,node,table,operation,outcome}`: total rows of a
+  graph node's state that statements changed on the physical node, described under [Changed State
+  Rows](#changed-state-rows)
 - `nervix_placement_violating_units{domain}`: units of the domain whose live owner a winning
   `REQUIRE NODES` rule does not admit, as the physical node observes the committed schedule and
   node records
@@ -484,7 +502,10 @@ Relay admission:
   waiting for the receiver's room, and its ingestors are held with them. A stopping node also refuses
   with `queue_item`, from the end of its relay intake until its interconnect stops. `receive_bounds`
   asks the sender for the batch in smaller parts, because it exceeds the receiver's receive bounds or
-  because the receiver's whole relay memory could never hold the delivery. Every other reason
+  because the receiver's whole relay memory could never hold the delivery. `row_descriptions` asks
+  for smaller parts too, because the batch has more rows than the receiver reads about in one
+  message. A sender that cannot describe so many rows itself cuts the batch before it asks, which
+  counts nothing here. Every other reason
   fails the delivery at once. See [Held Deliveries](./interconnect.md#held-deliveries)
 - `nervix_interconnect_relay_admissions_total` and
   `nervix_interconnect_relay_admission_wait_seconds_total`: attempts resolved, by `outcome`
@@ -594,9 +615,12 @@ Control-plane configuration:
 - `nervix_control_plane_maintenance_passes_total{loop="..."}` counts the passes each of the scraped
   node's control-plane maintenance loops ran since it started. Its fixed `loop` values are `leader`
   (leadership, resumption, recovery and expiry), `membership`,
-  `archive_retention` and `restore_staging`. A loop runs a pass only when an event changed what
-  it would do or something it keeps became due. Once an idle node has settled, the counts stay
-  steady.
+  `archive_retention`, `restore_staging` and `runtime_installation` (each attempt to install the
+  committed runtime state). A loop runs a pass only when an event changed what it would do or
+  something it keeps became due. Once an idle node has settled, the counts stay steady. While one
+  node cannot apply a revision, its `runtime_installation` count grows with every retry, and the
+  counts of the nodes that wait for it stay steady. A node whose graphs of the revision do not build
+  does not retry, so its count stays steady as well.
 - `nervix_control_plane_node_loss_proposals_total{ruling="...",outcome="..."}` counts the changes
   to the recorded node loss verdicts that the scraped node's loss judge proposed while it led, since
   it started. `ruling` is `record` (a member's recorded run is lost) or `withdraw` (that verdict),
@@ -1166,6 +1190,40 @@ physical node. An `info` event reports them, `window branches ended because thei
 of branches does not name them; every row their copies held is lost`, and its `branches` field says
 how many ended. The `branches` of the recovery event includes them, because their windows did come
 back from copies.
+
+## Changed State Rows
+
+`DELETE ... STATE` removes rows of a deduplicator's keys or of a materialized relay's records
+([Changing State](state-inspection.md#changing-state)).
+`nervix_state_rows_changed_total{domain,node_kind,node,table,operation,outcome}` counts those rows
+on the physical node that ran the partition when they went. `node_kind` is the kind of the graph
+node in its snake_case name (`deduplicator`, `relay`), `table` the table the statement named (`keys`,
+`record`) and `operation` what it did (`delete`). `outcome` says how the statement's part on that
+physical node ended:
+
+- `applied`: it reached every branch it was asked for, or its partition moved to another physical
+  node, which went on with the rest;
+- `cancelled`: the client, the statement's `CANCEL AFTER` or a change of the graph node ended it
+  early;
+- `failed`: at least one branch could not be changed, or the physical node refused the change.
+
+Rows count under `cancelled` and `failed` as well, because what a statement removed before it ended
+stays removed. A graph node exposes a series only for an outcome that removed a row, and its series
+leave with the graph node. They stay when the graph node is altered, and rows that a physical node
+removed before a partition left it stay in the count of that physical node. No label carries a branch
+key or a value of a row.
+
+`DESCRIBE DEDUPLICATOR` and `DESCRIBE RELAY` show the same counts as each physical node that runs
+the graph node reports them:
+
+```text
+state_changes:
+  state_rows_changed_total table=keys operation=delete outcome=applied physical_node=node-1 total=17
+```
+
+Each statement also writes one `info` event on the node that served it, with the target, the table,
+the counts and how the statement ended. The event carries neither the condition nor a value of a row,
+because both can be sensitive.
 
 ## Branch Lifecycle Signals
 

@@ -144,9 +144,77 @@ status and the listeners. It makes no graph decision. A read command that answer
 registry waits for the view; `SHOW CLUSTER STATUS` answers at once and leaves out the node-rule
 judgements it cannot make yet, and completion and choices report their lookup failed. Decisions the
 leader plans from committed inputs build the graph of those inputs' Models, taking the view's graph
-when it holds exactly those Models. The committed Models of a domain that do not build into a graph
-fail the installation that reads them, naming the domain and the revision; the node keeps the view
-it had and tries again when the next change commits.
+when it holds exactly those Models.
+
+A node is not ready before its first view: its `/readyz` answers 503 until it has published one. A
+cluster with no domains has a view too, an empty one, so its nodes become ready like any other. A
+node that has published a view stays ready while it runs, whatever a later revision holds.
+
+The committed Models of a domain that do not build into a graph fail the installation that reads
+them. A cluster can hold such Models when a node runs a version whose rules are stricter than those
+of the version that committed them, as during a rolling update. One view holds every domain, so one
+domain that does not build keeps the whole revision from being installed on that node:
+
+- A node that has published a view keeps it and runs the graphs of the revision it had.
+- A node that has published none, because it has just started, runs no graph and is not ready.
+
+A build reads nothing but the revision, so building the same revision again would fail the same way.
+The node tries again when the next change commits, and never on a timer. It logs the domain and the
+reason once, and again when either changes.
+
+The `[graphs]` section of `SHOW CLUSTER STATUS` says which revision's graphs the answering node has
+loaded, and the domain that kept it from loading a newer one. `[warnings]` gives the reason:
+
+```text
+[graphs]
+- node=node-3 loaded_revision=none refused_revision=43 refused_domain=orders
+[warnings]
+- node 'node-3' has loaded no graph: domain 'orders' does not build: <reason>
+```
+
+The section describes the answering node alone, so ask the node in question. The same facts travel
+in the typed result of the command, described in [Cluster
+Status](client-session-protocol.md#cluster-status).
+
+#### A Node That Runs No Graph
+
+A node that started with committed Models it cannot build answers, votes and applies the log, and
+runs nothing. To everything that runs graphs, the cluster treats it like a node that is down, so the
+others keep running and changing their graphs without it:
+
+- **Changes.** The node tells the leader which revision it refused, in its [progress
+  record](command-completion.md#application-progress). A change waits for every live node to apply
+  it, and this node has nothing to apply for a revision it refused, so the change does not wait for
+  it any longer.
+- **Placement.** The scheduler gives it no work and no replicas, and moves the work it owned to
+  nodes that run graphs, as it does for a [lost run](#planned-ownership-handoffs-and-failover). A
+  unit with a live replica continues from it. A unit without one starts again on another node
+  without the state the node holds. The records other nodes send to a relay it still owns wait there
+  until the move, and then go to the relay's new owner exactly once.
+- **Branches.** The owner of a [parametrizer
+  partition](interconnect.md#parametrizer-partition-decisions) answers a record once every follower
+  knows its branch, and waits for no follower that runs no graph. The records of a partition this
+  node owned wait until the partition has moved.
+- **Clocks.** It produces no domain clock.
+- **Backups.** Work can move while a backup [without a pause](./backup-and-restore.md) runs, so that
+  backup asks every live node for the state it owns. It does not ask this node, which is given no
+  work and would answer even for a healthy domain with the graph it refuses.
+- **Leadership.** It still votes, so an election can make it the leader. A leader without graphs
+  moves no work and answers a committed change of a graph as failed, so it asks the voters to elect
+  another node: the first in name order that is live, is not stopping and has reported that it runs
+  graphs. Every node reports its progress to a new leader at once, so this follows the election
+  directly. If that node does not win, the others elect a leader once their election timeout has
+  passed, as after a leader's crash.
+
+This lasts until the node prepares a revision that builds, and then it takes work like any other
+node. Two things bring that about:
+
+- A change of the refused domain that leaves Models this node can build. Only a leader that accepts
+  the domain as it is can commit one. The refusing node then loads every graph without a restart.
+- Starting the node on a version that accepts every committed graph.
+
+While no voter runs graphs, nothing could take the work and no other leader could do more, so
+everything stays where it is.
 
 ### The Leader's Maintenance
 
@@ -269,9 +337,10 @@ that bind the named resource.
 Read-only `SHOW`, `DESCRIBE`, and `LOOKUP` statements are rejected at queue time. A single
 `SHOW LABELS` request reads beside the queue. `CREATE DOMAIN`, `CREATE USER` and domain or
 user label edits are administrative commands that run outside the transaction.
-Session subscriptions, `UPLOAD RESOURCE`, `BACKUP`, `RESTORE`, `ROTATE CONTINUATION SECRET`, and
-node scheduling or membership operations (`CORDON`, `UNCORDON`, `DRAIN`, `DROP NODE`, and `RELOCATE`)
-are also immediate, non-transaction content. Run those statements outside `BEGIN`/`COMMIT`.
+Session subscriptions, `UPLOAD RESOURCE`, `BACKUP`, `RESTORE`, `ROTATE CONTINUATION SECRET`,
+`DELETE ... STATE`, and node scheduling or membership operations (`CORDON`, `UNCORDON`, `DRAIN`,
+`DROP NODE`, and `RELOCATE`) are also immediate, non-transaction content. Run those statements
+outside `BEGIN`/`COMMIT`.
 
 Queue admission is not a blind append. The leader replays the replicated transaction prefix into a
 side-effect-free ordered plan, then checks the new statement against that plan. The planner uses one
@@ -1302,15 +1371,23 @@ unit's new owner exactly once, without a negative acknowledgement. This holds as
 survivor learns from membership that the lost owner left before it installs the route: the batch
 waits for that route, holding back nothing the installation needs. A lost owner that returns before
 its work moved keeps it and receives the batch itself. A batch the lost owner may have
-received before it stopped is still failed for redelivery; see
-[Cancellation And Branch Changes](./interconnect.md#cancellation-and-branch-changes).
+received before it stopped is still failed for redelivery.
 
-Failover acts on a voter whose run is recorded lost, and on nothing else: the leader records that
+A batch forwarded to a voter that [runs no graph](#a-node-that-runs-no-graph) does reach that voter,
+which holds it and never takes it in. Once its work has moved, the voter confirms that it took none
+of the batch, and the batch goes to the unit's new owner exactly once as well. In either case the
+new owner can be the survivor that has not installed the revision yet. It then holds the batch until
+it has, rather than refusing it; see [Cancellation And Branch
+Changes](./interconnect.md#cancellation-and-branch-changes).
+
+Failover acts on a voter whose run is recorded lost, on one that said it
+[runs no graph](#a-node-that-runs-no-graph), and on nothing else. The leader records the first
 verdict through Raft once its own health probes of the run have failed for the whole
 node-unavailability timeout, as [Judging A Run Lost](./interconnect.md#judging-a-run-lost) describes.
-A voter that answers the leader's probes keeps its work whatever gossip says of it. The leader also
-requires its own latest probe of the run to have failed. A new leader therefore moves nothing on a
-verdict it finds until its own probes bear that verdict out, and withdraws one they refute.
+A voter that answers the leader's probes and runs graphs keeps its work whatever gossip says of it.
+Before it acts on a recorded loss, the leader also requires its own latest probe of the run to have
+failed. A new leader therefore moves nothing on a verdict it finds until its own probes bear that
+verdict out, and withdraws one they refute.
 
 A run recorded lost takes no new work from that moment, and its work moves to nodes that may take it.
 A run that answers again before its work moved keeps that work: the leader withdraws the verdict, and

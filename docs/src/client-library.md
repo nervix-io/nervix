@@ -137,9 +137,11 @@ A panic in a task the client runs for the session, such as its exchange reader, 
 restore's feeder, or a follower that restores subscriptions, consumers, producers or a clock,
 poisons the session. Every call waiting on the session, the events waits included, and every later
 call on it fails with `ClientError::Fatal`, which names the task, and `Client::poisoned_by` reports
-it. The client never ends the process and installs no panic hook; a panic in a call the application
-itself awaits keeps unwinding into the application, as Rust panics do. A fatal failure is never
-expected, because it is a defect in the client: stop the process once one is reported. The [host
+it. A producer refuses a new batch with `ProducerError::Fatal`, which has that failure beneath it,
+and still hands out the outcome of each batch it already held. The client never ends the process and
+installs no panic hook; a panic in a call the application itself awaits keeps unwinding into the
+application, as Rust panics do. A fatal failure is never expected, because it is a defect in the
+client: stop the process once one is reported. The [host
 bindings](./client-host-bindings.md#fatal-client-errors) poison a session the same way.
 
 `ConnectOptions` also owns `retry_backoff` and `retry_max_backoff` (100 ms and 1 s by default),
@@ -589,6 +591,10 @@ waiting to be restored, and the next read tries again. Only `ClientError::Sessio
 stream: the session ended and the client knows no server to open another on, as happens to a
 client built with `Client::from_channel` that has not been redirected.
 
+A read may be dropped at any time, for example when another branch of a `select!` completes first,
+and so may any other call. A session such a call had already opened is still restored completely:
+the client goes on to open every subscription, clock, producer and consumer it holds there.
+
 ## Producers
 
 `Client::open_ingestor(domain, ingestor, expected_fields, limits)` attaches a producer to a
@@ -650,23 +656,29 @@ future never loses the batch or its outcome: `pending_submissions()` lists every
 producer holds with its outcome once it has one, `rejoin` resumes the wait without sending the batch
 again, and `release` lets go of a submission and its credit.
 
-The client sends a batch again only when the server refused it temporarily, as `Suspended` or
-`Busy`, after the ingestor's declared backoff, and it waits while the producer's admission is
-suspended. It never replays a batch that failed or whose outcome is unknown. A batch that was sent
-when the session ended is reported as `OutcomeUnknown` with `SubmissionUncertainty::SessionLost`,
-and one still waiting to be sent as not admitted. `Producer::admission()` tells whether batches are
-admitted now and `Producer::end()` how the producer ended: `Closed`, `Ended` with the server's
-reason, or `ReopenRequired`. The same handle restores an attachment after reconnect only when the
-domain generation, endpoint contract, schema, policy and credit grant still match. `connection()`
-reports active, interrupted, restoring, reopen required or closed. A restoration the session
-refuses for now stays restoring and waits as a subscription's does: for the server's announcement
-when the refusal says one follows, for another of its requests to be answered when the session had
-too many in flight, and otherwise for a declared retry of the restoration backoff; closing the
-producer ends that wait at once. A changed or removed endpoint
-requires the application to open another producer. `close` takes the producer by reference and
-releases its attachment from a task of its own, so a caller that stops waiting still releases it;
-a second close, or a close while the producer waits to be restored, returns at once. Dropping a
-producer closes it without waiting.
+The producer keeps a batch until the server admits it. While admission is suspended the batch waits,
+and one the server refused as `Suspended`, `Busy` or `Draining` is sent again after the ingestor's
+declared backoff. When the attachment ends first, because the session was lost, the ingestor moved
+to another node or its node stopped, the producer sends the batch on its next attachment. The client
+restores the session for such a batch by itself, without another call, and this wait has no limit of
+its own. `NotAdmitted` therefore reports a batch the server cannot take as it is, `InvalidBatch` or
+`CreditExceeded`, or a batch whose producer ended before the server took it, `ProducerEnded`: the
+application closed or dropped the producer, it needs a new open, the client knows no server to
+restore the session on, or a fatal failure of the client ended the session, which the outcome's
+message then names. The client never replays a batch that failed or whose outcome is unknown. A
+batch that was sent when the session ended, also through a fatal failure, is reported as
+`OutcomeUnknown` with `SubmissionUncertainty::SessionLost`. `Producer::admission()` tells whether
+batches are admitted now and `Producer::end()` how the producer ended: `Closed`, `Ended` with the
+server's reason, or `ReopenRequired`. The same handle restores an attachment after reconnect only
+when the domain generation, endpoint contract, schema, policy and credit grant still match.
+`connection()` reports active, interrupted, restoring, reopen required or closed. A restoration the
+session refuses for now stays restoring and waits as a subscription's does: for the server's
+announcement when the refusal says one follows, for another of its requests to be answered when the
+session had too many in flight, and otherwise for a declared retry of the restoration backoff;
+closing the producer ends that wait at once. A changed or removed endpoint requires the application
+to open another producer. `close` takes the producer by reference and releases its attachment from a
+task of its own, so a caller that stops waiting still releases it; a second close, or a close while
+the producer waits to be restored, returns at once. Dropping a producer closes it without waiting.
 
 ## Emitter Consumers
 
@@ -749,6 +761,13 @@ reasons when a value is undetected. A selector that matches no nodes returns an 
 selector error on an individual node leaves its diagnostic on the outcome. See
 [Selecting nodes](placement.md#selecting-nodes).
 
+## Read The Cluster Status
+
+`CommandOutcome::cluster_status` says, after `SHOW CLUSTER STATUS`, which committed graphs the node
+that answered has loaded. `graphs.loaded_revision` is `None` while it has loaded none since it
+started and runs no graph. `graphs.refused` names a newer revision whose graphs it could not load,
+with the domain that does not build and the reason. The rest of the status is in the message.
+
 ## Read Drop And Stop Reports
 
 `CommandOutcome::drop_report` says what dropping entities discarded, after a `DROP` or the `COMMIT` of
@@ -768,6 +787,29 @@ every other command, and for a `STOP` that was refused or cancelled.
 
 The outcome's message renders the same values, so a program reads the fields and shows the message.
 An outcome recovered under its execution reference keeps both.
+
+## Read What A State Change Did
+
+`CommandOutcome::state_change` says what a `DELETE ... STATE <table>` changed. It is present for every
+such statement that began, also when it was cancelled or failed on part of the table, and `None` for
+every other command and for a statement refused before it changed anything. The `StateChangeReport`
+names the graph node, the `StateTable` and the `StateChangeOperation`. Its `partitions` hold one
+`PartitionStateChange` for each `Unit` of the graph node, in their order, with its
+`StateChangeCounts` (branches examined and changed, rows changed, and rows left alone because a
+message that brought them is still in flight) and a `PartitionChangeOutcome`: `Applied`, `Cancelled`
+with its `StateChangeCancellation`, or `Failed` with its `StateChangeFailure`. `failed_branches`
+names the first hundred branches on which the change went wrong, by fingerprint, and
+`FailedBranchChanges::not_shown` counts the others. `is_applied` says whether every partition was
+changed as asked, and `totals` adds the counts up.
+
+The outcome's disposition is `Completed` only when every partition was changed; otherwise it is
+`Failed`, and what the report counts as changed stays changed. Cancelling the call through
+`execute_prepared_with_cancellation` ends the statement on the server, and the call returns the
+outcome with its report rather than `UncertainCommand`. The server records nothing about the
+statement, so its execution reference recovers no outcome: when a session is lost, the client repeats
+the statement on the next one, where it runs again on the rows that match then, and the report counts
+that run alone. [Changing State](state-inspection.md#changing-state) owns what the statement
+guarantees.
 
 ## Transaction Handles And Attach
 

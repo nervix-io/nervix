@@ -2220,19 +2220,21 @@ impl RuntimeStateStore {
 
     /// Persist a snapshot under the owner history stamped when its contents were captured.
     /// A schedule change racing the storage write must not relabel the earlier owner's bytes.
+    /// Returns whether it was written: the store keeps a checkpoint of a later revision instead.
     pub(in crate::runtime) fn persist_captured_snapshot(
         &self,
         placement: &RuntimeStatePlacement,
         snapshot: &PersistedRuntimeStateEntry,
-    ) -> error_stack::Result<(), RuntimePersistenceError> {
+    ) -> error_stack::Result<bool, RuntimePersistenceError> {
         let writer = self.latest_snapshot_writer();
-        writer.write_latest_snapshot_checked_in_line(
+        let written = writer.write_latest_snapshot_checked_in_line(
             placement,
             snapshot.revision(),
             &snapshot.payload,
             false,
         )?;
-        writer.persist(PersistMode::Buffer)
+        writer.persist(PersistMode::Buffer)?;
+        Ok(written)
     }
 
     /// Publish a captured checkpoint durably without changing its owner history.
@@ -2299,37 +2301,6 @@ impl RuntimeStateStore {
         self.executor
             .run_blocking(reservation, move |_charge, _cancellation| {
                 writer.write_latest_snapshot(&placement, saved.revision(), saved.bytes())
-            })
-            .await
-            .change_context(RuntimePersistenceError::StorageExecution)??;
-        self.synchronize().await
-    }
-
-    /// Write the state of a key that moved here from another unit of its entity as the latest
-    /// snapshot of `placement`, and return once it is on stable storage, so the unit it left can
-    /// forget it.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "a claimed key's state is installed once, before its branch resumes here"
-        )
-    )]
-    pub(in crate::runtime) async fn install_moved_snapshot(
-        &self,
-        placement: &RuntimeStatePlacement,
-        snapshot: PersistedRuntimeStateEntry,
-    ) -> error_stack::Result<(), RuntimePersistenceError> {
-        let writer = self.latest_snapshot_writer();
-        let placement = placement.clone();
-        let reservation = self
-            .executor
-            .reserve_admission(MemoryClass::Bulk)
-            .await
-            .change_context(RuntimePersistenceError::StorageAdmission)?;
-        self.executor
-            .run_blocking(reservation, move |_charge, _cancellation| {
-                writer.replace_latest_snapshot(&placement, &snapshot)
             })
             .await
             .change_context(RuntimePersistenceError::StorageExecution)??;

@@ -74,7 +74,7 @@ fn published_section(
         _ => panic!("the fixture names a published key or metadata section"),
     };
     StateInspectionSection {
-        name: kind.as_ref().to_string(),
+        name: kind.name().to_string(),
         schema: RowSchema {
             fields,
             parametrization: None,
@@ -219,7 +219,7 @@ pub(crate) fn inference_sections(value: u64, bits: [u32; 2], sensitive: bool) ->
             .conform(&schema)
             .assured("each list and F32 cell has its declared type");
         sections.push(StateInspectionSection {
-            name: section.name(),
+            name: section.name().to_string(),
             schema,
             frames: vec![frame],
             omitted_rows: 0,

@@ -31,6 +31,7 @@ mod cleanup;
 mod cli_lifecycle;
 pub(crate) mod client_inspection;
 pub(crate) mod console;
+mod copy_order;
 mod cut_diagnostics;
 mod delivery;
 mod fidelity;
