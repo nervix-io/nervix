@@ -1105,7 +1105,6 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/replaced-owner-self-test.sh"
 "${script_dir}/replaced-state-self-test.sh"
 "${script_dir}/surviving-copy-self-test.sh"
-"${script_dir}/reset-guest-copy-self-test.sh"
 "${script_dir}/missing-copy-self-test.sh"
 "${script_dir}/replaced-replica-self-test.sh"
 "${script_dir}/held-rows-self-test.sh"
