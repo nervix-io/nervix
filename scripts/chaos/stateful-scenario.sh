@@ -51,8 +51,6 @@ stateful_records_after_recovery=48
 stateful_profile_loaded=1
 stateful_profile_milestone=2
 stateful_profile_volatile=3
-# The milestone holds the drained source for this many configured snapshot intervals.
-stateful_milestone_publications=5
 # External budgets, in seconds.
 stateful_placement_bound=120
 stateful_drain_bound=120
@@ -60,6 +58,8 @@ stateful_failover_bound=120
 stateful_settle_bound=150
 stateful_delivery_bound=120
 stateful_phase_bound=600
+# Below the bound of one CLI call, so a SYNC that runs out of time still answers what it waited for.
+stateful_sync_bound=60
 
 stateful_fail() {
     recovery_fail "$@"
@@ -284,15 +284,23 @@ stateful_checkpoints_committed() {
     ' "${output}" >/dev/null 2>&1
 }
 
-# The configured runtime snapshot interval of the first node, in whole milliseconds.
-stateful_snapshot_interval_ms() {
-    # Startup installed this fixture policy through ALTER CLUSTER SET before graph construction.
-    local interval="${CHAOS_STATE_SNAPSHOT_INTERVAL:-30s}"
-    case "${interval}" in
-        *ms) printf '%d\n' "${interval%ms}" ;;
-        *s) printf '%d\n' "$(( ${interval%s} * 1000 ))" ;;
-        *) return 1 ;;
-    esac
+# Saves and copies the state the domain holds now, with SYNC at LEVEL, and keeps the statement's
+# answer in OUTPUT. It succeeds only when every partition reached the level.
+stateful_sync() {
+    local level="$1"
+    local output="$2"
+    domain_cli_command "SYNC ${level} CANCEL AFTER ${stateful_sync_bound}s;" >"${output}" 2>&1
+}
+
+# The level of the milestone. It has to survive every fault of the scenario, and cluster-restart
+# kills every node at once, so each copy must be on its node's disk. A cluster without replicas
+# keeps the owner's copy alone.
+stateful_milestone_level() {
+    if ((${CHAOS_REPLICA_COUNT:-0} > 0)); then
+        printf 'DURABLE TO ALL REPLICAS\n'
+    else
+        printf 'DURABLE TO OWNER\n'
+    fi
 }
 
 stateful_load_running() {
@@ -351,40 +359,36 @@ stateful_milestone() {
     wait_for "materialized profile version ${stateful_profile_milestone} for both branches" 60 \
         stateful_profiles_at "${stateful_profile_milestone}" "${reader}" "${milestone_dir}/profiles" \
         || stateful_fail product 'the materialized relay did not hold the milestone profile version'
-    local interval_ms
-    interval_ms="$(stateful_snapshot_interval_ms)" \
-        || stateful_fail controller 'the configured snapshot interval could not be read from Docker inspection'
-    local drained_ms hold_ms
-    drained_ms="$(epoch_ms)"
-    hold_ms=$((interval_ms * stateful_milestone_publications))
-    sleep "$((hold_ms / 1000)).$(printf '%03d' $((hold_ms % 1000)))"
-    stateful_outputs_stable "${milestone_dir}/outputs-after-hold.json" \
-        || stateful_fail product 'stateful outputs changed while the milestone was held'
-    cmp -s "${milestone_dir}/outputs.json" "${milestone_dir}/outputs-after-hold.json" \
-        || stateful_fail product 'stateful outputs changed while the milestone was held'
+    # The profiles above were readable and every record acknowledged before this request, so the
+    # answer covers all state the verdicts call durable.
+    local sync_level sync_started_ms sync_answered_ms
+    sync_level="$(stateful_milestone_level)"
+    sync_started_ms="$(epoch_ms)"
+    stateful_sync "${sync_level}" "${milestone_dir}/sync.txt" \
+        || stateful_fail product "SYNC ${sync_level} did not reach its level at the milestone; see ${milestone_dir#"${artifact_dir}/"}/sync.txt"
+    sync_answered_ms="$(epoch_ms)"
+    stateful_outputs_stable "${milestone_dir}/outputs-after-sync.json" \
+        || stateful_fail product 'stateful outputs changed while the milestone was saved'
+    cmp -s "${milestone_dir}/outputs.json" "${milestone_dir}/outputs-after-sync.json" \
+        || stateful_fail product 'stateful outputs changed while the milestone was saved'
     stateful_milestone_records_observed="${held_end}"
     jq -n \
         --argjson records "${held_end}" \
-        --argjson interval_ms "${interval_ms}" \
-        --argjson publications "${stateful_milestone_publications}" \
-        --argjson drained_ms "${drained_ms}" \
-        --argjson released_ms "$(epoch_ms)" \
-        --slurpfile outputs "${milestone_dir}/outputs-after-hold.json" \
+        --arg sync_level "${sync_level}" \
+        --argjson sync_ms "$((sync_answered_ms - sync_started_ms))" \
+        --slurpfile outputs "${milestone_dir}/outputs-after-sync.json" \
         --slurpfile checkpoints "${milestone_dir}/wasm-checkpoints.json" \
         --slurpfile profiles "${milestone_dir}/profiles.json" \
         '{source_records: $records,
           committed: {chaos_stateful: $records},
           outputs: $outputs[0],
-          snapshot_interval_ms: $interval_ms,
-          held_ms: ($released_ms - $drained_ms),
-          required_hold_ms: ($interval_ms * $publications),
+          sync: {level: $sync_level, answered_after_ms: $sync_ms},
           wasm_checkpoints: $checkpoints[0].checkpoints,
           materialized_profiles: $profiles[0],
           evidence: ["milestone/state-group.txt", "milestone/profile-group.txt", "milestone/outputs.json",
-                     "milestone/outputs-after-hold.json", "milestone/wasm-checkpoints.txt",
-                     "milestone/wasm-checkpoints.stderr", "milestone/profiles.txt",
-                     "milestone/profiles.stderr"],
-          not_observable: "deduplicator, window, inferencer and materialized relay publications are not exposed publicly; the milestone holds the drained state for the configured publication intervals"}' \
+                     "milestone/wasm-checkpoints.txt", "milestone/wasm-checkpoints.stderr",
+                     "milestone/profiles.txt", "milestone/profiles.stderr", "milestone/sync.txt",
+                     "milestone/outputs-after-sync.json"]}' \
         >"${case_dir}/milestone.json"
 }
 
@@ -777,8 +781,7 @@ run_stateful() {
                      wasm_processor: ($counter[0] | {verdict, checks, replay_excess_after_recovery, replay_duplicates, durability, failures}),
                      inferencer: ($inferencer[0] | {verdict, checks, restored_counts, final_counts, count_excess, replay_duplicates, durability, failures}),
                      inspection: ($inspection[0] | {verdict, owners, stages, outage, failover_refusals, stale_continuation, failures})},
-          evidence_class: (if $fault == "none" then "healthy baseline" else "process and network faults on one host; host power loss and storage corruption are not established" end),
-          qualification_limit: $milestone[0].not_observable}' \
+          evidence_class: (if $fault == "none" then "healthy baseline" else "process and network faults on one host; host power loss and storage corruption are not established" end)}' \
         >"${artifact_dir}/results/${scenario}-progress.json"
     if [[ "${scenario}" == database-failure ]]; then
         jq --slurpfile verdict "${case_dir}/verdict-database-failure.json" \

@@ -1257,4 +1257,23 @@ jq '{entity: .entity, outcome: "rejected", rejection: "owner_unavailable"}' "${t
 if stateful_checkpoints_committed nervix-1 "${tmp_dir}/checkpoint-evidence.json"; then
     fail 'the milestone accepted a refused state read'
 fi
+
+# The milestone's SYNC: the strictest level the deployment's replicas allow, the answer kept as
+# evidence, and a statement that did not reach its level.
+domain_cli_command() {
+    printf '%s\n' "$1"
+    [[ "${sync_reached}" == true ]]
+}
+for sync_case in '1|DURABLE TO ALL REPLICAS' '0|DURABLE TO OWNER'; do
+    CHAOS_REPLICA_COUNT="${sync_case%%|*}"
+    sync_reached=true
+    stateful_sync "$(stateful_milestone_level)" "${tmp_dir}/sync.txt" \
+        || fail "a SYNC that reached its level was refused with ${CHAOS_REPLICA_COUNT} replicas"
+    [[ "$(<"${tmp_dir}/sync.txt")" == "SYNC ${sync_case#*|} CANCEL AFTER 60s;" ]] \
+        || fail "with ${CHAOS_REPLICA_COUNT} replicas the milestone sent: $(<"${tmp_dir}/sync.txt")"
+    sync_reached=false
+    if stateful_sync "$(stateful_milestone_level)" "${tmp_dir}/sync.txt"; then
+        fail 'the milestone accepted a SYNC that did not reach its level'
+    fi
+done
 printf 'stateful and domain-time self-test passed\n'

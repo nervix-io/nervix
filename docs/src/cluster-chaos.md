@@ -551,8 +551,8 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-backup-fault` | The option rules of `backup-fault`, `restore-fresh-cluster` and `backup-cycles`. It also checks the [fault backup verdict](#backup-faults) against synthetic reports: a clean refusal; a refusal that left the destination or a `.nervix-backup-` staging file; a failure without a JSON report or without a backup failure reason; an uncertain failure that keeps its execution reference; a success without an archive; leader-crash archives whose cut was engaged before and after the crash; and an archive whose cut released while the acknowledgement gate held |
 | `just test-chaos-restore` | The option rules of `restore-fault` and `restore-volume`; the padded guest generator's bounds and layout; the node sampler's records, the staging verdicts read from them, including a pair of samples across a restart; and the [restore verdict](#restore-faults) against synthetic reports: a completed restore, one without every step applied, an incomplete one with and without its one failed step, a refusal before and after its target exists, an uncertain failure and an end without a JSON report; and the padded guest's checkpoint wait over a typed WASM state page that is confirmed, uncommitted, left entries unread or was refused |
 | `just test-chaos-backup-state` | The [deduplicator and window verdict](#backup-cycles) over an exact set of outputs and one with replayed copies. It also checks the outputs that a restore which lost deduplicator keys, lost or doubled a window's retained rows, changed a record or dropped an output would produce, and malformed and missing inputs |
-| `just test-chaos-stateful-verifiers` | The state, clock and window verdicts, with a branch's reported reset accepted only where its output shows it and every other loss silent, and the per-key order of a per-partition emitter across a branch's previous and current partitions; the milestone's checkpoint wait over a typed WASM state page that is confirmed, unconfirmed, left entries unread or was refused; and the stateful placement read from every entity's `DESCRIBE` answer, `DESCRIBE INFERENCER`'s unit lines included, unprefixed for a single unit and under each partition's label, on the state owner and off a faulted one |
-| `just test-chaos-repartition-verifiers` | The option rules of [repartition](#repartition), its reader and window predicates, and its recovery and transition verdicts against synthetic transcripts: a replicated holder crash that reported every forced recovery, a moved unit with no recovery report or still on the killed node, a replicated deployment that reset a holding unit, a fault whose node owned nothing, a holder crash without replicas that reported every reset and one whose holder lost a key without naming its component or reported a promotion; a killed leader that owned no stateful unit, one whose units reported their recovery and one whose moved unit reported none; a transition open at the fault that retired, one whose holder had already given its key away, one that never retired or had retired before the fault, a node still in the previous epoch or counting a pending key, a retirement logged before the fault, a change to another count and a materialized row lost while the transition retired; and a [sequential growth](#sequential-growth) whose fault and restart landed while the sources disagreed and whose agreed layout was published once, one whose fault came after the sources agreed or while a reader still read, one whose reader resumed or waited for something else before the second source grew or listed fewer units, one whose parametrizer left its previous layout before the second source grew, and one that logged a failed topology publication after the sources agreed. The stateful self-test judges the processors' reported resets and the partitioned emitter's order |
+| `just test-chaos-stateful-verifiers` | The state, clock and window verdicts, with a branch's reported reset accepted only where its output shows it and every other loss silent, and the per-key order of a per-partition emitter across a branch's previous and current partitions; the milestone's checkpoint wait over a typed WASM state page that is confirmed, unconfirmed, left entries unread or was refused; the level of the milestone's `SYNC` with and without replicas, and one that did not reach it; and the stateful placement read from every entity's `DESCRIBE` answer, `DESCRIBE INFERENCER`'s unit lines included, unprefixed for a single unit and under each partition's label, on the state owner and off a faulted one |
+| `just test-chaos-repartition-verifiers` | The option rules of [repartition](#repartition), its reader and window predicates, the level of the `SYNC` before its fault, and its recovery and transition verdicts against synthetic transcripts: a replicated holder crash that reported every forced recovery, a moved unit with no recovery report or still on the killed node, a replicated deployment that reset a holding unit, a fault whose node owned nothing, a holder crash without replicas that reported every reset and one whose holder lost a key without naming its component or reported a promotion; a killed leader that owned no stateful unit, one whose units reported their recovery and one whose moved unit reported none; a transition open at the fault that retired, one whose holder had already given its key away, one that never retired or had retired before the fault, a node still in the previous epoch or counting a pending key, a retirement logged before the fault, a change to another count and a materialized row lost while the transition retired; and a [sequential growth](#sequential-growth) whose fault and restart landed while the sources disagreed and whose agreed layout was published once, one whose fault came after the sources agreed or while a reader still read, one whose reader resumed or waited for something else before the second source grew or listed fewer units, one whose parametrizer left its previous layout before the second source grew, and one that logged a failed topology publication after the sources agreed. The stateful self-test judges the processors' reported resets and the partitioned emitter's order |
 | `just test-chaos-inspection-verifiers` | The option rules of `--inspect-state`; its [reads](#state-inspection-during-failover) through the production CLI requests, which take the answer from stdout when the report of a refused read lands inside it or comes first, when a JSON Lines read is refused after its records and when other output on stderr lands inside its records or inside `DESCRIBE CLUSTER`; the observation normalizer; and the verdict on passing evidence and on each way a report can name the wrong owner, process or stage, lose durable state, hold rows its input never carried or accept a stale continuation |
 | `just test-chaos-lifetimes-verifiers` | The option rules of `lifetimes`, and its [verdicts](#lifetimes) against synthetic ledgers: records enriched with their branch's profile, with an ignored lower or equal timestamp's version, or before a replacement applied; a lost parked record; repeats with and without a fault, before and past the milestone; generated rows of a state never held or going back; malformed and lost windows; a rotation that evicted nothing; an expiring branch that never expired or kept its first profile; a lost late record; and buffered records that were not held or waited for their flush interval |
 | `just test-chaos-endpoint-verifiers` | The option rules of `endpoints`, and its [route and WebSocket verdicts](#endpoints) against synthetic ledgers: accepted records that reach both domains, or a withdrawn domain's route; a lost, repeated, altered or unsent record; a record never accepted or abandoned; a client that stopped early; a bound route that answered 404; a retained connection that was refused with 1013, closed otherwise or not probed; a delivered probe; and a lost, repeated or altered frame |
@@ -2422,13 +2422,15 @@ the Kafka consumers in place.
    - `SHOW WASM PROCESSOR chaos_counter STATE FORMAT JSONL` listing both branch checkpoints on one
      page, committed at their latest revision and confirmed by every assigned replica
    - the materialized relay showing version 2 for both branches
-4. The run then holds the drained state for five configured snapshot intervals, read from Docker
-   inspection, and requires the outputs to stay unchanged throughout.
+4. The run then calls `SYNC DURABLE TO ALL REPLICAS`, which answers once the owner and every replica
+   of each partition hold the state on their disks, and requires the outputs to stay unchanged
+   throughout. One node keeps no replica, so there it calls `SYNC DURABLE TO OWNER`.
 
-`stateful/milestone.json` keeps that evidence. The image exposes no publication milestone for
-deduplicator, window, inferencer or materialized relay state. Their durability verdicts therefore
-rest on this drained and held boundary rather than on an observed publication, and the result says
-so.
+The level is the strictest one because the milestone has to survive every fault, and
+`cluster-restart` kills every node at once. A `SYNC` that does not reach its level within 60 seconds
+fails the run as a product failure, and its answer names what each unfinished partition waited for.
+`stateful/milestone.json` keeps the evidence of all four steps, with the level and how long the
+answer took. `stateful/milestone/sync.txt` holds the answer.
 
 The runner places every stateful entity from its `DESCRIBE` answer. For `chaos_running`,
 `DESCRIBE INFERENCER` reports each execution unit's owner and replicas beside the state that owner
@@ -2682,7 +2684,11 @@ scheduler places and `RELOCATE` cannot name, stay where they were placed.
 4. Every lazily claimed entity, the deduplicator, the window, the WASM processor and the
    inferencer, must still hold each moving key in its previous partition (`held=1`), and an
    inherited materialized relay its rows. No record has reached a claimant yet, so every processor
-   key is pending. The run holds five snapshot intervals, so the claimed rows reach their replicas.
+   key is pending. The run then calls `SYNC IN MEMORY TO ALL REPLICAS`, so the claimed rows are on
+   their replicas before the fault. Nothing has to be on a disk: the fault kills one node, whose
+   units continue from copies on nodes that keep running. With `--state-replicas 0` no such copy
+   exists, and the run calls `SYNC DURABLE TO OWNER`. `repartition/change/sync.txt` holds the
+   answer.
 
 **The fault.** Immediately before it, the run reads `DESCRIBE PARAMETRIZER`, `SHOW CLUSTER STATUS`
 and the boundaries, the partitioned output's end offset in each partition included. `--fault`
@@ -2767,8 +2773,8 @@ volatile records are those of a change that grows both sources together.
    observes the two sources with different counts: the parametrizer keeps its 12-partition layout
    in epoch 1, and every unit of both readers, read through `DESCRIBE INGESTOR`, reports
    `ready=false` with the transient error `waiting for a coherent external partition topology`.
-   The run waits up to 120 seconds for both, then holds five snapshot intervals, so whatever the
-   waiting readers' units kept reaches their replicas.
+   The run waits up to 120 seconds for both, then calls `SYNC IN MEMORY TO ALL REPLICAS`, so
+   whatever the waiting readers' units kept is on their replicas.
 2. **The fault.** Immediately before it the run reads `DESCRIBE PARAMETRIZER`,
    `SHOW CLUSTER STATUS`, the boundaries and `DESCRIBE INGESTOR` of both readers.
    - `holder-crash` kills the holder node, which runs the holding units and, with `inherited`,
@@ -4591,6 +4597,7 @@ source are part of the saved state, so a recovery from an older copy reads the l
 A version is one profile for each branch and one record. The run takes these steps:
 
 1. Version 1 arrives, and the run holds for five snapshot intervals, in which every node saves it.
+   It does not call `SYNC`, which the image with the defect does not know.
 2. The owner is killed and started again within the unavailability timeout of two minutes, so it
    keeps its graph nodes and begins a later history. The absent replica is then killed and started
    again in the same way.
@@ -7143,9 +7150,9 @@ Its limits:
   [iceberg-commit-drop](#iceberg-commit-drop) verdict counts the records the table's current
   snapshot reports. It finds a missing or repeated record by that count alone, so a loss and a
   repeat in one table would hide each other.
-- **State publication.** A stateful run's durability verdicts for the deduplicator, window and
-  materialized relay rest on a drained and held boundary, because the image exposes no publication
-  milestone for them.
+- **State publication.** The stateful and repartition runs take the answer of a `SYNC` for the
+  moment their state is safe. Regular snapshots continue between that answer and the fault, so
+  these runs would not notice a `SYNC` that answered too early.
 - **Repartition.** The fault lands while every moving key still lies in its holding unit, before
   any claim began, and the claims run during and after the outage. A kill inside one key's release,
   installation and forget is left to the claim protocol's Cucumber and Shuttle checks. A holder
