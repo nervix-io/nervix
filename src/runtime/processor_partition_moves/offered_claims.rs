@@ -186,7 +186,7 @@ impl ProcessorPartitionMoves {
         if claimed && installed && holder != self.transition.unit {
             // The holder may forget its copy once a stored lifecycle names the key. The unit saves
             // one for the first such offer, which covers every key it installed until then.
-            let stored = self.lifecycle.await_stored(instances.version());
+            let stored = self.lifecycle.await_claim(instances.version());
             let forget = self.have_forgotten(context, end);
             nervix_primitives::task::spawn(async move {
                 if stored.reached().await {

@@ -2,14 +2,15 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The Syslog sender a client's transport configures, DNS-backed UDP, TCP and TLS
-//!   connections opened within the client's `connect_timeout_ms`, frame writes bounded by its
-//!   `timeout_ms`, RFC 6587 stream framing, the payload limits each transport enforces, and which
-//!   frames of a write a broken TCP or TLS connection leaves lost in flight.
-//! - **Depends on.** The connector contract, this crate's shared client configuration,
-//!   the node resolver, `error-stack`, Tokio, `rustls` and `tokio-rustls`.
-//! - **Must not know.** Runtime batches, relays, branches, schedules, registry state, or another
-//!   connector implementation.
+//! - **Owns.** Reading a collector's configuration at `open` and setting up its UDP, TCP or TLS
+//!   sender at `resume` within `connect_timeout_ms`. It owns RFC 6587 framing, the payload bounds,
+//!   writes bounded by `timeout_ms`, and the frames a broken stream leaves lost in flight.
+//! - **Depends on.** The emitter contract and its DNS and TLS host services, typed vocabulary
+//!   configuration, this crate's TLS configuration, `nervix-dns`, `nervix-primitives`, `bytes`,
+//!   `tokio` I/O traits, `rustls-pki-types`, `tokio-rustls`, `arch-into`, `async-trait`,
+//!   `error-stack`, `meticulous` and `thiserror`.
+//! - **Must not know.** Host retry policy, runtime batches, relays, branches, schedules, registry
+//!   state, or another connector implementation.
 
 #![cfg_attr(
     nervix_lint,

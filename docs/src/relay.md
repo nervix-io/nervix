@@ -290,7 +290,8 @@ them in, together with the claims in flight; `keys claimed` counts the keys the 
 owners claimed in this epoch. Each unit line names the unit's owner and counts:
 
 - `held`: the keys the unit holds that the current count places in another partition, a released
-  key included until the partition that claimed it tells the unit to forget it;
+  key included until the partition that claimed it has told the unit to forget it and the unit has
+  saved that;
 - `claiming`: the keys whose claim from another partition the unit has in flight;
 - `waiting`: the keys whose records wait in the unit for their key to be found or claimed;
 - `claimed`: the keys the unit claimed from another partition in this epoch.

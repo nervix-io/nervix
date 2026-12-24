@@ -24,6 +24,7 @@
 use error_stack::ResultExt as _;
 use nervix_branches::ClaimOrigin;
 use nervix_execution::CapacityWaits;
+use nervix_interconnect::PartitionReleaseTime;
 use nervix_models::DiscardedWorkKind;
 
 use super::{
@@ -35,7 +36,7 @@ use super::{
     processor_partition_moves::{
         ClaimProgress, ClaimProgressOutcome, HolderKeyRequest, HolderStepStart, OfferedKey,
         ProcessorBranchSlot, ProcessorBranches, ProcessorPartitionMoves, begin_holder_step,
-        finish_forget, finish_release, refuse_forget_while_frozen,
+        finish_forget, finish_release,
     },
     processor_unit_steps::{
         StepDone, UnitSteps, begin_eviction, begin_expiry, begin_owner_removals,
@@ -150,15 +151,6 @@ pub(super) enum ProcessorBranchCommand {
     /// events.
     ChangeState(Box<BranchStateChange>),
     Stop(ProcessorBranchStopMode),
-}
-
-/// When a branch that leaves its unit alone hands itself off.
-#[derive(Debug, Clone, Copy)]
-pub(super) enum BranchHandoffTime {
-    /// Once it finished the work it holds, however long that takes.
-    WorkFinished,
-    /// At once, or not at all: a branch that holds work keeps running.
-    AtRest,
 }
 
 pub(super) struct ProcessorBranchTask {
@@ -2091,17 +2083,17 @@ pub(super) async fn hand_off_processor_branch(
     processor: ModelName,
     key: &Option<BranchKey>,
     entry: &ProcessorBranchTask,
-    when: BranchHandoffTime,
+    when: PartitionReleaseTime,
     wait: TaskStopWait,
 ) -> Option<ProcessorBranchHandoff> {
     let (response, receiver) = oneshot::channel();
     match when {
-        BranchHandoffTime::WorkFinished => {
+        PartitionReleaseTime::WorkFinished => {
             let handoff = ProcessorBranchStopMode::Handoff(response);
             stop_processor_branch_task(domain, processor, key, entry, handoff, wait).await;
             receiver.await.ok()
         }
-        BranchHandoffTime::AtRest => {
+        PartitionReleaseTime::AtRest => {
             let answered = async {
                 entry
                     .commands
@@ -2173,7 +2165,7 @@ pub(super) async fn handoff_all_processor_branches(
             processor.clone(),
             &key,
             task,
-            BranchHandoffTime::WorkFinished,
+            PartitionReleaseTime::WorkFinished,
             runtime.graceful_task_stop(),
         )
         .await;
