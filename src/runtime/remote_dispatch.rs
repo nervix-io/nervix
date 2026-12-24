@@ -134,6 +134,26 @@ pub(super) enum RemoteDispatchError {
     },
     #[error("one relay row exceeds node '{target}' receive bounds")]
     RowAboveReceiveBounds { target: ClusterNodeName },
+    /// The request that asks the receiver for room describes every row of the batch, and it is one
+    /// message of the node `limited_by`, the sender or the receiver, whose limit it outgrew.
+    #[error(
+        "the rows of a relay batch for node '{target}' take more to describe than node \
+         '{limited_by}' allows in one message"
+    )]
+    DescriptionLimit {
+        target: ClusterNodeName,
+        limited_by: ClusterNodeName,
+    },
+    /// One row's request also names the batch, its branch key included, so a single row can outgrow
+    /// a node's limit.
+    #[error(
+        "one relay row for node '{target}' takes more to describe than node '{limited_by}' allows \
+         in one message"
+    )]
+    RowAboveDescriptionLimit {
+        target: ClusterNodeName,
+        limited_by: ClusterNodeName,
+    },
     #[error("remote correlation capacity ({capacity}) is exhausted")]
     CorrelationCapacity { capacity: usize },
     #[error("remote correlation identity space is exhausted")]
@@ -214,6 +234,41 @@ pub(super) enum RemoteDispatchError {
 }
 
 impl RemoteDispatchError {
+    /// What `refusal` asks of a batch for `target` that was too large as it was sent, or `None`
+    /// when the refusal is not about the batch's size. `sender` is the node that sends it.
+    fn too_large(
+        refusal: &TransportError,
+        sender: &ClusterNodeName,
+        target: &ClusterNodeName,
+    ) -> Option<Self> {
+        match refusal {
+            TransportError::RelayBoundsRefused(bounds) => Some(Self::ReceiveBounds {
+                target: target.clone(),
+                bounds: *bounds,
+            }),
+            TransportError::RelayRowDescriptions { .. } => Some(Self::DescriptionLimit {
+                target: target.clone(),
+                limited_by: sender.clone(),
+            }),
+            TransportError::RelayGrantRefused(RelayGrantRefusal::RowDescriptions) => {
+                Some(Self::DescriptionLimit {
+                    target: target.clone(),
+                    limited_by: target.clone(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the batch goes through in smaller parts. Nothing of it reached its receiver, which
+    /// holds no attempt of the delivery, so the first part takes the delivery's position.
+    pub(super) fn asks_for_parts(&self) -> bool {
+        matches!(
+            self,
+            Self::ReceiveBounds { .. } | Self::DescriptionLimit { .. }
+        )
+    }
+
     /// Whether membership removed the receiver of the delivery `report` describes before the
     /// delivery ended: a [`RemoteDispatchError::TargetLeft`] context lies beneath the report's own.
     pub(super) fn receiver_left(report: &Report<Self>) -> bool {
@@ -852,6 +907,7 @@ impl RemoteDispatcher {
             match error.current_context() {
                 // The receiver holds nothing of the delivery to cancel or reconcile.
                 RemoteDispatchError::ReceiveBounds { .. }
+                | RemoteDispatchError::DescriptionLimit { .. }
                 | RemoteDispatchError::GrantRefused {
                     refusal: RelayGrantRefusal::ChannelUnopened,
                     ..
@@ -1384,19 +1440,23 @@ impl RemoteDispatcher {
                     ));
                 }
             };
-            let failure = match error.current_context() {
-                TransportError::RelayBoundsRefused(bounds) => {
-                    if unresolved_attempt {
-                        return Err(error.change_context(RemoteDispatchError::Send {
-                            target: node_id.clone(),
-                        }));
-                    }
-                    let bounds = *bounds;
-                    return Err(error.change_context(RemoteDispatchError::ReceiveBounds {
+            if let Some(too_large) = RemoteDispatchError::too_large(
+                error.current_context(),
+                self.local_node_id(),
+                node_id,
+            ) {
+                // The refusal answers for the attempt that met it. An earlier one that reached the
+                // receiver may still hold the position, so it is resolved before any part is sent.
+                let outcome = if unresolved_attempt {
+                    RemoteDispatchError::Send {
                         target: node_id.clone(),
-                        bounds,
-                    }));
-                }
+                    }
+                } else {
+                    too_large
+                };
+                return Err(error.change_context(outcome));
+            }
+            let failure = match error.current_context() {
                 TransportError::RelayBodyInterrupted => {
                     if progress.earlier_run_may_have_admitted() {
                         return Err(error.change_context(
@@ -1446,7 +1506,10 @@ impl RemoteDispatcher {
                             target: node_id.clone(),
                         }));
                     }
-                    unresolved_attempt = true;
+                    // A send that failed before it asked the receiver for anything, as one with no
+                    // place among this node's outbound attempts does, left nothing there to
+                    // resolve.
+                    unresolved_attempt = progress.receiver_run().is_some();
                     RelaySendFailure::Transport
                 }
             };
