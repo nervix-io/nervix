@@ -127,6 +127,10 @@ struct SyncCluster<'a> {
     observer: Client,
     /// A session of the server that runs the ingestor, so a record crosses no link a step broke.
     source: &'a Client,
+    /// A session of the replica, which says when the owner's run is recorded lost. `SHOW NODES` asks
+    /// every server that still gossips for its figures, and only the replica reaches an owner that is
+    /// cut off from the leader alone.
+    bystander: &'a Client,
 }
 
 /// A link that a step cuts, and for how long when it has the link return.
@@ -217,6 +221,7 @@ impl<'a> SyncCluster<'a> {
             statements,
             observer,
             source: session_of(sessions, intake),
+            bystander: session_of(sessions, replica),
         };
         cluster.record(format!(
             "{leader} leads, {owner} runs the deduplicator and {intake} the ingestor"
@@ -628,7 +633,7 @@ impl<'a> SyncCluster<'a> {
 
     /// Waits until the cluster recorded the deduplicator's owner lost and `sync` ended with it.
     async fn ended_by_the_owners_loss(&self, sync: PendingSync) -> io::Result<SyncReport> {
-        wait_for_node_recorded_lost(&self.observer, self.owner).await?;
+        wait_for_node_recorded_lost(self.bystander, self.owner).await?;
         self.record(format!("the cluster recorded {} lost", self.owner));
         sync.ended_within(Instant::now(), READY, "after its owner was recorded lost")
             .await
