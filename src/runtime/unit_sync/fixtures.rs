@@ -23,8 +23,8 @@ use fjall::Database;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::DomainOffsetPosition;
 use nervix_models::{
-    CheckpointLineage, CheckpointRevision, ClusterNodeName, DomainName, ModelKind, ModelName,
-    NodeRef, NodeUnitRef, ParseAsType, RelayName, ScheduledDomain, Statement,
+    CheckpointLineage, CheckpointRevision, ClusterNodeName, DomainName, Model, ModelKind,
+    ModelName, NodeRef, NodeUnitRef, ParseAsType, RelayName, ScheduledDomain, Statement,
 };
 use nervix_primitives::{
     sync::StdArc,
@@ -104,28 +104,47 @@ pub(super) fn unit(kind: ModelKind, name: &str) -> NodeUnitRef {
     panic!("the graph has no {node:?}");
 }
 
-/// The graph with every unit owned by [`OWNER`] and copied by `replicas`.
-fn graph(domain: &DomainName, replicas: &[&str]) -> ScheduledDomain {
-    let owner = named::<ClusterNodeName>(OWNER);
-    let mut assigned = vec![owner.clone()];
-    for replica in replicas {
-        assigned.push(named(replica));
-    }
-    let mut nodes = Vec::with_capacity(GRAPH.len());
-    for source in GRAPH {
+/// The Models `statements` create, none of which names a resource.
+pub(super) fn models(statements: &[&str]) -> Vec<Model> {
+    let mut models = Vec::with_capacity(statements.len());
+    for source in statements {
         let Statement::Create(statement) = nervix_plexus::statement::parse_statement(source)
             .assured("the fixture uses complete current statements")
         else {
             panic!("the fixture only creates Models");
         };
-        let model: nervix_models::Model = (*statement.body)
+        let model = (*statement.body)
             .try_map_resource_versions(|_, _| -> Result<u64, std::convert::Infallible> {
                 unreachable!("these statements name no resource")
             })
             .assured("Models without a resource need no resolution");
+        models.push(model);
+    }
+    models
+}
+
+/// The graph of `models` in `domain`, with every unit owned by `owner` and copied by `replicas`.
+pub(super) fn placed(
+    domain: &DomainName,
+    models: Vec<Model>,
+    owner: &str,
+    replicas: &[&str],
+) -> ScheduledDomain {
+    let owner = named::<ClusterNodeName>(owner);
+    let mut assigned = vec![owner.clone()];
+    for replica in replicas {
+        assigned.push(named(replica));
+    }
+    let mut nodes = Vec::with_capacity(models.len());
+    for model in models {
         nodes.push(scheduled_model(model).placed_on(Some(owner.clone()), assigned.clone()));
     }
-    let mut graph = ScheduledDomain::new(domain.clone(), nodes, Vec::new());
+    ScheduledDomain::new(domain.clone(), nodes, Vec::new())
+}
+
+/// The graph with every unit owned by [`OWNER`] and copied by `replicas`.
+fn graph(domain: &DomainName, replicas: &[&str]) -> ScheduledDomain {
+    let mut graph = placed(domain, models(&GRAPH), OWNER, replicas);
     graph
         .schedule
         .partition_topology
