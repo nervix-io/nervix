@@ -324,6 +324,7 @@ async fn a_branch_an_expiry_stops_holds_its_input_while_its_sibling_takes_input(
         domain_clock: &domain_clock,
         held_rows: &continuing_held_rows(),
         saves: &UnitSaves::default(),
+        told_to_end: &CancellationToken::new(),
         stop: &stop,
     };
     let input = batch_for(&runtime, &domain, &beta);
@@ -1157,6 +1158,7 @@ mod shuttle_checks {
                     domain_clock: &domain_clock,
                     held_rows: &continuing_held_rows(),
                     saves: &UnitSaves::default(),
+                    told_to_end: &CancellationToken::new(),
                     stop: &stop,
                 };
                 let input = batch_for(&runtime, &domain, &beta);
@@ -1292,6 +1294,7 @@ mod shuttle_checks {
                 domain_clock: &domain_clock,
                 held_rows: &continuing_held_rows(),
                 saves: &UnitSaves::default(),
+                told_to_end: &CancellationToken::new(),
                 stop: &stop,
             },
             &mut instances,

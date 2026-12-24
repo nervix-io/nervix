@@ -26,15 +26,15 @@ use std::collections::BTreeSet;
 
 use meticulous::OptionExt as _;
 use nervix_models::{
-    BranchKeyFingerprint, CoordinationIdentity, DomainName, HolderStart, NodeRef, NodeUnitRef,
-    ParametrizerName, PartitionEpochNumber, RemoteRuntimeRecordMetadata, Timestamp, Unit,
-    UnitPartitionCounts,
+    BranchKeyFingerprint, CoordinationIdentity, DomainName, HolderStart, ModelKind, NodeRef,
+    NodeUnitRef, ParametrizerName, PartitionEpochNumber, RemoteRuntimeRecordMetadata, Timestamp,
+    Unit, UnitPartitionCounts,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
 use crate::{
-    InterconnectRequest, PoolClass, RemoteOperationFailure, RemoteOperationSubject, RequestAnswer,
-    RequestSubquota,
+    BranchPartitionSubject, InterconnectRequest, PoolClass, RemoteOperationFailure,
+    RemoteOperationSubject, RequestAnswer, RequestSubquota,
     runtime_state::{StatePlacementEnvelope, StateSnapshotEnvelope},
 };
 
@@ -43,7 +43,7 @@ use crate::{
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PartitionClaimSubject {
     pub domain: DomainName,
-    /// The processor or relay whose units the key moves between.
+    /// The parametrizer, processor or relay whose units the key moves between.
     pub entity: NodeRef,
     pub epoch: PartitionEpochNumber,
     /// The unit that may hold the key under the previous count.
@@ -53,6 +53,20 @@ pub struct PartitionClaimSubject {
 }
 
 impl PartitionClaimSubject {
+    /// The partition that may hold the key, when the key's branch moves between the partitions of a
+    /// parametrizer.
+    pub fn held_partition(&self) -> Option<BranchPartitionSubject> {
+        if self.entity.kind != ModelKind::Parametrizer {
+            return None;
+        }
+        Some(BranchPartitionSubject {
+            domain: self.domain.clone(),
+            parametrizer: ParametrizerName::from(&self.entity.identifier),
+            unit: self.holder,
+            epoch: self.epoch,
+        })
+    }
+
     /// The entity the key moves within, as a refusal of the claim names it.
     pub fn operation(&self) -> RemoteOperationSubject {
         RemoteOperationSubject::Entity {
@@ -170,6 +184,16 @@ pub enum PartitionTransitionRequest {
 impl PartitionTransitionRequest {
     /// The class its answer travels in, whose payload limit bounds a catalog page.
     pub const CLASS: PoolClass = PoolClass::Commands;
+
+    /// The two units the request concerns, whatever it asks the holding one.
+    pub fn subject(&self) -> &PartitionClaimSubject {
+        match self {
+            Self::Locate { subject, .. }
+            | Self::Release { subject, .. }
+            | Self::Forget { subject, .. }
+            | Self::CatalogShard { subject, .. } => subject,
+        }
+    }
 }
 
 /// Asks the owner of one parametrizer partition for another. The partition that asks keeps
@@ -359,8 +383,8 @@ mod properties {
     use meticulous::ResultExt as _;
     use nervix_execution::Executor;
     use nervix_models::{
-        CheckpointLineage, ModelKind, ModelName, RemoteRuntimeField, RemoteRuntimeValue,
-        SchemaFingerprint,
+        CheckpointLineage, ClusterNodeName, ModelKind, ModelName, RemoteRuntimeField,
+        RemoteRuntimeValue, SchemaFingerprint,
     };
 
     use super::*;
@@ -562,6 +586,13 @@ mod properties {
                         domain: self.subject().domain,
                         entity: self.subject().entity,
                     },
+                )),
+                Err(RemoteOperationFailure::not_ready(
+                    RemoteOperationSubject::moving_unit(
+                        &self.subject().domain,
+                        NodeUnitRef::new(self.subject().entity, Unit::partition(self.holder)),
+                        &ClusterNodeName::parse("node-1").assured("a fixed node name is valid"),
+                    ),
                 )),
             ]
         }

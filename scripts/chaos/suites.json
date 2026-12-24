@@ -280,6 +280,13 @@
           "run": ["observed-handoff", "--nodes", "3"]
         },
         {
+          "id": "moved-partition",
+          "shard": 8,
+          "budget_minutes": 12,
+          "note": "new branches beginning while a drain moves the partition that owns them",
+          "run": ["moved-partition", "--nodes", "3"]
+        },
+        {
           "id": "paused-endpoint-1",
           "shard": 4,
           "budget_minutes": 12,
@@ -1024,7 +1031,7 @@
         },
         {
           "id": "replaced-replica",
-          "shard": 8,
+          "shard": 15,
           "budget_minutes": 10,
           "note": "the chaos reproduction of the copies Sync 01 has a restarted owner give a new replica",
           "run": ["replaced-replica", "--nodes", "3"]

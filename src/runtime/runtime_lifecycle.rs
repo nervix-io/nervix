@@ -72,6 +72,13 @@ impl ExecutionsStop {
     }
 }
 
+/// A domain's execution this node took out of service and told to stop, until each of its tasks has
+/// ended.
+pub(in crate::runtime) struct EndingExecution {
+    domain: DomainName,
+    execution: DomainExecution,
+}
+
 /// What the stop of a domain's execution does with the domain's endpoint routes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) enum ExecutionRoutes {
@@ -264,6 +271,7 @@ impl Runtime {
                 node_quiesce_counters: DashMap::default(),
                 entity_gate_holds: Arc::new(DashMap::default()),
                 frozen_ownership_handoff_entities: Arc::new(DashMap::default()),
+                handoff_releases: Arc::default(),
                 entity_gate_tasks: EntityGateTasks::default(),
                 active_domain_alters: Default::default(),
                 state_identities: DashMap::default(),
@@ -1060,41 +1068,36 @@ impl Runtime {
     ) {
         let route_stop = self.domain_route_stop(domain);
         let wait = self.domain_task_stop(domain);
-        self.stop_domain_execution_ending_routes(
+        self.tell_execution_to_stop(
             domain,
-            execution,
+            &execution,
             emitter_finish_deadline,
             StopRoutes {
                 endpoints: routes,
                 parametrized: route_stop,
             },
+        );
+        self.finish_stopping_execution(
+            domain,
+            execution,
+            route_stop,
             wait,
             self.graceful_task_stop(),
         )
         .await;
     }
 
-    /// Stops `execution` as [`Self::stop_domain_execution`] does, with every parametrized route of a
-    /// reingestor ending as `route_stop` asks, every emitter waited for as `client_wait` asks and
-    /// every other task as `wait` asks: the operation that tears the domain down decides them all.
-    /// An enforced stop ends the internal tasks at once; every other teardown waits for each task to
-    /// finish the work in its hands, with no limit of its own, within the limit of the whole
-    /// operation when it has one.
-    async fn stop_domain_execution_ending_routes(
+    /// Tells every task of `execution` to stop, with its emitters to finish by
+    /// `emitter_finish_deadline`, and its routes to end as `routes` says. It waits for nothing.
+    fn tell_execution_to_stop(
         &self,
         domain: &DomainName,
-        execution: DomainExecution,
+        execution: &DomainExecution,
         emitter_finish_deadline: Instant,
         routes: StopRoutes,
-        wait: TaskStopWait,
-        client_wait: TaskStopWait,
     ) {
-        let StopRoutes {
-            endpoints,
-            parametrized: route_stop,
-        } = routes;
-        // An enforced stop also gives its emitters no time to finish, and leaves the last snapshot
-        // of every branch state as it was.
+        // An enforced stop gives its emitters no time to finish, and leaves the last snapshot of
+        // every branch state as it was.
         let enforced = self
             .stop_teardown(domain)
             .is_some_and(|teardown| teardown.enforced);
@@ -1106,7 +1109,7 @@ impl Runtime {
         if enforced {
             self.inner.state_snapshot_tasks.abandon_last_writes(domain);
         }
-        match endpoints {
+        match routes.endpoints {
             ExecutionRoutes::Withdraw => {
                 self.inner.endpoint_intake_routes.withdraw_domain(domain);
             }
@@ -1123,8 +1126,24 @@ impl Runtime {
         // partition any more. A route that waits for one holds up the tasks that feed it, so a
         // reingestor's routes learn of their stop before any task is waited for.
         for route in execution.parametrized_entrypoints.values().flatten() {
-            route.begin_stop(route_stop);
+            route.begin_stop(routes.parametrized);
         }
+    }
+
+    /// Waits until every task of `execution`, which was told to stop, has ended, and writes its last
+    /// snapshots. Every parametrized route of a reingestor ends as `route_stop` asks, every emitter
+    /// is waited for as `client_wait` asks and every other task as `wait` asks: the operation that
+    /// tears the domain down decides them all. An enforced stop ends the internal tasks at once;
+    /// every other teardown waits for each task to finish the work in its hands, with no limit of
+    /// its own, within the limit of the whole operation when it has one.
+    async fn finish_stopping_execution(
+        &self,
+        domain: &DomainName,
+        execution: DomainExecution,
+        route_stop: RouteStop,
+        wait: TaskStopWait,
+        client_wait: TaskStopWait,
+    ) {
         for (owned, task) in execution.relay_owner_tasks {
             nervix_primitives::task::consume_budget().await;
             if let Err(reason) = task.stop(wait).await {
@@ -1327,15 +1346,19 @@ impl Runtime {
         join_all(stops).await;
     }
 
-    /// Stops every domain execution this node still runs: it ends the client ingestor endpoints,
-    /// stops each domain's ingestors and then each execution, whose emitters finish by
-    /// `emitter_finish_deadline` and whose placements write their final checkpoints. Their
+    /// Stops every domain execution this node still runs: it closes their sources, tells all of
+    /// them to stop, with their emitters to finish by `emitter_finish_deadline`, and waits until
+    /// each has ended. Their parametrized routes end as `stop` says.
+    async fn stop_domain_executions(&self, emitter_finish_deadline: Instant, stop: ExecutionsStop) {
+        self.close_execution_sources(stop).await;
+        let ending = self.tell_executions_to_stop(emitter_finish_deadline, stop);
+        self.finish_stopping_executions(ending, stop).await;
+    }
+
+    /// Closes what brings records into this node from outside the cluster: it ends the client
+    /// ingestor endpoints, and stops the ingestors of every domain the node runs, whose
     /// parametrized routes end as `stop` says.
-    pub(in crate::runtime) async fn stop_domain_executions(
-        &self,
-        emitter_finish_deadline: Instant,
-        stop: ExecutionsStop,
-    ) {
+    pub(in crate::runtime) async fn close_execution_sources(&self, stop: ExecutionsStop) {
         self.publish_stop_step(RuntimeStopStep::ClientIngestorEndpoints);
         self.end_client_ingestor_endpoints(ClientProducerEndReason::ShuttingDown)
             .await;
@@ -1356,35 +1379,75 @@ impl Runtime {
             )
             .await;
         }
-        for domain in &domains {
+    }
+
+    /// Takes every domain's execution out of service and tells each of its tasks to stop, with its
+    /// emitters to finish by `emitter_finish_deadline` and its parametrized routes to end as `stop`
+    /// says.
+    ///
+    /// It waits for nothing, so no domain runs on, and takes in what other nodes send it, while
+    /// another one ends.
+    pub(in crate::runtime) fn tell_executions_to_stop(
+        &self,
+        emitter_finish_deadline: Instant,
+        stop: ExecutionsStop,
+    ) -> Vec<EndingExecution> {
+        let domains = self
+            .inner
+            .executions
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect::<Vec<_>>();
+        let mut ending = Vec::with_capacity(domains.len());
+        for domain in domains {
+            let Some((domain, mut execution)) = self.inner.executions.remove(&domain) else {
+                continue;
+            };
+            execution.routing.deactivate();
+            self.tell_execution_to_stop(
+                &domain,
+                &execution,
+                emitter_finish_deadline,
+                StopRoutes {
+                    endpoints: ExecutionRoutes::Withdraw,
+                    parametrized: stop.route_stop(self, &domain),
+                },
+            );
+            ending.push(EndingExecution { domain, execution });
+        }
+        ending
+    }
+
+    /// Waits until each execution of `ending` has ended, and its placements have written their
+    /// final checkpoints. Their parametrized routes end as `stop` says.
+    pub(in crate::runtime) async fn finish_stopping_executions(
+        &self,
+        ending: Vec<EndingExecution>,
+        stop: ExecutionsStop,
+    ) {
+        for EndingExecution { domain, execution } in ending {
+            nervix_primitives::task::consume_budget().await;
             self.publish_stop_step(RuntimeStopStep::Execution {
                 domain: domain.clone(),
             });
-            if let Some((_, mut execution)) = self.inner.executions.remove(domain) {
-                execution.routing.deactivate();
-                // A test build can hold the teardown here, where it can hold a rebuild's too: the
-                // domain's execution is out of the node, and its tasks still run.
-                #[cfg(feature = "testing")]
-                if let Some(dispatcher) = self.inner.remote_dispatcher.load_full() {
-                    self.inner
-                        .fault_injection
-                        .pause_domain_teardown_if_armed(dispatcher.local_node_id(), domain)
-                        .await;
-                }
-                self.stop_domain_execution_ending_routes(
-                    domain,
-                    execution,
-                    emitter_finish_deadline,
-                    StopRoutes {
-                        endpoints: ExecutionRoutes::Withdraw,
-                        parametrized: stop.route_stop(self, domain),
-                    },
-                    stop.task_stop(self, domain),
-                    stop.client_stop(self),
-                )
-                .await;
+            // A test build can hold the teardown here, where it can hold a rebuild's too: the
+            // domain's execution is out of the node, and its tasks have not ended.
+            #[cfg(feature = "testing")]
+            if let Some(dispatcher) = self.inner.remote_dispatcher.load_full() {
+                self.inner
+                    .fault_injection
+                    .pause_domain_teardown_if_armed(dispatcher.local_node_id(), &domain)
+                    .await;
             }
-            self.clear_domain_ingestor_quiescence(domain);
+            self.finish_stopping_execution(
+                &domain,
+                execution,
+                stop.route_stop(self, &domain),
+                stop.task_stop(self, &domain),
+                stop.client_stop(self),
+            )
+            .await;
+            self.clear_domain_ingestor_quiescence(&domain);
         }
     }
 

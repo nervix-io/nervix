@@ -57,6 +57,7 @@ async fn report_of_dispatched_input(
             domain_clock,
             held_rows: &continuing_held_rows(),
             saves: &UnitSaves::default(),
+            told_to_end: &CancellationToken::new(),
             stop: &stop,
         },
         instances,
