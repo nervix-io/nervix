@@ -48,10 +48,7 @@ CREATE KAFKA CLIENT chaos_kept_records_kafka
 // output, or once the pause buffer has it. The broker never sends an acknowledged record again. The
 // session persists, so the broker keeps what is published while no copy of the ingestor runs.
 CREATE MQTT TOPIC INGESTOR chaos_kept_records_source
-  FROM chaos_kept_records_mqtt TOPIC 'chaos/kept-records'
-  SESSION PERSISTENT QOS 1
-  MODE ACK SEQUENTIAL ACK TIMEOUT 2m RETRY POLICY BACKOFF 200ms MAX 5s
-  ON QUIESCE BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST
+  FROM chaos_kept_records_mqtt TOPIC 'chaos/kept-records' SESSION PERSISTENT QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 2m RETRY POLICY BACKOFF 200ms MAX 5s ON QUIESCE BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST
   DECODE USING chaos_kept_records_json
   TO chaos_kept_records_relay
     INHERIT ALL

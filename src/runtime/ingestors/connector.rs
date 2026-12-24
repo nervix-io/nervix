@@ -98,10 +98,10 @@ use poll::PollIntake;
 
 #[path = "connector_arriving.rs"]
 mod arriving;
+use arriving::ArrivingAnswerEnd;
 
 #[path = "connector_retained.rs"]
 mod retained;
-use arriving::ArrivingAnswerEnd;
 
 #[path = "connector_paced.rs"]
 mod paced;
