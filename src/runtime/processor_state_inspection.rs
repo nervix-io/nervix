@@ -322,6 +322,10 @@ impl HeldRowsView {
     }
 
     /// Shows everything the branch holds, in no order a caller may rely on.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "visits the batches or records in one branch's own copy")
+    )]
     fn visit(&self, mut show: impl FnMut(HeldRows<'_>)) {
         match self {
             Self::Reorderer(reorderer) => {

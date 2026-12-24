@@ -154,8 +154,9 @@ impl StoredBranches {
     ) -> ReadResult<Self> {
         let mut branches = Vec::with_capacity(rows.len());
         for (row, key) in rows.enumerate() {
-            let ordered = key
-                .and_then(|key| order.ordered(key.clone()))
+            let key = key.ok_or_else(|| Report::new(ProcessorStatePageError::Branch))?;
+            let ordered = order
+                .ordered(key.clone())
                 .ok_or_else(|| Report::new(ProcessorStatePageError::Branch))?;
             let (sort_key, key) = ordered.into_parts();
             branches.push(StoredBranch {

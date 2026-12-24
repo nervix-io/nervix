@@ -25,6 +25,8 @@
 mod frames;
 mod lanes;
 mod merge;
+#[cfg(test)]
+mod moving_keys_tests;
 mod owner;
 mod plan;
 mod refusal;

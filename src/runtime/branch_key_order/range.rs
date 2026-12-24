@@ -27,6 +27,13 @@ use crate::{runtime::BranchKey, runtime_schema::RuntimeValue};
 
 /// Follows the bytes of a key in the place right after it. The bytes of another key that begin
 /// with those go on with a greater one, which tells apart two keys of equal values.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the format of a key's sort bytes: the one byte they never go on with"
+    )
+)]
 const KEY_END: u8 = 0;
 
 /// On which side of the keys that begin with its bytes an edge lies.

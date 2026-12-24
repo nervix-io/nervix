@@ -75,10 +75,12 @@ impl SessionServiceImpl {
         if state.revision != control_revision {
             return Err(StateInspectionRejection::NotReady);
         }
-        let node = state
+        let scheduled = state
             .schedule
             .domain(domain)
-            .and_then(|scheduled| scheduled.node(entity))
+            .ok_or(StateInspectionRejection::UnknownEntity)?;
+        let node = scheduled
+            .node(entity)
             .ok_or(StateInspectionRejection::UnknownEntity)?;
         if !node.unit_executes_on(unit, self.inner.consensus.local_node_id()) {
             return Err(StateInspectionRejection::OwnerUnavailable);

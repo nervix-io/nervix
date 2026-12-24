@@ -469,9 +469,11 @@ fn row_parametrization(
         | ResolvedParametrization::AwaitingTopology {
             parametrizer,
             schema,
-        } => RowParametrization::new(parametrizer.clone(), schema.fields.clone())
-            .map(Some)
-            .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady)),
+        } => {
+            let rows = RowParametrization::new(parametrizer.clone(), schema.fields.clone())
+                .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?;
+            Ok(Some(rows))
+        }
     }
 }
 

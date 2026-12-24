@@ -21,8 +21,7 @@ use nervix_client_wire::{
 };
 use nervix_execution::Cancellation;
 use nervix_models::{
-    BranchKeyPosition, PartitionEpochNumber, StateTableBranchPosition, StateTableBranchRows,
-    StateTableReach,
+    BranchKeyPosition, StateTableBranchPosition, StateTableBranchRows, StateTableReach,
 };
 
 use super::{
@@ -213,21 +212,13 @@ impl FrameLayout {
 
     /// How much the copy of `branch` counts that `source` answered with.
     fn rank(&self, source: LaneSource, branch: Option<&BranchKey>) -> CopyRank {
-        let origin = match branch {
-            Some(branch) => match branch.inherited_origin() {
-                Some(origin) => CopyOrigin {
-                    epoch: origin.epoch,
-                    seed: origin.partition.seed(),
-                },
-                None => CopyOrigin {
-                    epoch: PartitionEpochNumber::FIRST,
-                    seed: branch.partition_seed(),
-                },
-            },
-            // Unparametrized state has one copy, which nothing is compared with.
-            None => {
-                return CopyRank::Claimed { unit: source.unit };
-            }
+        // Unparametrized state has one copy, which nothing is compared with.
+        let Some(branch) = branch else {
+            return CopyRank::Claimed { unit: source.unit };
+        };
+        let origin = CopyOrigin {
+            seed: branch.partition_seed(),
+            inherited: branch.inherited_origin(),
         };
         source.rank(self.partitions, origin)
     }
@@ -382,8 +373,8 @@ mod tests {
     use nervix_interconnect::StateTableCopies;
     use nervix_models::{
         ExternalPartition, FieldName, InheritedPartitionOrigin, ParametrizerName, ParseAsType,
-        ResolvedParametrizerPartitions, SchemaField, StateTableRowPosition, StateTableRowPositions,
-        Unit,
+        PartitionEpochNumber, ResolvedParametrizerPartitions, SchemaField, StateTableRowPosition,
+        StateTableRowPositions, Unit,
     };
     use nervix_primitives::sync::StdArc;
     use nonzero_ext::nonzero;
@@ -556,7 +547,7 @@ mod tests {
         FramedBranch {
             key: place(tenant),
             rank: CopyRank::Waiting {
-                epoch: PartitionEpochNumber::FIRST,
+                epoch: None,
                 belongs: Some(SOURCE.unit),
             },
             first_row,
@@ -836,14 +827,15 @@ mod tests {
 
     #[test]
     fn a_copy_counts_by_where_its_key_says_it_began() {
-        let inherited = |count: NonZeroU16| ResolvedParametrizerPartitions::Inherited(count);
-        let second = PartitionEpochNumber::FIRST.next();
-        let table = FrameLayout {
+        let four = ResolvedParametrizerPartitions::Inherited(nonzero!(4_u16));
+        let first = PartitionEpochNumber::FIRST;
+        let second = first.next();
+        let moving_to = |current| FrameLayout {
             partitions: TablePartitions {
                 epoch: second,
                 keys: KeyMovement::Moving {
-                    previous: inherited(nonzero!(4_u16)),
-                    current: inherited(nonzero!(8_u16)),
+                    previous: four,
+                    current,
                     running: true,
                 },
             },
@@ -858,24 +850,41 @@ mod tests {
             let key = BranchKey::from_inherited_fields(key_values(tenant), origin);
             Some(key.assured("two texts form a branch key"))
         };
-        // Eight partitions leave the external partition 11 in unit 3 and move 7 to unit 7.
         let rows: &[i64] = &[];
-        let page = page_of(vec![
-            (from("acme", 11, PartitionEpochNumber::FIRST), rows),
-            (from("beta", 7, PartitionEpochNumber::FIRST), rows),
-            (from("cobalt", 11, second), rows),
-        ]);
-        let written = write(&table, page, StateTableReach::End, &UNBOUNDED)
-            .assured("the page follows its table");
-        let ranks = written.page.branches.iter().map(|branch| branch.rank);
+        let ranks = |table: &FrameLayout| {
+            let page = page_of(vec![
+                (from("acme", 11, first), rows),
+                (from("beta", 7, first), rows),
+                (from("cobalt", 11, second), rows),
+            ]);
+            let written = write(table, page, StateTableReach::End, &UNBOUNDED)
+                .assured("the page follows its table");
+            let ranks = written.page.branches.iter().map(|branch| branch.rank);
+            ranks.collect::<Vec<_>>()
+        };
         let waiting = |epoch, belongs| CopyRank::Waiting { epoch, belongs };
+        // Eight partitions leave the external partition 11 in unit 3 and move 7 to unit 7.
+        let eight = ResolvedParametrizerPartitions::Inherited(nonzero!(8_u16));
         assert_eq!(
-            ranks.collect::<Vec<_>>(),
+            ranks(&moving_to(eight)),
             vec![
-                waiting(PartitionEpochNumber::FIRST, Some(SOURCE.unit)),
-                waiting(PartitionEpochNumber::FIRST, None),
-                waiting(second, Some(SOURCE.unit)),
+                waiting(Some(first), Some(SOURCE.unit)),
+                waiting(Some(first), None),
+                waiting(Some(second), Some(SOURCE.unit)),
             ]
         );
+        // A parametrizer that takes the keys over places them by their own values.
+        let direct = ResolvedParametrizerPartitions::Direct(nonzero!(8_u16));
+        let mut placed = Vec::new();
+        for tenant in ["acme", "beta", "cobalt"] {
+            let seed = from(tenant, 11, first)
+                .assured("a key was just formed")
+                .partition_seed();
+            placed.push(waiting(
+                None,
+                (direct.unit_of(seed) == SOURCE.unit).then_some(SOURCE.unit),
+            ));
+        }
+        assert_eq!(ranks(&moving_to(direct)), placed);
     }
 }

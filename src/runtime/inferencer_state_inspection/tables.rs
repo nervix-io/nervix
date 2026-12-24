@@ -97,10 +97,11 @@ impl CarriedState {
             .domain_routing(domain)
             .ok_or_else(unavailable)?
             .load_full();
-        let template = routing
-            .processor_plans
-            .get(unit)
-            .and_then(|installed| installed.template.processors.get(processor))
+        let installed = routing.processor_plans.get(unit).ok_or_else(unavailable)?;
+        let template = installed
+            .template
+            .processors
+            .get(processor)
             .ok_or_else(unavailable)?;
         let RelayProcessorOperationTemplate::Inferencer {
             state: Some(plan), ..

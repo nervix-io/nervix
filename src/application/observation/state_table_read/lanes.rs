@@ -28,9 +28,9 @@ use std::collections::BTreeSet;
 
 use nervix_interconnect::StateTableCopies;
 use nervix_models::{
-    DomainSchedule, PartitionEpochNumber, PartitionSeed, ResolvedParametrization,
-    ResolvedParametrizerPartitions, ScheduledNode, StateTableBranchPosition, StateTableLane,
-    StateTablePosition, StateTableReach, Unit,
+    DomainSchedule, InheritedPartitionOrigin, PartitionEpochNumber, PartitionSeed,
+    ResolvedParametrization, ResolvedParametrizerPartitions, ScheduledNode,
+    StateTableBranchPosition, StateTableLane, StateTablePosition, StateTableReach, Unit,
 };
 
 use crate::application::observation::state_table_plan::PartitionLookup;
@@ -84,23 +84,25 @@ pub(super) struct LaneSource {
     pub(super) copies: StateTableCopies,
 }
 
-/// Where and when the copy of a branch began, as its key says.
+/// Where the copy of a branch began, as its key says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CopyOrigin {
-    /// The partition epoch the copy began in. A key that a parametrizer places itself does not say.
-    pub(super) epoch: PartitionEpochNumber,
-    /// What the partition layouts divide the key by.
+    /// What a parametrizer that places its keys itself divides the key by.
     pub(super) seed: PartitionSeed,
+    /// The partition an external system placed the key in, and the epoch it did so in. Nothing for
+    /// a key that its parametrizer placed.
+    pub(super) inherited: Option<InheritedPartitionOrigin>,
 }
 
 /// How much one copy of a branch counts among the copies a lane finds. The highest one is the
 /// branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum CopyRank {
-    /// The copy is in the unit that had it before the count changed. A copy of a later epoch is
-    /// newer, and of two from one epoch the one that is where it belongs counts.
+    /// The copy is in a unit that had it before the count changed. One that an external system
+    /// placed in a later epoch is newer, and of two from one epoch the one that is where it belongs
+    /// counts. Nothing else counts where the parametrizer now places the keys itself.
     Waiting {
-        epoch: PartitionEpochNumber,
+        epoch: Option<PartitionEpochNumber>,
         belongs: Option<Unit>,
     },
     /// Input of the current epoch has moved the branch to this unit.
@@ -293,21 +295,41 @@ impl LaneSource {
                 CopyRank::Claimed { unit: self.unit }
             }
             StateTableCopies::PlacedIn(_) => CopyRank::Waiting {
-                epoch: origin.epoch,
+                epoch: None,
                 belongs: None,
             },
-            StateTableCopies::Held | StateTableCopies::AwaitingClaim => {
-                let belongs = match partitions.keys {
-                    KeyMovement::Settled => true,
-                    KeyMovement::Moving { current, .. } => {
-                        current.unit_of(origin.seed) == self.unit
-                    }
-                };
-                CopyRank::Waiting {
-                    epoch: origin.epoch,
-                    belongs: belongs.then_some(self.unit),
-                }
-            }
+            StateTableCopies::Held | StateTableCopies::AwaitingClaim => match partitions.keys {
+                KeyMovement::Settled => CopyRank::Waiting {
+                    epoch: origin.inherited.map(|placed| placed.epoch),
+                    belongs: Some(self.unit),
+                },
+                KeyMovement::Moving { current, .. } => origin.waiting_in(self.unit, current),
+            },
+        }
+    }
+}
+
+impl CopyOrigin {
+    /// How much a copy in `unit` counts whose key goes where `current` places it.
+    fn waiting_in(self, unit: Unit, current: ResolvedParametrizerPartitions) -> CopyRank {
+        if !current.is_inherited() {
+            // Where an external system placed the key before, and when, says nothing any more.
+            let belongs = current.unit_of(self.seed) == unit;
+            return CopyRank::Waiting {
+                epoch: None,
+                belongs: belongs.then_some(unit),
+            };
+        }
+        let Some(placed) = self.inherited else {
+            return CopyRank::Waiting {
+                epoch: None,
+                belongs: None,
+            };
+        };
+        let belongs = current.unit_of(placed.partition.seed()) == unit;
+        CopyRank::Waiting {
+            epoch: Some(placed.epoch),
+            belongs: belongs.then_some(unit),
         }
     }
 }
@@ -318,7 +340,7 @@ mod tests {
 
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_models::{
-        BranchKeyPosition, CreateRelay, CreateSchema, DomainName, FieldName,
+        BranchKeyPosition, CreateRelay, CreateSchema, DomainName, ExternalPartition, FieldName,
         MaterializedRelayState, Model, NodeSchedule, ParametrizerName, ParametrizerPartitionEpoch,
         ParseAsType, RelayName, RelayParametrization, ScheduledDomain, SchemaField,
         SchemaFingerprint, SchemaName, StateTableBranchRows,
@@ -345,6 +367,18 @@ mod tests {
 
     fn seed(number: u64) -> PartitionSeed {
         PartitionSeed::from_le_bytes(number.to_le_bytes())
+    }
+
+    /// What a copy says whose key an external system placed in `partition` in `epoch`.
+    fn placed(partition: u32, epoch: PartitionEpochNumber) -> CopyOrigin {
+        CopyOrigin {
+            seed: seed(1),
+            inherited: Some(InheritedPartitionOrigin {
+                partition: ExternalPartition::new(partition),
+                epoch,
+                unit: Unit::partition(partition),
+            }),
+        }
     }
 
     fn settled() -> TablePartitions {
@@ -713,8 +747,8 @@ mod tests {
     fn the_copy_input_has_claimed_counts_before_any_other() {
         let grown = moving(direct(4), direct(8), true);
         let origin = CopyOrigin {
-            epoch: PartitionEpochNumber::FIRST,
             seed: seed(13),
+            inherited: None,
         };
         let copies = StateTableCopies::PlacedIn(Unit::partition(5));
         let before = source(Unit::partition(1), copies).rank(grown, origin);
@@ -725,14 +759,9 @@ mod tests {
     #[test]
     fn the_later_unclaimed_copy_counts_and_then_the_one_where_it_belongs() {
         let grown = moving(inherited(2), inherited(4), true);
-        let waiting = |unit, epoch, number| {
-            source(Unit::partition(unit), StateTableCopies::AwaitingClaim).rank(
-                grown,
-                CopyOrigin {
-                    epoch,
-                    seed: seed(number),
-                },
-            )
+        let waiting = |unit, epoch, partition| {
+            source(Unit::partition(unit), StateTableCopies::AwaitingClaim)
+                .rank(grown, placed(partition, epoch))
         };
         let first = PartitionEpochNumber::FIRST;
         let second = first.next();
@@ -740,13 +769,29 @@ mod tests {
         assert!(waiting(1, first, 1) > waiting(3, first, 1));
         // Nothing says which of two copies counts that are equally old and both out of place.
         assert_eq!(waiting(0, first, 1), waiting(3, first, 1));
-        let claimed = source(Unit::partition(0), StateTableCopies::Claimed).rank(
-            grown,
-            CopyOrigin {
-                epoch: first,
-                seed: seed(1),
-            },
-        );
+        let claimed =
+            source(Unit::partition(0), StateTableCopies::Claimed).rank(grown, placed(1, first));
         assert!(claimed > waiting(1, second, 1));
+    }
+
+    #[test]
+    fn the_copy_where_the_current_count_places_its_key_counts() {
+        let own = CopyOrigin {
+            seed: seed(1),
+            inherited: None,
+        };
+        let external = placed(2, PartitionEpochNumber::FIRST.next());
+        let held = |unit, partitions, origin| {
+            source(Unit::partition(unit), StateTableCopies::Held).rank(partitions, origin)
+        };
+        // The parametrizer took the keys over from an external system. The domain stopped before
+        // the unit that had the branch forgot it.
+        let taken = moving(inherited(4), direct(2), false);
+        assert!(held(1, taken, own) > held(2, taken, external));
+        assert!(held(1, taken, own) > held(0, taken, external));
+        // An external system took them over from the parametrizer.
+        let given = moving(direct(2), inherited(4), false);
+        assert!(held(2, given, external) > held(1, given, own));
+        assert!(held(0, given, external) > held(1, given, own));
     }
 }

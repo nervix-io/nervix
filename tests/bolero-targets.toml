@@ -7226,6 +7226,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/application/observation/state_table_read/__fuzz__/application__observation__state_table_read__moving_keys_tests__bolero_a_row_comes_once_while_the_keys_of_its_table_move/corpus"
+domain_version = 1
+features = []
+id = "state-table-moving-keys"
+invariant = "Reading a table reply after reply while its keys move to the units of another partition count returns every row that is there for the whole read exactly once, in the order of the lanes, the branch keys and each branch's rows, and no row that was gone before the read began, whether the parametrizer or an external system places the keys before the change and after it, whatever moves, is admitted or is forgotten between two pages, whatever ends a page, whether the domain runs or is stopped, and whenever the change ends. Every round comes further than the one before it."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-server"
+random_iterations = 2048
+source = "src/application/observation/state_table_read/moving_keys_tests.rs"
+test = "application::observation::state_table_read::moving_keys_tests::bolero_a_row_comes_once_while_the_keys_of_its_table_move"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/runtime/published_processor_state_inspection/__fuzz__/runtime__published_processor_state_inspection__key_order__tests__bolero_a_key_that_lasts_through_a_read_is_listed_once_in_its_order/corpus"
 domain_version = 1
 features = []

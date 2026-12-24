@@ -72,7 +72,15 @@ const LIST_END: [u8; 1] = [0];
 /// Precedes the bytes that tell keys of equal values apart, and sorts after their absence.
 const IDENTITY: [u8; 1] = [1];
 /// The bit that a negative float has set and a positive one has not.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(fixed, reason = "the sign bit of an IEEE 754 binary32 number")
+)]
 const F32_SIGN: u32 = (-0.0_f32).to_bits();
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(fixed, reason = "the sign bit of an IEEE 754 binary64 number")
+)]
 const F64_SIGN: u64 = (-0.0_f64).to_bits();
 
 /// The order of one parametrizer's branch keys: field by field as its key schema declares them,

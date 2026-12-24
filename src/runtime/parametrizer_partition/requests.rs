@@ -83,8 +83,10 @@ impl Runtime {
         let key = BranchKey::from_remote_key(key)
             .ok()
             .flatten()
-            // The source may still run the schedule of another key schema.
-            .and_then(|key| service.ordered(key))
+            .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
+        // The source may still run the schedule of another key schema.
+        let key = service
+            .ordered(key)
             .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
         let mut guard = nervix_primitives::expect_lint!(
             nervix::sync_acquisition,

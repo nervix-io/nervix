@@ -6203,6 +6203,8 @@ memory-ordering claim, so they have no Loom model. What they do rest on is check
 
 - The Bolero property `state-table-pages` draws a table that changes between the pages of one read
   and requires that every row that lasts through the read arrives exactly once and in its order.
+  `state-table-moving-keys` requires the same of a table whose keys move between its units, over the
+  production lanes, the rank of each copy and the merge of pages.
   `deduplicator-key-order` requires the same of the keys of one deduplicator branch, whichever keys
   it forgets between two pages, and compares each page with a sorted reference.
 - The Shuttle checks of `runtime::processor_state_inspection::shuttle_tests` race inspections with a

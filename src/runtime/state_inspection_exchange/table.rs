@@ -323,8 +323,8 @@ fn body_need(
     let mut need = BodyNeed { bytes: 0, total: 0 };
     for identity in bodies {
         let decoding = RuntimeRecordBatch::snapshot_section_decoding(schema, identity.bytes)
-            .and_then(|decoding| decoding.total())
             .ok_or_else(framing)?;
+        let decoding = decoding.total().ok_or_else(framing)?;
         need.bytes = need.bytes.checked_add(identity.bytes).ok_or_else(framing)?;
         need.total = need.total.checked_add(identity.bytes).ok_or_else(framing)?;
         need.total = need.total.checked_add(decoding).ok_or_else(framing)?;

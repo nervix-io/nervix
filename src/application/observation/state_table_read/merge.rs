@@ -280,7 +280,7 @@ mod tests {
     /// The rank of a branch the unit held before the partition count changed.
     fn before(unit: u32) -> CopyRank {
         CopyRank::Waiting {
-            epoch: PartitionEpochNumber::FIRST,
+            epoch: Some(PartitionEpochNumber::FIRST),
             belongs: Some(Unit::partition(unit)),
         }
     }
