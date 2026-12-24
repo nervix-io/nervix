@@ -938,11 +938,12 @@ such a hostname every domain it passes between keeps its own, and an ingestor th
 brings to the hostname reaches none of them. No hostname is prepared, so `switch` finds none before
 a pass succeeds. All other routes follow the revision at once.
 
-Endpoint definitions carry `EndpointKind` through activation and route publication. Its WebSockets
-variant carries the optional prepared signaling protocol, and request classification derives from
-that same kind. A retained route therefore retains its owner's kind and signaling allocation
-alongside the seats of the ingestors it reaches. The route-table and acknowledgement Shuttle checks
-construct these typed definitions and exercise their publication and intake owners.
+Endpoint definitions carry `EndpointKind` into activation. The installed route carries the
+corresponding kind and request handling state. WebSockets routes can carry a prepared signaling
+protocol beside the seats of their ingestors. A Prometheus endpoint owns one measurement registry
+on each node, shared by the route's hostnames. A scrape retains that route and reads the registry it
+published. The route-table and acknowledgement Shuttle checks exercise the publication and intake
+owners for HTTP and WebSockets.
 
 The table also records whether a revision installed it since the node started or the runtime last
 cleared it. The first pass that succeeds marks it installed: after a failed one, a missing route may
