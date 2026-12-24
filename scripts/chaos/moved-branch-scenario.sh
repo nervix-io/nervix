@@ -161,8 +161,7 @@ moved_branch_change_finished() {
     local case_dir="$1"
     local output="$2"
     moved_branch_describe_after_crash "${case_dir}" "${output}" || return 1
-    jq -e --argjson partitions "${moved_branch_changed_partitions}" \
-        '.partitions == $partitions and .previous == null' "${output}.json" >/dev/null
+    partition_moves_finished "${output}.json" "${moved_branch_changed_partitions}"
 }
 
 # Picks the node of the former partitions: the first of node-3 and node-2 that does not lead the

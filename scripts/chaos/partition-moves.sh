@@ -22,6 +22,14 @@ partition_moves_describe() {
         "${output}.txt" >"${output}.json"
 }
 
+# True when the description in FILE shows PARTITIONS partitions and no change that still moves keys.
+partition_moves_finished() {
+    local file="$1"
+    local partitions="$2"
+    jq -e --argjson partitions "${partitions}" '.partitions == $partitions and .previous == null' \
+        "${file}" >/dev/null
+}
+
 # Runs STATEMENT, CORDON NODE or UNCORDON NODE, for each of NODES, and keeps the answers in
 # CASE_DIR/placement. Without a node there is nothing to run.
 partition_moves_cordon() {

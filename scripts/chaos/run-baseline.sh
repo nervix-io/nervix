@@ -1587,7 +1587,7 @@ elif [[ "${scenario}" == crowded-relays || "${scenario}" == many-rows ]]; then
     compose_args+=(--file "${script_dir}/compose.small-node.yaml")
 fi
 if [[ "${scenario}" == replaced-owner ]]; then
-    compose_args+=(--file "${script_dir}/compose.replaced-owner.yaml")
+    compose_args+=(--file "${script_dir}/compose.hourly-scan.yaml")
 fi
 # A database-failure run isolates one of nervix-3's databases on a held, size-limited volume.
 if [[ "${scenario}" == database-failure && "${fault}" == node-volume ]]; then
