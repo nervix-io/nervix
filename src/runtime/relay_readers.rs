@@ -342,6 +342,21 @@ impl UnreadBatches {
             .map(|found| found.map(|(ticket, key)| WaitingBatch { ticket, key }))
     }
 
+    /// Waits until a batch is unread, and leaves it unread. `false` says that none comes any more.
+    pub(super) fn poll_unread(&self, cx: &std::task::Context<'_>) -> std::task::Poll<bool> {
+        self.0.poll_look(None, cx, |_| ()).map(|found| found.is_some())
+    }
+
+    /// The batch that came last among those unread.
+    pub(super) fn newest(&self) -> Option<Ticket> {
+        self.0.newest()
+    }
+
+    /// The oldest unread batch that came after the one `seen` names, or the oldest of all.
+    pub(super) fn next_after(&self, seen: Option<Ticket>) -> Option<Ticket> {
+        self.0.next_after(seen)
+    }
+
     /// Whether a batch of `branch` is unread.
     fn has_of(&self, branch: Option<BranchKeyFingerprint>) -> bool {
         self.0.contains(|unread| unread.is_of(branch))

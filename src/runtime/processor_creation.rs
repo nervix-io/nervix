@@ -20,6 +20,7 @@ use imbl::ordmap::DiffItem;
 
 use super::{
     parametrizer_partition::{BranchParts, BranchTableView, NodePart},
+    processor_branch_activity::{BranchActivity, LifecycleRevision},
     processor_branch_task::{
         PreparedProcessorBranch, ProcessorBranchLifetime, ProcessorBranchStopMode,
         stop_processor_branch_task,
@@ -34,6 +35,8 @@ use super::{
 pub(super) struct FollowedDecisions {
     pub(super) previous: StdArc<BranchTableView>,
     pub(super) view: StdArc<BranchTableView>,
+    /// The revision of the unit's branch lifecycle, which each new branch advances with its input.
+    pub(super) revision: LifecycleRevision,
 }
 
 /// What a pass over the partition's decisions found and did.
@@ -63,7 +66,11 @@ impl FollowedDecisions {
         template: Arc<BranchTemplate>,
         created_at: Timestamp,
     ) -> Followed {
-        let Self { previous, view } = self;
+        let Self {
+            previous,
+            view,
+            revision,
+        } = self;
         let node = &template.owner.node;
         let mut followed = Followed::default();
         for change in previous.branches.diff(&view.branches) {
@@ -144,8 +151,7 @@ impl FollowedDecisions {
                         slot: Arc::new(ProcessorBranchSlot::Live(
                             prepared.start(std::collections::VecDeque::new()),
                         )),
-                        key: branch.clone(),
-                        last_activity: created_at,
+                        activity: BranchActivity::begin(branch.clone(), created_at, &revision),
                     })
                 },
                 |_| (),

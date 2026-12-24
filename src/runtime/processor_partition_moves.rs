@@ -114,12 +114,10 @@ impl ProcessorBranchSlot {
 }
 
 /// A processor's part of one branch on this node, held by the branch's parts container: the
-/// slot the processor's unit changes, the key as the branch's latest batch here carried it, with
-/// its current inherited origin, and when this processor last accepted input for the branch.
+/// slot the processor's unit changes, and the record of the latest input the branch took here.
 pub(in crate::runtime) struct ProcessorBranchPart {
     pub(in crate::runtime) slot: Arc<ProcessorBranchSlot>,
-    pub(in crate::runtime) key: Option<BranchKey>,
-    pub(in crate::runtime) last_activity: Timestamp,
+    pub(in crate::runtime) activity: Arc<BranchActivity>,
 }
 
 /// The state a holding unit released for one key, as the claimant received it.
@@ -919,9 +917,7 @@ impl ProcessorPartitionMoves {
         }
         // The lifecycle the unit restored need not be stored on this node, so the forgets wait for
         // one the unit stores from now on.
-        let revision = parts.next_lifetime();
-        parts.set_version(revision);
-        let stored = self.lifecycle.await_stored(revision);
+        let stored = self.lifecycle.await_stored(parts.advance_version());
         self.spawn_owed_forgets(runtime, domain, owed, stored);
     }
 
@@ -1215,18 +1211,14 @@ fn install_built_branch(
         &ModelName::from(&template.owner.node.identifier),
     );
     let task = prepared.start(VecDeque::new());
-    parts.install(
+    // The claimed branch is a lifecycle change of this unit, so every lifecycle stored from this
+    // revision on names it.
+    parts.install_changed(
         &branch,
         incarnation,
         last_activity,
         ProcessorBranchSlot::Live(task),
     );
-    if parts.version() < incarnation {
-        parts.set_version(incarnation);
-    }
-    // The claimed branch is a lifecycle change of this unit: refreshing it advances the version, so
-    // every lifecycle stored from this revision on names it.
-    parts.touch(&branch, last_activity);
     context.runtime_handle.observe_branch_created(
         &context.domain,
         template.parametrizer.as_ref(),

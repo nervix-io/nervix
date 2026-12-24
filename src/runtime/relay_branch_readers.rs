@@ -286,38 +286,48 @@ impl RelayBranchReaders {
         Self { hold, branches }
     }
 
-    /// The end through which one task reads the branch `key` in its lifetime `incarnation`, or the
-    /// one branch of a relay that is not parametrized.
-    pub(super) fn bind(
+    /// The part of the branch `key` in its lifetime `incarnation`, or the one part of a relay that is
+    /// not parametrized.
+    pub(super) fn part_of(
         &self,
         key: &Option<BranchKey>,
-        incarnation: Option<u64>,
-    ) -> Result<RelayBranchFanIn, RelayRefusal> {
+        incarnation: u64,
+    ) -> Result<PartUse, RelayRefusal> {
         let branches = &self.branches;
-        let part = branches.relay.bind_part(&branches.unit, key, incarnation)?;
+        branches
+            .relay
+            .bind_part(&branches.unit, key, Some(incarnation))
+    }
+
+    /// The end through which one task reads the branch that `part` belongs to. The task takes over
+    /// what waits here for the branch.
+    pub(super) fn attach(&self, part: PartUse) -> RelayBranchFanIn {
         let inbox = part
             .part()
-            .attach_branch_reader(&branches.reader, self.hold.registration());
-        Ok(RelayBranchFanIn {
+            .attach_branch_reader(&self.branches.reader, self.hold.registration());
+        RelayBranchFanIn {
             inbox,
             part,
             _registration: self.hold.clone(),
-        })
+        }
     }
 
-    /// Hands the task that reads the branch `key` in its lifetime `incarnation` what waits here for
-    /// that key, and says whether a task reads the branch. A batch waits here beside such a task
-    /// when it came through an earlier lifetime of the key, or before this node knew the key.
-    pub(super) fn hand_on(
-        &self,
-        key: &Option<BranchKey>,
-        incarnation: Option<u64>,
-    ) -> Result<bool, RelayRefusal> {
-        let branches = &self.branches;
-        let part = branches.relay.bind_part(&branches.unit, key, incarnation)?;
-        Ok(part
-            .part()
-            .hand_on_to_branch_reader(&branches.reader, self.hold.registration()))
+    /// Hands the task that reads the branch of `part` what waits here for that branch's key, and
+    /// says whether a task reads the branch. A batch waits here beside such a task when it came
+    /// through an earlier lifetime of the key, or before this node knew the key.
+    pub(super) fn hand_on(&self, part: &PartUse) -> bool {
+        part.part()
+            .hand_on_to_branch_reader(&self.branches.reader, self.hold.registration())
+    }
+
+    /// The batch that came last among those waiting here.
+    pub(super) fn newest_waiting(&self) -> Option<Ticket> {
+        self.hold.registration().unread().newest()
+    }
+
+    /// The oldest batch waiting here that came after the one `seen` names, or the oldest of all.
+    pub(super) fn next_waiting(&self, seen: Option<Ticket>) -> Option<Ticket> {
+        self.hold.registration().unread().next_after(seen)
     }
 
     /// Finds the oldest batch waiting here that came after the one `seen` names, or the oldest of
@@ -372,6 +382,12 @@ impl RelayBranchFanIn {
     /// The batches this branch has yet to take.
     pub(super) fn pending_len(&self) -> usize {
         self.inbox.unread.len()
+    }
+
+    /// Waits until the branch has a batch to take, which stays where it is. `false` says that none
+    /// comes any more.
+    pub(super) fn poll_unread(&self, cx: &std::task::Context<'_>) -> std::task::Poll<bool> {
+        self.inbox.unread.poll_unread(cx)
     }
 
     /// Polls one batch while keeping quiesce accounting continuous across the take.

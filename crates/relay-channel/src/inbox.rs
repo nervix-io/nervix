@@ -37,8 +37,9 @@ use nervix_primitives::sync::blocking::Mutex;
 /// The items one reader has not taken yet. One reader takes them at a time.
 pub struct Inbox<T>(Mutex<Unread<T>>);
 
-/// Names one item that was handed over, so that it can be withdrawn while it is unread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Names one item that was handed over, so that it can be withdrawn while it is unread. An item
+/// handed over later has the greater ticket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Ticket(u64);
 
 /// What a reader that does not wait found.
@@ -255,6 +256,24 @@ impl<T> Inbox<T> {
         Poll::Pending
     }
 
+    /// The item handed over last among those unread.
+    pub fn newest(&self) -> Option<Ticket> {
+        let unread = self.0.lock();
+        for slot in unread.slots.iter().rev() {
+            if slot.item.is_some() {
+                return Some(Ticket(slot.number));
+            }
+        }
+        None
+    }
+
+    /// The oldest unread item that was handed over after the one `seen` names, or the oldest of all.
+    pub fn next_after(&self, seen: Option<Ticket>) -> Option<Ticket> {
+        let unread = self.0.lock();
+        let (ticket, _) = unread.first_after(seen)?;
+        Some(ticket)
+    }
+
     /// Whether an item that `matches` is unread.
     #[cfg_attr(
         nervix_lint,
@@ -427,6 +446,33 @@ mod tests {
         let inbox = Inbox::<u8>::new();
         assert_eq!(inbox.try_next(), Next::Empty);
         assert!(inbox.is_empty());
+    }
+
+    #[test]
+    fn a_reader_learns_how_far_its_items_go_without_taking_one() {
+        let inbox = Inbox::new();
+        assert_eq!(inbox.newest(), None);
+        assert_eq!(inbox.next_after(None), None);
+        let tickets = (0..3)
+            .map(|item| match inbox.push(item) {
+                Ok(ticket) => ticket,
+                Err(item) => panic!("the open inbox refused item {item}"),
+            })
+            .collect::<Vec<_>>();
+        assert!(tickets[0] < tickets[1] && tickets[1] < tickets[2]);
+        assert_eq!(inbox.newest(), Some(tickets[2]));
+        assert_eq!(inbox.next_after(None), Some(tickets[0]));
+        assert_eq!(inbox.next_after(Some(tickets[0])), Some(tickets[1]));
+        assert_eq!(inbox.next_after(Some(tickets[2])), None);
+        assert_eq!(inbox.withdraw(tickets[2]), Some(2));
+        assert_eq!(
+            inbox.newest(),
+            Some(tickets[1]),
+            "a withdrawn item is not among those unread"
+        );
+        assert_eq!(inbox.withdraw(tickets[1]), Some(1));
+        assert_eq!(inbox.next_after(Some(tickets[0])), None);
+        assert_eq!(inbox.len(), 1);
     }
 
     #[test]

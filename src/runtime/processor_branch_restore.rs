@@ -500,11 +500,11 @@ impl BuiltBranches {
         recoveries.report(runtime, &context.domain, &processor);
         report_continued_branches(&context.domain, &processor, continued_with_rows);
         let lsm = lifecycle.lsm();
-        parts.set_version(lsm);
+        parts.go_on_from(lsm);
         runtime.release_restored_branch_lru_snapshot(lifecycle);
         if moved_away > 0 {
             // The unit's next snapshot stores a lifecycle that names them no longer.
-            parts.set_version(parts.next_lifetime());
+            parts.advance_version();
             info!(
                 domain = context.domain.as_str(),
                 processor = template.owner.node.identifier.as_str(),

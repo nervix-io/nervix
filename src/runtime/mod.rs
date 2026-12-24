@@ -354,6 +354,7 @@ mod pooled_emitter_clients;
 #[cfg(any(test, feature = "benchmarks"))]
 #[doc(hidden)]
 pub mod processor_branch_benchmark;
+mod processor_branch_activity;
 mod processor_branch_events;
 mod processor_branch_restore;
 mod processor_branch_task;

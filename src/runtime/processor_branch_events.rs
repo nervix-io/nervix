@@ -4,9 +4,10 @@
 //! - **Owns.** The commands a branch task answers beside the event it is running — an inspection,
 //!   from what the branch held as the event began, and a checkpoint its processor needs no live
 //!   state for — the commands it keeps for the event's end, the drop that ends the event where it
-//!   waits, and taking the branch's one processor out for each event and back.
-//! - **Depends on.** The branch task's command channel, the branch's runtime and the held-rows view
-//!   of its processor.
+//!   waits, the branch's question about its next batch beside the event, and taking the branch's one
+//!   processor out for each event and back.
+//! - **Depends on.** The branch task's command channel and intake, the branch's runtime and the
+//!   held-rows view of its processor.
 //! - **Must not know.** What an event does, a processor's live state or the unit that sends the
 //!   commands.
 
@@ -27,7 +28,7 @@ use nervix_primitives::{publication::ArcSwapOption, sync::StdArc};
 
 use super::{
     processor_branch_task::{
-        ProcessorBranchCommand, ProcessorBranchRunIdentity, ProcessorBranchStopMode,
+        BranchIntake, ProcessorBranchCommand, ProcessorBranchRunIdentity, ProcessorBranchStopMode,
         ProcessorRuntimeContext,
     },
     *,
@@ -268,7 +269,8 @@ fn step_beside_commands<F: Future>(
 
 /// Runs one event of a branch task beside the branch's commands, and evaluates to the event's output,
 /// or to `None` once the drop that destroys the processor threw the event away. The branch counts
-/// the event among those it handled.
+/// the event among those it handled. While the event runs, `$intake` asks about the branch's next
+/// batch.
 ///
 /// `$event` builds the event's future over `$node`: the branch's one processor, or `None` when the
 /// branch holds none, which [`BranchCommands::take_processor`] takes out of the branch for the event
@@ -277,13 +279,22 @@ fn step_beside_commands<F: Future>(
 /// awaiting it would. A function that took the future, or a closure building it, would move it into
 /// the function's own future, once more for every layer, on every event.
 macro_rules! beside_commands {
-    ($commands:ident, $branch:ident, $events:ident, $now:expr, |$node:ident| $event:expr) => {{
+    (
+        $commands:ident,
+        $intake:ident,
+        $branch:ident,
+        $events:ident,
+        $now:expr,
+        |$node:ident| $event:expr
+    ) => {{
         let mut taken = $commands.take_processor(&mut $branch);
         let now = $now;
         let boundary = $commands.begin(taken.as_mut(), &mut $events, now);
         let output = {
             let $node = taken.as_mut();
-            $commands.beside(::std::pin::pin!($event), &boundary).await
+            $commands
+                .beside(::std::pin::pin!($event), &boundary, &mut $intake)
+                .await
         };
         $commands.put_back(&mut $branch, taken, now);
         output
@@ -483,11 +494,26 @@ impl BranchCommands {
     /// beside the branch's commands, answering them from `boundary`. The drop that destroys the
     /// processor throws the event away where it waits and returns `None`: the branch keeps the drop,
     /// and [`Self::answer_kept`] ends the branch with it on the loop's next turn.
+    ///
+    /// `intake` looks at the branch's next batch before the event goes on, each time it does. So the
+    /// question about that batch is on its way while the event runs, also when the event never waits.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "polls the one event its branch task hands it: a batch, tick, retry, flush or \
+                      checkpoint of the branch's own processor"
+        )
+    )]
     pub(super) async fn beside<F: Future>(
         &mut self,
-        event: Pin<&mut F>,
+        mut event: Pin<&mut F>,
         boundary: &EventBoundary,
+        intake: &mut BranchIntake,
     ) -> Option<F::Output> {
+        let event = std::pin::pin!(std::future::poll_fn(|context| {
+            intake.look_ahead(context);
+            event.as_mut().poll(context)
+        }));
         match run_beside_commands(event, &mut self.receiver, boundary, &mut self.deferred).await {
             EventEnd::Finished(output) => Some(output),
             EventEnd::Dropped(response) => {
@@ -535,6 +561,7 @@ impl BranchCommands {
     pub(super) async fn answer_kept(
         &mut self,
         branch: &mut BranchRuntime,
+        intake: &mut BranchIntake,
         events: HandledEvents,
     ) -> Option<BranchStop> {
         loop {
@@ -554,7 +581,8 @@ impl BranchCommands {
                     return Some(BranchStop::ending(ProcessorBranchStopMode::Detach));
                 }
             };
-            let Some(result) = Box::pin(self.checkpoint(branch, events, purpose)).await else {
+            let checkpointed = Box::pin(self.checkpoint(branch, intake, events, purpose)).await;
+            let Some(result) = checkpointed else {
                 // A drop threw the checkpoint away: the branch's end answers its requester, and
                 // the next turn takes the drop.
                 continue;
@@ -570,6 +598,7 @@ impl BranchCommands {
     async fn checkpoint(
         &mut self,
         branch: &mut BranchRuntime,
+        intake: &mut BranchIntake,
         events: HandledEvents,
         purpose: ProcessorCheckpointPurpose,
     ) -> Option<OwnershipHandoffResult<()>> {
@@ -596,7 +625,7 @@ impl BranchCommands {
                     None => Ok(()),
                 }
             });
-            self.beside(checkpoint, &boundary).await
+            self.beside(checkpoint, &boundary, intake).await
         };
         self.put_back(branch, node, now);
         result

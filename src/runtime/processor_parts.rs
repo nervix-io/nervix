@@ -3,7 +3,7 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** Reaching, installing and ending one processor unit's part of each branch, the single
-//!   part of an unparametrized processor, and the revision of the unit's branch lifecycle.
+//!   part of an unparametrized processor, and the unit's branch lifecycle.
 //! - **Depends on.** The parametrizer partition's view on this node, whose entries hold the parts.
 //! - **Must not know.** How a branch's task runs, or how the partition decides.
 
@@ -14,6 +14,7 @@
 
 use super::{
     parametrizer_partition::{BranchParts, BranchTableView, FollowedPartition, NodePart},
+    processor_branch_activity::{BranchActivity, LatestInput, LifecycleRevision},
     processor_partition_moves::{ProcessorBranchPart, ProcessorBranchSlot},
     *,
 };
@@ -24,8 +25,9 @@ pub(super) struct ProcessorParts {
     node: NodeRef,
     held: HeldProcessorParts,
     /// The revision of the unit's branch lifecycle, which its replicas order snapshots by. It
-    /// advances whenever a branch enters or leaves the unit or accepts input.
-    version: u64,
+    /// advances whenever a branch enters or leaves the unit or takes input, which each branch's own
+    /// task counts.
+    revision: LifecycleRevision,
     /// Changes only when branch lifetimes enter the unit: once for each part it installs in a
     /// lifetime it did not hold, and once for each pass beside its loop that created parts. A
     /// branch that leaves, accepts input or keeps its lifetime leaves it as it is, so an owner that
@@ -81,7 +83,7 @@ impl ProcessorParts {
         Self {
             node: template.owner.node.clone(),
             held,
-            version: 0,
+            revision: LifecycleRevision::begin(),
             appearances: 0,
         }
     }
@@ -136,7 +138,11 @@ impl ProcessorParts {
             return None;
         }
         let previous = std::mem::replace(followed, view.clone());
-        Some(FollowedDecisions { previous, view })
+        Some(FollowedDecisions {
+            previous,
+            view,
+            revision: self.revision.clone(),
+        })
     }
 
     /// Let the next pass visit `key` again, whose last part here has ended.
@@ -152,8 +158,7 @@ impl ProcessorParts {
     /// Its replicas must see them under a later revision of its lifecycle than that lifetime, which
     /// a later handoff checks before it restores them.
     pub(super) fn branches_appeared(&mut self, latest: u64) {
-        self.version = self.version.max(latest);
-        self.bump_version();
+        self.revision.advance_past(latest);
         self.count_appearance();
     }
 
@@ -169,19 +174,22 @@ impl ProcessorParts {
         self.appearances
     }
 
-    fn bump_version(&mut self) {
-        self.version = self
-            .version
-            .checked_add(1)
-            .assured("a unit changes its branch lifecycle fewer than 2^64 times");
-    }
-
+    /// The revision of the lifecycle the unit's branches form now. A lifecycle reads it before it
+    /// reads the branches.
     pub(super) fn version(&self) -> u64 {
-        self.version
+        self.revision.current()
     }
 
-    pub(super) fn set_version(&mut self, version: u64) {
-        self.version = version;
+    /// Goes on from `revision`, that of the stored lifecycle the unit restored its branches from,
+    /// before any of them takes input.
+    pub(super) fn go_on_from(&mut self, revision: u64) {
+        self.revision.go_on_from(revision);
+    }
+
+    /// Asks for a lifecycle stored from here on, although no branch changed, and answers the
+    /// revision by which such a one is known.
+    pub(super) fn advance_version(&mut self) -> u64 {
+        self.revision.advance()
     }
 
     /// The slot of one branch, without refreshing its activity.
@@ -197,18 +205,14 @@ impl ProcessorParts {
         self.holding(key).map(|parts| parts.incarnation())
     }
 
-    /// Refresh the branch's activity at `now` and answer its slot.
-    pub(super) fn touch(
-        &mut self,
-        key: &Option<BranchKey>,
-        now: Timestamp,
-    ) -> Option<Arc<ProcessorBranchSlot>> {
-        let slot = self.with_held(key, |_, part| {
-            part.last_activity = now;
-            part.slot.clone()
-        })?;
-        self.bump_version();
-        Some(slot)
+    /// The record of the latest input the branch took here, which the branch's own task keeps.
+    pub(super) fn activity(&self, key: &Option<BranchKey>) -> Option<Arc<BranchActivity>> {
+        self.with_held(key, |_, part| part.activity.clone())
+    }
+
+    /// Counts the branch as active at `at`, although it took no input.
+    pub(super) fn touch(&mut self, key: &Option<BranchKey>, at: Timestamp) {
+        self.with_held(key, |_, part| part.activity.touch(at));
     }
 
     /// Put `slot` in place of the branch's slot. Its lifetime and activity are unchanged, so the
@@ -246,8 +250,7 @@ impl ProcessorParts {
         let slot = Arc::new(slot);
         let part = ProcessorBranchPart {
             slot: slot.clone(),
-            key: key.clone(),
-            last_activity,
+            activity: BranchActivity::begin(key.clone(), last_activity, &self.revision),
         };
         drop(parts.install(&self.node, NodePart::Processor(part)));
         if enters {
@@ -264,7 +267,7 @@ impl ProcessorParts {
         if let (HeldProcessorParts::Parametrized { partition, .. }, Some(key)) = (&self.held, key) {
             partition.release_removed(key);
         }
-        self.bump_version();
+        self.revision.advance();
         match part {
             Some(NodePart::Processor(part)) => Some(part.slot),
             Some(NodePart::Generator(_) | NodePart::Relay(_)) | None => None,
@@ -288,9 +291,11 @@ impl ProcessorParts {
     }
 
     /// The lifetime the next unparametrized branch takes: the revision its entry gives the unit's
-    /// lifecycle. A parametrized branch takes the lifetime its partition decided.
+    /// lifecycle, which nothing else advances while the one branch is away. A parametrized branch
+    /// takes the lifetime its partition decided.
     pub(super) fn next_lifetime(&self) -> u64 {
-        self.version
+        self.revision
+            .current()
             .checked_add(1)
             .assured("a unit changes its branch lifecycle fewer than 2^64 times")
     }
@@ -318,29 +323,14 @@ impl ProcessorParts {
         slot: ProcessorBranchSlot,
     ) -> Option<Arc<ProcessorBranchSlot>> {
         let slot = self.install(key, incarnation, last_activity, slot)?;
-        self.version = self.version.max(incarnation);
-        self.bump_version();
+        self.revision.advance_past(incarnation);
         Some(slot)
-    }
-
-    /// Keep the inherited origin the branch's latest batch carried with its key.
-    pub(super) fn follow_origin(&mut self, key: &Option<BranchKey>) {
-        let changed = self.with_held(key, |_, part| {
-            let changed = !BranchKey::same_origin(&part.key, key);
-            if changed {
-                part.key = key.clone();
-            }
-            changed
-        });
-        if changed == Some(true) {
-            self.bump_version();
-        }
     }
 }
 
 impl BranchLifecycle for ProcessorParts {
     fn version(&self) -> u64 {
-        self.version
+        self.revision.current()
     }
 
     fn snapshot_entries(&self) -> Vec<BranchSnapshotEntry<Option<BranchKey>>> {
@@ -387,10 +377,11 @@ impl ProcessorBranchesRead {
             let parts = parts.holding(node)?;
             parts.with_part(node, |part| {
                 let part = part?.processor();
+                let LatestInput { key, at } = part.activity.latest();
                 Some(HeldBranch {
-                    key: part.key.clone(),
+                    key,
                     incarnation: parts.incarnation(),
-                    last_activity: part.last_activity,
+                    last_activity: at,
                     slot: part.slot.clone(),
                 })
             })
@@ -423,7 +414,7 @@ impl ProcessorParts {
                 &parametrizer,
                 owner.unit,
             )),
-            version: 0,
+            revision: LifecycleRevision::begin(),
             appearances: 0,
         }
     }
