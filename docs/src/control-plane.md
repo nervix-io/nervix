@@ -920,9 +920,9 @@ each of those servers keeps. The leader asks the servers of all covered partitio
 replicas confirm it, and it follows the committed schedule while the statement waits: a unit that a
 planned move hands over whole is asked about on its new server. A unit whose server left or
 restarted, or that a failover or a forced recovery placed elsewhere, is lost to the statement, which
-ends there. So is the part of a graph node on every server once its server restarted or the leader
-recorded that server as lost. A server that only leaves the placement, because it is cordoned or
-shuts down, saves its part and drops out of the statement.
+ends there. So is the part of a graph node on every server once its server restarted, shut down or
+was recorded as lost. A cordoned server goes on running its part and saves it. The restart of one
+server never changes what the leader asks the others.
 
 Once every partition reached the level, the leader has a majority confirm its leadership and then
 judges the newest committed schedule once more. A leader that was deposed without hearing of it

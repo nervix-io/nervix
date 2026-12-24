@@ -773,9 +773,9 @@ and the forget of several, the
 follower holds, and the [drain exchange](#drain-exchange)'s questions of every kind, each step of an
 entity gate's drain with the hold it asks about, a paused domain's with the revision that paused it,
 each step of a backup cut's, a drop's report, each step of a stop's drain, a stop's report, the
-delivery of the records an ingestor's hold waits for, a unit's sync with the history and the level
-it names, and a unit's copy with its marks, with their readings and answers. It also covers the
-states a forced recovery reports it reset, among them those [no replica
+delivery of the records an ingestor's hold waits for, a unit's sync with how the node owns the unit
+and the level it names, and a unit's copy with its marks, with their readings and answers. It also
+covers the states a forced recovery reports it reset, among them those [no replica
 keeps](./control-plane.md#what-each-graph-node-keeps), with the `no_replica` cause, in the committed
 schedule's ownership transitions and in a destination's answer to the recovery's preparation. Peers
 must match it exactly.
@@ -1357,8 +1357,10 @@ withdraws it:
   runs a [`SYNC`](./domains-and-time.md#saving-a-domain-on-request) asks the node that runs an
   execution unit to save what the unit holds at once and to bring it to the level of the statement:
   whether what was saved has to be on disk, and how many replicas have to hold a copy. The question
-  names the history the node owns the unit under. A node that does not run the unit under that
-  history yet, or no longer does, waits. The node announces what the unit waits for, with how many
+  names how the node owns the unit: as its only owner, under a history, or as one of the servers
+  that all run the unit and each keep a part of their own, which no history numbers. A node that
+  does not run the unit that way yet, or no longer does, waits, and so does a node on which a
+  planned move holds the unit frozen. The node announces what the unit waits for, with how many
   replicas confirmed so far, or that the unit reached the level. The leader brings the units it runs
   itself to the level without an exchange.
 - **Unit copy.** Stands, and nothing settles it. The coordinator is the unit's owner here: it asks
@@ -1380,8 +1382,8 @@ alone, and a rehearsal's records step asks each of their units for one. The node
 cut's, a drop report's, a stop's, a partition transition's, a record delivery's or a publication
 rehearsal's question only from a coordinator it sees leading, and holds the question until it does.
 A unit's sync and copy need no such check, because they decide nothing and what they ask for is
-bound to the unit's history. Answering never installs runtime state: a replica asked for its copy
-has the tasks that keep the copy current fetch it.
+bound to how the node holds the unit. Answering never installs runtime state: a replica asked for
+its copy has the tasks that keep the copy current fetch it.
 
 The exchange uses one of the management connection's eight progress slots per peer for all of a
 coordinator's questions to that peer, leaving the liveness subquota to probes. A node that leads and
@@ -1403,12 +1405,13 @@ is answered, the leader waits for the unit again and an owner no longer counts t
 
 The registered `unit-sync-wire` property sends both questions of a `SYNC`, with every reading and
 answer, through the exchange's production codec and requires each to arrive complete. It covers the
-only unit of an entity, a partition and an instance, copies on disk and in memory for any count of
-replicas, revisions of any of the eight replicated states with and without a cursor into the branch
-catalog, every wait at zero, generated and full-width counts of confirmed replicas, and the refusals
-a node can answer with. `unit-sync-wire-malformed` damages the same messages and requires a typed
-decode refusal or a complete stable re-encoding, with every memory reservation released. See
-[Property Testing And Fuzzing](./property-testing-and-fuzzing.md) for their domains.
+only unit of an entity, a partition and an instance, owned by one node under a history or run by
+every server, copies on disk and in memory for any count of replicas, revisions of any of the nine
+replicated states with and without a cursor into the branch catalog, every wait at zero, generated
+and full-width counts of confirmed replicas, and the refusals a node can answer with.
+`unit-sync-wire-malformed` damages the same messages and requires a typed decode refusal or a
+complete stable re-encoding, with every memory reservation released. See [Property Testing And
+Fuzzing](./property-testing-and-fuzzing.md) for their domains.
 
 ## Liveness And Deadlines
 

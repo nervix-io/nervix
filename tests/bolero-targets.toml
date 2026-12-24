@@ -2052,10 +2052,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/domain_sync/__fuzz__/domain_sync__wire_properties__bolero_unit_sync_messages_round_trip/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "unit-sync-wire"
-invariant = "A SYNC's two standing questions, of a unit's owner and of its replicas, and every reading, settled answer and refusal retain complete values as drain exchange frames through the exchange class's production wire codec, for the only unit of an entity, a partition and an instance, with zero, generated and full-width confirmed counts."
+invariant = "A SYNC's two standing questions, of a unit's owner and of its replicas, and every reading, settled answer and refusal retain complete values as drain exchange frames through the exchange class's production wire codec, for the only unit of an entity, a partition and an instance, owned by one server under a history or run by every server, with zero, generated and full-width confirmed counts."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-interconnect"
@@ -2067,7 +2067,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/domain_sync/__fuzz__/domain_sync__wire_properties__bolero_unit_sync_messages_refuse_damage_or_round_trip/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "unit-sync-wire-malformed"
 invariant = "Truncated, bit-flipped, overwritten and arbitrary bytes of a SYNC's questions to a unit's owner and to its replicas, and of their readings and answers, either fail with a typed decode report or re-encode and decode with complete equality; management reservations are released."

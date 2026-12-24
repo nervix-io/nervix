@@ -2749,6 +2749,13 @@ more. A long callback thus holds up the sync, and none of the saves the guest ma
 
 A suspended ingestor runs no supervisor, so the sync itself saves its branch list as it was left.
 
+The keeper of a branch list saves it when its number has changed since the last save or offer. The
+two differ for a processor without a parametrizer, which tells its replicas of its one branch as the
+branch begins, [before it stores the list that names
+it](#naming-a-new-branch-to-its-replicas). An enforced stop can cut the processor off in between,
+and the next start goes on with the list that the node still has in memory. For a sync, the keeper
+therefore also asks the store whether it holds the list, and stores it if it does not.
+
 A save on request is a regular save that comes early, so it offers the replicas what it stored. They
 hear with it of the keys the unit [forgot](#confirming-a-forget) as well, which a save made only to
 confirm a forget keeps from them.
@@ -2795,13 +2802,28 @@ up: the installed revisions of the domain, or every revision the node applies wh
 the domain yet, the state assignments the node publishes, and the starts of ingestors, which come
 after the installation of their plans. A change between the look and the wait ends the wait at once.
 
+A graph node that runs on every server, such as the ingestor of an HTTP endpoint, has no single
+owner, and each server keeps a part of its own. The schedule still commits one history for its unit,
+the one of the first live server by name. When that server restarts, the history goes on, while the
+other servers stay in the one they started their parts in. So a sync names no history for such a
+part. The server answers while it runs the unit as one of all servers, and the leader counts the part
+as lost once that server's own run ended.
+
+A unit that a [planned move holds frozen](#ownership-handoff-drain-before-freeze) answers only once
+the freeze ended. A branch of a reorderer publishes a copy without rows as it hands over, because the
+move cuts the rows it holds once the move is committed. If the move is given up instead, the branch
+goes on with those rows, and a save made meanwhile holds none of them. The owner therefore
+subscribes to the unit's freeze beside the changes above. The freeze counts the moves that have
+begun to freeze the unit, in the same publication, so a save during which one began is made again,
+even if that move is over by the time the save ends.
+
 What the owner saved stands for the unit for as long as the unit goes on from it: while the unit
 keeps its history, the identity of its stored state, the kinds of state it keeps and, for the states
-of branches, the catalog that numbers them. A schedule change that replaces the unit's tasks or its
-replicas alone asks for no new save, and the owner asks the replicas the schedule names from then
-on. After any other change the owner saves again. A save that fails counts only while the unit still
-stands as it did when it was asked. Otherwise the failure belongs to a unit that is gone, and the
-owner looks again.
+of branches, the catalog that numbers them, and until a planned move begins to freeze it. A schedule
+change that replaces the unit's tasks or its replicas alone asks for no new save, and the owner asks
+the replicas the schedule names from then on. After any other change the owner saves again. A save
+that fails counts only while the unit still stands as it did when it was asked. Otherwise the failure
+belongs to a unit that is gone, and the owner looks again.
 
 ### Copies a sync follows
 
@@ -2817,6 +2839,12 @@ the owner's catalog, and how many branches of that list the replica does not hol
 state. The copy is complete when none is lacking and both the list and the catalog's cursor are at
 least as new as the marks. The list matters because an older one does not name the branches the
 owner created since.
+
+The owner's catalog lists the state of a branch from the moment the branch begins, at revision zero.
+Most states have a copy from then on. A WASM guest has none until its first save, for example after a
+reset or while a filter has let no row through to it, and the owner answers a replica that asks for
+it with nothing. The replica then lacks nothing of that branch, until the catalog lists the first
+save. An answer with nothing for any later revision still counts as lacking.
 
 A round records this only while a sync follows the unit. Counting the branches that are lacking
 visits every branch the task knows, and a round in which no branch changed must do no work per
