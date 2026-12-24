@@ -15,6 +15,7 @@
 use std::net::SocketAddr;
 
 use futures_util::FutureExt as _;
+use nervix_models::ClusterNodeIncarnation;
 use nervix_primitives::sync::watch;
 
 use super::{AnnouncedAddress, NameTrail, PeerAnnouncement};
@@ -59,6 +60,11 @@ impl FollowingSlot {
 /// An address of the peer. Each `host` is another one.
 fn address(host: u8) -> SocketAddr {
     SocketAddr::from(([192, 0, 2, host], 47_395))
+}
+
+/// A run of the peer. A later one has a higher `number`.
+fn run(number: u64) -> ClusterNodeIncarnation {
+    ClusterNodeIncarnation::new(number)
 }
 
 #[nervix_primitives::test]
@@ -130,38 +136,71 @@ async fn a_name_that_leads_to_the_announced_address_ends_no_dial_under_way() {
 }
 
 #[nervix_primitives::test]
-async fn what_the_peer_says_itself_outranks_what_other_members_report() {
+async fn gossip_moves_a_peer_only_with_a_later_run() {
     let mut slot = FollowingSlot::new();
     slot.fail_by_name([]);
-    slot.announcement.report(address(1));
-    assert_eq!(slot.wanted(), Some(address(1)));
-    slot.announcement.report(address(2));
+    slot.announcement.report(run(2), address(2));
+    assert_eq!(slot.wanted(), Some(address(2)));
+
+    slot.announcement.report(run(1), address(1));
     assert!(
-        slot.moved_from(address(1)),
-        "a later report replaces an earlier one"
+        !slot.moved_from(address(2)),
+        "an earlier run says nothing about the later one"
+    );
+    slot.announcement.report(run(3), address(3));
+    assert!(slot.moved_from(address(2)));
+    assert_eq!(slot.wanted(), Some(address(3)));
+}
+
+#[nervix_primitives::test]
+async fn what_the_peer_says_itself_counts_until_gossip_lists_a_later_run() {
+    let mut slot = FollowingSlot::new();
+    slot.fail_by_name([]);
+    slot.announcement.report(run(1), address(1));
+    slot.announcement.announce(address(2));
+    assert_eq!(slot.wanted(), Some(address(2)));
+    slot.announcement.report(run(1), address(1));
+    assert!(
+        !slot.moved_from(address(2)),
+        "gossip still lists the run before the one that spoke"
     );
 
-    slot.announcement.announce(address(3));
-    assert_eq!(slot.wanted(), Some(address(3)));
-    slot.announcement.report(address(2));
+    slot.announcement.report(run(2), address(2));
+    slot.announcement.report(run(1), address(1));
+    assert!(!slot.moved_from(address(2)));
+    slot.announcement.report(run(3), address(3));
     assert!(
-        !slot.moved_from(address(3)),
-        "the other members may still report the address of an earlier run"
+        slot.moved_from(address(2)),
+        "the peer moved again, and only other members have heard from it there"
     );
+    assert_eq!(slot.wanted(), Some(address(3)));
+
     slot.announcement.announce(address(4));
     assert_eq!(slot.wanted(), Some(address(4)));
 }
 
+/// The first a restarted node hears of a peer can be the peer itself. Gossip then still lists runs
+/// of the peer that ended long ago, and nothing tells yet how they compare with the present one.
 #[nervix_primitives::test]
-async fn a_reported_address_the_peer_confirms_ends_no_dial_and_takes_no_other_report() {
+async fn a_run_gossip_lists_elsewhere_moves_no_peer_whose_own_run_it_does_not_list() {
     let mut slot = FollowingSlot::new();
     slot.fail_by_name([]);
-    slot.announcement.report(address(1));
-    assert_eq!(slot.wanted(), Some(address(1)));
+    slot.announcement.announce(address(3));
+    slot.announcement.report(run(1), address(1));
+    slot.announcement.report(run(2), address(2));
+    assert_eq!(slot.wanted(), Some(address(3)));
+}
 
-    slot.announcement.announce(address(1));
-    slot.announcement.report(address(2));
-    assert!(!slot.moved_from(address(1)));
+#[nervix_primitives::test]
+async fn a_reported_address_the_peer_confirms_ends_no_dial() {
+    let mut slot = FollowingSlot::new();
+    slot.fail_by_name([]);
+    slot.announcement.report(run(2), address(2));
+    assert_eq!(slot.wanted(), Some(address(2)));
+
+    slot.announcement.announce(address(2));
+    slot.announcement.report(run(1), address(1));
+    assert!(!slot.moved_from(address(2)));
 }
 
 #[nervix_primitives::test]

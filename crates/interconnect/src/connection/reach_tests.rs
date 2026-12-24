@@ -32,7 +32,10 @@ use nervix_primitives::{
 };
 use strum::IntoEnumIterator as _;
 
-use super::super::{DialAttempt, OutboundDial};
+use super::{
+    super::{DialAttempt, OutboundDial},
+    AnnouncedBackoff,
+};
 use crate::{
     IncomingEnvelopes, PeerResolver, PeerTarget, PoolClass, Transport, TransportIdentity,
     TransportOptions,
@@ -514,6 +517,22 @@ async fn a_moved_peer_is_reached_without_waiting_for_the_dial_to_its_earlier_add
     assert_eq!(fixture.reached().await, BTreeSet::from([PEER_IP]));
     drop(dialled);
     fixture.shutdown().await;
+}
+
+#[test]
+fn failures_at_one_address_lengthen_no_pause_at_another() {
+    let options = TransportOptions {
+        reconnect_jitter_permille: 0,
+        ..TransportOptions::default()
+    };
+    let first = options.reconnect_backoff;
+    let address = |ip| SocketAddr::new(ip, 47_395);
+    let mut backoff = AnnouncedBackoff::new(&options);
+    let mut pause_at = |ip| backoff.towards(address(ip)).next_pause(&options);
+    assert_eq!(pause_at(EARLIER_IP), first);
+    assert_eq!(pause_at(EARLIER_IP), first * 2);
+    assert_eq!(pause_at(PEER_IP), first);
+    assert_eq!(pause_at(PEER_IP), first * 2);
 }
 
 #[nervix_primitives::test]

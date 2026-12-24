@@ -246,10 +246,15 @@ pool slot has a second way to its peer: the address the peer announced.
 
 A node names its gossip identity address, the first address its own advertised endpoint resolved to
 as it started, in every gossip exchange it opens. The node that receives the exchange has
-authenticated its sender, and notes the address for the sender's endpoint. Until a peer has said its
-address itself, a node notes the one gossip lists for the peer's newest live run. Once the peer has
-said it, such a report no longer counts, because other members can still pass on what an earlier
-run of the peer said.
+authenticated its sender, and notes the address for the sender's endpoint. It also notes the address
+gossip lists for the peer's newest live run. In a large cluster it can take a restarted peer longer
+to open an exchange with a given node than it takes the other members to pass on where the peer runs
+now. They can pass on an earlier run too, so a node tells the runs apart:
+
+- What the peer says itself always counts.
+- An address gossip lists counts for a later run than the one gossip listed before.
+- An address the peer said itself stands until gossip lists a run there. After that it gives way to
+  a later run, and to no other.
 
 The name has the first dial of every connection, and is dialled exactly as if there were no second
 way: with the same questions to the name servers, setup deadline, retry back-off and failure
@@ -265,15 +270,22 @@ that address beside the name, for as long as membership holds the peer live:
   the slot: `reached a peer at the address announced for it, because its advertised name did not lead
   to it`.
 - Failed dials to the announced address pause on a retry back-off of their own. When another address
-  is announced meanwhile, it is dialled at once, in place of the earlier one.
+  is announced meanwhile, it is dialled at once, in place of the earlier one, and its pauses start
+  from the first delay.
 - Failed dials of both ways are counted in `nervix_interconnect_connection_failures_total` and
   logged at `debug`, each with its own reason, so a name that does not resolve goes on being counted
   with reason `resolution`.
 
 A committed member that is not live is dialled by its name alone. It keeps its target for as long
-as it is a member, and its last address may belong to somebody else by then. A node holds what a
-peer announced in memory only, with the peer's registration: new credentials and another health
-round keep it, and a peer registered at another endpoint starts without one.
+as it is a member, and its last address may belong to somebody else by then. So a node that was cut
+off from all the others for so long that neither side holds the other live comes back by name only:
+while no name leads from one side to the other, they stay apart.
+
+A node holds what a peer announced in memory only, with the peer's registration. New credentials
+keep it, and so does every health round that goes on dialling the peer. A peer registered at another
+endpoint starts without one. A node that is no member yet keeps its registration only once gossip
+lists its endpoint: until then every health round drops it, and the node's next exchange registers
+it anew.
 
 A name server that never answers takes an attempt's whole setup deadline, five seconds by default,
 so only then does the announced address have its first dial. A node whose own hosts file sends its

@@ -20,6 +20,8 @@
     )
 )]
 
+use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation};
+
 use super::*;
 
 /// Far more peers than the clusters the other transport tests build, so a table that kept only a
@@ -82,6 +84,7 @@ async fn an_announced_address_stands_as_long_as_the_endpoint_it_was_announced_fo
         *target.pool.announcement.follow().borrow()
     };
     let address = |host: u8| SocketAddr::from(([192, 0, 2, host], endpoint(0).port()));
+    let run = |number| ClusterNodeIdentity::new(peer(0), ClusterNodeIncarnation::new(number));
     transport.note_announced_address(&node, &PeerTarget::new(address(1), "localhost"));
     transport.register_outbound_target(node.clone(), endpoint(0));
     assert_eq!(
@@ -90,16 +93,19 @@ async fn an_announced_address_stands_as_long_as_the_endpoint_it_was_announced_fo
         "an address announced before the peer was registered is not kept"
     );
 
-    transport.note_reported_address(&node, &PeerTarget::new(address(1), "localhost"));
-    assert_eq!(announced(), PeerAddress::Reported(address(1)));
-    transport.note_announced_address(&node, &PeerTarget::new(address(2), "localhost"));
+    transport.note_reported_address(&run(1), &PeerTarget::new(address(1), "localhost"));
+    transport.note_reported_address(&run(2), &PeerTarget::new(address(3), "elsewhere"));
     transport.note_announced_address(&node, &PeerTarget::new(address(3), "elsewhere"));
-    transport.note_reported_address(&node, &PeerTarget::new(address(3), "elsewhere"));
     assert_eq!(
         announced(),
-        PeerAddress::Announced(address(2)),
+        PeerAddress::Reported {
+            run: run(1).incarnation(),
+            address: address(1)
+        },
         "an address of another endpoint says nothing about this one"
     );
+    transport.note_announced_address(&node, &PeerTarget::new(address(2), "localhost"));
+    assert_eq!(announced(), PeerAddress::Announced(address(2)));
 
     transport.replace_outbound_targets(&BTreeMap::from([(node.clone(), endpoint(0))]));
     transport.inner.install_outbound_target(

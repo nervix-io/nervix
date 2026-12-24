@@ -1655,11 +1655,12 @@ impl Transport {
         self.inner.note_announced_address(node_id, target);
     }
 
-    /// Take `target`'s address as the one other members report for `node_id`. The pool uses it as
-    /// [`Self::note_announced_address`] describes until the node announces one itself. From then on
-    /// a report changes nothing, because it can still name the address of an earlier run.
-    pub fn note_reported_address(&self, node_id: &ClusterNodeName, target: &PeerTarget) {
-        self.inner.note_reported_address(node_id, target);
+    /// Take `target`'s address as the one gossip lists `run` at. The pool uses it as
+    /// [`Self::note_announced_address`] describes, unless it already knows where the node's present
+    /// run is reached: an earlier run than the one it knows of changes nothing, and neither does any
+    /// run while gossip does not list the address the node announced itself.
+    pub fn note_reported_address(&self, run: &ClusterNodeIdentity, target: &PeerTarget) {
+        self.inner.note_reported_address(run, target);
     }
 
     /// Add `node_id`'s pool target at `endpoint` only when the node has no target, and return the

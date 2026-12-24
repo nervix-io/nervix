@@ -112,6 +112,21 @@ Feature: Cluster peer name resolution
     And node "node-1" eventually reports raft voters "node-1,node-2,node-3"
     And within "60s" node "node-1" reports node "node-2" not lost
 
+  # Node-1 keeps the address node-2 had when the cluster started, and hears nothing from node-2
+  # itself after node-2 has moved. Only node-3 can tell node-1 where node-2 is now.
+  Scenario: A node reaches a peer at the new address another member passes on
+    Given cluster peers are addressed by "DNS names kept for an hour"
+    And a 3 node nervix cluster is started
+    When node "node-2" is stopped
+    Then node "node-1" eventually stops probing "node-2"
+    When gossip exchanges from node "node-2" to node "node-1" are blocked
+    And node "node-2" moves to another address behind its name
+    And node "node-2" is started until public observation is available
+    Then node "node-1" eventually reports interconnect to "node-2" as "connected"
+    And node "node-2" eventually reports status containing "node.initialization=ready"
+    And node "node-1" eventually reports raft voters "node-1,node-2,node-3"
+    And within "60s" node "node-1" reports node "node-2" not lost
+
   Scenario: A stopped leader rejoins through its advertised name
     Given cluster peers are addressed by "DNS names"
     And a 3 node nervix cluster is started

@@ -17,6 +17,7 @@ use std::{collections::BTreeSet, net::SocketAddr};
 
 use meticulous::ResultExt as _;
 use nervix_model_harness::shuttle::check_random_and_pct;
+use nervix_models::ClusterNodeIncarnation;
 use nervix_primitives::{sync::watch, task};
 
 use super::{AnnouncedAddress, NameTrail, PeerAnnouncement};
@@ -62,7 +63,8 @@ fn shuttle_an_announcement_racing_the_failure_of_the_name_is_dialled() {
 fn a_moved_peers_announcement_ends_the_dials_to_its_earlier_address() {
     shuttle::future::block_on(async {
         let announcement = PeerAnnouncement::unknown();
-        announcement.announce(address(1));
+        let earlier_run = ClusterNodeIncarnation::new(1);
+        announcement.report(earlier_run, address(1));
         let trail = watch::Sender::new(NameTrail::LedNowhere {
             dialled: BTreeSet::new(),
         });
@@ -81,7 +83,7 @@ fn a_moved_peers_announcement_ends_the_dials_to_its_earlier_address() {
             let announcement = announcement.clone();
             async move { announcement.announce(address(2)) }
         });
-        announcement.report(address(1));
+        announcement.report(earlier_run, address(1));
         peer.await.assured("announcing an address never panics");
         slot.await.assured("waiting for an address never panics");
     });

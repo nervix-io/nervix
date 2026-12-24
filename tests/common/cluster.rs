@@ -4526,6 +4526,11 @@ impl Cluster {
             .block_gossip_for_node(node_name(node_id), send_delay);
     }
 
+    pub(crate) fn block_gossip_between(&self, sending_node_id: &str, receiving_node_id: &str) {
+        self.fault_injection
+            .block_gossip_between(node_name(sending_node_id), node_name(receiving_node_id));
+    }
+
     pub(crate) fn restore_gossip_for_node(&self, node_id: &str) {
         self.fault_injection
             .restore_gossip_for_node(&node_name(node_id));

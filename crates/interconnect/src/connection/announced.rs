@@ -2,10 +2,10 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The address each registered peer announced for itself or other members reported for
-//!   it, where the peer's name was found to lead, and the wait for an address the name does not
-//!   lead to.
-//! - **Depends on.** The primitive boundary's `watch` publication.
+//! - **Owns.** The address each registered peer announced for itself or gossip lists for a run of
+//!   it, which of the two counts, where the peer's name was found to lead, and the wait for an
+//!   address the name does not lead to.
+//! - **Depends on.** The primitive boundary's `watch` publication, and the order of a node's runs.
 //! - **Must not know.** Sockets, name resolution, TLS, back-off, or who delivers an announcement.
 
 #![cfg_attr(
@@ -18,6 +18,7 @@
 
 use std::{collections::BTreeSet, future::pending, net::SocketAddr};
 
+use nervix_models::ClusterNodeIncarnation;
 use nervix_primitives::sync::watch;
 
 /// Where a peer is said to be reached.
@@ -25,9 +26,12 @@ use nervix_primitives::sync::watch;
 pub(super) enum PeerAddress {
     /// Nobody has said it yet.
     Unknown,
-    /// Other members say so. They can still pass on what an earlier run of the peer said.
-    Reported(SocketAddr),
-    /// The peer says so itself.
+    /// Gossip lists this run of the peer there.
+    Reported {
+        run: ClusterNodeIncarnation,
+        address: SocketAddr,
+    },
+    /// The peer says so itself, and gossip lists no run of it there yet.
     Announced(SocketAddr),
 }
 
@@ -35,7 +39,7 @@ impl PeerAddress {
     fn address(self) -> Option<SocketAddr> {
         match self {
             Self::Unknown => None,
-            Self::Reported(address) | Self::Announced(address) => Some(address),
+            Self::Reported { address, .. } | Self::Announced(address) => Some(address),
         }
     }
 }
@@ -55,25 +59,34 @@ impl PeerAnnouncement {
         Self(watch::Sender::new(PeerAddress::Unknown))
     }
 
-    /// The peer itself says that it is reached at `address`. Saying it again changes nothing, so a
-    /// peer can repeat it with every exchange.
+    /// The peer itself says that it is reached at `address`. That always counts. Saying it again
+    /// changes nothing, so a peer can repeat it with every exchange.
     pub(super) fn announce(&self, address: SocketAddr) {
         self.0.send_if_modified(|said| {
-            let moved = said.address() != Some(address);
+            if said.address() == Some(address) {
+                return false;
+            }
             *said = PeerAddress::Announced(address);
-            moved
+            true
         });
     }
 
-    /// Other members say that the peer is reached at `address`. Once the peer has spoken for itself
-    /// this changes nothing: the members may not have heard of its present run yet.
-    pub(super) fn report(&self, address: SocketAddr) {
+    /// Gossip lists the peer's run `run` at `address`. That counts for a later run than the one
+    /// listed before. Gossip can still pass on an earlier run after the peer has announced where its
+    /// present one is reached, so an announced address stands until gossip lists a run there, and
+    /// then gives way only to a later run than that one.
+    pub(super) fn report(&self, run: ClusterNodeIncarnation, address: SocketAddr) {
         self.0.send_if_modified(|said| {
-            if let PeerAddress::Announced(_) = said {
+            let counts = match *said {
+                PeerAddress::Unknown => true,
+                PeerAddress::Reported { run: listed, .. } => run > listed,
+                PeerAddress::Announced(announced) => address == announced,
+            };
+            if !counts {
                 return false;
             }
             let moved = said.address() != Some(address);
-            *said = PeerAddress::Reported(address);
+            *said = PeerAddress::Reported { run, address };
             moved
         });
     }

@@ -15,6 +15,8 @@
     )
 )]
 
+use nervix_models::ClusterNodeIdentity;
+
 use super::*;
 use crate::Transport;
 
@@ -180,10 +182,13 @@ impl TransportState {
         }
     }
 
-    /// Takes `target`'s address as the one other members report for `node_id`.
-    pub(crate) fn note_reported_address(&self, node_id: &ClusterNodeName, target: &PeerTarget) {
-        if let Some(registered) = self.registered_at(node_id, &target.endpoint()) {
-            registered.pool.announcement.report(target.addr);
+    /// Takes `target`'s address as the one gossip lists `run` at.
+    pub(crate) fn note_reported_address(&self, run: &ClusterNodeIdentity, target: &PeerTarget) {
+        if let Some(registered) = self.registered_at(run.node_id(), &target.endpoint()) {
+            registered
+                .pool
+                .announcement
+                .report(run.incarnation(), target.addr);
         }
     }
 

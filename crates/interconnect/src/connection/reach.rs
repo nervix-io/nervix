@@ -27,7 +27,34 @@ use super::{
     announced::{AnnouncedAddress, NameTrail},
     dial::DialAttempt,
 };
-use crate::{TransportError, observation::ConnectionFailureReason, retry::RetryBackoff};
+use crate::{
+    TransportError, TransportOptions, observation::ConnectionFailureReason, retry::RetryBackoff,
+};
+
+/// The pauses between a slot's dials to the address announced for its peer. Failures at one address
+/// say nothing about the next one, so another address starts from the first delay.
+struct AnnouncedBackoff {
+    /// The address dialled last.
+    address: Option<SocketAddr>,
+    backoff: RetryBackoff,
+}
+
+impl AnnouncedBackoff {
+    fn new(options: &TransportOptions) -> Self {
+        Self {
+            address: None,
+            backoff: RetryBackoff::new(options),
+        }
+    }
+
+    /// The pauses for a dial to `address`.
+    fn towards(&mut self, address: SocketAddr) -> &mut RetryBackoff {
+        if self.address.replace(address) != Some(address) {
+            self.backoff.reset();
+        }
+        &mut self.backoff
+    }
+}
 
 impl TransportState {
     /// Dials the slot's peer until a connection to it is set up, or returns `None` once the slot is
@@ -92,7 +119,7 @@ impl TransportState {
         mut announced: AnnouncedAddress,
     ) -> Option<StdArc<ClientConnection>> {
         let peer = &slot.key.node_id;
-        let mut backoff = RetryBackoff::new(&self.options);
+        let mut backoff = AnnouncedBackoff::new(&self.options);
         loop {
             nervix_primitives::task::consume_budget().await;
             let address = announced.wanted().await;
@@ -103,15 +130,11 @@ impl TransportState {
                 continue;
             }
             // Few slots ever dial an announced address, so a dial takes its memory only then.
-            let dial = Box::pin(self.dial_address(slot, address, &mut backoff));
+            let dial = Box::pin(self.dial_address(slot, address, backoff.towards(address)));
             let dialled = nervix_primitives::select! {
                 biased;
                 dialled = dial => dialled,
-                () = announced.moved_from(address) => {
-                    // Failures at an address the peer has left say nothing about the next one.
-                    backoff.reset();
-                    ControlFlow::Continue(())
-                }
+                () = announced.moved_from(address) => ControlFlow::Continue(()),
             };
             if let ControlFlow::Break(connection) = dialled {
                 return connection;

@@ -1237,12 +1237,14 @@ impl InterconnectGossipTransport {
                 continue;
             }
             let target = PeerTarget::new(id.gossip_advertise_addr, endpoint.host().to_string());
+            let run = ClusterNodeIdentity::new(
+                node_id.clone(),
+                ClusterNodeIncarnation::new(id.generation_id),
+            );
             self.inner
                 .interconnect
                 .register_outbound_target(node_id.clone(), endpoint);
-            self.inner
-                .interconnect
-                .note_reported_address(&node_id, &target);
+            self.inner.interconnect.note_reported_address(&run, &target);
             self.inner.routes.insert(
                 id.gossip_advertise_addr,
                 GossipRoute {
