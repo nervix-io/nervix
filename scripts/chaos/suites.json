@@ -281,7 +281,7 @@
         },
         {
           "id": "moved-partition",
-          "shard": 1,
+          "shard": 2,
           "budget_minutes": 12,
           "note": "new branches beginning while a drain moves the partition that owns them",
           "run": ["moved-partition", "--nodes", "3"]
@@ -1000,6 +1000,20 @@
           "budget_minutes": 12,
           "note": "the chaos reproduction of a replica that got no more copies once a graph node's state was replaced: by a schema change taken back, a new deduplication key, another model version or a guest state reset",
           "run": ["replaced-state"]
+        },
+        {
+          "id": "wasm-replica-loss",
+          "shard": 1,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of State Replication 05",
+          "run": ["wasm-replica-loss"]
+        },
+        {
+          "id": "wasm-reset-owner-loss",
+          "shard": 3,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of a replica that took copies of a reset state for ones it already held",
+          "run": ["wasm-reset-owner-loss"]
         },
         {
           "id": "held-rows",

@@ -3234,7 +3234,7 @@ dependencies = [
 [[package]]
 name = "curl-sys"
 version = "0.4.91+curl-8.22.0"
-source = "git+https://github.com/nervix-io/curl-rust.git?rev=d4680bb841c388f15aeeca44279673f4ccb2b8b6#d4680bb841c388f15aeeca44279673f4ccb2b8b6"
+source = "git+https://github.com/nervix-io/curl-rust.git?rev=690a4e49cc2f2a4b4aa662455afe945d846e42c9#690a4e49cc2f2a4b4aa662455afe945d846e42c9"
 dependencies = [
  "cc",
  "libc",
@@ -7019,6 +7019,7 @@ dependencies = [
  "bytes",
  "error-stack",
  "flatbuffers",
+ "futures-util",
  "h2",
  "http-body",
  "hyper",
@@ -7045,6 +7046,7 @@ dependencies = [
  "tikv-jemalloc-ctl",
  "tikv-jemallocator",
  "tokio",
+ "tokio-util",
  "tonic",
  "tower-service",
  "tracing",
@@ -7516,7 +7518,7 @@ dependencies = [
  "nervix-primitives",
  "nervix-recovery",
  "nkeys 0.4.5 (registry+https://github.com/rust-lang/crates.io-index)",
- "nkeys 0.4.5 (git+https://github.com/nervix-io/nkeys.git?rev=248dc49a1a8d4ebc47504358cc011f5c26583dfe)",
+ "nkeys 0.4.5 (git+https://github.com/nervix-io/nkeys.git?rev=5383bd2c596a4de806c11138a18ff72d34a24995)",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
@@ -8995,7 +8997,7 @@ dependencies = [
 [[package]]
 name = "nkeys"
 version = "0.4.5"
-source = "git+https://github.com/nervix-io/nkeys.git?rev=248dc49a1a8d4ebc47504358cc011f5c26583dfe#248dc49a1a8d4ebc47504358cc011f5c26583dfe"
+source = "git+https://github.com/nervix-io/nkeys.git?rev=5383bd2c596a4de806c11138a18ff72d34a24995#5383bd2c596a4de806c11138a18ff72d34a24995"
 dependencies = [
  "data-encoding",
  "log",
@@ -9519,7 +9521,7 @@ dependencies = [
 [[package]]
 name = "openraft"
 version = "0.10.0-alpha.33"
-source = "git+https://github.com/nervix-io/openraft.git?rev=1fa0ac5345475d6f00d219ad55bea39b7f40a87d#1fa0ac5345475d6f00d219ad55bea39b7f40a87d"
+source = "git+https://github.com/nervix-io/openraft.git?rev=de36a3fbdaa8025efa9c3690e9cf0036aaa1dd37#de36a3fbdaa8025efa9c3690e9cf0036aaa1dd37"
 dependencies = [
  "anyerror",
  "backoff-series",

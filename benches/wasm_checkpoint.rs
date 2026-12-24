@@ -4,14 +4,14 @@ use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use nervix_primitives::time::Instant;
 use nervix_server::runtime::wasm_checkpoint_benchmark::WasmCheckpointBenchmark;
 
-/// Branches that checkpoint at the same time, as a WASM processor's branch tasks do.
+/// Branches that save at the same time, as a WASM processor's branch tasks do.
 const CONCURRENT_BRANCHES: [usize; 3] = [1, 16, 128];
 /// The size of the guest state each branch saves.
 const STATE_BYTES: usize = 4_096;
 
-/// Where the benchmark stores its state. A synchronization only costs what the storage under it
-/// costs, so the measurement runs under the build's target directory rather than a temporary
-/// filesystem that may be memory-backed.
+/// Where the benchmark stores its state. A write only costs what the storage under it costs, so the
+/// measurement runs under the build's target directory rather than a temporary filesystem that may
+/// be memory-backed.
 fn state_parent() -> PathBuf {
     let parent = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
     std::fs::create_dir_all(&parent).expect("the target directory must be creatable");
@@ -39,35 +39,35 @@ fn rounds(
 }
 
 fn wasm_checkpoint_benches(criterion: &mut Criterion) {
-    let mut durable = criterion.benchmark_group("wasm_checkpoint/durable");
+    let mut saves = criterion.benchmark_group("wasm_checkpoint/save");
     for branches in CONCURRENT_BRANCHES {
-        durable.throughput(Throughput::Elements(
+        saves.throughput(Throughput::Elements(
             u64::try_from(branches).expect("branch counts fit u64"),
         ));
-        durable.bench_function(format!("{branches}_branches"), |bencher| {
+        saves.bench_function(format!("{branches}_branches"), |bencher| {
             bencher.iter_custom(|iterations| {
                 rounds(branches, iterations, async |benchmark| {
-                    benchmark.checkpoint_every_branch().await;
+                    benchmark.save_every_branch();
                 })
             });
         });
     }
-    durable.finish();
+    saves.finish();
 
-    let mut buffered = criterion.benchmark_group("wasm_checkpoint/unsynchronized_write");
+    let mut writes = criterion.benchmark_group("wasm_checkpoint/periodic_write");
     for branches in CONCURRENT_BRANCHES {
-        buffered.throughput(Throughput::Elements(
+        writes.throughput(Throughput::Elements(
             u64::try_from(branches).expect("branch counts fit u64"),
         ));
-        buffered.bench_function(format!("{branches}_branches"), |bencher| {
+        writes.bench_function(format!("{branches}_branches"), |bencher| {
             bencher.iter_custom(|iterations| {
                 rounds(branches, iterations, async |benchmark| {
-                    benchmark.write_every_branch_without_synchronization().await;
+                    benchmark.write_every_branch().await;
                 })
             });
         });
     }
-    buffered.finish();
+    writes.finish();
 }
 
 criterion_group!(benches, wasm_checkpoint_benches);

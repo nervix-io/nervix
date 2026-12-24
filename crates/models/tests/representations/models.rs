@@ -190,14 +190,15 @@ fn bolero_models_and_statements_round_trip_through_their_archives() {
 
 /// Every pointer-sized count in the vocabulary is exercised through its actual owning record.
 fn assert_archived_count_records(count: usize) {
-    use std::num::NonZeroUsize;
+    use std::num::{NonZeroU64, NonZeroUsize};
 
     use meticulous::ResultExt as _;
     use nervix_models::{
-        AlterRelay, AlterRelayOperation, CreateRelay, ImpactPlanningBasis, RelayName,
-        RelayParametrization, SchemaName, TransactionCommitPlanHeader, TransactionOperationNumber,
-        TransactionPosition, TransactionPreviewIdentity, WasmCheckpointCounts, WasmRecoveryCounts,
-        WasmStateGeneration, WasmUnitStateInspection, WasmUnitStatePage,
+        AlterRelay, AlterRelayOperation, ClusterNodeName, CreateRelay, ImpactPlanningBasis,
+        RelayName, RelayParametrization, SchemaName, TransactionCommitPlanHeader,
+        TransactionOperationNumber, TransactionPosition, TransactionPreviewIdentity,
+        WasmCheckpointCounts, WasmRecoveryCounts, WasmReplicaProgress, WasmStateGeneration,
+        WasmStateProgress, WasmUnitStateInspection, WasmUnitStatePage,
     };
 
     let capacity = match NonZeroUsize::new(count) {
@@ -241,17 +242,15 @@ fn assert_archived_count_records(count: usize) {
         header
     );
 
-    for stage in 0..6 {
+    for fact in 0..4 {
         let mut counts = WasmCheckpointCounts {
             total: count,
             ..Default::default()
         };
-        match stage {
+        match fact {
             0 => counts.empty = count,
-            1 => counts.captured = count,
-            2 => counts.locally_durable = count,
-            3 => counts.awaiting_replicas = count,
-            4 => counts.replica_confirmed = count,
+            1 => counts.awaiting_storage = count,
+            2 => counts.awaiting_replicas = count,
             _ => counts.failed = count,
         }
         assert_eq!(
@@ -259,7 +258,7 @@ fn assert_archived_count_records(count: usize) {
             counts
         );
         let mut recoveries = WasmRecoveryCounts::default();
-        match stage % 3 {
+        match fact % 3 {
             0 => recoveries.attempted = count,
             1 => recoveries.recovered = count,
             _ => recoveries.failed = count,
@@ -268,11 +267,35 @@ fn assert_archived_count_records(count: usize) {
             crate::archive_round_trip!(&recoveries, WasmRecoveryCounts),
             recoveries
         );
+        // A count of zero stands for a revision nothing has reached.
+        let revision =
+            NonZeroU64::new(u64::try_from(count).assured("a count of this target fits u64"));
+        let progress = WasmStateProgress {
+            published_revision: revision,
+            persisted_revision: None,
+            replicas: vec![
+                WasmReplicaProgress {
+                    node: ClusterNodeName::parse("node-2")
+                        .assured("the literal follows the name rule"),
+                    replicated_revision: revision,
+                },
+                WasmReplicaProgress {
+                    node: ClusterNodeName::parse("node-3")
+                        .assured("the literal follows the name rule"),
+                    replicated_revision: None,
+                },
+            ],
+        };
+        assert_eq!(
+            crate::archive_round_trip!(&progress, WasmStateProgress),
+            progress
+        );
         let state = WasmUnitStateInspection {
             default_generation: WasmStateGeneration::FIRST,
             reset: None,
             entries: count,
             checkpoints: counts,
+            progress,
             recoveries,
             branches: Vec::new(),
         };

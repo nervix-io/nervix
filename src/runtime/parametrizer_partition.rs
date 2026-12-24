@@ -2230,7 +2230,9 @@ impl Runtime {
         if transition.unit.epoch != subject.epoch || placed_in != Some(subject.claimant) {
             return Err(RemoteOperationFailure::not_ready(failure_subject));
         }
-        let _backup_publication = self.backup_publication(&subject.domain);
+        // A cut that asked for its instant may have read the claimant's partition before the
+        // claimant took the branch over, so it must still find the branch here.
+        let _backup_publication = self.backup_publication_after_cuts(&subject.domain).await;
         let (answer, change) = match step {
             PartitionClaimStep::Release => {
                 let (outcome, change) = owner.release(&key);
