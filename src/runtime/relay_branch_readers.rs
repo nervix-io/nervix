@@ -33,7 +33,7 @@
 use nervix_primitives::{sync::Notify, task::TaskTracker};
 
 use super::{
-    relay_part::{RelayEnd, RelayPart},
+    relay_part::{PartUse, RelayEnd},
     relay_readers::{ReaderHold, ReaderRegistration, RelayTryRecv, UnreadBatch, UnreadBatches},
     relay_unit::RelayUnit,
     *,
