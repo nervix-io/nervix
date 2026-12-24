@@ -9,18 +9,18 @@ Feature: Decimal conversions
       CREATE SCHEMA price_input (id STRING, price_text STRING, amount F64);
       CREATE SCHEMA price_result (
         id STRING,
-        price DECIMAL<10, 2>,
-        wide DECIMAL<40, 4>,
-        rounded DECIMAL<10, 2>,
+        price DECIMAL< 10, 2 >,
+        wide DECIMAL< 40, 4 >,
+        rounded DECIMAL< 10, 2 >,
         in_band BOOL,
-        selected DECIMAL<10, 2>,
-        default_price DECIMAL<40, 4>
+        selected DECIMAL< 10, 2 >,
+        default_price DECIMAL< 40, 4 >
       );
       CREATE JAQ JSON CODEC price_batch TO SCHEMA price_input
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE RELAY prices SCHEMA price_input UNPARAMETRIZED;
       CREATE RELAY converted SCHEMA price_result UNPARAMETRIZED;
-      CREATE SCHEMA reference_price (amount DECIMAL<40, 4>);
+      CREATE SCHEMA reference_price (amount DECIMAL< 40, 4 >);
       CREATE RELAY reference_prices SCHEMA reference_price UNPARAMETRIZED
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge decimal-conversions-{{test_id}}.example.com;
@@ -30,15 +30,15 @@ Feature: Decimal conversions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING price_batch
         TO prices INHERIT ALL UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION convert_prices FROM prices
-        FILTER WHERE PARSE::<DECIMAL<10, 2>>(input.price_text) > PARSE::<DECIMAL<10, 2>>('19.98')
+        FILTER WHERE PARSE::< DECIMAL< 10, 2 > >(input.price_text) > PARSE::< DECIMAL< 10, 2 > >('19.98')
         UNPARAMETRIZED
         USING MATERIALIZED STATE reference_prices DEFAULT { amount = PARSE('1234567890123456.7800') }
         TO converted
           SET id = input.id,
               price = PARSE(input.price_text),
-              wide = CAST(PARSE::<DECIMAL<10, 2>>(input.price_text)),
+              wide = CAST(PARSE::< DECIMAL< 10, 2 > >(input.price_text)),
               rounded = CAST(input.amount),
-              in_band = output.price IN (PARSE::<DECIMAL<10, 2>>('19.99'), PARSE::<DECIMAL<40, 3>>('21.500')),
+              in_band = output.price IN (PARSE::< DECIMAL< 10, 2 > >('19.99'), PARSE::< DECIMAL< 40, 3 > >('21.500')),
               selected = CASE WHEN output.in_band THEN PARSE('2.50') ELSE output.price END,
               default_price = relay_state.reference_prices.amount
           FLUSH IMMEDIATE;
@@ -70,13 +70,13 @@ Feature: Decimal conversions
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA conversion_input (id STRING, raw STRING, secret STRING SENSITIVE);
-      CREATE SCHEMA exact_result (id STRING, amount DECIMAL<10, 2>, strict BOOL);
-      CREATE SCHEMA secret_result (amount DECIMAL<10, 2> SENSITIVE);
+      CREATE SCHEMA exact_result (id STRING, amount DECIMAL< 10, 2 >, strict BOOL);
+      CREATE SCHEMA secret_result (amount DECIMAL< 10, 2 > SENSITIVE);
       CREATE SCHEMA optional_result (
         id STRING,
-        amount DECIMAL<10, 2> OPTIONAL,
+        amount DECIMAL< 10, 2 > OPTIONAL,
         whole I64 OPTIONAL,
-        exact_narrow DECIMAL<10, 1> OPTIONAL,
+        exact_narrow DECIMAL< 10, 1 > OPTIONAL,
         has_amount BOOL,
         has_whole BOOL,
         fits_narrow BOOL,
@@ -104,11 +104,11 @@ Feature: Decimal conversions
         TO secret_rows SET amount = PARSE(input.secret) FLUSH IMMEDIATE
         ON ANY ERROR SEND TO conversion_errors SET id = input.id, detail = error.message;
       CREATE JUNCTION strict_whole FROM source_rows FILTER WHERE input.id = 'fraction' UNPARAMETRIZED
-        TO cast_results SET id = input.id, detail = CAST(CAST::<I64>(PARSE::<DECIMAL<10, 2>>(input.raw)))
+        TO cast_results SET id = input.id, detail = CAST(CAST::< I64 >(PARSE::< DECIMAL< 10, 2 > >(input.raw)))
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO conversion_errors SET id = input.id, detail = error.message;
       CREATE JUNCTION strict_rescale FROM source_rows FILTER WHERE input.id = 'fraction' UNPARAMETRIZED
-        TO cast_results SET id = input.id, detail = CAST(CAST::<DECIMAL<10, 1>>(PARSE::<DECIMAL<10, 2>>(input.raw)))
+        TO cast_results SET id = input.id, detail = CAST(CAST::< DECIMAL< 10, 1 > >(PARSE::< DECIMAL< 10, 2 > >(input.raw)))
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO conversion_errors SET id = input.id, detail = error.message;
       CREATE JUNCTION optional_amounts FROM source_rows UNPARAMETRIZED
@@ -120,7 +120,7 @@ Feature: Decimal conversions
               has_amount = NOT is_null(output.amount),
               has_whole = NOT is_null(output.whole),
               fits_narrow = NOT is_null(output.exact_narrow),
-              invalid_constant_is_null = is_null(TRY_PARSE::<DECIMAL<10, 2>>('1e2'))
+              invalid_constant_is_null = is_null(TRY_PARSE::< DECIMAL< 10, 2 > >('1e2'))
           FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION exact_amounts TO exact_rows;
       CREATE SUBSCRIPTION optional_amounts TO optional_rows;
@@ -138,11 +138,11 @@ Feature: Decimal conversions
       "id":"fraction" | "amount":"-0.05" | "strict":true
       "id":"fraction" | "amount":"-0.05" | "has_amount":true | "has_whole":false | "fits_narrow":false
       "id":"fraction" | CAST number -0.05 is not a whole number for I64
-      "id":"fraction" | CAST number -0.05 would lose a fractional digit for DECIMAL<10, 1>
+      "id":"fraction" | CAST number -0.05 would lose a fractional digit for <tenths_type>
       "id":"excess" | "has_amount":false | "has_whole":false | "fits_narrow":false
-      "id":"excess" | PARSE number 19.999 would lose a fractional digit for DECIMAL<10, 2>
+      "id":"excess" | PARSE number 19.999 would lose a fractional digit for <cents_type>
       "id":"range" | "has_amount":false
-      "id":"range" | PARSE number 123456789.00 does not fit DECIMAL<10, 2>
+      "id":"range" | PARSE number 123456789.00 does not fit <cents_type>
       "id":"exponent" | "has_amount":false
       "id":"exponent" | is not a decimal number
       "id":"leading-point" | "has_amount":false
@@ -162,9 +162,9 @@ Feature: Decimal conversions
       """
 
     Examples:
-      | cluster_size |
-      | 1            |
-      | 3            |
+      | cluster_size | cents_type     | tenths_type    |
+      | 1            | DECIMAL<10, 2> | DECIMAL<10, 1> |
+      | 3            | DECIMAL<10, 2> | DECIMAL<10, 1> |
 
   Scenario Outline: Decimal casts preserve whole numbers and lists and take the closest float in range
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -172,20 +172,20 @@ Feature: Decimal conversions
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
-      CREATE SCHEMA numeric_input (id STRING, raw STRING, whole U64, float_text STRING, values VEC<STRING>);
+      CREATE SCHEMA numeric_input (id STRING, raw STRING, whole U64, float_text STRING, values VEC< STRING >);
       CREATE SCHEMA numeric_result (
         id STRING,
-        exact DECIMAL<76, 4>,
+        exact DECIMAL< 76, 4 >,
         decimal_text STRING,
-        from_integer DECIMAL<40, 0>,
+        from_integer DECIMAL< 40, 0 >,
         back_to_integer U64,
-        from_f64 DECIMAL<20, 2> OPTIONAL,
-        from_f32 DECIMAL<20, 2> OPTIONAL,
+        from_f64 DECIMAL< 20, 2 > OPTIONAL,
+        from_f32 DECIMAL< 20, 2 > OPTIONAL,
         f64_text STRING,
         f32_text STRING OPTIONAL,
         small U8 OPTIONAL,
-        decimals VEC<DECIMAL<40, 3>> OPTIONAL,
-        prices VEC<DECIMAL<10, 2>> OPTIONAL,
+        decimals VEC< DECIMAL< 40, 3 > > OPTIONAL,
+        prices VEC< DECIMAL< 10, 2 > > OPTIONAL,
         has_f64_cast BOOL,
         has_f32_cast BOOL,
         has_small BOOL,
@@ -208,10 +208,10 @@ Feature: Decimal conversions
               decimal_text = CAST(output.exact),
               from_integer = CAST(input.whole),
               back_to_integer = CAST(output.from_integer),
-              from_f64 = TRY_CAST(PARSE::<F64>(input.float_text)),
-              from_f32 = TRY_CAST(PARSE::<F32>(input.float_text)),
-              f64_text = CAST(CAST::<F64>(output.exact)),
-              f32_text = CAST(TRY_CAST::<F32>(output.exact)),
+              from_f64 = TRY_CAST(PARSE::< F64 >(input.float_text)),
+              from_f32 = TRY_CAST(PARSE::< F32 >(input.float_text)),
+              f64_text = CAST(CAST::< F64 >(output.exact)),
+              f32_text = CAST(TRY_CAST::< F32 >(output.exact)),
               small = TRY_CAST(output.exact),
               decimals = TRY_PARSE(input.values),
               prices = TRY_CAST(output.decimals),
@@ -245,15 +245,15 @@ Feature: Decimal conversions
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
-      CREATE SCHEMA inputs (price DECIMAL<10, 2>, flag BOOL, stamp DATETIME, time DURATION, data BYTES);
-      CREATE SCHEMA outputs (price DECIMAL<10, 2>, flag BOOL, stamp DATETIME, time DURATION, data BYTES);
+      CREATE SCHEMA inputs (price DECIMAL< 10, 2 >, flag BOOL, stamp DATETIME, time DURATION, data BYTES);
+      CREATE SCHEMA outputs (price DECIMAL< 10, 2 >, flag BOOL, stamp DATETIME, time DURATION, data BYTES);
       CREATE RELAY prices SCHEMA inputs UNPARAMETRIZED;
       CREATE RELAY results SCHEMA outputs UNPARAMETRIZED;
       """
     When each of these Plexus statements is refused with its diagnostic
       | statement                                                                                                               | diagnostic                |
       | CREATE JUNCTION bad FROM prices UNPARAMETRIZED TO results INHERIT ALL SET price = PARSE('1e2') FLUSH IMMEDIATE;         | is not a decimal number   |
-      | CREATE JUNCTION bad FROM prices FILTER WHERE input.price > 19.99 UNPARAMETRIZED TO results INHERIT ALL FLUSH IMMEDIATE; | PARSE::<DECIMAL<10, 2>>   |
+      | CREATE JUNCTION bad FROM prices FILTER WHERE input.price > 19.99 UNPARAMETRIZED TO results INHERIT ALL FLUSH IMMEDIATE; | <price_parse>             |
       | CREATE JUNCTION bad FROM prices UNPARAMETRIZED TO results INHERIT ALL SET price = CAST(input.flag) FLUSH IMMEDIATE;     | DECIMAL cannot convert    |
       | CREATE JUNCTION bad FROM prices UNPARAMETRIZED TO results INHERIT ALL SET flag = CAST(input.price) FLUSH IMMEDIATE;     | DECIMAL cannot convert    |
       | CREATE JUNCTION bad FROM prices UNPARAMETRIZED TO results INHERIT ALL SET price = CAST(input.stamp) FLUSH IMMEDIATE;    | DECIMAL cannot convert    |
@@ -264,6 +264,6 @@ Feature: Decimal conversions
       | CREATE JUNCTION bad FROM prices UNPARAMETRIZED TO results INHERIT ALL SET data = CAST(input.price) FLUSH IMMEDIATE;     | BYTES conversions require |
 
     Examples:
-      | cluster_size |
-      | 1            |
-      | 3            |
+      | cluster_size | price_parse             |
+      | 1            | PARSE::<DECIMAL<10, 2>> |
+      | 3            | PARSE::<DECIMAL<10, 2>> |
