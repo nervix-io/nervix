@@ -16,7 +16,6 @@
     )
 )]
 
-use meticulous::OptionExt as _;
 use nervix_interconnect::HandoffRelease;
 use nervix_primitives::sync::blocking::Mutex;
 

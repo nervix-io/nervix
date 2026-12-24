@@ -124,8 +124,9 @@ fn bolero_freeze_sequences_publish_exact_coordination_owners() {
                 0 => {
                     state.insert(owner.clone());
                     // A move that copied the unit already keeps its copy, and begins only once.
-                    if !expected.contains_key(&owner) {
-                        expected.insert(owner, FrozenUnit::Drained);
+                    if let std::collections::btree_map::Entry::Vacant(free) = expected.entry(owner)
+                    {
+                        free.insert(FrozenUnit::Drained);
                         begun += 1;
                     }
                 }
