@@ -225,8 +225,8 @@ Feature: SYNC saves and copies what a domain remembers on request, and answers o
     Then within "60s" client "operator" sees window "payment_window" hold one row for each payload the HTTP load got admitted
     And within "60s" client "operator" sees deduplicator "ledger" hold one row for each payload the HTTP load got admitted
     And within "60s" client "operator" sees reorderer "held_payments" hold one row for each payload the HTTP load got admitted
+    And the rows client "operator" sees reorderer "held_payments" hold are saved as placeholder "admitted"
     # The emitter held every payment all along, and sends each of them once as soon as it may.
-    And the number of payloads the HTTP load got admitted is saved as placeholder "admitted"
     And HTTP receiver "receipts" has captured exactly 0 requests
     When these Plexus commands are executed on the leader node
       """
