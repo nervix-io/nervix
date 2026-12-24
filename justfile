@@ -4420,6 +4420,12 @@ bench-inferencer *args: build-web-console download-onnxruntime generate-test-onn
 bench-inferencer-state-cluster: build-deps
     ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "benches/inferencer-state.feature") }} --concurrency 1 --retry 0 --suite-budget 15m
 
+# Time the callbacks of a WASM guest that keeps small and large state, with no replica and with one.
+# Its timed cases run one at a time, a test contract: each measures throughput and latency on an
+# otherwise idle host (benches/README.md), which another case beside it would distort.
+bench-wasm-state-cluster: build-deps
+    ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "benches/wasm-state.feature") }} --concurrency 1 --retry 0 --suite-budget 15m
+
 # Measure retained full emitter flushes; every iteration checks the delivered-row count.
 bench-emitter-flush *args: build-web-console
     cargo bench --package nervix-server --bench emitter_flush --features benchmarks -- {{ quote(args) }}
@@ -6152,6 +6158,16 @@ test-chaos-returning-branch:
 # its strict verdict without the other external harness checks.
 test-chaos-moved-branch:
     exec bash scripts/chaos/tests/moved-branch-self-test.sh
+
+# Run the wasm-replica-loss option checks, its record generator, what it reads from a placement and
+# from its bursts, and its strict verdict without the other external harness checks.
+test-chaos-wasm-replica-loss:
+    exec bash scripts/chaos/tests/wasm-replica-loss-self-test.sh
+
+# Run the wasm-reset-owner-loss option checks, its rounds, the resets it asks for, how it recognizes
+# the server that took over, and its strict verdict without the other external harness checks.
+test-chaos-wasm-reset-owner-loss:
+    exec bash scripts/chaos/tests/wasm-reset-owner-loss-self-test.sh
 
 # Run the replaced-owner option checks, its record generator, the parts it gives the nodes, the lead
 # it requires of the former owner, its expected results and its strict verdict without the other

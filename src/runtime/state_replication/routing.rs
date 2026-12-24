@@ -349,6 +349,15 @@ impl ReplicatedState {
             Self::WindowProcessor(state) => state.replication(),
         }
     }
+
+    /// Offer the newest state of a guest's branch, for a reader that needs everything the guest
+    /// saved and not only what its replicas were last told of. A state of every other kind is
+    /// offered as it is published, so it has nothing newer.
+    pub(in crate::runtime) fn offer_newest(&self) {
+        if let Self::WasmProcessor(state) = self {
+            state.offer_newest();
+        }
+    }
 }
 
 impl StateReplicationRoute {
@@ -842,6 +851,7 @@ impl StateReplicationRouting {
                             | RuntimeState::Inferencer { .. }
                             | RuntimeState::MaterializedRelay { .. }
                             | RuntimeState::Reorderer { .. }
+                            | RuntimeState::WasmProcessor { .. }
                             | RuntimeState::WindowProcessor { .. }
                     )
                     && local.is_none_or(|local| {

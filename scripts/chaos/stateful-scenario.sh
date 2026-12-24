@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Sourced by run-baseline.sh after the external cluster, the baseline graph and the stateful graph
 # are ready. Drives two interleaved branches through a deduplicator, a window processor, a
-# junction reading materialized relay state, a checkpointed WASM processor and a stateful
+# junction reading materialized relay state, a counting WASM processor and a stateful
 # inferencer, holds the stateful source at an observed durability milestone, composes one fault with
 # that state, and judges every processor's output against the external ledger of what the source
 # accepted.
@@ -256,9 +256,9 @@ stateful_outputs_stable() {
     printf '%s\n' "${second}" >"${output}"
 }
 
-# True when every branch checkpoint the WASM processor reports, read through HOST, is committed at
-# its latest revision and confirmed by the replica count the deployment assigns.
-stateful_checkpoints_committed() {
+# True when the WASM processor, read through HOST, reports both branches with their newest save on the
+# owner's disk and on every replica the deployment assigns.
+stateful_guest_saves_copied() {
     local host="$1"
     local output="$2"
     cli_host="${host}"
@@ -270,17 +270,10 @@ stateful_checkpoints_committed() {
         | jq -cs -L "${script_dir}" 'include "wasm-state-records"; wasm_state_page' >"${output}"
     local active_units=1
     if ((stateful_partitions > 1)); then active_units=2; fi
-    # One page must list every branch entry, so a continuation means entries were left unread.
-    jq -e --argjson replicas "${CHAOS_REPLICA_COUNT:-0}" --argjson active_units "${active_units}" '
-        [.units[].wasm.branches[].checkpoint | select(. != null)] as $checkpoints
-        | .outcome == "page" and .continuation == null
-        and ([.units[].wasm.checkpoints.total] | add) == 2
+    jq -e -L "${script_dir}" --argjson replicas "${CHAOS_REPLICA_COUNT:-0}" --argjson active_units "${active_units}" '
+        include "wasm-state-records";
+        wasm_saves_copied(2; $replicas)
         and ([.units[] | select(.wasm.checkpoints.total > 0)] | length) == $active_units
-        and all(.units[]; .wasm.checkpoints.failed == 0)
-        and ($checkpoints | length) == 2
-        and all($checkpoints[]; .stage == "replica_confirmed"
-                and .committed_revision == .latest_revision
-                and .required_replicas == $replicas and .confirmed_replicas == $replicas)
     ' "${output}" >/dev/null 2>&1
 }
 
@@ -345,9 +338,9 @@ stateful_milestone() {
     wait_for 'stateful outputs stable' 60 stateful_outputs_stable "${milestone_dir}/outputs.json" \
         || stateful_fail product 'stateful outputs kept changing after the source drained'
     local reader="${node_hosts[0]}"
-    wait_for 'WASM checkpoints committed and replica-confirmed' 60 \
-        stateful_checkpoints_committed "${reader}" "${milestone_dir}/wasm-checkpoints.json" \
-        || stateful_fail product 'the WASM processor did not report committed, replica-confirmed checkpoints at the milestone'
+    wait_for "the newest guest saves on the owner's disk and every replica" 60 \
+        stateful_guest_saves_copied "${reader}" "${milestone_dir}/wasm-saves.json" \
+        || stateful_fail product "the WASM processor did not report its newest saves on the owner's disk and every replica at the milestone"
     wait_for "materialized profile version ${stateful_profile_milestone} for both branches" 60 \
         stateful_profiles_at "${stateful_profile_milestone}" "${reader}" "${milestone_dir}/profiles" \
         || stateful_fail product 'the materialized relay did not hold the milestone profile version'
@@ -370,7 +363,7 @@ stateful_milestone() {
         --argjson drained_ms "${drained_ms}" \
         --argjson released_ms "$(epoch_ms)" \
         --slurpfile outputs "${milestone_dir}/outputs-after-hold.json" \
-        --slurpfile checkpoints "${milestone_dir}/wasm-checkpoints.json" \
+        --slurpfile saves "${milestone_dir}/wasm-saves.json" \
         --slurpfile profiles "${milestone_dir}/profiles.json" \
         '{source_records: $records,
           committed: {chaos_stateful: $records},
@@ -378,11 +371,11 @@ stateful_milestone() {
           snapshot_interval_ms: $interval_ms,
           held_ms: ($released_ms - $drained_ms),
           required_hold_ms: ($interval_ms * $publications),
-          wasm_checkpoints: $checkpoints[0].checkpoints,
+          wasm_saves: [$saves[0].units[].wasm | {checkpoints, branches: [.branches[].checkpoint]}],
           materialized_profiles: $profiles[0],
           evidence: ["milestone/state-group.txt", "milestone/profile-group.txt", "milestone/outputs.json",
-                     "milestone/outputs-after-hold.json", "milestone/wasm-checkpoints.txt",
-                     "milestone/wasm-checkpoints.stderr", "milestone/profiles.txt",
+                     "milestone/outputs-after-hold.json", "milestone/wasm-saves.txt",
+                     "milestone/wasm-saves.stderr", "milestone/profiles.txt",
                      "milestone/profiles.stderr"],
           not_observable: "deduplicator, window, inferencer and materialized relay publications are not exposed publicly; the milestone holds the drained state for the configured publication intervals"}' \
         >"${case_dir}/milestone.json"
@@ -462,7 +455,7 @@ stateful_recover() {
     cli_host="${node_hosts[0]}"
     cli_command 'SHOW CLUSTER STATUS;' >"${case_dir}/recovered/cluster-status.txt" 2>&1 || true
     domain_cli_command 'SHOW WASM PROCESSOR chaos_counter STATE FORMAT JSONL;' \
-        >"${case_dir}/recovered/wasm-checkpoints.txt" 2>&1 || true
+        >"${case_dir}/recovered/wasm-saves.txt" 2>&1 || true
     stateful_profiles_at "${stateful_profile_milestone}" "${node_hosts[0]}" "${case_dir}/recovered/profiles" || true
 }
 
@@ -774,7 +767,7 @@ run_stateful() {
           verdicts: {deduplicator: ($dedup[0] | {verdict, checks, replay_duplicates, volatile_reemissions, durability, failures}),
                      window: ($window[0] | {verdict, checks, volatile_losses, replay_duplicates, durability, failures}),
                      materialized_relay: ($enrich[0] | {verdict, checks, versions_after_recovery, replay_duplicates, durability, failures}),
-                     wasm_processor: ($counter[0] | {verdict, checks, replay_excess_after_recovery, replay_duplicates, durability, failures}),
+                     wasm_processor: ($counter[0] | {verdict, checks, count_excess_after_recovery, replay_duplicates, durability, failures}),
                      inferencer: ($inferencer[0] | {verdict, checks, restored_counts, final_counts, count_excess, replay_duplicates, durability, failures}),
                      inspection: ($inspection[0] | {verdict, owners, stages, outage, failover_refusals, resumed_continuation, failures})},
           evidence_class: (if $fault == "none" then "healthy baseline" else "process and network faults on one host; host power loss and storage corruption are not established" end),

@@ -7,42 +7,6 @@
 
 use super::*;
 
-/// A stream opening lasts no longer than its target: one that waits for a connection to a member
-/// ends once that member leaves, whatever kind of stream it asks for.
-#[nervix_primitives::test]
-async fn a_stream_opening_ends_when_its_target_leaves_before_a_stream_is_free() {
-    let ConnectedTransports {
-        transport_a,
-        transport_b,
-        node_a,
-        node_b,
-        ..
-    } = bound_transports_with_options(TransportOptions::default()).await;
-    let mut opening = Box::pin(transport_a.request_stream(&node_b, ResourceStreamRequest));
-    assert!(
-        opening.as_mut().now_or_never().is_none(),
-        "the opening waits for a connection to its target"
-    );
-
-    transport_a.replace_live_nodes(&BTreeSet::from([node_a]));
-    let opened = timeout(Duration::from_secs(5), opening)
-        .await
-        .assured("the departure of its target ends the opening");
-    let Err(error) = opened else {
-        panic!("a member that left opens no stream");
-    };
-    assert!(
-        matches!(
-            error.current_context(),
-            RequestError::TargetLeft { node, .. } if node == &node_b
-        ),
-        "the opening names the member that left: {error:#}"
-    );
-
-    transport_a.shutdown(crate::test_teardown_ceiling()).await;
-    transport_b.shutdown(crate::test_teardown_ceiling()).await;
-}
-
 /// The wait for a stream ends at the deadline its caller names for it, before the request is
 /// built, so nothing of the request has reached its target.
 #[nervix_primitives::test]

@@ -1,7 +1,8 @@
 Feature: Typed WASM processor state inspection
-  SHOW WASM PROCESSOR ... STATE reads every execution unit's committed guest-state facts through the
-  typed state inspection envelope: the pinned binding, each unit's lifetimes, reset and complete
-  checkpoint and recovery counts, and one entry per selected branch, bounded by the envelope's paging.
+  SHOW WASM PROCESSOR ... STATE reads every execution unit's guest-state facts through the typed
+  state inspection envelope: the pinned binding, each unit's lifetimes, reset and complete
+  checkpoint and recovery counts, how far its newest saves reached the owner's disk and each
+  replica, and one entry per selected branch, bounded by the envelope's paging.
 
   @wasm_state_inspection
   Scenario Outline: Branch checkpoints and unit lifetimes travel as typed tables
@@ -17,7 +18,7 @@ Feature: Typed WASM processor state inspection
       """
       {"tenant":"beta","sequence":1}
       """
-    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have committed revision 1 with <replica_count> confirmed replicas
+    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have revision 1 on disk and on <replica_count> replicas
     When these Plexus commands are executed on the leader node
       """
       SHOW WASM PROCESSOR counting_guest STATE FOR ALL BRANCHES FORMAT JSONL;
@@ -34,20 +35,22 @@ Feature: Typed WASM processor state inspection
       /wasm_binding/file = "processors/filter_even.wasm"
       /units/0/wasm/default_generation = 1
       /units/0/wasm/reset = null
+      /units/0/wasm/published_revision = 1
+      /units/0/wasm/persisted_revision = 1
       /units/0/wasm/checkpoints/total = 2
-      /units/0/wasm/checkpoints/replica_confirmed = 2
+      /units/0/wasm/checkpoints/empty = 0
+      /units/0/wasm/checkpoints/awaiting_storage = 0
+      /units/0/wasm/checkpoints/awaiting_replicas = 0
       /units/0/wasm/checkpoints/failed = 0
       /units/0/wasm/recoveries/attempted = 0
       /units/0/wasm/recoveries/recovered = 0
       /units/0/wasm/recoveries/failed = 0
       /units/0/wasm/branches/0/checkpoint/generation = 1
-      /units/0/wasm/branches/0/checkpoint/committed_revision = 1
-      /units/0/wasm/branches/0/checkpoint/latest_revision = 1
-      /units/0/wasm/branches/0/checkpoint/stage = "replica_confirmed"
-      /units/0/wasm/branches/0/checkpoint/required_replicas = <replica_count>
-      /units/0/wasm/branches/0/checkpoint/confirmed_replicas = <replica_count>
+      /units/0/wasm/branches/0/checkpoint/published_revision = 1
+      /units/0/wasm/branches/0/checkpoint/persisted_revision = 1
+      /units/0/wasm/branches/0/checkpoint/latest_save_failed = false
       /units/0/wasm/branches/0/recovery = null
-      /units/0/wasm/branches/1/checkpoint/stage = "replica_confirmed"
+      /units/0/wasm/branches/1/checkpoint/published_revision = 1
       /units/0/wasm/branches/1/recovery = null
       """
     And the last WASM state inspection JSON lists 2 branch entries
@@ -71,10 +74,12 @@ Feature: Typed WASM processor state inspection
       checkpoints awaiting local storage: 0
       checkpoints awaiting replicas: 0
       failed checkpoints: 0
+      published revision: 1
+      persisted revision: 1
       """
     And the last command output contains
       """
-      generation=1 committed_revision=1 latest_revision=1 stage=REPLICA_CONFIRMED required_replicas=<replica_count> confirmed_replicas=<replica_count>
+      generation=1 published_revision=1 persisted_revision=1
       """
     When these Plexus commands are executed on the leader node
       """
@@ -93,6 +98,8 @@ Feature: Typed WASM processor state inspection
       checkpoints awaiting local storage: 0
       checkpoints awaiting replicas: 0
       failed checkpoints: 0
+      published revision: 1
+      persisted revision: 1
       """
 
     Examples:
@@ -157,7 +164,7 @@ Feature: Typed WASM processor state inspection
       /outcome = "page"
       /counts/branches = 1
       /units/0/wasm/checkpoints/total = 1
-      /units/0/wasm/branches/0/checkpoint/stage = "replica_confirmed"
+      /units/0/wasm/branches/0/checkpoint/published_revision = 1
       /continuation = null
       """
     And the last WASM state inspection JSON lists 1 branch entries
@@ -246,10 +253,7 @@ Feature: Typed WASM processor state inspection
       """
       {"tenant":"alpha","sequence":1}
       """
-    Then within "30s" SHOW WASM PROCESSOR "counting_guest" STATE on the leader node contains
-      """
-      stage=REPLICA_CONFIRMED required_replicas=<replica_count> confirmed_replicas=<replica_count>
-      """
+    Then within "30s" the 1 branches of WASM PROCESSOR "counting_guest" have revision 1 on disk and on <replica_count> replicas
     When these Plexus commands are executed on the leader node
       """
       SHOW WASM PROCESSOR counting_guest STATE FOR UNPARAMETRIZED LIMIT 1 FORMAT JSONL;
@@ -260,7 +264,7 @@ Feature: Typed WASM processor state inspection
       /counts/branches = 0
       /units/0/wasm/checkpoints/total = 1
       /units/0/wasm/branches/0/branch = null
-      /units/0/wasm/branches/0/checkpoint/stage = "replica_confirmed"
+      /units/0/wasm/branches/0/checkpoint/published_revision = 1
       /continuation = null
       """
     And the last WASM state inspection JSON lists 1 branch entries
@@ -290,10 +294,7 @@ Feature: Typed WASM processor state inspection
       """
       {"tenant":"acme","sequence":1}
       """
-    Then within "30s" SHOW WASM PROCESSOR "counting_guest" STATE on the leader node contains
-      """
-      generation=1 committed_revision=1 latest_revision=1 stage=REPLICA_CONFIRMED
-      """
+    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have revision 1 on disk and on <replica_count> replicas
     When these Plexus commands are executed on the leader node
       """
       SHOW WASM PROCESSOR counting_guest STATE FORMAT JSONL;

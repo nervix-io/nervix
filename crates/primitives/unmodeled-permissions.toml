@@ -160,13 +160,9 @@ path = "src/runtime/state_store/durability_shuttle_tests.rs"
 reason = "Each record must change in the same scheduling step as the operation it records, so recording adds no scheduling point."
 
 [[permission]]
-items = [
-  "sync::atomic::AtomicBool",
-  "sync::atomic::AtomicU64",
-  "sync::atomic::Ordering",
-]
-limit = "Records observe the checkpoint hold and never synchronize it; the owner's own atomics are modeled."
-owner = "The WASM checkpoint Shuttle checks."
+items = ["sync::atomic::AtomicBool", "sync::atomic::Ordering"]
+limit = "Records observe the hold on a callback's inputs and never synchronize it; the owner's own atomics are modeled."
+owner = "The Shuttle checks of what a WASM callback completes."
 path = "src/runtime/wasm_checkpoint_shuttle_tests.rs"
 reason = "Each record must change in the same scheduling step as the operation it records, so recording adds no scheduling point."
 

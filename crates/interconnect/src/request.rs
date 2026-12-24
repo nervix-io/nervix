@@ -515,6 +515,7 @@ pub trait InterconnectDuplexRequest: RkyvMessage {
     const SUBQUOTA: RequestSubquota = RequestSubquota::Shared;
     /// How long opening the stream may take. It is not a bound on the stream's lifetime.
     const SETUP_DEADLINE: crate::DuplexSetupDeadline;
+    /// Whether membership must list the target live. Its opening ends when the target leaves.
     const REQUIRES_LIVE_TARGET: bool = true;
 }
 
@@ -523,7 +524,7 @@ pub trait InterconnectStreamRequest: RkyvMessage {
     const NAME: &'static str;
     const CLASS: PoolClass = PoolClass::Bulk;
     const SUBQUOTA: RequestSubquota = RequestSubquota::Shared;
-    /// Whether the opening of the stream ends once its target leaves the live membership.
+    /// Whether membership must list the target live. Its opening ends when the target leaves.
     const REQUIRES_LIVE_TARGET: bool = true;
     /// Whether the opening of a bulk request waits for a receiver slot before the producer is
     /// called.
@@ -1616,27 +1617,56 @@ impl Transport {
         Ok(receiver)
     }
 
-    async fn open_frame_stream<M>(
+    async fn open_frame_stream<M: InterconnectDuplexRequest>(
         &self,
         node: &ClusterNodeName,
         message: M,
         end_with_opening: bool,
-    ) -> Result<(DuplexSender<M>, DuplexReceiver<M>), Report<RequestError>>
-    where
-        M: InterconnectDuplexRequest,
-    {
+    ) -> Result<(DuplexSender<M>, DuplexReceiver<M>), Report<RequestError>> {
+        let opening = self.open_admitted_frame_stream(node, message, end_with_opening);
+        self.open_while_target_lives(node, M::NAME, M::REQUIRES_LIVE_TARGET, opening)
+            .await
+    }
+
+    /// Opens a stream to `node` for `request` through `opening`, which waits for a connection, a
+    /// stream on it and the peer's acceptance however long they take. A request that requires a
+    /// live target ends when its target leaves, since nothing else ends a wait for a connection to
+    /// a member that is gone.
+    async fn open_while_target_lives<T>(
+        &self,
+        node: &ClusterNodeName,
+        request: &'static str,
+        requires_live_target: bool,
+        opening: impl Future<Output = Result<T, Report<RequestError>>>,
+    ) -> Result<T, Report<RequestError>> {
         if self.inner.is_shutting_down() {
             return Err(Report::new(RequestError::ShuttingDown {
                 node: node.clone(),
-                request: M::NAME,
+                request,
             }));
         }
-        if M::REQUIRES_LIVE_TARGET && !self.inner.requests().target_is_live(node) {
-            return Err(Report::new(RequestError::TargetLeft {
+        let left = || {
+            Report::new(RequestError::TargetLeft {
                 node: node.clone(),
-                request: M::NAME,
-            }));
+                request,
+            })
+        };
+        if requires_live_target && !self.target_is_live(node) {
+            return Err(left());
         }
+        nervix_primitives::select! {
+            biased;
+            result = opening => result,
+            () = self.target_left(node), if requires_live_target => Err(left()),
+        }
+    }
+
+    async fn open_admitted_frame_stream<M: InterconnectDuplexRequest>(
+        &self,
+        node: &ClusterNodeName,
+        message: M,
+        end_with_opening: bool,
+    ) -> Result<(DuplexSender<M>, DuplexReceiver<M>), Report<RequestError>> {
         let admission = self.inner.requests().admit_outbound(M::SUBQUOTA);
         let EncodedMessage {
             bytes: payload,
@@ -1854,41 +1884,15 @@ impl Transport {
             .await
     }
 
-    async fn open_request_stream<M>(
+    async fn open_request_stream<M: InterconnectStreamRequest>(
         &self,
         node: &ClusterNodeName,
         leased_by: Option<crate::ExchangeDeadline>,
         message: impl FnOnce() -> M,
-    ) -> Result<super::IncomingByteStream, Report<RequestError>>
-    where
-        M: InterconnectStreamRequest,
-    {
-        if self.inner.is_shutting_down() {
-            return Err(Report::new(RequestError::ShuttingDown {
-                node: node.clone(),
-                request: M::NAME,
-            }));
-        }
-        if M::REQUIRES_LIVE_TARGET && !self.inner.requests().target_is_live(node) {
-            return Err(Report::new(RequestError::TargetLeft {
-                node: node.clone(),
-                request: M::NAME,
-            }));
-        }
+    ) -> Result<super::IncomingByteStream, Report<RequestError>> {
         let opening = self.open_admitted_byte_stream(node, leased_by, message);
-        if !M::REQUIRES_LIVE_TARGET {
-            return opening.await;
-        }
-        // A departed member keeps no connection a stream could be leased on, and none comes back
-        // for the opening to wait for.
-        nervix_primitives::select! {
-            biased;
-            result = opening => result,
-            () = self.target_left(node) => Err(Report::new(RequestError::TargetLeft {
-                node: node.clone(),
-                request: M::NAME,
-            })),
-        }
+        self.open_while_target_lives(node, M::NAME, M::REQUIRES_LIVE_TARGET, opening)
+            .await
     }
 
     async fn open_admitted_byte_stream<M: InterconnectStreamRequest>(

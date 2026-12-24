@@ -570,6 +570,16 @@ impl Runtime {
     }
 
     #[cfg(feature = "testing")]
+    pub(crate) fn take_wasm_reset_readiness_publication_failure(
+        &self,
+        domain: &DomainName,
+    ) -> bool {
+        self.inner
+            .fault_injection
+            .take_wasm_reset_readiness_publication_failure(domain)
+    }
+
+    #[cfg(feature = "testing")]
     pub(crate) fn take_armed_transaction_binding_drop(&self, node_id: &ClusterNodeName) -> bool {
         self.inner
             .fault_injection
@@ -1404,8 +1414,8 @@ impl Runtime {
         Box::pin(self.stop_domain_executions(self.emitter_finish_deadline(), executions)).await;
         self.publish_stop_step(RuntimeStopStep::SnapshotWrites);
         // Every branch task has ended, having finished its work or at once as an enforced stop or
-        // the limit of the node's termination ends it, and the snapshot task of each deduplicator
-        // and window branch is writing what its branch published last. Those tasks hold this
+        // the limit of the node's termination ends it, and the snapshot task of each branch that
+        // publishes its state is writing what the branch published last. Those tasks hold this
         // runtime and its storage, so the runtime waits for each of them here, while the
         // replication routes their checkpoints are offered through are still installed.
         self.inner.state_snapshot_tasks.close();
@@ -1441,6 +1451,7 @@ impl Runtime {
         self.inner.restored_materialized_stream_states.clear();
         self.inner.replicated_window_processor_states.clear();
         self.inner.replicated_branch_aggregated_states.clear();
+        self.inner.replicated_wasm_processor_states.clear();
         self.publish_stop_step(RuntimeStopStep::BlockingCleanups);
         self.inner.executor.wait_for_blocking_cleanups().await;
         self.publish_stop_step(RuntimeStopStep::Stopped);

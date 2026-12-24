@@ -526,7 +526,7 @@ reply with few rows or none. See
 counts, row limits and stale-token handling,
 [Inspect Held Rows](./processors.md#inspect-held-rows) for reorderer and correlator rows, and
 [Inspect Carried Inference State](./processors.md#inspect-carried-inference-state) for tensor sections, and
-[WASM State And Recovery](./wasm-state.md#observability) for WASM checkpoint facts;
+[WASM State And Recovery](./wasm-state.md#observability) for a WASM guest's revisions and resets;
 [State Inspection](./state-inspection.md) describes how every state read is answered. Standalone JSON
 mode accepts `DESCRIBE TRANSACTION`, `SHOW NODES`, `SHOW RELAY ... MATERIALIZED STATE`,
 `SHOW REORDERER ... STATE`, `SHOW CORRELATOR ... STATE`, `SHOW DEDUPLICATOR ... STATE`,

@@ -140,7 +140,7 @@ pub(super) enum WindowSavePace {
 pub(super) type ReplicatedWindowProcessorState = ReplicatedBranchState<WindowSnapshotCodec>;
 
 /// The window's published Arrow views or sealed bytes and bounded checkpoint encoding.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct WindowSnapshotCodec;
 
 #[derive(Debug)]
@@ -1391,7 +1391,7 @@ impl ReplicatedWindowProcessorState {
         {
             snapshot.live_private_bytes = state.restored_private_state_bytes();
             snapshot.retain_memory(self.held_state.as_ref(), self.state_observations.as_ref());
-            self.generations.update_restored(
+            self.generations.replace_at_revision(
                 &published,
                 Some(WindowPublishedSnapshot::Sealed(SealedWindowSnapshot {
                     payload: sealed.payload.clone(),

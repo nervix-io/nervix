@@ -44,7 +44,10 @@ use super::{
 /// The state-specific persistence boundary for an immutable branch generation.
 ///
 /// The codec owns its published representation and how it writes that representation, including
-/// bounded sealing when needed. The branch-state owner records persistence only after it succeeds.
+/// bounded sealing when needed. Each branch's state holds one value of the codec, which keeps what
+/// writing that branch needs besides its generations; a codec that needs nothing takes no space and
+/// is its own default.
+/// The branch-state owner records persistence only after it succeeds.
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -74,6 +77,7 @@ pub(super) trait BranchSnapshotCodec: Debug + Send + Sync + Sized + 'static {
 pub(super) struct ReplicatedBranchState<C: BranchSnapshotCodec> {
     pub(super) placement: RuntimeStatePlacement,
     pub(super) generations: PublishedGenerations<C::Published>,
+    pub(super) codec: C,
     replication: CheckpointReplication,
     /// Absent for a state that only encodes or checks a checkpoint.
     catalog: Option<CatalogRegistration>,
@@ -83,14 +87,32 @@ pub(super) struct ReplicatedBranchState<C: BranchSnapshotCodec> {
 }
 
 impl<C: BranchSnapshotCodec> ReplicatedBranchState<C> {
-    /// Retain the codec's initial publication under its exact placement.
+    /// Retain the initial publication of a codec that needs nothing under its exact placement.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "builds the codec's own initial value once, as its branch's \
+                                   state is installed")
+    )]
     pub(super) fn from_generations(
         placement: RuntimeStatePlacement,
         generations: PublishedGenerations<C::Published>,
+    ) -> Self
+    where
+        C: Default,
+    {
+        Self::with_codec(placement, generations, C::default())
+    }
+
+    /// Retain the initial publication `codec` writes under its exact placement.
+    pub(super) fn with_codec(
+        placement: RuntimeStatePlacement,
+        generations: PublishedGenerations<C::Published>,
+        codec: C,
     ) -> Self {
         Self {
             placement,
             generations,
+            codec,
             replication: CheckpointReplication::new(),
             catalog: None,
             held_state: None,
@@ -160,7 +182,20 @@ impl<C: BranchSnapshotCodec> ReplicatedBranchState<C> {
         }
     }
 
+    /// Offer the newest generation the branch task published ahead of its offer: from now on the
+    /// catalog names it to the entity's replicas and the next periodic write owes it to the disk.
+    /// Does nothing when the branch task published none since the last offer.
+    pub(super) fn offer_newest(&self) {
+        let Some(revision) = self.generations.offer_newest() else {
+            return;
+        };
+        if let Some(catalog) = &self.catalog {
+            catalog.record_in_line(self.placement.checkpoint_lineage.current(), revision);
+        }
+    }
+
     /// Ask the branch task to publish only when its live state changed since its last publication.
+    /// `snapshot_requests` is absent once nothing of the branch task is left to ask.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -171,20 +206,27 @@ impl<C: BranchSnapshotCodec> ReplicatedBranchState<C> {
     )]
     pub(super) async fn request_publication(
         &self,
-        snapshot_requests: &mpsc::Sender<ProcessorSnapshotRequest>,
+        snapshot_requests: Option<&mpsc::Sender<ProcessorSnapshotRequest>>,
     ) -> RuntimeStateResult<()> {
         if !self.generations.is_live_dirty() {
             return Ok(());
         }
         let placement = &self.placement;
-        let (response_tx, response_rx) = oneshot::channel();
-        snapshot_requests.send(response_tx).await.map_err(|_| {
+        let unavailable = || {
             RuntimeStateOperationError::checkpoint(format!(
                 "{} '{}' snapshot owner is unavailable",
                 placement.kind.as_str(),
                 placement.identifier.as_str()
             ))
-        })?;
+        };
+        let Some(snapshot_requests) = snapshot_requests else {
+            return Err(unavailable());
+        };
+        let (response_tx, response_rx) = oneshot::channel();
+        snapshot_requests
+            .send(response_tx)
+            .await
+            .map_err(|_| unavailable())?;
         let response = response_rx.await.map_err(|_| {
             RuntimeStateOperationError::checkpoint(format!(
                 "{} '{}' snapshot owner dropped its response",

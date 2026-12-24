@@ -4,7 +4,7 @@
 
 A running graph holds state: the latest row of every branch of a materialized relay, the keys a
 deduplicator remembers, the rows a window retains, the rows a reorderer holds back, the records a
-correlator waits to match, the named state an inferencer carries and the checkpoints of a WASM guest.
+correlator waits to match, the named state an inferencer carries and the saves of a WASM guest.
 State inspection lets an operator and a program read that state while the graph runs. One family
 of Plexus statements, `SHOW <kind> <name> [MATERIALIZED] STATE`, reads it. A complete read has a
 typed `StateInspection` value. WASM state reaches the reader as records while the command runs.
@@ -44,10 +44,10 @@ facts.
 | Engines and infrastructure | The interconnect | The operations a coordinator asks a unit's owner with: one bounded page of a state table for every kind that has one, the WASM state page, and the counts and key catalogs of `DESCRIBE`. |
 | Engines and infrastructure | The continuation codec | The canonical encoding of a read's cursor, per inspected kind, and the sealing that binds it to its read: the key each node derives from the cluster's continuation secret, the sealed token's layout, and opening a token only for the read it was sealed for. |
 | Engines and infrastructure | Consensus | The cluster's continuation secret: 256 random bits replicated to every node, installed when the cluster is first formed and replaced by `ROTATE CONTINUATION SECRET`. |
-| Engines and infrastructure | The WASM host and the guest protocol | Rendering a guest's description of its committed checkpoint on a scratch instance, and the `StateDescription` payload the guest returns. |
+| Engines and infrastructure | The WASM host and the guest protocol | Rendering a guest's description of its newest save on a scratch instance, and the `StateDescription` payload the guest returns. |
 | Vocabulary | The state declaration | For every kind of graph node, each state it keeps, whether the node's work built it or its rows are messages that wait to be sent, the tables it is read as, and the changes each table accepts. |
 | Decisions | The target and the turns of a change | Which units a statement concerns, whether a later schedule still holds the target it was planned for, and the order in which units take their turns while branches move between partitions. |
-| Data plane | The owners of the state | Answering a bounded read: walking the branches of one unit in key order through its partition's branch table, judging the condition, and listing one branch's rows from the materialized relay state, the deduplicator, window and inferencer generations a branch publishes, or the reorderer and correlator branch tasks; and the WASM processor's committed guest-state facts. Changing the rows of one page of a unit's branches, each branch by the task that keeps its rows. |
+| Data plane | The owners of the state | Answering a bounded read: walking the branches of one unit in key order through its partition's branch table, judging the condition, and listing one branch's rows from the materialized relay state, the deduplicator, window and inferencer generations a branch publishes, or the reorderer and correlator branch tasks; and what a WASM processor's branches publish of their guest state. Changing the rows of one page of a unit's branches, each branch by the task that keeps its rows. |
 | Control plane | The inspection coordinator | Planning a read against one committed schedule, turning its condition into the keys it can select, the order in which units are asked and what each may take of the reply, which copy of a moving branch counts, issuing and checking continuations, assembling the reply, and the `DESCRIBE` counts of stateful entities. The licensing policy answers `DESCRIBE LICENSE` the same way. |
 | Control plane | The change coordinator | One statement that changes a table: checking it before any effect, following each unit to the node that runs it, ending it early, and the report of what each partition did. |
 | Edges | The session service and the clients | Encoding the whole reply under the session's limits, the Rust client and the host bindings that keep the typed envelope, the CLI's standalone JSON mode, and the web console, which shows the text projection. |
@@ -94,7 +94,7 @@ state, and `SHOW OPERATIONS` for its waiting operations, both with no domain and
 | `SHOW CORRELATOR ... STATE <table>` | The records each side of a branch waits to match | `left`, `right` |
 | `SHOW WINDOW PROCESSOR ... STATE <table>` | The inputs and metadata each branch's window retains | `rows`, `header`, `accumulators` |
 | `SHOW INFERENCER ... STATE <table>` | The record of state schema fields each branch carries | `header`; `state`, one row per branch with one typed column per state field |
-| `SHOW WASM PROCESSOR ... STATE` | The committed guest-state facts and the guest's description of each checkpoint | None: typed WASM facts on `StateInspectionPage` |
+| `SHOW WASM PROCESSOR ... STATE` | The guest-state facts of each branch, with the revisions of its newest save and of the copies on the disk and each replica, and the guest's description of that save | None: typed WASM facts on `StateInspectionPage` |
 | `DESCRIBE LICENSE` | The published licensing policy | `summary`, `capabilities`, `transitions` (`StateInspectionPage`) |
 | `SHOW OPERATIONS` | The requests for an operation that still wait, and what each waits for | `operations`, `waits` (`StateInspectionPage`) |
 
@@ -264,7 +264,7 @@ at every key of the branch.
 | Inferencer | The record generation the branch published last | `state` and `header`: one row each | The declared fields' bytes of each branch |
 | Reorderer | What the branch task held at the end of its last event | `pending`: route by route, and the rows of a route as they arrived. A row is named by its route and its arrival number, and one held for two routes is two rows | The logical Arrow bytes each route charges against `MAX BATCH SIZE` |
 | Correlator | What the branch task held at the end of its last event | `left` and `right`: the pending records of that side as the side took them. A record is named by its number among those the side ever took | The batches the pending records keep alive, each counted once |
-| WASM processor | The unit's committed guest-state lifetimes, latest reset, recoveries and checkpoint samples, and a scratch render of each returned checkpoint | No rows: `LIMIT` counts branch entries, `branches` counts the selected branches and `rows` is zero | Zero |
+| WASM processor | The unit's committed guest-state lifetimes, latest reset and recoveries, the newest save each branch published with how far its copies have come, and a scratch render of each returned save | No rows: `LIMIT` counts branch entries, `branches` counts the selected branches and `rows` is zero | Zero |
 | License | The published licensing policy revision and its committed usage | The rows of its three sections, always one complete page without a continuation | The sections' bytes |
 
 Published generations are immutable, so a read of a deduplicator, window, inferencer or
@@ -656,7 +656,7 @@ The bytes a guest saves are opaque to Nervix, so a guest describes its own state
 required `nervix_describe_state` export, which writes a `StateDescription`: named sections, each a
 schema and one Arrow IPC batch. For each branch entry a WASM read returns, the branch's owner
 creates a scratch instance from the pinned module, initializes it with the branch's `BranchInit`,
-restores the branch's committed checkpoint, asks for the description and discards the instance.
+restores the branch's newest save, asks for the description and discards the instance.
 The render runs behind the node's data-path semaphore, under the processor's `MAX FUEL`, `MAX MEMORY` and
 `MAX TABLE ELEMENTS`, the host's guest buffer limit and the read's deadline. It never runs on the
 live instance, so it cannot change, delay or fail the branch, and the description lags the live
@@ -664,7 +664,7 @@ instance by at most the callback in progress.
 
 A render that fails is reported in its branch's entry, with the `state description` failure stage,
 or the stage of the operation that failed before it, and its diagnostic. It never latches the live
-instance, fails a checkpoint, reaches the processor's error arms or reaches a session as a runtime
+instance, fails a save, reaches the processor's error arms or reaches a session as a runtime
 error.
 [WASM Processor Guests](./wasm-processor-guests.md#state-description) owns the export, the payload
 and its validation; [Rust WASM Guest SDK](./wasm-guest-sdk.md#describing-state) owns
@@ -684,25 +684,30 @@ from its owner's typed summary, and a unit whose owner cannot answer reports the
 in place of each of them, as in `branches: unavailable (owner_unavailable)`. The processor summaries
 prefix a partitioned unit's lines with its partition, as in `partition 1 rows: 1`, and the
 materialized relay summary with the label of its placement line, as in `partition 1: rows: 1`.
-`DESCRIBE WASM PROCESSOR` reports the default generation, the latest reset and the counts of
-checkpoint stages and recoveries. These summaries read no row, tensor, key or guest value. The
-materialized relay summary uses the owner's stored state when the domain is stopped. A unit that
-has just moved to another node reports `not_ready` until that node has taken it over. While the
-partition count changes, it first asks every owner which keys its unit holds, by their fingerprints,
-and then counts each branch in one unit only, by [the rule a read follows](#partition-transitions).
+`DESCRIBE WASM PROCESSOR` reports the default generation, the latest reset, the counts of branches
+whose copies or saves lag or failed and of recoveries, and the published revision, the persisted
+revision and each replica's. It asks the nodes that execute units of the processor one after
+another, each once for all of its units, and the node counts, so the description holds for any
+number of branches. A node that is gone fails that command, because its metrics are missing too, and
+the reply carries the complete description alone. These summaries read no row, tensor, key or guest
+value. The materialized relay summary uses the owner's stored state when the domain is stopped. A
+unit that has just moved to another node reports `not_ready` until that node has taken it over.
+While the partition count changes, it first asks every owner which keys its unit holds, by their
+fingerprints, and then counts each branch in one unit only, by [the rule a read
+follows](#partition-transitions).
 
 A summary has no time limit, neither per unit nor for the whole command, and never reports
-`deadline`. The serving node asks every unit's owner at the same time and waits for each one for as
-long as it lives: a slow or busy owner costs time, never its counts, and a unit whose owner is gone
-reports `owner_unavailable` at once when the owner is already known to be gone, or once the
-interconnect's liveness or membership ends it. The reply streams typed `DescribeRecord` parts before
-its terminal outcome: first the description that needs no owner, then each unit's summary as soon as
-its owner answers, in the order the answers arrive, and the metrics the owners report. A
-materialized relay whose read had to start over reports a unit again, and its last report stands.
-The terminal outcome carries the complete description, units in unit order, so a reader that takes
-only the final reply sees all of it. A summary changes nothing, so it never admits itself: an
-operator's interrupt, a `CancelRequest`, stops it at once and frees its session, and the command is
-reported as cancelled with no effect. [Client Session
+`deadline`. For every kind but a WASM processor, the serving node asks every unit's owner at the
+same time and waits for each one for as long as it lives: a slow or busy owner costs time, never its
+counts, and a unit whose owner is gone reports `owner_unavailable` at once when the owner is already
+known to be gone, or once the interconnect's liveness or membership ends it. For those kinds the
+reply streams typed `DescribeRecord` parts before its terminal outcome: first the description that
+needs no owner, then each unit's summary as soon as its owner answers, in the order the answers
+arrive, and the metrics the owners report. A materialized relay whose read had to start over reports
+a unit again, and its last report stands. The terminal outcome carries the complete description,
+units in unit order, so a reader that takes only the final reply sees all of it. A summary changes
+nothing, so it never admits itself: an operator's interrupt, a `CancelRequest`, stops it at once and
+frees its session, and the command is reported as cancelled with no effect. [Client Session
 Protocol](./client-session-protocol.md#state-inspection-envelope) owns the records' wire form.
 
 During a repartition, `DESCRIBE PARAMETRIZER` uses the same streaming and cancellation rules.
@@ -1035,7 +1040,7 @@ A read does not provide:
 - a row that began or ended during the read, except by chance: it may appear or not;
 - how much is left: a reply counts only its own rows, and `DESCRIBE` counts the whole state;
 - a cursor cache or a page history;
-- a WASM description fresher than the committed checkpoint, or any guest-state value;
+- a WASM description fresher than the branch's newest save, or any guest-state value;
 - metrics of its own: the command's typed outcome, its `debug` diagnostics and the `DESCRIBE`
   summaries are its observability;
 - state no statement reads yet: the lifecycle of a parametrizer's branches (which branches exist,
@@ -1067,7 +1072,7 @@ arrives. The web console displays those lines as they arrive too. See
 | Cucumber | One- and three-node public scenarios, most of them with interleaved keys of two branches: `tests/features/runtime/state_reads_in_key_order.feature`, which reads the state of every kind to its end in small replies while records arrive and holds each table to its complete rows, checks the order, the branches a condition examines, what ends a continuation, a read that takes many time limits, and a reply that finds a partition moved to another node, one its new node has yet to take over, or a partition count change ended; `state_table_inspection.feature`, `materialized_state_inspection.feature`, `processor_state_inspection.feature`, `published_processor_state_inspection.feature`, `inferencer_state_inspection.feature`, `wasm_state_inspection.feature`, `partition_state_inspection.feature`, `native_binding_inspection.feature` and `state_inspection_continuations.feature`, which hands a continuation back through another node and after its issuer restarts, changes each of its characters, shortens it, uses it with another read and rotates the secret, and looks for every spelling of the secret, before and after a rotation, in command output, every node's metrics and a backup archive. `state_table_changes.feature` deletes keys and records of interleaved branches while events keep arriving, calls statements off half way, and runs them beside an alteration, a stop of the domain, a move, a change of the partition count and a stop of the unit's node. It sends one through the CLI, which Ctrl-C ends, and one through the web console |
 | Shuttle | Continuations sealed while a rotation replaces the secret: each is sealed under one generation, at least its read's, opens under it and no other, and the seal never returns to an earlier secret, so the rotated key is derived once and counts every continuation sealed under it (`shuttle_a_rotation_while_continuations_are_sealed_and_opened_seals_each_under_one_generation`); the branch task's answer to a read, whole batches in arrival order or a refusal after the end, also while a batch is under way, over the production owner and its driver of commands beside a batch (`shuttle_a_branch_inspection_answers_whole_batches_in_arrival_order_or_is_refused_after_the_end`); an answer while a batch waits for room only the answer releases, with a planned stop that waits for that batch and a drop that does not (`shuttle_a_branch_answers_an_inspection_and_takes_a_stop_while_its_batch_waits_for_room`); reads racing the end of a reorderer's key, before its handoff or before its rows arrive as during a domain pause's drain, while every held row leaves once in the order of the key that admitted it and a key that continues keeps them (`shuttle_a_branch_whose_key_ends_releases_every_held_row_once_in_the_order_that_admitted_it`); a partition's table read page by page on its owner's node and on a follower while branches begin, are evicted and expire, which passes a branch that lives throughout exactly once (`shuttle_a_read_in_pages_passes_a_lasting_branch_once_while_others_come_and_go`); a page that waits until its node has taken over the unit it reads and shows the branch tables it walks, whenever each of them comes and also when a later revision replaces one of the partitions (`shuttle_a_page_goes_on_once_its_node_shows_the_tables_it_walks`). The checks of `runtime::state_change::shuttle_tests` run a delete over the production branch task, supervisor and relay state task beside a batch, a publication, the removal of a branch, a planned move, a pause of the domain, the take-over of a record by its new unit, a commit and its own cancellation, and hold it to removing each row at most once and counting exactly the rows that went. [Data-Plane Concurrency](./data-plane-concurrency.md#protocols-and-their-checks) lists them |
 | Turmoil | Materialized pages recovering after a partition and lost stream chunks (`materialized_inspection_pages_recover_after_partition_and_lost_stream_chunks`); between whole nodes, a relay read to its end in small replies while one of its partitions moves, when the reading node learns of the move later than the former owner and when it can no longer reach that former owner (`whole_nodes_read_a_partitioned_relay_to_its_end_while_a_partition_moves`). A delete whose owner is cut off from the node that asked, starts again, or gives the units away reports each key once (`whole_nodes_delete_each_state_row_once_while_its_owner_is_cut_off_restarts_or_gives_it_away`), and one that is called off ends while its owner cannot be reached (`whole_nodes_end_a_called_off_delete_while_the_rows_owner_cannot_be_reached`) |
-| Bolero | The order of branch keys against a reference model, their positions and the ranges a condition seeks (`branch-key-order`, `branch-key-order-conformance`, `branch-key-position`, `branch-key-range`, `branch-table-order`, `branch-table-key-conformance`); pages that together hold every row of a unit once (`state-table-pages`), also while its keys move to the units of another partition count, whoever places them (`state-table-moving-keys`), and every key a deduplicator remembers, also when keys around them are forgotten between two pages (`deduplicator-key-order`); and lossless round trips of the envelope, the published processor sections, both cursor kinds, the page and count messages, the guest's state description on both sides, the host views and the Python enums, with malformed input refused by type (`client-state-inspection`, `client-published-processor-sections`, `state-inspection-cursor`, `wasm-state-inspection-cursor`, `state-inspection-sealed-continuation`, `state-inspection-sealed-continuation-malformed`, `interconnect-state-table-page`, `interconnect-state-table-page-malformed`, `interconnect-state-table-descriptor-room`, `interconnect-state-counts`, `interconnect-state-counts-malformed`, `interconnect-wasm-state-inspection`, `wasm-state-descriptions`, `wasm-host-state-descriptions`, `client-host-inspection-views`, `client-python-inspection-enums`). For a change: the report through the wire, the shared host runtime and the Python and JVM bindings, the messages between nodes, wire and messages with damaged input too, and the rounds a statement makes over the units of a partition transition against a model of the keys (`client-wire-state-change`, `client-wire-state-change-malformed`, `client-host-state-change`, `client-python-state-change`, `client-jvm-state-change`, `interconnect-state-change`, `interconnect-state-change-malformed`, `state-change-rounds`) |
+| Bolero | The order of branch keys against a reference model, their positions and the ranges a condition seeks (`branch-key-order`, `branch-key-order-conformance`, `branch-key-position`, `branch-key-range`, `branch-table-order`, `branch-table-key-conformance`); pages that together hold every row of a unit once (`state-table-pages`), also while its keys move to the units of another partition count, whoever places them (`state-table-moving-keys`), and every key a deduplicator remembers, also when keys around them are forgotten between two pages (`deduplicator-key-order`); and lossless round trips of the envelope, the published processor sections, both cursor kinds, the page and count messages, the guest's state description on both sides, the host views and the Python enums, with malformed input refused by type (`client-state-inspection`, `client-published-processor-sections`, `state-inspection-cursor`, `wasm-state-inspection-cursor`, `state-inspection-sealed-continuation`, `state-inspection-sealed-continuation-malformed`, `interconnect-state-table-page`, `interconnect-state-table-page-malformed`, `interconnect-state-table-descriptor-room`, `interconnect-state-counts`, `interconnect-state-counts-malformed`, `interconnect-wasm-state-inspection`, `interconnect-wasm-state-inspection-malformed`, `wasm-state-descriptions`, `wasm-host-state-descriptions`, `client-host-inspection-views`, `client-python-inspection-enums`). For a change: the report through the wire, the shared host runtime and the Python and JVM bindings, the messages between nodes, wire and messages with damaged input too, and the rounds a statement makes over the units of a partition transition against a model of the keys (`client-wire-state-change`, `client-wire-state-change-malformed`, `client-host-state-change`, `client-python-state-change`, `client-jvm-state-change`, `interconnect-state-change`, `interconnect-state-change-malformed`, `state-change-rounds`) |
 | Kani | The decision about a branch whose state moved between two units while a change ran, or of which two units each have a state of their own, for up to three visits of its key and every pair of starts: a state is changed exactly when no visit changed it before, and no branch is passed over that nobody changed (`moved-key-claimed`, `moved-key-own`, `moved-key-unknown-origin`, `moved-key-without-state`) |
 | Chaos | Every `SHOW ... STATE` family read through the packaged CLI while the three-node `owner-crash` fault kills the state owner and it recovers ([State Inspection During Failover](./cluster-chaos.md#state-inspection-during-failover)) |
 | Benchmark | `just bench-state-inspection`: the cost a concurrent reader adds to a materialized relay owner and a window branch, at the default row bound and near the session transfer bound; `just bench-processor-branches`: what a junction's, a reorderer's and a correlator's branch task spends on each batch, the ready copy included; `just bench-state-units`: what a whole deduplicator unit and a whole materialized relay unit spend on each batch while no change runs on them |
