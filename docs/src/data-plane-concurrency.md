@@ -3509,11 +3509,12 @@ four to six and keys move both ways. Whatever replaces a partition's service or 
 of the registry for a planned move or a backup, takes the turn before the owner, so none of them
 meets a half-done claim of that partition. A maintenance pass keeps the turn for all its keys. It
 ends after the key in hand once its node begins a quiesced backup's copy, which needs the turn. An
-installation that leaves the partition with its owner takes the owner alone, and a node that puts
-back what a failed schedule changed leaves such a partition as it is. So neither waits for the
-answer of another partition. A claim under way can wait for that answer as long as the other
-partition's node cannot be reached, and the rest of the schedule, other domains included, would
-wait for that node too. The claim ends in the same owner, which it reads anew at each step.
+installation that leaves the partition with its owner takes the owner alone. So does a node that
+puts back what a failed schedule changed of such a partition: its branch limit, its idle lifetime
+and the nodes that follow its table. Neither waits for the answer of another partition. A claim
+under way can wait for that answer as long as the other partition's node cannot be reached, and the
+rest of the schedule, other domains included, would wait for that node too. The claim ends in the
+same owner, which it reads anew at each step.
 
 The claiming partition asks the owner that its node's service of the other partition names, as every
 question about that partition does. A node installs these services before the domain's execution and
