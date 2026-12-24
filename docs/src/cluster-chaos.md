@@ -6621,7 +6621,7 @@ A few soak entries need explanation:
   6 minutes 52 seconds.
 - **`wasm-replica-loss`.** The chaos reproduction of [State Replication
   05](https://app.clickup.com/t/1k5v1m77hg0), so a WASM processor that waits for a replica, and
-  loses records with it, cannot return unnoticed. It joins soak shard 4 with 15 minutes. On a
+  loses records with it, cannot return unnoticed. It joins soak shard 1 with 15 minutes. On a
   heavily loaded developer worker, the run against the image of the base revision took ten and a
   half minutes, almost seven of them the verifier self-check, which a suite runs once for every
   entry. The first runs on the CI worker against the image of the fix measure it again.
