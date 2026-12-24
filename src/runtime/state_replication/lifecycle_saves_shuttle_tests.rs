@@ -4,11 +4,13 @@
 //! Layer: test harness.
 //! - **Owns.** The ordering invariants of a save, of an offer and of a later history of the same
 //!   owner: the node ends up holding the saved lifecycle in the later history and offering it
-//!   there, and an offer made there finds the unit's assignment in it. A restore that waits for a
-//!   lifecycle is woken by a save only once it can read what was saved.
+//!   there, an offer made there finds the unit's assignment in it, and the store keeps the saved
+//!   lifecycle whatever a replica's question has it keep at the same time. A restore that waits for
+//!   a lifecycle is woken by a save only once it can read what was saved.
 //! - **Depends on.** The production save, the production installation of owner histories and the
 //!   server Shuttle runner.
-//! - **Must not know.** What a lifecycle names, branch tasks, the interconnect or stable storage.
+//! - **Must not know.** What a lifecycle names, branch tasks, the interconnect or the database that
+//!   keeps a lifecycle.
 
 #![cfg_attr(
     nervix_lint,
@@ -17,21 +19,23 @@
 
 use std::collections::BTreeSet;
 
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_checkpoint_replication::AnnouncerStep;
 use nervix_model_harness::shuttle::check_interleavings;
-use nervix_models::{
-    CheckpointRevision, ClusterNodeName, ClusterSchedule, DomainNodeRef, ModelKind, ModelName, Unit,
-};
+use nervix_models::{ClusterNodeName, ClusterSchedule, DomainNodeRef, ModelKind, ModelName, Unit};
+use nervix_primitives::sync::blocking::Mutex;
 
 use super::*;
 use crate::{
     registry::PlannedClusterRevision,
     runtime::{
         RuntimeStateKind,
+        branch_lifecycle_state::LifecycleReach,
         test_fixtures::{domain, install_unpaced_test_domain, named, scheduled_single_partition},
     },
 };
+
+const MODEL_TASK_JOINS: &str = "a model task panic fails the whole execution";
 
 /// The owner history the unit's run begins in.
 const FIRST_HISTORY: CheckpointLineage = CheckpointLineage::new(10);
@@ -113,15 +117,19 @@ impl OwnedUnit {
         );
     }
 
-    /// Saves lifecycle `number`, as the unit's run does.
-    fn save(&self, number: u64) {
-        let formed = PersistedRuntimeStateEntry {
+    /// Lifecycle `number` as the unit's run forms it now.
+    fn formed(&self, number: u64) -> PersistedRuntimeStateEntry {
+        PersistedRuntimeStateEntry {
             lineage: self.placement.checkpoint_lineage.current(),
             lsm: number,
             payload: Vec::new(),
-        };
+        }
+    }
+
+    /// Saves lifecycle `number`, as the unit's run does.
+    fn save(&self, number: u64) {
         self.runtime
-            .persist_branch_lru_snapshot(self.placement.clone(), formed)
+            .persist_branch_lru_snapshot(self.placement.clone(), self.formed(number))
             .expect("no other owner's lifecycle stands in the way of the save");
     }
 
@@ -266,6 +274,155 @@ fn a_lifecycle_saved_beside_a_restore_that_waits_for_one() {
             .assured("a model task panic fails the whole execution");
         unit.end_announcers().await;
     });
+}
+
+/// What survives a crash of the modeled node of one unit's lifecycle. Like the node's store, it
+/// never lets a lifecycle give way to one of an earlier revision.
+#[derive(Default)]
+struct ModelStore {
+    kept: Mutex<Option<CheckpointRevision>>,
+}
+
+impl ModelStore {
+    fn kept(&self) -> CheckpointRevision {
+        (*self.kept.lock()).assured("the model stores a lifecycle before its tasks start")
+    }
+}
+
+impl LifecycleStore for ModelStore {
+    fn kept_revision(
+        &self,
+        _placement: &RuntimeStatePlacement,
+    ) -> error_stack::Result<Option<CheckpointRevision>, RuntimePersistenceError> {
+        Ok(*self.kept.lock())
+    }
+
+    fn keep(
+        &self,
+        _placement: &RuntimeStatePlacement,
+        lifecycle: &PersistedRuntimeStateEntry,
+    ) -> error_stack::Result<bool, RuntimePersistenceError> {
+        let mut kept = self.kept.lock();
+        if kept.is_some_and(|kept| kept > lifecycle.revision()) {
+            return Ok(false);
+        }
+        *kept = Some(lifecycle.revision());
+        Ok(true)
+    }
+}
+
+/// Which of a unit's own saves stores a lifecycle.
+#[derive(Debug, Clone, Copy)]
+enum StoringSave {
+    /// The unit's loop saves its branches as they are now.
+    OfTheLoop,
+    /// A save beside the loop, which holds the lifecycle before it stores it.
+    BesideTheLoop,
+}
+
+impl StoringSave {
+    const ALL: [Self; 2] = [Self::OfTheLoop, Self::BesideTheLoop];
+
+    /// Saves lifecycle [`SAVED`] of `unit` in `store`.
+    fn store(
+        self,
+        unit: &OwnedUnit,
+        store: &ModelStore,
+    ) -> error_stack::Result<(), BranchLruSnapshotError> {
+        let placement = &unit.placement;
+        let formed = unit.formed(SAVED);
+        match self {
+            Self::OfTheLoop => {
+                unit.runtime
+                    .save_branch_lru_snapshot(Some(store), placement.clone(), formed)
+            }
+            Self::BesideTheLoop => {
+                let lifecycle = unit.lifecycle();
+                let saved = StdArc::new(BranchLifecycleCheckpoint::new(formed));
+                lifecycle.install_own(&saved, &placement.checkpoint_lineage, LifecycleReach::Node);
+                let written = store
+                    .keep(placement, saved.snapshot())
+                    .change_context(BranchLruSnapshotError::Persist { lsm: SAVED })?;
+                settle_stored_lifecycle(store, placement, &lifecycle, saved.revision(), written)
+            }
+        }
+    }
+}
+
+/// A unit saves its lifecycle without a key it forgot, while a later history of the same owner
+/// begins and its node answers a replica. The lifecycle held before still names the key, and it goes
+/// on into the later history until the saved one takes its place. An answer that has just read it
+/// there stores it, because the store holds nothing of the later history yet. The saved one, stored
+/// in the earlier history, would give way to it, and a crash would bring the key back after its
+/// forget was confirmed. So once a save has ended, the store keeps what was saved, whatever else it
+/// is asked to keep.
+///
+/// The later history begins with the two steps of its installation that a save can meet: the unit's
+/// placement names it, and then the held lifecycles go on into it. The answer follows at once. Put
+/// into the complete installation, which the checks above run, these steps lie so far apart that
+/// hardly any schedule fits them all into the short while a save leaves them.
+fn a_lifecycle_stored_as_a_later_owner_history_begins(save: StoringSave) {
+    shuttle::future::block_on(async move {
+        let unit = OwnedUnit::new();
+        let store = Arc::new(ModelStore::default());
+        unit.runtime
+            .save_branch_lru_snapshot(
+                Some(&*store),
+                unit.placement.clone(),
+                unit.formed(SAVED - 1),
+            )
+            .expect("nothing stands in the way of the unit's first save");
+        let lifecycle = unit.lifecycle();
+
+        let saving = nervix_primitives::task::spawn({
+            let unit = unit.clone();
+            let store = Arc::clone(&store);
+            async move {
+                let ended = save.store(&unit, &store);
+                if ended.is_ok() {
+                    assert_eq!(
+                        store.kept().lsm,
+                        SAVED,
+                        "{save:?} ended while a crash would bring the lifecycle before it back"
+                    );
+                }
+                ended
+            }
+        });
+        unit.placement.checkpoint_lineage.store(LATER_HISTORY);
+        lifecycle.advance_lineage(LATER_HISTORY);
+        // What a replica's question has the node do where its store is behind.
+        let held = lifecycle
+            .held()
+            .assured("the node holds the unit's first lifecycle");
+        if store.kept() < held.newest.revision() {
+            store
+                .keep(&unit.placement, held.newest.snapshot())
+                .assured("the modeled store takes every write");
+        }
+        let ended = saving.await.assured(MODEL_TASK_JOINS);
+        unit.end_announcers().await;
+
+        match ended {
+            Ok(()) => assert_eq!(
+                store.kept().lsm,
+                SAVED,
+                "the store let the lifecycle {save:?} saved give way to the one before it"
+            ),
+            // The unit's loop learns that the store refused its lifecycle, and saves it again.
+            Err(error) => assert!(
+                matches!(save, StoringSave::OfTheLoop),
+                "a save beside the loop goes on into the later history, found {error:?}"
+            ),
+        }
+    });
+}
+
+#[test]
+fn shuttle_a_lifecycle_stored_as_a_later_owner_history_begins_is_the_one_the_store_keeps() {
+    for save in StoringSave::ALL {
+        check_interleavings(move || a_lifecycle_stored_as_a_later_owner_history_begins(save));
+    }
 }
 
 #[test]
