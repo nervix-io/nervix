@@ -578,7 +578,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-slow-replica` | The option rules of [slow-replica](#slow-replica), its overlay, its graph and where each part runs, the results it expects, its readings of the checkpoints and of the hold, when a run held them as it means to, when the output has settled, and its verdict on an exact ledger and on rows the source sent again. Also the size rule of the storage stall |
 | `just test-chaos-kept-connections` | The option rules of [kept-connections](#kept-connections), its record generator, its statements and alterations, its client against a stub endpoint that refuses an upgrade, answers a frame as failed, reads two frames before it answers the first, sends a ping, refuses a post or leaves it without an answer, and closes connections in every way the client tells apart, what it reads from the client's ledger and the node logs, how it limits the pause of its alterations, when a run exercised what it is for, and its verdict on connections that lasted, closed connections, a refused upgrade and post, untrue answers and refusals, frames the endpoint called off, a frame that failed, one without an answer, a lost, repeated and overtaking record, and a refused statement and alteration |
 | `just test-chaos-crowded-relays` | The option rules of [crowded-relays](#crowded-relays), its record generator, its graph and where each part runs, its readings of the small server, when the output has settled, and its verdict on an exact delivery, on lost records with failed acknowledgements and on a record delivered twice |
-| `just test-chaos-many-rows` | The option rules of [many-rows](#many-rows), its record generator and that a burst is too long to describe but not too large to send, its graph and where each part runs, what it reads about the batches each source handed on, when the output has settled, and its verdict on an exact delivery, on two lost bursts with failed acknowledgements and on a part delivered twice |
+| `just test-chaos-many-rows` | The option rules of [many-rows](#many-rows), that its baseline load outlasts the wait for the output, its record generator and that a burst is too long to describe but not too large to send, its graph and where each part runs, what it reads about the batches each source handed on, when the output has settled, and its verdict on an exact delivery, on two lost bursts with failed acknowledgements and on a part delivered twice |
 | `just test-chaos-hostname-handover` | The option rules of [hostname-handover](#hostname-handover), the graphs, plan, routes and records it derives, its client's routes mode against a stub endpoint, the revisions it reads from node logs, the runs that count as exercised, and its verdict on one clean switch, posts under way at the switch, a path of either owner outside its time, a gap, a release a connected node did not install, a record another domain took, a record lost, repeated or delivered although it was refused, an unanswered post and a refused statement |
 | `just verify-chaos-clock ARGS` | The clock verifier over retained observer transcripts |
 | `just coverage-chaos-*` | The same controls under kcov, keeping their shell coverage under `target/chaos-*-coverage/` |
@@ -5486,15 +5486,17 @@ that node-3 can describe at once. A run without them fails as an observation fai
 
 **On the base revision.** None of the 520,000 records arrived. Node-3 gave its own batch up as soon
 as it had to describe it, so the source without acknowledgements lost its whole burst at once. The
-acknowledged source sent its burst three times. Each time node-3 refused the description, the sender
-asked again until its 30 seconds were over, and the source was told that its records had failed. The
-red run expects both symptoms.
+other batch never got further than its description. Node-3 refused it, and node-2 asked again and
+again until the run had waited its 240 seconds. The acknowledged source learned nothing until then,
+because a delivery may stay undecided for five minutes. So the red run expects only
+`missing-records`.
 
 **Evidence.** `many-rows/` keeps the owners in `placement.txt`, the observations in `settle.ndjson`,
 every node's metrics before and after the burst, the negative-outcome counters and `delivery.json`.
 `results/many-rows-progress.json` summarizes them. `just test-chaos-many-rows` checks the option
-rules, the record generator, the graph and its placement, how the run reads what each source handed
-on, when the output has settled and the verdict, without Docker.
+rules, that the baseline load outlasts the wait for the output, the record generator, the graph and
+its placement, how the run reads what each source handed on, when the output has settled and the
+verdict, without Docker.
 
 ### Keeping Two Saves Apart
 
@@ -6317,10 +6319,10 @@ A few soak entries need explanation:
 - **`many-rows`.** The chaos reproduction of [Node Memory
   38](https://app.clickup.com/t/1k5v1m797f0), so a node that gives a batch up because the batch has
   too many rows to describe at once cannot return unnoticed. It joins shard 13, the lightest, with 12
-  minutes. On a developer worker, a run against the image of the base revision took just over four
-  minutes without the verifier self-check, which a suite runs once for every entry. Two and a half of
-  them went to the wait for records that never arrive there. The first runs on the CI worker against
-  the image of the fix measure it again.
+  minutes. On a loaded developer worker, a run against the image of the base revision took just over
+  six and a half minutes without the verifier self-check, which a suite runs once for every entry.
+  Four of them went to the wait for records that never arrive there. The first runs on the CI worker
+  against the image of the fix measure it again.
 - **`stopped-confirmations`.** The chaos reproduction of [Graceful stop: Kafka consumer group had no
   committed offset 10s after STOP delivered every payload](https://app.clickup.com/t/1k5v1m797b5),
   so a stop that ends before the source heard of its records cannot return unnoticed. It joins soak
