@@ -466,6 +466,36 @@ async fn a_branch_a_former_holder_counted_counts_no_second_time() {
     );
 }
 
+/// The unit that was visited first had rows of its own for the branch, so the ones here are others.
+#[nervix_primitives::test]
+async fn a_branch_with_rows_of_the_units_own_counts_though_another_unit_counted_it() {
+    let ordered = in_order(5);
+    let visits = RangeVisits::of(&[HolderVisit {
+        holder: Unit::partition(1),
+        start: holder_start(4),
+        keys: vec![
+            visited(&ordered[0], KeyVisit::Settled),
+            visited(&ordered[1], KeyVisit::Settled),
+        ],
+    }]);
+    let mut page = page_of(&table(5), ALL).await;
+    page.has_own_rows(1);
+    page.changed(0, 3);
+    page.changed(1, 2);
+    for position in page.open().collect::<Vec<_>>() {
+        page.elsewhere(position);
+    }
+    assert_eq!(
+        page.finish(UNIT, &visits, None).counts,
+        StateChangeCounts {
+            branches_examined: 1,
+            branches_changed: 1,
+            rows_changed: 2,
+            rows_in_flight: 0,
+        }
+    );
+}
+
 #[test]
 fn the_pages_of_held_keys_cover_each_key_once_and_say_which_was_the_last() {
     let count = u32::try_from(BRANCHES_PER_PAGE)

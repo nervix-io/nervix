@@ -161,13 +161,19 @@ enum BranchEnd {
 struct PageBranch {
     /// Nothing for the one execution of an unparametrized graph node.
     key: Option<BranchKey>,
+    /// Whether the unit's rows of the branch are its own, whatever other units have of the branch.
+    own_rows: bool,
     /// How the branch's change ended, once it did.
     end: Option<BranchEnd>,
 }
 
 impl PageBranch {
     fn of(key: Option<BranchKey>) -> Self {
-        Self { key, end: None }
+        Self {
+            key,
+            own_rows: false,
+            end: None,
+        }
     }
 
     fn fingerprint(&self) -> Option<BranchKeyFingerprint> {
@@ -380,6 +386,12 @@ impl ChangePage {
             .map(|(position, _)| position)
     }
 
+    /// Records that the rows the unit has of the branch at `position` are its own, so a unit that
+    /// changed the branch before cannot have counted them.
+    pub(super) fn has_own_rows(&mut self, position: usize) {
+        self.branches[position].own_rows = true;
+    }
+
     /// Records that the branch at `position` has no selected row left, after `rows` of them went.
     pub(super) fn changed(&mut self, position: usize, rows: u64) {
         self.branches[position].end = Some(BranchEnd::Changed { rows });
@@ -507,7 +519,8 @@ impl ChangePage {
     /// A branch that a unit of `visits` settled is counted there with the rows it lost there. When
     /// that unit gave the branch away and then started anew with its own copy, the copy here has
     /// the same rows and loses them too, and neither they nor the branch count again. A failure
-    /// here is named all the same, since the rows it leaves are the branch's.
+    /// here is named all the same, since the rows it leaves are the branch's. Rows that are the
+    /// unit's own are none of those another unit counted, so the branch counts here as well.
     fn tally(&self, unit: Unit, visits: &RangeVisits, reached: usize) -> PageTally {
         let mut tally = PageTally {
             counts: StateChangeCounts::default(),
@@ -515,7 +528,7 @@ impl ChangePage {
         };
         for (index, branch) in self.branches.iter().enumerate() {
             let examined = index < reached;
-            let counted_before = visits.of_key(&branch.key).settled();
+            let counted_before = !branch.own_rows && visits.of_key(&branch.key).settled();
             match branch.end {
                 None | Some(BranchEnd::Elsewhere) => {}
                 Some(BranchEnd::Changed { rows }) => {

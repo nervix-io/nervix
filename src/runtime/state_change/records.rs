@@ -221,7 +221,15 @@ impl RelayRecordsChange<'_> {
         let mut found = Vec::with_capacity(positions.len());
         for (position, place) in positions.into_iter().zip(places) {
             match place {
-                StatePlace::Here(record) => found.push(FoundRecord { position, record }),
+                StatePlace::Here { state, own } => {
+                    if own {
+                        page.has_own_rows(position);
+                    }
+                    found.push(FoundRecord {
+                        position,
+                        record: state,
+                    });
+                }
                 StatePlace::Absent => page.absent(position),
                 StatePlace::Elsewhere => page.elsewhere(position),
             }

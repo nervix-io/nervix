@@ -678,9 +678,10 @@ next row arrives there, and a relay's record can move without one. Two units ask
 could both find the branch, or neither.
 
 So the statement goes through the branches in ranges of their fingerprints, and takes each range in
-the order the state can move. A branch moves at most once in a transition and never back, so it is
-changed once wherever its state lies when its turn comes. For example, while `by_tenant` grows from
-four partitions to eight, partition 1 holds the branch `beta` for partition 5:
+the order the state can move. Where the count places the keys, a branch moves at most once in a
+transition and never back, so it is changed once wherever its state lies when its turn comes. For
+example, while `by_tenant` grows from four partitions to eight, partition 1 holds the branch `beta`
+for partition 5:
 
 1. The units that hold branches for other partitions go first. Partition 1 changes `beta`, and
    answers which branches it settled and which had left it before their turn, up to 1,024 at a time.
@@ -692,6 +693,15 @@ Each answer names the start of the unit that gave it. The claim that takes a bra
 start that released it, so the new unit can tell a branch that was settled before it left from one
 that came another way.
 
+With [inherited partitions](./partitioned-branches.md#inherited-partitions) the producer places the
+keys, and only a record shows where one belongs. While older and newer records of `beta` are read
+side by side, two units can each have a `beta` of their own, with rows of their own. The statement
+changes both. Every unit goes first, with the branches it holds until a record shows where they
+belong, and every unit goes second, with the ones a record gave it. The reply counts `beta` in each
+of the two partitions, with the rows it lost there. A relay's consumer reads the newest record of a
+key, so once that one is deleted, it reads the older record of the other unit if the condition left
+it.
+
 A relay's old unit keeps its copy of a record until the new unit has stored its own, and a consumer
 that finds no record in the new unit reads the old copy. A record is therefore deleted in its new
 unit only once the old unit has forgotten its copy. Otherwise the deleted record would come back.
@@ -699,8 +709,10 @@ unit only once the old unit has forgotten its copy. Otherwise the deleted record
 A unit that is being handed to another node takes no branch over meanwhile. The branch stays in the
 unit that holds it until the handover has ended, and the statement waits for it.
 
-Each range waits for its slowest unit. If the units on both sides of one branch's move start anew in
-the moment between the take-over and the old unit's forgetting, the branch can be skipped. A `SHOW`
+Each range waits for its slowest unit. A unit that starts anew no longer knows which branches it took
+over. If the units on both sides of one branch's move start anew in the moment between the take-over
+and the old unit's forgetting, the branch can be skipped. With inherited partitions, the same can
+happen to a branch that two units have, when one of them starts anew between its two turns. A `SHOW`
 with the same condition lists what is left.
 
 ### Ending A Change Early
@@ -848,7 +860,7 @@ arrives. The web console displays those lines as they arrive too. See
 | Shuttle | Continuations sealed while a rotation replaces the secret: each is sealed under one generation, at least its read's, opens under it and no other, and the seal never returns to an earlier secret, so the rotated key is derived once and counts every continuation sealed under it (`shuttle_a_rotation_while_continuations_are_sealed_and_opened_seals_each_under_one_generation`); the branch task's answer to a read, whole batches in arrival order or a refusal after the end, also while a batch is under way, over the production owner and its driver of commands beside a batch (`shuttle_a_branch_inspection_answers_whole_batches_in_arrival_order_or_is_refused_after_the_end`); an answer while a batch waits for room only the answer releases, with a planned stop that waits for that batch and a drop that does not (`shuttle_a_branch_answers_an_inspection_and_takes_a_stop_while_its_batch_waits_for_room`); reads racing the end of a reorderer's key, before its handoff or before its rows arrive as during a domain pause's drain, while every held row leaves once in the order of the key that admitted it and a key that continues keeps them (`shuttle_a_branch_whose_key_ends_releases_every_held_row_once_in_the_order_that_admitted_it`). The checks of `runtime::state_change::shuttle_tests` run a delete over the production branch task, supervisor and relay state task beside a batch, a publication, the removal of a branch, a planned move, a pause of the domain, the take-over of a record by its new unit, a commit and its own cancellation, and hold it to removing each row at most once and counting exactly the rows that went. [Data-Plane Concurrency](./data-plane-concurrency.md#protocols-and-their-checks) lists them |
 | Turmoil | Materialized pages recovering after a partition and lost stream chunks (`materialized_inspection_pages_recover_after_partition_and_lost_stream_chunks`). A delete whose owner is cut off from the node that asked, starts again, or gives the units away reports each key once (`whole_nodes_delete_each_state_row_once_while_its_owner_is_cut_off_restarts_or_gives_it_away`), and one that is called off ends while its owner cannot be reached (`whole_nodes_end_a_called_off_delete_while_the_rows_owner_cannot_be_reached`) |
 | Bolero | Lossless round trips of the envelope, the published processor sections, both cursor kinds, the three page messages, the guest's state description on both sides, the host views and the Python enums (`client-state-inspection`, `client-published-processor-sections`, `state-inspection-cursor`, `wasm-state-inspection-cursor`, `state-inspection-sealed-continuation`, `state-inspection-sealed-continuation-malformed`, `interconnect-state-inspection`, `interconnect-processor-state-inspection`, `interconnect-wasm-state-inspection`, `wasm-state-descriptions`, `wasm-host-state-descriptions`, `client-host-inspection-views`, `client-python-inspection-enums`). For a change: the report through the wire, the shared host runtime and the Python and JVM bindings, the messages between nodes, wire and messages with damaged input too, and the rounds a statement makes over the units of a partition transition against a model of the keys (`client-wire-state-change`, `client-wire-state-change-malformed`, `client-host-state-change`, `client-python-state-change`, `client-jvm-state-change`, `interconnect-state-change`, `interconnect-state-change-malformed`, `state-change-rounds`) |
-| Kani | The decision about a branch whose state moved between two units while a change ran, for up to three visits of its key and every pair of starts: the state is changed exactly when no visit changed it before, and no branch is passed over that nobody changed (`moved-key-claimed`, `moved-key-unknown-origin`, `moved-key-without-state`) |
+| Kani | The decision about a branch whose state moved between two units while a change ran, or of which two units each have a state of their own, for up to three visits of its key and every pair of starts: a state is changed exactly when no visit changed it before, and no branch is passed over that nobody changed (`moved-key-claimed`, `moved-key-own`, `moved-key-unknown-origin`, `moved-key-without-state`) |
 | Chaos | Every `SHOW ... STATE` family read through the packaged CLI while the three-node `owner-crash` fault kills the state owner and it recovers ([State Inspection During Failover](./cluster-chaos.md#state-inspection-during-failover)) |
 | Benchmark | `just bench-state-inspection`: the cost a concurrent reader adds to a materialized relay owner and a window branch, at the default row bound and near the session transfer bound; `just bench-processor-branches`: what a junction's, a reorderer's and a correlator's branch task spends on each batch, the ready copy included; `just bench-state-units`: what a whole deduplicator unit and a whole materialized relay unit spend on each batch while no change runs on them |
 | Client conformance | The Python, Ruby and JVM suites' cluster-tier inspection tests and the C suite's contract read the typed envelope through each binding, and the report of a change in which one branch failed, one that was cancelled and one that applied |

@@ -19,7 +19,7 @@ use std::{collections::BTreeMap, num::NonZeroU16};
 
 use error_stack::Report;
 use futures_util::FutureExt as _;
-use nervix_branches::ClaimOrigin;
+use nervix_branches::{ClaimOrigin, KeyHold, StateOrigin};
 use nervix_interconnect::{
     PartitionClaimOutcome, PartitionClaimStep, RemoteOperationFailure,
     state_change::{HolderVisit, VisitedKey},
@@ -41,7 +41,7 @@ use crate::runtime::{
     processor_branch_task::ProcessorBranchInput,
     processor_partition_moves::{ClaimProgressOutcome, HolderKeyRequest, ProcessorBranchSlot},
     state_change::{
-        lookup::{BranchLookup, StatePlace, UnitBranch},
+        lookup::{BranchLookup, StateKeeper as _, StatePlace, UnitBranch, UnitBranches},
         moves::{RangeVisits, VisitedKeys},
     },
     test_fixtures::{
@@ -227,6 +227,16 @@ impl RepartitionedUnit {
     /// count places in another one.
     fn end_transition(&mut self) {
         self.fixture.template.partition_transition = None;
+    }
+
+    /// Has an external producer place the keys, under both counts.
+    fn inherit_partitions(&mut self) {
+        let inherited = |count| {
+            RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Inherited(count))
+        };
+        self.transition.current = inherited(PARTITIONS);
+        self.transition.previous = inherited(FORMER_PARTITIONS);
+        self.fixture.template.partition_transition = Some(self.transition.clone());
     }
 
     /// Divides the relays the unit's processor feeds by `partitioning`.
@@ -695,6 +705,24 @@ impl<'unit> DrivenClaims<'unit> {
     fn progress(&mut self, progress: ClaimProgress) -> ClaimProgressOutcome {
         self.moves
             .progress(&self.context, &self.template, &mut self.instances, progress)
+    }
+
+    /// Where the branch of `key` came from, as the unit tells a statement, while it has the branch
+    /// and nothing moves it.
+    fn origin_of(&mut self, key: &BranchKey) -> Option<StateOrigin> {
+        let branches = UnitBranches {
+            runtime: &self.unit.runtime,
+            domain: &self.unit.domain,
+            template: &self.template,
+            instances: &self.instances,
+            restoring: false,
+            building: None,
+            moves: Some(&mut self.moves),
+        };
+        match branches.hold(&Some(key.clone())) {
+            KeyHold::Held { origin, .. } => Some(origin),
+            KeyHold::Moving | KeyHold::GivenAway | KeyHold::NotHeld => None,
+        }
     }
 
     /// Parks a row of `key`, whose catalog names it, and installs the branch its claim brings.
@@ -1387,6 +1415,53 @@ async fn only_a_direct_count_tells_a_unit_which_keys_left_it() {
     assert!(!unit.fixture.template.has_moved_away(&beta));
 }
 
+/// Only a record tells a unit that a key which inherits its partition belongs there. A branch the
+/// unit brought along is one it may hold for another unit until then, and its own from then on,
+/// whatever other units have for the key. A branch it took over names where it came from.
+#[nervix_primitives::test]
+async fn a_branch_is_the_units_own_once_a_record_of_its_inherited_key_arrived() {
+    let [beta, zeta] = [tenant("beta"), tenant("zeta")];
+    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    unit.inherit_partitions();
+    let instances = unit.restored_branches(&[(&beta, 3)]).await;
+    let mut claims = DrivenClaims::begin(&unit, instances);
+    assert_eq!(claims.origin_of(&beta), Some(StateOrigin::Unknown));
+
+    assert!(
+        claims.admit(&beta, 20).is_none(),
+        "the unit asks first whether another unit has the key"
+    );
+    assert_eq!(claims.origin_of(&beta), None, "the key is on its way");
+    let located = claims.progress(ClaimProgress::Located {
+        key: beta.clone(),
+        result: Ok(None),
+    });
+    assert_eq!(located.released.len(), 1);
+    assert_eq!(claims.origin_of(&beta), Some(StateOrigin::Own));
+
+    claims.install(&zeta, 4).await;
+    assert_eq!(
+        claims.origin_of(&zeta),
+        Some(StateOrigin::Claimed(ClaimOrigin {
+            holder: HOLDER,
+            start: holder_start(1),
+        }))
+    );
+}
+
+/// Where the count places the keys, one unit at most holds a key for another, so a unit never needs
+/// to tell a branch of its own from one it took over before it started anew.
+#[nervix_primitives::test]
+async fn a_direct_count_leaves_the_origin_of_a_restored_branch_unknown() {
+    let beta = tenant("beta");
+    let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let instances = unit.restored_branches(&[(&beta, 3)]).await;
+    let mut claims = DrivenClaims::begin(&unit, instances);
+
+    assert!(claims.admit(&beta, 20).is_some());
+    assert_eq!(claims.origin_of(&beta), Some(StateOrigin::Unknown));
+}
+
 /// A unit that restored no key another unit may hold owes no forget, so it reads its catalog only
 /// when an input asks for it.
 #[nervix_primitives::test]
@@ -1505,7 +1580,10 @@ async fn a_frozen_unit_takes_in_a_key_a_statement_asked_for_only_once_its_freeze
     assert!(
         matches!(
             places.as_slice(),
-            [StatePlace::Here(UnitBranch::Running { .. })]
+            [StatePlace::Here {
+                state: UnitBranch::Running { .. },
+                own: false,
+            }]
         ),
         "the statement finds the key's branch where it belongs"
     );

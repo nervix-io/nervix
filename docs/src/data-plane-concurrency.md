@@ -3755,7 +3755,7 @@ on once it runs. It looks once more after it counted its step as the unit's work
 to rest in between, the page takes the step back and waits. If not, the step was counted first, and
 the drain sees it.
 
-**Partition transitions.** A key's state is then found under one of four conditions, which the unit's
+**Partition transitions.** A key's state is then found under one of five conditions, which the unit's
 task decides for each key from its own records and from what the units that held the key before told
 the statement:
 
@@ -3764,6 +3764,10 @@ the statement:
   leaves it alone. The claim's origin and the start under which the holder settled the branch tell
   the two apart. A holder that settled it at that start or an earlier one did so before it released
   the state.
+- The state is the unit's own, which only a key that inherits its partition can have in two units at
+  once: a record of the key reached the unit's present task while no other unit had a state to give
+  away. The page changes it unless a page of this very unit did, whatever another unit did with the
+  state it has.
 - The holder said that the state had left it, and it has not arrived: the unit asks for the key as
   the key's next row would, without parking an input, and the page waits for the claim to settle.
 - The key moves right now: the page waits, woken by the task's own events. A branch that a

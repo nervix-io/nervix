@@ -157,7 +157,13 @@ impl KeysChange<'_> {
         let mut found = Vec::with_capacity(positions.len());
         for (position, place) in positions.into_iter().zip(places) {
             match place {
-                StatePlace::Here(UnitBranch::Running { slot, lifetime }) => {
+                StatePlace::Here {
+                    state: UnitBranch::Running { slot, lifetime },
+                    own,
+                } => {
+                    if own {
+                        page.has_own_rows(position);
+                    }
                     found.push(FoundBranch {
                         position,
                         slot,
@@ -165,7 +171,10 @@ impl KeysChange<'_> {
                     });
                 }
                 // Only the branch's task changes its keys, and none runs before its next record.
-                StatePlace::Here(UnitBranch::Unattended) => {
+                StatePlace::Here {
+                    state: UnitBranch::Unattended,
+                    ..
+                } => {
                     page.failed(position, StateChangeFailure::Interrupted);
                 }
                 StatePlace::Absent => page.absent(position),
@@ -225,17 +234,23 @@ impl KeysChange<'_> {
             let position = missed.position;
             match place {
                 // It keeps the slot of the ended task until its next record.
-                StatePlace::Here(UnitBranch::Running { lifetime, .. })
-                    if lifetime == missed.lifetime =>
-                {
+                StatePlace::Here {
+                    state: UnitBranch::Running { lifetime, .. },
+                    ..
+                } if lifetime == missed.lifetime => {
                     page.failed(position, StateChangeFailure::Interrupted);
                 }
-                StatePlace::Here(UnitBranch::Unattended) => {
+                StatePlace::Here {
+                    state: UnitBranch::Unattended,
+                    ..
+                } => {
                     page.failed(position, StateChangeFailure::Interrupted);
                 }
-                StatePlace::Here(UnitBranch::Running { .. }) | StatePlace::Absent => {
-                    page.absent(position);
+                StatePlace::Here {
+                    state: UnitBranch::Running { .. },
+                    ..
                 }
+                | StatePlace::Absent => page.absent(position),
                 StatePlace::Elsewhere => page.elsewhere(position),
             }
         }

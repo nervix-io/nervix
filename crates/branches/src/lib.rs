@@ -20,5 +20,7 @@ mod moved_key;
 mod registry;
 
 pub use lifetime::{BranchLifetime, PublishedLifetime, StateOpening, StateRemoval};
-pub use moved_key::{ClaimOrigin, HolderCopy, KeyHold, KeyStep, KeyVisits, VisitedInHolder};
+pub use moved_key::{
+    ClaimOrigin, HolderCopy, KeyHold, KeyStep, KeyVisits, StateOrigin, VisitedInHolder,
+};
 pub use registry::{BranchRegistry, BranchSnapshotEntry, GetOrCreateBranch};

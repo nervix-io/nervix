@@ -602,6 +602,18 @@ impl HoldingsTracker {
         }
     }
 
+    /// Whether the state the unit has for `key` under `transition` is its own, whatever other units
+    /// have for the key. That takes a record: until one of a key that inherits its partition
+    /// arrives, a unit holds what it brought along from before its task began for a unit yet to be
+    /// found.
+    pub(super) fn owns(
+        &self,
+        transition: &UnitPartitionTransition,
+        key: &Option<BranchKey>,
+    ) -> bool {
+        transition.needs_key_lookup() && !self.needs_confirmation(key)
+    }
+
     pub(super) fn confirmed_here(&mut self, key: &Option<BranchKey>) {
         if let Some(key) = key {
             self.misplaced.remove(&key.fingerprint());

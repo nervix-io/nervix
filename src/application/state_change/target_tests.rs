@@ -14,11 +14,12 @@ use std::path::PathBuf;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    DeleteState, DomainName, ModelName, PartitionEpochNumber, ReordererName,
-    StateInspectedProcessor,
+    DeleteState, DomainName, ModelName, ParametrizerName, PartitionEpochNumber,
+    PartitionTransition, ReordererName, StateInspectedProcessor,
 };
 use nervix_primitives::sync::Arc;
 use nervix_recovery::Discarded as _;
+use nonzero_ext::nonzero;
 
 use super::*;
 use crate::{
@@ -447,6 +448,47 @@ async fn while_keys_move_the_units_of_both_partition_counts_are_selected() {
 
         shop.close().await;
     }
+}
+
+/// Where records alone tell a key's partition, a unit of the current count that started anew holds
+/// all its keys for units yet to be found, the units the last growth added included. So a statement
+/// asks every unit first what it holds.
+#[nervix_primitives::test]
+async fn while_records_place_the_keys_every_unit_may_hold_keys_for_others() {
+    let mut shop = Shop::open().await;
+    shop.run("ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;")
+        .await;
+    let schedule = shop.schedule().await;
+    let mut domain = domain_of(&schedule).clone();
+    let epoch = domain
+        .schedule
+        .partition_epochs
+        .get_mut(&named::<ParametrizerName>("by_tenant"))
+        .assured("the count of the parametrizer changed");
+    epoch.transition = Some(PartitionTransition {
+        previous: ResolvedParametrizerPartitions::Inherited(nonzero!(4_u16)),
+    });
+    let statement = keys_of_seen_txns();
+    let target = StateChangeTarget::named(
+        &domain,
+        &statement.target,
+        &statement.table,
+        StateChangeOperation::Delete,
+    )
+    .assured("the deduplicator keeps keys");
+
+    let every = (0..8).map(Unit::partition).collect::<Vec<_>>();
+    let units = target.units(&domain, None);
+    assert_eq!(units.homes, every);
+    assert_eq!(
+        units.moving,
+        Some(MovingKeys {
+            holders: every,
+            placed_by: None,
+        })
+    );
+
+    shop.close().await;
 }
 
 /// The condition a statement over the deduplicator's keys has in its text.

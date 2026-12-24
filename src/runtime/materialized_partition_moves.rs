@@ -370,6 +370,11 @@ impl MaterializedPartitionMoves {
         self.claimant.is_moving(key)
     }
 
+    /// Whether the row this unit has for `key` is its own, whatever other units have for the key.
+    pub(super) fn owns(&self, key: &Option<BranchKey>) -> bool {
+        self.holdings.owns(&self.transition, key)
+    }
+
     /// Whether the row this unit keeps for `key` in `state` is another unit's by now: this unit
     /// released it and keeps it only until that unit stored its own. A unit that was confirmed as
     /// the key's own since then keeps the row for itself.
@@ -1077,6 +1082,7 @@ mod tests {
 
     use futures_util::FutureExt as _;
     use meticulous::{OptionExt as _, ResultExt as _};
+    use nervix_branches::{KeyHold, StateOrigin};
     use nervix_interconnect::RuntimeState;
     use nervix_models::{
         CheckpointRevision, ClusterNodeName, DomainStatus, ModelKind, ModelName, ParametrizerName,
@@ -1089,7 +1095,10 @@ mod tests {
         runtime::{
             DomainRoutingSnapshot, RelayPartitioning,
             materialized_state::MaterializedRelayStatePersistence,
-            state_change::records::RecordEnd,
+            state_change::{
+                lookup::{StateKeeper as _, UnitRecords},
+                records::RecordEnd,
+            },
             test_fixtures::{
                 apply_test_domain_status, holder_start, install_test_domain_revision,
                 place_test_units, string_branch_key, test_execution_revision,
@@ -1149,6 +1158,10 @@ mod tests {
         }
 
         async fn on(runtime: Runtime) -> Self {
+            Self::in_transition(runtime, transition()).await
+        }
+
+        async fn in_transition(runtime: Runtime, transition: UnitPartitionTransition) -> Self {
             let released = row("ready", 7);
             let domain = DomainName::parse("payments").assured("the test domain is valid");
             let placement = RuntimeStatePlacement {
@@ -1184,7 +1197,7 @@ mod tests {
                 entity: entity(),
                 schema: state.read().schema().clone(),
                 persisted: state.read().persisted_revisions(),
-                transition: transition(),
+                transition,
             };
             let moves = state.read().with_held_keys(|held| {
                 MaterializedPartitionMoves::begin(&runtime, moving, held, commands, 4)
@@ -1309,6 +1322,21 @@ mod tests {
                 panic!("one record was selected: {ends:?}");
             };
             end
+        }
+
+        /// Where the record of `key` came from, as the unit tells a statement, while it has one
+        /// and nothing moves it.
+        fn origin_of(&mut self, key: &Option<BranchKey>) -> Option<StateOrigin> {
+            let records = UnitRecords {
+                runtime: &self.runtime,
+                unit: transition().unit,
+                state: &self.state,
+                moves: Some(&mut self.moves),
+            };
+            match records.hold(key) {
+                KeyHold::Held { origin, .. } => Some(origin),
+                KeyHold::Moving | KeyHold::GivenAway | KeyHold::NotHeld => None,
+            }
         }
 
         fn pending(&self) -> u64 {
@@ -1510,6 +1538,37 @@ mod tests {
             "no claimant may forget a key of the holder's own unit"
         );
         assert!(holder.state.read().record(&beta).is_some());
+    }
+
+    /// Only a record tells a unit that a key which inherits its partition belongs there. A row the
+    /// unit brought along is one it may hold for another unit until then, and its own from then on,
+    /// whatever other units have for the key. Where the count places the keys, one unit at most
+    /// holds a row for another, so nothing tells the two apart.
+    #[nervix_primitives::test]
+    async fn a_row_is_the_units_own_once_a_record_of_its_inherited_key_arrived() {
+        let beta = string_branch_key("tenant", "beta");
+        let inherited = |count| {
+            RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Inherited(count))
+        };
+        let inheriting = UnitPartitionTransition {
+            current: inherited(nonzero_ext::nonzero!(8u16)),
+            previous: inherited(nonzero_ext::nonzero!(4u16)),
+            ..transition()
+        };
+        for (transition, once_located) in [
+            (inheriting, StateOrigin::Own),
+            (transition(), StateOrigin::Unknown),
+        ] {
+            let mut unit = Holder::in_transition(Runtime::default(), transition).await;
+            assert_eq!(unit.origin_of(&beta), Some(StateOrigin::Unknown));
+
+            let located = RowClaimProgress::Located {
+                key: beta.clone().assured("the test key is one branch's"),
+                result: Ok(None),
+            };
+            unit.moves.progress(&unit.runtime, located);
+            assert_eq!(unit.origin_of(&beta), Some(once_located));
+        }
     }
 
     /// A statement drops the rows a unit still has. The one it gave away is the claimant's to

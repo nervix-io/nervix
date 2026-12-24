@@ -18,7 +18,7 @@
 use std::time::Duration;
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_branches::KeyHold;
+use nervix_branches::{KeyHold, StateOrigin};
 use nervix_interconnect::{
     BranchOwnershipAnswer, BranchOwnershipResponse, BranchTableEntryWire, BranchTablePageRequest,
     EntityGatePurpose, RemoteOperationFailure, RemoteOperationSubject,
@@ -473,7 +473,7 @@ async fn a_unit_has_a_branch_without_a_task_for_as_long_as_its_next_one_goes_on_
     let has = |key: &BranchKey| match supervisor.branches().hold(&Some(key.clone())) {
         KeyHold::Held {
             state: UnitBranch::Unattended,
-            claimed: None,
+            origin: StateOrigin::Unknown,
             ..
         } => true,
         KeyHold::NotHeld => false,

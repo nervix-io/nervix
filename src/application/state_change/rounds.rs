@@ -16,6 +16,10 @@
 //! moves: first the units that hold keys outside their partition say what they did with them, and
 //! then the units the keys belong in change what is not changed yet. Wherever a state lies when
 //! its key's turn comes, it is changed once.
+//!
+//! Keys that inherit their partition go through the same two steps with every unit in both, since
+//! only a record tells a unit which of its keys belong there. Two units can have a state of their
+//! own for such a key, and each changes its own.
 
 #![cfg_attr(
     nervix_lint,

@@ -337,6 +337,11 @@ impl ProcessorPartitionMoves {
         self.claimant.is_moving(key)
     }
 
+    /// Whether the branch this unit has for `key` is its own, whatever other units have for the key.
+    pub(super) fn owns(&self, key: &Option<BranchKey>) -> bool {
+        self.holdings.owns(&self.transition, key)
+    }
+
     /// Publishes the unit's holdings again once it is not `frozen` any more and refused a forget
     /// meanwhile. A move that was given up changes nothing the unit holds, and the refused claimant
     /// waits for what the unit publishes before it asks again.

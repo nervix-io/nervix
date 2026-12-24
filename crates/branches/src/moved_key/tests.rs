@@ -2,14 +2,14 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** Examples of each step of the decision: a key nobody held elsewhere, one its holder
-//!   changed, one that left its holder and arrived or did not, one whose copy stays readable, and
-//!   one its own unit held before.
+//!   changed, one that left its holder and arrived or did not, one whose copy stays readable, one
+//!   its own unit held before, and one that several units have a state of their own for.
 //! - **Depends on.** The production decision.
 //! - **Must not know.** What state a key has or how a unit claims it.
 
 use nervix_models::{BranchKeyFingerprint, CheckpointLineage, HolderStart, KeyVisit, Unit};
 
-use super::{ClaimOrigin, HolderCopy, KeyHold, KeyStep, KeyVisits, VisitedInHolder};
+use super::{ClaimOrigin, HolderCopy, KeyHold, KeyStep, KeyVisits, StateOrigin, VisitedInHolder};
 
 /// The unit the current partition count places the key in.
 const HOME: Unit = Unit::partition(5);
@@ -50,9 +50,17 @@ fn visit(at: ClaimOrigin, visit: KeyVisit) -> VisitedInHolder {
 }
 
 fn held(claimed: Option<ClaimOrigin>, copy: HolderCopy) -> KeyHold<&'static str> {
+    let origin = match claimed {
+        Some(claimed) => StateOrigin::Claimed(claimed),
+        None => StateOrigin::Unknown,
+    };
+    held_from(origin, copy)
+}
+
+fn held_from(origin: StateOrigin, copy: HolderCopy) -> KeyHold<&'static str> {
     KeyHold::Held {
         state: STATE,
-        claimed,
+        origin,
         copy,
     }
 }
@@ -203,6 +211,40 @@ fn a_state_claimed_from_one_unit_is_not_taken_for_what_another_unit_changed() {
     assert_eq!(
         decide(&visits, held(Some(at(HOLDER, 2)), HolderCopy::Unread), true),
         KeyStep::Change(STATE)
+    );
+}
+
+/// Older records of a key keep one unit busy with it while newer ones begin it in another. When one
+/// of the two starts anew it counts the key as one it may hold for others, and is visited for it.
+#[test]
+fn a_state_of_the_units_own_is_changed_whatever_another_unit_did_with_its_own() {
+    for visits in [
+        vec![],
+        vec![settled(at(HOLDER, 2))],
+        vec![left(at(HOLDER, 2))],
+        // Another unit took the state this one had given away before, and it is back since.
+        vec![settled(at(HOLDER, 2)), left(at(HOME, 1))],
+    ] {
+        for copy in [HolderCopy::Unread, HolderCopy::Readable] {
+            for may_demand in [true, false] {
+                assert_eq!(
+                    decide(&visits, held_from(StateOrigin::Own, copy), may_demand),
+                    KeyStep::Change(STATE),
+                    "{visits:?}"
+                );
+            }
+        }
+    }
+
+    let visits = [settled(at(HOLDER, 2)), settled(at(HOME, 1))];
+    assert_eq!(
+        decide(
+            &visits,
+            held_from(StateOrigin::Own, HolderCopy::Unread),
+            true
+        ),
+        KeyStep::LeaveAlone,
+        "the unit changed the state itself before a record told that the key belongs there"
     );
 }
 

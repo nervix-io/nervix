@@ -17,7 +17,7 @@
 
 use std::collections::VecDeque;
 
-use nervix_branches::{BranchLifetime, HolderCopy, KeyHold, KeyStep};
+use nervix_branches::{BranchLifetime, HolderCopy, KeyHold, KeyStep, StateOrigin};
 use nervix_models::{DomainName, Unit};
 use nervix_primitives::sync::{Arc, oneshot};
 use nervix_recovery::NoReceiver as _;
@@ -52,7 +52,12 @@ pub(in crate::runtime) trait StateKeeper {
 /// Where a unit has the state of one branch of a page.
 pub(in crate::runtime) enum StatePlace<S> {
     /// Here, for the page to change.
-    Here(S),
+    Here {
+        state: S,
+        /// Whether the state is the unit's own, whatever other units have for the branch. The rows
+        /// a visit of another unit counted are not these ones then.
+        own: bool,
+    },
     /// The branch has no state left.
     Absent,
     /// The branch's state was changed in the unit it came from, or another unit answers for it.
@@ -143,17 +148,21 @@ impl VisitedKeys {
         let visits = match self {
             Self::Placed(visits) => visits.of_key(&sought.key),
             Self::Misplaced => {
-                return match keeper.hold(&sought.key) {
+                let hold = keeper.hold(&sought.key);
+                let own = hold.is_own();
+                return match hold {
                     KeyHold::Moving => None,
-                    KeyHold::Held { state, .. } => Some(StatePlace::Here(state)),
+                    KeyHold::Held { state, .. } => Some(StatePlace::Here { state, own }),
                     KeyHold::GivenAway | KeyHold::NotHeld => Some(StatePlace::Elsewhere),
                 };
             }
         };
         loop {
             let may_demand = !sought.demanded && keeper.takes_part();
-            match visits.step(keeper.unit(), keeper.hold(&sought.key), may_demand) {
-                KeyStep::Change(state) => return Some(StatePlace::Here(state)),
+            let hold = keeper.hold(&sought.key);
+            let own = hold.is_own();
+            match visits.step(keeper.unit(), hold, may_demand) {
+                KeyStep::Change(state) => return Some(StatePlace::Here { state, own }),
                 KeyStep::LeaveAlone => return Some(StatePlace::Elsewhere),
                 KeyStep::Absent => return Some(StatePlace::Absent),
                 KeyStep::Wait => return None,
@@ -259,6 +268,15 @@ impl UnitBranches<'_> {
             ListedLifetime::Unnamed => false,
         }
     }
+
+    /// Where the state of `key` came from, which the unit's present task took over from no other
+    /// unit.
+    fn unclaimed_origin(&self, key: &Option<BranchKey>) -> StateOrigin {
+        match &self.moves {
+            Some(moves) if moves.owns(key) => StateOrigin::Own,
+            Some(_) | None => StateOrigin::Unknown,
+        }
+    }
 }
 
 impl StateKeeper for UnitBranches<'_> {
@@ -283,12 +301,15 @@ impl StateKeeper for UnitBranches<'_> {
             }
             return KeyHold::Held {
                 state: UnitBranch::Unattended,
-                claimed: None,
+                origin: self.unclaimed_origin(key),
                 copy: HolderCopy::Unread,
             };
         };
-        let claimed = match slot.as_ref() {
-            ProcessorBranchSlot::Live(task) => task.claimed,
+        let origin = match slot.as_ref() {
+            ProcessorBranchSlot::Live(task) => match task.claimed {
+                Some(claimed) => StateOrigin::Claimed(claimed),
+                None => self.unclaimed_origin(key),
+            },
             ProcessorBranchSlot::Changing => return KeyHold::Moving,
             ProcessorBranchSlot::Released(_) => return KeyHold::GivenAway,
         };
@@ -303,7 +324,7 @@ impl StateKeeper for UnitBranches<'_> {
                 slot,
                 lifetime: BranchLifetime::new(incarnation),
             },
-            claimed,
+            origin,
             // A released branch waits with its unit for the word to forget it, and serves nobody.
             copy: HolderCopy::Unread,
         }
@@ -343,6 +364,7 @@ impl StateKeeper for UnitRecords<'_> {
         // A consumer that finds no record in the key's own unit reads the one another unit keeps
         // until it is told to forget it.
         let mut copy = HolderCopy::Unread;
+        let mut origin = StateOrigin::Unknown;
         if let Some(moves) = &self.moves {
             if key.as_ref().is_some_and(|key| moves.is_moving(key)) {
                 return KeyHold::Moving;
@@ -351,20 +373,26 @@ impl StateKeeper for UnitRecords<'_> {
                 return KeyHold::GivenAway;
             }
             copy = HolderCopy::Readable;
+            if moves.owns(key) {
+                origin = StateOrigin::Own;
+            }
         }
         let Some(record) = self.state.read().published_record(key) else {
             return KeyHold::NotHeld;
         };
-        let mut claimed = None;
-        if let Some(RecordMove::Claimed { origin, forgotten }) = self.state.record_move(key) {
-            claimed = Some(origin);
+        if let Some(RecordMove::Claimed {
+            origin: claimed,
+            forgotten,
+        }) = self.state.record_move(key)
+        {
+            origin = StateOrigin::Claimed(claimed);
             if forgotten {
                 copy = HolderCopy::Unread;
             }
         }
         KeyHold::Held {
             state: record,
-            claimed,
+            origin,
             copy,
         }
     }

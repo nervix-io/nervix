@@ -12,7 +12,7 @@
 
 use nervix_models::{BranchKeyFingerprint, CheckpointLineage, HolderStart, KeyVisit, Unit};
 
-use super::{ClaimOrigin, HolderCopy, KeyHold, KeyStep, KeyVisits, VisitedInHolder};
+use super::{ClaimOrigin, HolderCopy, KeyHold, KeyStep, KeyVisits, StateOrigin, VisitedInHolder};
 
 /// The most visits of one key a proof considers.
 const VISITS: usize = 3;
@@ -142,11 +142,11 @@ impl KeyCase {
         }
     }
 
-    fn step_held(&self, state: u8, claimed: Option<ClaimOrigin>, copy: HolderCopy) -> KeyStep<u8> {
+    fn step_held(&self, state: u8, origin: StateOrigin, copy: HolderCopy) -> KeyStep<u8> {
         self.read(|visits| {
             let hold = KeyHold::Held {
                 state,
-                claimed,
+                origin,
                 copy,
             };
             visits.step(self.home, hold, self.may_demand)
@@ -206,7 +206,7 @@ fn a_claimed_state_is_changed_exactly_when_no_visit_changed_it_before() {
         holder,
         start: released.start(),
     };
-    let step = case.step_held(state, Some(origin), copy);
+    let step = case.step_held(state, StateOrigin::Claimed(origin), copy);
 
     let changed = case.changed_before(holder, released);
     if changed {
@@ -266,7 +266,7 @@ fn a_state_of_unknown_origin_is_changed_once_and_never_passed_over() {
     let case = KeyCase::symbolic();
     let state: u8 = kani::any();
     let copy = holder_copy();
-    let step = case.step_held(state, None, copy);
+    let step = case.step_held(state, StateOrigin::Unknown, copy);
 
     let tally = case.tally();
     match step {
@@ -314,6 +314,48 @@ fn a_state_of_unknown_origin_is_changed_once_and_never_passed_over() {
     kani::cover!(
         matches!(step, KeyStep::Demand),
         "a copy that can be read is asked for"
+    );
+}
+
+/// A state of the unit's own is changed exactly when the unit did not change it itself, whatever
+/// other units did with theirs. The unit neither waits for another copy nor asks for one.
+#[kani::proof]
+#[kani::unwind(5)]
+fn a_state_of_the_units_own_is_changed_unless_the_unit_changed_it() {
+    let case = KeyCase::symbolic();
+    let state: u8 = kani::any();
+    let copy = holder_copy();
+    let step = case.step_held(state, StateOrigin::Own, copy);
+
+    let tally = case.tally();
+    if tally.settled_at_home {
+        assert!(
+            step == KeyStep::LeaveAlone,
+            "the unit changed this state before"
+        );
+    } else {
+        assert!(
+            step == KeyStep::Change(state),
+            "nobody but the unit changes this state"
+        );
+    }
+
+    kani::cover!(case.count == 0, "no other unit held the key");
+    kani::cover!(
+        case.count == VISITS && !tally.at_home && !tally.gone_elsewhere,
+        "three other units settled states of their own"
+    );
+    kani::cover!(
+        case.count == VISITS && tally.settled_at_home && !case.visits[2].settled,
+        "the unit settled its state and another had given one away"
+    );
+    kani::cover!(
+        tally.at_home && !tally.settled_at_home && tally.settled,
+        "the unit gave the key away, and it came back beside another unit's state"
+    );
+    kani::cover!(
+        copy == HolderCopy::Readable && case.may_demand && tally.gone_elsewhere,
+        "a copy that can be read and asked for is left alone"
     );
 }
 

@@ -34,6 +34,8 @@ struct FewKeys {
 enum Key {
     Moving,
     Held(&'static str),
+    /// Held as the unit's own, whatever other units have for the key.
+    Own(&'static str),
     GivenAway,
 }
 
@@ -67,7 +69,12 @@ impl StateKeeper for FewKeys {
             Some(Key::Moving) => KeyHold::Moving,
             Some(Key::Held(state)) => KeyHold::Held {
                 state: *state,
-                claimed: None,
+                origin: StateOrigin::Unknown,
+                copy: HolderCopy::Unread,
+            },
+            Some(Key::Own(state)) => KeyHold::Held {
+                state: *state,
+                origin: StateOrigin::Own,
                 copy: HolderCopy::Unread,
             },
             Some(Key::GivenAway) => KeyHold::GivenAway,
@@ -98,11 +105,16 @@ fn text(key: &Option<BranchKey>) -> String {
 
 /// The keys of these numbers left `HOLDER` before a statement visited them there.
 fn left(numbers: &[u32]) -> VisitedKeys {
+    visited(numbers, KeyVisit::Left)
+}
+
+/// A statement visited the keys of these numbers in `HOLDER`, each as `visit` says.
+fn visited(numbers: &[u32], visit: KeyVisit) -> VisitedKeys {
     let mut keys = Vec::new();
     for key in numbers.iter().filter_map(|number| key_of(*number)) {
         keys.push(VisitedKey {
             fingerprint: key.fingerprint(),
-            visit: KeyVisit::Left,
+            visit,
         });
     }
     VisitedKeys::Placed(Arc::new(RangeVisits::of(&[HolderVisit {
@@ -132,7 +144,7 @@ fn answered(mut places: oneshot::Receiver<Places>) -> Vec<&'static str> {
     let mut words = Vec::new();
     for place in places.try_recv().assured("the lookup answered") {
         words.push(match place {
-            StatePlace::Here(state) => state,
+            StatePlace::Here { state, .. } => state,
             StatePlace::Absent => "absent",
             StatePlace::Elsewhere => "elsewhere",
         });
@@ -191,6 +203,30 @@ fn a_key_that_left_its_holder_and_did_not_arrive_is_asked_for_once() {
 }
 
 /// A transition that ended has every key in its own unit, so there is no unit to ask.
+/// A key that inherits its partition can have rows of its own in two units, so what a visit of the
+/// one did says nothing of the other.
+#[test]
+fn a_page_finds_what_is_the_units_own_whatever_another_unit_settled() {
+    let mut unit = FewKeys::having(&[(1, Key::Held("brought along")), (2, Key::Own("own"))]);
+    let settled = visited(&[1, 2], KeyVisit::Settled);
+    let (page, places) = lookup(settled, &[1, 2]);
+
+    assert!(page.advance(&mut unit).is_none());
+    let mut places = places;
+    let found = places.try_recv().assured("the lookup answered");
+    assert!(matches!(
+        found.as_slice(),
+        [
+            StatePlace::Elsewhere,
+            StatePlace::Here {
+                state: "own",
+                own: true
+            }
+        ]
+    ));
+    assert!(unit.demanded.is_empty());
+}
+
 #[test]
 fn a_unit_outside_a_transition_asks_for_nothing() {
     let mut unit = FewKeys::having(&[]);

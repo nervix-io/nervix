@@ -390,16 +390,18 @@ impl StateChangeTarget {
                 units.excluded.push(unit);
                 continue;
             }
-            let Some(PartitionCounts { current, previous }) = &transition else {
+            let Some(counts) = &transition else {
                 units.homes.push(unit);
                 continue;
             };
-            let is_home = current.schedules(unit);
+            let is_home = counts.current.schedules(unit);
             if is_home {
                 units.homes.push(unit);
             }
-            // A unit beyond the current count stays only for the keys it still holds.
-            if !is_home || previous.schedules(unit) {
+            // A unit beyond the current count stays only for the keys it still holds. Where records
+            // alone tell a key's partition, any unit that started anew holds each of its keys for
+            // a unit yet to be found.
+            if !is_home || counts.previous.schedules(unit) || counts.placed_by().is_none() {
                 holders.push(unit);
             }
         }

@@ -43,15 +43,40 @@ pub enum KeyHold<S> {
     /// The unit keeps this state for the key.
     Held {
         state: S,
-        /// Where the unit's present task took the state over from. Nothing when the state began in
-        /// the unit, or an earlier task of the unit took it over.
-        claimed: Option<ClaimOrigin>,
+        origin: StateOrigin,
         copy: HolderCopy,
     },
     /// The unit gave the key's state to the unit the current partition count places the key in.
     GivenAway,
     /// The unit keeps no state for the key.
     NotHeld,
+}
+
+impl<S> KeyHold<S> {
+    /// Whether the unit has a state of its own for the key, whatever other units have for it.
+    pub fn is_own(&self) -> bool {
+        matches!(
+            self,
+            Self::Held {
+                origin: StateOrigin::Own,
+                ..
+            }
+        )
+    }
+}
+
+/// Where the state a unit keeps for a key came from, as far as the unit's present task knows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateOrigin {
+    /// The task took the state over from there.
+    Claimed(ClaimOrigin),
+    /// The state is the unit's own, whatever other units have for the key: a record of the key
+    /// reached the task when no other unit had a state to give away. Only a key that inherits its
+    /// partition from an external one can have such a state in more than one unit, since its older
+    /// and its newer records may be read from two external partitions at a time.
+    Own,
+    /// The state began in the unit, or an earlier task of the unit took it over.
+    Unknown,
 }
 
 /// Whether the copy of a key's state that stays with the unit it was claimed from, until that unit
@@ -103,45 +128,54 @@ impl<'a> KeyVisits<'a> {
     /// as `hold` says. `may_demand` says whether the unit can ask for the key's state and has not
     /// done so for this change.
     ///
-    /// Each key's state is changed once: where it lay when the holding units were visited, or here
-    /// when it had left them by then.
+    /// Each state of the key is changed once: where it lay when the holding units were visited, or
+    /// here when it had left them by then.
     pub fn step<S>(self, unit: Unit, hold: KeyHold<S>, may_demand: bool) -> KeyStep<S> {
-        let (state, claimed, copy) = match hold {
+        let (state, origin, copy) = match hold {
             KeyHold::Moving => return KeyStep::Wait,
             KeyHold::GivenAway => return KeyStep::LeaveAlone,
             KeyHold::NotHeld => return self.step_without_state(unit, may_demand),
             KeyHold::Held {
                 state,
-                claimed,
+                origin,
                 copy,
-            } => (state, claimed, copy),
+            } => (state, origin, copy),
         };
-        let Some(origin) = claimed else {
-            if self.settled_in(unit) {
-                return KeyStep::LeaveAlone;
+        match origin {
+            StateOrigin::Claimed(claimed) => {
+                if self.settled_before(claimed) {
+                    return KeyStep::LeaveAlone;
+                }
+                match copy {
+                    HolderCopy::Unread => KeyStep::Change(state),
+                    // A change that removes the state here would bring the copy back to its
+                    // readers.
+                    HolderCopy::Readable => KeyStep::Wait,
+                }
             }
-            if self.left_outside(unit) {
-                // The unit took the state over before its present task began, so the copy it came
-                // from may be there still. Claiming the key again has that copy forgotten.
-                return match copy {
-                    HolderCopy::Readable if may_demand => KeyStep::Demand,
-                    HolderCopy::Readable | HolderCopy::Unread => KeyStep::Change(state),
-                };
+            // What another unit did was done to that unit's own state of the key.
+            StateOrigin::Own if self.settled_in(unit) => KeyStep::LeaveAlone,
+            StateOrigin::Own => KeyStep::Change(state),
+            StateOrigin::Unknown => {
+                if self.settled_in(unit) {
+                    return KeyStep::LeaveAlone;
+                }
+                if self.left_outside(unit) {
+                    // The unit took the state over before its present task began, so the copy it
+                    // came from may be there still. Claiming the key again has that copy
+                    // forgotten.
+                    return match copy {
+                        HolderCopy::Readable if may_demand => KeyStep::Demand,
+                        HolderCopy::Readable | HolderCopy::Unread => KeyStep::Change(state),
+                    };
+                }
+                // Whatever a visited unit still held then, it can only have given away changed.
+                if self.settled() {
+                    KeyStep::LeaveAlone
+                } else {
+                    KeyStep::Change(state)
+                }
             }
-            // Whatever a visited unit still held then, it can only have given away changed.
-            return if self.settled() {
-                KeyStep::LeaveAlone
-            } else {
-                KeyStep::Change(state)
-            };
-        };
-        if self.settled_before(origin) {
-            return KeyStep::LeaveAlone;
-        }
-        match copy {
-            HolderCopy::Unread => KeyStep::Change(state),
-            // A change that removes the state here would bring the copy back to its readers.
-            HolderCopy::Readable => KeyStep::Wait,
         }
     }
 
