@@ -6590,7 +6590,9 @@ reply](./state-inspection.md#when-the-schedule-changes-during-a-reply)). Whoever
 follows its progress (`ReadProgress::answer_of`). All of its waits together may take the time the
 page has to wait, and its own work uses up none of that. So a page that goes past a million keys
 before the first one it may return comes to that one, and its work is never thrown away for the next
-page to begin with again.
+page to begin with again. For a page another node reads, that time runs from the arrival of its
+request, so it covers the memory the request is read in, and it covers the memory of a refusal too
+([State Table Page Operation](./interconnect.md#state-table-page-operation)).
 
 ### Rows a branch task holds
 

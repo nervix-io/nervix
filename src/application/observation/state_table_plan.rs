@@ -20,10 +20,10 @@ use std::collections::BTreeMap;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
 use nervix_models::{
-    BinaryOperator, BranchKeyFingerprint, ConversionFunction, Expression, FieldName,
-    FieldReference, FieldScope, Literal, ModelKind, ParseAsType, ResolvedParametrization,
-    ResolvedParametrizerPartitions, SchemaField, StateTable, StateTableColumn,
-    StateTableColumnScope, UnaryOperator, Unit, UnitKind,
+    BinaryOperator, BranchKeyFingerprint, ConversionFunction, DecimalDigits, DecimalValue,
+    Expression, FieldName, FieldReference, FieldScope, Literal, ModelKind, ParseAsType,
+    ResolvedParametrization, ResolvedParametrizerPartitions, SchemaField, StateTable,
+    StateTableColumn, StateTableColumnScope, UnaryOperator, Unit, UnitKind,
 };
 use ordered_float::OrderedFloat;
 use serde_json::{Number as JsonNumber, Value as JsonValue};
@@ -292,10 +292,12 @@ fn extract_branch_literal(expr: &Expression, expected: &ParseAsType) -> Option<R
         | ParseAsType::U32
         | ParseAsType::U64 => extract_branch_integer_literal(inner, expected),
         ParseAsType::F32 | ParseAsType::F64 => extract_branch_float_literal(inner, expected),
-        // No literal writes a DECIMAL yet, so a decimal key field is never fixed by one.
+        ParseAsType::Decimal(decimal) => {
+            let value = extract_decimal(expr, decimal.digits())?;
+            Some(RuntimeValue::Decimal(Box::new(value)))
+        }
         ParseAsType::Bytes
         | ParseAsType::Datetime
-        | ParseAsType::Decimal(_)
         | ParseAsType::Array { .. }
         | ParseAsType::Vec { .. } => None,
     }
@@ -396,6 +398,35 @@ pub(super) fn extract_float_literal(expr: &Expression) -> Option<f64> {
     }
 }
 
+/// The number a decimal constant writes, in the `digits` of the field it is compared with: the text
+/// a `PARSE` reads or an integer that is cast.
+///
+/// Two decimals compare by their numbers, whatever digits each of them is declared with, so the
+/// digits the constant itself names do not matter here. A number that `digits` cannot hold exactly
+/// gives nothing.
+pub(super) fn extract_decimal(expr: &Expression, digits: DecimalDigits) -> Option<DecimalValue> {
+    let Expression::Conversion {
+        expression,
+        function,
+        target: Some(ParseAsType::Decimal(_)),
+    } = expr
+    else {
+        return None;
+    };
+    match function {
+        ConversionFunction::Parse | ConversionFunction::TryParse => {
+            let Expression::Literal(Literal::String(text)) = expression.as_ref() else {
+                return None;
+            };
+            DecimalValue::read(text, digits).ok()
+        }
+        ConversionFunction::Cast | ConversionFunction::TryCast => {
+            let value = extract_signed_integer(expression)?;
+            DecimalValue::from_integer(value, digits).ok()
+        }
+    }
+}
+
 /// Builds the ordered flat columns of a `StateTablePage`:
 /// - when parametrized: `partition` (`U32`), every `branch.<field>`, then every `state.<column>`.
 /// - when unparametrized: every `state.<column>`.
@@ -475,7 +506,7 @@ pub(crate) fn unknown_column_detail(
 mod tests {
     use std::num::NonZeroU16;
 
-    use nervix_models::{CreateSchema, Float64Literal, ParametrizerName, SchemaName};
+    use nervix_models::{CreateSchema, DecimalType, Float64Literal, ParametrizerName, SchemaName};
 
     use super::*;
 
@@ -672,6 +703,7 @@ mod tests {
                 ("a", RuntimeValue::U8(255)),
                 ("c", RuntimeValue::String(String::new())),
             ],
+            vec![("price", decimal("-0.05", 10, 2))],
         ];
         for key in keys {
             let key = key
@@ -761,6 +793,73 @@ mod tests {
             plan_partition_lookup(Some(&conflicting), &param, false),
             PartitionLookup::Empty
         );
+    }
+
+    fn decimal(text: &str, precision: u64, scale: u64) -> RuntimeValue {
+        let digits = DecimalDigits::new(precision, scale).assured("valid test digits");
+        let value = DecimalValue::read(text, digits).assured("a test number its digits hold");
+        RuntimeValue::Decimal(Box::new(value))
+    }
+
+    /// Decimals of other digits compare by their numbers, so a constant fixes a key field by its
+    /// number, whatever digits it is written with.
+    #[test]
+    fn a_decimal_constant_of_any_digits_fixes_a_decimal_key_field() {
+        let price = |precision, scale| {
+            let digits = DecimalType::new(precision, scale).assured("valid test digits");
+            ParseAsType::Decimal(digits)
+        };
+        let converted = |function, target, written| Expression::Conversion {
+            expression: Box::new(Expression::Literal(written)),
+            function,
+            target: Some(target),
+        };
+        let parsed = |target, text: &str| {
+            let text = Literal::String(text.to_string());
+            converted(ConversionFunction::Parse, target, text)
+        };
+        let fields = [field("price", price(10, 2))];
+        for (constant, number) in [
+            (parsed(price(10, 2), "19.9"), "19.90"),
+            (parsed(price(40, 4), "-0.0500"), "-0.05"),
+            (
+                converted(ConversionFunction::Cast, price(12, 3), Literal::I64(5)),
+                "5.00",
+            ),
+        ] {
+            let condition = eq(branch_ref("price"), constant);
+            let key = BTreeMap::from([(fields[0].name.clone(), decimal(number, 10, 2))]);
+            assert_eq!(
+                fixed_branch(&condition, &fields),
+                FixedBranch::Key(key.clone()),
+                "{number}"
+            );
+            let running = crate::runtime::BranchKey::from_fields(key)
+                .assured("the fixture's key has a field");
+            let count = NonZeroU16::new(4).assured("non-zero partition count");
+            let owner = ResolvedParametrizerPartitions::Direct(count)
+                .unit_of(running.fingerprint().partition_seed());
+            assert_eq!(
+                plan_partition_lookup(
+                    Some(&condition),
+                    &direct_parametrization(fields.to_vec(), 4),
+                    false
+                ),
+                PartitionLookup::Only(partition_number_of_unit(owner)),
+                "{number}"
+            );
+        }
+
+        // No price has this number, and the condition says so for every branch it is judged on.
+        let between_two_prices = eq(branch_ref("price"), parsed(price(10, 3), "19.995"));
+        // A decimal compares with no other type, so the condition is refused as a whole.
+        let written_as_a_text = eq(
+            branch_ref("price"),
+            Expression::Literal(Literal::String("19.90".to_string())),
+        );
+        for open in [between_two_prices, written_as_a_text] {
+            assert_eq!(fixed_branch(&open, &fields), FixedBranch::Open, "{open:?}");
+        }
     }
 
     #[test]

@@ -16,7 +16,7 @@
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 
-use std::ops::Range;
+use std::{num::NonZeroUsize, ops::Range};
 
 use arrow_array::{
     RecordBatch,
@@ -26,6 +26,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field};
 use nervix_models::{HeldRowPosition, ParseAsType, SchemaField, StateTableRowPositions, Timestamp};
 use nervix_primitives::sync::blocking::Mutex;
+use nonzero_ext::nonzero;
 
 use super::*;
 use crate::{
@@ -501,7 +502,7 @@ async fn a_read_goes_on_while_a_reorderer_takes_and_releases_rows() {
     let _beta = unit.run("beta", held_back([route(&two, RouteFlush::Unarmed)]));
     let table = unit.node.section(ProcessorStateSection::Pending);
     let mut read = unit.node.read(&table, &layout(&pending_columns()));
-    read.bounds.rows = 3;
+    read.bounds.rows = nonzero!(3_usize);
     let mut listed = pending_rows(&unit.node.next_page(&mut read).await);
     assert_eq!(listed, unarmed("acme", 0, &two)[..3]);
 
@@ -517,7 +518,7 @@ async fn a_read_goes_on_while_a_reorderer_takes_and_releases_rows() {
         route(&four[2..], RouteFlush::Unarmed),
         route(&four, RouteFlush::Unarmed),
     ]));
-    read.bounds.rows = usize::MAX;
+    read.bounds.rows = NonZeroUsize::MAX;
     let executor = unit.node.runtime.inspection_executor();
     for page in unit.node.pages(executor, read).await {
         listed.extend(pending_rows(&page));
@@ -557,7 +558,7 @@ async fn a_read_of_one_side_goes_on_while_its_records_come_and_go() {
 
     let table = unit.node.section(ProcessorStateSection::Left);
     let mut read = unit.node.read(&table, &layout(&waiting_columns()));
-    read.bounds.rows = 2;
+    read.bounds.rows = nonzero!(2_usize);
     let page = unit.node.next_page(&mut read).await;
     assert_eq!(waiting_records(&page), [1, 2]);
     assert_eq!(
@@ -570,7 +571,7 @@ async fn a_read_of_one_side_goes_on_while_its_records_come_and_go() {
     assert_eq!(given_up.len(), 3);
     wait_on(&mut acme, CorrelatorSide::Left, 10..12, NOTE);
     shown.send_replace(HeldRowsView::correlator(&mut acme, MAX_TIME));
-    read.bounds.rows = usize::MAX;
+    read.bounds.rows = NonZeroUsize::MAX;
     let executor = unit.node.runtime.inspection_executor();
     let pages = unit.node.pages(executor, read).await;
     let [rest] = pages.as_slice() else {

@@ -92,23 +92,6 @@ impl PageKey {
         }
     }
 
-    /// What a name takes beside its key while a reader compares the pages of all units that may
-    /// hold the branch.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::constant(
-            fixed,
-            reason = "an upper bound on the slots a named branch has in the lists of its page and \
-                      of the round the page is merged into"
-        )
-    )]
-    const NAME_SLOTS: u64 = 256;
-
-    /// What a reader that compares several copies of the branch keeps of this one's name.
-    pub(super) fn name_bytes(&self) -> ReadResult<u64> {
-        page_memory::add(self.position_bytes(), Self::NAME_SLOTS)
-    }
-
     /// What naming the branch in a page descriptor takes beside the record of its run.
     pub(super) fn descriptor_bytes(&self) -> ReadResult<u64> {
         let footprint = BranchKey::remote_footprint(&self.state_key())

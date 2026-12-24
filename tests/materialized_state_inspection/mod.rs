@@ -18,7 +18,10 @@ use nervix_models::{
 use nervix_primitives::time::{Instant, sleep};
 use serde_json::Value;
 
-use crate::{ScenarioWorld, client_connect_options, client_domain, docstring, expand_placeholders};
+use crate::{
+    ScenarioWorld, client_connect_options, client_domain, docstring, expand_placeholders,
+    state_reads_in_key_order::reply,
+};
 
 mod continuation_secret;
 mod sealed_continuations;
@@ -1012,10 +1015,7 @@ async fn other_nodes_read_relay_in_owner_pages(world: &mut ScenarioWorld, relay:
                     format!("SHOW RELAY {relay} MATERIALIZED STATE record FORMAT JSON;")
                 }
             };
-            let outcome = client
-                .execute(statement)
-                .await
-                .assured("the fixture client reaches its node");
+            let outcome = reply(&client, &statement).await;
             assert!(
                 outcome.succeeded(),
                 "every reply of the read answers node {node}: {}",

@@ -21,6 +21,7 @@ use serde_json::Value;
 use crate::{
     ScenarioWorld, docstring, expand_placeholders,
     materialized_state_inspection::{DescribedCounts, describe_entity, table_cell_json},
+    state_reads_in_key_order::reply,
 };
 
 /// Columns whose values are domain times decided when the processor received or will release a
@@ -425,10 +426,7 @@ async fn execute(world: &ScenarioWorld, client: &str, statement: String) -> Comm
         .get(client)
         .unwrap_or_else(|| panic!("client {client:?} must be connected"))
         .clone();
-    client
-        .execute(statement.clone())
-        .await
-        .unwrap_or_else(|error| panic!("the public read completes: {statement}: {error}"))
+    reply(&client, &statement).await
 }
 
 fn record(world: &mut ScenarioWorld, outcome: CommandOutcome) {

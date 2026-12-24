@@ -92,7 +92,7 @@ async fn next_record(
     after: Option<StateTableBranchPosition>,
 ) -> StateTablePage {
     let mut read = relay.node.read(&relay.table, &layout(&text_columns()));
-    read.bounds.rows = 1;
+    read.bounds.rows = NonZeroUsize::MIN;
     read.after = after;
     let executor = relay.node.runtime.inspection_executor();
     relay.node.page(executor, &read).await
@@ -123,10 +123,7 @@ async fn a_read_goes_on_by_key_while_the_records_change() {
     relay.forget("delta");
     relay.record(Some("omega"), text_record("ahead", 12)).await;
     relay.record(Some("gamma"), text_record("again", 13)).await;
-    while let StateTableReach::Branch(reached) = page
-        .reached
-        .assured("a page with time to spare examines something")
-    {
+    while let StateTableReach::Branch(reached) = page.reached {
         nervix_primitives::task::consume_budget().await;
         page = next_record(&relay, Some(reached)).await;
         records.extend(listed(&page));
@@ -157,7 +154,7 @@ async fn a_relay_without_branches_lists_its_one_record_between_its_two_watermark
     let read = relay.node.read(&relay.table, &layout(&text_columns()));
     let executor = relay.node.runtime.inspection_executor();
     let page = relay.node.page(executor, &read).await;
-    assert_eq!(page.reached, Some(StateTableReach::End));
+    assert_eq!(page.reached, StateTableReach::End);
     assert_eq!(
         listed(&page),
         [ListedRecord {
@@ -238,7 +235,7 @@ async fn a_stopped_relay_lists_the_records_stored_last_in_the_order_of_their_key
 
     let table = StateTableRef::Relay(RelayName::from(&node.node.identifier));
     let mut read = node.read(&table, &layout(&text_columns()));
-    read.bounds.rows = 1;
+    read.bounds.rows = NonZeroUsize::MIN;
     let pages = node.pages(node.runtime.inspection_executor(), read).await;
     assert_eq!(
         listed_all(&pages),

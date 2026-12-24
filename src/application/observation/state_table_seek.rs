@@ -22,7 +22,9 @@ use nervix_models::{
 };
 use ordered_float::OrderedFloat;
 
-use super::state_table_plan::{collect_conjuncts, extract_float_literal, extract_signed_integer};
+use super::state_table_plan::{
+    collect_conjuncts, extract_decimal, extract_float_literal, extract_signed_integer,
+};
 use crate::runtime_schema::RuntimeValue;
 
 /// The branches a condition can select, named by the first fields of their keys.
@@ -186,9 +188,14 @@ fn mirrored(operator: BinaryOperator) -> BinaryOperator {
 }
 
 /// The value of type `ty` that `expression` writes, as the condition reads it: a literal, a negated
-/// literal, or either of them cast to `ty`, and for a `DATETIME` the text a `PARSE` reads. Any other
-/// expression gives nothing, a constant one included.
+/// literal, or either of them cast to `ty`, for a `DATETIME` the text a `PARSE` reads, and for a
+/// `DECIMAL` the number of a decimal constant of any digits. Any other expression gives nothing, a
+/// constant one included.
 fn constant(expression: &Expression, ty: &ParseAsType) -> Option<RuntimeValue> {
+    if let ParseAsType::Decimal(decimal) = ty {
+        let value = extract_decimal(expression, decimal.digits())?;
+        return Some(RuntimeValue::Decimal(Box::new(value)));
+    }
     match expression {
         Expression::Conversion {
             expression,
@@ -288,7 +295,9 @@ fn parsed_instant(expression: &Expression, ty: &ParseAsType) -> Option<RuntimeVa
 )]
 mod tests {
     use meticulous::ResultExt as _;
-    use nervix_models::{FieldName, FieldReference, Float64Literal, MembershipOperator};
+    use nervix_models::{
+        DecimalType, DecimalValue, FieldName, FieldReference, Float64Literal, MembershipOperator,
+    };
 
     use super::*;
 
@@ -372,6 +381,10 @@ mod tests {
         }
     }
 
+    fn decimal(precision: u64, scale: u64) -> ParseAsType {
+        ParseAsType::Decimal(DecimalType::new(precision, scale).assured("valid test digits"))
+    }
+
     fn tenant(name: &str) -> Expression {
         binary(BinaryOperator::Equal, branch("tenant"), string(name))
     }
@@ -382,6 +395,15 @@ mod tests {
 
     fn text(value: &str) -> RuntimeValue {
         RuntimeValue::String(value.to_string())
+    }
+
+    /// The value of a `DECIMAL<10, 2>` field.
+    fn price(number: &str) -> RuntimeValue {
+        let digits = DecimalType::new(10, 2)
+            .assured("valid test digits")
+            .digits();
+        let value = DecimalValue::read(number, digits).assured("a price with two digits");
+        RuntimeValue::Decimal(Box::new(value))
     }
 
     #[test]
@@ -572,9 +594,56 @@ mod tests {
                 ),
                 instant("2026-01-01T00:00:00+00:00"),
             ),
+            (
+                decimal(10, 2),
+                converted(Parse, decimal(10, 2), string("19.9")),
+                price("19.90"),
+            ),
+            (
+                decimal(10, 2),
+                converted(Parse, decimal(40, 4), string("-0.0500")),
+                price("-0.05"),
+            ),
+            (
+                decimal(10, 2),
+                converted(Cast, decimal(12, 3), negated(integer(5))),
+                price("-5.00"),
+            ),
         ] {
             assert_eq!(constant(&written, &ty), Some(value), "{ty}");
         }
+    }
+
+    #[test]
+    fn a_range_of_decimals_bounds_the_field_by_numbers_of_any_digits() {
+        use ConversionFunction::Parse;
+
+        let key = [field("price", decimal(10, 2))];
+        let compared = |operator, digits, text| {
+            binary(
+                operator,
+                branch("price"),
+                converted(Parse, digits, string(text)),
+            )
+        };
+        let within = all([
+            compared(BinaryOperator::GreaterThan, decimal(10, 2), "-0.05"),
+            compared(BinaryOperator::LessThanOrEqual, decimal(76, 6), "19.900000"),
+        ]);
+        assert_eq!(
+            BranchSeek::of(Some(&within), &key),
+            BranchSeek {
+                fixed: Vec::new(),
+                lower: Bound::Excluded(price("-0.05")),
+                upper: Bound::Included(price("19.90")),
+            }
+        );
+        // The field holds no such number, so the condition alone judges this side.
+        let between_two_prices = compared(BinaryOperator::LessThan, decimal(10, 3), "19.995");
+        assert_eq!(
+            BranchSeek::of(Some(&between_two_prices), &key),
+            BranchSeek::of(None, &key)
+        );
     }
 
     #[test]
@@ -604,6 +673,21 @@ mod tests {
             (
                 ParseAsType::Datetime,
                 converted(Parse, ParseAsType::Datetime, string("9999-01-01T00:00:00Z")),
+            ),
+            (decimal(10, 2), string("19.90")),
+            (decimal(10, 2), integer(5)),
+            (
+                decimal(10, 2),
+                converted(Parse, decimal(10, 3), string("19.995")),
+            ),
+            (
+                decimal(4, 2),
+                converted(Parse, decimal(10, 2), string("100.00")),
+            ),
+            (decimal(10, 2), converted(Cast, decimal(10, 2), float(19.9))),
+            (
+                ParseAsType::I64,
+                converted(Cast, decimal(10, 0), integer(5)),
             ),
         ] {
             assert_eq!(constant(&written, &ty), None, "{ty}");

@@ -665,7 +665,7 @@ impl PeerHost {
         let started = turmoil::elapsed();
         let error = match self
             .transport
-            .request_stream_leased_by(
+            .request_stream_waiting_until(
                 &self.hub,
                 nervix_interconnect::ExchangeDeadline::Caller(
                     nervix_primitives::time::Instant::now() + SLOT_WAIT,

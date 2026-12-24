@@ -97,7 +97,7 @@ fn first_page<'a>(
     columns: &[SchemaField],
 ) -> StateTableRead<'a> {
     let mut read = node.read(table, &layout(columns));
-    read.bounds.rows = StateInspectionSettings::default().max_rows.value().get();
+    read.bounds.rows = *StateInspectionSettings::default().max_rows.value();
     read.bounds.bytes = SessionBounds::default().transfer_bytes().get();
     read
 }

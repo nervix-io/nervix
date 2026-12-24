@@ -20,7 +20,7 @@
 use std::time::Duration;
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_interconnect::StatePageTime;
+use nervix_interconnect::StreamRequestWait;
 use nervix_primitives::time::Instant;
 
 /// The time of one reply.
@@ -136,23 +136,19 @@ impl RoundTime {
 }
 
 impl PageTime {
-    /// The time of a page another node asks for as of now, or nothing when it is longer than this
-    /// node's clock can tell.
-    pub(super) fn of(time: StatePageTime) -> Option<Self> {
-        let now = Instant::now();
+    /// The time of a page another node asks for, whose request may wait here as `wait` says and
+    /// has the page examine rows for `examines_for`. Both run from the request's arrival. Nothing
+    /// when that is longer than this node's clock can tell.
+    pub(super) fn of(wait: StreamRequestWait, examines_for: Duration) -> Option<Self> {
         Some(Self {
-            deadline: now.checked_add(time.examines_for)?,
-            begins_by: now.checked_add(time.begins_within)?,
+            deadline: wait.arrived_at().checked_add(examines_for)?,
+            begins_by: wait.ends_at(),
         })
     }
 
-    /// What is left of the time as of now, for the owner of the unit on another node.
-    pub(super) fn left(self) -> StatePageTime {
-        let now = Instant::now();
-        StatePageTime {
-            examines_for: self.deadline.saturating_duration_since(now),
-            begins_within: self.begins_by.saturating_duration_since(now),
-        }
+    /// How long the owner of the unit on another node may examine rows, from now on.
+    pub(super) fn examines_for(self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
     }
 }
 
@@ -176,11 +172,8 @@ mod tests {
 
     /// How long the unit of `page` may look for rows, and how long it may wait for others.
     fn as_of_now(page: PageTime) -> (Duration, Duration) {
-        let StatePageTime {
-            examines_for,
-            begins_within,
-        } = page.left();
-        (examines_for, begins_within)
+        let waits_for = page.begins_by.saturating_duration_since(Instant::now());
+        (page.examines_for(), waits_for)
     }
 
     /// Asking a unit costs time of its own, and so does what it waits for. With many units that
@@ -256,5 +249,19 @@ mod tests {
         let page = round.page(1);
         assert_eq!(page.deadline, reply.deadline());
         assert_eq!(as_of_now(page).1, LIMIT, "its waits are its own");
+    }
+
+    /// The time an owner takes to read a request is part of the time its reader gave the page.
+    #[nervix_primitives::test(start_paused = true)]
+    async fn the_time_of_a_page_for_another_node_runs_from_its_request() {
+        let wait = StreamRequestWait::beginning(LIMIT).assured("a clock can tell ten seconds");
+        advance(LIMIT / 5).await;
+        let page = PageTime::of(wait, LIMIT / 2).assured("a clock can tell five seconds");
+        assert_eq!(as_of_now(page), (LIMIT / 10 * 3, LIMIT / 5 * 4));
+
+        assert!(
+            PageTime::of(wait, Duration::MAX).is_none(),
+            "no clock tells the end of all time"
+        );
     }
 }

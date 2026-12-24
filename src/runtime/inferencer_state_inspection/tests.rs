@@ -13,7 +13,11 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::{borrow::Cow, num::NonZeroU32, pin::pin};
+use std::{
+    borrow::Cow,
+    num::{NonZeroU32, NonZeroUsize},
+    pin::pin,
+};
 
 use arrow_array::{
     Array as _, ArrayRef, RecordBatch,
@@ -377,7 +381,7 @@ async fn a_read_goes_on_while_the_branches_run_their_models() {
     let table = carrier.node.section(ProcessorStateSection::State);
     let columns = carrier.columns(ProcessorStateSection::State);
     let mut read = carrier.node.read(&table, &layout(&columns));
-    read.bounds.rows = 1;
+    read.bounds.rows = NonZeroUsize::MIN;
     let page = carrier.node.next_page(&mut read).await;
     assert_eq!(listed_records(&page), [listed("acme", &[vec![1.0]])]);
 
@@ -388,10 +392,10 @@ async fn a_read_goes_on_while_the_branches_run_their_models() {
         carrier.state("delta").await.withdraw_tensors(),
         "the branch had a state to give up"
     );
-    read.bounds.rows = usize::MAX;
+    read.bounds.rows = NonZeroUsize::MAX;
     let executor = carrier.node.runtime.inspection_executor();
     let rest = carrier.node.page(executor, &read).await;
-    assert_eq!(rest.reached, Some(StateTableReach::End));
+    assert_eq!(rest.reached, StateTableReach::End);
     assert_eq!(
         listed_records(&rest),
         [listed("beta", &[vec![5.0]]), listed("gamma", &[vec![6.0]])]
@@ -572,7 +576,7 @@ async fn a_record_that_is_gone_before_its_page_copies_it_is_left_out() {
         assert_eq!(listed_records(&page), left);
         assert_eq!(page.runs.len(), left.len(), "the page names no branch more");
         assert_eq!(page.batches.is_empty(), left.is_empty());
-        assert_eq!(page.reached, Some(StateTableReach::End));
+        assert_eq!(page.reached, StateTableReach::End);
     }
 }
 

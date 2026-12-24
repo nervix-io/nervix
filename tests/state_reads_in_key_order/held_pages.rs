@@ -9,7 +9,6 @@
 
 use cucumber::when;
 use nervix_models::Unit;
-use nervix_primitives::time::timeout;
 
 use super::*;
 use crate::describe_summary::described_entity;

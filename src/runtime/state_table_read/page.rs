@@ -13,13 +13,17 @@
     nervix::layer(data_plane, reason = "owns the boundary declared above")
 )]
 
+use std::num::NonZeroUsize;
+
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::Schema;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_execution::{CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation};
+use nervix_execution::{
+    COOPERATIVE_UNIT_BYTES, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation,
+};
 use nervix_interconnect::{PoolClass, StateTableDescriptorRoom};
-use nervix_models::{StateTableReach, StateTableRowPositions};
+use nervix_models::{StateTableReach, StateTableRowPosition, StateTableRowPositions};
 use nervix_primitives::sync::StdArc;
 
 use super::{
@@ -34,9 +38,11 @@ use crate::{
             ProcessorStatePageError,
             memory::{self as page_memory, VecGrowth},
         },
+        state_table_filter::STATE_TABLE_FILTER_CHUNK_ROWS,
     },
     runtime_schema::{
-        RuntimeRecordBatch, SNAPSHOT_SECTION_KEPT_BYTES_PER_ENCODED_BYTE, SectionFraming,
+        RuntimeRecordBatch, RuntimeRow, SNAPSHOT_SECTION_KEPT_BYTES_PER_ENCODED_BYTE,
+        SectionFraming,
     },
 };
 
@@ -159,9 +165,10 @@ impl ReplyRoom {
 }
 
 impl StateTableReply {
-    /// What a page begins with room for: `rows` rows of at most `bytes` together, the rows it has
-    /// under examination, and its reply. A page that needs more for its first row asks again.
-    pub(crate) fn initial_share(self, executor: &Executor, rows: u64, bytes: u64) -> u64 {
+    /// What a page begins with room for: `rows` rows of at most `bytes` together, the rows a
+    /// condition judges together, and its reply. A page that needs more for its first row asks
+    /// again, and one that needs more after that ends there.
+    pub(crate) fn initial_share(self, executor: &Executor, rows: NonZeroUsize, bytes: u64) -> u64 {
         let free = executor.memory(MemoryClass::Bulk).available_bytes().max(1);
         match self.seed(executor, rows, bytes) {
             Some(seed) => seed.min(free),
@@ -169,11 +176,12 @@ impl StateTableReply {
         }
     }
 
-    fn seed(self, executor: &Executor, rows: u64, bytes: u64) -> Option<u64> {
-        let slots = rows.checked_mul(Self::ROW_SLOTS)?;
-        let examined =
-            Self::EXAMINED_CHUNKS.checked_mul(nervix_execution::COOPERATIVE_UNIT_BYTES)?;
-        let page = bytes.checked_add(slots)?.checked_add(examined)?;
+    fn seed(self, executor: &Executor, rows: NonZeroUsize, bytes: u64) -> Option<u64> {
+        let taken = Self::listed_bytes(rows.get())?.checked_add(bytes)?;
+        // The condition also has the columns it reads of the rows it judges.
+        let judged = Self::listed_bytes(STATE_TABLE_FILTER_CHUNK_ROWS)?
+            .checked_add(COOPERATIVE_UNIT_BYTES)?;
+        let page = taken.checked_add(judged)?;
         match self {
             Self::Local => Some(page),
             // The page measures the framing of its table's bodies once it knows the columns. Few
@@ -185,35 +193,26 @@ impl StateTableReply {
         }
     }
 
-    /// What one row takes in the lists of a page beside its columns, for a page's first share.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::constant(
-            fixed,
-            reason = "a first estimate of the row, run and position slots a page then charges \
-                      exactly"
-        )
-    )]
-    const ROW_SLOTS: u64 = 256;
-
-    /// The rows under examination take their slots and the columns a condition reads of them.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::constant(
-            fixed,
-            reason = "a first estimate of the examined rows' slots and columns, which are then \
-                      charged exactly"
-        )
-    )]
-    const EXAMINED_CHUNKS: u64 = 4;
+    /// What the lists of a page take once they hold `rows` rows: a view of each row, its position,
+    /// and the branch it may begin. The page charges what its own kind really lists.
+    fn listed_bytes(rows: usize) -> Option<u64> {
+        let views = VecGrowth::next::<RuntimeRow>(&Vec::new(), rows).ok()?;
+        let positions = VecGrowth::next::<StateTableRowPosition>(&Vec::new(), rows).ok()?;
+        let runs = VecGrowth::next::<StateTableRun>(&Vec::new(), rows).ok()?;
+        views
+            .bytes
+            .checked_add(positions.bytes)?
+            .checked_add(runs.bytes)
+    }
 }
 
 /// The effective bounds of one page.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct StateTablePageBounds {
-    pub(crate) rows: usize,
-    /// The most bytes the values of the page's rows take together. The names of a page that names
-    /// every branch take no more than that either.
+    /// The most rows the page takes. It may take one at least, so a page that ends before its unit
+    /// does has come further than where it began.
+    pub(crate) rows: NonZeroUsize,
+    /// The most bytes the values of the page's rows take together.
     pub(crate) bytes: u64,
     pub(crate) reply: StateTableReply,
 }
@@ -224,8 +223,8 @@ pub(crate) struct StateTablePage {
     pub(crate) runs: Vec<StateTableRun>,
     /// Where each row stands in its branch.
     pub(crate) positions: StateTableRowPositions,
-    /// How far the page examined the unit's branches, or nothing when it examined none.
-    pub(crate) reached: Option<StateTableReach>,
+    /// How far the page examined the unit's branches.
+    pub(crate) reached: StateTableReach,
     /// The rows in the columns of the table's layout. A page without rows has none.
     pub(crate) batches: Vec<RecordBatch>,
     /// What the rows are held within.
@@ -261,19 +260,6 @@ impl StateTablePageMemory {
     /// Takes what the page set aside for its reply to another node.
     pub(in crate::runtime) fn take_reply(&mut self) -> Option<ReplyMemory> {
         self.reply.take()
-    }
-}
-
-impl StateTablePage {
-    /// The page of a read whose time ran out before it had examined anything.
-    pub(crate) fn unexamined() -> Self {
-        Self {
-            runs: Vec::new(),
-            positions: StateTableRowPositions::OnePerBranch,
-            reached: None,
-            batches: Vec::new(),
-            memory: None,
-        }
     }
 }
 
@@ -362,8 +348,9 @@ pub(super) struct PageRows<S: StateTableSource> {
     reply: Option<ReplyRoom>,
     rows_left: usize,
     bytes_left: u64,
-    /// The bytes the names of the page's branches may still take, when it names every branch. The
-    /// names of any other page are no more than its rows.
+    /// What a page that stays on this node may still name, when it names every branch: as much as
+    /// the one message takes in which a page for another node names its own. A page that names no
+    /// other branches than those of its rows names no more than it has rows.
     names_left: Option<u64>,
     rows: Vec<S::Row>,
     positions: Vec<S::Position>,
@@ -384,20 +371,26 @@ impl<S: StateTableSource> PageRows<S> {
         names_every_branch: bool,
     ) -> ReadResult<Self> {
         let mut memory = executor.charge_nothing(MemoryClass::Bulk);
-        let reply = match bounds.reply {
-            StateTableReply::Local => None,
-            StateTableReply::Remote(reply) => {
+        let mut reply = None;
+        let mut names_left = None;
+        match bounds.reply {
+            StateTableReply::Local => {
+                if names_every_branch {
+                    names_left = Some(PoolClass::Bulk.payload_limit(executor));
+                }
+            }
+            StateTableReply::Remote(remote) => {
                 let descriptor = RemoteStateTableReply::descriptor_share(executor);
                 page_memory::require(&mut memory, descriptor)?;
-                Some(ReplyRoom::of(executor, reply, layout)?)
+                reply = Some(ReplyRoom::of(executor, remote, layout)?);
             }
-        };
+        }
         Ok(Self {
             memory,
             reply,
-            rows_left: bounds.rows,
+            rows_left: bounds.rows.get(),
             bytes_left: bounds.bytes,
-            names_left: names_every_branch.then_some(bounds.bytes),
+            names_left,
             rows: Vec::new(),
             positions: Vec::new(),
             runs: Vec::new(),
@@ -435,7 +428,9 @@ impl<S: StateTableSource> PageRows<S> {
         }
         let mut names_left = self.names_left;
         if let Some(left) = &mut names_left {
-            *left = match (left.checked_sub(branch.name_bytes()?), charging) {
+            let name = StateTableDescriptorRoom::run_bytes(branch.descriptor_bytes()?)
+                .ok_or_else(Self::overflow)?;
+            *left = match (left.checked_sub(name), charging) {
                 (Some(left), _) => left,
                 // A page that could not name its first branch would never come past it.
                 (None, Charging::Required) => 0,
@@ -575,7 +570,7 @@ impl<S: StateTableSource> PageRows<S> {
         executor: &Executor,
         source: S,
         layout: StdArc<Schema>,
-        reached: Option<StateTableReach>,
+        reached: StateTableReach,
     ) -> ReadResult<StateTablePage> {
         let Self {
             memory,

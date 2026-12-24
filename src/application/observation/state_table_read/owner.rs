@@ -15,12 +15,14 @@
     nervix::layer(control_plane, reason = "owns the boundary declared above")
 )]
 
+use std::num::NonZeroUsize;
+
 use error_stack::{Report, ResultExt as _};
-use meticulous::ResultExt as _;
 use nervix_consensus::{AppliedUnit, CommittedUnit};
 use nervix_execution::{Executor, MemoryClass};
 use nervix_interconnect::{
-    ReadStateTablePage, StateTablePageRefusal, StreamHandlerError, StreamingResponse,
+    ReadStateTablePage, StateTablePageRefusal, StreamHandlerError, StreamRequestWait,
+    StreamingResponse,
 };
 use nervix_models::{
     BranchKeyPosition, DomainName, NodeUnitRef, ScheduledUnit, StateInspectionRejection,
@@ -64,7 +66,7 @@ pub(super) struct PageAsk {
     pub(super) after: Option<StateTableBranchPosition>,
     /// The last branch the page may read.
     pub(super) until: Option<BranchKeyPosition>,
-    pub(super) rows: usize,
+    pub(super) rows: NonZeroUsize,
     pub(super) bytes: u32,
     pub(super) time: PageTime,
 }
@@ -105,17 +107,17 @@ impl SessionServiceImpl {
         })
     }
 
-    /// The page `ask` describes, for a reply this node puts together itself.
+    /// The page `ask` describes, for a reply this node puts together itself, or nothing when the
+    /// page has waited for others as long as it may and has examined nothing yet.
     pub(super) async fn local_table_page(
         &self,
         query: &TableQuery,
         search: &TableSearch,
         ask: &PageAsk,
-    ) -> Result<StateTablePage, StateInspectionRejection> {
+    ) -> Result<Option<StateTablePage>, StateInspectionRejection> {
         let executor = self.inner.runtime.inspection_executor();
         let reply = StateTableReply::Local;
-        let rows = u64::try_from(ask.rows).assured("a row limit in memory fits u64");
-        let share = reply.initial_share(executor, rows, u64::from(ask.bytes));
+        let share = reply.initial_share(executor, ask.rows, u64::from(ask.bytes));
         let progress = &ReadProgress::default();
         let read = ReadUnit {
             domain: &query.domain,
@@ -151,9 +153,9 @@ impl SessionServiceImpl {
             progress,
         );
         match page {
-            Some(Ok(answer)) => answer,
+            Some(Ok(answer)) => answer.map(Some),
             Some(Err(refusal)) => Err(owner_page_refusal(refusal)),
-            None => Ok(StateTablePage::unexamined()),
+            None => Ok(None),
         }
     }
 
@@ -315,83 +317,123 @@ impl SessionServiceImpl {
         let service = self.clone();
         self.inner
             .interconnect
-            .register_stream_handler::<ReadStateTablePage, _, _>(move |_context, request| {
+            .register_stream_handler::<ReadStateTablePage, _, _>(move |context, request| {
                 let service = service.clone();
-                async move { service.stream_table_page(request).await }
+                async move { service.stream_table_page(context.wait(), request).await }
             })
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
         Ok(())
     }
 
-    /// The page another node's read asks for.
+    /// Answers the page another node's read asks for.
+    ///
+    /// Whatever can keep the answer waiting is bounded together by the time the request names, the
+    /// memory a refusal takes included. Once that is over and the page has examined nothing, the
+    /// transport tells the reader so without any memory, and the reader asks again later.
+    async fn stream_table_page(
+        &self,
+        wait: Option<StreamRequestWait>,
+        request: ReadStateTablePage,
+    ) -> Result<StreamingResponse, Report<StreamHandlerError>> {
+        let Some(wait) = wait else {
+            let refusal = StateInspectionRejection::InvalidLimit.into();
+            return self.stream_table_refusal(&request, refusal).await;
+        };
+        let progress = &ReadProgress::default();
+        let answer = async {
+            match self.requested_page_stream(&request, wait, progress).await {
+                Ok(streamed) => streamed,
+                Err(refusal) => self.stream_table_refusal(&request, refusal).await,
+            }
+        };
+        let answer = progress.answer_of(answer, wait.ends_at()).await;
+        self.note_examined(&request.domain, &request.table, request.unit, progress);
+        match answer {
+            Some(answer) => answer,
+            None => Err(Report::new(StreamHandlerError::WaitOver)),
+        }
+    }
+
+    /// The stream that tells the reader of `request` why it gets no page.
+    async fn stream_table_refusal(
+        &self,
+        request: &ReadStateTablePage,
+        refusal: StateTablePageRefusal,
+    ) -> Result<StreamingResponse, Report<StreamHandlerError>> {
+        let executor = self.inner.runtime.inspection_executor();
+        stream_state_table_page(executor, Err(refusal), u64::from(request.max_bytes)).await
+    }
+
+    /// The stream of the page `request` asks for.
     ///
     /// The page and its stream are one attempt within the page's allowances, because the stream
     /// encodes the rows while the page still holds them.
-    async fn stream_table_page(
+    async fn requested_page_stream(
         &self,
-        request: ReadStateTablePage,
-    ) -> Result<StreamingResponse, Report<StreamHandlerError>> {
-        let executor = self.inner.runtime.inspection_executor();
-        let max_bytes = u64::from(request.max_bytes);
+        request: &ReadStateTablePage,
+        wait: StreamRequestWait,
+        progress: &ReadProgress,
+    ) -> Result<Result<StreamingResponse, Report<StreamHandlerError>>, StateTablePageRefusal> {
+        let planned = request.control_revision;
         if request.target != self.local_run() {
             let reason = StateInspectionRejection::OwnerUnavailable;
-            let refusal = self.page_refusal(reason, request.control_revision).await;
-            return stream_state_table_page(executor, Err(refusal), max_bytes).await;
+            return Err(self.page_refusal(reason, planned).await);
         }
-        let Some(time) = PageTime::of(request.time) else {
-            let refusal = StateInspectionRejection::InvalidLimit.into();
-            return stream_state_table_page(executor, Err(refusal), max_bytes).await;
+        let time = PageTime::of(wait, request.examines_for)
+            .ok_or(StateInspectionRejection::InvalidLimit)?;
+        // The reader may have applied the state its plan is of before this node has. The page waits
+        // for that state, and then until this node runs the unit so, while it holds nothing.
+        if !self.has_applied(planned).await {
+            return Err(StateInspectionRejection::OwnerUnavailable.into());
+        }
+        let read = ReadUnit {
+            domain: &request.domain,
+            table: &request.table,
+            unit: request.unit,
+            schema: request.schema,
+            partitioning: request.partitioning,
+            copies: request.copies,
         };
+        let placed = match self.settled_unit(read).await {
+            Ok(placed) => placed,
+            Err(reason) => return Err(self.page_refusal(reason, planned).await),
+        };
+        let placed = &placed;
+        let executor = self.inner.runtime.inspection_executor();
+        let max_bytes = u64::from(request.max_bytes);
         let reply = RemoteStateTableReply::new(request.preferred_body_bytes, request.max_bytes);
         let reply = StateTableReply::Remote(reply);
-        let share = reply.initial_share(executor, request.max_rows.get(), max_bytes);
-        let request = &request;
-        let progress = &ReadProgress::default();
-        let page = async {
-            // The reader may have applied the state its plan is of before this node has. The page
-            // waits for that state, and then until this node runs the unit so, while it holds
-            // nothing.
-            if !self.has_applied(request.control_revision).await {
-                let refusal = StateInspectionRejection::OwnerUnavailable.into();
-                return Ok(stream_state_table_page(executor, Err(refusal), max_bytes).await);
-            }
-            let read = ReadUnit {
-                domain: &request.domain,
-                table: &request.table,
-                unit: request.unit,
-                schema: request.schema,
-                partitioning: request.partitioning,
-                copies: request.copies,
-            };
-            let placed = match self.settled_unit(read).await {
-                Ok(placed) => placed,
-                Err(reason) => {
-                    let refusal = self.page_refusal(reason, request.control_revision).await;
-                    return Ok(stream_state_table_page(executor, Err(refusal), max_bytes).await);
+        let share = reply.initial_share(executor, self.requested_rows(request), max_bytes);
+        let streamed = within_owner_page_shares(executor, share, |page_executor| async move {
+            let attempt = progress.begin(&page_executor);
+            let page = self
+                .requested_page(attempt.executor(), request, placed, time, reply, progress)
+                .await;
+            match page {
+                Ok(page) => {
+                    Ok(stream_state_table_page(attempt.executor(), Ok(page), max_bytes).await)
                 }
-            };
-            let placed = &placed;
-            within_owner_page_shares(executor, share, |page_executor| async move {
-                let attempt = progress.begin(&page_executor);
-                let answer = self
-                    .requested_page(attempt.executor(), request, placed, time, reply, progress)
-                    .await;
-                let answer = match answer {
-                    Ok(page) => Ok(page),
-                    Err(reason) => Err(self.page_refusal(reason, request.control_revision).await),
-                };
-                stream_state_table_page(attempt.executor(), answer, max_bytes).await
-            })
-            .await
-        };
-        let page = progress.answer_of(page, time.begins_by).await;
-        self.note_examined(&request.domain, &request.table, request.unit, progress);
-        let answer = match page {
-            Some(Ok(streamed)) => return streamed,
-            Some(Err(refusal)) => Err(owner_page_refusal(refusal).into()),
-            None => Ok(StateTablePage::unexamined()),
-        };
-        stream_state_table_page(executor, answer, max_bytes).await
+                Err(reason) => Err(reason),
+            }
+        })
+        .await;
+        match streamed {
+            Ok(Ok(streamed)) => Ok(streamed),
+            Ok(Err(reason)) => Err(self.page_refusal(reason, planned).await),
+            Err(refusal) => Err(owner_page_refusal(refusal).into()),
+        }
+    }
+
+    /// The most rows of a page for `request`: as many as its reader takes, but no more than a reply
+    /// of this node holds.
+    fn requested_rows(&self, request: &ReadStateTablePage) -> NonZeroUsize {
+        let settings = self.inner.runtime.state_inspection_settings();
+        let most = *settings.max_rows.value();
+        match NonZeroUsize::try_from(request.max_rows) {
+            Ok(rows) => rows.min(most),
+            // The reader takes more than this node can address, and so more than its own limit.
+            Err(_) => most,
+        }
     }
 
     /// Reads the page `request` asks for, when this node is the one that keeps the unit in the
@@ -426,10 +468,6 @@ impl SessionServiceImpl {
             return Err(StateInspectionRejection::OwnerUnavailable);
         }
         let search = self.table_search(&query)?;
-        let settings = self.inner.runtime.state_inspection_settings();
-        let rows = usize::try_from(request.max_rows.get())
-            .map_err(|error| inspection_refusal(error, StateInspectionRejection::InvalidLimit))?
-            .min(settings.max_rows.value().get());
         let ask = PageAsk {
             source: LaneSource {
                 unit: request.unit,
@@ -438,7 +476,7 @@ impl SessionServiceImpl {
             names_every_branch: request.names_every_branch,
             after: request.after.clone(),
             until: request.until.clone(),
-            rows,
+            rows: self.requested_rows(request),
             bytes: request.max_bytes,
             time,
         };

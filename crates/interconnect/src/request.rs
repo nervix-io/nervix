@@ -59,7 +59,7 @@ use crate::{
         StreamLease,
     },
     observation::{ConnectionDirection, RequestAnswer, RequestOutcome, TransportObservations},
-    settings::within,
+    settings::{StreamRequestWait, within},
 };
 
 #[doc(hidden)]
@@ -183,6 +183,7 @@ pub struct RequestContext {
     peer_node_id: ClusterNodeName,
     peer_advertised_host: String,
     peer_process_epoch: u64,
+    wait: Option<StreamRequestWait>,
 }
 
 impl RequestContext {
@@ -198,6 +199,13 @@ impl RequestContext {
     /// The certificate-validated host named by the peer's connection hello.
     pub fn peer_advertised_host(&self) -> &str {
         &self.peer_advertised_host
+    }
+
+    /// How long the peer lets this request wait for others here, when it named a time. Only a
+    /// stream request names one. Its handler keeps to it, and answers
+    /// [`StreamHandlerError::WaitOver`] when it has nothing to answer with by then.
+    pub fn wait(&self) -> Option<StreamRequestWait> {
+        self.wait
     }
 
     /// Whether this connection's authenticated process owns the coordination identity.
@@ -542,6 +550,9 @@ pub enum StreamHandlerError {
     Failed { message: String },
     #[error("the producer's described state changed before the transfer opened")]
     PreconditionChanged,
+    /// The time the request's sender lets it wait is over, and there is nothing to answer it with.
+    #[error("the request has waited as long as its sender allows, and nothing answers it")]
+    WaitOver,
 }
 
 impl StreamHandlerError {
@@ -960,15 +971,19 @@ pub(crate) enum StreamOpeningFailure {
         kind: RemoteOperationFailureKind,
         report: Report<StreamHandlerError>,
     },
+    /// The time the request's sender lets it wait is over, and there is nothing to answer it with.
+    #[error("the request has waited as long as its sender allows, and nothing answers it")]
+    WaitOver,
 }
 
 impl StreamOpeningFailure {
     fn handler(error: Report<StreamHandlerError>) -> Self {
-        if matches!(
-            error.current_context(),
-            StreamHandlerError::PreconditionChanged
-        ) {
-            return Self::Request(RemoteRequestFailure::PreconditionChanged);
+        match error.current_context() {
+            StreamHandlerError::PreconditionChanged => {
+                return Self::Request(RemoteRequestFailure::PreconditionChanged);
+            }
+            StreamHandlerError::WaitOver => return Self::WaitOver,
+            StreamHandlerError::Failed { .. } => {}
         }
         match error.downcast_ref::<RemoteOperationFailure>() {
             Some(failure) => Self::Operation {
@@ -1118,9 +1133,14 @@ where
     ) -> StreamHandlerFuture {
         let handler = self.handler.clone();
         Box::pin(async move {
-            let (request, request_reservation) = M::decode_rkyv(executor, M::CLASS, payload)
-                .await
-                .map_err(|error| RemoteRequestFailure::decode(error, M::CLASS))?;
+            let waits_until = context.wait().map(StreamRequestWait::deadline);
+            let decoding = M::decode_rkyv(executor, M::CLASS, payload);
+            let (request, request_reservation) = match within(waits_until, decoding).await {
+                Ok(decoded) => {
+                    decoded.map_err(|error| RemoteRequestFailure::decode(error, M::CLASS))?
+                }
+                Err(_) => return Err(StreamOpeningFailure::WaitOver),
+            };
             // The handler owns the request from here, and its own work takes charges of this
             // class, so the request's charge is given back before it runs: no handler waits for
             // room behind the request it serves. The connection's stream places bound it meanwhile.
@@ -1346,6 +1366,7 @@ impl RequestState {
                     peer_node_id,
                     peer_advertised_host,
                     peer_process_epoch,
+                    wait: None,
                 },
                 request.payload,
                 frames,
@@ -1363,6 +1384,7 @@ impl RequestState {
         peer_node_id: ClusterNodeName,
         peer_advertised_host: String,
         peer_process_epoch: u64,
+        wait: Option<StreamRequestWait>,
         request: RequestEnvelope,
     ) -> Result<HandledByteStream, StreamOpeningFailure> {
         let handler = self
@@ -1401,6 +1423,7 @@ impl RequestState {
                     peer_node_id,
                     peer_advertised_host,
                     peer_process_epoch,
+                    wait,
                 },
                 request.payload,
             )
@@ -1446,6 +1469,7 @@ impl RequestState {
                             peer_node_id,
                             peer_advertised_host,
                             peer_process_epoch,
+                            wait: None,
                         },
                         request.payload,
                     )
@@ -1864,33 +1888,45 @@ impl Transport {
         self.open_request_stream(node, None, || message).await
     }
 
-    /// Open the response stream of a request whose caller waits for a free stream no longer than
-    /// `leased_by`, the deadline it names and says the kind of.
+    /// Open the response stream of a request that waits for others no longer than `waits_until`,
+    /// the deadline its caller names and says the kind of.
     ///
-    /// Only the wait for the stream and its receive window ends at that deadline, before anything
-    /// is sent. `message` is built once the stream is leased, so it can name what is left of its
-    /// caller's time. From then on the opening lasts as long as its peer and connection live, like
-    /// that of [`Self::request_stream`].
-    pub async fn request_stream_leased_by<M>(
+    /// Until then the request may wait on this node, for a stream, its receive window and room to
+    /// encode it, and on its receiver, for room to read it and for whatever its handler waits for.
+    /// The request carries what is left of that time, and the opening ends as past its deadline once
+    /// it is over and nothing answers the request. `message` is built when the stream is leased, so
+    /// it can name what is left of other times too.
+    ///
+    /// A receiver that works on the request, or has something to answer it with, is not cut off.
+    /// Its answer is waited for as long as the peer and its connection live, like that of
+    /// [`Self::request_stream`].
+    pub async fn request_stream_waiting_until<M>(
         &self,
         node: &ClusterNodeName,
-        leased_by: crate::ExchangeDeadline,
+        waits_until: crate::ExchangeDeadline,
         message: impl FnOnce() -> M,
     ) -> Result<super::IncomingByteStream, Report<RequestError>>
     where
         M: InterconnectStreamRequest,
     {
-        self.open_request_stream(node, Some(leased_by), message)
+        const {
+            assert!(
+                !M::WAIT_FOR_INBOUND_SLOT,
+                "a receiver counts a request's time only once it has a slot for the request, so a \
+                 request that waits for a slot names none"
+            );
+        }
+        self.open_request_stream(node, Some(waits_until), message)
             .await
     }
 
     async fn open_request_stream<M: InterconnectStreamRequest>(
         &self,
         node: &ClusterNodeName,
-        leased_by: Option<crate::ExchangeDeadline>,
+        waits_until: Option<crate::ExchangeDeadline>,
         message: impl FnOnce() -> M,
     ) -> Result<super::IncomingByteStream, Report<RequestError>> {
-        let opening = self.open_admitted_byte_stream(node, leased_by, message);
+        let opening = self.open_admitted_byte_stream(node, waits_until, message);
         self.open_while_target_lives(node, M::NAME, M::REQUIRES_LIVE_TARGET, opening)
             .await
     }
@@ -1898,7 +1934,7 @@ impl Transport {
     async fn open_admitted_byte_stream<M: InterconnectStreamRequest>(
         &self,
         node: &ClusterNodeName,
-        leased_by: Option<crate::ExchangeDeadline>,
+        waits_until: Option<crate::ExchangeDeadline>,
         message: impl FnOnce() -> M,
     ) -> Result<super::IncomingByteStream, Report<RequestError>> {
         let admission = self.inner.requests().admit_outbound(M::SUBQUOTA);
@@ -1906,29 +1942,38 @@ impl Transport {
         // request leases its stream before it encodes its payload: the streams of its class and
         // kind on the peer's connection bound that copy, and a request finding them all held waits
         // for one until its deadline.
-        let lease = self.lease_byte_stream::<M>(node, leased_by).await?;
-        let (payload, payload_reservation) = message()
-            .encode_rkyv(
-                self.inner.executor().clone(),
-                M::CLASS,
-                M::CLASS.payload_limit(self.inner.executor()),
-            )
-            .await
-            .map_err(|error| error.change_context(RequestError::Encode { request: M::NAME }))?;
-        let request = StreamRequestEnvelope {
-            receive: self.inner.local_receive_bounds(),
-            request: RequestEnvelope {
-                class: M::CLASS,
-                request: M::NAME.to_string(),
-                payload,
-            },
+        let lease = self.lease_byte_stream::<M>(node, waits_until).await?;
+        let executor = self.inner.executor();
+        let encoding = async {
+            let (payload, payload_reservation) = message()
+                .encode_rkyv(executor.clone(), M::CLASS, M::CLASS.payload_limit(executor))
+                .await?;
+            let request = StreamRequestEnvelope {
+                receive: self.inner.local_receive_bounds(),
+                request: RequestEnvelope {
+                    class: M::CLASS,
+                    request: M::NAME.to_string(),
+                    payload,
+                },
+            };
+            // The envelope's encoding copies the payload, whose charge is given back first so the
+            // encoding never waits for room while holding it.
+            drop(payload_reservation);
+            wire::encode_stream_request(executor, request).await
         };
-        // The envelope's encoding copies the payload, whose charge is given back first so the
-        // encoding never waits for room while holding it.
-        drop(payload_reservation);
-        let body = wire::encode_stream_request(self.inner.executor(), request)
-            .await
-            .map_err(|error| error.change_context(RequestError::Encode { request: M::NAME }))?;
+        // Nothing has been sent yet, so the request gives up its wait for room as it gives up its
+        // wait for a stream.
+        let body = match within(waits_until, encoding).await {
+            Ok(encoded) => encoded
+                .map_err(|error| error.change_context(RequestError::Encode { request: M::NAME }))?,
+            Err(deadline) => {
+                return Err(Report::new(RequestError::DeadlinePassed {
+                    node: node.clone(),
+                    request: M::NAME,
+                    deadline,
+                }));
+            }
+        };
         self.inner
             .open_byte_stream(
                 node,
@@ -1939,6 +1984,7 @@ impl Transport {
                     admission,
                     lease,
                     wait_for_inbound_slot: M::WAIT_FOR_INBOUND_SLOT,
+                    waits_until,
                 },
             )
             .await

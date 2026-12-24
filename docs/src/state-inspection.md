@@ -122,12 +122,12 @@ Model against these scopes:
 
 Unadorned integer and float literals infer their exact width from surrounding context with
 compile-time range checking (defaulting to `I64` and `F64` when unconstrained), while typed field
-operations remain strictly typed. An unknown table is refused before reading as `unknown_table`
-with the kind's offered tables; an unknown column is refused as `unknown_column` with the table's
-offered columns; referencing `partition` or `branch.` on an unparametrized node, or any
-non-boolean or ill-typed condition, is refused as `invalid_condition`. A `DECIMAL` column compares
-only with another `DECIMAL`, of any digits: no literal writes one yet, so a condition that compares
-one with a number or a string is ill-typed, and no condition fixes a decimal key field for a seek.
+operations remain strictly typed. An unknown table is refused before reading as `unknown_table` with
+the kind's offered tables; an unknown column is refused as `unknown_column` with the table's offered
+columns; referencing `partition` or `branch.` on an unparametrized node, or any non-boolean or
+ill-typed condition, is refused as `invalid_condition`. A `DECIMAL` column compares only with
+another `DECIMAL`, of any digits, so a condition that compares one with a number or a string is
+ill-typed: write `state.price > PARSE::<DECIMAL<10, 2>>('19.90')`.
 
 The conditions a top-level `AND` joins also say where the read has to look. A partition's branch
 table is ordered by the values of the branch key, field by field in the order the parametrizer's key
@@ -148,14 +148,16 @@ last one:
   asking any owner.
 
 A constant is a literal, a negated literal, or a literal cast to the field's type; a `DATETIME`
-field takes a `PARSE` of RFC 3339 text. A condition that begins anywhere else in the key, such as
-`branch.user_id = 7` alone, walks the partition in key order. When it reads the key alone, the owner
-judges it before it looks a branch's state up. Every other condition is judged over the rows
-themselves: the owner projects only the columns `WHERE` references, the VM evaluates the predicate
-over at most 1,024 rows at a time, and `LIMIT` counts matching rows, so nothing past the limit is
-built or transmitted. A seek leaves out only branches the condition rejects, and the whole condition
-is still judged for every row it finds. Reads of a stopped domain's stored state filter identically,
-and a read without a condition performs no VM work.
+field takes a `PARSE` of RFC 3339 text, and a `DECIMAL` field a `PARSE` of a number's text or a
+`CAST` of an integer, to a decimal of any digits, as long as the field can hold the number exactly.
+A condition that begins anywhere else in the key, such as `branch.user_id = 7` alone, walks the
+partition in key order. When it reads the key alone, the owner judges it before it looks a branch's
+state up. Every other condition is judged over the rows themselves: the owner projects only the
+columns `WHERE` references, the VM evaluates the predicate over at most 1,024 rows at a time, and
+`LIMIT` counts matching rows, so nothing past the limit is built or transmitted. A seek leaves out
+only branches the condition rejects, and the whole condition is still judged for every row it finds.
+Reads of a stopped domain's stored state filter identically, and a read without a condition performs
+no VM work.
 
 A row matches when the condition is true for it. A row for which the condition is null does not
 match, and neither does one on which the condition fails, as `100 / state.reading > 10` does on a
@@ -338,10 +340,10 @@ one of the copies expires.
 
 Each of the units asked about one stretch gets an equal part of the reply's bytes and time, so a
 reply holds fewer rows than usual while keys move. Each of them also names every branch it comes to,
-with or without a row to give, so that the copies can be compared. These names may take as much
-memory as the page's rows may. A unit that has come to more branches than that ends its page, and
-the read goes on behind the last of them. No other list of keys crosses the network, and a read
-outside a transition asks one unit for each partition.
+with or without a row to give, so that the copies can be compared. A page names no more branches
+than one message between two nodes holds, also when it stays on its node. A unit that has come to
+more branches than that ends its page, and the read goes on behind the last of them. No other list
+of keys crosses the network, and a read outside a transition asks one unit for each partition.
 
 ### When the schedule changes during a reply
 
@@ -577,12 +579,14 @@ from when the read began. A table read never fails by it. It ends with the rows 
 reply asks for at least one page, however little time planning has left it.
 
 A page request carries two times. One is how long the owner may look for rows once it has something
-to answer with. The other is how long it may wait for others while it has nothing yet: for the
-committed state the read was planned by, for its unit or a branch table to arrive, for memory, for a
-permit, or for the task of a branch. All of these waits together stay within it. The owner ends its
-page by itself and answers with what it found and how far it came. It never bounds a page by its own
-`state-inspection-read-timeout`. No exchange has a timer: a page that is on its way is received to
-its end, and a summary's count request carries no time at all and waits as long as its owner lives.
+to answer with. The other is how long it may wait for others while it has nothing yet: for memory to
+read the request in, for the committed state the read was planned by, for its unit or a branch table
+to arrive, for memory for the page, for a permit, or for the task of a branch. All of these waits
+together stay within it, and an owner that has nothing by then gives the request back, which takes
+no memory. Otherwise the owner ends its page by itself and answers with what it found and how far it
+came. It never bounds a page by its own `state-inspection-read-timeout`. No exchange has a timer: a
+page that is on its way is received to its end, and a summary's count request carries no time at all
+and waits as long as its owner lives.
 
 A reply that gave up before it had brought the read any further would be useless. The next one would
 begin at the same place, give up there too, and the read would never go on. So these take the time
@@ -609,10 +613,10 @@ read changes nothing, so like [a summary](#summaries-in-describe) it never admit
 operator's interrupt, a `CancelRequest`, stops it at once, whatever it waits for, and frees its
 session. Its owners stop as well, because the streams they answer on are reset.
 
-The wait for a stream to the owner is one of the waits of a page, because nothing has been looked at
-before the request is sent. When others keep every stream busy that long, the reply ends with what
-it has and a continuation. When there is no connection to the owner at all, the read is refused as
-`owner_unavailable`.
+The wait for a stream to the owner, and for memory to write the request in, is one of the waits of a
+page, because nothing has been looked at before the request is sent. When others keep every stream
+or all of that memory busy that long, the reply ends with what it has and a continuation. When there
+is no connection to the owner at all, the read is refused as `owner_unavailable`.
 
 Whether an owner or its connection is gone is decided once, by the interconnect's liveness and by
 membership, beneath every exchange; a page whose owner liveness ends is refused as

@@ -349,13 +349,18 @@ pub(in crate::runtime) async fn read_page<S: StateTableSource>(
         ..
     } = examination;
     drop(chunk);
-    let reached = match (flow, examined.reached) {
-        (Flow::GoOn, _) => Some(StateTableReach::End),
-        (Flow::Stop, None) => None,
-        (Flow::Stop, Some(reached)) => Some(StateTableReach::Branch(StateTableBranchPosition {
-            branch: reached.branch.position(),
-            rows: reached.rows,
-        })),
+    let reached = match flow {
+        Flow::GoOn => StateTableReach::End,
+        Flow::Stop => {
+            let Reached { branch, rows } = examined.reached.assured(
+                "a page may take at least one row, and it takes what it needs until it has \
+                 examined something, so it stops early only after that",
+            );
+            StateTableReach::Branch(StateTableBranchPosition {
+                branch: branch.position(),
+                rows,
+            })
+        }
     };
     page.finish(executor, source, read.layout.clone(), reached)
         .await

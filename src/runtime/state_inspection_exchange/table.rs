@@ -15,8 +15,8 @@
 
 use arrow_schema::Schema;
 use nervix_interconnect::{
-    ReadStateTablePage, StateTablePageAnswer, StateTablePageDescriptor, StateTablePageRefusal,
-    StateTablePageReply, StateTableRunTransfer,
+    ReadStateTablePage, StateTablePageDescriptor, StateTablePageRefusal, StateTablePageReply,
+    StateTableRunTransfer,
 };
 use nervix_models::StateTableReach;
 
@@ -52,22 +52,16 @@ pub(crate) async fn stream_state_table_page(
         Ok(page) => page,
         Err(refusal) => return stream_refusal(executor, refusal).await,
     };
-    let Some(reached) = page.reached.clone() else {
-        // The page holds nothing, so its answer may wait for the room it takes.
-        drop(page);
-        let reply: StateTablePageReply = Ok(StateTablePageAnswer::Unexamined);
-        return stream_without_bodies(executor, reply).await;
-    };
     let EncodedPage {
         descriptor,
         bodies,
         share,
-    } = match encoded_page(executor, page, reached, max_bytes).await? {
+    } = match encoded_page(executor, page, max_bytes).await? {
         Ok(encoded) => encoded,
         // A refused page has given all of its memory back by now, so its refusal may wait too.
         Err(reason) => return stream_refusal(executor, reason.into()).await,
     };
-    let reply: StateTablePageReply = Ok(StateTablePageAnswer::Examined(descriptor));
+    let reply: StateTablePageReply = Ok(descriptor);
     let (prefix, charge) = share
         .split(RemoteStateTableReply::DESCRIPTOR_LENGTH_BYTES)
         .map_err(StreamHandlerError::with_cause)?;
@@ -90,20 +84,19 @@ async fn stream_refusal(
     stream_without_bodies(executor, reply).await
 }
 
-/// Encodes the rows of `page`, which came as far as `reached`, and names each body by its digest.
-/// Whatever a refused page held is free again once this returns.
+/// Encodes the rows of `page` and names each body by its digest. Whatever a refused page held is
+/// free again once this returns.
 async fn encoded_page(
     executor: &Executor,
     page: StateTablePage,
-    reached: StateTableReach,
     max_bytes: u64,
 ) -> Result<Result<EncodedPage, StateInspectionRejection>, Report<StreamHandlerError>> {
     let StateTablePage {
         runs,
         positions,
+        reached,
         batches,
         mut memory,
-        ..
     } = page;
     let mut transfers = Vec::with_capacity(runs.len());
     for StateTableRun { branch, rows } in runs {
@@ -202,11 +195,7 @@ pub(crate) async fn receive_state_table_page(
         Err(reason) => return Ok(Err(reason.into())),
     };
     let descriptor = match reply {
-        Ok(StateTablePageAnswer::Examined(descriptor)) => descriptor,
-        Ok(StateTablePageAnswer::Unexamined) => {
-            read_to_end(&mut stream).await?;
-            return Ok(Ok(StateTablePage::unexamined()));
-        }
+        Ok(descriptor) => descriptor,
         Err(refusal) => {
             // Planning again by a state the read was planned by already would not end.
             if let StateTablePageRefusal::Superseded { revision } = refusal
@@ -243,7 +232,7 @@ pub(crate) async fn receive_state_table_page(
         return Ok(Ok(StateTablePage {
             runs,
             positions,
-            reached: Some(reached),
+            reached,
             batches: Vec::new(),
             memory: None,
         }));
@@ -272,7 +261,7 @@ pub(crate) async fn receive_state_table_page(
     Ok(Ok(StateTablePage {
         runs,
         positions,
-        reached: Some(reached),
+        reached,
         batches,
         memory: held.map(StateTablePageMemory::received),
     }))

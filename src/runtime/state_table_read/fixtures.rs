@@ -14,7 +14,12 @@
 )]
 
 use std::{
-    collections::BTreeMap, num::NonZeroU64, ops::Bound, path::Path, pin::Pin, time::Duration,
+    collections::BTreeMap,
+    num::{NonZeroU64, NonZeroUsize},
+    ops::Bound,
+    path::Path,
+    pin::Pin,
+    time::Duration,
 };
 
 use ahash::HashMap;
@@ -642,7 +647,7 @@ impl TableNode {
             until: None,
             condition: None,
             bounds: StateTablePageBounds {
-                rows: usize::MAX,
+                rows: NonZeroUsize::MAX,
                 bytes: u64::MAX,
                 reply: StateTableReply::Local,
             },
@@ -769,7 +774,7 @@ impl TableNode {
         )
         .await
         .assured("an idle node answers a page at once");
-        let Some(StateTableReach::Branch(reached)) = &page.reached else {
+        let StateTableReach::Branch(reached) = &page.reached else {
             panic!("the page leaves rows behind it");
         };
         read.after = Some(reached.clone());
@@ -785,7 +790,7 @@ impl TableNode {
     ) -> Vec<StateTablePage> {
         let table = self.section(section);
         let mut read = self.read(&table, &layout(columns));
-        read.bounds.rows = rows;
+        read.bounds.rows = NonZeroUsize::new(rows).assured("a page takes at least one row");
         let executor = self.runtime.inspection_executor();
         timeout(PATIENCE, self.pages(executor, read))
             .await
@@ -858,7 +863,7 @@ pub(in crate::runtime) async fn read_to_end(
         let answer = page(&read).await;
         let reached = answer.reached.clone();
         pages.push(answer);
-        match reached.assured("a page with time to spare examines something") {
+        match reached {
             StateTableReach::End => return pages,
             StateTableReach::Branch(reached) => {
                 assert_ne!(

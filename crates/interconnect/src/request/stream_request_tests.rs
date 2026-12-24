@@ -3,7 +3,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Tests that a refused precondition keeps its mark and its transport's cause, and
-//!   that a request its class has no room to decode waits for that room.
+//!   that a request its class has no room to decode waits for that room, no longer than its sender
+//!   allows.
 //! - **Depends on.** The production request errors, the typed stream handler and the executor.
 //! - **Must not know.** What a stream carries or how a connection leases it.
 
@@ -11,6 +12,8 @@
     nervix_lint,
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
+
+use meticulous::OptionExt as _;
 
 use super::*;
 
@@ -108,6 +111,7 @@ async fn a_stream_request_a_full_class_cannot_decode_now_waits_and_reaches_its_h
             peer_node_id: node,
             peer_advertised_host: "node-b".to_owned(),
             peer_process_epoch: 1,
+            wait: None,
         },
         payload,
     ));
@@ -138,5 +142,49 @@ async fn a_stream_request_a_full_class_cannot_decode_now_waits_and_reaches_its_h
             .memory(nervix_execution::MemoryClass::Bulk)
             .reserved_bytes,
         0
+    );
+}
+
+/// A request whose sender names how long it may wait gives up the wait for its decoding's memory
+/// then, and never reaches its handler.
+#[nervix_primitives::test]
+async fn a_stream_request_waits_for_its_decoding_no_longer_than_its_sender_allows() {
+    let executor = Executor::default();
+    let payload = rkyv::to_bytes::<RkyvError>(&BulkDecodeRequest {
+        payload: vec![7; 1024],
+    })
+    .assured("the current request serializes")
+    .to_vec();
+    let class = nervix_execution::MemoryClass::Bulk;
+    let _held = executor
+        .try_reserve(class, executor.memory(class).capacity_bytes)
+        .assured("the fixture occupies the untouched bulk class");
+    let handler = TypedStreamHandler::<BulkDecodeRequest, _> {
+        handler: Arc::new(|_context, _request| async {
+            Err(Report::new(StreamHandlerError::new(
+                "the test's handler ran",
+            )))
+        }),
+        request: PhantomData,
+    };
+    let node = ClusterNodeName::parse("node-b").assured("the fixture node name is valid");
+    let wait = StreamRequestWait::beginning(std::time::Duration::from_millis(50))
+        .assured("a short time to wait fits the monotonic clock");
+    let handling = handler.handle(
+        executor.clone(),
+        RequestContext {
+            peer_node_id: node,
+            peer_advertised_host: "node-b".to_owned(),
+            peer_process_epoch: 1,
+            wait: Some(wait),
+        },
+        payload,
+    );
+    let outcome = nervix_primitives::time::timeout(std::time::Duration::from_secs(30), handling)
+        .await
+        .assured("the request's time to wait ends the wait for memory");
+    assert!(
+        matches!(outcome, Err(StreamOpeningFailure::WaitOver)),
+        "the request gives up because its time is over"
     );
 }

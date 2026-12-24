@@ -14,6 +14,8 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use std::num::NonZeroUsize;
+
 use arrow_array::{
     Array as _, RecordBatch,
     cast::AsArray as _,
@@ -21,6 +23,7 @@ use arrow_array::{
 };
 use nervix_execution::{ExecutionConfig, MemoryBudgets, OperationLimits};
 use nervix_models::{SchemaField, SeenKeyPosition, StateTableReach, StateTableRowPositions};
+use nonzero_ext::nonzero;
 use ubyte::ByteUnit;
 
 use super::{
@@ -195,16 +198,16 @@ async fn a_read_of_keys_goes_on_while_a_deduplicator_learns_and_forgets() {
 
     let table = orders.node.section(ProcessorStateSection::Keys);
     let mut read = orders.node.read(&table, &layout(&SeenOrders::columns()));
-    read.bounds.rows = 1;
+    read.bounds.rows = NonZeroUsize::MIN;
     let page = orders.node.next_page(&mut read).await;
     assert_eq!(listed_orders(&page), of_tenant("acme", &[first]));
 
     let learned = seen(1, 5);
     orders.remember("acme", &[second.clone(), third.clone(), learned.clone()]);
-    read.bounds.rows = usize::MAX;
+    read.bounds.rows = NonZeroUsize::MAX;
     let executor = orders.node.runtime.inspection_executor();
     let rest = orders.node.page(executor, &read).await;
-    assert_eq!(rest.reached, Some(StateTableReach::End));
+    assert_eq!(rest.reached, StateTableReach::End);
     let mut expected = of_tenant("acme", &[second, third, learned]);
     expected.extend(of_tenant("beta", &beta));
     assert_eq!(listed_orders(&rest), expected);
@@ -286,17 +289,17 @@ async fn a_key_keeps_its_place_when_others_of_its_time_go() {
 
     let table = orders.node.section(ProcessorStateSection::Keys);
     let mut read = orders.node.read(&table, &layout(&columns));
-    read.bounds.rows = 3;
+    read.bounds.rows = nonzero!(3_usize);
     let page = orders.node.next_page(&mut read).await;
     assert_eq!(listed_orders(&page), whole[..3]);
 
     let gone = [&whole[0], &whole[2], &whole[3]].map(|listed| listed.order.number);
     acme.retain(|order| !gone.contains(&order.number));
     orders.remember("acme", &acme);
-    read.bounds.rows = usize::MAX;
+    read.bounds.rows = NonZeroUsize::MAX;
     let executor = orders.node.runtime.inspection_executor();
     let rest = orders.node.page(executor, &read).await;
-    assert_eq!(rest.reached, Some(StateTableReach::End));
+    assert_eq!(rest.reached, StateTableReach::End);
     assert_eq!(listed_orders(&rest), whole[4..]);
 }
 
@@ -314,15 +317,15 @@ async fn a_read_of_rows_goes_on_while_a_window_slides() {
     let mut read = windows
         .node
         .read(&table, &layout(&LatencyWindows::row_columns()));
-    read.bounds.rows = 2;
+    read.bounds.rows = nonzero!(2_usize);
     let page = windows.node.next_page(&mut read).await;
     assert_eq!(listed_rows(&page), retained("acme", [5, 6]));
 
     windows.retain("acme", 7..10, 1);
-    read.bounds.rows = usize::MAX;
+    read.bounds.rows = NonZeroUsize::MAX;
     let executor = windows.node.runtime.inspection_executor();
     let rest = windows.node.page(executor, &read).await;
-    assert_eq!(rest.reached, Some(StateTableReach::End));
+    assert_eq!(rest.reached, StateTableReach::End);
     let mut expected = retained("acme", 7..10);
     expected.extend(retained("beta", 1..3));
     assert_eq!(listed_rows(&rest), expected);

@@ -11,7 +11,7 @@ use error_stack::Report;
 use futures_util::stream;
 use nervix_interconnect::{
     FetchStateCheckpoint, IncomingByteStream, ReadStateTablePage, RequestError,
-    StateCheckpointRead, StatePageTime, StateTableCopies, StreamHandlerError, StreamingResponse,
+    StateCheckpointRead, StateTableCopies, StreamHandlerError, StreamingResponse,
 };
 use nervix_models::{
     PartitionEpochNumber, RemoteRuntimeField, RemoteRuntimeValue, ResolvedParametrizerPartitions,
@@ -394,10 +394,7 @@ fn page_request(owner: &str, revision: u64) -> ReadStateTablePage {
         max_rows: std::num::NonZeroU64::new(3).assured("three is positive"),
         max_bytes: 4 * 1024 * 1024,
         preferred_body_bytes: 4 * 1024 * 1024,
-        time: StatePageTime {
-            examines_for: Duration::from_secs(5),
-            begins_within: Duration::from_secs(10),
-        },
+        examines_for: Duration::from_secs(5),
         target: ClusterNodeIdentity::new(owner, ClusterNodeIncarnation::new(revision)),
     }
 }
@@ -411,10 +408,9 @@ async fn open_state_stream(
 ) -> Result<IncomingByteStream, Report<RequestError>> {
     if let CheckpointFixture::MaterializedPage = fixture {
         client
-            .request_stream_leased_by(
+            .request_stream_waiting_until(
                 peer,
-                // An inspection read waits for a stream as long as the session that asked for it
-                // does.
+                // The page may wait for others on both nodes as long as the read that asks for it.
                 nervix_interconnect::ExchangeDeadline::Caller(
                     nervix_primitives::time::Instant::now() + Duration::from_secs(10),
                 ),

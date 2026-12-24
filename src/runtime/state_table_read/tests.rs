@@ -18,6 +18,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     future::pending,
+    num::NonZeroUsize,
     ops::Bound,
     time::Duration,
 };
@@ -31,6 +32,7 @@ use arrow_array::{
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::{Arbitrary, Domain, Entropy};
 use nervix_execution::{COOPERATIVE_UNIT_BYTES, Cancellation, ExecutionConfig, MemoryClass};
+use nervix_interconnect::PoolClass;
 use nervix_models::{
     ParseAsType, SchemaField, StateTableBranchRows, StateTableReach, StateTableRowPosition,
     StateTableRowPositions,
@@ -40,6 +42,7 @@ use nervix_primitives::{
     time::timeout,
 };
 use nervix_vm::TypedArray;
+use nonzero_ext::nonzero;
 
 use super::{
     fixtures::{PATIENCE, TableNode, column, layout, read_to_end, tenant, tenant_of},
@@ -136,26 +139,28 @@ struct OpenedBranch {
 }
 
 impl ListedState {
+    /// The branch of `tenant` admits a row with a note of `width` bytes.
+    fn admit(&mut self, tenant: &str, width: usize) {
+        let branch = self.branches.entry(tenant.to_owned()).or_default();
+        let row = ListedRow {
+            sequence: branch.admitted,
+            reading: i64::try_from(self.admitted.len()).assured("a test admits a handful of rows"),
+            width,
+        };
+        branch.admitted = branch
+            .admitted
+            .checked_add(1)
+            .assured("a test admits a handful of rows");
+        branch.rows.push_back(row);
+        self.admitted.push(PlacedRow {
+            tenant: tenant.to_owned(),
+            row,
+        });
+    }
+
     fn apply(&mut self, change: Change) {
         match change {
-            Change::Admit { tenant, width } => {
-                let branch = self.branches.entry(tenant.to_owned()).or_default();
-                let row = ListedRow {
-                    sequence: branch.admitted,
-                    reading: i64::try_from(self.admitted.len())
-                        .assured("a test admits a handful of rows"),
-                    width,
-                };
-                branch.admitted = branch
-                    .admitted
-                    .checked_add(1)
-                    .assured("a test admits a handful of rows");
-                branch.rows.push_back(row);
-                self.admitted.push(PlacedRow {
-                    tenant: tenant.to_owned(),
-                    row,
-                });
-            }
+            Change::Admit { tenant, width } => self.admit(tenant, width),
             Change::Forget { tenant } => {
                 if let Some(branch) = self.branches.get_mut(tenant) {
                     branch.rows.pop_front();
@@ -175,18 +180,18 @@ struct ListedRows {
 }
 
 /// One branch of a test's state and how many rows it begins with.
-struct Begun {
-    tenant: &'static str,
+struct Begun<'a> {
+    tenant: &'a str,
     rows: usize,
 }
 
 impl ListedRows {
     /// A state whose branches begin with rows that have notes of `width` bytes.
-    fn of(width: usize, branches: impl IntoIterator<Item = Begun>) -> Self {
+    fn of<'a>(width: usize, branches: impl IntoIterator<Item = Begun<'a>>) -> Self {
         let mut state = ListedState::default();
         for Begun { tenant, rows } in branches {
             for _ in 0..rows {
-                state.apply(Change::Admit { tenant, width });
+                state.admit(tenant, width);
             }
         }
         Self {
@@ -444,7 +449,7 @@ fn named_branches(page: &StateTablePage) -> Vec<String> {
         named.is_sorted_by(|earlier, later| earlier < later),
         "a page names each branch once, in key order: {named:?}"
     );
-    if let Some(StateTableReach::Branch(reached)) = &page.reached
+    if let StateTableReach::Branch(reached) = &page.reached
         && let Some(last) = page.runs.last()
     {
         let last = last
@@ -484,7 +489,7 @@ async fn pages_go_on_from_row_to_row_in_the_order_of_the_keys() {
     );
     let table = node.section(ProcessorStateSection::Rows);
     let mut read = node.read(&table, &layout(&columns()));
-    read.bounds.rows = 2;
+    read.bounds.rows = nonzero!(2_usize);
 
     let pages = state.pages(&node, read).await;
     let lengths = pages
@@ -512,7 +517,7 @@ async fn unparametrized_rows_go_on_from_page_to_page() {
     );
     let table = node.section(ProcessorStateSection::Rows);
     let mut read = node.read(&table, &layout(&columns()));
-    read.bounds.rows = 2;
+    read.bounds.rows = nonzero!(2_usize);
 
     let pages = state.pages(&node, read).await;
     assert_eq!(rows_of_all(&pages), state.rows());
@@ -553,7 +558,7 @@ async fn a_page_names_the_branches_it_examined_and_no_other() {
     let mut read = node.read(&table, &layout(&columns()));
     read.names_every_branch = true;
     read.condition = Some(node.condition("state.reading >= 0", &columns()));
-    read.bounds.rows = 2;
+    read.bounds.rows = nonzero!(2_usize);
     let pages = state.pages(&node, read).await;
     assert_eq!(rows_of_all(&pages), state.rows());
     assert!(pages.len() > 1, "five rows take more than one page of two");
@@ -581,11 +586,17 @@ async fn a_page_names_the_branches_it_examined_and_no_other() {
 }
 
 /// A reader that compares copies keeps the names of every page until it has the pages of all units,
-/// however few rows its condition selects. The names of a page therefore take no more than its rows
-/// may. A page names its first branch in any case, or the read would never come past it.
+/// however few rows its condition selects. One message names the branches of a page for another
+/// node, and a page that stays on its node names no more than that either. It names its first branch
+/// in any case, or the read would never come past it.
 #[nervix_primitives::test]
-async fn the_names_of_a_page_take_no_more_than_its_rows_may() {
-    let tenants = ["a", "b", "c", "d", "e"];
+async fn a_page_names_no_more_branches_than_one_message_holds() {
+    let message = PoolClass::Bulk.payload_limit(&executor());
+    let message = usize::try_from(message).assured("a message fits this node's memory");
+    let longest = "a".repeat(message);
+    // One message holds the names of two of these, but not of three.
+    let [second, third, fourth] = ["b", "c", "d"].map(|name| name.repeat(message / 3));
+    let tenants = [&longest, &second, &third, &fourth].map(String::as_str);
     let node = TableNode::of_tenants(
         Runtime::default(),
         ModelKind::WindowProcessor,
@@ -594,33 +605,21 @@ async fn the_names_of_a_page_take_no_more_than_its_rows_may() {
     );
     let state = ListedRows::of(1, tenants.map(|tenant| Begun { tenant, rows: 1 }));
     let table = node.section(ProcessorStateSection::Rows);
-    let mut branches = node
-        .branches(&node.read(&table, &layout(&columns())))
-        .branches;
-    let Some(NextBranch::Listed(first)) = branches.next() else {
-        panic!("the node lists its tenants");
-    };
-    let name = first.name_bytes().assured("a short name is addressable");
-    let after_three = name
-        .checked_mul(3)
-        .assured("three short names are addressable");
-    for (bytes, expected) in [
-        (
-            1,
-            vec![vec!["a"], vec!["b"], vec!["c"], vec!["d"], vec!["e"]],
-        ),
-        (after_three, vec![vec!["a", "b", "c"], vec!["d", "e"]]),
-        (u64::MAX, vec![tenants.to_vec()]),
-    ] {
-        let mut read = node.read(&table, &layout(&columns()));
-        read.names_every_branch = true;
-        read.condition = Some(node.condition("state.reading < 0", &columns()));
-        read.bounds.bytes = bytes;
-        let pages = state.pages(&node, read).await;
-        assert!(rows_of_all(&pages).is_empty());
-        let named = pages.iter().map(named_branches).collect::<Vec<_>>();
-        assert_eq!(named, expected, "with {bytes} bytes for a page's names");
+    let mut read = node.read(&table, &layout(&columns()));
+    read.names_every_branch = true;
+    read.condition = Some(node.condition("state.reading < 0", &columns()));
+    // The rows a page may take have nothing to do with it.
+    read.bounds.bytes = 1;
+
+    let pages = state.pages(&node, read).await;
+    assert!(rows_of_all(&pages).is_empty());
+    let mut named = Vec::new();
+    for page in &pages {
+        let names = named_branches(page).into_iter();
+        // The first letter tells these names apart.
+        named.push(names.map(|name| name[..1].to_owned()).collect::<Vec<_>>());
     }
+    assert_eq!(named, [vec!["a"], vec!["b", "c"], vec!["d"]]);
 }
 
 /// A page takes no row that would bring its rows past their bytes. A row that is longer than that
@@ -762,7 +761,7 @@ async fn a_page_out_of_time_ends_among_the_rows_it_goes_past() {
         assert_eq!(rows_of(&page), state.rows()[..1]);
         assert_eq!(named_branches(&page), ["acme"]);
 
-        let Some(StateTableReach::Branch(reached)) = page.reached else {
+        let StateTableReach::Branch(reached) = page.reached else {
             panic!("the page leaves a branch behind it");
         };
         state.pass_before("beta", 3);
@@ -1092,7 +1091,8 @@ async fn read_a_changing_state(entropy: &mut Entropy<'_>) {
         read.after = after.take();
         read.names_every_branch = names_every_branch;
         read.condition = asked.map(|asked| node.condition(asked.condition, &columns()));
-        read.bounds.rows = entropy.count(3) + 1;
+        read.bounds.rows = NonZeroUsize::new(entropy.positive_count(nonzero!(4_usize)))
+            .assured("a positive count is not zero");
         read.bounds.bytes = entropy.pick([19, 40, u64::MAX]);
         if entropy.flag() {
             read.deadline = Instant::now();
@@ -1103,10 +1103,7 @@ async fn read_a_changing_state(entropy: &mut Entropy<'_>) {
             .assured("every page has room for its first row");
         named_branches(&page);
         returned.extend(rows_of(&page));
-        match page
-            .reached
-            .assured("a page that does not wait examines something")
-        {
+        match page.reached {
             StateTableReach::End => break,
             StateTableReach::Branch(reached) => {
                 if let Some(earlier) = &read.after {

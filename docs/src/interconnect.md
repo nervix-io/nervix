@@ -818,6 +818,18 @@ for as long as the owner keeps replacing it. Neither the description nor an open
 of its own: each waits for the owner for as long as the owner lives
 ([Liveness And Deadlines](#liveness-and-deadlines)).
 
+A stream request can name how long it may wait for others at its receiver. The
+`x-nervix-stream-wait-nanos` request header carries what is left of that time, in nanoseconds, when
+the request is sent, and the receiver counts it from the request's arrival. Waiting for memory to
+read the request in uses it up, and so does whatever the request's handler waits for, which learns
+the time from its `RequestContext`. A receiver that has nothing to answer with once the time is over
+says so with the status `408` and nothing else. That answer takes no memory on either node, so no
+full memory class can hold it back, and the requester reports it as `DeadlinePassed`. A receiver
+that has something to answer with by then is not cut off. The requester reads the text of a refusal
+within the same time, and a refusal whose text finds no room stands without it. The header and the
+status are part of the current wire fingerprint. A request that waits for an inbound slot of its
+receiver names no time, because the receiver would count it only once the request has the slot.
+
 Relay metadata uses the same validated control encoding, while relay bodies remain Arrow IPC from
 the source relay to the destination runtime. Bulk operations transfer opaque byte chunks and let
 the owning resource, snapshot, or state protocol interpret the stream.
@@ -1415,12 +1427,14 @@ which of three kinds it is:
 Such a deadline bounds the whole exchange, waiting for a slot or a window included, and an exchange
 that passes it fails as `DeadlinePassed`, naming the kind. A [state table
 read](#state-table-page-operation) names its deadline for less, through
-`Transport::request_stream_leased_by`: only the wait for a free stream and its receive window ends
-at it. Until then nothing has been sent, so giving up loses nothing. Once the request is sent, its
-owner answers within the time the request itself carries. A planned change of a connection, a
-certificate rotation or expiry, or a peer's departure, drains the streams the connection carries
-until they end and cuts none of them. Only a node's terminal teardown bounds that drain, by its task
-grace period: the transport closes whatever remains once it passes.
+`Transport::request_stream_waiting_until`: only what the request waits for while nothing answers it
+ends there. That is a free stream with its receive window and memory to write the request in, and
+[at its owner](#wire-contract-and-payloads) memory to read it in and whatever the page waits for.
+Giving up then loses nothing, because nothing has been looked at. An owner that has something to
+answer with is waited for as long as it lives. A planned change of a connection, a certificate
+rotation or expiry, or a peer's departure, drains the streams the connection carries until they end
+and cuts none of them. Only a node's terminal teardown bounds that drain, by its task grace period:
+the transport closes whatever remains once it passes.
 
 ### The Link To Each Member
 
@@ -4170,8 +4184,9 @@ the table. The request names
 - the optional `WHERE` condition, as a structured `Expression`;
 - the position to go on from, and the last branch the page may read;
 - the most rows and encoded bytes, and the encoded bytes the reader has free memory for;
-- how long the owner may look for rows once it has something to answer with, and how long it may
-  wait for others before that.
+- how long the owner may look for rows once it has something to answer with. How long the page may
+  wait for others before that stands [beside the request](#wire-contract-and-payloads), so that the
+  wait for memory to read the request in counts as well.
 
 The owner checks that it is the process the request names, and waits until it has applied the
 revision the read was planned by. If the state it has applied gives it the unit, with the schema,
@@ -4196,8 +4211,8 @@ each of its values and list elements that can be null, that body's Arrow framing
 computes its digest. Once one row lacks a value, a body says of every row whether it has that value,
 so the rows with it count the bit as well. Every column of the table adds to the framing, and
 nothing bounds how many a table has, so the page measures it for the table it reads and estimates
-nothing. A row whose share of that has no room ends the page. The reply is therefore
-encoded from memory the page already holds, and never waits for memory while it holds a body.
+nothing. A row whose share of that has no room ends the page. The reply is therefore encoded from
+memory the page already holds, and never waits for memory while it holds a body.
 
 The stream has an eight-byte little-endian descriptor length, a bounded typed rkyv descriptor and
 the rows as native Arrow snapshot sections, in row order and each within the owner's snapshot
@@ -4210,8 +4225,10 @@ descriptor carries
 - how far the owner came: to a position, or to the end of the unit;
 - the exact byte length and SHA-256 digest of each section.
 
-An owner whose time to begin was over before it had looked at anything answers only that, and a
-refusal gives only its reason. Neither answer has a descriptor or a section.
+A refusal gives only its reason, without a descriptor or a section. An owner whose time to wait was
+over before it had looked at anything has no page and no refusal: it gives the request back with the
+bare status that says so. That also covers a refusal whose own few bytes found no memory in time, so
+the reader learns the reason when it asks again.
 
 A descriptor travels as one message, so the owner also ends a page before the descriptor would pass
 the class's payload bound. A page whose sections together pass the request's byte bound, or a single
@@ -4239,18 +4256,23 @@ When the reader writes them as Row frames, it also holds the branches to the ord
 the first row to one behind the place the read goes on from, and the end of the page to one that no
 row lies behind. A page that breaks one of these rules is malformed, and the read is refused.
 
-The reader waits for a free stream to the owner as long as the page may wait for others. It builds
-the request only once it has the stream, so the request carries the time that is left by then. After
-that neither side has a timer: the stream opens without a deadline, and the page is received without
-one. The owner ends its page by the time the request gives it, so only the owner's end, which
-liveness and membership report, leaves a request unanswered. The read is then refused as
-`owner_unavailable`. Encoding the answer can still wait for a processor permit, and an answer
-without a section for memory as well. Such an answer comes later, and a reader that is told to stop
-waiting resets the stream, which ends the owner's work for it. A reader that got no stream in time
-asks its [link](#the-link-to-each-member) to the owner. With a connection, other exchanges held
-every stream, and the page counts as one that has looked at nothing. Without one, the read is
-refused as `owner_unavailable`. A read that fails or is cancelled leaves nothing behind: neither
-side keeps a cursor or a page between two requests.
+The reader names one end for everything the page waits for before it has looked at anything: a free
+stream to the owner, memory to write the request in, memory at the owner to read it in, and whatever
+the page itself waits for there. It builds the request only once it has the stream, so the request
+carries the time that is left by then. Say other work holds all of the owner's bulk memory for a
+minute. The owner then cannot even read the request, and still gives it back in time, because that
+answer needs no memory.
+
+Nothing cuts off a page that has looked at something. The owner ends it by the time the request
+gives it for looking, though encoding the answer can still wait for a processor permit, and the
+stream is received without a deadline. So only the owner's end, which liveness and membership
+report, leaves a request unanswered, and the read is then refused as `owner_unavailable`. A reader
+that is told to stop waiting resets the stream, which ends the owner's work for it.
+
+A reader whose request has waited in vain asks its [link](#the-link-to-each-member) to the owner.
+With a connection, the page counts as one that has looked at nothing, and the next reply asks for it
+again. Without one, the read is refused as `owner_unavailable`. A read that fails or is cancelled
+leaves nothing behind: neither side keeps a cursor or a page between two requests.
 
 ## State Count Operations
 

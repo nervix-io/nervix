@@ -68,7 +68,7 @@ impl MeasuredWindow {
     fn first_page(&self) -> StateTableRead<'_> {
         let columns = LatencyWindows::row_columns();
         let mut read = self.windows.node.read(&self.table, &layout(&columns));
-        read.bounds.rows = StateInspectionSettings::default().max_rows.value().get();
+        read.bounds.rows = *StateInspectionSettings::default().max_rows.value();
         read.bounds.bytes = SessionBounds::default().transfer_bytes().get();
         read
     }

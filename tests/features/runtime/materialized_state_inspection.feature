@@ -679,7 +679,8 @@ Feature: Bounded typed materialized relay inspection
 
   @materialized_state_inspection
   Scenario: A materialized page read from another node waits for the owner's bulk memory to hold its first row
-    Given a 3 node nervix cluster is started
+    Given runtime replication is configured with replica count 0 and snapshot interval "1h"
+    And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
@@ -728,7 +729,10 @@ Feature: Bounded typed materialized relay inspection
 
   @materialized_state_inspection
   Scenario: A materialized relay read the owner's bulk memory cannot hold in one page pages through every row
-    Given a 3 node nervix cluster is started
+    # A save of the records waits for more bulk memory than the scenario leaves free, and every read
+    # behind it waits as well, so none is due while the scenario runs.
+    Given runtime replication is configured with replica count 0 and snapshot interval "1h"
+    And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};

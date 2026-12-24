@@ -66,28 +66,22 @@ pub struct ReadStateTablePage {
     /// The last branch the page may read. The reader has read another copy of the keys that far.
     pub until: Option<BranchKeyPosition>,
     pub max_rows: NonZeroU64,
-    /// The hard byte bound for the encoded bodies. The names of a page that names every branch take
-    /// no more of the reader's memory than that either.
+    /// The hard byte bound for the encoded bodies.
     pub max_bytes: u32,
     /// The encoded bodies the reader's currently free bulk memory can hold with their decoding
     /// charge. This limits optional rows. The first row is still eligible for admission.
     pub preferred_body_bytes: u32,
-    pub time: StatePageTime,
-    pub target: ClusterNodeIdentity,
-}
-
-/// How long the owner of a unit may take for one page, from when the request arrives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, Serialize, Deserialize)]
-pub struct StatePageTime {
-    /// How long the owner may go on examining rows once it has something to answer with. It then
-    /// answers with what it found, so the reader waits for that answer for as long as the owner
-    /// lives.
+    /// How long the owner may go on examining rows once it has something to answer with, from when
+    /// the request arrives. It then answers with what it found, so the reader waits for that answer
+    /// for as long as the owner lives.
+    ///
+    /// A page that has examined nothing yet may wait for others, such as for memory or for another
+    /// task, as long as its request names, which is no shorter: a reader that shares its time among
+    /// several units still waits for each of them as long as it waits at all. The owner's own work
+    /// counts for none of that wait. Once it is over the reader learns that and nothing else, and is
+    /// still where it was.
     pub examines_for: Duration,
-    /// How long a page that has examined nothing yet may wait for others in all, such as for memory
-    /// or for another task. The owner's own work counts for none of it. It is no shorter than
-    /// `examines_for`: a reader that shares its time among several units still waits for each of
-    /// them as long as it waits at all.
-    pub begins_within: Duration,
+    pub target: ClusterNodeIdentity,
 }
 
 impl ReadStateTablePage {
@@ -111,15 +105,6 @@ impl InterconnectStreamRequest for ReadStateTablePage {
     const NAME: &'static str = "read_state_table_page";
     const CLASS: PoolClass = PoolClass::Bulk;
     const SUBQUOTA: RequestSubquota = RequestSubquota::Snapshot;
-}
-
-/// What the owner of a unit answers a request for a page with.
-#[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
-pub enum StateTablePageAnswer {
-    /// The owner's time to begin was over before it had examined anything, so the reader is still
-    /// where it was. Nothing follows this answer.
-    Unexamined,
-    Examined(StateTablePageDescriptor),
 }
 
 /// What one page holds. Its rows follow in Arrow bodies, which have the fields the table's state
@@ -174,7 +159,8 @@ impl From<StateInspectionRejection> for StateTablePageRefusal {
     }
 }
 
-pub type StateTablePageReply = Result<StateTablePageAnswer, StateTablePageRefusal>;
+/// What the owner of a unit answers a request for a page with.
+pub type StateTablePageReply = Result<StateTablePageDescriptor, StateTablePageRefusal>;
 
 /// What a page may still put into its descriptor, counted from above while the page grows.
 ///
@@ -250,14 +236,19 @@ impl StateTableDescriptorRoom {
     /// The room left once the page names one more branch, whose key takes `key` bytes beside the
     /// record of its run, with rows of `row_bytes` on the page.
     pub fn with_run(self, key: u64, row_bytes: u64) -> Option<Self> {
-        let run = bytes_of::<rkyv::Archived<StateTableRunTransfer>>()
-            .checked_add(key)?
-            .checked_add(Self::PADDING_BYTES)?;
         let next = Self {
-            runs: self.runs.checked_add(run)?,
+            runs: self.runs.checked_add(Self::run_bytes(key)?)?,
             ..self
         };
         next.holding(row_bytes)
+    }
+
+    /// The most bytes one named branch takes of a descriptor: the record of its run, and its key,
+    /// which takes `key` bytes beside that.
+    pub fn run_bytes(key: u64) -> Option<u64> {
+        bytes_of::<rkyv::Archived<StateTableRunTransfer>>()
+            .checked_add(key)?
+            .checked_add(Self::PADDING_BYTES)
     }
 
     /// The room left once the page takes one more row, which makes its rows `row_bytes` long.
@@ -409,10 +400,7 @@ mod tests {
             preferred_body_bytes: u32::from_le_bytes(std::array::from_fn(|_| {
                 arbitrary.entropy().byte()
             })),
-            time: StatePageTime {
-                examines_for: Duration::from_nanos(arbitrary.entropy().any_u64()),
-                begins_within: Duration::from_nanos(arbitrary.entropy().any_u64()),
-            },
+            examines_for: Duration::from_nanos(arbitrary.entropy().any_u64()),
             target: ClusterNodeIdentity::new(
                 arbitrary.name(),
                 ClusterNodeIncarnation::new(arbitrary.positive_u64().get()),
@@ -454,11 +442,10 @@ mod tests {
     }
 
     fn reply(arbitrary: &mut Arbitrary<'_>) -> StateTablePageReply {
-        match arbitrary.entropy().byte() % 3 {
-            0 => Err(refusal(arbitrary)),
-            1 => Ok(StateTablePageAnswer::Unexamined),
-            _ => Ok(StateTablePageAnswer::Examined(descriptor(arbitrary))),
+        if arbitrary.entropy().flag() {
+            return Err(refusal(arbitrary));
         }
+        Ok(descriptor(arbitrary))
     }
 
     fn refusal(arbitrary: &mut Arbitrary<'_>) -> StateTablePageRefusal {
@@ -593,7 +580,7 @@ mod tests {
                     reached: StateTableReach::Branch(position),
                     bodies,
                 };
-                let reply: StateTablePageReply = Ok(StateTablePageAnswer::Examined(descriptor));
+                let reply: StateTablePageReply = Ok(descriptor);
                 let counted = room
                     .bytes(row_bytes)
                     .assured("a few rows fit the greatest limit");

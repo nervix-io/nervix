@@ -13,7 +13,7 @@
     nervix::layer(control_plane, reason = "owns the boundary declared above")
 )]
 
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -221,7 +221,7 @@ impl<'a> TableReply<'a> {
                 names_every_branch: lane.names_every_branch(),
                 after: after.cloned(),
                 until: until.clone(),
-                rows: self.room.rows,
+                rows: NonZeroUsize::new(self.room.rows).verified("a full reply asks for no page"),
                 bytes: reply_bytes(bytes / left),
                 time: time.page(left),
             };
@@ -230,7 +230,7 @@ impl<'a> TableReply<'a> {
                 // The unit's first row takes more than its part. It may take the whole reply when
                 // the others have no copy of its branch that counts.
                 let whole = PageAsk {
-                    rows: 1,
+                    rows: NonZeroUsize::MIN,
                     bytes: reply_bytes(self.room.bytes),
                     time: time.page(left),
                     ..ask
@@ -293,15 +293,13 @@ impl<'a> TableReply<'a> {
 
     /// The page `ask` describes, its rows written as Row frames.
     async fn written_page(&mut self, ask: &PageAsk) -> Result<PageAnswer, StateTablePageRefusal> {
-        let mut page = match self.unit_page(ask).await {
-            Ok(page) => page,
+        let page = match self.unit_page(ask).await {
+            Ok(Some(page)) => page,
+            Ok(None) => return Ok(PageAnswer::Unexamined),
             Err(StateTablePageRefusal::Rejected(StateInspectionRejection::ReplyTooLarge)) => {
                 return Ok(PageAnswer::TooLarge);
             }
             Err(refusal) => return Err(refusal),
-        };
-        let Some(reached) = page.reached.take() else {
-            return Ok(PageAnswer::Unexamined);
         };
         let frame = self.frame.clone();
         let source = ask.source;
@@ -316,9 +314,7 @@ impl<'a> TableReply<'a> {
             .run(
                 CpuForm::Behind(CpuSemaphore::Control),
                 executor.charge_nothing(MemoryClass::Bulk),
-                move |_charge, cancellation| {
-                    frame.written(page, reached, source, &bounds, cancellation)
-                },
+                move |_charge, cancellation| frame.written(page, source, &bounds, cancellation),
             )
             .await
             .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?;
@@ -342,8 +338,12 @@ impl<'a> TableReply<'a> {
     }
 
     /// The page `ask` describes, read here when this node keeps the unit and asked of its owner
-    /// otherwise.
-    async fn unit_page(&mut self, ask: &PageAsk) -> Result<UnitPage, StateTablePageRefusal> {
+    /// otherwise. Nothing when the page has waited for others as long as it may and has examined
+    /// nothing yet.
+    async fn unit_page(
+        &mut self,
+        ask: &PageAsk,
+    ) -> Result<Option<UnitPage>, StateTablePageRefusal> {
         #[cfg(feature = "testing")]
         self.service
             .inner
@@ -375,18 +375,18 @@ impl<'a> TableReply<'a> {
         Ok(page)
     }
 
-    /// The page `ask` describes, asked of `owner`, which keeps the unit.
+    /// The page `ask` describes, asked of `owner`, which keeps the unit. Nothing as in
+    /// [`Self::unit_page`].
     async fn remote_page(
         &self,
         owner: &ClusterNodeIdentity,
         ask: &PageAsk,
-    ) -> Result<UnitPage, StateTablePageRefusal> {
+    ) -> Result<Option<UnitPage>, StateTablePageRefusal> {
         let TableUnits {
             revision, query, ..
         } = &self.units;
         let interconnect = &self.service.inner.interconnect;
         let executor = self.service.inner.runtime.inspection_executor();
-        let rows = u64::try_from(ask.rows).assured("a row limit in memory fits u64");
         let request = ReadStateTablePage {
             domain: query.domain.clone(),
             table: query.columns.table.clone(),
@@ -399,19 +399,20 @@ impl<'a> TableReply<'a> {
             where_clause: query.condition.clone(),
             after: ask.after.clone(),
             until: ask.until.clone(),
-            max_rows: NonZeroU64::new(rows).verified("a full reply asks for no page"),
+            max_rows: NonZeroU64::try_from(ask.rows).assured("a row limit in memory fits u64"),
             max_bytes: ask.bytes,
             preferred_body_bytes: RemoteStateTableReply::preferred_body_bytes(executor),
-            time: ask.time.left(),
+            examines_for: ask.time.examines_for(),
             target: owner.clone(),
         };
-        // Nothing has been examined until the request is sent, so the wait for a stream is one of
-        // the page's waits for others. From then on the owner answers with what it has once its
-        // time is up, and only its end leaves the request unanswered.
-        let leased_by = ExchangeDeadline::Caller(ask.time.begins_by);
+        // Until the owner has examined something, the page may only be waiting: for a stream or for
+        // memory on this node, or for whatever the owner waits for, which learns from the request
+        // how much of the time is left. After that the owner answers with what it has once it may
+        // examine no more, and only its end leaves the request unanswered.
+        let waits_until = ExchangeDeadline::Caller(ask.time.begins_by);
         let opened = interconnect
-            .request_stream_leased_by(owner.node_id(), leased_by, || ReadStateTablePage {
-                time: ask.time.left(),
+            .request_stream_waiting_until(owner.node_id(), waits_until, || ReadStateTablePage {
+                examines_for: ask.time.examines_for(),
                 ..request.clone()
             })
             .await;
@@ -429,28 +430,28 @@ impl<'a> TableReply<'a> {
         .await
         .map_err(|error| inspection_refusal(error, StateInspectionRejection::OwnerUnavailable))?;
         match received {
+            Ok(page) => Ok(Some(page)),
             // The page found no memory on this node in time, so nothing of it has been read.
-            Err(StateTablePageRefusal::Rejected(StateInspectionRejection::Deadline)) => {
-                Ok(UnitPage::unexamined())
-            }
-            received => received,
+            Err(StateTablePageRefusal::Rejected(StateInspectionRejection::Deadline)) => Ok(None),
+            Err(refusal) => Err(refusal),
         }
     }
 
-    /// What it means to the reply that `error` kept a page from being asked of `owner`.
+    /// What it means to the reply that `error` left the request for a page of `owner` unanswered.
     ///
-    /// The streams to a node this one is connected to can all be taken for as long as the page may
-    /// wait. The unit has examined nothing then, and the next reply asks it again. A node without a
-    /// connection is one the read cannot reach.
+    /// While this node is connected to the owner, the page may have waited as long as it may for a
+    /// stream, for memory on either node or for whatever its owner waits for. The unit has examined
+    /// nothing then, and the next reply asks it again. A node without a connection is one the read
+    /// cannot reach.
     fn unopened_page(
         &self,
         owner: &ClusterNodeIdentity,
         error: Report<RequestError>,
-    ) -> Result<UnitPage, StateTablePageRefusal> {
+    ) -> Result<Option<UnitPage>, StateTablePageRefusal> {
         if let RequestError::DeadlinePassed { .. } = error.current_context() {
             let mut link = self.service.inner.interconnect.link(owner.node_id());
             if link.current().is_usable(ReadStateTablePage::CLASS) {
-                return Ok(UnitPage::unexamined());
+                return Ok(None);
             }
         }
         let reason = inspection_refusal(error, StateInspectionRejection::OwnerUnavailable);

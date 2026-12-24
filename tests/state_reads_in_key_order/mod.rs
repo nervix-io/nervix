@@ -14,12 +14,12 @@ use std::{
 
 use cucumber::{gherkin::Step, given, then};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_client_core::Client;
+use nervix_client_core::{Client, CommandOutcome};
 use nervix_client_wire::{
     CellView, StateInspection, StateInspectionResult, StateTableColumnScope, StateTablePage,
 };
 use nervix_models::{ParseAsType, parse_duration_text};
-use nervix_primitives::time::{Instant, sleep};
+use nervix_primitives::time::{Instant, sleep, timeout};
 use serde_json::Value;
 
 use crate::{
@@ -30,11 +30,19 @@ use crate::{
 
 mod examined;
 mod held_pages;
+mod held_up;
 
-/// Records a scenario has ready to arrive while it reads state.
+/// How long a scenario waits for one reply of a state read. A node ends its reply at its own time
+/// limit, which is seconds in these scenarios, so a reply that takes longer never comes.
+const REPLY_BOUND: Duration = Duration::from_secs(120);
+
+/// What the scenario keeps between the steps that read state.
 #[derive(Debug, Default)]
 pub(crate) struct Observations {
+    /// Records that are ready to arrive while state is read.
     arrivals: Option<Arrivals>,
+    /// Reads whose reply ended where the read began.
+    held_up: Vec<held_up::HeldUpRead>,
 }
 
 /// Records that arrive line by line at one HTTP host of a node.
@@ -246,13 +254,19 @@ impl ReadTable {
     }
 }
 
+/// The one reply to `statement`, which reads state.
+pub(crate) async fn reply(client: &Client, statement: &str) -> CommandOutcome {
+    match timeout(REPLY_BOUND, client.execute(statement.to_owned())).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(error)) => panic!("the read completes: {statement}: {error}"),
+        Err(_) => panic!("no reply came within {REPLY_BOUND:?} to {statement}"),
+    }
+}
+
 /// What a statement that reads state returned. Every reply of a read must be answered: a refusal
 /// fails the scenario with its reason.
 async fn state_read(client: &Client, statement: String) -> StateInspection {
-    let outcome = client
-        .execute(statement.clone())
-        .await
-        .unwrap_or_else(|error| panic!("the read completes: {statement}: {error}"));
+    let outcome = reply(client, &statement).await;
     assert!(
         outcome.succeeded(),
         "the read is answered: {statement}: {}",
@@ -464,7 +478,12 @@ async fn next_records_arrive(world: &mut ScenarioWorld) {
 async fn client_of_reply(world: &mut ScenarioWorld, replies: usize) -> Client {
     let nodes = world.cluster().node_ids();
     let node = nodes[replies % nodes.len()].clone();
-    let name = node_reader(world, &node).await;
+    client_of(world, &node).await
+}
+
+/// The client that reads from `node`.
+async fn client_of(world: &mut ScenarioWorld, node: &str) -> Client {
+    let name = node_reader(world, node).await;
     world
         .transaction_clients
         .get(&name)
@@ -558,12 +577,7 @@ async fn read_to_the_end(world: &mut ScenarioWorld, limit: usize, #[step] step: 
 /// Compares the branch of every row of the last read with the listed keys, in order.
 #[then("the last state read returns the rows of these branches in this order")]
 fn branches_in_order(world: &mut ScenarioWorld, #[step] step: &Step) {
-    let expected: Vec<Value> = expand_placeholders(world, docstring(step))
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|line| serde_json::from_str(line).assured("each line is one branch key"))
-        .collect();
+    let expected = listed_branches(world, step);
     let state = world
         .last_client_outcome
         .as_ref()
@@ -571,12 +585,27 @@ fn branches_in_order(world: &mut ScenarioWorld, #[step] step: &Step) {
         .state
         .as_deref()
         .assured("the command returned typed state");
-    let mut returned = Vec::new();
+    assert_eq!(branches_of_rows(state), expected);
+}
+
+/// The branch keys the step lists, one on each line.
+fn listed_branches(world: &ScenarioWorld, step: &Step) -> Vec<Value> {
+    expand_placeholders(world, docstring(step))
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_str(line).assured("each line is one branch key"))
+        .collect()
+}
+
+/// The branch of every row a reply returned, in the order of its rows.
+fn branches_of_rows(state: &StateInspection) -> Vec<Value> {
+    let mut branches = Vec::new();
     for row in complete_rows(state) {
         let row: Value = serde_json::from_str(&row).assured("a displayed row is one JSON object");
-        returned.push(row["branch"].clone());
+        branches.push(row["branch"].clone());
     }
-    assert_eq!(returned, expected);
+    branches
 }
 
 /// Reads the statement of the docstring to its end. Its condition is so slow that a reply reaches

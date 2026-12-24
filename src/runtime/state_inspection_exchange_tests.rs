@@ -17,7 +17,7 @@
 )]
 
 use std::{
-    num::NonZeroU64,
+    num::{NonZeroU64, NonZeroUsize},
     pin::{Pin, pin},
 };
 
@@ -25,9 +25,8 @@ use arrow_array::{StringArray, UInt64Array};
 use arrow_schema::Schema;
 use nervix_execution::{ExecutionConfig, OperationLimits};
 use nervix_interconnect::{
-    ReadStateTablePage, StatePageTime, StateTableCopies, StateTablePageAnswer,
-    StateTablePageDescriptor, StateTablePageRefusal, StateTablePageReply, StateTableRunTransfer,
-    Transport,
+    ReadStateTablePage, StateTableCopies, StateTablePageDescriptor, StateTablePageRefusal,
+    StateTablePageReply, StateTableRunTransfer, Transport,
 };
 use nervix_models::{
     BranchKeyPosition, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName,
@@ -98,10 +97,7 @@ fn first_rows() -> ReadStateTablePage {
         max_rows: NonZeroU64::new(10).assured("ten is not zero"),
         max_bytes: u32::MAX,
         preferred_body_bytes: u32::MAX,
-        time: StatePageTime {
-            examines_for: PATIENCE,
-            begins_within: PATIENCE,
-        },
+        examines_for: PATIENCE,
         target: ClusterNodeIdentity::new(named("node-1"), ClusterNodeIncarnation::new(1)),
     }
 }
@@ -236,7 +232,7 @@ impl CarriedRelay {
         read.after = request.after.clone();
         read.condition = condition.map(|condition| node.condition(condition, &text_columns()));
         read.bounds.rows =
-            usize::try_from(request.max_rows.get()).assured("a test asks for a few rows");
+            NonZeroUsize::try_from(request.max_rows).assured("a test asks for a few rows");
         let reply = RemoteStateTableReply::new(request.preferred_body_bytes, request.max_bytes);
         read.bounds.reply = StateTableReply::Remote(reply);
         node.page(self.owner(), &read).await
@@ -297,7 +293,7 @@ async fn a_page_arrives_as_its_owner_read_it() {
     let held = carried.reader.memory(MemoryClass::Bulk).reserved_bytes;
     assert_eq!(held, 0, "the reader gives back all the page took");
 
-    let Some(StateTableReach::Branch(reached)) = reached else {
+    let StateTableReach::Branch(reached) = reached else {
         panic!("a page of two rows leaves the third tenant's behind it");
     };
     request.after = Some(reached);
@@ -307,7 +303,7 @@ async fn a_page_arrives_as_its_owner_read_it() {
         .await
         .assured("the owner answered with rows");
     assert_eq!(row_tenants(&arrived), ["zeta"]);
-    assert_eq!(arrived.reached, Some(StateTableReach::End));
+    assert_eq!(arrived.reached, StateTableReach::End);
 
     // The owner's side of the stream ends a moment after the reader has read all of it.
     timeout(PATIENCE, owner.reserve(MemoryClass::Bulk, idle))
@@ -326,20 +322,13 @@ async fn a_page_without_rows_arrives_without_a_body() {
         CarriedRelay::of_texts(Executor::default(), Executor::default(), tenants, 100).await;
     let mut request = first_rows();
 
-    let arrived = carried
-        .carry(&request, Ok(StateTablePage::unexamined()))
-        .await
-        .assured("a page that had no time is no refusal");
-    assert_eq!(arrived.reached, None);
-    assert!(arrived.runs.is_empty());
-
     let no_record = Some("state.payload = 'q'");
     let page = carried.page(&request, no_record).await;
     let arrived = carried
         .carry(&request, Ok(page))
         .await
         .assured("a page that found nothing is no refusal");
-    assert_eq!(arrived.reached, Some(StateTableReach::End));
+    assert_eq!(arrived.reached, StateTableReach::End);
     assert!(arrived.runs.is_empty());
 
     request.names_every_branch = true;
@@ -348,7 +337,7 @@ async fn a_page_without_rows_arrives_without_a_body() {
         .carry(&request, Ok(page))
         .await
         .assured("a page that found nothing is no refusal");
-    assert_eq!(arrived.reached, Some(StateTableReach::End));
+    assert_eq!(arrived.reached, StateTableReach::End);
     let mut named = Vec::new();
     for run in &arrived.runs {
         assert_eq!(run.rows, 0);
@@ -359,46 +348,6 @@ async fn a_page_without_rows_arrives_without_a_body() {
     let held = carried.reader.memory(MemoryClass::Bulk).reserved_bytes;
     assert_eq!(held, 0, "a page without rows holds nothing");
     carried.close().await;
-}
-
-/// An owner that had no time to examine anything says so, whatever kind of rows the read asks for.
-#[nervix_primitives::test]
-async fn a_page_that_examined_nothing_arrives_for_every_table() {
-    let connection = Connection::open().await;
-    let executor = Executor::default();
-    let mut tables = vec![first_rows().table];
-    for (kind, section) in [
-        (ModelKind::WindowProcessor, ProcessorStateSection::Rows),
-        (ModelKind::WindowProcessor, ProcessorStateSection::Header),
-        (
-            ModelKind::WindowProcessor,
-            ProcessorStateSection::Accumulators,
-        ),
-        (ModelKind::Correlator, ProcessorStateSection::Left),
-        (ModelKind::Correlator, ProcessorStateSection::Right),
-        (ModelKind::Reorderer, ProcessorStateSection::Pending),
-        (ModelKind::Deduplicator, ProcessorStateSection::Keys),
-        (ModelKind::Inferencer, ProcessorStateSection::Header),
-        (ModelKind::Inferencer, ProcessorStateSection::State),
-    ] {
-        tables.push(section_of(kind, section));
-    }
-    for table in tables {
-        let request = ReadStateTablePage {
-            table,
-            ..first_rows()
-        };
-        let answer = OwnerAnswer {
-            executor: executor.clone(),
-            page: Ok(StateTablePage::unexamined()),
-        };
-        let arrived = connection
-            .carry(&request, answer, &executor, &layout(&numbered_columns()))
-            .await
-            .assured("a page that had no time is no refusal");
-        assert_eq!(arrived.reached, None);
-    }
-    connection.transport.shutdown(test_teardown_ceiling()).await;
 }
 
 /// The reader learns why an owner answers no page, and which later state outdates its plan.
@@ -732,8 +681,7 @@ impl SentPage {
 
     /// The page as its stream carries it.
     async fn stream(&self, executor: &Executor) -> SentBytes {
-        let answer = StateTablePageAnswer::Examined(self.descriptor.clone());
-        framed(executor, Ok(answer), &self.bodies).await
+        framed(executor, Ok(self.descriptor.clone()), &self.bodies).await
     }
 }
 
@@ -831,7 +779,7 @@ async fn every_kind_of_row_arrives_with_its_position() {
             .assured("the page is no refusal");
         assert_eq!(row_tenants(&arrived), ["acme", "acme", "beta"]);
         assert_eq!(arrived.positions, positions);
-        assert_eq!(arrived.reached, Some(page.descriptor.reached));
+        assert_eq!(arrived.reached, page.descriptor.reached);
         assert_eq!(arrived_rows(&arrived), &numbered(&[4, 9, 1], 1));
     }
 }

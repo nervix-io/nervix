@@ -109,15 +109,14 @@ impl FrameLayout {
         }
     }
 
-    /// Writes the rows of `page`, which `source` answered within `bounds` and which examined its
-    /// unit as far as `reached`, until the next one does not fit any more.
+    /// Writes the rows of `page`, which `source` answered within `bounds`, until the next one does
+    /// not fit any more.
     ///
     /// A page is written up to the last row that fits, and has come that far. One whose first row
     /// does not fit has come no further than where it was asked to go on.
     pub(super) fn written(
         &self,
         page: StateTablePage,
-        reached: StateTableReach,
         source: LaneSource,
         bounds: &PageBounds,
         cancellation: &Cancellation,
@@ -125,7 +124,7 @@ impl FrameLayout {
         let StateTablePage {
             runs,
             positions,
-            reached: _,
+            reached,
             batches,
             // The rows are held until each of them is a frame.
             memory: _memory,
@@ -509,7 +508,7 @@ mod tests {
         StateTablePage {
             runs,
             positions: StateTableRowPositions::Sequences(sequences.collect()),
-            reached: None,
+            reached: StateTableReach::End,
             batches: vec![batch(&columns(), numbers)],
             memory: None,
         }
@@ -533,7 +532,8 @@ mod tests {
         reached: StateTableReach,
         bounds: &PageBounds,
     ) -> WriteResult<WrittenPage> {
-        table.written(page, reached, SOURCE, bounds, &Cancellation::cooperative())
+        let page = StateTablePage { reached, ..page };
+        table.written(page, SOURCE, bounds, &Cancellation::cooperative())
     }
 
     /// The Row frame of one row whose cells `write` writes.

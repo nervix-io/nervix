@@ -168,7 +168,8 @@ pub use settings::{
     InterconnectLiveness, MAX_HTTP2_WINDOW_BYTES, MaxReconnectBackoff, PeerReceiveOverrides,
     PeerReceiveSettings, PeerReceiveSettingsError, PingInterval, PingTimeout, ReconnectBackoff,
     ReconnectJitterPermille, RelayBatchBytes, RelayChannelRetention, RelayDecodedBytes,
-    StreamReceiveWindow, TransportSettingValues, TransportSettings, TransportSettingsError,
+    StreamReceiveWindow, StreamRequestWait, TransportSettingValues, TransportSettings,
+    TransportSettingsError,
 };
 pub use wasm_state::{
     CoordinateWasmStateResetRequest, CoordinateWasmStateResetResponse,
@@ -2159,9 +2160,8 @@ pub use state_inspection::{
 
 mod state_table_read;
 pub use state_table_read::{
-    ReadStateTablePage, StatePageBody, StatePageTime, StateTableCopies, StateTableDescriptorRoom,
-    StateTablePageAnswer, StateTablePageDescriptor, StateTablePageRefusal, StateTablePageReply,
-    StateTableRunTransfer,
+    ReadStateTablePage, StatePageBody, StateTableCopies, StateTableDescriptorRoom,
+    StateTablePageDescriptor, StateTablePageRefusal, StateTablePageReply, StateTableRunTransfer,
 };
 
 mod wasm_state_inspection;
