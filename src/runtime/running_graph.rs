@@ -15,7 +15,7 @@
 )]
 
 use super::*;
-use crate::registry::example_graph_models;
+use crate::registry::test_fixtures::example_graph_models;
 
 /// A domain that runs on a cluster of one node.
 pub(super) struct RunningGraph {

@@ -70,9 +70,7 @@ pub(crate) use scheduler::uniform_records;
 mod unit_placement;
 pub(crate) use scheduler::{DomainSchedulingInputs, assign_server_listener_nodes};
 #[cfg(test)]
-mod test_fixtures;
-#[cfg(test)]
-pub(crate) use test_fixtures::example_graph_models;
+pub(crate) mod test_fixtures;
 mod transaction;
 mod validation;
 mod view;

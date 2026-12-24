@@ -1228,8 +1228,18 @@ impl Runtime {
                 return Err(Box::pin(self.fail_swap(domain, journal, holds, error)).await);
             }
         };
-        // Nothing of the swap can fail any more, so the inputs it replaced give up what they kept
-        // at their brokers, before the revision publishes and its ingestors start.
+        // Nothing of the swap can fail any more, so what this node holds for the units the revision
+        // no longer names ends, and a unit whose identity the swap replaced is copied anew.
+        self.withdraw_unscheduled_state_identities(&revision);
+        Box::pin(self.restart_replaced_branch_copies(
+            domain,
+            entities,
+            installed.as_deref(),
+            &revision,
+        ))
+        .await;
+        // The inputs the swap replaced give up what they kept at their brokers for the same reason,
+        // before the revision publishes and its ingestors start.
         Box::pin(self.retire_swapped_ingestor_inputs(entities, &mut retiring_ingestors)).await;
         if let Some(local_node_id) = local_node_id {
             self.install_relay_routes(domain, &revision, forced_recovery_relays, local_node_id)
@@ -1369,7 +1379,9 @@ impl Runtime {
             self.snapshot_parametrizer_partition_services(domain),
         ));
         journal.record_step(EntitySwapStep::StateIdentities);
-        self.install_state_identities(revision);
+        // The units the revision no longer names keep what this node holds for them until the swap
+        // can't fail any more, so a restore finds it in place.
+        self.publish_state_identities(revision);
         self.install_parametrizer_partitions_for_swap(domain, revision, local_node_id)
             .await?;
         let repartitioned =
@@ -2011,12 +2023,7 @@ impl Runtime {
                         node: node.identity(),
                     })?
                 {
-                    placement
-                        .tasks
-                        .entry(*unit)
-                        .or_default()
-                        .replication
-                        .push(task);
+                    placement.tasks.entry(*unit).or_default().branch_copies = Some(task);
                 }
             } else if node.keeps(OwnershipStateComponent::BranchAggregated) {
                 self.inner.metrics.register_global_node_unit(
