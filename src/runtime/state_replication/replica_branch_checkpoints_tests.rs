@@ -130,6 +130,77 @@ fn a_round_plans_a_step_only_for_branches_that_changed() {
 }
 
 #[test]
+fn a_round_takes_its_branches_in_the_order_in_which_they_came_to_wait() {
+    let catalog = BranchCheckpointCatalog::with_epoch(1);
+    let mut branches = Vec::new();
+    let mut entries = Vec::new();
+    for number in 0..16 {
+        let branch = tenant(&format!("tenant-{number}"));
+        entries.push(catalog.register(branch.clone(), state(), 1));
+        branches.push(branch);
+    }
+    let unnamed = named(&[]);
+    let lifecycle = named(&branches);
+    let mut replica = ReplicaBranchCheckpoints::default();
+    replica.follow_lifecycle(None, &unnamed);
+    read_catalog(&mut replica, &catalog);
+    assert_eq!(replica.plan(&unnamed), Vec::new());
+
+    let mut steps = Vec::new();
+    for branch in &branches {
+        steps.push(step(branch, None, 1));
+    }
+    replica.follow_lifecycle(Some(&unnamed), &lifecycle);
+    let first = replica.plan(&lifecycle);
+    assert_eq!(
+        first, steps,
+        "the lifecycle named them as the owner listed them"
+    );
+    for failed in first {
+        replica.settle(failed, StepOutcome::Failed(None));
+    }
+    let repeated = replica.plan(&lifecycle);
+    assert_eq!(repeated, steps, "their steps failed in this order");
+    for planned in repeated {
+        replica.settle(planned, StepOutcome::Settled(Held::Revision(rev(1))));
+    }
+
+    let mut changed = Vec::new();
+    for (branch, entry) in branches.iter().zip(&entries).rev() {
+        entry.record(2);
+        changed.push(step(branch, Some(Held::Revision(rev(1))), 2));
+    }
+    read_catalog(&mut replica, &catalog);
+    assert_eq!(
+        replica.plan(&lifecycle),
+        changed,
+        "the owner changed them in this order"
+    );
+
+    let mut announced = IndexMap::default();
+    let mut acknowledged = Vec::new();
+    for branch in &branches {
+        announced.insert(
+            branch.clone(),
+            AnnouncedCheckpoint {
+                state: state(),
+                revision: rev(3),
+            },
+        );
+        acknowledged.push(BranchStep {
+            acknowledge: true,
+            ..step(branch, Some(Held::Revision(rev(1))), 3)
+        });
+    }
+    replica.take_announced(announced);
+    assert_eq!(
+        replica.plan(&lifecycle),
+        acknowledged,
+        "the owner announced them in this order"
+    );
+}
+
+#[test]
 fn a_branch_the_lifecycle_does_not_name_waits_for_the_lifecycle_that_names_it() {
     let catalog = BranchCheckpointCatalog::with_epoch(1);
     let acme = tenant("acme");
@@ -227,7 +298,7 @@ fn an_announcement_of_another_state_never_hides_the_catalogued_checkpoint() {
     read_catalog(&mut replica, &catalog);
     replica.follow_lifecycle(None, &lifecycle);
 
-    replica.take_announced(HashMap::from_iter([(
+    replica.take_announced(IndexMap::from_iter([(
         acme.clone(),
         AnnouncedCheckpoint {
             state: replaced,
@@ -297,7 +368,7 @@ fn an_announced_new_state_is_never_acknowledged_with_what_is_held_of_the_ended_o
         StepOutcome::Settled(Held::Revision(rev(8))),
     );
 
-    replica.take_announced(HashMap::from_iter([(
+    replica.take_announced(IndexMap::from_iter([(
         acme.clone(),
         AnnouncedCheckpoint {
             state: guest_state(generation(2)),
@@ -325,7 +396,7 @@ fn an_announced_revision_is_acknowledged_even_when_already_held() {
         StepOutcome::Settled(Held::Revision(rev(5))),
     );
 
-    replica.take_announced(HashMap::from_iter([(
+    replica.take_announced(IndexMap::from_iter([(
         acme.clone(),
         AnnouncedCheckpoint {
             state: state(),
@@ -781,7 +852,7 @@ impl CatchUpProperty {
             }
         }
         let inbox = std::mem::take(&mut self.inbox);
-        let mut announcements = HashMap::default();
+        let mut announcements = IndexMap::default();
         for (branch, announcement) in inbox {
             announcements.insert(
                 self.branches[branch].clone(),

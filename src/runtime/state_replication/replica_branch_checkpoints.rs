@@ -12,7 +12,8 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use ahash::HashMap;
+use ahash::{HashMap, RandomState};
+use indexmap::IndexMap;
 use meticulous::OptionExt as _;
 use nervix_interconnect::{BranchCheckpointCursor, RuntimeState};
 use nervix_models::CheckpointRevision;
@@ -34,7 +35,8 @@ use super::super::{
 pub(super) struct ReplicaBranchCheckpoints {
     /// Where the task stands in the owner's catalog, absent before it read the catalog.
     cursor: Option<BranchCheckpointCursor>,
-    /// The owner's catalog as the pages the task read describe it.
+    /// The owner's catalog as the pages the task read describe it, in the order in which they first
+    /// listed the branches, except that the last branch takes the place of a removed one.
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -42,7 +44,7 @@ pub(super) struct ReplicaBranchCheckpoints {
             reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
         )
     )]
-    owner: HashMap<Option<BranchKey>, OwnerCheckpoint>,
+    owner: IndexMap<Option<BranchKey>, OwnerCheckpoint, RandomState>,
     /// What this node holds of the state each branch had when the task last looked at it. A branch
     /// the task has not looked at since it started is absent: its step reads what this node holds
     /// first.
@@ -54,7 +56,7 @@ pub(super) struct ReplicaBranchCheckpoints {
         )
     )]
     held: HashMap<Option<BranchKey>, HeldCheckpoint>,
-    /// The branches to look at in the next round, and why.
+    /// The branches to look at in the next round, in the order in which they came to wait, and why.
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -62,7 +64,7 @@ pub(super) struct ReplicaBranchCheckpoints {
             reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
         )
     )]
-    pending: HashMap<Option<BranchKey>, PendingBranch>,
+    pending: IndexMap<Option<BranchKey>, PendingBranch, RandomState>,
 }
 
 /// The newest checkpoint the owner catalogued for one branch.
@@ -178,7 +180,7 @@ impl ReplicaBranchCheckpoints {
             more,
         } = page;
         for branch in removed {
-            self.owner.remove(&branch);
+            self.owner.swap_remove(&branch);
         }
         for CatalogedCheckpoint {
             branch,
@@ -204,7 +206,7 @@ impl ReplicaBranchCheckpoints {
     /// acknowledged even when this node already holds the announced revision.
     pub(super) fn take_announced(
         &mut self,
-        announced: HashMap<Option<BranchKey>, AnnouncedCheckpoint>,
+        announced: IndexMap<Option<BranchKey>, AnnouncedCheckpoint, RandomState>,
     ) {
         for (branch, checkpoint) in announced {
             let announcement = OwnerCheckpoint {
@@ -254,15 +256,16 @@ impl ReplicaBranchCheckpoints {
         }
     }
 
-    /// The steps of the next round: one for every waiting branch this node may install a
-    /// checkpoint of while `named` is the lifecycle it holds, and that it may not hold at its newest
-    /// known revision yet, or whose announcement it has to acknowledge. A waiting branch
-    /// the lifecycle does not name is dropped: a checkpoint of it would be refused, and the
-    /// lifecycle that names it brings it back. A step for a state this node has recorded nothing of
-    /// reads its own copy first, whatever it holds of the branch's state before that one.
+    /// The steps of the next round, in the order in which their branches came to wait: one for every
+    /// waiting branch this node may install a checkpoint of while `named` is the lifecycle it holds,
+    /// and that it may not hold at its newest known revision yet, or whose announcement it has to
+    /// acknowledge. A waiting branch the lifecycle does not name is dropped: a checkpoint of it would
+    /// be refused, and the lifecycle that names it brings it back. A step for a state this node has
+    /// recorded nothing of reads its own copy first, whatever it holds of the branch's state before
+    /// that one.
     pub(super) fn plan(&mut self, named: &NamedBranches) -> Vec<BranchStep> {
         let mut steps = Vec::new();
-        for (branch, pending) in self.pending.drain() {
+        for (branch, pending) in self.pending.drain(..) {
             if !Self::may_install(named, branch.as_ref()) {
                 continue;
             }

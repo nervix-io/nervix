@@ -2524,7 +2524,7 @@ A round runs when the task starts, when the owner offers a checkpoint or what ch
 entity's branches, and when a sync finds this node's [copy](#copies-a-sync-follows) behind. It
 synchronizes the lifecycle, reads the catalog's changes, and looks only at the
 branches that changed, that the lifecycle names for the first time, that the owner announced, or
-whose earlier step failed.
+whose earlier step failed. It takes them in the order in which they came to wait.
 
 The owner offers what changed among an entity's branches through one task for the entity, woken by
 every change of its catalog. It offers each replica that takes the entity's offers the newest
