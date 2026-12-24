@@ -52,6 +52,7 @@ fn install_partition(
         two_partitions(),
         tenant_order(),
         1,
+        OwnershipHandoffFreezeState::of_unit(runtime, partition_key(&subject)),
     );
     runtime
         .inner

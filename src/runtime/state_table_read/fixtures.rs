@@ -40,7 +40,7 @@ use nervix_models::{
     StateSnapshotInterval, StateTableReach, StateTableRef, Timestamp, Unit,
 };
 use nervix_primitives::{
-    sync::{Arc, StdArc, mpsc, watch},
+    sync::{Arc, CancellationToken, StdArc, mpsc, watch},
     time::{Instant, timeout},
 };
 
@@ -368,6 +368,7 @@ impl TableNode {
             restore: restored,
             change_turn: crate::runtime::state_change::ChangeTurn::default(),
             held_rows,
+            told_to_end: CancellationToken::new(),
             task: nervix_primitives::task::spawn(std::future::pending()),
         };
         runtime

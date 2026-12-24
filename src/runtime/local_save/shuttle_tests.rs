@@ -2,8 +2,8 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** The registration and wake invariants a node's save is held to while it waits for the
-//!   work of every domain it runs to leave its owners, and for its ingestors' transport
-//!   confirmations to end.
+//!   work of every domain it runs to leave its owners, its ingestors' transport confirmations
+//!   included.
 //! - **Depends on.** The runtime's save, the emitter counts and acknowledgement trackers it reads,
 //!   and the model harness's Shuttle runner.
 //! - **Must not know.** What the work is, or how the node stops after its save.
@@ -93,10 +93,13 @@ fn shuttle_a_saving_node_looks_again_when_work_leaves_any_of_its_domains() {
             let saved = [first.clone(), second.clone()];
             let save = nervix_primitives::task::spawn(async move {
                 saving
-                    .read_domains_until(&saved, |runtime, _run| {
-                        let rested = saved.iter().all(|domain| held(runtime, domain) == 0);
-                        rested.then_some(())
-                    })
+                    .read_domains_until(
+                        |_runtime| saved.to_vec(),
+                        |runtime, domains, _run| {
+                            let rested = domains.iter().all(|domain| held(runtime, domain) == 0);
+                            rested.then_some(())
+                        },
+                    )
                     .await;
                 for domain in &saved {
                     assert_eq!(
@@ -120,9 +123,9 @@ fn shuttle_a_saving_node_looks_again_when_work_leaves_any_of_its_domains() {
 }
 
 /// A save waits until its ingestors' transports confirmed every position their graphs
-/// acknowledged: the wait registers with the tracker's count of confirmations before it reads it,
-/// so the last confirmation ending between its read and its wait still ends it, and it never ends
-/// while one is outstanding.
+/// acknowledged: it registers with the tracker's count of confirmations before each look, so the
+/// last confirmation ending between a look and the wait after it still wakes the next look, and no
+/// look finds the domain at rest while one is outstanding.
 #[test]
 fn shuttle_a_save_waits_for_every_transport_confirmation_to_end() {
     explore(|| {
@@ -144,7 +147,17 @@ fn shuttle_a_save_waits_for_every_transport_confirmation_to_end() {
             let saving = runtime.clone();
             let saved = domain.clone();
             let save = nervix_primitives::task::spawn(async move {
-                saving.finish_acknowledgements_on_their_way(&saved).await;
+                saving
+                    .read_domains_until(
+                        |_runtime| vec![saved.clone()],
+                        |runtime, domains, _run| {
+                            let rested = domains
+                                .iter()
+                                .all(|domain| !runtime.observe_stopping_domain(domain).moving());
+                            rested.then_some(())
+                        },
+                    )
+                    .await;
                 let confirming = saving
                     .inner
                     .in_flight_by_domain

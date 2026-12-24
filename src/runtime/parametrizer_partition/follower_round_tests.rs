@@ -316,6 +316,7 @@ pub(super) fn service(owner: Option<ParametrizerPartition>) -> Arc<ParametrizerP
         RelayPartitioning::Whole,
         tenant_order(),
         1,
+        Default::default(),
     )
 }
 

@@ -202,11 +202,14 @@ impl PlannedOperation {
             }
             Operation::Shutdown => {
                 self.runtime
-                    .read_domains_until(std::slice::from_ref(domain), |runtime, _| {
-                        let found_nothing = !runtime.observe_stopping_domain(domain).moving();
-                        unit.drain_answered(found_nothing);
-                        found_nothing.then_some(())
-                    })
+                    .read_domains_until(
+                        |_runtime| vec![domain.clone()],
+                        |runtime, _domains, _run| {
+                            let found_nothing = !runtime.observe_stopping_domain(domain).moving();
+                            unit.drain_answered(found_nothing);
+                            found_nothing.then_some(())
+                        },
+                    )
                     .await;
             }
             Operation::Rebuild => {

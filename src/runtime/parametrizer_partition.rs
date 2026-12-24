@@ -26,7 +26,10 @@ mod maintenance;
 #[cfg(test)]
 mod named_branch_tests;
 #[cfg(test)]
+mod owned_view_tests;
+#[cfg(test)]
 mod paused_takeover_tests;
+mod planned_move;
 mod publication;
 mod requests;
 mod service_restore;
@@ -65,13 +68,15 @@ use nervix_primitives::{
     time::Instant,
 };
 use nervix_recovery::Reported as _;
+use planned_move::{InstalledOwner, OwnerReadiness};
+pub(super) use planned_move::{PartitionMove, PartitionMoveWait};
 pub(super) use table::{BranchTable, BranchTableEntry, BranchTableView};
 pub(super) use walk::{BranchWalk, WalkedBranch};
 
 use self::{followers::PartitionFollowers, transition::OwnerTransition};
 use super::{
     BranchKey, BranchRegistry, BranchSnapshotEntry, CheckpointLineageHandle, NodeSave,
-    PersistedRuntimeStateEntry, RelayPartitioning, Runtime,
+    OwnershipHandoffFreezeState, PersistedRuntimeStateEntry, RelayPartitioning, Runtime,
     branch_key_order::{BranchKeyOrder, OrderedBranchKey},
     branch_lru_state::{BranchLruSnapshotError, encode_branch_lru_snapshot},
     partition_claims::{ForgetPage, PartitionClaimError, UnitPartitionTransition},
@@ -725,6 +730,9 @@ pub(super) struct ParametrizerPartitionService {
     /// offers of its registry follow it.
     created: watch::Sender<u64>,
     maintenance: blocking::Mutex<Option<AbortOnDropHandle<()>>>,
+    /// The freeze of the partition's unit on this node. It outlives the service, so an owner that
+    /// was built or put back while a move holds a copy of its registry rests as well.
+    freeze: Arc<OwnershipHandoffFreezeState>,
 }
 
 impl ParametrizerPartitionService {
@@ -735,6 +743,7 @@ impl ParametrizerPartitionService {
         partitioning: RelayPartitioning,
         order: BranchKeyOrder,
         generation: u64,
+        freeze: Arc<OwnershipHandoffFreezeState>,
     ) -> Arc<Self> {
         let view = match &owner {
             Some(owner) => BranchTableView::of_table(&owner.table, scheduled_owner.clone()),
@@ -755,6 +764,7 @@ impl ParametrizerPartitionService {
             changed: watch::channel(version).0,
             created: watch::channel(0).0,
             maintenance: blocking::Mutex::new(None),
+            freeze,
         })
     }
 
@@ -985,6 +995,8 @@ pub(super) enum BranchOwnershipError {
     OwnerRunsNoGraph,
     #[error("the partition owner returned an unexpected answer")]
     UnexpectedAnswer,
+    #[error("the move that asked for the partition's registry has ended")]
+    MoveEnded,
     #[error("this node's table of the partition does not name the branch")]
     Unnamed,
 }
@@ -1591,7 +1603,9 @@ impl Runtime {
         }
     }
 
-    fn branch_partition_owner(
+    /// The node that decides about the branches of the partition `subject`, as this node's service
+    /// of it says.
+    pub(super) fn branch_partition_owner(
         &self,
         subject: &BranchPartitionSubject,
     ) -> error_stack::Result<ClusterNodeName, BranchOwnershipError> {
@@ -1648,7 +1662,7 @@ impl Runtime {
         answer
     }
 
-    /// Called at the entry point while it holds the one source record and its acknowledgement.
+    /// Asks the current owner of the key's partition for the key's branch once.
     pub(super) async fn place_entrypoint_branch(
         &self,
         domain: &DomainName,
@@ -1699,6 +1713,7 @@ impl Runtime {
         Ok(incarnation)
     }
 
+    /// Tells the current owner of the key's partition once that the branch took input.
     pub(super) async fn report_branch_activity(
         &self,
         domain: &DomainName,
@@ -1738,7 +1753,7 @@ impl Runtime {
         )
     )]
     async fn retire_parametrizer_partition_service(&self, key: &DomainNodeUnitRef, persist: bool) {
-        let Some((_, service)) = self.inner.parametrizer_partitions.remove(key) else {
+        let Some(service) = self.withdraw_partition_service(key) else {
             return;
         };
         self.retire_parametrizer_partition_service_handle(service, persist)
@@ -1806,6 +1821,7 @@ impl Runtime {
             .await;
     }
 
+    /// Ends this node's partition services of `domain`, and stores nothing of them.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1898,7 +1914,8 @@ impl Runtime {
     ///
     /// The caller holds the partition's `turn` to claim. The owner is held only to read or change
     /// it, never while another partition answers: that partition may be claiming a key from this
-    /// one, and each then answers the other.
+    /// one, and each then answers the other. No move copies the owner during the turn, so an owner
+    /// that decides when the claim begins still does when it ends.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1915,17 +1932,15 @@ impl Runtime {
     ) -> Result<Option<Unit>, RemoteOperationFailure> {
         let key = ordered.key();
         let not_ready = || RemoteOperationFailure::not_ready(subject_failure(&service.subject));
-        // An installation may have replaced this service while the caller waited for its turn. The
-        // service that now decides for the partition claims the key itself.
-        let installed = self
-            .branch_partition_service(&service.subject)
-            .map_err(|_| not_ready())?;
-        if installed.generation != service.generation {
-            return Err(not_ready());
-        }
         let transition = {
-            let mut guard = service.owner.lock().await;
-            let owner = guard.as_mut().ok_or_else(not_ready)?;
+            let mut installed = match self.partition_owner_readiness(service).await {
+                OwnerReadiness::Decides(owner) => owner,
+                OwnerReadiness::Rests => return Err(service.resting_refusal()),
+                // An installation may have replaced this service while the caller waited for its
+                // turn. The service that now decides for the partition claims the key itself.
+                OwnerReadiness::NotOwner => return Err(not_ready()),
+            };
+            let owner = &mut *installed;
             let Some(transition) = owner.transition_to_claim(key).cloned() else {
                 return Ok(None);
             };
@@ -1958,6 +1973,10 @@ impl Runtime {
 
     /// Asks the partition that holds `key` outside its place to release it to the partition of
     /// `service`. Returns what it released, or nothing when no other partition holds the key.
+    ///
+    /// Only the partition that may hold the key can say that it does not. The schedule keeps it for
+    /// as long as the transition is in force, so while this node cannot name its owner, whoever
+    /// asks for the key is refused and asks again.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1972,9 +1991,7 @@ impl Runtime {
         key: &BranchKey,
     ) -> Result<Option<ReleasedFromPartition>, RemoteOperationFailure> {
         let subject = &service.subject;
-        let failed = |error: Report<PartitionClaimError>| {
-            RemoteOperationFailure::failed(subject_failure(subject), format!("{error:#}"))
-        };
+        let failed = |error: Report<PartitionClaimError>| service.claim_failure(&error);
         let entity = partition_key(subject).entity.node;
         let holder = if transition.needs_key_lookup() {
             self.locate_partition_key(&subject.domain, &entity, transition, key)
@@ -1986,14 +2003,6 @@ impl Runtime {
         let Some(holder) = holder.filter(|holder| *holder != subject.unit) else {
             return Ok(None);
         };
-        if self
-            .partition_unit_owner(&subject.domain, &entity, holder)
-            .is_err()
-        {
-            // A stopped domain can restart with fewer partitions. Its old units were
-            // retired at STOP, so there is no live branch to claim from them.
-            return Ok(None);
-        }
         let claim = service.claim_from(holder);
         let outcome = self
             .request_partition_release(&claim, key)
@@ -2117,23 +2126,21 @@ impl Runtime {
             domain: subject.domain.clone(),
             entity: subject.entity.clone(),
         };
-        let Some(key) = key else {
+        let (Some(key), Some(partition)) = (key, subject.held_partition()) else {
             return Err(RemoteOperationFailure::rejected(failure_subject));
-        };
-        let partition = BranchPartitionSubject {
-            domain: subject.domain.clone(),
-            parametrizer: ParametrizerName::from(&subject.entity.identifier),
-            unit: subject.holder,
-            epoch: subject.epoch,
         };
         let service = self
             .branch_partition_service(&partition)
             .map_err(|_| RemoteOperationFailure::not_ready(failure_subject.clone()))?;
-        let mut guard = service.owner.lock().await;
-        let owner = guard
-            .as_mut()
-            .ok_or_else(|| RemoteOperationFailure::not_ready(failure_subject.clone()))?;
-        if owner.subject != partition || subject.holder == subject.claimant {
+        let mut installed = match self.partition_owner_readiness(&service).await {
+            OwnerReadiness::Decides(owner) => owner,
+            OwnerReadiness::Rests => return Err(service.resting_refusal()),
+            OwnerReadiness::NotOwner => {
+                return Err(RemoteOperationFailure::not_ready(failure_subject));
+            }
+        };
+        let owner = &mut *installed;
+        if subject.holder == subject.claimant {
             return Err(RemoteOperationFailure::not_ready(failure_subject));
         }
         let Some(transition) = &owner.transition else {
@@ -2377,17 +2384,17 @@ impl Runtime {
             tenant_order(),
             nervix_models::CheckpointLineage::new(1).into(),
         );
+        let freeze = OwnershipHandoffFreezeState::of_unit(self, partition_key(&subject));
         let service = ParametrizerPartitionService::new(
-            subject.clone(),
+            subject,
             Some(registry),
             owner,
             RelayPartitioning::Whole,
             tenant_order(),
             1,
+            freeze,
         );
-        self.inner
-            .parametrizer_partitions
-            .insert(partition_key(&subject), service.clone());
+        self.install_partition_service(&service);
         TestBranchPartition { service }
     }
 
@@ -2426,17 +2433,17 @@ impl Runtime {
             unit,
             epoch,
         };
+        let freeze = OwnershipHandoffFreezeState::of_unit(self, partition_key(&subject));
         let service = ParametrizerPartitionService::new(
-            subject.clone(),
+            subject,
             None,
             owner,
             RelayPartitioning::Whole,
             tenant_order(),
             1,
+            freeze,
         );
-        self.inner
-            .parametrizer_partitions
-            .insert(partition_key(&subject), service.clone());
+        self.install_partition_service(&service);
         TestBranchPartition { service }
     }
 }
@@ -2495,6 +2502,7 @@ mod tests {
             RelayPartitioning::Whole,
             tenant_order(),
             1,
+            Default::default(),
         );
         assert!(
             follower.view.load().owner.is_none(),
@@ -2515,88 +2523,6 @@ mod tests {
         follower.replace_view(delayed);
         assert!(follower.view.load().entry(&tenant("recovered")).is_some());
         assert!(follower.view.load().entry(&tenant("obsolete")).is_none());
-    }
-
-    #[test]
-    fn a_node_shows_the_table_it_owns_without_a_removal_that_is_not_durable() {
-        let owner = ParametrizerPartition::new(
-            subject(),
-            NonZeroUsize::new(8).expect("positive limit"),
-            std::time::Duration::from_secs(60),
-            Vec::new(),
-            tenant_order(),
-            nervix_models::CheckpointLineage::new(1).into(),
-        );
-        let service = ParametrizerPartitionService::new(
-            subject(),
-            Some(owner),
-            ClusterNodeName::parse("node-1").expect("valid owner"),
-            RelayPartitioning::Whole,
-            tenant_order(),
-            1,
-        );
-        let mut changes = service.changes();
-        let mut guard = service
-            .owner
-            .try_lock()
-            .assured("only this test uses the partition");
-        let owner = guard.as_mut().assured("the service owns its partition");
-
-        let created = owner
-            .place(ordered(&tenant("A")), at(1))
-            .publication
-            .expect("a new key is a decision");
-        assert!(service.publish_own(owner, &created));
-        let view = service.view.load_full();
-        assert!(
-            view.branches.is_version_of(&owner.table.branches),
-            "the owner's node keeps each branch of its table once"
-        );
-        assert_eq!(view.version, created.version);
-        assert!(
-            !changes
-                .has_changed()
-                .assured("the service keeps its sender"),
-            "a creation takes no branch away from a follower"
-        );
-
-        // The registry that no longer names the expired branch could not be stored.
-        owner.expire(at(60_002)).expect("the idle branch expires");
-        let next = owner
-            .place(ordered(&tenant("B")), at(60_003))
-            .publication
-            .expect("a new key is a decision");
-        assert!(
-            !service.publish_own(owner, &next),
-            "a view that missed a decision does not take the next one"
-        );
-        let view = service.view.load_full();
-        assert_eq!(view.version, created.version);
-        assert!(
-            view.entry(&tenant("A")).is_some(),
-            "a follower sees no removal before it is durable"
-        );
-
-        service.replace_from_owner(owner);
-        let view = service.view.load_full();
-        assert!(view.entry(&tenant("A")).is_none());
-        assert!(view.entry(&tenant("B")).is_some());
-        assert!(
-            changes
-                .has_changed()
-                .assured("the service keeps its sender")
-        );
-        changes.mark_unchanged();
-
-        let expired = owner.expire(at(120_004)).expect("the idle branch expires");
-        assert!(service.publish_own(owner, &expired));
-        assert!(service.view.load().entry(&tenant("B")).is_none());
-        assert!(
-            changes
-                .has_changed()
-                .assured("the service keeps its sender"),
-            "a removal wakes the followers that hold the branch"
-        );
     }
 
     #[test]
@@ -2961,6 +2887,7 @@ mod shuttle_tests {
                         RelayPartitioning::Whole,
                         tenant_order(),
                         1,
+                        Default::default(),
                     );
                     let writer = service.clone();
                     let b_writer = b.clone();

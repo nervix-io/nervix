@@ -306,6 +306,12 @@ this does not move those existing units. Its registry has the configured state r
 with a unit handoff or failover. The parametrizer unit is internal and is omitted from
 `SHOW CLUSTER STATUS` and ordinary `DESCRIBE` placement output.
 
+While a drain or another planned handoff moves a parametrizer's unit, records of that partition's
+keys wait where they are, on whichever cluster node they came in. A key that appears for the first
+time waits as well, and its branch begins once the move commits, or once it is given up. The wait
+is short, because the unit moves its list of branches alone. No record is lost, refused or delivered
+twice for it. See [Branch-Owned Runtime](branch-owned-runtime.md).
+
 A hard identity group is placed independently for each partition index, so corresponding relay and
 processor partitions stay together while different groups can spread. Soft policies also score
 corresponding units. Upstream locality favors matching partition owners. Failover and drain move

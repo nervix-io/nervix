@@ -1110,6 +1110,7 @@ impl Application {
                 subscription_sampler: SubscriptionSampler::default(),
                 interconnect: interconnect.clone(),
                 drain_peers: Default::default(),
+                hold_endings: Default::default(),
                 state_change_runs: Default::default(),
                 completion_exchanges: completion_exchanges.clone(),
                 application_progress: application_progress.clone(),
@@ -2747,9 +2748,9 @@ impl Application {
         let terminating = cluster.mark_local_terminating().await;
         shutdown_coordinator.stop_admission();
         let listeners = join_public_listeners(public_listeners, &shutdown_coordinator).await;
-        // A node that is turning off takes part in nothing but saving and moving its own work:
-        // the commits, commands and coordination its services still run end here, and recovery
-        // completes what they left undone.
+        // A node that is turning off takes part in nothing but saving and moving its own work, and
+        // ending holds, which keep records waiting: the commits, commands and coordination its
+        // services still run end here, and recovery completes what they left undone.
         service.inner.service_tasks.stop();
         // Each of them ends at its next await. Waiting for that before the save means none of them
         // sees a later step of the stop, such as the end of drain support at terminal teardown, so
@@ -2812,8 +2813,7 @@ impl Application {
         // still tracked, so none outlives the runtime.
         shutdown_coordinator.enter_teardown_step(TerminalTeardownStep::ServiceTasks);
         service.inner.service_tasks.wait_stopped().await;
-        service.inner.drain_peers.finish().await;
-        service.inner.state_change_runs.finish().await;
+        service.finish_drain_support().await;
         // An installation of the committed state that a background or service task, or a request
         // handler, began still runs in a task of the runtime admission, which holds the
         // installation turn until the installation ends. Taking the turn waits for the last one,

@@ -523,6 +523,7 @@ impl OpenWindowFixture {
                 reads: read_rx,
                 claim_reports,
                 restore: restore_tx,
+                told_to_end: CancellationToken::new(),
             },
             handoffs,
             expiration_scan_interval,
