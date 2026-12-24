@@ -630,15 +630,15 @@ jq -e --slurpfile manifest "${crash_setup_dir}/manifest.json" '
 for script in "${chaos_dir}"/*.sh "${chaos_dir}"/tests/*.sh; do
     bash -n "${script}"
 done
-for script in continuous-load.sh follow-relay.sh observe-nodes.sh observe-clock.sh node-launch.sh; do
+for script in continuous-load.sh follow-relay.sh mqtt-load.sh observe-nodes.sh observe-clock.sh node-launch.sh; do
     sh -n "${chaos_dir}/${script}"
 done
 
 # Every tool image a run starts is pinned in tool-images.sh by a registry-qualified digest.
 qualified_digest_reference='^[a-z0-9-]+(\.[a-z0-9-]+)+(:[0-9]+)?(/[a-z0-9._-]+)+@sha256:[a-f0-9]{64}$'
 mapfile -t pinned_image_variables < <(compgen -v chaos_ | grep -E '^chaos_[a-z_]+_image$' | LC_ALL=C sort)
-[[ "${pinned_image_variables[*]}" == 'chaos_aws_cli_image chaos_iceberg_catalog_image chaos_kafka_image chaos_kcat_image chaos_nettools_image chaos_object_store_image chaos_postgres_image chaos_probe_image chaos_pumba_image chaos_python_image chaos_storage_image' ]] \
-    || fail "tool-images.sh does not pin exactly the AWS CLI, Iceberg catalog, Kafka, kcat, nettools, object store, PostgreSQL, probe, Pumba, Python and storage images: ${pinned_image_variables[*]}"
+[[ "${pinned_image_variables[*]}" == 'chaos_aws_cli_image chaos_iceberg_catalog_image chaos_kafka_image chaos_kcat_image chaos_mosquitto_image chaos_nettools_image chaos_object_store_image chaos_postgres_image chaos_probe_image chaos_pumba_image chaos_python_image chaos_storage_image' ]] \
+    || fail "tool-images.sh does not pin exactly the AWS CLI, Iceberg catalog, Kafka, kcat, Mosquitto, nettools, object store, PostgreSQL, probe, Pumba, Python and storage images: ${pinned_image_variables[*]}"
 for pinned_image_variable in "${pinned_image_variables[@]}"; do
     [[ "${!pinned_image_variable}" =~ ${qualified_digest_reference} ]] \
         || fail "${pinned_image_variable} is not a registry-qualified digest reference: ${!pinned_image_variable}"
@@ -1120,6 +1120,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/state-defaults-self-test.sh"
 "${script_dir}/slow-replica-self-test.sh"
 "${script_dir}/kept-connections-self-test.sh"
+"${script_dir}/kept-records-self-test.sh"
 "${script_dir}/crowded-relays-self-test.sh"
 "${script_dir}/many-rows-self-test.sh"
 "${script_dir}/hostname-handover-self-test.sh"
