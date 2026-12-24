@@ -3156,9 +3156,9 @@ impl Compiler {
         if let Some(answer) = by_text.get(text) {
             return *answer;
         }
-        let answer = conversion::read_decimal(text, decimal.digits());
-        by_text.insert(text.into(), answer);
-        answer
+        *by_text
+            .entry(text.into())
+            .or_insert_with(|| conversion::read_decimal(text, decimal.digits()))
     }
 
     fn prepare_decimal_constant(
@@ -3979,17 +3979,17 @@ fn evaluate_set_element(
             let converted = match (target, value.as_utf8()) {
                 (RegisterType::Decimal(decimal), Some(text)) => {
                     let text = text.value(0);
-                    compiler
-                        .read_decimal_constant(decimal, text)
-                        .map(conversion::decimal_literal)
-                        .map_err(|refusal| {
-                            SideErrorReason::Conversion(ConversionFailure::decimal_text(
+                    match compiler.read_decimal_constant(decimal, text) {
+                        Ok(value) => Ok(conversion::decimal_literal(value)),
+                        Err(refusal) => Err(SideErrorReason::Conversion(
+                            ConversionFailure::decimal_text(
                                 text,
                                 decimal,
                                 refusal,
                                 Disclosure::Shown,
-                            ))
-                        })
+                            ),
+                        )),
+                    }
                 }
                 _ => cast_constant(value, target),
             };
