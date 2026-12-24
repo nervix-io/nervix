@@ -180,6 +180,22 @@ async fn a_moved_row_reaches_its_claimant_as_it_was_although_an_older_record_beg
     former.stop().await;
 }
 
+/// The claimant's partition took the key over, and its branch has ended there before an older record
+/// began the key anew here. No unit takes the row over any more, so the record waits for none.
+#[nervix_primitives::test]
+async fn an_older_record_waits_for_no_claimant_whose_branch_has_ended() {
+    let former = FormerUnit::start(FormerBranch::EndedAndBegunAnew).await;
+    former.hand_older_record().await;
+    former.locate().await;
+    former.until_the_older_record_is_written().await;
+    assert_eq!(
+        former.epoch_of_row(),
+        Some(former.holder.subject.epoch),
+        "the row is the one of the branch that the older record began here"
+    );
+    former.stop().await;
+}
+
 /// An older record kept the key here before the claimant's partition placed a newer one, which
 /// therefore began the key anew there. The row stays, whatever the claimant asks.
 #[nervix_primitives::test]

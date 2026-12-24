@@ -1254,11 +1254,13 @@ async fn a_late_forget_leaves_the_row_an_older_record_brought_back_since_the_cla
             ("renewed", FormerBranch::TakenOverAndBegunAnew),
             ("given_away", FormerBranch::Ended),
             ("awaited", FormerBranch::TakenOverAndBegunAnew),
+            ("taken_over", FormerBranch::TakenOver),
         ],
     )
     .await;
     let holder = HolderFixture::start(&runtime, prepared);
-    let [renewed, given_away, awaited] = ["renewed", "given_away", "awaited"].map(inherited_tenant);
+    let [renewed, given_away, awaited, taken_over] =
+        ["renewed", "given_away", "awaited", "taken_over"].map(inherited_tenant);
     let read = &holder.read;
     holder.forget(&[&renewed]).await;
     assert_eq!(
@@ -1277,7 +1279,9 @@ async fn a_late_forget_leaves_the_row_an_older_record_brought_back_since_the_cla
         .await;
     }
 
-    holder.forget(&[&renewed, &given_away, &awaited]).await;
+    holder
+        .forget(&[&renewed, &given_away, &awaited, &taken_over])
+        .await;
     assert_eq!(
         value_of(read, &renewed),
         Some(RuntimeValue::I64(2)),
@@ -1292,6 +1296,11 @@ async fn a_late_forget_leaves_the_row_an_older_record_brought_back_since_the_cla
         value_of(read, &awaited),
         None,
         "until the older record reaches the unit, the row here is the one that was taken over"
+    );
+    assert_eq!(
+        value_of(read, &taken_over),
+        None,
+        "without an older record, the row here is the one that was taken over"
     );
     holder
         .task
