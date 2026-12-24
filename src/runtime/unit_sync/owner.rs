@@ -645,7 +645,9 @@ impl Runtime {
                 return Ok(None);
             };
             let revision = if kind == RuntimeStateKind::BranchLru {
-                // An owner answers a replica with the list it published, which is the one it saved.
+                // An owner answers a replica with the newest list it published. That is the one it
+                // saved, or a later one: a processor that offers a branch as it begins publishes the
+                // list that names it before the next save stores it.
                 match self.branch_lifecycle(&placement) {
                     Some(list) => list.latest().map(|published| published.revision()),
                     None => None,

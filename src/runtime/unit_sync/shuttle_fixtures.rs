@@ -3,9 +3,9 @@
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** The state database the schedules of a check share, the domain each of them has to
-//!   itself there, a server that runs the unit with its branches and all of their writers, and the
-//!   account of the records the unit answered.
+//! - **Owns.** The state database the schedules of a check share, which each of them finds empty, a
+//!   server that runs the unit with its branches and all of their writers, and the account of the
+//!   records the unit answered.
 //! - **Depends on.** The runtime's installation of a schedule, the production loop of a processor's
 //!   unit and a state store in a temporary directory.
 //! - **Must not know.** What a sync concludes from any of it, or what disturbs the unit while one
@@ -22,6 +22,7 @@ use std::{
     time::Duration,
 };
 
+use ahash::HashMap;
 use fjall::Database;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::Executor;
@@ -33,7 +34,6 @@ use nervix_models::{
 use nervix_primitives::{
     sync::{Arc, blocking, watch},
     task,
-    unmodeled::sync::atomic::{AtomicU64, Ordering},
 };
 use tempfile::TempDir;
 
@@ -48,7 +48,7 @@ use crate::{
         PersistedRuntimeStateEntry, PlacementTasks, ProcessorBranchHandoff,
         ProcessorRuntimeContext, RelayBroadcast, RelayRecordBatch, RelayRuntimeFanIn,
         ReorderKeyPart, Runtime, RuntimeEnvironment, RuntimeSettings, RuntimeStateKind,
-        RuntimeStatePlacement,
+        RuntimeStatePlacement, RuntimeStateStore,
         branch_lifecycle_state::ReplicatedBranchLifecycle,
         decode_branch_lru_snapshot,
         deduplicator::decode_deduplicator_snapshot,
@@ -68,14 +68,18 @@ use crate::{
 /// Longer than any time the modeled clock lets pass, so a timer this far away never fires.
 pub(super) const NEVER: Duration = Duration::from_secs(400 * 24 * 60 * 60);
 
-/// So near that a timer fires as soon as the schedule comes to it.
-pub(super) const SOON: Duration = Duration::from_millis(1);
+/// So near that a timer fires as soon as the schedule comes to it, and past whenever the clock is
+/// read again. With anything longer, how fast the host runs a schedule would decide what it does.
+pub(super) const SOON: Duration = Duration::from_nanos(1);
 
 /// The owner history the unit first runs in.
 pub(super) const FIRST_HISTORY: CheckpointLineage = CheckpointLineage::new(10);
 
 /// The one that follows it.
 pub(super) const LATER_HISTORY: CheckpointLineage = CheckpointLineage::new(11);
+
+/// The domain of the graph.
+const DOMAIN: &str = "shop";
 
 /// The relay the deduplicator reads.
 const INPUT: &str = "orders";
@@ -91,8 +95,8 @@ const GRAPH: [&str; 4] = [
 ];
 
 /// The state database a server of every schedule opens. Opening one forces files to disk, so a check
-/// opens it once, outside the model, and each schedule takes a domain of its own in it: a store
-/// keeps the newer copy it already has.
+/// opens it once, outside the model, and the server of each schedule first removes what the one
+/// before it stored.
 #[derive(Clone)]
 pub(super) struct CheckStore {
     shared: Arc<SharedStore>,
@@ -102,8 +106,6 @@ struct SharedStore {
     database: Database,
     /// The Models of [`GRAPH`], parsed once for every schedule.
     graph: Vec<Model>,
-    /// How many domains the schedules took so far.
-    domains: AtomicU64,
     _directory: TempDir,
 }
 
@@ -118,42 +120,27 @@ impl CheckStore {
             shared: Arc::new(SharedStore {
                 database,
                 graph: models(&GRAPH),
-                domains: AtomicU64::new(0),
                 _directory: directory,
             }),
         }
     }
 
-    /// A domain no other schedule uses.
-    pub(super) fn take_domain(&self) -> DomainName {
-        let taken = self.shared.domains.fetch_add(1, Ordering::Relaxed);
-        domain(&format!("schedule_{taken}"))
-    }
-
-    /// The plan that has `owner` run the graph in `domain`, and `replicas` keep copies of it.
-    pub(super) fn plan(
-        &self,
-        domain: &DomainName,
-        owner: &str,
-        replicas: &[&str],
-    ) -> PlannedClusterRevision {
-        let scheduled = placed(domain, self.shared.graph.clone(), owner, replicas);
+    /// The plan that has `owner` run the graph, and `replicas` keep copies of it.
+    pub(super) fn plan(&self, owner: &str, replicas: &[&str]) -> PlannedClusterRevision {
+        let graph = self.shared.graph.clone();
+        let scheduled = placed(&domain(DOMAIN), graph, owner, replicas);
         PlannedClusterRevision::of(&ClusterSchedule::from_iter([scheduled]))
             .assured("the fixture schedules a complete domain")
     }
 
-    /// The server `name` over this store, which knows `domain` and runs nothing of it yet.
+    /// The one server of a schedule over this store, `name`, which holds no state, knows the domain
+    /// and runs nothing of it yet.
     ///
     /// Its regular saves never come, until [`CheckedServer::save_every`] says otherwise, and a round
     /// of copies that failed is never repeated, so a check finds what such a repeat would hide. A
     /// branch publishes its first change at once, and every later one at most once per
     /// `publication_interval`.
-    pub(super) fn server(
-        &self,
-        name: &str,
-        domain: &DomainName,
-        publication_interval: Duration,
-    ) -> CheckedServer {
+    pub(super) fn server(&self, name: &str, publication_interval: Duration) -> CheckedServer {
         let environment = RuntimeEnvironment {
             db: Some(self.shared.database.clone()),
             ..RuntimeEnvironment::transient(Executor::default())
@@ -167,16 +154,18 @@ impl CheckStore {
         .assured("the fixture's intervals are valid publication intervals");
         let runtime = Runtime::with_environment(environment, settings)
             .assured("the runtime opens its state store");
-        install_unpaced_test_domain(&runtime, domain);
+        let domain = domain(DOMAIN);
+        install_unpaced_test_domain(&runtime, &domain);
         let server = CheckedServer {
             runtime,
-            domain: domain.clone(),
+            domain,
             name: named(name),
             unit: NodeUnitRef::new(
                 NodeRef::new(ModelKind::Deduplicator, deduplicator()),
                 Unit::SINGLE,
             ),
         };
+        server.forget_the_schedule_before();
         server.save_every(NEVER);
         server
     }
@@ -189,9 +178,8 @@ pub(super) struct OwnedUnit {
 }
 
 impl OwnedUnit {
-    /// The unit on [`OWNER`] over `store`, in a domain of its own and in [`FIRST_HISTORY`], with
-    /// `replicas` to keep copies of it. A branch it begins beyond `most_branches` drives out the one
-    /// that was idle the longest.
+    /// The unit on [`OWNER`] over `store`, in [`FIRST_HISTORY`], with `replicas` to keep copies of
+    /// it. A branch it begins beyond `most_branches` drives out the one that was idle the longest.
     ///
     /// The schedule picks whether a branch publishes what it changes as soon as it can, or keeps
     /// every change after its first to itself until something asks for it.
@@ -200,9 +188,8 @@ impl OwnedUnit {
         replicas: &[&str],
         most_branches: Option<NonZeroUsize>,
     ) -> Self {
-        let domain = store.take_domain();
-        let server = store.server(OWNER, &domain, picked(&[NEVER, SOON]));
-        let plan = store.plan(&domain, OWNER, replicas);
+        let server = store.server(OWNER, picked(&[NEVER, SOON]));
+        let plan = store.plan(OWNER, replicas);
         server.install(&plan, FIRST_HISTORY);
         server.place_unit(&plan);
         let input = server.run_unit(most_branches, Vec::new());
@@ -224,6 +211,14 @@ pub(super) struct CheckedServer {
 }
 
 impl CheckedServer {
+    /// Removes the states that another schedule stored. The store keeps the newest copy of a state,
+    /// so one of theirs could stand where this schedule has to have saved its own.
+    fn forget_the_schedule_before(&self) {
+        self.store()
+            .purge_stale_state_identities(&self.domain, &HashMap::default())
+            .expect("the store forgets the states that no plan places");
+    }
+
     /// Learns that the owner `plan` gives the unit runs it in `history`.
     pub(super) fn follow_history(&self, plan: &PlannedClusterRevision, history: CheckpointLineage) {
         let unit = DomainNodeUnitRef::new(self.unit.node.in_domain(&self.domain), self.unit.unit);
@@ -500,10 +495,10 @@ impl CheckedServer {
         }
     }
 
-    /// The revision of the stored list of the unit's branches, when the store holds one.
-    pub(super) fn stored_list_revision(&self) -> Option<CheckpointRevision> {
-        self.stored(RuntimeStateKind::BranchLru, None)
-            .map(|list| list.revision())
+    /// The revision of the newest list of the unit's branches that this server holds, which an owner
+    /// publishes before it answers the first record of a branch.
+    pub(super) fn list_revision(&self) -> Option<CheckpointRevision> {
+        self.branch_list().latest().map(|list| list.revision())
     }
 
     /// The users in the stored copy of the branch of `tenant`, none when the store holds no copy.
@@ -541,13 +536,17 @@ impl CheckedServer {
         state: RuntimeStateKind,
         branch: Option<BranchKey>,
     ) -> Option<PersistedRuntimeStateEntry> {
+        self.store()
+            .latest_snapshot(&self.placement(state, branch))
+            .expect("the store reads what it holds")
+    }
+
+    fn store(&self) -> &RuntimeStateStore {
         self.runtime
             .inner
             .state_store
             .as_ref()
             .assured("the fixture gives every server a state store")
-            .latest_snapshot(&self.placement(state, branch))
-            .expect("the store reads what it holds")
     }
 
     fn branch_list_placement(&self) -> RuntimeStatePlacement {
@@ -599,7 +598,8 @@ pub(super) struct ReplacedCopies {
     pub(super) copies: UnitCopies,
 }
 
-/// The relay that a unit's loop reads.
+/// The relay that a unit's loop reads. The loop ends with the last clone, so a check keeps one for as
+/// long as the unit is to run.
 #[derive(Clone)]
 pub(super) struct UnitInput {
     relay: Arc<RelayBroadcast<RelayRecordBatch>>,

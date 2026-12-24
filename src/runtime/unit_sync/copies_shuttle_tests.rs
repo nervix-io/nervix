@@ -80,10 +80,8 @@ async fn a_sync_beside_a_replica_that_copies(stores: Stores) {
         server: owner,
         input,
     } = OwnedUnit::start(&stores.owner, &[REPLICA], None);
-    let replica = stores.replica.server(REPLICA, &owner.domain, NEVER);
-    let plan = stores
-        .replica
-        .plan(&owner.domain, owner.name.as_str(), &[REPLICA]);
+    let replica = stores.replica.server(REPLICA, NEVER);
+    let plan = stores.replica.plan(owner.name.as_str(), &[REPLICA]);
     replica.install(&plan, FIRST_HISTORY);
     replica.copy_branches_of(&owner, UnitCopies::default());
     replica.announce();
@@ -190,10 +188,9 @@ struct Offer {
 impl Offer {
     /// What `owner` offers now.
     fn by(owner: &CheckedServer) -> Self {
-        let list = owner.branch_list();
         Self {
-            list: list.latest().map(|held| held.revision()),
-            catalog: list.catalog().cursor(),
+            list: owner.list_revision(),
+            catalog: owner.branch_list().catalog().cursor(),
         }
     }
 

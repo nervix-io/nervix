@@ -42,7 +42,7 @@ const PCT_DEPTH: usize = 3;
 const PCT_ITERATIONS: usize = 1_000;
 const RANDOM_ITERATIONS: usize = 1_000;
 
-/// Explores `race`, every schedule in a domain of its own of one store.
+/// Explores `race` over one store, which every schedule finds empty.
 ///
 /// How far the raced work gets before a change meets it is drawn at random, which a depth-first
 /// search refuses, so random and PCT schedules explore the races.
@@ -193,7 +193,7 @@ async fn a_sync_beside_a_move(store: CheckStore) {
     });
     let_the_raced_work_go_on().await;
     drop(server.hand_over().await);
-    let elsewhere = store.plan(&server.domain, "node-2", &[]);
+    let elsewhere = store.plan("node-2", &[]);
     server.reassign(&elsewhere, LATER_HISTORY).await;
     let reported = *waits_for_an_owner.borrow_and_update();
     server.announce();
@@ -231,6 +231,7 @@ async fn a_sync_beside_a_replaced_replica(store: CheckStore) {
     let answered = AnsweredUsers::default();
     input.send("acme", 1, &answered).await;
     let feeder = task::spawn({
+        let input = input.clone();
         let answered = answered.clone();
         async move { input.send("acme", 2, &answered).await }
     });
@@ -244,7 +245,7 @@ async fn a_sync_beside_a_replaced_replica(store: CheckStore) {
         }
     });
     let_the_raced_work_go_on().await;
-    let replaced = store.plan(&server.domain, OWNER, &["node-3"]);
+    let replaced = store.plan(OWNER, &["node-3"]);
     server.reassign(&replaced, FIRST_HISTORY).await;
     server.announce();
     for work in [feeder, sync] {
@@ -274,6 +275,7 @@ async fn a_sync_beside_a_later_history(store: CheckStore) {
     let answered = AnsweredUsers::default();
     input.send("acme", 1, &answered).await;
     let feeder = task::spawn({
+        let input = input.clone();
         let answered = answered.clone();
         async move { input.send("acme", 2, &answered).await }
     });
@@ -297,7 +299,7 @@ async fn a_sync_beside_a_later_history(store: CheckStore) {
         }
     });
     let_the_raced_work_go_on().await;
-    let plan = store.plan(&server.domain, OWNER, &[]);
+    let plan = store.plan(OWNER, &[]);
     server.follow_history(&plan, LATER_HISTORY);
     for work in [feeder, sync] {
         task::consume_budget().await;
@@ -309,9 +311,11 @@ async fn a_sync_beside_a_later_history(store: CheckStore) {
 }
 
 /// Has the unit save for a sync in [`FIRST_HISTORY`], and asserts that the store then holds every
-/// record of `answered` that the unit had answered as the sync began, and the list the sync marks.
+/// record of `answered` that the unit had answered as the sync began. A replica that reaches what
+/// the sync marks knows the branch of each of them too.
 async fn save_what_was_answered(server: &CheckedServer, answered: &AnsweredUsers) -> SavedUnit {
     let before = answered.by_now();
+    let listed = server.list_revision();
     let saved = server
         .runtime
         .save_unit(server.asked(FIRST_HISTORY), |_| {})
@@ -319,8 +323,8 @@ async fn save_what_was_answered(server: &CheckedServer, answered: &AnsweredUsers
         .expect("the store takes every save");
     server.assert_stores(&before);
     assert!(
-        server.stored_list_revision() >= Some(list_mark(&saved)),
-        "a replica is asked for a list the owner stored"
+        Some(list_mark(&saved)) >= listed,
+        "a replica is asked for a list that names every branch the unit had begun"
     );
     assert!(
         saved.marks().branches.is_some(),
