@@ -151,6 +151,16 @@ impl<'a> Bindings<'a> {
             bindings.columns.push(binding);
         }
 
+        if decimals.is_empty()
+            && bindings
+                .columns
+                .iter()
+                .all(|column| column.array_rows.is_none())
+        {
+            bindings.bind_scalar_rows(rows, members);
+            return Ok(bindings);
+        }
+
         let mut slices = Vec::with_capacity(bindings.columns.len());
         let mut bytes = 0;
         for member in members {
@@ -178,6 +188,29 @@ impl<'a> Bindings<'a> {
         Ok(bindings)
     }
 
+    /// Scalar rows carry no list shape or decimal constraint to check before binding.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the selected rows and Arrow columns supply the scalar bindings")
+    )]
+    fn bind_scalar_rows(
+        &mut self,
+        rows: &MappedEmitterRows<'a>,
+        members: impl Iterator<Item = MappedEmitterMember>,
+    ) {
+        let mut bytes = 0;
+        for member in members {
+            let batch = rows.carriers[member.carrier].batch;
+            let end = member.row.checked_add(1).assured("the row is in its array");
+            for (index, column) in self.columns.iter_mut().enumerate() {
+                let array = batch.column(index).as_ref();
+                bytes = add_bytes(bytes, column.values.append(array, member.row..end));
+            }
+            self.members.push(member);
+            self.element_ends.push(bytes);
+        }
+    }
+
     fn slices(
         &self,
         batch: &'a RecordBatch,
@@ -192,13 +225,15 @@ impl<'a> Bindings<'a> {
                 column: index,
                 cause: shape.into(),
             })?;
-            if let Some(Some(digits)) = decimals.get(index) {
+            slices.push(slice);
+        }
+        for (index, (slice, digits)) in slices.iter().zip(decimals).enumerate() {
+            if let Some(digits) = digits {
                 slice.check_digits(*digits).map_err(|cause| RefusedColumn {
                     column: index,
                     cause: cause.into(),
                 })?;
             }
-            slices.push(slice);
         }
         Ok(())
     }

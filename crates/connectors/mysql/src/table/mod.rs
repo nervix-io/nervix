@@ -1998,6 +1998,23 @@ impl<'a> ParameterColumn<'a> for StandardColumn<'a> {
     }
 }
 
+#[inline]
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(reason = "Arrow reads the value that the encoder binds to a MySQL parameter")
+)]
+fn scalar_parameter<A: arrow_array::ArrayAccessor>(
+    array: A,
+    row: usize,
+    encode: impl FnOnce(A::Item) -> Value,
+) -> Value {
+    if array.is_null(row) {
+        Value::NULL
+    } else {
+        encode(array.value(row))
+    }
+}
+
 enum StandardColumn<'a> {
     Bool(&'a BooleanArray),
     U8(&'a UInt8Array),
@@ -2092,28 +2109,47 @@ impl<'a> StandardColumn<'a> {
 
     /// The bind parameter for one row, read from the column that holds it.
     fn value(&self, row: usize) -> Value {
-        if self.is_null(row) {
-            return Value::NULL;
-        }
         match self {
-            Self::Bool(values) => Value::Int(i64::from(values.value(row))),
-            Self::U8(values) => Value::Int(i64::from(values.value(row))),
-            Self::I8(values) => Value::Int(i64::from(values.value(row))),
-            Self::U16(values) => Value::Int(i64::from(values.value(row))),
-            Self::I16(values) => Value::Int(i64::from(values.value(row))),
-            Self::U32(values) => Value::Int(i64::from(values.value(row))),
-            Self::I32(values) => Value::Int(i64::from(values.value(row))),
-            Self::U64(values) => match i64::try_from(values.value(row)) {
-                Ok(value) => Value::Int(value),
-                Err(_) => Value::UInt(values.value(row)),
-            },
-            Self::I64(values) => Value::Int(values.value(row)),
-            Self::F32(values) => Value::Double(f64::from(values.value(row))),
-            Self::F64(values) => Value::Double(values.value(row)),
-            Self::String(values) => Value::Bytes(values.value(row).as_bytes().to_vec()),
-            Self::Bytes(values) => Value::Bytes(values.value(row).to_vec()),
-            Self::Datetime(values) => {
-                let timestamp = DateTime::from_timestamp_nanos(values.value(row));
+            Self::Bool(values) => {
+                scalar_parameter(*values, row, |value| Value::Int(i64::from(value)))
+            }
+            Self::U8(values) => {
+                scalar_parameter(*values, row, |value| Value::Int(i64::from(value)))
+            }
+            Self::I8(values) => {
+                scalar_parameter(*values, row, |value| Value::Int(i64::from(value)))
+            }
+            Self::U16(values) => {
+                scalar_parameter(*values, row, |value| Value::Int(i64::from(value)))
+            }
+            Self::I16(values) => {
+                scalar_parameter(*values, row, |value| Value::Int(i64::from(value)))
+            }
+            Self::U32(values) => {
+                scalar_parameter(*values, row, |value| Value::Int(i64::from(value)))
+            }
+            Self::I32(values) => {
+                scalar_parameter(*values, row, |value| Value::Int(i64::from(value)))
+            }
+            Self::U64(values) => {
+                scalar_parameter(*values, row, |value| match i64::try_from(value) {
+                    Ok(signed) => Value::Int(signed),
+                    Err(_) => Value::UInt(value),
+                })
+            }
+            Self::I64(values) => scalar_parameter(*values, row, Value::Int),
+            Self::F32(values) => {
+                scalar_parameter(*values, row, |value| Value::Double(f64::from(value)))
+            }
+            Self::F64(values) => scalar_parameter(*values, row, Value::Double),
+            Self::String(values) => scalar_parameter(*values, row, |value| {
+                Value::Bytes(value.as_bytes().to_vec())
+            }),
+            Self::Bytes(values) => {
+                scalar_parameter(*values, row, |value| Value::Bytes(value.to_vec()))
+            }
+            Self::Datetime(values) => scalar_parameter(*values, row, |value| {
+                let timestamp = DateTime::from_timestamp_nanos(value);
                 let year = u16::try_from(timestamp.year())
                     .assured("i64-nanosecond timestamps cover years 1677 through 2262");
                 let month = u8::try_from(timestamp.month())
@@ -2135,11 +2171,16 @@ impl<'a> StandardColumn<'a> {
                     second,
                     timestamp.timestamp_subsec_micros(),
                 )
-            }
+            }),
             // A list binds as the JSON text of its elements, which is what a JSON column reads and
             // a text column stores.
             Self::List { .. } | Self::FixedList { .. } => {
-                Value::Bytes(self.json_value(row).to_string().into_bytes())
+                let json = self.json_value(row);
+                if json.is_null() {
+                    Value::NULL
+                } else {
+                    Value::Bytes(json.to_string().into_bytes())
+                }
             }
         }
     }
