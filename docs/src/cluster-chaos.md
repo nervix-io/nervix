@@ -6490,8 +6490,8 @@ shards:
 | Shard | Entries, with budgets in minutes |
 | ---: | --- |
 | 1 | `mixed-seed-42` (seed 42, `preserve-quorum`, 30 minutes) 60; `baseline-1` 3; `baseline-3` 4; `cluster-restart-1` 6; `cluster-restart-3` 7; `stopped-intake-1` 10; `moved-branch` 15; `wasm-replica-loss` 15 |
-| 2 | `mixed-seed-45` (seed 45, `temporary-quorum-loss`) 60; `relocated-chain` 15; `leader-crash-1` 6; `leader-crash-3` 7; `follower-crash` 5; `observed-handoff` 12; `wasm-reset-owner-loss` 15 |
-| 3 | `mixed-seed-136` (seed 136, `temporary-quorum-loss`) 60; `ingestor-owner-crash` 6; `ingestor-instances-owner-crash` 7; `emitter-owner-crash` 5; `stale-follower` 4; `former-owner-restart` 10; `kept-connections-3` 15 |
+| 2 | `mixed-seed-45` (seed 45, `temporary-quorum-loss`) 60; `relocated-chain` 15; `leader-crash-1` 6; `leader-crash-3` 7; `follower-crash` 5; `observed-handoff` 12 |
+| 3 | `mixed-seed-136` (seed 136, `temporary-quorum-loss`) 60; `ingestor-owner-crash` 6; `ingestor-instances-owner-crash` 7; `emitter-owner-crash` 5; `stale-follower` 4; `former-owner-restart` 10; `kept-connections-3` 15; `wasm-reset-owner-loss` 15 |
 | 4 | `mixed-rotating-preserve` 60; `rolling-restart-1` 5; `rolling-restart-3` 7; `backup-1` 4; `backup-3` 4; `paused-endpoint-1` 12; `kept-connections-1` 12; `moved-branch-holder-crash` (`--fault holder-crash`) 15 |
 | 5 | `mixed-rotating-temporary` 60; `mixed-burst-loss-leader-peer` 15; `pause-resume` 14; `database-failure-node-volume` (`--fault node-volume`) 20 |
 | 6 | `partition-follower` 9; `partition-asymmetric` 7; `partition-leader` 7; `partition-quorum-loss` 8; `degraded-delay`, `degraded-jitter`, `degraded-random-loss`, `degraded-burst-loss`, `degraded-rate-limit`, `degraded-combined` 10 each; `paused-subscriber` 12; `state-defaults` 8; `stopped-poll-1` 10 |
@@ -6628,7 +6628,7 @@ A few soak entries need explanation:
 - **`wasm-reset-owner-loss`.** The chaos reproduction of the second defect [State Replication
   05](https://app.clickup.com/t/1k5v1m77hg0) repairs, so a replica that takes the saves of a reset
   state for ones it already holds, and loses that state with its owner, cannot return unnoticed. It
-  joins soak shard 2, one of the lightest, with 15 minutes. On a heavily loaded developer worker,
+  joins soak shard 3, one of the lightest, with 15 minutes. On a heavily loaded developer worker,
   the run against the image of the base revision took twelve minutes, about six of them the verifier
   self-check. The first runs on the CI worker against the image of the fix measure it again.
 - **`stopped-requests-1` and `stopped-requests-3`.** The chaos reproduction of [Give an HTTP request

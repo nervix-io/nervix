@@ -1003,7 +1003,7 @@
         },
         {
           "id": "wasm-reset-owner-loss",
-          "shard": 2,
+          "shard": 3,
           "budget_minutes": 15,
           "note": "the chaos reproduction of a replica that took copies of a reset state for ones it already held",
           "run": ["wasm-reset-owner-loss"]

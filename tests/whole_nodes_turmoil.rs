@@ -547,7 +547,7 @@ fn whole_nodes_count_on_through_a_partition_of_a_guests_replica() {
                      the replica until the schedule names none, repair it and keep counting until \
                      it is a replica again and holds the newest saves, then crash the owner and \
                      count on from the promoted replica",
-        seeds: &[41],
+        seeds: &[41, 47],
     }
     .check(configuration, |run| {
         Fixture::new()
