@@ -203,11 +203,7 @@ moving_keys_near_nodes() {
 moving_keys_change_ended() {
     local file="$1"
     moving_keys_describe "${file}" || return 1
-    awk -F ': ' -v count="${moving_keys_next_count}" '
-        $1 == "partitions" { current = $2 }
-        $1 == "previous partitions" { changing = 1 }
-        END { exit !(current == count && !changing) }
-    ' "${file}.txt"
+    recovery_count_change_ended "${file}.txt" "${moving_keys_next_count}"
 }
 
 moving_keys_negative_snapshot() {

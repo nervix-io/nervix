@@ -637,6 +637,13 @@
           "run": ["traded-keys", "--nodes", "3"]
         },
         {
+          "id": "reset-moving-keys",
+          "shard": 2,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Branch Ownership 21; budget estimated before the first CI measurement",
+          "run": ["reset-moving-keys", "--nodes", "3"]
+        },
+        {
           "id": "database-failure-node-volume",
           "shard": 5,
           "budget_minutes": 20,

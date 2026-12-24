@@ -119,6 +119,36 @@ burst_load_produce stand-in chaos_stand_in "${tmp_dir}/payloads.ndjson" one-by-o
 cmp -s "${tmp_dir}/payloads.ndjson" "${topic_file}" || fail 'a one-by-one burst changed its payloads or their order'
 jq -e -s '.[2].arrival == "one-by-one" and .[0].arrival == "at-once" and .[2].producer_exit == 0' \
     "${artifact_dir}/traffic/stand-in-bursts.ndjson" >/dev/null || fail 'a burst does not record how its payloads arrived'
+# A held burst starts its producer at once and sends nothing until the scenario releases it. The
+# stand-in's kcat now takes a whole call, and the producer says that it is up before it reads.
+overall_deadline=$((SECONDS + 60))
+: >"${topic_file}"
+rm -f "${tmp_dir}/kcat-calls"
+! burst_load_produce stand-in chaos_stand_in "${tmp_dir}/payloads.ndjson" held 2>/dev/null \
+    || fail 'a held burst that nothing can release was accepted'
+! burst_load_holds stand-in || fail 'a burst that has not begun holds its payloads'
+burst_load_produce stand-in chaos_stand_in "${tmp_dir}/payloads.ndjson" held "${tmp_dir}/release" &
+held="$!"
+for ((try = 0; try < 200; try++)); do
+    ! burst_load_holds stand-in || break
+    sleep 0.05
+done
+burst_load_holds stand-in || fail 'a held burst does not say that its producer is up'
+[[ ! -s "${topic_file}" ]] || fail 'a held burst sent payloads before its release'
+: >"${tmp_dir}/release"
+wait "${held}" || fail 'a released burst was refused'
+[[ "$(wc -l <"${tmp_dir}/kcat-calls")" -eq 1 ]] || fail 'a held burst did not send its payloads with one call'
+cmp -s "${tmp_dir}/payloads.ndjson" "${topic_file}" || fail 'a held burst changed its payloads or their order'
+jq -e -s 'length == 4 and .[3].arrival == "held" and .[3].burst == 4 and .[3].producer_exit == 0' \
+    "${artifact_dir}/traffic/stand-in-bursts.ndjson" >/dev/null || fail 'a held burst was not recorded'
+! burst_load_holds stand-in || fail 'a burst that ended still holds its payloads'
+# The run's end releases the producer without payloads, so the burst fails instead of waiting on.
+overall_deadline="${SECONDS}"
+! burst_load_produce stand-in chaos_stand_in "${tmp_dir}/payloads.ndjson" held "${tmp_dir}/never" 2>/dev/null \
+    || fail 'a held burst outlasted its run'
+# A topic is read whole or not at all.
+burst_load_read_topic chaos_stand_in "${tmp_dir}/read.ndjson" || fail 'a whole topic was refused'
+cmp -s "${topic_file}" "${tmp_dir}/read.ndjson" || fail 'a topic was read otherwise than it holds'
 # What the broker's tool says of a group: the offset it committed, "-" for a reader that committed
 # nothing yet, and one of two sentences for a group without readers that never committed. A tool that
 # failed or said anything else tells nothing about the group.
