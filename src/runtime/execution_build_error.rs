@@ -90,6 +90,13 @@ pub(crate) enum ExecutionBuildError {
     )]
     RelayHandOnStalled { relay: RelayName },
     #[error(
+        "{} '{}' cannot end on this node yet: relay '{relay}' further down let nothing through for \
+         as long as one batch may take, so the rows still held here have nowhere to go",
+        .node.kind.as_str(),
+        .node.identifier.as_str()
+    )]
+    ProcessorHandOnStalled { node: NodeRef, relay: RelayName },
+    #[error(
         "the error arms of {} '{}' did not hand on in time what they had batched for a relay that \
          leaves this node",
         .node.kind.as_str(),

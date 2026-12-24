@@ -103,6 +103,11 @@ impl ProcessorChange {
             resets_state,
         }
     }
+
+    /// Whether the change replaces the key the processor's held rows were admitted under.
+    pub(super) fn ends_held_row_ordering(self) -> bool {
+        self.held_row_ordering == HeldRowOrdering::Ends
+    }
 }
 
 /// What a swap finishes only once nothing else of it can fail: deleting state that only the
@@ -955,8 +960,8 @@ impl Runtime {
     /// Every branch flushes what it holds into the processor's outputs as it hands over, with no
     /// limit of its own. The swap has already held the processor's input relays, so nothing new
     /// reaches it, and holds no relay its rows can reach. A processor whose rows reach one the swap
-    /// is going to hold stops before that hold, and every other one where the swap replaces it. A
-    /// unit that has already stopped stays as `journal` has it.
+    /// is going to hold stops before that hold, once the swap has had it empty, and every other one
+    /// where the swap replaces it. A unit that has already stopped stays as `journal` has it.
     pub(super) async fn stop_swapped_processor(
         &self,
         domain: &DomainName,
@@ -989,7 +994,7 @@ impl Runtime {
             };
             let step = journal.record_stopped_processor(owner);
             journal.step(step).record_previous(previous_plan);
-            if change.held_row_ordering == HeldRowOrdering::Ends {
+            if change.ends_held_row_ordering() {
                 old_task.end_held_row_ordering();
             }
             let handoffs = old_task

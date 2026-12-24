@@ -63,6 +63,17 @@ fn routed_record(value: i64) -> RoutedRecord {
     }
 }
 
+/// A batch of the one record `value`, whose source waits for no acknowledgement.
+fn unacknowledged_record(value: i64) -> RelayRecordBatch {
+    RelayRecordBatch::single(
+        test_schema(&[("value", ParseAsType::I64)]),
+        None,
+        test_runtime_row([("value".to_string(), RuntimeValue::I64(value))]),
+        AckSet::empty(),
+    )
+    .assured("the record matches the relay's schema")
+}
+
 /// Hands `record` to the consumers of `relay` on this node on a task of its own, as its delivery
 /// from another node does, and resolves the received share once they have it.
 fn deliver(
@@ -212,6 +223,34 @@ async fn a_routed_batch_reaches_a_reader_that_stays_once_when_a_swap_comes_in_be
     assert_eq!(taken(&mut replacement), None);
     assert_eq!(taken(&mut staying), None, "a reader gets a batch once");
     assert_eq!(acknowledged(second.completion).await, AckOutcome::Ack);
+}
+
+/// The one reader is detached and full. The swap that replaces it attaches the replacement, which
+/// gets the batch even though the relay had no attached reader when the batch arrived.
+#[nervix_primitives::test]
+async fn a_routed_batch_reaches_a_reader_that_a_swap_attaches_while_the_batch_waits() {
+    let relay = narrow_relay();
+    let mut previous = relay.add_local_runtime_consumer(AckMode::Detached);
+    assert!(
+        deliver(&relay, unacknowledged_record(1), AckSet::empty())
+            .await
+            .assured("the delivery finishes")
+    );
+    let delivery = deliver(&relay, unacknowledged_record(2), AckSet::empty());
+    let_others_run().await;
+
+    let hold = begin_replacing_readers(&relay).await;
+    assert_eq!(taken(&mut previous), Some(RuntimeValue::I64(1)));
+    drop(previous);
+    relay.remove_local_runtime_consumer(AckMode::Detached);
+    let mut replacement = relay.add_local_runtime_consumer(AckMode::Attached);
+    let_others_run().await;
+    assert!(!delivery.is_finished(), "the batch waits for the swap");
+    drop(hold);
+
+    assert!(delivery.await.assured("the delivery finishes"));
+    assert_eq!(taken(&mut replacement), Some(RuntimeValue::I64(2)));
+    assert_eq!(taken(&mut replacement), None, "a reader gets a batch once");
 }
 
 /// Nobody here takes the batch's place any more, so its source has to deliver the record again

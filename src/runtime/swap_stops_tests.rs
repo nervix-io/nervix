@@ -6,7 +6,8 @@
 //!   relays' state back only while that state changes hands. Tests that a swap lets out each row
 //!   its parts, their error arms and the relays that leave still hold exactly once, also when it
 //!   fails and is tried again, when a reader keeps it from finishing, and when it takes the
-//!   partition of their branches from an owner that is gone.
+//!   partition of their branches from an owner that is gone. Tests that a try that fails gives up
+//!   the routes to a lost relay owner, so the next one gets through.
 //! - **Depends on.** The production swap, the order the registry decides for it, the swap fault
 //!   injection and the runtime's test fixtures.
 //! - **Must not know.** Control-plane orchestration, or how a part finishes the work it holds.
@@ -19,8 +20,8 @@
 use std::time::Duration;
 
 use nervix_models::{
-    AckMode, DomainNodeRef, Model, NodeParametrization, NodeSchedule, RelayParametrization,
-    ScheduledDomain,
+    AckMode, DomainNodeRef, Model, NodeParametrization, NodeSchedule,
+    OwnershipStateRecoveryOutcome, OwnershipTransition, RelayParametrization, ScheduledDomain,
 };
 use nervix_primitives::{
     task::JoinHandle,
@@ -29,10 +30,13 @@ use nervix_primitives::{
 
 use super::*;
 use crate::{
-    registry::{ExecutionDelta, SwapStopOrder},
+    registry::{StateLeftBehind, SwapStopOrder},
     runtime::{
         parametrizer_partition::TestBranchPartition,
-        test_fixtures::{resolved_by_tenant, single_partition_nodes},
+        test_fixtures::{
+            node_running, relay_services, resolved_by_tenant, single_partition_nodes,
+            swap_running_domain,
+        },
     },
     runtime_ack::{AckCompletion, AckOutcome, AckSet},
     runtime_schema::{RuntimeValue, test_runtime_row},
@@ -62,12 +66,31 @@ struct Layout {
     first_reads_spare: bool,
     second_reads_spare: bool,
     relays_on: &'static str,
-    /// The node of the relay `failed`, where it is not with the others.
-    failed_on: Option<&'static str>,
+    /// The relays that are not with the others.
+    apart: &'static [ApartRelay],
     junctions_on: &'static str,
     /// The node that owns the one partition of `by_tenant`, where the relays and junctions run once
     /// for each tenant.
     partition_on: Option<&'static str>,
+}
+
+/// A relay that runs on another node than the rest.
+#[derive(Debug, Clone, Copy)]
+struct ApartRelay {
+    relay: &'static str,
+    node: &'static str,
+    /// The node that is gone and that the cluster took the relay from.
+    taken_from: Option<&'static str>,
+}
+
+impl ApartRelay {
+    const fn on(node: &'static str, relay: &'static str) -> Self {
+        Self {
+            relay,
+            node,
+            taken_from: None,
+        }
+    }
 }
 
 impl Layout {
@@ -77,7 +100,7 @@ impl Layout {
             first_reads_spare: false,
             second_reads_spare: false,
             relays_on: "node-1",
-            failed_on: None,
+            apart: &[],
             junctions_on: "node-1",
             partition_on: None,
         }
@@ -110,13 +133,21 @@ impl Layout {
             nodes.extend(single_partition_nodes(owner));
         }
         for (relay, name) in relays.into_iter().zip(RELAYS) {
-            let mut node = self.relays_on;
-            if name == "failed"
-                && let Some(elsewhere) = self.failed_on
-            {
-                node = elsewhere;
+            let Some(apart) = self.apart.iter().find(|apart| apart.relay == name) else {
+                nodes.push(self.place(relay, self.relays_on));
+                continue;
+            };
+            let mut placed = self.place(relay, apart.node);
+            for unit in placed.placement.units.values_mut() {
+                unit.ownership_transition = apart.taken_from.map(|source| OwnershipTransition {
+                    id: "taken-from-a-lost-node".into(),
+                    source: cluster_node(source),
+                    destination: cluster_node(apart.node),
+                    state_recovery: OwnershipStateRecoveryOutcome::Unverified,
+                    resets: Vec::new(),
+                });
             }
-            nodes.push(self.place(relay, node));
+            nodes.push(placed);
         }
         for junction in scheduled_statements(&[&first, &second]) {
             nodes.push(self.place(junction, self.junctions_on));
@@ -149,35 +180,6 @@ impl Layout {
         self.partition_on?;
         string_branch_key("tenant", "acme")
     }
-}
-
-/// A runtime of node-1 that runs `scheduled`.
-async fn node_1_running(domain: &DomainName, scheduled: ScheduledDomain) -> Runtime {
-    let local_node = cluster_node("node-1");
-    let runtime = Runtime::default();
-    attach_loopback_cluster(&runtime, &local_node).await;
-    runtime.sync_domains(&BTreeMap::from([(
-        domain.clone(),
-        unpaced_domain_state(domain.as_str()),
-    )]));
-    runtime
-        .rebuild_domain_from_schedule(&local_node, domain, Some(scheduled), true)
-        .await
-        .assured("the fixture builds a running domain");
-    runtime
-}
-
-fn boundary(runtime: &Runtime, domain: &DomainName, relay: &str) -> Arc<RelayBoundaryServices> {
-    let execution = runtime
-        .inner
-        .executions
-        .get(domain)
-        .assured("the test domain keeps its execution installed");
-    execution
-        .relay_services
-        .get(&named::<RelayName>(relay))
-        .assured("the fixture declares the relay")
-        .clone()
 }
 
 /// The parts of the test domain that node-1 runs.
@@ -221,7 +223,7 @@ async fn pass_over(installed: Layout) -> Pass {
     let local_node = cluster_node("node-1");
     let domain = domain("default");
     let scheduled = installed.schedule(&domain);
-    let runtime = node_1_running(&domain, scheduled.clone()).await;
+    let runtime = node_running("node-1", &domain, scheduled.clone()).await;
 
     let desired = Layout {
         relays_on: "node-1",
@@ -252,6 +254,7 @@ async fn pass_over(installed: Layout) -> Pass {
         state_purges: BTreeMap::new(),
         gate_relays: Vec::new(),
         forced_recovery_relays: recovered,
+        state_left_behind: StateLeftBehind::default(),
     };
     let explicitly_replaced = entities.iter().cloned().collect::<BTreeSet<_>>();
     let targets = EntityGateTargets::Entities(entities.clone());
@@ -294,7 +297,7 @@ async fn pass_over(installed: Layout) -> Pass {
     let mut held = Vec::new();
     let mut routed_held = Vec::new();
     for relay in RELAYS {
-        let services = boundary(&runtime, &domain, relay);
+        let services = relay_services(&runtime, &domain, relay);
         if services.fanout.dispatch_gate().is_closed() {
             held.push(relay);
         }
@@ -316,7 +319,7 @@ async fn pass_over(installed: Layout) -> Pass {
 fn relays_holding_state_reads(runtime: &Runtime, domain: &DomainName) -> Vec<&'static str> {
     let mut holding = Vec::new();
     for relay in RELAYS {
-        if boundary(runtime, domain, relay).holds_state_reads(Unit::SINGLE) {
+        if relay_services(runtime, domain, relay).holds_state_reads(Unit::SINGLE) {
             holding.push(relay);
         }
     }
@@ -396,11 +399,23 @@ enum Change {
     /// to another owner.
     ReplacesBothJunctionsAndMovesThePartition(&'static str),
     /// The first junction stops and starts again. The partition, and the relay `failed` into which
-    /// only that junction writes, go to another node.
-    ReplacesTheFirstJunctionAndMovesThePartition(&'static str),
+    /// only that junction writes, go to node-3.
+    ReplacesTheFirstJunctionAndMovesThePartition,
+    /// The last relay comes here from node-2, which is gone, and the first junction stops and
+    /// starts again.
+    TakesTheLastRelayAndReplacesTheFirstJunction,
+    /// The last relay comes here from node-2, which is gone, and the one between the junctions goes
+    /// to node-3.
+    TakesTheLastRelayAndGivesTheMiddleOneAway,
 }
 
 impl Change {
+    const LAST_RELAY_TAKEN_OVER: ApartRelay = ApartRelay {
+        relay: "outgoing",
+        node: "node-1",
+        taken_from: Some("node-2"),
+    };
+
     fn of(self, running: Layout) -> Layout {
         match self {
             Self::ReplacesBothJunctions => Layout {
@@ -423,10 +438,24 @@ impl Change {
                 partition_on: Some(node),
                 ..running
             },
-            Self::ReplacesTheFirstJunctionAndMovesThePartition(node) => Layout {
+            Self::ReplacesTheFirstJunctionAndMovesThePartition => Layout {
                 first_reads_spare: true,
-                failed_on: Some(node),
-                partition_on: Some(node),
+                apart: const { &[ApartRelay::on("node-3", "failed")] },
+                partition_on: Some("node-3"),
+                ..running
+            },
+            Self::TakesTheLastRelayAndReplacesTheFirstJunction => Layout {
+                first_reads_spare: true,
+                apart: const { &[Self::LAST_RELAY_TAKEN_OVER] },
+                ..running
+            },
+            Self::TakesTheLastRelayAndGivesTheMiddleOneAway => Layout {
+                apart: const {
+                    &[
+                        Self::LAST_RELAY_TAKEN_OVER,
+                        ApartRelay::on("node-3", "between"),
+                    ]
+                },
                 ..running
             },
         }
@@ -470,14 +499,7 @@ impl RunningJunctions {
             ..Layout::on_node_1(AckMode::Attached)
         })
         .await;
-        junctions
-            .runtime
-            .inner
-            .remote_dispatcher
-            .load_full()
-            .assured("the fixture attached the node to its cluster")
-            .interconnect
-            .replace_live_nodes(&BTreeSet::from([junctions.local_node.clone()]));
+        junctions.lose_every_other_node();
         let partition = DomainNodeUnitRef::new(
             DomainNodeRef::node_in(
                 junctions.domain.clone(),
@@ -501,11 +523,11 @@ impl RunningJunctions {
 
     async fn start_as(layout: Layout) -> Self {
         let domain = domain("default");
-        let runtime = node_1_running(&domain, layout.schedule(&domain)).await;
-        let outgoing =
-            boundary(&runtime, &domain, "outgoing").add_local_runtime_consumer(AckMode::Attached);
-        let failed =
-            boundary(&runtime, &domain, "failed").add_local_runtime_consumer(AckMode::Attached);
+        let runtime = node_running("node-1", &domain, layout.schedule(&domain)).await;
+        let outgoing = relay_services(&runtime, &domain, "outgoing")
+            .add_local_runtime_consumer(AckMode::Attached);
+        let failed = relay_services(&runtime, &domain, "failed")
+            .add_local_runtime_consumer(AckMode::Attached);
         Self {
             runtime,
             local_node: cluster_node("node-1"),
@@ -516,6 +538,17 @@ impl RunningJunctions {
             passed: Vec::new(),
             refused: Vec::new(),
         }
+    }
+
+    /// Has the cluster take every node but this one for gone.
+    fn lose_every_other_node(&self) {
+        self.runtime
+            .inner
+            .remote_dispatcher
+            .load_full()
+            .assured("the fixture attached the node to its cluster")
+            .interconnect
+            .replace_live_nodes(&BTreeSet::from([self.local_node.clone()]));
     }
 
     fn row_for(&self, relay: &str, seq: i64) -> SentRow {
@@ -548,7 +581,7 @@ impl RunningJunctions {
     /// waits for.
     async fn send(&self, relay: &str, seq: i64) -> AckCompletion {
         let row = self.row_for(relay, seq);
-        let taken = boundary(&self.runtime, &self.domain, relay)
+        let taken = relay_services(&self.runtime, &self.domain, relay)
             .enqueue_owner_batch(&row.batch, Unit::SINGLE)
             .await;
         assert!(
@@ -557,6 +590,28 @@ impl RunningJunctions {
         );
         row.sender.ack_success();
         row.completion
+    }
+
+    /// Sends rows to `relay`, whose reader takes no more of them, until every place in it is taken.
+    /// They are numbered from `first` on, and the answer is the number after the last of them.
+    ///
+    /// The clock of a test that calls this moves only once nothing else does, so between two rows
+    /// each one before is as far as it gets.
+    async fn fill(&self, relay: &str, first: i64, completions: &mut Vec<AckCompletion>) -> i64 {
+        let services = relay_services(&self.runtime, &self.domain, relay);
+        let mut next = first;
+        loop {
+            sleep(Duration::from_millis(1)).await;
+            let (waiting, places) = services
+                .fanout
+                .owner_buffer_len(Unit::SINGLE)
+                .assured("the relay's owner runs here");
+            if waiting == places {
+                return next;
+            }
+            completions.push(self.send(relay, next).await);
+            next += 1;
+        }
     }
 
     /// Hands the row `seq` to the readers of `relay` here as the owner of the relay on another node
@@ -569,7 +624,7 @@ impl RunningJunctions {
             AckMode::Attached => row.batch,
             AckMode::Detached => row.batch.detached_for_consumers(),
         };
-        let relay = boundary(&self.runtime, &self.domain, relay);
+        let relay = relay_services(&self.runtime, &self.domain, relay);
         nervix_primitives::task::spawn(async move {
             let handed_on = relay
                 .inject_remote_message(Unit::SINGLE, &batch)
@@ -587,7 +642,7 @@ impl RunningJunctions {
     async fn until_the_junctions_hold_every_row(&self) {
         let taken = timeout(PATIENCE, async {
             for relay in ["incoming", "between"] {
-                let services = boundary(&self.runtime, &self.domain, relay);
+                let services = relay_services(&self.runtime, &self.domain, relay);
                 while services.fanout.outstanding_work_len() > 0 {
                     nervix_primitives::task::consume_budget().await;
                     sleep(Duration::from_millis(1)).await;
@@ -600,21 +655,12 @@ impl RunningJunctions {
 
     /// Swaps the domain into what `change` makes of it.
     async fn swap(&self, change: Change) -> error_stack::Result<(), RuntimeError> {
+        let installed = self.layout.schedule(&self.domain);
         let desired = change.of(self.layout).schedule(&self.domain);
-        let ExecutionDelta::EntitySwap(swap) =
-            ExecutionDelta::between(Some(&self.layout.schedule(&self.domain)), Some(&desired))
-        else {
-            panic!("the change swaps parts of the running domain");
-        };
-        let revision = ExecutionRevision::from_scheduled(&desired)
-            .assured("the fixture schedules a complete revision");
-        timeout(
-            PATIENCE,
-            self.runtime
-                .swap_scheduled_nodes(&self.domain, revision, &swap),
-        )
-        .await
-        .expect("a swap never waits for what it holds back itself")
+        let swapped = swap_running_domain(&self.runtime, &self.domain, &installed, &desired);
+        timeout(PATIENCE, swapped)
+            .await
+            .expect("a swap never waits for what it holds back itself")
     }
 
     /// Takes each row that has come out by now, and acknowledges it.
@@ -624,23 +670,24 @@ impl RunningJunctions {
             (&mut self.failed, &mut self.refused),
         ] {
             while let RelayTryRecv::Batch(batch) = reader.try_recv() {
-                for row in 0..batch.batch.batch().num_rows() {
-                    match batch.batch.value(row, "seq") {
-                        Ok(Some(RuntimeValue::I64(seq))) => rows.push(seq),
-                        other => panic!("a row of the fixture carries its number: {other:?}"),
-                    }
-                }
-                batch.ack_success();
+                take_rows(batch, rows);
             }
         }
     }
 
+    /// Takes the one batch that waits at the reader of the full relay `outgoing`. The relay then
+    /// has a place left, because the batches behind it move up.
+    async fn take_the_next_batch(&mut self) {
+        let RelayTryRecv::Batch(batch) = self.outgoing.try_recv() else {
+            panic!("the reader of a full relay has a batch waiting");
+        };
+        take_rows(batch, &mut self.passed);
+        sleep(Duration::from_millis(1)).await;
+    }
+
     fn holds_anything(&self) -> bool {
-        for relay in RELAYS {
-            let services = boundary(&self.runtime, &self.domain, relay);
-            if services.fanout.outstanding_work_len() > 0 {
-                return true;
-            }
+        if self.any_holds_a_row(&RELAYS) {
+            return true;
         }
         for name in ["first", "second"] {
             let counters = self
@@ -651,6 +698,44 @@ impl RunningJunctions {
             }
         }
         false
+    }
+
+    fn any_holds_a_row(&self, relays: &[&str]) -> bool {
+        for relay in relays {
+            let services = relay_services(&self.runtime, &self.domain, relay);
+            if services.fanout.outstanding_work_len() > 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Takes each row that is on its way out of the last relays, without asking for a flush.
+    async fn take_what_is_on_its_way_out(&mut self) {
+        let emptied = timeout(PATIENCE, async {
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                self.take_what_came_out();
+                if !self.any_holds_a_row(&["outgoing", "failed"]) {
+                    return;
+                }
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        assert!(emptied.is_ok(), "the owner of a relay hands on what it has");
+    }
+
+    /// Waits until this node counts nothing of the domain any more, without asking for a flush.
+    async fn until_nothing_is_held(&self) {
+        let emptied = timeout(PATIENCE, async {
+            while self.holds_anything() {
+                nervix_primitives::task::consume_budget().await;
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        assert!(emptied.is_ok(), "nothing stays behind here");
     }
 
     /// Flushes the domain and takes what comes out, until it holds nothing any more.
@@ -669,6 +754,17 @@ impl RunningJunctions {
         .await;
         assert!(emptied.is_ok(), "what the domain holds comes out");
     }
+}
+
+/// Adds the number of each row of `batch` to `rows`, and acknowledges the batch.
+fn take_rows(batch: RelayRecordBatch, rows: &mut Vec<i64>) {
+    for row in 0..batch.batch.batch().num_rows() {
+        match batch.batch.value(row, "seq") {
+            Ok(Some(RuntimeValue::I64(seq))) => rows.push(seq),
+            other => panic!("a row of the fixture carries its number: {other:?}"),
+        }
+    }
+    batch.ack_success();
 }
 
 async fn acknowledged(completions: Vec<AckCompletion>) {
@@ -755,7 +851,9 @@ async fn a_swap_lets_out_each_row_its_parts_hold_once(
             }
         );
         junctions.take_what_came_out();
-        assert!(!junctions.holds_anything(), "nothing stays behind here");
+        assert_eq!(junctions.passed, passed);
+        assert_eq!(junctions.refused, refused);
+        junctions.until_nothing_is_held().await;
     } else {
         assert_eq!(
             running_here(&junctions.runtime, &junctions.domain),
@@ -770,48 +868,143 @@ async fn a_swap_lets_out_each_row_its_parts_hold_once(
     acknowledged(completions).await;
 }
 
-/// The reader behind `outgoing` takes nothing for longer than a hold may take. The swap can't let
-/// the owner of that relay go with rows in its hands, so it gives up, and the domain runs on with
-/// all of them. Once the reader takes rows again, the next try goes through.
+/// What `error` says kept a swap from going through.
+fn what_kept(error: &Report<RuntimeError>) -> &ExecutionBuildError {
+    match error.downcast_ref::<ExecutionBuildError>() {
+        Some(kept) => kept,
+        None => panic!("the swap names what kept it: {error:#}"),
+    }
+}
+
+/// The reader behind `outgoing` takes nothing for longer than a hold may take. Where the relay is
+/// full, the second junction can't let its row go. Where the relay has a place left, its owner
+/// can't. The swap gives up on either, and the domain runs on with every row. Once the reader takes
+/// rows again, the next try goes through.
+#[rstest::rstest]
 #[nervix_primitives::test(start_paused = true)]
-async fn a_swap_gives_up_while_a_reader_takes_nothing_and_no_row_is_lost() {
+async fn a_swap_gives_up_while_a_reader_takes_nothing_and_no_row_is_lost(
+    #[values(false, true)] has_a_place_left: bool,
+) {
     let mut junctions = RunningJunctions::start(AckMode::Attached).await;
     let everything = running_here(&junctions.runtime, &junctions.domain);
     let mut completions = Vec::new();
-    // Two rows fill the queue of the reader, the owner of the relay has the third in its hands, and
-    // the fourth waits in the relay.
-    for seq in 1..=4 {
-        completions.push(junctions.send("outgoing", seq).await);
+    let held = junctions.fill("outgoing", 1, &mut completions).await;
+    if has_a_place_left {
+        junctions.take_the_next_batch().await;
     }
-    completions.push(junctions.send("incoming", 5).await);
+    completions.push(junctions.send("incoming", held).await);
     junctions.until_the_junctions_hold_every_row().await;
 
     let error = junctions
         .swap(Change::MovesEverythingAway)
         .await
-        .expect_err("the owner of the last relay can't hand on what it has");
-    assert!(
-        matches!(
-            error.downcast_ref::<ExecutionBuildError>(),
-            Some(ExecutionBuildError::GateFenceTimeout)
-        ),
-        "the swap names what kept it: {error:#}"
-    );
+        .expect_err("the last relay lets nothing through");
+    if has_a_place_left {
+        assert!(matches!(
+            what_kept(&error),
+            ExecutionBuildError::GateFenceTimeout
+        ));
+    } else {
+        assert!(matches!(
+            what_kept(&error),
+            ExecutionBuildError::ProcessorHandOnStalled { node, relay }
+                if *node == junction("second") && relay.as_str() == "outgoing"
+        ));
+    }
     assert_eq!(
         running_here(&junctions.runtime, &junctions.domain),
         everything
     );
     junctions.flush_until_empty().await;
-    assert_eq!(junctions.passed, [1, 2, 3, 4, 5]);
+    assert_eq!(junctions.passed, Vec::from_iter(1..=held));
 
-    completions.push(junctions.send("incoming", 6).await);
+    let last = held + 1;
+    completions.push(junctions.send("incoming", last).await);
     junctions.until_the_junctions_hold_every_row().await;
     junctions
         .swap(Change::MovesEverythingAway)
         .await
         .expect("the reader has room again");
     junctions.take_what_came_out();
-    assert_eq!(junctions.passed, [1, 2, 3, 4, 5, 6]);
+    assert_eq!(junctions.passed, Vec::from_iter(1..=last));
+    assert!(junctions.refused.is_empty());
+    acknowledged(completions).await;
+}
+
+/// The owner of the last relay is gone. The second junction, which stays, waits for it with a row
+/// while the relay in front of it fills up. So the first junction can't let its row go, or the
+/// relay between the two can't be held, and the swap that gives the last relay its next owner
+/// fails. With that it gives up the route to the lost one. The row the second junction waited with
+/// goes back to its source, and the next try finds nothing in its way.
+#[rstest::rstest]
+#[nervix_primitives::test(start_paused = true)]
+async fn a_swap_that_fails_behind_a_lost_relay_owner_leaves_the_next_try_nothing_to_wait_for(
+    #[values(
+        Change::TakesTheLastRelayAndReplacesTheFirstJunction,
+        Change::TakesTheLastRelayAndGivesTheMiddleOneAway
+    )]
+    change: Change,
+) {
+    let mut junctions = RunningJunctions::start_as(Layout {
+        apart: const { &[ApartRelay::on("node-2", "outgoing")] },
+        ..Layout::on_node_1(AckMode::Attached)
+    })
+    .await;
+    junctions.lose_every_other_node();
+    let waits_for_the_lost_owner = junctions.send("between", 1).await;
+    let mut completions = Vec::new();
+    let mut passed = Vec::new();
+    let replaces_the_first = change == Change::TakesTheLastRelayAndReplacesTheFirstJunction;
+    if replaces_the_first {
+        completions.push(junctions.send("incoming", 2).await);
+        passed.push(2);
+    }
+    junctions.until_the_junctions_hold_every_row().await;
+    let second = junctions
+        .runtime
+        .node_quiesce_counters(&junctions.domain, junction("second"));
+    junctions
+        .runtime
+        .inner
+        .force_flush_by_domain
+        .get(&junctions.domain)
+        .assured("a running domain has its flushes")
+        .request_for_units(&[second]);
+    let next = junctions.fill("between", 3, &mut completions).await;
+    passed.extend(3..next);
+
+    let error = junctions
+        .swap(change)
+        .await
+        .expect_err("a delivery to a lost owner ends only with its route");
+    if replaces_the_first {
+        assert!(matches!(
+            what_kept(&error),
+            ExecutionBuildError::ProcessorHandOnStalled { node, relay }
+                if *node == junction("first") && relay.as_str() == "outgoing"
+        ));
+    } else {
+        assert!(matches!(
+            what_kept(&error),
+            ExecutionBuildError::GateFenceTimeout
+        ));
+    }
+    let returned = timeout(PATIENCE, waits_for_the_lost_owner.wait())
+        .await
+        .expect("the delivery ends with its route");
+    assert!(
+        matches!(returned, AckOutcome::NoAck(_)),
+        "the source of the row sends it again: {returned:?}"
+    );
+
+    junctions.until_the_junctions_hold_every_row().await;
+    junctions
+        .swap(change)
+        .await
+        .expect("nothing waits for the lost owner any more");
+    junctions.flush_until_empty().await;
+    junctions.passed.sort_unstable();
+    assert_eq!(junctions.passed, passed);
     assert!(junctions.refused.is_empty());
     acknowledged(completions).await;
 }
@@ -819,7 +1012,7 @@ async fn a_swap_gives_up_while_a_reader_takes_nothing_and_no_row_is_lost() {
 /// The first junction stops between two holds, and may read the state of a held relay for what it
 /// still has to hand on. The second one stops where the swap replaces it, while that state changes
 /// hands.
-#[nervix_primitives::test]
+#[nervix_primitives::test(start_paused = true)]
 async fn a_swap_holds_back_reads_of_its_relays_state_only_while_that_state_changes_hands() {
     let junctions = RunningJunctions::start(AckMode::Attached).await;
     let faults = &junctions.runtime.inner.fault_injection;
@@ -917,7 +1110,7 @@ async fn a_swap_that_takes_a_partition_from_a_lost_owner_lets_out_the_rows_in_fr
         ))
         .await
         .expect("nothing fails the swap");
-    junctions.take_what_came_out();
+    junctions.take_what_is_on_its_way_out().await;
     assert_eq!(junctions.passed, [1, 2]);
     acknowledged(completions).await;
 }
@@ -925,23 +1118,17 @@ async fn a_swap_that_takes_a_partition_from_a_lost_owner_lets_out_the_rows_in_fr
 /// The second junction stays, with as many rows in front of it as its queue and its relay can take.
 /// The first one has another row to hand on to it before the swap closes the relay that leaves, so
 /// the swap waits for the rows of a junction it doesn't touch.
-#[nervix_primitives::test]
+#[nervix_primitives::test(start_paused = true)]
 async fn a_swap_that_takes_a_partition_from_a_lost_owner_also_frees_a_part_it_leaves_in_place() {
     let mut junctions = RunningJunctions::start_with_a_lost_partition_owner().await;
     let mut completions = Vec::new();
-    // The junction has the first row in its hands and two in its queue, the owner of the relay has
-    // the fourth in its hands, and two more fill the relay.
-    for seq in 1..=6 {
-        completions.push(junctions.send("between", seq).await);
-    }
-    completions.push(junctions.send("incoming", 7).await);
+    let last = junctions.fill("between", 1, &mut completions).await;
+    completions.push(junctions.send("incoming", last).await);
     junctions
-        .swap(Change::ReplacesTheFirstJunctionAndMovesThePartition(
-            "node-3",
-        ))
+        .swap(Change::ReplacesTheFirstJunctionAndMovesThePartition)
         .await
         .expect("nothing fails the swap");
     junctions.flush_until_empty().await;
-    assert_eq!(junctions.passed, [1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(junctions.passed, Vec::from_iter(1..=last));
     acknowledged(completions).await;
 }

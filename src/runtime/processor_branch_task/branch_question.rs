@@ -23,15 +23,6 @@ use crate::runtime::{
     relay_interaction::wait_for_shutdown,
 };
 
-/// Whether a unit goes on running here, as its handle last told it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::runtime) enum UnitTenure {
-    Stays,
-    /// The unit hands over and ends. The change that asks it to waits for that, so whatever comes
-    /// only with that change comes too late for the unit.
-    Leaves,
-}
-
 /// What a unit learned about the branch of a batch.
 pub(super) enum BatchBranch {
     /// The branch lives, in this lifetime.
@@ -39,8 +30,8 @@ pub(super) enum BatchBranch {
     /// The partition's owner ended the branch while the batch was in flight. The ended lifetime
     /// cannot take the batch.
     Ended(Report<ProcessorBranchTaskError>),
-    /// The unit is handing over, the partition's present owner does not answer, and no list of the
-    /// partition is left that this node could read before the unit has ended.
+    /// The unit is about to hand over, the partition's present owner does not answer, and no list
+    /// of the partition is left that this node could read before the unit has ended.
     UnknownAtHandover(Report<ProcessorBranchTaskError>),
     /// The unit is stopping, and this node's table of the partition does not name the branch.
     UnnamedAtStop(Report<BranchOwnershipError>),
@@ -275,12 +266,14 @@ impl ProcessorNodeDispatchContext<'_> {
                     error.change_context(Self::undecided(key)),
                 ))
             }
-            BranchBetweenOwners::Unknown => match *self.tenure.borrow() {
-                UnitTenure::Leaves => UnansweredQuestion::Settled(BatchBranch::UnknownAtHandover(
+            // The change that ends the unit waits for it, so an answer that only comes with that
+            // change comes too late.
+            BranchBetweenOwners::Unknown if UnitTenure::ends(self.tenure) => {
+                UnansweredQuestion::Settled(BatchBranch::UnknownAtHandover(
                     error.change_context(Self::undecided(key)),
-                )),
-                UnitTenure::Stays => UnansweredQuestion::AskAgain(error),
-            },
+                ))
+            }
+            BranchBetweenOwners::Unknown => UnansweredQuestion::AskAgain(error),
         }
     }
 

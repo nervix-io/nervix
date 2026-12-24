@@ -125,8 +125,10 @@ async fn relay_task_stops_classify_cancelled_joins_by_task_kind() {
     assert!(state_error.contains::<nervix_primitives::task::Cancelled>());
 
     let (orders, _followed) = watch::channel(RelayOwnerOrder::Serve);
+    let (tenure, _tenure_rx) = watch::channel(UnitTenure::Stays);
     let owner = RelayOwnerTask {
         orders,
+        tenure,
         task: aborted_task(),
     };
     let owner_error = owner

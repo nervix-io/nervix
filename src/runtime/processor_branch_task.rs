@@ -85,6 +85,11 @@ pub(super) enum ProcessorBranchTaskError {
     OwnerDecision { branch: BranchScope },
     #[error("the processor task is unavailable ({branch})")]
     Unavailable { branch: BranchScope },
+    #[error(
+        "another node has gone on from an earlier copy of the processor's state, so this node \
+         takes no more rows into it ({branch})"
+    )]
+    StateLeftBehind { branch: BranchScope },
     #[error("the processor has not restored its branches")]
     RestorePending,
     #[error("the branch lifecycle the handed-over processor branches belong to is unavailable")]
@@ -300,8 +305,8 @@ pub(super) struct ProcessorNodeChannels {
     /// A sender into `commands` the supervisor hands its claim tasks, present while its
     /// parametrizer's keys move between units.
     pub(super) claim_reports: Option<mpsc::Sender<ProcessorNodeCommand>>,
-    /// Whether the unit's handle asked it to hand over. The unit reads it where it cannot take a
-    /// command, while a batch in its hands waits for the owner of its partition.
+    /// What the unit's handle told it of its end. The unit reads it where it cannot take a command,
+    /// while a batch in its hands waits for the owner of its partition, and before each batch.
     pub(super) tenure: watch::Receiver<UnitTenure>,
 }
 
@@ -321,9 +326,9 @@ impl HeldRowOrdering {
     /// the key ends it before it hands the unit over, and a domain pause for such a change before
     /// the node's part drains. A branch releases what it holds as soon as it sees the end, and
     /// every row that reaches it afterwards at once. Publishes only when the key still continued,
-    /// so a repeated end wakes no branch.
-    pub(in crate::runtime) fn end(unit: &watch::Sender<Self>) {
-        unit.send_if_modified(|ordering| ordering.change_to(Self::Ends));
+    /// so a repeated end wakes no branch, and answers whether it did.
+    pub(in crate::runtime) fn end(unit: &watch::Sender<Self>) -> bool {
+        unit.send_if_modified(|ordering| ordering.change_to(Self::Ends))
     }
 
     /// Takes the end back when the domain runs on without the change that announced it, as after
@@ -457,7 +462,6 @@ mod branch_question;
 mod lifecycle_offers;
 mod node_runtime;
 use branch_question::BatchBranch;
-pub(in crate::runtime) use branch_question::UnitTenure;
 pub(super) use node_runtime::run_processor_node_runtime;
 
 /// An event the unit took that waits for what came before it.
@@ -668,7 +672,7 @@ pub(super) struct ProcessorNodeDispatchContext<'a> {
     pub(super) held_rows: &'a watch::Receiver<HeldRowOrdering>,
     /// The domain's shutdown, which is what tells the unit to stop.
     pub(super) stop: &'a watch::Receiver<bool>,
-    /// Whether the unit goes on running here once its handle has all it asked for.
+    /// What the unit's handle told it of its end and of its state.
     pub(super) tenure: &'a watch::Receiver<UnitTenure>,
 }
 
@@ -694,6 +698,26 @@ impl ProcessorNodeDispatchContext<'_> {
                 None
             }
         }
+    }
+
+    /// Refuses `batch` for `key`'s branch and answers `true` when nobody goes on from the state
+    /// the unit would confirm the batch's rows into. Their source sends them again, to the node
+    /// that has the state now.
+    fn refuses_for_lost_state(&self, key: &Option<BranchKey>, batch: &RelayRecordBatch) -> bool {
+        let refuses = UnitTenure::loses_state(self.tenure);
+        if refuses {
+            self.runtime_handle
+                .handle_internal_processor_error_for_acks(
+                    self.domain,
+                    self.template.owner.node.kind,
+                    &self.template.owner.node.identifier,
+                    batch.acks.iter(),
+                    &Report::new(ProcessorBranchTaskError::StateLeftBehind {
+                        branch: BranchScope::from(key),
+                    }),
+                );
+        }
+        refuses
     }
 
     /// The branch the unit holds for `key`, which takes input accepted at `accepted_at`. The branch
@@ -824,6 +848,10 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
         ..
     } = *context;
     let key = batch.key.clone();
+    // Asked here too, so such a batch neither asks for its branch nor begins one.
+    if context.refuses_for_lost_state(&key, &batch) {
+        return DispatchedInput::Done;
+    }
     // A step running beside the unit is stopping the key's branch or replacing it: the batch waits
     // for the step's outcome, and is dispatched once it has applied.
     if let Some(state) = instances.get(&key)
@@ -1185,6 +1213,9 @@ async fn deliver_processor_node_input(
     batch: RelayRecordBatch,
     dequeued_work: NodeQuiesceWorkGuard,
 ) {
+    if context.refuses_for_lost_state(&key, &batch) {
+        return;
+    }
     let ProcessorNodeDispatchContext {
         runtime_handle,
         domain,

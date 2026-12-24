@@ -786,6 +786,11 @@ continues, a crash loses at most the rows accepted since the window's newest cop
 contract [Inferencer State And Recovery](inferencer-state.md#replay-skips-and-duplicates) states for
 carried tensors.
 
+A node that was only out of reach still runs the window when it learns that another node took it
+over. From then on it confirms no further row. Each one is refused, so its source sends it again,
+and the new owner counts it. In front of a `DETACHED` window the input relay on the same node does
+this, because it answers for the window's rows.
+
 A window continues only in a branch that still exists. Its parametrizer's partition keeps the list
 of branches, and that list reaches a replica apart from the copies of their windows. When the node
 that ran the partition is lost, the newest list that survives decides, and it can be older than the

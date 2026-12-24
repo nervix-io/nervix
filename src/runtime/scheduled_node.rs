@@ -139,7 +139,8 @@ pub(super) struct ScheduledNodeTask {
     /// Whether the key the unit's held rows were admitted under ends with the unit, which its
     /// branches read as they stop.
     pub(super) held_rows: watch::Sender<HeldRowOrdering>,
-    /// Whether the unit goes on running, which it reads while it cannot take a command.
+    /// What the unit knows of its own end and of its state, which it reads where it cannot take a
+    /// command.
     pub(super) tenure: watch::Sender<UnitTenure>,
     pub(super) task: JoinHandle<()>,
 }
@@ -203,7 +204,7 @@ impl ScheduledNodeTask {
     pub(super) async fn handoff(
         mut self,
     ) -> error_stack::Result<Vec<ProcessorBranchHandoff>, ScheduledNodeHandoffError> {
-        self.tenure.send_replace(UnitTenure::Leaves);
+        UnitTenure::leave(&self.tenure);
         let (response, receiver) = oneshot::channel();
         if self
             .commands

@@ -285,6 +285,7 @@ impl RelayBoundaryServices {
         // A batch on its way to the relay's owner on another node waits for that owner to take
         // it, through every gate, encoding and attempt, until the delivery ends.
         let _waiting = self.fanout.held_messages().wait_for_room(batch);
+        let _send = RelayOwnerSend::begin(self.transit_for_unit(unit));
         let dispatch_gate = self.fanout.dispatch_gate();
         let producer_lifetime = source.producer_lifetime();
         let permits = self.pass_owner_gates(&dispatch_gate, unit, &batch.key, source.entry());

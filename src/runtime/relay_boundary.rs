@@ -540,6 +540,9 @@ pub(super) enum RelayBoundaryFanout {
 pub(super) struct RelayOwnerTask {
     /// What the owner does with the batches it holds.
     pub(super) orders: watch::Sender<RelayOwnerOrder>,
+    /// What the owner knows of the state its rows end in here: the relay's own materialized state,
+    /// or that of a `DETACHED` reader beside it.
+    pub(super) tenure: watch::Sender<UnitTenure>,
     pub(super) task: JoinHandle<()>,
 }
 
@@ -572,6 +575,8 @@ pub(super) struct RelayOwnerBranchState {
     /// The orders this owner follows; a fan-out a swap holds back stops waiting once they have the
     /// owner hand on in spite of that hold.
     pub(super) orders: watch::Receiver<RelayOwnerOrder>,
+    /// Whether the state the relay's rows end in here is left behind, asked for each batch.
+    pub(super) tenure: watch::Receiver<UnitTenure>,
 }
 
 impl RelayOwnerBranchState {
@@ -1013,6 +1018,24 @@ impl RelayBoundaryFanout {
             .collect()
     }
 
+    /// The transit of the whole relay on this node and that of each of its partitions here.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            observer,
+            reason = "a swap that waits for a part to empty observes the retained transit of the \
+                      relays further down"
+        )
+    )]
+    pub(super) fn every_transit(&self) -> Vec<Arc<RelayTransit>> {
+        let mut transits = vec![self.transit().clone()];
+        let audiences = self.consumers().unit_audiences.lock();
+        for audience in audiences.values() {
+            transits.push(audience.transit.clone());
+        }
+        transits
+    }
+
     pub(super) fn consumers(&self) -> &RelayConsumerFanout {
         match self {
             Self::Direct(fanout) => fanout,
@@ -1301,7 +1324,7 @@ impl RelayRuntimeFanIn {
 }
 
 impl RelayBoundaryServices {
-    fn transit_for_unit(&self, unit: Unit) -> &Arc<RelayTransit> {
+    pub(super) fn transit_for_unit(&self, unit: Unit) -> &Arc<RelayTransit> {
         match self.unit_runtime_consumers.get(&unit) {
             Some(consumers) => &consumers.audiences.transit,
             None => self.fanout.transit(),
@@ -1836,7 +1859,8 @@ impl RelayBoundaryServices {
     }
 
     /// Hands `batch` to every detached runtime consumer `publication` selects, once all of them
-    /// have room. Given up before then, it has handed the batch to none of them.
+    /// have room, and answers how many those are. Given up before then, it has handed the batch to
+    /// none of them.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(reason = "the local publication callback borrows its retained common \
@@ -1848,7 +1872,7 @@ impl RelayBoundaryServices {
         of_unit: Option<&UnitRuntimeConsumers>,
         publication: impl Fn() -> RelayPublication<'a, RelayRecordBatch, Selection>,
         batch: &RelayRecordBatch,
-    ) {
+    ) -> usize {
         let counted = self.counted_runtime_consumers(AckMode::Detached, of_unit);
         // Observation and publication are separate reads, so a consumer joining between the count
         // and the broadcast receives the batch.
@@ -1865,6 +1889,7 @@ impl RelayBoundaryServices {
                 );
             }
         }
+        found
     }
 
     pub(super) fn add_local_runtime_consumer(&self, mode: AckMode) -> RelayRuntimeFanIn {
@@ -2404,6 +2429,10 @@ impl Runtime {
             batch.domain_timestamp(),
         );
         services.observe_owner_buffer_length(unit, &metrics);
+        // Another node has gone on without the state these rows end in here. They still reach every
+        // reader, and beside the answers of those this owner gives one of its own, a refusal: each
+        // row's source sends it again, and it reaches the state that goes on.
+        let refused = UnitTenure::loses_state(&branches.tenure).then(|| batch.attached());
         let result = services
             .fanout_owner_batch(
                 domain,
@@ -2414,6 +2443,12 @@ impl Runtime {
                 &branches.orders,
             )
             .await;
+        if let Some(refused) = refused {
+            let reason = RelayRefusal::StateLeftBehind.to_string();
+            for ack in &refused.acks {
+                ack.no_ack(reason.clone());
+            }
+        }
         self.inner
             .fault_injection
             .mark_owner_relay_fanout_complete(domain);
@@ -2555,6 +2590,7 @@ impl Runtime {
             }));
         }
         let (orders, mut followed) = watch::channel(RelayOwnerOrder::Serve);
+        let (tenure, tenure_rx) = watch::channel(UnitTenure::Stays);
         let dispatcher = self.inner.remote_dispatcher.load();
         let physical_node_id = dispatcher
             .as_deref()
@@ -2597,6 +2633,7 @@ impl Runtime {
                 physical_node_id,
                 parametrizer,
                 orders: followed.clone(),
+                tenure: tenure_rx,
             };
             // The order to hand on that this owner has yet to answer in full.
             let mut hand_on = None::<Arc<RelayOwnerHandOn>>;
@@ -2708,7 +2745,11 @@ impl Runtime {
                 .remove_relay_unit(&domain, &relay, unit);
             release.armed = false;
         });
-        Ok(RelayOwnerTask { orders, task })
+        Ok(RelayOwnerTask {
+            orders,
+            tenure,
+            task,
+        })
     }
 }
 

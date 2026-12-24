@@ -15,7 +15,7 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use meticulous::ResultExt as _;
-use nervix_interconnect::BranchOwnershipResponse;
+use nervix_interconnect::{BranchExchangeRefusal, BranchOwnershipResponse};
 use nervix_models::{
     NodeEndpoint, ParametrizerPartitionEpoch, ResolvedParametrizerPartitions, ScheduledDomain,
 };
@@ -89,7 +89,12 @@ impl ChangingHands {
                 let next = next.clone();
                 move |_context, request| {
                     let next = next.clone();
-                    async move { next.answer_branch_table_page(request) }
+                    async move {
+                        let answer = next.answer_branch_table_page(&request);
+                        BranchOwnershipResponse {
+                            result: answer.map_err(BranchExchangeRefusal::Operation),
+                        }
+                    }
                 }
             })
             .assured("the fixture registers each handler once");
@@ -103,8 +108,9 @@ impl ChangingHands {
                     let peer = context.peer_node_id().clone();
                     async move {
                         told.fetch_add(1, Ordering::SeqCst);
+                        let answer = next.answer_branch_ownership(&peer, request).await;
                         BranchOwnershipResponse {
-                            result: next.answer_branch_ownership(&peer, request).await,
+                            result: answer.map_err(BranchExchangeRefusal::Operation),
                         }
                     }
                 }

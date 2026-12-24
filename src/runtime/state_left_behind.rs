@@ -1,0 +1,91 @@
+//! Keeping this node from confirming rows into state that a swap leaves behind.
+//!
+//! Layer: data plane.
+//! - **Owns.** Telling the units and relay owners here that answer for such rows, for as long as
+//!   the swap lasts, and taking that back from those that run on.
+//! - **Depends on.** The units the change names and the handles of the tasks that run here.
+//! - **Must not know.** Which rows end in which state, how a task refuses a row, or why another
+//!   node went on from an earlier copy.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
+)]
+#![cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "an entity swap of schedule publication tells the units it takes from this node \
+                  once per published revision"
+    )
+)]
+
+use super::*;
+use crate::registry::StateLeftBehind;
+
+/// The tasks one swap told that their state is left behind.
+///
+/// Dropped, it takes that back from each of them. That reaches the ones that run on: all of them
+/// where the swap failed, and otherwise a relay owner that stays while the reader beside it leaves.
+/// The swap drops it before it releases its holds, so no row that goes on along the routes the swap
+/// leaves is refused.
+#[derive(Default)]
+pub(super) struct ToldOfStateLeftBehind {
+    tenures: Vec<watch::Sender<UnitTenure>>,
+}
+
+impl Runtime {
+    /// Tells every unit and relay owner here that would confirm a row into `state` that nobody goes
+    /// on from it. From then on each of them refuses what it takes in, and the row's source sends
+    /// it again, to the node that has the state now.
+    pub(super) fn tell_of_state_left_behind(
+        &self,
+        domain: &DomainName,
+        state: &StateLeftBehind,
+    ) -> ToldOfStateLeftBehind {
+        let mut told = ToldOfStateLeftBehind::default();
+        let Some(execution) = self.inner.executions.get(domain) else {
+            return told;
+        };
+        for unit in state.confirming_units() {
+            let tenure = if unit.node.kind == ModelKind::Relay {
+                let relay = RelayName::from(&unit.node.identifier);
+                execution
+                    .relay_owner_tasks
+                    .get(&RelayUnitRef::new(relay, unit.unit))
+                    .map(|owner| &owner.tenure)
+            } else {
+                execution.node_tasks.get(unit).map(|task| &task.tenure)
+            };
+            // The change names units of every node, and only some of them run here.
+            let Some(tenure) = tenure else {
+                continue;
+            };
+            UnitTenure::leave_state_behind(tenure);
+            told.tenures.push(tenure.clone());
+        }
+        drop(execution);
+        if !told.tenures.is_empty() {
+            info!(
+                domain = domain.as_str(),
+                tasks = told.tenures.len(),
+                "another node has gone on from an earlier copy of state kept here; rows that \
+                 would end in it are refused until this change is done, so their sources send \
+                 them again"
+            );
+        }
+        told
+    }
+}
+
+impl Drop for ToldOfStateLeftBehind {
+    fn drop(&mut self) {
+        for tenure in &self.tenures {
+            UnitTenure::keep_state(tenure);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "state_left_behind_tests.rs"]
+mod tests;

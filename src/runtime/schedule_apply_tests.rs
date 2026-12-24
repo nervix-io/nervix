@@ -709,6 +709,7 @@ async fn scheduled_processor_entity_swap_is_not_junction_specific() {
                 gate_relays: Vec::new(),
                 forced_recovery_relays: Vec::new(),
                 stop_order: crate::registry::SwapStopOrder::default(),
+                state_left_behind: crate::registry::StateLeftBehind::default(),
             },
         )
         .await
@@ -838,6 +839,7 @@ async fn scheduled_entity_swap_reinstalls_state_schema_fingerprints() {
                 gate_relays: Vec::new(),
                 forced_recovery_relays: Vec::new(),
                 stop_order: crate::registry::SwapStopOrder::default(),
+                state_left_behind: crate::registry::StateLeftBehind::default(),
             },
         )
         .await

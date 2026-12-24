@@ -152,8 +152,9 @@ impl RelayBoundaryServices {
     /// each group in one step, under a permit of the relay's routed gate.
     ///
     /// The delivery gives its wait for room up as soon as the gate closes, so a swap never waits
-    /// for a consumer that takes nothing. Once the gate is open again it selects anew, and a group
-    /// that has the batch already does not get it twice.
+    /// for a consumer that takes nothing. Once the gate is open again it selects anew, and attached
+    /// consumers that have the batch already do not get it twice. Where there was none, the swap
+    /// can have attached one that was detached before.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(reason = "the two local publication callbacks borrow their retained \
@@ -169,8 +170,10 @@ impl RelayBoundaryServices {
     ) -> RelayDispatchResult {
         let gate = self.fanout.routed_gate();
         let mut attached_have_it = false;
+        let mut held_back = false;
         loop {
             nervix_primitives::task::consume_budget().await;
+            held_back |= gate.is_closed();
             let _permit = gate.acquire_dispatch().await;
             // The relay can have been dropped while the batch waited.
             if self.is_dropped() {
@@ -182,16 +185,24 @@ impl RelayBoundaryServices {
                     handed = self.hand_to_attached(of_unit, &attached, batch) => handed,
                     () = gate.wait_closed() => continue,
                 };
-                if handed? == 0 && self.misses_attached_consumer(batch) {
+                let readers = handed?;
+                if readers == 0 && self.misses_attached_consumer(batch) {
                     return RelayRejection::refuse(batch, RelayRefusal::NoAttachedConsumerOnNode);
                 }
-                attached_have_it = true;
+                attached_have_it = readers > 0;
             }
-            nervix_primitives::select! {
+            let readers = nervix_primitives::select! {
                 biased;
-                () = self.hand_to_detached(of_unit, &detached, batch) => return Ok(()),
-                () = gate.wait_closed() => {}
+                readers = self.hand_to_detached(of_unit, &detached, batch) => readers,
+                () = gate.wait_closed() => continue,
+            };
+            if held_back && !attached_have_it && readers == 0 {
+                warn!(
+                    rows = batch.message_count(),
+                    "a change on this node left no reader for a relay batch that waited for it"
+                );
             }
+            return Ok(());
         }
     }
 

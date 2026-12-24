@@ -23,6 +23,7 @@ fn following_owner(
     relay: &RelayName,
 ) -> (RelayOwnerBranchState, watch::Sender<RelayOwnerOrder>) {
     let (ordering, orders) = watch::channel(RelayOwnerOrder::Serve);
+    let (_, tenure) = watch::channel(UnitTenure::Stays);
     let branches = RelayOwnerBranchState {
         instances: HashMap::default(),
         global_metrics: runtime.inner.metrics.resolve_relay_metrics(
@@ -36,6 +37,7 @@ fn following_owner(
         physical_node_id: None,
         parametrizer: Some(named("by_tenant")),
         orders,
+        tenure,
     };
     (branches, ordering)
 }

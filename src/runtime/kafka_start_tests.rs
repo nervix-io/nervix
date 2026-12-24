@@ -395,6 +395,7 @@ fn swap_to_smaller_layout(fixture: &Fixture) -> (Arc<ExecutionRevision>, EntityS
             &entities,
             &held,
         ),
+        state_left_behind: crate::registry::StateLeftBehind::default(),
         entities,
         reassignments: Vec::new(),
         dynamic_updates: Vec::new(),

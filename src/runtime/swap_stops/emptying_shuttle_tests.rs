@@ -1,0 +1,115 @@
+//! The wait until the processors a swap ends are empty, explored under Shuttle.
+//!
+//! Layer: test harness.
+//! - **Owns.** The invariant that the swap takes a processor for empty only once the processor has
+//!   taken in every batch its input relay had queued for it and is done with each.
+//! - **Depends on.** The production wait, the queue of a relay's reader and the model harness's
+//!   Shuttle runner.
+//! - **Must not know.** What a processor makes of a batch, or why the swap ends it.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "owns the test harness boundary declared above")
+)]
+
+use nervix_model_harness::shuttle::check_random_and_pct;
+use nervix_models::AckMode;
+use nervix_primitives::{
+    sync::StdArc,
+    unmodeled::sync::atomic::{AtomicUsize, Ordering},
+};
+use nonzero_ext::nonzero;
+
+use super::*;
+use crate::runtime::test_fixtures::{
+    install_test_domain_execution, quiesce_test_batch, test_junction,
+};
+
+/// The batch that waits in the processor's queue, and the one that follows it as that place is
+/// free.
+const BATCHES: usize = 2;
+
+const CHECK_TASK_JOINS: &str =
+    "a check task that panics fails the execution before its join returns";
+
+/// The junction `ends` finishes its batches while the swap waits for it. The queue counts a batch
+/// until the junction counts it as work, and whatever leaves either wakes the swap, so the swap
+/// neither ends the wait early nor waits for good.
+fn a_processor_is_empty_only_once_it_is_done_with_what_was_queued() {
+    shuttle::future::block_on(async {
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        let incoming = named::<RelayName>("incoming");
+        let mut nodes = test_event_relays(&["incoming", "result"]);
+        nodes.push(test_junction("ends", "incoming", "result"));
+        install_test_domain_execution(&runtime, &domain, nodes, DomainRoutingSnapshot::default());
+        let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero!(1_usize));
+        runtime.inner.relay_boundary_fanouts.insert(
+            DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, incoming.clone()),
+            fanout.clone(),
+        );
+        let mut input =
+            RelayRuntimeFanIn::new(fanout.runtime_consumer_receiver_for_mode(AckMode::Attached));
+        let owner = NodeUnitRef::new(
+            NodeRef::new(ModelKind::Junction, named::<ModelName>("ends")),
+            Unit::SINGLE,
+        );
+        let counters = runtime.unit_quiesce_counters(&domain, owner.clone());
+        let registered =
+            NodeQuiesceInputs::register(counters.clone(), vec![(incoming, input.backlog())]);
+        let publication = fanout
+            .consumers()
+            .runtime_consumer_broadcast_for_mode(AckMode::Attached);
+        publication
+            .broadcast(quiesce_test_batch())
+            .await
+            .assured("the queue has room for one batch");
+
+        let done = StdArc::new(AtomicUsize::new(0));
+        let finished = done.clone();
+        let work = counters.clone();
+        let serving = nervix_primitives::task::spawn(async move {
+            for _ in 0..BATCHES {
+                let received =
+                    std::future::poll_fn(|cx| input.poll_recv_with_quiesce(cx, Some(&work))).await;
+                let (_batch, in_hand) = received.assured("the relay hands on two batches");
+                // This records the batch without contributing a modeled ordering or wakeup.
+                finished.fetch_add(1, Ordering::SeqCst);
+                drop(in_hand);
+            }
+            (registered, input)
+        });
+        // The second batch is in the queue before the swap begins to wait, as one is that left the
+        // relay before the swap held it.
+        publication
+            .broadcast(quiesce_test_batch())
+            .await
+            .assured("the queue has room once the first batch is taken");
+
+        let (tenure, _told) = watch::channel(UnitTenure::Stays);
+        let leaving = LeavingUnits {
+            units: vec![LeavingUnit {
+                owner,
+                counters,
+                tenure,
+                ended_ordering: None,
+            }],
+        };
+        let emptied = runtime
+            .flush_until_empty(&domain, &leaving, &[])
+            .await
+            .assured("no relay further down keeps the junction from emptying");
+        assert_eq!(emptied, Emptying::Emptied);
+        assert_eq!(
+            done.load(Ordering::SeqCst),
+            BATCHES,
+            "the swap took the junction for empty while a batch was on its way through it"
+        );
+        drop(serving.await.assured(CHECK_TASK_JOINS));
+    });
+}
+
+#[test]
+fn shuttle_a_processor_is_empty_only_once_it_is_done_with_what_was_queued() {
+    check_random_and_pct(a_processor_is_empty_only_once_it_is_done_with_what_was_queued);
+}

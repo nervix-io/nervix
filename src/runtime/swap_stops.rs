@@ -6,7 +6,8 @@
 //!   relays of a stage together, having each owner of one of them that leaves this node hand on
 //!   what it holds and ending it, holding back what owners on other nodes route to the readers here
 //!   that the swap replaces, and stopping the reingestors, processors and emitters of the stage.
-//!   From when on the swap holds back reads of the state those relays keep.
+//!   From when on the swap holds back reads of the state those relays keep, and which routes a
+//!   pass that fails gives up.
 //! - **Depends on.** The swap's decided stop order, the unit stops of each kind, the local entity
 //!   gates, the relay owner tasks, the flush of a node's error arms and the swap journal that
 //!   restores what a failed swap stopped.
@@ -20,9 +21,9 @@
 //! whose rows reach a relay it holds. Then it goes downstream, stage by stage. It holds the relays
 //! of a stage and waits until nothing is on its way into or out of them. An owner of one of them
 //! that ends with the swap then hands on what its buffer holds, while every reader of the relay
-//! here still runs and no relay further down is held, and ends. After that the parts of the stage
-//! stop. A domain's graph has no loops, so the rows of a stage only ever wait for relays the same
-//! swap has yet to hold.
+//! here still runs and no relay further down is held, and ends. After that the processors of the
+//! stage empty while they still serve, and the parts of the stage stop. A domain's graph has no
+//! loops, so the rows of a stage only ever wait for relays the same swap has yet to hold.
 //!
 //! Only a part whose rows can reach a relay the swap holds stops here. Every other one stops where
 //! the swap replaces it, later and in any order: its rows wait for nothing the swap holds.
@@ -39,11 +40,17 @@
 //! them.
 //!
 //! Every node goes through the same stages and holds each of them apart, also where nothing ends on
-//! it, and does the same things in the same order within a stage. What a node waits for can wait on
-//! another node too, but only for something that comes later in that order there: for a relay of a
-//! later stage, or for the readers of the same relay, once the owners there have handed on all they
-//! held. So the node that is furthest along waits for no other one, and no two nodes wait for each
-//! other.
+//! it, and does the same things in the same order within a stage. A batch a node hands on can wait
+//! on another node too, but only for something that comes later in that order there: for a relay of
+//! a later stage, or for the readers of the same relay, once the owners there have handed on all
+//! they held. So where every node applies the same change, no two of them wait for each other with
+//! what they hand on.
+//!
+//! One kind of delivery is not in that order. A producer whose relay has its owner on another node
+//! keeps the relay's gate here from closing for as long as that owner takes to admit the batch,
+//! and the owner may wait for its own node's hold of that relay, or for room behind it. So two
+//! nodes that swap at once can still keep each other's hold from closing until its time is up. Then
+//! the swap fails and is tried again, and nothing is lost.
 
 #![cfg_attr(
     nervix_lint,
@@ -67,6 +74,8 @@ use super::{
     relay_owner_order::{RelayOwnerHandOnOutcome, RelayOwnerOrder},
     *,
 };
+
+mod emptying;
 
 /// What the holds and stops of a swap read: the parts it replaces, the relays it holds and the
 /// order it goes through both in.
@@ -318,7 +327,41 @@ impl Runtime {
     /// other nodes route to it. Every stop is recorded in `journal`, and every hold joins `holds`,
     /// where it stays engaged until the swap ends, also when a later hold cannot be fenced or a
     /// later stop fails.
+    ///
+    /// A forced recovery takes relays from an owner that is gone, and a delivery to it waits for
+    /// that owner or for the change that names the next one. The pass gives such a route up as it
+    /// holds the relay, and the delivery goes to the next owner once the swap has ended. But the
+    /// part that delivers can also be what a pass fails on before it comes to that relay, because
+    /// it takes nothing more from a relay the pass holds, or never empties. So a pass that fails
+    /// gives up all of these routes. Those deliveries then end, a source that waits for their rows
+    /// sends them again, and the next try finds none of them in its way.
     pub(super) async fn hold_and_stop_upstream_first(
+        &self,
+        domain: &DomainName,
+        revision: &ExecutionRevision,
+        stops: SwapStops<'_>,
+        holds: &mut Vec<EntityGateHold>,
+        journal: &mut EntitySwapJournal,
+    ) -> error_stack::Result<(), RuntimeError> {
+        let passed =
+            Box::pin(self.go_through_stages(domain, revision, stops, holds, journal)).await;
+        if passed.is_err()
+            && let Some(local_node_id) = stops.local_node_id
+        {
+            let relays = stops.relays.iter().cloned().collect::<Vec<_>>();
+            self.fence_forced_recovery_routes(
+                domain,
+                revision,
+                &relays,
+                stops.forced_recovery,
+                local_node_id,
+            );
+        }
+        passed
+    }
+
+    /// The holds and stops of [`Self::hold_and_stop_upstream_first`], up to the first that fails.
+    async fn go_through_stages(
         &self,
         domain: &DomainName,
         revision: &ExecutionRevision,
@@ -329,13 +372,21 @@ impl Runtime {
         self.hold_state_reads_of_lost_owners(domain, stops, holds);
         let mut identities = StagedIdentities::default();
         let changing_readers = self.relays_changing_readers(domain, revision, stops);
-        for stage in stops.stages() {
+        let stages = stops.stages();
+        let mut ahead = stages.as_slice();
+        while let Some((stage, further_down)) = ahead.split_first() {
             nervix_primitives::task::consume_budget().await;
+            ahead = further_down;
             self.hold_swapped_relays(domain, revision, stops, &stage.holds, holds)
                 .await?;
             self.end_leaving_relay_owners(domain, revision, stops, &stage.holds, journal)
                 .await?;
             self.hold_routed_batches(domain, &changing_readers, &stage.holds, holds)
+                .await?;
+            // Kept until the parts below have ended: a unit that is still there when this goes away
+            // learns that it stays.
+            let _leaving = self
+                .empty_processors(domain, revision, stops, stage, further_down)
                 .await?;
             for part in &stage.stops {
                 nervix_primitives::task::consume_budget().await;
@@ -602,7 +653,8 @@ impl Runtime {
     /// A batch that waits for room at a reader steps back as soon as its gate closes, so this waits
     /// for no reader. A node that swaps at the same time can wait for such a batch: while it holds
     /// the relay itself, or while an owner that leaves it hands on. So this comes after the owners
-    /// that leave this node have handed on theirs, and no two nodes wait for each other.
+    /// that leave this node have handed on theirs, and no two nodes wait for each other with these
+    /// batches.
     async fn hold_routed_batches(
         &self,
         domain: &DomainName,
@@ -628,10 +680,11 @@ impl Runtime {
     ///
     /// The swap changes the routes an owner's fan-out reads, so it holds that hand-on back too. The
     /// fan-out waits for the swap rather than being refused. What is already on its way into or out
-    /// of these relays waits for none of them, and for no relay the swap holds: a node that hands
-    /// rows on to another relay of this swap puts that relay in a later stage. A producer enters a
-    /// relay only once the owner's buffer has room for its batch, so the fence never waits for one
-    /// that waits for the owner.
+    /// of these relays waits for none of them here, and for no relay the swap holds: a node that
+    /// hands rows on to another relay of this swap puts that relay in a later stage. A producer
+    /// enters a relay whose owner is here only once the owner's buffer has room for its batch, so
+    /// the fence never waits for one that waits for that owner. It does wait for a delivery to an
+    /// owner on another node, for as long as that owner takes to admit it.
     async fn hold_swapped_relays(
         &self,
         domain: &DomainName,

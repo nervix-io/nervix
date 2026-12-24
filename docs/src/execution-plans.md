@@ -622,8 +622,8 @@ arm sends. From it the registry decides which cluster nodes can hold a record of
 alteration or a planned move suspends, and those nodes are asked to deliver them while the hold waits
 for their acknowledgements.
 
-An entity swap stops the parts it replaces upstream first. Every part delivers what it holds as it
-stops, with no limit of its own, and the swap holds the input relays of every part it replaces
+An entity swap stops the parts it replaces upstream first. Every part delivers what it holds before
+it ends, with no limit of its own, and the swap holds the input relays of every part it replaces
 until it ends, so a part that delivered into a relay the swap already holds would wait for the swap
 while the swap waited for it. The registry decides the order with the typed change, from the
 schedule the domain runs:
@@ -647,11 +647,17 @@ schedule the domain runs:
 - A stage stops the reingestors the swap replaces or moves that read its relays, and the processors
   and emitters among them whose rows can reach a relay the swap holds. Such a part takes the input
   it already received and delivers what it holds, through its routes, through every error arm that
-  sends and through a correlator's timeouts, into relays of later stages. A processor hands over its
-  branches as it ends, with the rows that wait there for materialized state. An emitter has the time
-  a domain's drain has to write what it holds to its sink. One that needs longer keeps what it
-  holds, and the swap fails. Where the error arms of a stopped part batch records for a relay whose
-  owner leaves the node, the swap also waits until those records are in the relay.
+  sends and through a correlator's timeouts, into relays of later stages. Where the error arms of a
+  stopped part batch records for a relay whose owner leaves the node, the swap also waits until
+  those records are in the relay.
+- A processor of a stage empties while it still serves, and ends once it holds nothing any more. It
+  then hands over its branches, with the rows that wait there for materialized state. A relay
+  further down can be full because a reader takes nothing from it. When the processors have made no
+  progress for as long as an entity gate may take (`ENTITY_GATE_DEADLINE`), and such a relay has let
+  nothing through either, the swap fails. Every processor of the stage goes on with all it holds,
+  and the next try applies whatever has been committed by then, such as the change that repairs that
+  reader. An emitter has the time a domain's drain has to write what it holds to its sink. One that
+  needs longer keeps what it holds, and the swap fails.
 - Once every stage is done, the swap force-flushes the domain and replaces the rest of what it
   changes. A processor or emitter whose rows reach no held relay ends only now, so its input is
   without a reader no longer than its own replacement takes. The replacement of a processor starts
@@ -714,6 +720,11 @@ queues the rollback stops:
   and a rebound or materialized node its previous placement and state tasks;
 - every consumer registration a previous task had is restored, and the state identities and relay
   capacities the swap staged are discarded, so the domain keeps what it last published.
+
+Only the routes to a node that a forced recovery took relays from stay ended once the holds of a
+swap fail. That node is thought to be gone, and a delivery that went on waiting for it would stand
+in the way of the next try too ([Data-Plane
+Concurrency](data-plane-concurrency.md#the-holds-of-a-schedule-swap)).
 
 State that only the previous execution reads, a deduplicator keyspace whose key changed or the
 state of a relay that is no longer materialized, is deleted only once nothing else of the swap can

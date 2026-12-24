@@ -29,7 +29,7 @@ use thiserror::Error;
 use super::ActiveGraph;
 use super::{
     DomainActivationPlan, EntrypointPlans, ErrorArmsSpecs, HostnameTransfers, OwnedModels,
-    ResourceExecutionPlans, ScheduleDelta, ServedHostnames, SwapStopOrder,
+    ResourceExecutionPlans, ScheduleDelta, ServedHostnames, StateLeftBehind, SwapStopOrder,
     entity_pause_relays_for_schedule,
     hostname_transfer::HostnameTransferQuestion,
     ownership_fingerprint::{UnitOwnership, owns_units_together},
@@ -888,6 +888,9 @@ pub(crate) struct EntitySwapExecution {
     pub(crate) forced_recovery_relays: Vec<nervix_models::RelayName>,
     /// The order in which the swap holds relays and stops the parts it replaces, upstream first.
     pub(crate) stop_order: SwapStopOrder,
+    /// The units whose confirmation of a row would be lost with the state the change leaves behind
+    /// on the node that runs them.
+    pub(crate) state_left_behind: StateLeftBehind,
 }
 
 pub(crate) enum DynamicExecutionUpdate {
@@ -1014,6 +1017,12 @@ impl ExecutionDelta {
                     }
                     None => SwapStopOrder::default(),
                 };
+                let state_left_behind = match (existing, desired) {
+                    (Some(existing), Some(desired)) => {
+                        StateLeftBehind::between(existing, desired, &reassignments)
+                    }
+                    _ => StateLeftBehind::default(),
+                };
                 Self::EntitySwap(EntitySwapExecution {
                     entities,
                     reassignments,
@@ -1022,6 +1031,7 @@ impl ExecutionDelta {
                     gate_relays,
                     forced_recovery_relays,
                     stop_order,
+                    state_left_behind,
                 })
             }
             ScheduleDelta::Rebuild => Self::Rebuild,

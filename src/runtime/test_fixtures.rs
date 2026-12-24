@@ -49,7 +49,7 @@ use super::{
     *,
 };
 use crate::{
-    registry::EntrypointPlans,
+    registry::{EntrypointPlans, ExecutionDelta},
     runtime_ack::AckSet,
     runtime_schema::{
         RuntimeRecordBatch, RuntimeRow, RuntimeValue, compile_schema, test_runtime_row,
@@ -551,6 +551,65 @@ pub(super) async fn attach_loopback_cluster_over(
     let incarnation = cluster.local_incarnation();
     runtime.attach_remote_dispatcher(Arc::new(cluster), interconnect);
     incarnation
+}
+
+/// The runtime of the node `name`, attached to a cluster of its own, which runs `scheduled` as the
+/// unpaced `domain`.
+pub(super) async fn node_running(
+    name: &str,
+    domain: &DomainName,
+    scheduled: ScheduledDomain,
+) -> Runtime {
+    let node = named::<ClusterNodeName>(name);
+    let runtime = Runtime::default();
+    attach_loopback_cluster(&runtime, &node).await;
+    runtime.sync_domains(&BTreeMap::from([(
+        domain.clone(),
+        unpaced_domain_state(domain.as_str()),
+    )]));
+    runtime
+        .rebuild_domain_from_schedule(&node, domain, Some(scheduled), true)
+        .await
+        .assured("the fixture builds a running domain");
+    runtime
+}
+
+/// The boundary services of `relay` in the running `domain`.
+pub(super) fn relay_services(
+    runtime: &Runtime,
+    domain: &DomainName,
+    relay: &str,
+) -> Arc<RelayBoundaryServices> {
+    let execution = runtime
+        .inner
+        .executions
+        .get(domain)
+        .assured("the test domain keeps its execution installed");
+    execution
+        .relay_services
+        .get(&named::<RelayName>(relay))
+        .assured("the fixture declares the relay")
+        .clone()
+}
+
+/// Makes `desired` of the running `domain` in place, as a node does with the next committed
+/// schedule after `installed`.
+///
+/// The future of a swap is large in a debug build, and the thread of a test has a small stack, so
+/// it lives on the heap.
+pub(super) async fn swap_running_domain(
+    runtime: &Runtime,
+    domain: &DomainName,
+    installed: &ScheduledDomain,
+    desired: &ScheduledDomain,
+) -> error_stack::Result<(), RuntimeError> {
+    let ExecutionDelta::EntitySwap(swap) = ExecutionDelta::between(Some(installed), Some(desired))
+    else {
+        panic!("the change swaps parts of the running domain");
+    };
+    let revision = ExecutionRevision::from_scheduled(desired)
+        .assured("the fixture schedules a complete revision");
+    Box::pin(runtime.swap_scheduled_nodes(domain, revision, &swap)).await
 }
 
 /// The owner of a partition on another node, which takes every question about its branches and

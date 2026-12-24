@@ -98,6 +98,7 @@ fn swap_of(entity: NodeRef) -> EntitySwapExecution {
         gate_relays: Vec::new(),
         forced_recovery_relays: Vec::new(),
         stop_order: crate::registry::SwapStopOrder::default(),
+        state_left_behind: crate::registry::StateLeftBehind::default(),
     }
 }
 

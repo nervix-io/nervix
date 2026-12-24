@@ -27,6 +27,7 @@ use super::{
     ingestor_start::RetiringIngestorInput,
     partition_claims::UnitPartitionTransition,
     relay_repartition::InstalledRegistrations,
+    state_left_behind::ToldOfStateLeftBehind,
     swap_stops::{ForcedRecoveryRoutes, SwapStops},
     *,
 };
@@ -528,6 +529,7 @@ impl Runtime {
             gate_relays: Vec::new(),
             forced_recovery_relays: Vec::new(),
             stop_order: crate::registry::SwapStopOrder::default(),
+            state_left_behind: crate::registry::StateLeftBehind::default(),
         };
         Box::pin(self.swap_scheduled_nodes(domain, desired.clone(), &change)).await?;
         faults.complete_window_swap_for_relay_capacity_change(node, domain);
@@ -1179,6 +1181,9 @@ impl Runtime {
             local_node_id,
         };
         let mut holds = Vec::new();
+        // A forced recovery went on without this node, so from here on nothing here may confirm a
+        // row into state the change leaves behind.
+        let told = self.tell_of_state_left_behind(domain, &change.state_left_behind);
         let mut stopped =
             Box::pin(self.stop_swap_sources(domain, &revision, stops, &mut journal)).await;
         if stopped.is_ok() {
@@ -1192,7 +1197,7 @@ impl Runtime {
             .await;
         }
         if let Err(error) = stopped {
-            return Err(Box::pin(self.fail_swap(domain, journal, holds, error)).await);
+            return Err(Box::pin(self.fail_swap(domain, journal, told, holds, error)).await);
         }
         self.force_flush_domain(domain);
         // The state the held relays keep changes hands from here on.
@@ -1220,7 +1225,7 @@ impl Runtime {
         } = match replaced {
             Ok(publication) => publication,
             Err(error) => {
-                return Err(Box::pin(self.fail_swap(domain, journal, holds, error)).await);
+                return Err(Box::pin(self.fail_swap(domain, journal, told, holds, error)).await);
             }
         };
         // Nothing of the swap can fail any more, so what this node holds for the units the revision
@@ -1274,23 +1279,27 @@ impl Runtime {
         if routing_published && materialized_routing_changed {
             self.bump_relay_state_epoch(domain);
         }
+        drop(told);
         for hold in holds {
             hold.release();
         }
         Ok(())
     }
 
-    /// Puts back what a failed swap changed, from `journal`, and only then opens every hold the
-    /// swap engaged, so nothing reaches a part between its replacement and its restore. Returns
-    /// the swap's failure, marked when the restore could not put everything back.
+    /// Puts back what a failed swap changed, from `journal`, and takes back what it `told` the
+    /// parts that go on. Only then does it open every hold the swap engaged, so nothing reaches a
+    /// part between its replacement and its restore. Returns the swap's failure, marked when the
+    /// restore could not put everything back.
     async fn fail_swap(
         &self,
         domain: &DomainName,
         journal: EntitySwapJournal,
+        told: ToldOfStateLeftBehind,
         holds: Vec<EntityGateHold>,
         error: Report<RuntimeError>,
     ) -> Report<RuntimeError> {
         let restored = Box::pin(self.restore_entity_swap(domain, journal)).await;
+        drop(told);
         for hold in holds {
             hold.release();
         }

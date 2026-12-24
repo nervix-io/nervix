@@ -19,7 +19,8 @@ use nervix_primitives::{
 
 use super::{
     BranchKey, DomainClockLifecycle, NodeQuiesceCounters, RelayBroadcast, RelayMessage,
-    RelayRecordBatch, RelayRuntimeFanIn, Runtime, RuntimeInputCollectPolicy, RuntimeWake,
+    RelayOwnerOrder, RelayRecordBatch, RelayRuntimeFanIn, Runtime, RuntimeInputCollectPolicy,
+    RuntimeWake, UnitTenure,
     force_flush::DomainForceFlush,
     relay_boundary::{
         RELAY_BUFFER_DIRECTION_CONCRETE, RelayOwnerBatchBranch, RelayOwnerBranchState,
@@ -416,6 +417,7 @@ impl RelayOwnerBranchStep {
         let domain = DomainName::parse("relay_owner").assured("the fixture domain is valid");
         let relay = RelayName::parse("orders").assured("the fixture relay is valid");
         let (ordering, orders) = watch::channel(RelayOwnerOrder::Serve);
+        let (_, tenure) = watch::channel(UnitTenure::Stays);
         let global_metrics = runtime.inner.metrics.resolve_relay_metrics(
             &domain,
             &relay,
@@ -433,6 +435,7 @@ impl RelayOwnerBranchStep {
                     .assured("the fixture parametrizer is valid"),
             ),
             orders,
+            tenure,
         };
         let mut step = Self {
             runtime,

@@ -62,6 +62,10 @@ pub(in crate::runtime) enum RelayRefusal {
     RemoteAdmission,
     #[error("this branch holds no part of the relay")]
     MissingBranchPart,
+    #[error(
+        "another node has gone on from an earlier copy of the state the relay's rows end in here"
+    )]
+    StateLeftBehind,
     #[cfg(feature = "testing")]
     #[error("the fault injector refused the forward")]
     InjectedForwardRefusal,
