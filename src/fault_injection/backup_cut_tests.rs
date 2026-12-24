@@ -1,8 +1,8 @@
 //! Backup cut gate qualification.
 //!
 //! Layer: test harness, outside the product layer order.
-//! - **Owns.** The holds a backup cut gate applies to every cut that reaches it, and cleanup's
-//!   release of existing waiters and gates no cut reached yet.
+//! - **Owns.** The holds a backup cut gate applies to every cut or owner's copy that reaches it,
+//!   and cleanup's release of existing waiters and gates nothing reached yet.
 //! - **Depends on.** The gate's fault controls and the runtime's paused clock.
 //! - **Must not know.** Backup coordination, leases or archive contents.
 
@@ -10,12 +10,13 @@ use std::{collections::BTreeMap, time::Duration};
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    DomainConfig, DomainName, DomainPace, DomainStartPoint, DomainState, DomainStatus,
+    ClusterNodeName, DomainConfig, DomainName, DomainPace, DomainStartPoint, DomainState,
+    DomainStatus,
 };
 use nervix_primitives::{task::JoinHandle, time::Instant};
 use strum::IntoEnumIterator as _;
 
-use super::{BackupCutBoundary, FaultInjection};
+use super::{BackupCopyBoundary, BackupCutBoundary, FaultInjection};
 
 fn domain() -> DomainName {
     DomainName::parse("held").assured("the test domain name is valid")
@@ -54,6 +55,25 @@ fn arriving_cut(faults: &FaultInjection, boundary: BackupCutBoundary) -> JoinHan
     let faults = faults.clone();
     nervix_primitives::task::spawn(async move {
         faults.pause_backup_cut_if_armed(&domain(), boundary).await;
+    })
+}
+
+fn owner(raw: &str) -> ClusterNodeName {
+    ClusterNodeName::parse(raw).assured("the test owner's name is valid")
+}
+
+/// The copy `owner` makes for a cut of the domain reaching `boundary`, on a task of its own.
+fn arriving_copy(
+    faults: &FaultInjection,
+    owner: &ClusterNodeName,
+    boundary: BackupCopyBoundary,
+) -> JoinHandle<()> {
+    let faults = faults.clone();
+    let owner = owner.clone();
+    nervix_primitives::task::spawn(async move {
+        faults
+            .pause_backup_copy_if_armed(&domain(), &owner, boundary)
+            .await;
     })
 }
 
@@ -169,11 +189,17 @@ async fn cleanup_releases_waiting_cuts_at_every_boundary_before_clearing_the_reg
         BackupCutBoundary::Capture,
         Duration::from_secs(300),
     );
+    faults.hold_backup_copy(domain(), owner("node-1"));
+    let copy = arriving_copy(&faults, &owner("node-1"), BackupCopyBoundary::Start);
+    faults
+        .wait_for_held_backup_copy(&domain(), &owner("node-1"))
+        .await;
+    let gates = BackupCutBoundary::iter()
+        .count()
+        .checked_add(1)
+        .assured("a cut has a handful of boundaries");
     let cleanup_started = Instant::now();
-    assert_eq!(
-        faults.release_all_backup_cut_pauses(),
-        BackupCutBoundary::iter().count()
-    );
+    assert_eq!(faults.release_all_backup_cut_pauses(), gates);
     assert!(faults.inner.backup_cut_gates.is_empty());
 
     nervix_primitives::time::timeout(Duration::from_secs(1), async {
@@ -181,6 +207,7 @@ async fn cleanup_releases_waiting_cuts_at_every_boundary_before_clearing_the_reg
             cut.await
                 .assured("cleanup releases the cut waiting at each boundary");
         }
+        copy.await.assured("cleanup releases the held copy too");
         for boundary in BackupCutBoundary::iter() {
             arriving_cut(&faults, boundary)
                 .await
@@ -298,4 +325,74 @@ async fn a_wait_that_ends_while_held_leaves_the_gate_holding_later_waits() {
     later
         .await
         .assured("the later wait continues once the gate is released");
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn a_held_owner_begins_no_copy_while_another_owner_copies() {
+    let faults = FaultInjection::default();
+    let held = owner("node-1");
+    faults.hold_backup_copy(domain(), held.clone());
+    let first = arriving_copy(&faults, &held, BackupCopyBoundary::Start);
+    faults.wait_for_held_backup_copy(&domain(), &held).await;
+
+    let started = Instant::now();
+    let other = owner("node-2");
+    arriving_copy(&faults, &other, BackupCopyBoundary::Start)
+        .await
+        .assured("another owner begins its copy");
+    arriving_copy(&faults, &other, BackupCopyBoundary::End)
+        .await
+        .assured("another owner ends its copy");
+    assert_eq!(started.elapsed(), Duration::ZERO);
+
+    // A backup that runs again under its execution reference asks the owner for another copy.
+    let later = arriving_copy(&faults, &held, BackupCopyBoundary::Start);
+    nervix_primitives::task::yield_now().await;
+    assert!(
+        !first.is_finished() && !later.is_finished(),
+        "a copy of the held owner began while the owner was held"
+    );
+
+    faults.release_backup_copy(&domain(), &held);
+    first.await.assured("the held copy begins once released");
+    later
+        .await
+        .assured("the later held copy begins once released");
+    arriving_copy(&faults, &held, BackupCopyBoundary::Start)
+        .await
+        .assured("a copy begins at once after the release");
+}
+
+#[nervix_primitives::test(start_paused = true)]
+async fn a_watched_owner_is_seen_at_the_end_of_its_copy_and_never_held() {
+    let faults = FaultInjection::default();
+    let watched = owner("node-2");
+    faults.watch_backup_copy(domain(), watched.clone());
+    let seen = {
+        let faults = faults.clone();
+        let watched = watched.clone();
+        nervix_primitives::task::spawn(async move {
+            faults.wait_for_backup_copy(&domain(), &watched).await;
+        })
+    };
+
+    let started = Instant::now();
+    arriving_copy(&faults, &watched, BackupCopyBoundary::Start)
+        .await
+        .assured("a watched owner begins its copy");
+    arriving_copy(&faults, &owner("node-1"), BackupCopyBoundary::End)
+        .await
+        .assured("another owner ends its copy");
+    nervix_primitives::task::yield_now().await;
+    assert!(
+        !seen.is_finished(),
+        "the watch took another owner's copy, or a copy that only began, for the watched one"
+    );
+
+    arriving_copy(&faults, &watched, BackupCopyBoundary::End)
+        .await
+        .assured("a watched owner ends its copy");
+    seen.await
+        .assured("the watch sees the end of the watched owner's copy");
+    assert_eq!(started.elapsed(), Duration::ZERO);
 }

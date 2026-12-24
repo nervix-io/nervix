@@ -3,7 +3,8 @@
 //! Layer: engines and infrastructure.
 //! - **Owns.** Waiting for a new quorum acknowledgement, leadership or retained log room after a
 //!   refused write. Each wait observes retained state before it attempts the write.
-//! - **Depends on.** Raft metrics and the store's retained log accounting.
+//! - **Depends on.** Raft metrics, the write lease they show and the store's retained log
+//!   accounting.
 //! - **Must not know.** Why a proposal is needed, or how a caller decides what to propose.
 
 #![cfg_attr(
@@ -11,9 +12,8 @@
     nervix::layer(engine, reason = "owns consensus proposal progress")
 )]
 
-use openraft::type_config::alias::SerdeInstantOf;
-
 use super::*;
+use crate::write_readiness::WriteLeaseSignal;
 
 /// A refusal that can clear while the same node still leads.
 #[derive(Clone, Copy)]
@@ -59,7 +59,7 @@ pub struct PlacementProposalProgress {
     retained_log_cap: u64,
     metrics: WatchReceiverOf<TypeConfig, RaftMetrics<TypeConfig>>,
     tenure: Option<LeaderTenure>,
-    acknowledged: Option<SerdeInstantOf<TypeConfig>>,
+    lease: WriteLeaseSignal,
     purged: Option<u64>,
 }
 
@@ -84,7 +84,7 @@ impl PlacementProposalProgress {
             retained_log_cap,
             metrics,
             tenure: None,
-            acknowledged: None,
+            lease: WriteLeaseSignal::NotLeading,
             purged: None,
         };
         progress.before_attempt();
@@ -95,7 +95,7 @@ impl PlacementProposalProgress {
     pub fn before_attempt(&mut self) {
         let metrics = self.metrics.borrow_and_update();
         self.tenure = LeaderTenure::observed(&metrics);
-        self.acknowledged = metrics.last_quorum_acked;
+        self.lease = WriteLeaseSignal::observed(&metrics, &metrics.id);
         self.purged = metrics.purged.as_ref().map(|log_id| log_id.index);
     }
 
@@ -113,7 +113,8 @@ impl PlacementProposalProgress {
                 }
                 let unblocked = match block {
                     PlacementProposalBlock::Quorum => {
-                        metrics.last_quorum_acked != self.acknowledged
+                        WriteLeaseSignal::observed(&metrics, &metrics.id)
+                            .clears_refusal_under(self.lease)
                     }
                     // Raft reports the durable purge after the store updates its byte count.
                     // Truncation on another leader leaves this tenure and wakes the branch above.

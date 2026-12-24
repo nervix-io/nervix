@@ -1038,7 +1038,7 @@ pub(in crate::application) async fn run_partition_topology_watchers(
     loop {
         nervix_primitives::task::consume_budget().await;
         // Registers for the schedule before reading it; the leadership watch counts every server
-        // state it has not returned yet.
+        // state after its subscription that it has not returned yet.
         let inputs = SupervisorInputs {
             schedule: *schedule_rx.borrow_and_update(),
             leadership: topology.leader_tenure(),

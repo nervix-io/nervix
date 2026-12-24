@@ -12,6 +12,7 @@
 )]
 
 use super::*;
+use crate::runtime::DomainClockLifecycle;
 
 impl Runtime {
     #[cfg_attr(
@@ -67,7 +68,11 @@ impl Runtime {
 
     /// Takes over what the partitions of the previous count still hold for this one, in one turn:
     /// has them forget the branches this owner already took over, then claims every key their
-    /// catalogs name.
+    /// catalogs name. An owner outside a transition has nothing to take over.
+    ///
+    /// While this node's capture holds the domain of `clock`, no pass begins, and one under way
+    /// ends with the key in hand: the capture waits for the turn, and the domain's pause for the
+    /// capture.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -76,7 +81,22 @@ impl Runtime {
                       still hold for this one"
         )
     )]
-    pub(super) async fn claim_moved_keys(&self, service: &Arc<ParametrizerPartitionService>) {
+    pub(super) async fn claim_moved_keys(
+        &self,
+        service: &Arc<ParametrizerPartitionService>,
+        clock: &DomainClockLifecycle,
+    ) {
+        #[cfg(feature = "testing")]
+        self.inner
+            .fault_injection
+            .hold_partition_takeover_if_armed(
+                &service.subject.domain,
+                &partition_key(&service.subject).entity.node,
+            )
+            .await;
+        if clock.is_held_for_capture() {
+            return;
+        }
         let turn = nervix_primitives::expect_lint!(
             nervix::sync_acquisition,
             "one turn per maintenance tick of a transition covers the whole pass, so whoever \
@@ -89,13 +109,18 @@ impl Runtime {
             // that holds for each key of the table during the whole pass, and no move copies the
             // owner before the pass ends. A schedule can add a follower meanwhile, which asks this
             // owner about a key that its own view does not name yet.
-            OwnerReadiness::Decides(owner) if service.claim_steps_are_settled(&owner, self) => {
+            OwnerReadiness::Decides(owner)
+                if owner.transition.is_some() && service.claim_steps_are_settled(&owner, self) =>
+            {
                 owner.table.clone()
             }
             OwnerReadiness::Decides(_) | OwnerReadiness::Rests | OwnerReadiness::NotOwner => return,
         };
         self.retry_claimed_key_forgets(service, &turn, &table).await;
-        self.reconcile_claim_catalog(service, &turn).await;
+        if clock.is_held_for_capture() {
+            return;
+        }
+        self.reconcile_claim_catalog(service, &turn, clock).await;
     }
 
     /// Asks the partitions this owner took the branches of `table` over from to forget them, where
@@ -143,6 +168,7 @@ impl Runtime {
         &self,
         service: &Arc<ParametrizerPartitionService>,
         turn: &MutexGuard<'_, ()>,
+        clock: &DomainClockLifecycle,
     ) {
         let transition = {
             let owner = nervix_primitives::expect_lint!(
@@ -189,6 +215,10 @@ impl Runtime {
         let mut complete = true;
         for cataloged in catalog.into_keys() {
             nervix_primitives::task::consume_budget().await;
+            if clock.is_held_for_capture() {
+                complete = false;
+                break;
+            }
             let held_here = {
                 let owner = nervix_primitives::expect_lint!(
                     nervix::sync_acquisition,
@@ -200,7 +230,9 @@ impl Runtime {
                     .is_some_and(|owner| owner.registry.contains_key(&cataloged.key))
             };
             let moved = if held_here {
-                nervix_primitives::expect_lint!(
+                // The owner may have no mark that the holder still has to forget this key. Then
+                // only the next read of the catalog repeats a request that failed or was withheld.
+                let forgotten = nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
                     "one already held catalog key is forgotten from its previous partition after \
                      this owner has it",
@@ -211,8 +243,8 @@ impl Runtime {
                         cataloged.holder,
                     ),
                 )
-                .await
-                .is_ok()
+                .await;
+                matches!(forgotten, Ok(FormerPartitionForget::Confirmed))
             } else {
                 nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
@@ -255,7 +287,7 @@ impl Runtime {
         key: &BranchKey,
     ) -> Result<(), RemoteOperationFailure> {
         if let Some(former) = self.claim_partition_key(service, turn, key, None).await? {
-            // The owner keeps its mark until the former partition confirms, so the next tick asks
+            // The owner keeps its mark until the former partition confirms, so the next pass asks
             // again.
             self.forget_claimed_partition_key(service, turn, key, former)
                 .await
@@ -292,6 +324,8 @@ impl Runtime {
                 return;
             }
         };
+        let lifecycle = clock.lifecycle();
+        let mut capture_ends = lifecycle.subscribe_capture_ends();
         // The offers of the registry as branches are created end with this task, so whatever stops
         // or replaces the maintenance ends them too.
         let offers = self.start_partition_lifecycle_offers(service);
@@ -308,18 +342,26 @@ impl Runtime {
             let mut node_save = runtime.inner.node_save.subscribe();
             let mut next_expiration_scan = Instant::now() + scan_interval;
             let mut next_snapshot = Instant::now() + snapshot_interval;
+            let mut next_tick = None::<Instant>;
             loop {
                 if *node_save.borrow() == NodeSave::Saving {
                     break;
                 }
-                nervix_primitives::select! {
+                // A tick is due one interval after the last one ended. Any other wake leaves it due
+                // when it was.
+                let due = *next_tick.get_or_insert_with(|| Instant::now() + maintenance_interval);
+                let capture_ended = nervix_primitives::select! {
                     () = nervix_primitives::declare_timer!(
                         cadence,
                         "Wake for the partition's branch expiry scan or state snapshot",
-                        nervix_primitives::time::sleep(maintenance_interval)
-                    ) => {},
-                    _ = node_save.changed() => {},
-                }
+                        nervix_primitives::time::sleep_until(due)
+                    ) => {
+                        next_tick = None;
+                        false
+                    },
+                    _ = node_save.changed() => false,
+                    _ = capture_ends.changed() => true,
+                };
                 if *node_save.borrow() == NodeSave::Saving {
                     break;
                 }
@@ -328,6 +370,11 @@ impl Runtime {
                 };
                 if service.generation != generation {
                     break;
+                }
+                if capture_ended {
+                    // The keys that this node's capture held back wait for no tick.
+                    runtime.claim_moved_keys(&service, &lifecycle).await;
+                    continue;
                 }
                 let scan_due = Instant::now() >= next_expiration_scan;
                 let snapshot = if scan_due {
@@ -414,7 +461,7 @@ impl Runtime {
                 drop(backup_publication);
                 drop(installed);
                 if in_transition {
-                    runtime.claim_moved_keys(&service).await;
+                    runtime.claim_moved_keys(&service, &lifecycle).await;
                 }
             }
         });

@@ -1967,8 +1967,9 @@ A restarting node does not execute the ownership recorded in its own database un
 is caught up with the cluster. On each process start it asks consensus for an admitted runtime state
 through a linearizable read, which confirms the leader's authority with a quorum and returns a
 committed log boundary. The node applies through exactly that boundary before it reads the domain,
-clock-authority, and schedule state it installs, and it retries every half second until that read
-succeeds.
+clock-authority, and schedule state it installs. It asks again after a failed read once the
+leadership changes and, when it could not reach the leader, once a node's availability or a
+connection changes. No timer paces it.
 
 After admission, the control plane converts the committed schedule into a complete typed execution
 revision before runtime installation. Running and stopped domains use that same revision for local
@@ -1977,12 +1978,14 @@ carries are those of the committed Models and unit records. If an installation f
 as applied, and the next attempt plans each domain's change from the schedule that domain's
 execution runs, including a domain the failed attempt had already brought to the revision.
 
-The background installation supervisor retries a failed application on the admission loop's
-half-second cadence without requiring another committed change. Schedule and domain updates wake
-that wait immediately, and each attempt reads the current admitted state. This also recovers from a
-transient construction refusal after catch-up. A successful application waits for the next update;
-shutdown cancels a pending retry wait. The retry does not advance the domain's start generation or
-reissue its commands.
+The background installation supervisor retries an application that failed on this node on the
+admission loop's half-second cadence without requiring another committed change. When this node did
+its part and another node did not, the supervisor retries nothing and
+[waits for the other node's part](./command-completion.md#waiting-for-another-nodes-part). Schedule
+and domain updates wake both waits immediately, and each attempt reads the current admitted state.
+This also recovers from a transient construction refusal after catch-up. A successful application
+waits for the next update; shutdown cancels a pending wait. The retry does not advance the domain's
+start generation or reissue its commands.
 
 Until admission succeeds, the node is live but inert with respect to ownership. Its public listeners and
 its interconnect answer requests, which keeps configured listening entities available on every live
