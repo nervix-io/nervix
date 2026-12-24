@@ -713,8 +713,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
 - Declare an exact amount such as a price or rate as `DECIMAL<p, s>`, with `p` total digits from 1
   to 76 and `s` fractional digits. Each pair is its own type. A client ingestor can supply it in an
   Arrow decimal column, and AVRO and CBOR wire codecs carry it in their native decimal forms.
-  Read [Decimals](../../../docs/src/schemas-and-codecs.md#decimals) for comparisons and the
-  boundaries that refuse the type.
+  For ClickHouse, MongoDB and Iceberg `VALUES`, check the destination's precision and scale for
+  each decimal field and each decimal list element.
+  [Decimal comparisons and supported boundaries](../../../docs/src/schemas-and-codecs.md#decimals) ·
+  [Decimal column rules](../../../docs/src/emitters.md#decimal-columns)
 - For every expression, read `Expression Functions`: `Where Expressions Run` for the functions each
   context allows, `Function Properties` and `Errors` for optional results, sensitivity, and where a
   failure goes, then the section of each operator and function the expression uses. Check that:
