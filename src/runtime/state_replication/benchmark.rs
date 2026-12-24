@@ -318,6 +318,14 @@ impl StateOwner for InProcessStateOwner {
         self.requests.fetch_add(1, AtomicOrdering::Relaxed);
         Ok(self.runtime.branch_checkpoint_listing(lifecycle, after))
     }
+
+    /// No interconnect joins the two runtimes, so nothing carries an acknowledgement.
+    fn acknowledge(
+        &self,
+        _placement: &RuntimeStatePlacement,
+        _revision: nervix_models::CheckpointRevision,
+    ) {
+    }
 }
 
 impl ReplicaCatchUpBenchmark {

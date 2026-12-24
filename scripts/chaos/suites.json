@@ -940,6 +940,13 @@
           "run": ["crowded-relays"]
         },
         {
+          "id": "many-rows",
+          "shard": 9,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Node Memory 38",
+          "run": ["many-rows"]
+        },
+        {
           "id": "inferencer-errors",
           "shard": 18,
           "budget_minutes": 8,
@@ -996,7 +1003,7 @@
         },
         {
           "id": "replaced-replica",
-          "shard": 9,
+          "shard": 8,
           "budget_minutes": 10,
           "note": "the chaos reproduction of the copies Sync 01 has a restarted owner give a new replica",
           "run": ["replaced-replica", "--nodes", "3"]

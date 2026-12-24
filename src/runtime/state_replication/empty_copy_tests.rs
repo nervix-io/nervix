@@ -72,7 +72,12 @@ impl Replica {
             },
         );
         let lifecycle = server.runtime.replicated_branch_lifecycle(&list);
-        let owner = RemoteStateOwner::new(server.runtime.clone(), owner, server.local.clone());
+        let owner = RemoteStateOwner::new(
+            server.runtime.clone(),
+            owner,
+            server.local.clone(),
+            lifecycle.clone(),
+        );
         Self {
             server,
             owner,

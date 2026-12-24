@@ -17,6 +17,8 @@ mod node_detection;
 mod presented_certificate;
 #[path = "whole_nodes_turmoil/required_wait.rs"]
 mod required_wait;
+#[path = "whole_nodes_turmoil/returned_owner.rs"]
+mod returned_owner;
 #[path = "../crates/interconnect/tests/simulation/runner.rs"]
 mod runner;
 #[path = "../crates/interconnect/tests/simulation/scenario.rs"]
@@ -490,6 +492,23 @@ fn whole_nodes_deliver_a_checkpoint_offer_across_a_broken_link() {
 }
 
 #[test]
+fn whole_nodes_confirm_a_copy_again_once_its_owner_is_back() {
+    Scenario {
+        name: "a replica acknowledges its copy again once the owner it lost is back",
+        fault_plan: "hold a replica's acknowledgement of a WASM branch's checkpoint, break its \
+                     link to the owner and block gossip about the owner until each drops the \
+                     other, let the acknowledgement end undelivered, then mend the link and \
+                     require the owner to count the copy without a newer checkpoint",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::ReturnedOwner)
+    });
+}
+
+#[test]
 fn whole_nodes_keep_restarted_owner_checkpoints_across_a_partition_and_failover() {
     Scenario {
         name: "a replica follows the current history after its owner restarts behind a broken link",
@@ -895,6 +914,7 @@ enum Check {
     BackupOwnerDeparture,
     Barrier(BarrierFault),
     ReplicaFreshness,
+    ReturnedOwner,
     RestartedOwnerHistory,
     FormerOwnerHistory,
     BranchFollowing,
@@ -1201,6 +1221,7 @@ impl Fixture {
             | Check::BackupOwnerDeparture
             | Check::Placement
             | Check::ReplicaFreshness
+            | Check::ReturnedOwner
             | Check::RestartedOwnerHistory
             | Check::FormerOwnerHistory
             | Check::OneWayLoss(_)
@@ -1304,6 +1325,20 @@ impl Fixture {
             settings.runtime = nervix_server::runtime::RuntimeSettings::resolve(
                 Some(Duration::from_secs(1)),
                 None,
+            )
+            .map_err(|report| io::Error::other(report.into_error()))?;
+        }
+        if check == Check::ReturnedOwner {
+            // The owner waits for exactly one copy, the one whose acknowledgement the plan loses.
+            settings.scheduling = nervix_server::application::SchedulingSettings::resolve(Some(1))
+                .map_err(|report| io::Error::other(report.into_error()))?;
+            // The engine interrupts a guest's call after a stretch of real time. That never passes
+            // within the scenario, so a call yields at the same points in both runs of the seed.
+            settings.runtime.data_plane = nervix_models::DataPlaneSettings::resolve(
+                nervix_models::DataPlaneSettingOverrides {
+                    wasm_epoch_tick_interval: Some(Duration::from_secs(3600)),
+                    ..Default::default()
+                },
             )
             .map_err(|report| io::Error::other(report.into_error()))?;
         }
@@ -1457,6 +1492,16 @@ async fn exercise(
         Check::Placement => return placement_fault_plan(trace, faults, pauses, leader).await,
         Check::ReplicaFreshness => {
             return replica_freshness_plan(trace, [&first, &second, &third], faults, leader).await;
+        }
+        Check::ReturnedOwner => {
+            return returned_owner::returned_owner_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &pauses,
+                &leader,
+            )
+            .await;
         }
         Check::RestartedOwnerHistory => {
             return restarted_owner_history_plan(

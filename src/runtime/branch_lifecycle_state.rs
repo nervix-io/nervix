@@ -167,6 +167,19 @@ impl ReplicatedBranchLifecycle {
         self.passive.load().get(placement).copied()
     }
 
+    /// The newest revision this replica holds of `placement`, which places the entity's branch
+    /// lifecycle or the state of one of its branches. Nothing for a branch that the lifecycle no
+    /// longer names, or whose copy this replica has found only in its store.
+    pub(super) fn held_revision(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> Option<CheckpointRevision> {
+        if matches!(placement.state, RuntimeState::BranchLru { .. }) {
+            return self.latest().map(|held| held.revision());
+        }
+        self.passive_checkpoint(placement)
+    }
+
     /// Record that this replica's store holds revision `lsm` of `placement`, only when the
     /// revision advances.
     pub(super) fn hold_passive_checkpoint(

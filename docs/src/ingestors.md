@@ -2203,9 +2203,10 @@ Kafka partition topology and commits any rebalance through the strongly consiste
 which is persisted through the control-plane Raft/Fjall path. Executing ingestors consume only the
 committed partition assignment.
 
-A commit or start-point reset waits for its replica acknowledgements without a deadline of its own.
-A replica that is slow to acknowledge delays the commit and never fails it, and a replica that
-leaves is replaced by one that catches up and acknowledges. Large native checkpoints use bounded
+A commit or start-point reset waits for its replica acknowledgements for as long as they take, and
+the ingestor reads on once they are there. A slow replica costs time, never a failed commit. When the
+ingestor's node and a replica lose each other before the replica could acknowledge a position, it
+acknowledges once they can reach each other again. Large native checkpoints use bounded
 disk staging and transfer chunks, so checkpoint length is independent of the Bulk memory ceiling.
 
 Offset recovery details:

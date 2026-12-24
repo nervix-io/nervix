@@ -814,7 +814,8 @@ impl KafkaOffsetSnapshotInstaller {
     }
 
     /// Report the installed revision only while this assignment still grants replica authority.
-    /// A poll reuses this report when no transfer is needed, so a lost acknowledgement is retried.
+    /// A synchronization that needs no transfer reports it too, and so does an acknowledgement
+    /// that sets out again because the owner missed it.
     pub(super) fn acknowledged_revision(
         &self,
     ) -> error_stack::Result<nervix_models::CheckpointRevision, StateReplicationError> {

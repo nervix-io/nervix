@@ -391,9 +391,10 @@ and the owner's whole checkpoint waits for the replica's confirmation for as lon
 lives.
 The replica installs a revision newer than the one it holds, synchronizes its storage, and only then
 acknowledges; a replica that already holds the announced revision or a newer one of the same
-generation synchronizes and acknowledges what it holds, so a lost acknowledgement is replaced by the
-next announcement. A reset's generation numbers its checkpoints from one again, so a checkpoint of an
-earlier generation answers for none of them, however high its revision. Each round
+generation synchronizes and acknowledges what it holds. An acknowledgement that an owner missed
+because membership dropped it is sent again once the owner is back. A reset's generation numbers its
+checkpoints from one again, so a checkpoint of an earlier generation answers for none of them,
+however high its revision. Each round
 synchronizes the owner's branch lifecycle before it installs a branch checkpoint, and the
 replica refuses a checkpoint only when that lifecycle does not name the branch, as for an evicted
 branch. A unit that brings its branches back publishes their lifecycle before their first callback,

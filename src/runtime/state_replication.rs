@@ -110,6 +110,7 @@ pub(in crate::runtime) use preparation::{
     PreparedForcedRuntimeStateRecovery, PreparedRuntimeStateSnapshot,
 };
 pub(in crate::runtime) use published_branch_state::PublishedBranchState;
+use replica_acknowledgement::replica_told_to_stop;
 use replica_branch_checkpoints::{BranchStep, Held, ReplicaBranchCheckpoints, StepOutcome};
 #[cfg(all(test, feature = "shuttle"))]
 pub(in crate::runtime) use replica_catch_up::in_process_owner::InProcessOwner;
@@ -491,10 +492,10 @@ impl Runtime {
         if let Held::Revision(held_revision) = held
             && held_revision >= revision
         {
-            // This node already holds the checkpoint, or a newer one, and its earlier
-            // acknowledgement may have been lost: the owner keeps announcing a checkpoint until
-            // this node acknowledges it.
-            self.acknowledge_durable_state_replica(owner.node(), placement, held_revision)
+            // This node already holds the checkpoint, or a newer one, which the owner does not
+            // know yet: an earlier acknowledgement can have ended with the replica task that was
+            // to repeat it.
+            self.acknowledge_durable_state_replica(owner, placement, held_revision)
                 .await?;
             return Ok(held);
         }
@@ -508,14 +509,14 @@ impl Runtime {
                 .stored_replica_checkpoint(placement)
                 .change_context(RuntimeStateOperationError::Persistence)?;
             if let Held::Revision(stored_revision) = stored {
-                self.acknowledge_durable_state_replica(owner.node(), placement, stored_revision)
+                self.acknowledge_durable_state_replica(owner, placement, stored_revision)
                     .await?;
             }
             return Ok(stored);
         };
         Self::require_replica_assignment(owner, placement, lifecycle)?;
         lifecycle.hold_passive_checkpoint(placement, revision);
-        self.acknowledge_state_replica_install(owner.node(), placement, revision);
+        owner.acknowledge(placement, revision);
         Ok(Held::Revision(revision))
     }
 
@@ -541,7 +542,7 @@ impl Runtime {
             && held.revision() >= snapshot.revision()
         {
             return self
-                .acknowledge_durable_state_replica(owner.node(), placement, held.revision())
+                .acknowledge_durable_state_replica(owner, placement, held.revision())
                 .await;
         }
         let snapshot = match self.inner.state_store.as_ref() {
@@ -562,7 +563,7 @@ impl Runtime {
                     let stored_revision = stored.revision();
                     self.install_replica_branch_lru_snapshot(placement, lifecycle, stored)?;
                     return self
-                        .acknowledge_durable_state_replica(owner.node(), placement, stored_revision)
+                        .acknowledge_durable_state_replica(owner, placement, stored_revision)
                         .await;
                 };
                 installed
@@ -573,13 +574,13 @@ impl Runtime {
         let revision = snapshot.revision();
         self.install_replica_branch_lru_snapshot(placement, lifecycle, snapshot)?;
         if self.inner.state_store.is_some() {
-            self.acknowledge_state_replica_install(owner.node(), placement, revision);
+            owner.acknowledge(placement, revision);
         }
         Ok(())
     }
 
-    /// Acknowledge revision `lsm` of `placement` to `source`, once this node's stable storage is
-    /// known to hold what it stored for the placement.
+    /// Acknowledge `revision` of `placement` to `owner`, once this node's stable storage is known
+    /// to hold what it stored for the placement.
     ///
     /// An acknowledgement promises that the checkpoint survives this node, so a node without stable
     /// storage, which only unit tests construct, acknowledges nothing.
@@ -593,7 +594,7 @@ impl Runtime {
     )]
     async fn acknowledge_durable_state_replica(
         &self,
-        source: &ClusterNodeName,
+        owner: &impl StateOwner,
         placement: &RuntimeStatePlacement,
         revision: nervix_models::CheckpointRevision,
     ) -> RuntimeStateResult<()> {
@@ -604,7 +605,7 @@ impl Runtime {
             .synchronize()
             .await
             .change_context(RuntimeStateOperationError::Persistence)?;
-        self.acknowledge_state_replica_install(source, placement, revision);
+        owner.acknowledge(placement, revision);
         Ok(())
     }
 
@@ -640,36 +641,6 @@ impl Runtime {
             .map_err(|error| RuntimeStateOperationError::replication(error.to_string()))?;
         lifecycle.prune_passive_checkpoints(branches);
         Ok(())
-    }
-
-    fn acknowledge_state_replica_install(
-        &self,
-        source: &ClusterNodeName,
-        placement: &RuntimeStatePlacement,
-        revision: nervix_models::CheckpointRevision,
-    ) {
-        let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
-            return;
-        };
-        let source = source.clone();
-        let placement = placement.to_remote();
-        drop(nervix_primitives::task::spawn(async move {
-            if let Err(error) = dispatcher
-                .dispatch(
-                    &source,
-                    Envelope::Control(nervix_interconnect::ControlEnvelope::StateReplicationAck(
-                        nervix_interconnect::StateReplicationAck {
-                            placement,
-                            lineage: revision.lineage,
-                            lsm: revision.lsm,
-                        },
-                    )),
-                )
-                .await
-            {
-                warn!(destination = %source, error = %format_args!("{error:#}"), "failed to acknowledge replicated runtime state checkpoint");
-            }
-        }));
     }
 
     /// Wait for what should make a replica task synchronize again: its first synchronization, the
@@ -2831,6 +2802,7 @@ mod lifecycle;
 mod lifecycle_saves;
 mod owner_requests;
 mod rehearsal;
+mod replica_acknowledgement;
 mod replica_branch_checkpoints;
 mod replica_catch_up;
 mod replica_readiness;

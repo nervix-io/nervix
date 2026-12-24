@@ -1,0 +1,16 @@
+[package]
+description = "Which rows of a relay batch travel next when it goes to another node in parts"
+edition.workspace = true
+license-file.workspace = true
+name = "nervix-relay-slicing"
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+meticulous = { workspace = true }
+nervix-models = { workspace = true }
+
+[dev-dependencies]
+bolero = { workspace = true }

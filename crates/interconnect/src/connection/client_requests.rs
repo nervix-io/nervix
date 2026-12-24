@@ -195,12 +195,23 @@ impl ClientConnection {
                     .send_request(request, end_stream)
                     .map_err(TransportError::from)?
             };
-            if let Some(body) = body
-                && !body.is_empty()
-            {
-                send_body(&mut stream, body).await?;
-            }
-            let response = response.await.map_err(TransportError::from)?;
+            let unsent = match body {
+                Some(body) if !body.is_empty() => send_body(&mut stream, body).await.err(),
+                Some(_) | None => None,
+            };
+            // A peer that refuses a request need not take all of it: it answers in full and then
+            // ends the stream (RFC 9113, section 8.1). The send fails then, and the answer still
+            // stands. Without an answer the send's own failure is the outcome, and the stream that
+            // ended under the send ends this wait at once.
+            let response = match response.await {
+                Ok(response) => response,
+                Err(error) => {
+                    return Err(match unsent {
+                        Some(unsent) => unsent,
+                        None => Report::new(TransportError::from(error)),
+                    });
+                }
+            };
             let status = response.status();
             let declared = declared_length(response.headers(), response_limit)?;
             if !status.is_success() {

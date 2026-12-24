@@ -19408,6 +19408,106 @@ async fn when_remote_acknowledgements_are_released(
     );
 }
 
+/// The way back from a replica to the owner of the state it copied, as a step's text names the two
+/// nodes. Over it the replica acknowledges the copies it holds.
+struct ReplicaAcknowledgementLink {
+    replica: nervix_models::ClusterNodeName,
+    owner: nervix_models::ClusterNodeName,
+}
+
+impl ReplicaAcknowledgementLink {
+    fn named(world: &ScenarioWorld, replica: &str, owner: &str) -> Self {
+        Self {
+            replica: crate::common::cluster::node_name(&expand_placeholders(world, replica)),
+            owner: crate::common::cluster::node_name(&expand_placeholders(world, owner)),
+        }
+    }
+}
+
+/// From now on, `replica` holds back every acknowledgement that tells `owner` which copy of its
+/// state it holds, until a later step releases them.
+#[when(
+    expr = "every replica acknowledgement node {string} returns to node {string} is held before \
+            it is sent"
+)]
+async fn when_replica_acknowledgements_are_held(
+    world: &mut ScenarioWorld,
+    replica: String,
+    owner: String,
+) {
+    let link = ReplicaAcknowledgementLink::named(world, &replica, &owner);
+    world
+        .fault_injection
+        .hold_replica_acknowledgements(link.replica, link.owner);
+}
+
+#[then(
+    expr = "a replica acknowledgement node {string} returns to node {string} waits before it is \
+            sent"
+)]
+async fn then_replica_acknowledgement_is_held(
+    world: &mut ScenarioWorld,
+    replica: String,
+    owner: String,
+) {
+    let link = ReplicaAcknowledgementLink::named(world, &replica, &owner);
+    nervix_primitives::time::timeout(
+        Duration::from_secs(60),
+        world
+            .fault_injection
+            .wait_for_held_replica_acknowledgement(&link.replica, &link.owner),
+    )
+    .await
+    .unwrap_or_else(|error| {
+        panic!(
+            "no replica acknowledgement from node '{}' to node '{}' waited before it was sent: \
+             {error}",
+            link.replica.as_str(),
+            link.owner.as_str()
+        )
+    });
+}
+
+#[when(
+    expr = "every replica acknowledgement node {string} returns to node {string} is released to \
+            be sent"
+)]
+async fn when_replica_acknowledgements_are_released(
+    world: &mut ScenarioWorld,
+    replica: String,
+    owner: String,
+) {
+    let link = ReplicaAcknowledgementLink::named(world, &replica, &owner);
+    world
+        .fault_injection
+        .release_replica_acknowledgements(&link.replica, &link.owner);
+}
+
+#[then(
+    expr = "a replica acknowledgement node {string} returned to node {string} ended undelivered"
+)]
+async fn then_replica_acknowledgement_ended_undelivered(
+    world: &mut ScenarioWorld,
+    replica: String,
+    owner: String,
+) {
+    let link = ReplicaAcknowledgementLink::named(world, &replica, &owner);
+    nervix_primitives::time::timeout(
+        Duration::from_secs(60),
+        world
+            .fault_injection
+            .wait_for_undelivered_replica_acknowledgement(&link.replica, &link.owner),
+    )
+    .await
+    .unwrap_or_else(|error| {
+        panic!(
+            "no replica acknowledgement from node '{}' to node '{}' ended undelivered: {error}",
+            link.replica.as_str(),
+            link.owner.as_str()
+        )
+    });
+}
+
 /// Opens a gap for `missing` in the live view `observer`'s acknowledgement watchers read, holds it
 /// until one of those watchers has read it, and closes it again: the run of `missing` was absent
 /// for exactly one look, as a failure detector that briefly suspects a slow node leaves it.
@@ -45992,6 +46092,7 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                 world.fault_injection.release_all_wasm_checkpoint_pauses();
                 world.fault_injection.release_all_ingestor_intake_pauses();
                 world.fault_injection.release_all_iceberg_staging_removals();
+                world.fault_injection.release_all_replica_acknowledgements();
                 // A step that failed while any semaphore was held full leaves no node's work parked
                 // behind its shutdown.
                 world.fault_injection.release_all_execution();

@@ -149,7 +149,7 @@ async fn observed_remote_owner(
             None,
         )
         .expect("the published identity places the branch lifecycle");
-    let owner = RemoteStateOwner::new(runtime, node, named("node-2"));
+    let owner = RemoteStateOwner::new(runtime, node, named("node-2"), Arc::default());
     (owner, placement, directory)
 }
 
