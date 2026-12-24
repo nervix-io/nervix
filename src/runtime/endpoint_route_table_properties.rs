@@ -213,19 +213,18 @@ fn chosen_keys(bits: u8) -> Vec<HttpRouteKey> {
 
 /// One of the endpoints a client can tell apart, by the lowest two bits of `selection`.
 fn definition(selection: u8) -> RoutedEndpoint {
-    let kind = match selection % 4 {
-        0 => nervix_models::EndpointKind::Http,
-        1 => nervix_models::EndpointKind::Websockets {
+    match selection % 4 {
+        0 => RoutedEndpoint::Http,
+        1 => RoutedEndpoint::Websockets {
             signaling_protocol: None,
         },
-        2 => nervix_models::EndpointKind::Websockets {
+        2 => RoutedEndpoint::Websockets {
             signaling_protocol: Some(signaling("first")),
         },
-        _ => nervix_models::EndpointKind::Websockets {
+        _ => RoutedEndpoint::Websockets {
             signaling_protocol: Some(signaling("second")),
         },
-    };
-    RoutedEndpoint { kind }
+    }
 }
 
 /// A JSON signaling protocol without steps, compiled anew as every domain execution does.
@@ -478,9 +477,8 @@ impl Reference {
             }
             (ReferenceOccupancy::Reseated(_), EndpointType::Websockets) => Found::Reseated,
             (ReferenceOccupancy::Departed(_), EndpointType::Websockets)
-            | (ReferenceOccupancy::Vacated, EndpointType::Http | EndpointType::Websockets) => {
-                Found::Ended
-            }
+            | (ReferenceOccupancy::Vacated, EndpointType::Http | EndpointType::Websockets)
+            | (_, EndpointType::Prometheus) => Found::Ended,
         }
     }
 
@@ -956,7 +954,7 @@ impl TableCheck {
             if let Some(next) = domains.get(&stayed.domain)
                 && next.published
                 && let Some(next) = next.endpoints.get(&key)
-                && next.kind.endpoint_type() == stayed.definition.kind.endpoint_type()
+                && next.endpoint_type() == stayed.definition.endpoint_type()
             {
                 stayed.definition = next.clone();
             }
@@ -992,7 +990,7 @@ impl TableCheck {
         if let Some(owner) = self.reference.owner(key)
             && domains.contains(&owner.domain)
         {
-            transports.insert(owner.domain, owner.definition.kind.endpoint_type());
+            transports.insert(owner.domain, owner.definition.endpoint_type());
         }
         let mut intakes = BTreeSet::new();
         for index in self.reference.reached(key) {
@@ -1062,11 +1060,8 @@ impl TableCheck {
             };
             let owner = owner.assured("a published route has an owner");
             let expected = &owner.definition;
-            assert_eq!(route.endpoint_type(), expected.kind.endpoint_type());
-            match (
-                route.signaling_protocol(),
-                expected.kind.signaling_protocol(),
-            ) {
+            assert_eq!(route.endpoint_type(), expected.endpoint_type());
+            match (route.signaling_protocol(), expected.signaling_protocol()) {
                 (Some(actual), Some(expected)) => {
                     assert!(Arc::ptr_eq(actual, expected.compiled()), "{key:?}");
                 }

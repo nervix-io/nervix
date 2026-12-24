@@ -161,15 +161,17 @@ impl Arbitrary<'_> {
         let name = self.name();
         let on_vhost = self.name();
         let path = format!("/{}", self.string());
-        let kind = if self.entropy.flag() {
-            EndpointKind::Http
-        } else {
-            let signaling_protocol = if self.entropy.flag() {
-                Some(self.name())
-            } else {
-                None
-            };
-            EndpointKind::Websockets { signaling_protocol }
+        let kind = match self.entropy.up_to(2) {
+            0 => {
+                let signaling_protocol = if self.entropy.flag() {
+                    Some(self.name())
+                } else {
+                    None
+                };
+                EndpointKind::Websockets { signaling_protocol }
+            }
+            1 => EndpointKind::Http,
+            _ => EndpointKind::Prometheus,
         };
         CreateEndpoint {
             labels: Default::default(),
