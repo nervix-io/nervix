@@ -6,7 +6,7 @@
 //! - **Must not know.** Client retry scheduling or archive representations.
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_consensus::LeadershipObservation;
+use nervix_consensus::{DomainReadConflict, LeadershipObservation};
 use nervix_recovery::Discarded as _;
 
 use super::*;
@@ -135,6 +135,37 @@ async fn a_cut_budget_expiry_keeps_its_terminal_failure_when_the_lease_was_last_
             .contains("phase=mutation_lease, elapsed=30s")
     );
     assert!(response.message.contains("could not confirm its lease"));
+    drop(service);
+    drop(registry);
+    std::fs::remove_dir_all(path).discarded("the throwaway database may already be gone");
+}
+
+#[nervix_primitives::test]
+async fn a_live_cut_whose_domain_never_held_still_fails_with_the_last_change() {
+    let TestService {
+        service,
+        registry,
+        path,
+    } = build_test_service(false).await;
+    let domain = DomainName::parse("capture").assured("the test domain is valid");
+    let report = Report::new(DomainReadConflict::Schedule(domain.clone())).change_context(
+        BackupError::CaptureTimeout {
+            domain,
+            phase: CutPhase::DomainRecheck,
+            elapsed: Duration::from_secs(60),
+            phase_elapsed: Duration::from_millis(3),
+            completed: CompletedPhases::default(),
+        },
+    );
+    let response = service
+        .backup_error_response(&test_execution_reference(), report)
+        .await;
+    assert_eq!(response.disposition, CommandDisposition::Failed);
+    assert_eq!(
+        response.message,
+        "backup failed: timed out waiting to capture domain 'capture': phase=domain_recheck, \
+         elapsed=60s, phase_elapsed=3ms, completed=[]: domain 'capture' schedule changed"
+    );
     drop(service);
     drop(registry);
     std::fs::remove_dir_all(path).discarded("the throwaway database may already be gone");

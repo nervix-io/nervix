@@ -395,10 +395,12 @@ async fn an_owner_that_is_back_learns_of_the_newest_copy_its_replica_holds() {
     let mut nodes = ReplicaAndOwner::connected().await;
     let placement = branch_placement(&nodes.runtime);
     let lifecycle = Arc::new(ReplicatedBranchLifecycle::default());
+    let (_stop, stopping) = watch::channel(false);
     let owner = RemoteStateOwner::new(
         nodes.runtime.clone(),
         nodes.owner.clone(),
         lifecycle.clone(),
+        stopping,
     );
     nodes.hold_acknowledgements();
     nodes.release_acknowledgements();
@@ -435,10 +437,12 @@ async fn an_acknowledgement_waiting_for_its_owner_ends_with_the_replica_task() {
     let nodes = ReplicaAndOwner::connected().await;
     let placement = branch_placement(&nodes.runtime);
     let lifecycle = Arc::new(ReplicatedBranchLifecycle::default());
+    let (_stop, stopping) = watch::channel(false);
     let owner = RemoteStateOwner::new(
         nodes.runtime.clone(),
         nodes.owner.clone(),
         lifecycle.clone(),
+        stopping,
     );
     nodes.hold_acknowledgements();
     nodes.release_acknowledgements();

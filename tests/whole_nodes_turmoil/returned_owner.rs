@@ -5,7 +5,7 @@
 //!
 //! Outside the layer order: a harness. It may name any layer, and no product code may name it.
 //!
-//! - **Owns.** The graph whose WASM processor saves a guest checkpoint after every record, its
+//! - **Owns.** The graph whose WASM processor saves its guest's state after every record, its
 //!   placement on two nodes, and the plan that loses the acknowledgement of one checkpoint.
 //! - **Depends on.** The whole-node fixture's faults, the harness controls of gossip and of a
 //!   replica's acknowledgements, the checked-in counting guest, and client sessions.
@@ -24,22 +24,22 @@ use nervix_client_core::{Client, ProducerOutcome};
 use nervix_models::{ClientProducerLimits, ClusterNodeName, ParseAsType, SchemaField};
 use nervix_primitives::{
     sync::StdArc,
-    task::{AbortOnDropHandle, consume_budget, spawn},
+    task::consume_budget,
     time::{sleep, timeout},
 };
 use nervix_server::ConfiguredFaultInjection;
 
 use super::{
     Fault, FaultRequest, NODES, POLL, READY, SemanticTrace, WORKSPACE, command, domain, host_name,
-    mpsc, request, wait_for_status_line,
+    mpsc, request, upload, wait_for_status_line,
 };
 
 /// The directory whose guest counts the records of its branch and saves that count after each. The
 /// chaos suite uploads the same file, and `just test-chaos-wasm-fixture` holds it to the guest ABI.
 const COUNTING_GUEST: &str = "scripts/chaos/fixtures/wasm/processors";
 
-/// A counting guest that saves one checkpoint after every record. The guest declares the fields of
-/// its record and the name of the relay it emits to.
+/// A counting guest whose state is saved after every record. The guest declares the fields of its
+/// record and the name of the relay it emits to.
 const COUNTING_GRAPH: &str = "
     CREATE SCHEMA event (
         event_id STRING, branch_name STRING, sequence I64, branch_index I64, dedup_key STRING,
@@ -124,7 +124,8 @@ pub(super) async fn returned_owner_plan(
     );
 
     pauses.hold_replica_acknowledgements(replica_node.clone(), owner_node.clone());
-    let waiting = begin_publishing(session, 2);
+    // No record waits for a copy, so this one is answered while the acknowledgement is held.
+    publish(session, 2).await?;
     timeout(
         READY,
         pauses.wait_for_held_replica_acknowledgement(&replica_node, &owner_node),
@@ -170,10 +171,6 @@ pub(super) async fn returned_owner_plan(
     request(faults, Fault::Mend(owner, replica)).await?;
     pauses.restore_gossip_for_node(&owner_node);
     wait_until_confirmed(session, replica, "second", RETURN_BOUND).await?;
-    timeout(RETURN_BOUND, waiting)
-        .await
-        .map_err(|_| io::Error::other("the confirmed second record was never answered"))?
-        .map_err(io::Error::other)??;
     trace.record(
         "observer",
         format!(
@@ -202,20 +199,8 @@ async fn start_counting_graph(
     command(session, "CREATE UNPACED DOMAIN replay_domain;").await?;
     session.set_domain(Some(domain())).await;
     command(session, "CREATE RESOURCE counting_guest;").await?;
-    let uploaded = session
-        .upload_resource_from_directory(
-            "counting_guest",
-            Path::new(WORKSPACE).join(COUNTING_GUEST),
-            |_| {},
-        )
-        .await
-        .map_err(|report| io::Error::other(report.into_error()))?;
-    if !uploaded.succeeded() {
-        return Err(io::Error::other(format!(
-            "the counting guest was not uploaded: {}",
-            uploaded.message
-        )));
-    }
+    let guest = Path::new(WORKSPACE).join(COUNTING_GUEST);
+    upload(session, "counting_guest", &guest).await?;
     command(session, "BEGIN;").await?;
     command(session, COUNTING_GRAPH).await?;
     command(session, "COMMIT;").await?;
@@ -311,13 +296,6 @@ async fn wait_until_confirmed(
              {ordinal} record: {latest:?}"
         ))
     })
-}
-
-/// Sends the record `sequence` from a task of its own, which ends once the record is answered: only
-/// once the checkpoint that covers it is confirmed.
-fn begin_publishing(session: &Client, sequence: i64) -> AbortOnDropHandle<io::Result<()>> {
-    let session = session.clone();
-    AbortOnDropHandle::new(spawn(async move { publish(&session, sequence).await }))
 }
 
 /// Sends one record of the tenant `acme` and waits until it is answered.

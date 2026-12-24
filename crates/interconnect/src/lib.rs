@@ -55,6 +55,7 @@ pub use relay_message_span::{RelayMessagePosition, RelayMessageSpan};
 pub use remote_ack_watch_charge::RemoteAckWatchCharge;
 mod connection;
 mod entropy;
+mod handoff_releases;
 mod health;
 mod held_memory;
 mod identity;
@@ -101,6 +102,9 @@ pub use connection::{
     RelayAdmission, RelayCancellationGuard, RelaySendProgress,
 };
 pub use entropy::TransportEntropy;
+pub use handoff_releases::{
+    HandoffRelease, HandoffReleaseCount, HandoffReleasesAnswer, HandoffReleasesRequest,
+};
 pub use health::{
     HealthProbeAnswer, LossRuling, ProbeEvidence, ProbeFinding, ProbeHistory, ProbeStanding,
     RunProbes, RunStanding,
@@ -174,7 +178,6 @@ pub use settings::{
 };
 pub use wasm_state::{
     CoordinateWasmStateResetRequest, CoordinateWasmStateResetResponse,
-    DescribeInheritedWasmStateRequest, DescribeInheritedWasmStateResponse,
     RecoverWasmProcessorStateRequest, RecoverWasmProcessorStateResponse,
     WasmStateResetRuntimeAction, WasmStateResetRuntimeRequest, WasmStateResetRuntimeResponse,
     WasmStateResetTarget,
@@ -1192,15 +1195,7 @@ pub struct DescribeMetricsRequest {
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DescribeMetricsResponse {
-    pub result: Result<DescribeMetricsEnvelope, RemoteOperationFailure>,
-}
-
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DescribeMetricsEnvelope {
-    pub metrics: Vec<String>,
-    pub checkpoints: Vec<nervix_models::WasmCheckpointInspection>,
-    /// What the guests of each unit the answering node executes hold, for a WASM processor.
-    pub guests: Vec<nervix_models::WasmUnitGuests>,
+    pub result: Result<Vec<String>, RemoteOperationFailure>,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -2173,4 +2168,7 @@ pub use state_inspection::{
 };
 
 mod wasm_state_inspection;
-pub use wasm_state_inspection::{ReadWasmStatePage, WasmStatePageFrame};
+pub use wasm_state_inspection::{
+    DescribeWasmProcessorUnits, ReadWasmStatePage, WasmProcessorDescriptionFrame,
+    WasmStatePageFrame,
+};

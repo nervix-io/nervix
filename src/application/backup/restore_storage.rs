@@ -133,8 +133,9 @@ impl SessionServiceImpl {
         StagingRound::Done
     }
 
-    /// Reclaim the chunk sets at `addresses`, whose last holds were released, when bulk memory has
-    /// room for the working set. A reclamation that fails is reported; the next input runs another.
+    /// Reclaim the chunk sets at `addresses`, whose last holds were released or whose headers a
+    /// purge removed, when bulk memory has room for the working set. A reclamation that fails is
+    /// reported; the next input runs another.
     pub(in crate::application) async fn reclaim_released_copies(
         &self,
         addresses: &BTreeSet<Vec<u8>>,

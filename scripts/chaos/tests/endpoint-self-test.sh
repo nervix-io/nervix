@@ -54,9 +54,8 @@ expect_setup_rejection 'endpoints fault is validated' '--fault for endpoints mus
 expect_setup_rejection 'one node supports only restart faults' 'owner-crash requires --nodes 3' \
     "${chaos_dir}/run-baseline.sh" --scenario endpoints --image fixture --nodes 1 --fault owner-crash
 
-# Ten HTTP records: the peer route is withdrawn for records 4 to 6. Record 5 is first answered 503
-# with an outcome the endpoint could not decide, record 8 first loses its connection; each is then
-# accepted, so both may reach an output twice.
+# Ten HTTP records. Record 5 is first answered 503 with an outcome the endpoint could not decide,
+# record 8 first loses its connection; each is then accepted, so both may reach the output twice.
 http_input="${tmp_dir}/http-input.ndjson"
 jq -nc 'range(1; 11) as $s | {event_id: ("run-http-\($s)"), sequence: $s, content: ("chaos-endpoint-http-payload-\($s)")}' \
     >"${http_input}"
@@ -72,48 +71,35 @@ http_attempts="${tmp_dir}/http-attempts.ndjson"
     jq -nc '{kind: "http_attempt", sequence: 8, attempt: 1, target: "nervix-2:8080", status: 200}'
     jq -nc '{kind: "http_finished", produced: 10}'
 } >"${http_attempts}"
-phases="${tmp_dir}/phases.json"
-jq -n '{withdrawn_after: 3, reshared_after: 6}' >"${phases}"
-primary_output="${tmp_dir}/primary.ndjson"
-jq -c '.' "${http_input}" >"${primary_output}"
-jq -c 'select(.sequence == 5)' "${http_input}" >>"${primary_output}"
-peer_output="${tmp_dir}/peer.ndjson"
-jq -c 'select(.sequence <= 3 or .sequence > 6)' "${http_input}" >"${peer_output}"
-jq -c 'select(.sequence == 8)' "${http_input}" >>"${peer_output}"
+http_output="${tmp_dir}/http-output.ndjson"
+jq -c '.' "${http_input}" >"${http_output}"
+jq -c 'select(.sequence == 5)' "${http_input}" >>"${http_output}"
 
 http_verdict() {
-    local domain="$1"
-    local output="$2"
-    local attempts="${3:-${http_attempts}}"
-    local phase_file="${4:-${phases}}"
-    "${verifier}" http --domain "${domain}" --attempts "${attempts}" --input "${http_input}" \
-        --output "${output}" --phases "${phase_file}" --result "${tmp_dir}/result.json"
+    local output="$1"
+    local attempts="${2:-${http_attempts}}"
+    "${verifier}" http --attempts "${attempts}" --input "${http_input}" --output "${output}" \
+        --result "${tmp_dir}/result.json"
 }
 
-expect_pass 'primary output of every accepted record' http_verdict primary "${primary_output}"
+expect_pass 'output of every accepted record' http_verdict "${http_output}"
 jq -e '.verdict == "pass" and .records == 10 and .accepted == 10 and .delivered == 11
        and .uncertain_attempts == 2 and .permitted_repeats == 1' "${tmp_dir}/result.json" >/dev/null \
-    || fail "the primary verdict summary is wrong: $(cat "${tmp_dir}/result.json")"
-expect_pass 'peer output outside its withdrawal' http_verdict peer "${peer_output}"
-jq -e '.withdrawn_records == 3 and .bound_records == 7' "${tmp_dir}/result.json" >/dev/null \
-    || fail "the peer verdict did not count its withdrawn records: $(cat "${tmp_dir}/result.json")"
+    || fail "the http verdict summary is wrong: $(cat "${tmp_dir}/result.json")"
 
-jq -c 'select(.sequence != 2)' "${primary_output}" >"${tmp_dir}/lost.ndjson"
-expect_failure 'a lost accepted record' 'accepted records missing from the primary output: [2]' \
-    http_verdict primary "${tmp_dir}/lost.ndjson"
-{ cat "${peer_output}"; jq -c 'select(.sequence == 4)' "${http_input}"; } >"${tmp_dir}/withdrawn.ndjson"
-expect_failure 'a record served while withdrawn' 'never accepted while bound reached it: [4]' \
-    http_verdict peer "${tmp_dir}/withdrawn.ndjson"
-{ cat "${primary_output}"; jq -c 'select(.sequence == 1)' "${http_input}"; } >"${tmp_dir}/repeated.ndjson"
+jq -c 'select(.sequence != 2)' "${http_output}" >"${tmp_dir}/lost.ndjson"
+expect_failure 'a lost accepted record' 'accepted records missing from the output: [2]' \
+    http_verdict "${tmp_dir}/lost.ndjson"
+{ cat "${http_output}"; jq -c 'select(.sequence == 1)' "${http_input}"; } >"${tmp_dir}/repeated.ndjson"
 expect_failure 'a repeat without an uncertain attempt' 'repeated without an uncertain attempt: [1]' \
-    http_verdict primary "${tmp_dir}/repeated.ndjson"
-jq -c 'if .sequence == 7 then .content = "altered" else . end' "${primary_output}" >"${tmp_dir}/altered.ndjson"
+    http_verdict "${tmp_dir}/repeated.ndjson"
+jq -c 'if .sequence == 7 then .content = "altered" else . end' "${http_output}" >"${tmp_dir}/altered.ndjson"
 expect_failure 'an altered record' 'differs from the record sent: [7]' \
-    http_verdict primary "${tmp_dir}/altered.ndjson"
-{ cat "${primary_output}"; jq -nc '{event_id: "run-http-11", sequence: 11, content: "never sent"}'; } \
+    http_verdict "${tmp_dir}/altered.ndjson"
+{ cat "${http_output}"; jq -nc '{event_id: "run-http-11", sequence: 11, content: "never sent"}'; } \
     >"${tmp_dir}/unsent.ndjson"
-expect_failure 'a record no attempt sent' 'never accepted while bound reached it: [11]' \
-    http_verdict primary "${tmp_dir}/unsent.ndjson"
+expect_failure 'a record no attempt sent' 'records the route never accepted reached it: [11]' \
+    http_verdict "${tmp_dir}/unsent.ndjson"
 
 jq -c 'select(.sequence != 10 or .kind != "http_attempt")' "${http_attempts}" >"${tmp_dir}/abandoned-attempts.ndjson"
 {
@@ -122,36 +108,29 @@ jq -c 'select(.sequence != 10 or .kind != "http_attempt")' "${http_attempts}" >"
              outcome: {outcome: "not_admitted", cause: "busy"}}'
     jq -nc '{kind: "http_abandoned", sequence: 10, attempts: 1}'
 } >"${tmp_dir}/abandoned.ndjson"
-jq -c 'select(.sequence != 10)' "${primary_output}" >"${tmp_dir}/without-ten.ndjson"
+jq -c 'select(.sequence != 10)' "${http_output}" >"${tmp_dir}/without-ten.ndjson"
 expect_failure 'a record never accepted' 'never answered with HTTP 200: [10]' \
-    http_verdict primary "${tmp_dir}/without-ten.ndjson" "${tmp_dir}/abandoned.ndjson"
+    http_verdict "${tmp_dir}/without-ten.ndjson" "${tmp_dir}/abandoned.ndjson"
 expect_failure 'an abandoned record' 'abandoned at their deadline: [10]' \
-    http_verdict primary "${tmp_dir}/without-ten.ndjson" "${tmp_dir}/abandoned.ndjson"
-expect_failure 'a refused record that was still delivered' 'never accepted while bound reached it: [10]' \
-    http_verdict primary "${primary_output}" "${tmp_dir}/abandoned.ndjson"
+    http_verdict "${tmp_dir}/without-ten.ndjson" "${tmp_dir}/abandoned.ndjson"
+expect_failure 'a refused record that was still delivered' 'records the route never accepted reached it: [10]' \
+    http_verdict "${http_output}" "${tmp_dir}/abandoned.ndjson"
 jq -c 'select(.kind != "http_finished")' "${http_attempts}" >"${tmp_dir}/unfinished.ndjson"
 expect_failure 'a client that stopped early' 'did not reach the end of its input' \
-    http_verdict primary "${primary_output}" "${tmp_dir}/unfinished.ndjson"
+    http_verdict "${http_output}" "${tmp_dir}/unfinished.ndjson"
 {
     jq -c 'select(.kind != "http_finished")' "${http_attempts}"
     jq -nc '{kind: "http_attempt", sequence: 9, attempt: 1, target: "nervix-3:8080", status: 404}'
     jq -nc '{kind: "http_finished", produced: 10}'
-} >"${tmp_dir}/withdrawn-answer.ndjson"
-expect_failure 'a bound route answering 404' 'answered HTTP 404 for records [9]' \
-    http_verdict primary "${primary_output}" "${tmp_dir}/withdrawn-answer.ndjson"
-{ cat "${primary_output}"; jq -c 'select(.sequence == 9)' "${http_input}"; } >"${tmp_dir}/refused-repeat.ndjson"
+} >"${tmp_dir}/unrouted-answer.ndjson"
+expect_failure 'the route answering 404' 'the route answered HTTP 404 for records [9]' \
+    http_verdict "${http_output}" "${tmp_dir}/unrouted-answer.ndjson"
+{ cat "${http_output}"; jq -c 'select(.sequence == 9)' "${http_input}"; } >"${tmp_dir}/refused-repeat.ndjson"
 expect_failure 'a 404 is an answer that refuses admission' 'repeated without an uncertain attempt' \
-    http_verdict primary "${tmp_dir}/refused-repeat.ndjson" "${tmp_dir}/withdrawn-answer.ndjson"
-
-expect_setup_rejection 'the http verdict needs a domain' '--domain must be primary or peer' \
-    "${verifier}" http --attempts "${http_attempts}" --input "${http_input}" --output "${primary_output}" \
-    --phases "${phases}" --result "${tmp_dir}/result.json"
-jq -n '{withdrawn_after: 20, reshared_after: 30}' >"${tmp_dir}/late-withdrawal.json"
-expect_failure 'a withdrawal after the last record' 'no record exercised the withdrawn peer route' \
-    http_verdict peer "${peer_output}" "${http_attempts}" "${tmp_dir}/late-withdrawal.json"
-jq -n '{withdrawn_after: 6, reshared_after: 6}' >"${tmp_dir}/empty-withdrawal.json"
-expect_setup_rejection 'a withdrawal must hold records' 'the phases do not match their contract' \
-    http_verdict peer "${peer_output}" "${http_attempts}" "${tmp_dir}/empty-withdrawal.json"
+    http_verdict "${tmp_dir}/refused-repeat.ndjson" "${tmp_dir}/unrouted-answer.ndjson"
+expect_setup_rejection 'the http verdict needs its attempts' 'the client attempts are missing or empty' \
+    "${verifier}" http --attempts "${tmp_dir}/missing.ndjson" --input "${http_input}" \
+    --output "${http_output}" --result "${tmp_dir}/result.json"
 
 # Five frames: the retained connection sends 1 and 2 and, after its source was replaced, the probe
 # 3, which the endpoint refuses with 1013; the new connection sends 4 and 5.

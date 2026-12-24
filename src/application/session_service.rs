@@ -225,6 +225,8 @@ pub(in crate::application) struct SessionServiceInner {
     pub(in crate::application) subscription_sampler: SubscriptionSampler,
     pub(in crate::application) interconnect: Transport,
     pub(in crate::application) drain_peers: super::entity_gate::DrainPeers,
+    /// The ends of the holds this node coordinates or takes part in, which go on while it saves.
+    pub(in crate::application) hold_endings: super::entity_gate::HoldEndings,
     /// The runs of state changes other nodes asked this node for.
     pub(in crate::application) state_change_runs: super::state_change::StateChangeRuns,
     /// The exchanges this node keeps open with other nodes for its revision barriers, shared by
@@ -393,6 +395,11 @@ pub(in crate::application) fn create_registry_error_response(
         RegistryError::IngestorEndpointTypeMismatch { endpoint, .. } => failed_at(
             format!("{err}"),
             find_identifier_span(query, &ModelName::from(endpoint)),
+        ),
+        // The vhost that claims another domain's hostname is what the statement got wrong.
+        RegistryError::HostnameServedByAnotherDomain { vhost, .. } => failed_at(
+            format!("{err}"),
+            find_identifier_span(query, &ModelName::from(vhost)),
         ),
         // The refused key is the frame beneath the binding's context.
         RegistryError::IngestorClientConfig { client, .. }

@@ -138,7 +138,7 @@ jq -e '.status == "unreadable"' "${tmp_dir}/no-answer.json" >/dev/null \
 cat >"${tmp_dir}/wasm.jsonl" <<'JSONL'
 {"type":"read","statement":0,"entity":{"domain":"tenant","kind":"WasmProcessor","name":"chaos_counter"},"unit_count":1}
 {"type":"unit","unit":{"unit":"Single","wasm":{"branches":[]}}}
-{"type":"branch","unit":"Single","entry":{"checkpoint":{"committed_revision":5}},"continuation":"position"}
+{"type":"branch","unit":"Single","entry":{"checkpoint":{"published_revision":5}},"continuation":"position"}
 JSONL
 wasm_page() {
     jq -cs -L "${chaos_dir}" 'include "wasm-state-records"; wasm_state_page'
@@ -152,8 +152,8 @@ wasm_page() {
 {
     cat "${tmp_dir}/wasm.jsonl"
     printf '%s\n' '{"type":"complete","counts":{"branches":1,"rows":0,"bytes":0},"continuation":null}'
-} | wasm_page | jq -e '.outcome == "page" and .counts.branches == 1 and .units[0].wasm.branches[0].checkpoint.committed_revision == 5' >/dev/null \
-    || fail 'the record stream did not give the verifier the completed checkpoint'
+} | wasm_page | jq -e '.outcome == "page" and .counts.branches == 1 and .units[0].wasm.branches[0].checkpoint.published_revision == 5' >/dev/null \
+    || fail 'the record stream did not give the verifier the completed branch entry'
 
 # Passing evidence: node-3 owned the state with node-2 as its replica, was killed, and node-2 took
 # it over. node-3 restarted in incarnation 14 while node-2 kept the state.
@@ -285,7 +285,7 @@ foreign="$(spec_for correlator recovered node-2 12 '["node-3"]' \
     | jq -c '.units[0].rows += [{section: "left", branch: "beta", fields: {event_id: "x", branch_name: "beta", sequence: 99, received_at: 1}}]')"
 expect_failure 'a correlator holding a row its input never carried' 'holds beta/99 in left' recovered \
     "${foreign}" "${evidence}/recovered/reads/correlator"
-expect_failure 'a milestone guest page without both checkpoints' 'lists 0 guest checkpoints' milestone \
+expect_failure 'a milestone guest page without both branches' 'lists the guest state of 0 branches' milestone \
     '{"family":"wasm","units":[{"unit":"single","owner":"node-3","replicas":["node-2"],"origin":{"node":"node-3","incarnation":13,"stage":"live"},"rows":[]}]}' \
     "${evidence}/milestone/reads/wasm"
 expect_failure 'a WASM page served by a node other than its owner' 'was served by node-1, not by its owner node-2' recovered \
@@ -375,7 +375,7 @@ reply_report_first() {
 capture_dir="${tmp_dir}/capture"
 mkdir -p "${capture_dir}"
 compose_warning='time="2026-12-10T18:00:00Z" level=warning msg="Found orphan containers"'
-# The guest's page with both checkpoints, as JSON Lines records.
+# The guest's page with both branches, as JSON Lines records.
 jq -n --argjson spec "$(spec_for wasm milestone node-3 13 '["node-2"]')" -f "${fixture}" \
     | jq -c -f "${chaos_dir}/tests/wasm-state-record-fixture.jq" >"${capture_dir}/wasm-records.jsonl"
 # A JSON Lines read refused after it wrote its first records. The CLI reports the typed refusal on
@@ -436,7 +436,10 @@ expect_read 'a refusal whose report comes first' window reply_report_first \
 expect_read 'a JSON Lines refusal reported on stderr after its records' wasm reply_wasm_refused_after_records \
     '.status == "rejected" and .rejection == "deadline" and .cli_status == 1' 'Error: transaction inspection failed'
 expect_read 'a JSON Lines page with Compose output inside its records' wasm reply_wasm_page \
-    '.status == "page" and ([.units[].wasm.checkpoints[].committed_revision] == [5, 6])' 'level=warning'
+    '.status == "page" and ([.units[].wasm.checkpoints[].published_revision] == [5, 6])
+     and all(.units[].wasm.checkpoints[]; .persisted_revision == .published_revision
+             and .replicas == [{node: "node-2", replicated_revision: .published_revision}]
+             and .latest_save_failed == false)' 'level=warning'
 grep -Fxq 'http://nervix-1:47391 SHOW RELAY chaos_profiles MATERIALIZED STATE record FORMAT JSON;' "${tmp_dir}/cli-requests.txt" \
     || fail "a read did not reach the selected node with its statement: $(cat "${tmp_dir}/cli-requests.txt")"
 grep -Fxq 'http://nervix-1:47391 SHOW WASM PROCESSOR chaos_counter STATE FORMAT JSONL;' "${tmp_dir}/cli-requests.txt" \

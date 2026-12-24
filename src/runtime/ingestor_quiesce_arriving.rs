@@ -35,12 +35,16 @@ pub(in crate::runtime) enum ArrivingQuiesceIntake {
 }
 
 impl IngestorQuiesceControl {
-    /// What intake does with an answer that arrives as it is read, under the decision in effect
-    /// before its body is read. A suspension lets an answer that met it in flight stream, as it
-    /// lets a payload in hand dispatch; a pause that drops, sheds or rejects drops or rejects the
-    /// answer and counts it, as it would the answer read whole.
-    pub(in crate::runtime) fn arriving_intake(&self) -> ArrivingQuiesceIntake {
-        let IngestorQuiesceDecision::Quiesced { handling, .. } = self.decision() else {
+    /// What intake does with an answer that arrives as it is read, under `decided`, the decision in
+    /// effect before its body is read. A suspension lets an answer that met it in flight stream, as
+    /// it lets a payload in hand dispatch; a pause that drops, sheds or rejects drops or rejects
+    /// the answer and counts it, as it would the answer read whole.
+    pub(in crate::runtime) fn arriving_intake(
+        &self,
+        decided: &IngestorQuiesceObservation,
+    ) -> ArrivingQuiesceIntake {
+        let IngestorQuiesceDecision::Quiesced { handling, .. } = decided.publication.decision
+        else {
             return ArrivingQuiesceIntake::Stream;
         };
         match handling {
@@ -91,16 +95,18 @@ mod tests {
                 overflow: IngestQuiesceOverflow::DropNewest,
             },
         );
-        assert_eq!(buffering.arriving_intake(), ArrivingQuiesceIntake::Stream);
+        let arriving =
+            |control: &IngestorQuiesceControl| control.arriving_intake(&control.observation());
+        assert_eq!(arriving(&buffering), ArrivingQuiesceIntake::Stream);
         buffering.engage(IngestorQuiesceCause::EntityHold);
         assert_eq!(
-            buffering.arriving_intake(),
+            arriving(&buffering),
             ArrivingQuiesceIntake::Retain { max_size: 128 }
         );
         assert_eq!(buffering.counters().dropped_total, 0);
         // Memory pressure never adds buffered bytes: it sheds what arrives.
         buffering.engage(IngestorQuiesceCause::MemoryPressure);
-        assert_eq!(buffering.arriving_intake(), ArrivingQuiesceIntake::Dropped);
+        assert_eq!(arriving(&buffering), ArrivingQuiesceIntake::Dropped);
         assert_eq!(buffering.counters().dropped_total, 1);
 
         let suspending = test_ingestor_quiesce_control(
@@ -111,7 +117,7 @@ mod tests {
         );
         suspending.engage(IngestorQuiesceCause::EntityHold);
         assert_eq!(
-            suspending.arriving_intake(),
+            arriving(&suspending),
             ArrivingQuiesceIntake::Stream,
             "an answer that met a suspension in flight streams, as a payload in hand dispatches"
         );
