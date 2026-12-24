@@ -167,11 +167,11 @@ ort = { workspace = true, features = [
   "tracing",
   "webgpu",
 ] }
-# The scripted gRPC receiver writes a status with a RetryInfo detail through the crates the OTEL
-# connector reads one with.
 playwright-rs = { workspace = true }
+# The scripted OTLP receiver encodes gRPC status details with the same Prost API as the connector.
 prost = { workspace = true }
 pulsar = { workspace = true }
+pulsar-prost = { workspace = true }
 rcgen = { workspace = true }
 rcgen-pq = { workspace = true, features = ["aws_lc_rs", "pem"] }
 # The interconnect fixture issues ML-DSA-65 certificates. Other scenario fixtures use the workspace

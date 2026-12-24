@@ -850,6 +850,8 @@ pulsar = { git = "https://github.com/nervix-io/pulsar-rs.git", rev = "8e600fb8f2
   "compression",
   "tokio-rustls-runtime",
 ] }
+# The Pulsar batch fixture encodes messages with the Prost version the fork generated them with.
+pulsar-prost = { package = "prost", version = "0.13.5" }
 # The general TLS fixtures use the certificate and signing-key inputs of rcgen 0.13.
 rcgen = { version = "0.13", default-features = false, features = [
   "aws_lc_rs",

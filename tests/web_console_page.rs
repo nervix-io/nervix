@@ -123,7 +123,7 @@ impl<'a> LoadingConsole<'a> {
                 let failure = request
                     .failure()
                     .unwrap_or_else(|| "Chrome names no cause".to_string());
-                noted.lock().note(request.url(), &failure);
+                noted.lock().note(&request.url(), &failure);
                 Ok(())
             }
         })
