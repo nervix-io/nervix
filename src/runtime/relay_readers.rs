@@ -6,7 +6,8 @@
 //!   reader's unread share of it, the counts of unread batches a drain reads, the handle a runtime
 //!   reader takes its batches through, and how long a reader's registration lives.
 //! - **Depends on.** The relay channel's places and inboxes, relay batches with their
-//!   acknowledgement shares, and a node's quiesce counters.
+//!   acknowledgement shares, a node's quiesce counters, and where the branches of a reader keep the
+//!   batches that each of them reads for itself.
 //! - **Must not know.** How a batch got into the relay, which node owns the relay, or what a reader
 //!   does with a batch.
 //!
@@ -30,10 +31,16 @@
     )
 )]
 
-use nervix_primitives::sync::blocking::OnceLock;
-use nervix_relay_channel::{HandedOver, Inbox, Next, Place};
+use nervix_primitives::{
+    sync::blocking::OnceLock,
+    task::{TaskTracker, TaskTrackerToken},
+};
+use nervix_relay_channel::{Inbox, Next, Place};
 
-use super::*;
+use super::{
+    relay_branch_readers::{ReaderBranches, UnattendedBranches},
+    *,
+};
 use crate::runtime_drain_count::DrainCount;
 
 /// A batch a branch's part of a relay stored once. It holds one share of every acknowledgement for
@@ -187,6 +194,9 @@ struct UnreadShare {
     /// Where the batch counts as unread. A session subscription holds up no drain, so its share
     /// counts nowhere.
     counted: Option<BacklogEntry>,
+    /// The waits that last until the reader took the batch or gave it up. They hear of it last, so
+    /// whoever waited finds the batch counted where it went.
+    held_up: Vec<TaskTrackerToken>,
 }
 
 /// What a reader's share of a batch tells its records' sources when the reader never takes the
@@ -204,6 +214,7 @@ impl UnreadShare {
         let batch = StoredBatch::for_reader(self.stored, self.mode);
         drop(self.place);
         drop(self.counted);
+        drop(self.held_up);
         batch
     }
 
@@ -216,6 +227,7 @@ impl UnreadShare {
             mode,
             place,
             counted,
+            held_up,
         } = self;
         match (mode, answer) {
             (AckMode::Attached, ShareAnswer::Done) => stored.batch.ack_success(),
@@ -225,6 +237,7 @@ impl UnreadShare {
         drop(stored);
         drop(place);
         drop(counted);
+        drop(held_up);
     }
 }
 
@@ -267,6 +280,13 @@ impl UnreadBatch {
     pub(super) fn refuse(self, refusal: &RelayRefusal) {
         self.share().settle(ShareAnswer::NotProcessed(refusal));
     }
+
+    /// Keeps `wait` from ending until the reader took this batch or gave it up.
+    fn hold_up(&mut self, wait: &TaskTracker) {
+        if let Some(share) = &mut self.0 {
+            share.held_up.push(wait.token());
+        }
+    }
 }
 
 impl Drop for UnreadBatch {
@@ -274,6 +294,96 @@ impl Drop for UnreadBatch {
         if let Some(share) = self.0.take() {
             share.settle(ShareAnswer::NotProcessed(&RelayRefusal::ReaderEnded));
         }
+    }
+}
+
+/// The batches one task of a runtime reader has yet to take, in the order they were handed to it.
+#[derive(Debug, Default)]
+pub(super) struct UnreadBatches(Inbox<UnreadBatch>);
+
+impl UnreadBatches {
+    /// Hands the reader `unread`, or gives it back once the hand-over has ended.
+    pub(super) fn push(&self, unread: UnreadBatch) -> Result<(), UnreadBatch> {
+        match self.0.push(unread) {
+            Ok(_) => Ok(()),
+            Err(unread) => Err(unread),
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn poll_take(
+        &self,
+        cx: &std::task::Context<'_>,
+    ) -> std::task::Poll<Option<RelayRecordBatch>> {
+        self.0
+            .poll_next(cx)
+            .map(|unread| unread.map(UnreadBatch::take))
+    }
+
+    pub(super) fn try_take(&self) -> RelayTryRecv<RelayRecordBatch> {
+        match self.0.try_next() {
+            Next::Item(unread) => RelayTryRecv::Batch(unread.take()),
+            Next::Empty => RelayTryRecv::Empty,
+            Next::Ended => RelayTryRecv::Closed,
+        }
+    }
+
+    /// Polls one batch while keeping quiesce accounting continuous across the take: the node counts
+    /// the batch as its work before the relay stops counting it as unread.
+    pub(super) fn poll_take_with_quiesce(
+        &self,
+        cx: &std::task::Context<'_>,
+        counters: Option<&Arc<NodeQuiesceCounters>>,
+    ) -> std::task::Poll<Option<(RelayRecordBatch, Option<NodeQuiesceWorkGuard>)>> {
+        let work = counters.map(|counters| NodeQuiesceWorkGuard::begin(counters.clone()));
+        match self.poll_take(cx) {
+            std::task::Poll::Ready(Some(batch)) => {
+                let work = work.map(NodeQuiesceWorkGuard::for_taken_in_batch);
+                std::task::Poll::Ready(Some((batch, work)))
+            }
+            std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+
+    /// Tries one batch while keeping quiesce accounting continuous across the take.
+    pub(super) fn try_take_with_quiesce(
+        &self,
+        counters: Option<&Arc<NodeQuiesceCounters>>,
+    ) -> RelayTryRecv<(RelayRecordBatch, Option<NodeQuiesceWorkGuard>)> {
+        let work = counters.map(|counters| NodeQuiesceWorkGuard::begin(counters.clone()));
+        match self.try_take() {
+            RelayTryRecv::Batch(batch) => {
+                let work = work.map(NodeQuiesceWorkGuard::for_taken_in_batch);
+                RelayTryRecv::Batch((batch, work))
+            }
+            RelayTryRecv::Empty => RelayTryRecv::Empty,
+            RelayTryRecv::Closed => RelayTryRecv::Closed,
+        }
+    }
+
+    /// Keeps `wait` from ending until what is unread now was taken or given up, however much comes
+    /// after it. The reader takes its batches in order, so the last of them is all there is to wait
+    /// for.
+    pub(super) fn hold_up(&self, wait: &TaskTracker) {
+        self.0.visit_last_unread(|last| last.hold_up(wait));
+    }
+
+    /// Ends the hand-over. The reader still takes what is unread, and sees the end after it.
+    pub(super) fn end(&self) {
+        self.0.end();
+    }
+
+    /// Ends the hand-over, and gives back what the reader has not taken.
+    pub(super) fn end_and_give_back(&self) -> Vec<UnreadBatch> {
+        self.0.end_and_take_unread()
     }
 }
 
@@ -287,58 +397,94 @@ pub(super) enum ReaderEnd {
     Dropped,
 }
 
-/// The registration of one runtime reader of a relay on this node, with the batches it has yet to
-/// take.
+impl ReaderEnd {
+    /// Answers the share of a batch that the reader never takes, because its registration ended so.
+    pub(super) fn answer(self, unread: UnreadBatch) {
+        match self {
+            Self::Gone => unread.refuse(&RelayRefusal::ReaderEnded),
+            Self::Dropped => unread.release_as_done(),
+        }
+    }
+}
+
+/// The registration of one runtime reader of a relay on this node.
 ///
 /// The registration belongs to the graph node that reads rather than to one of its tasks. It lives
-/// for as long as somebody holds an end of it: the task that reads, the plan about to start one, or
-/// a swap that replaces the one by the other. A task that ends within a swap therefore leaves what
-/// it did not take, and the task that replaces it finds it here, in order. Once nobody holds an end
-/// any more, nobody would ever read, so the registration ends and holds back no sender.
+/// for as long as somebody holds an end of it: a task that reads, the plan about to start one, or a
+/// swap that replaces the one by the other. A task that ends within a swap therefore leaves what it
+/// did not take, and the task that replaces it finds it, in order. Once nobody holds an end any
+/// more, nobody would ever read, so the registration ends and holds back no sender.
+///
+/// The batches wait here for a reader with one task for all branches. When each branch of a reader
+/// reads for itself, its batches wait in its own part of the relay, and count here with the others.
+/// Only those of branches this node knows nothing of any more come here then.
 #[derive(Debug)]
-pub(super) struct ReaderInbox {
-    unread: Inbox<UnreadBatch>,
+pub(super) struct ReaderRegistration {
+    unread: UnreadBatches,
     backlog: ReaderBacklog,
     /// How many hold an end of the registration. It never rises again from none.
     holders: AtomicUsize,
-    /// How the registration ended, recorded before the inbox ends. The first end stands.
+    /// How the registration ended, recorded before anybody answers for what it leaves. The first
+    /// end stands.
     end: OnceLock<ReaderEnd>,
+    /// The branches that have batches and no task, when each branch reads for itself.
+    unattended: UnattendedBranches,
 }
 
-impl ReaderInbox {
-    /// Hands the reader its share of `stored`, which occupies `place` until the reader took it. The
-    /// share of a reader whose registration ended is answered here, as that end says.
-    pub(super) fn hand_over(&self, stored: Arc<StoredBatch>, mode: AckMode, place: Option<Place>) {
-        let unread = UnreadBatch(Some(UnreadShare {
+impl ReaderRegistration {
+    /// The reader's share of `stored`, which occupies `place` until the reader took it. It counts as
+    /// unread from here on.
+    pub(super) fn share(
+        &self,
+        stored: Arc<StoredBatch>,
+        mode: AckMode,
+        place: Option<Place>,
+    ) -> UnreadBatch {
+        UnreadBatch(Some(UnreadShare {
             stored,
             mode,
             place,
             counted: Some(self.backlog.enter()),
-        }));
-        let Err(unread) = self.unread.push(unread) else {
-            return;
-        };
-        let end = self
-            .end
-            .get()
-            .verified("a registration records how it ended before its inbox ends");
-        match end {
-            ReaderEnd::Gone => unread.refuse(&RelayRefusal::ReaderEnded),
-            ReaderEnd::Dropped => unread.release_as_done(),
+            held_up: Vec::new(),
+        }))
+    }
+
+    /// Hands the reader its share of `stored` here. The share of a reader whose registration ended
+    /// is answered as that end says.
+    pub(super) fn hand_over(&self, stored: Arc<StoredBatch>, mode: AckMode, place: Option<Place>) {
+        if let Err(unread) = self.unread.push(self.share(stored, mode, place)) {
+            self.give_up(unread);
         }
     }
 
-    /// Ends the registration as `end` says, unless it ended before, and gives back what the reader
-    /// has not taken.
-    pub(super) fn end(&self, end: ReaderEnd) -> Vec<UnreadBatch> {
-        self.end.set(end).discarded(
-            "the registration ended before, and what ended it first decided its batches",
-        );
-        self.unread.end_and_take_unread()
+    /// Answers a share that the reader never takes, as the end of its registration says.
+    pub(super) fn give_up(&self, unread: UnreadBatch) {
+        let end = match self.end.get() {
+            Some(end) => *end,
+            // Whoever let go of the registration last is about to record that nobody reads.
+            None => ReaderEnd::Gone,
+        };
+        end.answer(unread);
     }
 
-    /// Whether nobody reads here any more, although no drop destroyed the reader. A sender that
-    /// just misses the end finds it when it hands its batch over.
+    /// Records that the registration ends as `end` says, and tells whether it had not ended before.
+    /// Whoever ends it answers for everything the reader has not taken, so nobody else has anything
+    /// left to answer.
+    pub(super) fn record_end(&self, end: ReaderEnd) -> bool {
+        self.end.set(end).is_ok()
+    }
+
+    pub(super) fn has_ended(&self) -> bool {
+        self.end.get().is_some()
+    }
+
+    /// Gives back what waits here, for whoever ended the registration to answer.
+    pub(super) fn give_back(&self) -> Vec<UnreadBatch> {
+        self.unread.end_and_give_back()
+    }
+
+    /// Whether nobody reads any more, although no drop destroyed the reader. A sender that just
+    /// misses the end finds it when it hands its batch over.
     pub(super) fn is_gone(&self) -> bool {
         self.end.get() == Some(&ReaderEnd::Gone)
     }
@@ -346,28 +492,15 @@ impl ReaderInbox {
     pub(super) fn backlog(&self) -> &ReaderBacklog {
         &self.backlog
     }
-}
 
-/// What one runtime reader had not taken at one moment. The reader stays free to take it, and its
-/// registration to end.
-#[derive(Debug)]
-pub(super) struct UnreadThen {
-    reader: Arc<ReaderInbox>,
-    end: HandedOver,
-}
-
-impl UnreadThen {
-    pub(super) fn of(reader: &Arc<ReaderInbox>) -> Self {
-        Self {
-            reader: reader.clone(),
-            end: reader.unread.handed_over(),
-        }
+    /// Keeps `wait` from ending until what waits here now was taken or given up.
+    pub(super) fn hold_up(&self, wait: &TaskTracker) {
+        self.unread.hold_up(wait);
     }
 
-    /// Whether none of it waits for the reader any more: the reader took it, or the end of its
-    /// registration gave it up.
-    pub(super) fn is_over(&self) -> bool {
-        self.reader.unread.is_read_through(self.end)
+    /// The branches that have batches and no task that takes them.
+    pub(super) fn unattended(&self) -> &UnattendedBranches {
+        &self.unattended
     }
 }
 
@@ -375,25 +508,36 @@ impl UnreadThen {
 /// reader has not taken is refused then.
 ///
 /// Whoever lets go of one holds no lock of a relay part or a partition and borrows nothing of a
-/// domain's execution: a refusal runs the code of whoever waits for the acknowledgement, and the
-/// last share of a batch ends a use of its part.
+/// domain's execution: a refusal runs the code of whoever waits for the acknowledgement, the last
+/// share of a batch ends a use of its part, and the last end goes over the reader's branches.
 #[derive(Debug)]
-struct ReaderHold(Arc<ReaderInbox>);
+pub(super) struct ReaderHold {
+    registration: Arc<ReaderRegistration>,
+    /// Where the reader's branches keep their batches, when each of them reads for itself.
+    branches: Option<Arc<ReaderBranches>>,
+}
 
 impl ReaderHold {
     /// Holds a new registration, whose batches also count in `relay`, the unread batches of the
     /// whole relay.
-    fn first(relay: Arc<DrainCount>) -> Self {
-        Self(Arc::new(ReaderInbox {
-            unread: Inbox::new(),
-            backlog: ReaderBacklog::new(relay),
-            holders: AtomicUsize::new(1),
-            end: OnceLock::new(),
-        }))
+    pub(super) fn first(relay: Arc<DrainCount>, branches: Option<Arc<ReaderBranches>>) -> Self {
+        Self {
+            registration: Arc::new(ReaderRegistration {
+                unread: UnreadBatches::default(),
+                backlog: ReaderBacklog::new(relay),
+                holders: AtomicUsize::new(1),
+                end: OnceLock::new(),
+                unattended: UnattendedBranches::new(),
+            }),
+            branches,
+        }
     }
 
     /// Holds a registration somebody else holds too, or nothing once nobody does.
-    fn join(registration: &Arc<ReaderInbox>) -> Option<Self> {
+    pub(super) fn join(
+        registration: &Arc<ReaderRegistration>,
+        branches: Option<Arc<ReaderBranches>>,
+    ) -> Option<Self> {
         let joined =
             registration
                 .holders
@@ -409,20 +553,82 @@ impl ReaderHold {
                     },
                 );
         match joined {
-            Ok(_) => Some(Self(registration.clone())),
+            Ok(_) => Some(Self {
+                registration: registration.clone(),
+                branches,
+            }),
             Err(_) => None,
+        }
+    }
+
+    /// The registration, for the list a relay's senders find their readers in.
+    pub(super) fn registration(&self) -> &Arc<ReaderRegistration> {
+        &self.registration
+    }
+
+    /// Ends the registration as the drop that destroys the reader does, and gives back the batches
+    /// the reader has not taken, for the caller to report and to release as done. Those of a relay
+    /// the same drop destroys are not among them: that relay reports what it held.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(lifecycle, reason = "a drop destroys a reader once")
+    )]
+    pub(super) fn depart_releasing(&self) -> Vec<RelayRecordBatch> {
+        let mut departed = Vec::new();
+        self.end(ReaderEnd::Dropped, |unread| {
+            departed.extend(unread.depart());
+        });
+        departed
+    }
+
+    /// Ends the registration as `end` says, unless it ended before, and hands every batch the reader
+    /// has not taken to `answer`.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a registration ends once, with the last task that read through it or with \
+                      the drop that destroys the reader"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "whoever ends a registration answers for each batch it leaves")
+    )]
+    fn end(&self, end: ReaderEnd, mut answer: impl FnMut(UnreadBatch)) {
+        if !self.registration.record_end(end) {
+            return;
+        }
+        for unread in self.registration.give_back() {
+            answer(unread);
+        }
+        if let Some(branches) = &self.branches {
+            branches.give_back(&self.registration, answer);
         }
     }
 }
 
+impl Clone for ReaderHold {
+    fn clone(&self) -> Self {
+        Self::join(&self.registration, self.branches.clone())
+            .assured("this end keeps the registration held")
+    }
+}
+
 impl Drop for ReaderHold {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "an end of a registration goes with the task, the plan or the change that \
+                      held it"
+        )
+    )]
     fn drop(&mut self) {
-        if self.0.holders.fetch_sub(1, Ordering::AcqRel) > 1 {
+        if self.registration.holders.fetch_sub(1, Ordering::AcqRel) > 1 {
             return;
         }
-        for unread in self.0.end(ReaderEnd::Gone) {
-            unread.refuse(&RelayRefusal::ReaderEnded);
-        }
+        self.end(ReaderEnd::Gone, |unread| ReaderEnd::Gone.answer(unread));
     }
 }
 
@@ -433,10 +639,15 @@ impl Drop for ReaderHold {
 pub(super) struct KeptReaders(Vec<ReaderHold>);
 
 impl KeptReaders {
-    /// Holds `registration` too, unless nobody held it any more: such a reader refused its batches,
-    /// and whoever reads next starts with none.
-    pub(super) fn keep(&mut self, registration: &Arc<ReaderInbox>) {
-        if let Some(hold) = ReaderHold::join(registration) {
+    /// Holds `registration` too, whose branches read from `branches` when each reads for itself,
+    /// unless nobody held it any more: such a reader refused its batches, and whoever reads next
+    /// starts with none.
+    pub(super) fn keep(
+        &mut self,
+        registration: &Arc<ReaderRegistration>,
+        branches: Option<Arc<ReaderBranches>>,
+    ) {
+        if let Some(hold) = ReaderHold::join(registration, branches) {
             self.0.push(hold);
         }
     }
@@ -493,6 +704,7 @@ impl SessionInbox {
             mode: AckMode::Detached,
             place,
             counted: None,
+            held_up: Vec::new(),
         }));
         match inbox.unread.push(unread) {
             Ok(ticket) => Some(SessionShare {
@@ -564,31 +776,27 @@ pub(super) enum RelayTryRecv<T> {
     Closed,
 }
 
-/// One runtime reader's end of a relay. One task reads it at a time.
+/// The end of a relay through which one task reads for all branches of its graph node. One task reads
+/// it at a time.
 #[derive(Debug)]
 #[must_use = "a reader's registration ends once nobody holds an end of it"]
 pub(super) struct RelayRuntimeFanIn {
-    registration: ReaderHold,
+    hold: ReaderHold,
 }
 
 impl RelayRuntimeFanIn {
-    /// The one end of a new registration, whose batches also count in `relay`, the unread batches
-    /// of the whole relay.
-    pub(super) fn new(relay: Arc<DrainCount>) -> Self {
-        Self {
-            registration: ReaderHold::first(relay),
-        }
+    pub(super) fn over(hold: ReaderHold) -> Self {
+        Self { hold }
     }
 
-    /// Another end of `registration`, or nothing once nobody holds one.
-    pub(super) fn attach(registration: &Arc<ReaderInbox>) -> Option<Self> {
-        let registration = ReaderHold::join(registration)?;
-        Some(Self { registration })
+    /// The one end of a registration that no list names, whose batches also count in `relay`, the
+    /// unread batches of the whole relay.
+    pub(super) fn unlisted(relay: Arc<DrainCount>) -> Self {
+        Self::over(ReaderHold::first(relay, None))
     }
 
-    /// The registration, for the list a relay's senders find their readers in.
-    pub(super) fn registration(&self) -> &Arc<ReaderInbox> {
-        &self.registration.0
+    fn registration(&self) -> &Arc<ReaderRegistration> {
+        self.hold.registration()
     }
 
     #[cfg(any(test, feature = "benchmarks"))]
@@ -597,33 +805,24 @@ impl RelayRuntimeFanIn {
         std::future::poll_fn(|cx| self.poll_recv(cx)).await
     }
 
+    #[cfg(any(test, feature = "benchmarks"))]
+    pub(super) fn poll_recv(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<RelayRecordBatch>> {
+        self.registration().unread.poll_take(cx)
+    }
+
+    #[cfg(any(test, feature = "benchmarks"))]
     pub(super) fn try_recv(&mut self) -> RelayTryRecv<RelayRecordBatch> {
-        match self.registration().unread.try_next() {
-            Next::Item(unread) => RelayTryRecv::Batch(unread.take()),
-            Next::Empty => RelayTryRecv::Empty,
-            Next::Ended => RelayTryRecv::Closed,
-        }
+        self.registration().unread.try_take()
     }
 
     /// Ends this reader's registration as the drop that destroys the reader does, and gives back
     /// the batches it has not taken, for the caller to report and to release as done. Those of a
     /// relay the same drop destroys are not among them: that relay reports what it held.
     pub(super) fn depart_releasing(&mut self) -> Vec<RelayRecordBatch> {
-        let mut departed = Vec::new();
-        for unread in self.registration().end(ReaderEnd::Dropped) {
-            departed.extend(unread.depart());
-        }
-        departed
-    }
-
-    pub(super) fn poll_recv(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<RelayRecordBatch>> {
-        self.registration()
-            .unread
-            .poll_next(cx)
-            .map(|unread| unread.map(UnreadBatch::take))
+        self.hold.depart_releasing()
     }
 
     pub(super) fn pending_len(&self) -> usize {
@@ -635,22 +834,15 @@ impl RelayRuntimeFanIn {
         self.registration().backlog.clone()
     }
 
-    /// Polls one relay batch while keeping quiesce accounting continuous across the take: the node
-    /// counts the batch as its work before the relay stops counting it as unread.
+    /// Polls one relay batch while keeping quiesce accounting continuous across the take.
     pub(super) fn poll_recv_with_quiesce(
         &mut self,
         cx: &mut std::task::Context<'_>,
         counters: Option<&Arc<NodeQuiesceCounters>>,
     ) -> std::task::Poll<Option<(RelayRecordBatch, Option<NodeQuiesceWorkGuard>)>> {
-        let work = counters.map(|counters| NodeQuiesceWorkGuard::begin(counters.clone()));
-        match self.poll_recv(cx) {
-            std::task::Poll::Ready(Some(batch)) => {
-                let work = work.map(NodeQuiesceWorkGuard::for_taken_in_batch);
-                std::task::Poll::Ready(Some((batch, work)))
-            }
-            std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
-            std::task::Poll::Pending => std::task::Poll::Pending,
-        }
+        self.registration()
+            .unread
+            .poll_take_with_quiesce(cx, counters)
     }
 
     /// Tries one relay batch while keeping quiesce accounting continuous across the take.
@@ -658,15 +850,7 @@ impl RelayRuntimeFanIn {
         &mut self,
         counters: Option<&Arc<NodeQuiesceCounters>>,
     ) -> RelayTryRecv<(RelayRecordBatch, Option<NodeQuiesceWorkGuard>)> {
-        let work = counters.map(|counters| NodeQuiesceWorkGuard::begin(counters.clone()));
-        match self.try_recv() {
-            RelayTryRecv::Batch(batch) => {
-                let work = work.map(NodeQuiesceWorkGuard::for_taken_in_batch);
-                RelayTryRecv::Batch((batch, work))
-            }
-            RelayTryRecv::Empty => RelayTryRecv::Empty,
-            RelayTryRecv::Closed => RelayTryRecv::Closed,
-        }
+        self.registration().unread.try_take_with_quiesce(counters)
     }
 }
 
@@ -677,7 +861,7 @@ impl RelayRuntimeFanIn {
 pub(super) struct ReadersOnlyRelay {
     places: nervix_relay_channel::Places,
     unread: Arc<DrainCount>,
-    readers: nervix_primitives::sync::blocking::Mutex<Vec<Arc<ReaderInbox>>>,
+    readers: nervix_primitives::sync::blocking::Mutex<Vec<Arc<ReaderRegistration>>>,
 }
 
 #[cfg(any(test, feature = "benchmarks"))]
@@ -692,7 +876,7 @@ impl ReadersOnlyRelay {
 
     /// A reader that takes every batch published from now on.
     pub(super) fn new_reader(&self) -> RelayRuntimeFanIn {
-        let reader = RelayRuntimeFanIn::new(self.unread.clone());
+        let reader = RelayRuntimeFanIn::unlisted(self.unread.clone());
         self.readers.lock().push(reader.registration().clone());
         reader
     }

@@ -28,6 +28,7 @@ use nervix_primitives::{sync::blocking, time::uuid_v7};
 
 use super::{
     relay_binding::BranchesOwner,
+    relay_branch_readers::{ReaderBranches, RelayBranchReaders},
     relay_held_messages::RelayHeldMessages,
     relay_part::{PartUse, RelayEnd, RelayPart},
     relay_readers::{KeptReaders, ReaderEnd, RelayRuntimeFanIn, UnreadBatch},
@@ -590,7 +591,7 @@ impl RelayBoundaryFanout {
         nervix_lint,
         nervix::dispatch(reason = "a graph change goes over the parts of one relay unit")
     )]
-    fn visit_parts(&self, unit: &Arc<RelayUnit>, visit: impl Fn(&RelayPart)) {
+    pub(super) fn visit_parts(&self, unit: &Arc<RelayUnit>, mut visit: impl FnMut(&RelayPart)) {
         match &self.0.units {
             RelayUnits::Unparametrized { part, .. } => visit(part.load().as_ref()),
             RelayUnits::Parametrized { .. } => {
@@ -610,7 +611,7 @@ impl RelayBoundaryFanout {
             reason = "a delivery from another node binds to its branch's part once"
         )
     )]
-    fn bind_part(
+    pub(super) fn bind_part(
         &self,
         unit: &Arc<RelayUnit>,
         key: &Option<BranchKey>,
@@ -710,24 +711,14 @@ impl RelayBoundaryFanout {
     pub(super) async fn finishes_what_it_holds(&self) {
         let shared = &self.0.shared;
         shared.transit().hands_on_what_it_holds().await;
-        let taken = shared.unread().observe();
-        let mut unread = Vec::new();
-        shared.readers().unread_now(&mut unread);
+        let unread = TaskTracker::new();
+        shared.readers().hold_up_until_read(&unread);
         for unit in self.units() {
-            unit.readers().unread_now(&mut unread);
+            unit.readers().hold_up_until_read(&unread);
+            self.visit_parts(&unit, |part| part.hold_up_until_read(&unread));
         }
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            // Registered before the readers are looked at, so a batch taken after that ends this
-            // wait.
-            let progressed = taken.signal().notified();
-            taken.synchronize();
-            unread.retain(|unread| !unread.is_over());
-            if unread.is_empty() {
-                return;
-            }
-            progressed.await;
-        }
+        unread.close();
+        unread.wait().await;
     }
 
     /// Closes this node's gates before the whole relay, or before `unit` alone, for what `hold`
@@ -818,6 +809,37 @@ impl RelayBoundaryFanout {
             .register(reader, mode, &self.0.shared.unread)
     }
 
+    /// Registers the graph node `reader` for `unit` of the relay as [`Self::register_unit_reader`]
+    /// does. Each of its branches reads for itself, from its own part of the relay.
+    pub(super) fn register_branch_readers(
+        &self,
+        reader: &NodeRef,
+        mode: AckMode,
+        unit: Unit,
+    ) -> RelayBranchReaders {
+        let branches = self.reader_branches(reader, unit);
+        let unread = &self.0.shared.unread;
+        if unit == Unit::SINGLE {
+            return self
+                .0
+                .shared
+                .readers
+                .register_branches(reader, mode, branches, unread);
+        }
+        self.unit(unit)
+            .readers()
+            .register_branches(reader, mode, branches, unread)
+    }
+
+    /// Where the branches of `reader` in `unit` of the relay keep what each reads for itself.
+    fn reader_branches(&self, reader: &NodeRef, unit: Unit) -> Arc<ReaderBranches> {
+        Arc::new(ReaderBranches::new(
+            reader.clone(),
+            self.clone(),
+            self.unit(unit),
+        ))
+    }
+
     /// The graph nodes that read `unit` of the relay on this node, with how each answers.
     #[cfg(test)]
     pub(super) fn registered_readers(&self, unit: Unit) -> BTreeMap<NodeRef, AckMode> {
@@ -830,71 +852,68 @@ impl RelayBoundaryFanout {
     /// Holds the registration of every reader of the relay on this node in `kept`, for a change that
     /// replaces some of them.
     pub(super) fn keep_readers(&self, kept: &mut KeptReaders) {
-        self.0.shared.readers.keep(kept);
+        self.0
+            .shared
+            .readers
+            .keep(kept, |reader| self.reader_branches(reader, Unit::SINGLE));
         for unit in self.units() {
-            unit.readers().keep(kept);
+            unit.readers()
+                .keep(kept, |reader| self.reader_branches(reader, unit.unit()));
         }
     }
 
     /// Withdraws `reader` from the relay. What it has not taken is refused, because no reader comes
     /// after it here.
     pub(super) fn withdraw_reader(&self, reader: &NodeRef) {
-        Self::refuse_unread(
-            self.0.shared.readers.withdraw(reader, ReaderEnd::Gone),
-            &RelayRefusal::ReaderEnded,
-        );
+        self.end_reader(reader, Unit::SINGLE, ReaderEnd::Gone);
     }
 
     /// As [`Self::withdraw_reader`], for one unit of the relay.
     pub(super) fn withdraw_unit_reader(&self, reader: &NodeRef, unit: Unit) {
-        if unit == Unit::SINGLE {
-            self.withdraw_reader(reader);
-            return;
-        }
-        Self::refuse_unread(
-            self.unit(unit).readers().withdraw(reader, ReaderEnd::Gone),
-            &RelayRefusal::ReaderEnded,
-        );
+        self.end_reader(reader, unit, ReaderEnd::Gone);
     }
 
     /// Withdraws `reader`, which a drop destroys, from the relay. What it has not taken counts as
     /// done, and so does every batch another node still sends it.
     pub(super) fn withdraw_dropped_reader(&self, reader: &NodeRef) {
-        Self::release_unread(self.0.shared.readers.withdraw(reader, ReaderEnd::Dropped));
+        self.end_reader(reader, Unit::SINGLE, ReaderEnd::Dropped);
     }
 
     /// As [`Self::withdraw_dropped_reader`], for one unit of the relay.
     pub(super) fn withdraw_dropped_unit_reader(&self, reader: &NodeRef, unit: Unit) {
-        if unit == Unit::SINGLE {
-            self.withdraw_dropped_reader(reader);
+        self.end_reader(reader, unit, ReaderEnd::Dropped);
+    }
+
+    /// Withdraws `reader` from `unit` as `end` says, and answers what it has not taken, in each of
+    /// its branches when they read for themselves.
+    fn end_reader(&self, reader: &NodeRef, unit: Unit, end: ReaderEnd) {
+        let withdrawn = if unit == Unit::SINGLE {
+            self.0.shared.readers.withdraw(reader, end)
+        } else {
+            self.unit(unit).readers().withdraw(reader, end)
+        };
+        let Some(withdrawn) = withdrawn else {
             return;
+        };
+        for unread in withdrawn.registration.give_back() {
+            end.answer(unread);
         }
-        Self::release_unread(
-            self.unit(unit)
-                .readers()
-                .withdraw(reader, ReaderEnd::Dropped),
-        );
+        match withdrawn.intake {
+            ReaderIntake::Together => {}
+            ReaderIntake::EachBranch => self
+                .reader_branches(reader, unit)
+                .give_back(&withdrawn.registration, |unread| end.answer(unread)),
+        }
     }
 
     /// The input of a reader unit that holds only keys the parametrizer's previous partition count
     /// placed there. No sender finds its registration, so no batch ever comes.
     pub(super) fn dormant_fan_in(&self) -> RelayRuntimeFanIn {
-        RelayRuntimeFanIn::new(self.0.shared.unread.clone())
+        RelayRuntimeFanIn::unlisted(self.0.shared.unread.clone())
     }
 
-    fn refuse_unread(unread: Vec<UnreadBatch>, refusal: &RelayRefusal) {
-        for unread in unread {
-            unread.refuse(refusal);
-        }
-    }
-
-    fn release_unread(unread: Vec<UnreadBatch>) {
-        for unread in unread {
-            unread.release_as_done();
-        }
-    }
-
-    /// Withdraws every runtime reader as `end` says, and gives back what they have not taken.
+    /// Withdraws every runtime reader as `end` says, and gives back what waits for them outside the
+    /// parts, which ended before.
     fn clear_readers(&self, end: ReaderEnd) -> Vec<UnreadBatch> {
         let mut unread = self.0.shared.readers.clear(end);
         for unit in self.units() {
@@ -920,10 +939,11 @@ impl RelayBoundaryFanout {
 
     /// Ends the relay's execution on this node, for the stop or the drop that `end` names.
     ///
-    /// The parts end first: a sender that still comes learns how the relay ended, instead of
-    /// storing a batch for which no reader is left. What the readers here have not taken is
-    /// answered next. The routes to other nodes end last, and each batch that is still on its way
-    /// along one is answered as it comes back.
+    /// The parts end first, and answer what the branches that read for themselves have not taken: a
+    /// sender that still comes learns how the relay ended, instead of storing a batch for which no
+    /// reader is left. What the other readers here have not taken is answered next. The routes to
+    /// other nodes end last, and each batch that is still on its way along one is answered as it
+    /// comes back.
     pub(super) fn end_execution(&self, end: RelayEnd) {
         let units = self.units();
         match &self.0.units {
@@ -949,10 +969,15 @@ impl RelayBoundaryFanout {
         }
         match end {
             RelayEnd::Stopped => {
-                let unread = self.clear_readers(ReaderEnd::Gone);
-                Self::refuse_unread(unread, &RelayRefusal::ServiceLifetimeEnded);
+                for unread in self.clear_readers(ReaderEnd::Gone) {
+                    unread.refuse(&RelayRefusal::ServiceLifetimeEnded);
+                }
             }
-            RelayEnd::Dropped => Self::release_unread(self.clear_readers(ReaderEnd::Dropped)),
+            RelayEnd::Dropped => {
+                for unread in self.clear_readers(ReaderEnd::Dropped) {
+                    unread.release_as_done();
+                }
+            }
         }
         for unit in &units {
             unit.end_routes();

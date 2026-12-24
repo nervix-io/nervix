@@ -452,8 +452,10 @@ impl OneRelayAndNode {
     /// Hands a batch to the relay's readers, as the part that stores a batch does.
     fn hand_to_readers(&self) {
         let stored = StoredBatch::new(Self::batch(), None);
-        for reader in self.fanout.shared().readers().load().readers() {
-            reader.inbox.hand_over(stored.clone(), reader.mode, None);
+        for (_, reader) in self.fanout.shared().readers().load().readers() {
+            reader
+                .registration
+                .hand_over(stored.clone(), reader.mode, None);
         }
     }
 }

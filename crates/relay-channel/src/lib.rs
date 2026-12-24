@@ -18,7 +18,7 @@ pub use channel::{
     Capture, Channel, Leave, Read, Reader, ReaderAccess, Reservation, Reserve, Restore, SavedEntry,
     Send, Sender, Snapshot,
 };
-pub use inbox::{HandedOver, Inbox, Next, Ticket};
+pub use inbox::{Inbox, Next, Ticket};
 pub use places::{Place, Places, PlacesClosed, PlacesUsage, Reserved, TryTake};
 
 #[cfg(test)]

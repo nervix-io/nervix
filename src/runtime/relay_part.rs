@@ -3,8 +3,9 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** The places a branch has in a relay with the line of senders that wait for one, the
-//!   order in which every reader sees the branch's batches, the batches on their way to other
-//!   nodes, the branch's channel to an owner elsewhere, and how long the part stays in its branch.
+//!   order in which every reader sees the branch's batches, the inboxes of the readers whose
+//!   branches each read for themselves, the batches on their way to other nodes, the branch's
+//!   channel to an owner elsewhere, and how long the part stays in its branch.
 //! - **Depends on.** The relay unit's readers and routes, readers' inboxes, the relay channel's
 //!   places, and the branch's container of parts.
 //! - **Must not know.** How a batch is encoded and sent, which gates a sender passed, who decides
@@ -14,10 +15,10 @@
 //! freed place goes to the sender that has waited longest. Everything here is synchronous except the
 //! wait in that line, so a sender may hold the gates' permits while it stores a batch.
 //!
-//! The part belongs to one lifetime of its branch. It is in use while a sender is bound to it, a
-//! delivery is being handled for it or one of its batches has a reader left. When the partition
-//! removed the branch, the part leaves the branch's container with its last use, so a delivery that
-//! arrives late still meets the batches that went before it.
+//! The part belongs to one lifetime of its branch. It is in use while a sender or a task that reads
+//! the branch is bound to it, a delivery is being handled for it or one of its batches has a reader
+//! left. When the partition removed the branch, the part leaves the branch's container with its last
+//! use, so a delivery that arrives late still meets the batches that went before it.
 
 #![cfg_attr(
     nervix_lint,
@@ -38,18 +39,25 @@
 use std::collections::VecDeque;
 
 use nervix_interconnect::{RoutedReader, RoutedSessions, SessionHandOver};
-use nervix_primitives::{sync::blocking, task::TaskTrackerToken};
+use nervix_primitives::{
+    sync::blocking,
+    task::{TaskTracker, TaskTrackerToken},
+};
 use nervix_relay_channel::{Place, Places, PlacesClosed, PlacesUsage, Reserved, TryTake};
 
 use super::{
     parametrizer_partition::BranchStanding,
     relay_ask::SharedRelayBody,
     relay_boundary::RELAY_BUFFER_DIRECTION_CONCRETE,
+    relay_branch_readers::{BranchInbox, BranchReaders},
     relay_held_messages::RelayMessageHold,
-    relay_readers::{SessionInbox, SessionShare, StoredBatch, UnreadBatch},
+    relay_readers::{ReaderRegistration, SessionInbox, SessionShare, StoredBatch, UnreadBatch},
     relay_sending::{NotEntered, Sender},
     relay_transit::RelayTransitStay,
-    relay_unit::{OwnedUnitMetrics, OwnerRoute, RelayUnit, RemoteReaders, RemoteRoute},
+    relay_unit::{
+        LocalReader, OwnedUnitMetrics, OwnerRoute, ReaderIntake, RelayUnit, RemoteReaders,
+        RemoteRoute,
+    },
     *,
 };
 
@@ -82,6 +90,8 @@ struct PartContents {
     ending: PartEnding,
     /// The part of the branch's lifetime before this one, whose last batches go first.
     earlier: Option<RelayPart>,
+    /// What the branch has yet to take for each reader whose branches read for themselves.
+    branch_readers: BranchReaders,
     /// The sessions' shares of the batches that may still hold a place, oldest first.
     sessions: VecDeque<Vec<SessionShare>>,
     /// What each other node that reads this branch has yet to take.
@@ -570,6 +580,7 @@ impl RelayPart {
                 lifetime: PartLifetime::Kept(standing),
                 ending: PartEnding::Running,
                 earlier,
+                branch_readers: BranchReaders::default(),
                 sessions: VecDeque::new(),
                 forwarding: BTreeMap::new(),
                 ingress: None,
@@ -673,8 +684,9 @@ impl RelayPart {
         let relay = unit.relay();
         let place = place.occupy();
         let mut runs = RunsToStart::default();
-        // It outlives the lock below: the last share of a stored batch ends a use of this part.
+        // Both outlive the lock below: the last share of a stored batch ends a use of this part.
         let stored;
+        let mut former = Vec::new();
         {
             let mut contents = self.0.contents.lock();
             if let Some(end) = contents.ending.for_senders() {
@@ -698,18 +710,18 @@ impl RelayPart {
                     readers.extend(of_unit.readers());
                 }
                 Audience::Named { readers: named, .. } => {
-                    for reader in named {
+                    for named in named {
                         let here = of_unit
-                            .get(&reader.node)
-                            .or_else(|| of_relay.get(&reader.node));
+                            .get(&named.node)
+                            .or_else(|| of_relay.get(&named.node));
                         if let Some(reader) = here {
-                            readers.push(reader);
+                            readers.push((&named.node, reader));
                         }
                     }
                 }
             }
             let mut attached = 0_usize;
-            for reader in &readers {
+            for (_, reader) in &readers {
                 if reader.mode == AckMode::Attached {
                     attached = attached
                         .checked_add(1)
@@ -734,10 +746,14 @@ impl RelayPart {
             shared.claimed = true;
             stored = StoredBatch::new(shared, Some(contents.begin_use(self)));
 
-            for reader in readers {
-                reader
-                    .inbox
-                    .hand_over(stored.clone(), reader.mode, Some(place.clone()));
+            for (node, reader) in readers {
+                former.extend(self.hand_to_reader(
+                    &mut contents,
+                    node,
+                    reader,
+                    stored.clone(),
+                    Some(place.clone()),
+                ));
             }
             let hand_over = contents.session_hand_over();
             let sessions_here = match audience {
@@ -795,7 +811,131 @@ impl RelayPart {
                 contents.forget_idle_queues(remote, subscribers);
             }
         }
+        Self::give_up(former);
         Ok(runs)
+    }
+
+    /// Gives `reader`, the registration of the graph node `node`, its share of `stored`. What comes
+    /// back is what an earlier registration of the node left here, for [`Self::give_up`].
+    #[must_use = "the inbox an ended registration left behind is still to be given up"]
+    fn hand_to_reader(
+        &self,
+        contents: &mut PartContents,
+        node: &NodeRef,
+        reader: &LocalReader,
+        stored: Arc<StoredBatch>,
+        place: Option<Place>,
+    ) -> Option<Arc<BranchInbox>> {
+        let registration = &reader.registration;
+        match reader.intake {
+            ReaderIntake::EachBranch if self.is_of_one_branch() => {
+                let unread = registration.share(stored, reader.mode, place);
+                contents
+                    .branch_readers
+                    .hand_over(node, registration, unread)
+            }
+            ReaderIntake::EachBranch | ReaderIntake::Together => {
+                registration.hand_over(stored, reader.mode, place);
+                None
+            }
+        }
+    }
+
+    /// Whether one branch takes every batch here: the branch the part belongs to, or the one
+    /// execution of a relay that is not parametrized. The branches this node knows nothing of any
+    /// more share a part, and no task of one of them would find its batches there.
+    fn is_of_one_branch(&self) -> bool {
+        self.0.branch.is_some() || self.0.unit.branches().is_none()
+    }
+
+    /// Answers what registrations that ended left in this part. It ends uses of the part, so nobody
+    /// holds the part's lock here.
+    fn give_up(former: Vec<Arc<BranchInbox>>) {
+        for inbox in former {
+            inbox.give_up();
+        }
+    }
+
+    /// Attaches a task that reads this branch for the graph node `reader`, whose `registration` the
+    /// task holds. It finds what was handed to the branch before it came.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a branch's task binds to its part of each relay it reads once"
+        )
+    )]
+    pub(super) fn attach_branch_reader(
+        &self,
+        reader: &NodeRef,
+        registration: &Arc<ReaderRegistration>,
+    ) -> Arc<BranchInbox> {
+        let attached = self
+            .0
+            .contents
+            .lock()
+            .branch_readers
+            .attach(reader, registration);
+        if let Some(former) = attached.former {
+            former.give_up();
+        }
+        attached.inbox
+    }
+
+    /// Detaches a task from `inbox`. What it leaves there waits for the branch's next task.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a branch's task leaves its part of each relay it read once"
+        )
+    )]
+    pub(super) fn detach_branch_reader(&self, inbox: &Arc<BranchInbox>) {
+        self.0.contents.lock().branch_readers.detach(inbox);
+    }
+
+    /// Whether the branch has batches here for the graph node `reader` and no task that takes them.
+    pub(super) fn is_unattended(&self, reader: &NodeRef) -> bool {
+        self.0.contents.lock().branch_readers.is_unattended(reader)
+    }
+
+    /// Gives back what this branch has not taken for the graph node `reader`, whose `registration`
+    /// ended.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "the end of a reader's registration goes over its branches once"
+        )
+    )]
+    pub(super) fn end_branch_reader(
+        &self,
+        reader: &NodeRef,
+        registration: &Arc<ReaderRegistration>,
+    ) -> Vec<UnreadBatch> {
+        let ended = self
+            .0
+            .contents
+            .lock()
+            .branch_readers
+            .remove(reader, registration);
+        match ended {
+            Some(inbox) => inbox.give_back(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Keeps `wait` from ending until the tasks that read this branch took what is unread here now,
+    /// or gave it up.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a coordinator's question about what the relay holds goes over its parts once"
+        )
+    )]
+    pub(super) fn hold_up_until_read(&self, wait: &TaskTracker) {
+        self.0.contents.lock().branch_readers.hold_up(wait);
     }
 
     /// The metric series this branch records into while this node owns the relay's unit. A branch
@@ -982,8 +1122,9 @@ impl RelayPart {
     ) {
         let unit = &self.0.unit;
         let by_reader = remote.by_reader();
-        // Dropped after the lock: a batch without a reader left ends a use of this part.
+        // Both outlive the lock below: a batch without a reader left ends a use of this part.
         let mut settled = Vec::new();
+        let mut former = Vec::new();
         {
             let mut contents = self.0.contents.lock();
             let of_relay = unit.relay().readers().load();
@@ -1021,7 +1162,7 @@ impl RelayPart {
                 let mut lost_a_reader = false;
                 for (reader, mode) in readers.iter() {
                     if let Some(local) = of_unit.get(reader).or_else(|| of_relay.get(reader)) {
-                        here.push(local);
+                        here.push((reader, local));
                     } else if let Some(route) = by_reader.get(reader) {
                         elsewhere
                             .entry(route.target())
@@ -1040,7 +1181,7 @@ impl RelayPart {
                 // matched before any of them can be answered.
                 let had = usize::from(batch.recipients.mode() == AckMode::Attached);
                 let mut needs = usize::from(lost_a_reader);
-                for local in &here {
+                for (_, local) in &here {
                     if local.mode == AckMode::Attached {
                         needs = needs
                             .checked_add(1)
@@ -1061,10 +1202,14 @@ impl RelayPart {
                 let waiting_sessions = *sessions == RoutedSessions::ReadAlong
                     && subscribers.contains(&from)
                     && !elsewhere.contains_key(&from);
-                for local in here {
-                    local
-                        .inbox
-                        .hand_over(batch.stored.clone(), local.mode, place.clone());
+                for (reader, local) in here {
+                    former.extend(self.hand_to_reader(
+                        &mut contents,
+                        reader,
+                        local,
+                        batch.stored.clone(),
+                        place.clone(),
+                    ));
                 }
                 for (target, reassigned) in elsewhere {
                     // The sessions of any other node got the batch when it was stored.
@@ -1102,6 +1247,7 @@ impl RelayPart {
             }
         }
         drop(settled);
+        Self::give_up(former);
     }
 
     /// The other nodes for which batches wait here without a run, because the one before ended at a
@@ -1209,8 +1355,9 @@ impl RelayPart {
         }
     }
 
-    /// Ends the part, because the relay ends on this node, and answers what it still has for other
-    /// nodes as `end` says. The readers here ended before, each with what was in its inbox.
+    /// Ends the part, because the relay ends on this node, and answers as `end` says what it still has
+    /// for other nodes and for the readers here whose branches read for themselves. What waits for
+    /// any other reader here is with that reader's registration.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1219,17 +1366,20 @@ impl RelayPart {
         )
     )]
     pub(super) fn end(&self, end: RelayEnd) {
-        let (forwarding, sessions) = {
+        let forwarding;
+        let sessions;
+        let branch_readers;
+        {
             let mut contents = self.0.contents.lock();
             contents.ending = PartEnding::Ended(end);
-            (
-                std::mem::take(&mut contents.forwarding),
-                std::mem::take(&mut contents.sessions),
-            )
-        };
+            forwarding = std::mem::take(&mut contents.forwarding);
+            sessions = std::mem::take(&mut contents.sessions);
+            branch_readers = std::mem::take(&mut contents.branch_readers);
+        }
         // A sender the closed line sends away reads how the relay ended, so that is set before.
         self.0.places.close();
         drop(sessions);
+        branch_readers.end(end);
         for (_, mut queue) in forwarding {
             if let Some(slot) = queue.to_sessions.take() {
                 slot.cancellation().cancel();

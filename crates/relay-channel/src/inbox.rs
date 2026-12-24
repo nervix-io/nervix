@@ -1,8 +1,8 @@
 //! One reader's unread items, in the order they were handed to it.
 //!
 //! Layer: primitives.
-//! - **Owns.** The order of the unread items, the withdrawal of one of them, the reader's wake-up
-//!   and the end of the hand-over.
+//! - **Owns.** The order of the unread items, the withdrawal of one of them, the way to the newest
+//!   of them, the reader's wake-up and the end of the hand-over.
 //! - **Depends on.** The selected blocking lock.
 //! - **Must not know.** What an item is, or who hands items over.
 //!
@@ -35,10 +35,6 @@ pub struct Inbox<T>(Mutex<Unread<T>>);
 /// Names one item that was handed over, so that it can be withdrawn while it is unread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ticket(u64);
-
-/// Names the end of what was handed over to one reader up to some moment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HandedOver(u64);
 
 /// What a reader that does not wait found.
 #[derive(Debug, PartialEq, Eq)]
@@ -196,19 +192,22 @@ impl<T> Inbox<T> {
         self.len() == 0
     }
 
-    /// The end of what was handed over so far.
-    pub fn handed_over(&self) -> HandedOver {
-        HandedOver(self.0.lock().next_number)
-    }
-
-    /// Whether nothing of what was handed over up to `end` is unread any more, however much was
-    /// handed over since.
-    pub fn is_read_through(&self, end: HandedOver) -> bool {
-        let unread = self.0.lock();
-        let oldest = unread.slots.iter().find(|slot| slot.item.is_some());
-        match oldest {
-            Some(slot) => slot.number >= end.0,
-            None => true,
+    /// Lets `visit` change the newest item that is unread, if there is one. The reader takes every
+    /// other item before it.
+    ///
+    /// `visit` runs while the inbox is locked, so it neither waits nor touches the inbox.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies one synchronous change of an unread \
+                                   item; local callback bodies remain checked")
+    )]
+    pub fn visit_last_unread(&self, visit: impl FnOnce(&mut T)) {
+        let mut unread = self.0.lock();
+        for slot in unread.slots.iter_mut().rev() {
+            if let Some(item) = &mut slot.item {
+                visit(item);
+                return;
+            }
         }
     }
 
@@ -316,23 +315,21 @@ mod tests {
     }
 
     #[test]
-    fn what_was_handed_over_is_read_whatever_comes_after_it() {
+    fn the_last_unread_item_is_the_newest_that_nobody_took_or_withdrew() {
         let inbox = Inbox::new();
-        assert!(inbox.is_read_through(inbox.handed_over()));
-        assert!(inbox.push(0).is_ok());
-        let Ok(withdrawn) = inbox.push(1) else {
+        inbox.visit_last_unread(|item| panic!("the empty inbox has no last item, not {item}"));
+        assert!(inbox.push(1).is_ok());
+        assert!(inbox.push(2).is_ok());
+        let Ok(withdrawn) = inbox.push(3) else {
             panic!("the open inbox takes every item");
         };
-        let end = inbox.handed_over();
-        assert!(inbox.push(2).is_ok());
-        assert!(!inbox.is_read_through(end));
-        assert_eq!(inbox.try_next(), Next::Item(0));
-        assert!(!inbox.is_read_through(end), "the second item is unread");
-        assert_eq!(inbox.withdraw(withdrawn), Some(1));
-        assert!(inbox.is_read_through(end));
-        assert!(!inbox.is_read_through(inbox.handed_over()));
-        assert_eq!(inbox.end_and_take_unread(), [2]);
-        assert!(inbox.is_read_through(inbox.handed_over()));
+        assert_eq!(inbox.withdraw(withdrawn), Some(3));
+        inbox.visit_last_unread(|item| *item = 20);
+        assert_eq!(inbox.try_next(), Next::Item(1));
+        inbox.visit_last_unread(|item| *item = 21);
+        assert_eq!(inbox.try_next(), Next::Item(21));
+        inbox.visit_last_unread(|item| panic!("the reader took every item, {item} included"));
+        assert_eq!(inbox.len(), 0);
     }
 
     #[test]

@@ -250,7 +250,7 @@ impl UnitBranches {
         nervix_lint,
         nervix::dispatch(reason = "a graph change goes over the parts of one relay unit")
     )]
-    pub(super) fn visit_parts(&self, unit: &Arc<RelayUnit>, visit: impl Fn(&RelayPart)) {
+    pub(super) fn visit_parts(&self, unit: &Arc<RelayUnit>, mut visit: impl FnMut(&RelayPart)) {
         let after_branches = self.after_branches.lock().clone();
         if let Some(part) = after_branches {
             visit(&part);
@@ -274,7 +274,7 @@ impl UnitBranches {
     fn visit_branch_parts(
         &self,
         unit: &Arc<RelayUnit>,
-        visit: impl Fn(&ParametrizerPartitionService, &RelayPart),
+        mut visit: impl FnMut(&ParametrizerPartitionService, &RelayPart),
     ) {
         while let Some(partition) = self.partition() {
             let visited = partition.visit_relay_parts(&self.owner.0.relay, |part| {

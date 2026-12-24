@@ -318,8 +318,8 @@ impl<'part> Entrance<'part, '_> {
         let of_relay = unit.relay().readers().load();
         let Entering::Readers { readers, .. } = self.entering else {
             let mut a_detached_one_is_gone = false;
-            for reader in of_relay.readers().chain(of_unit.readers()) {
-                if !reader.inbox.is_gone() {
+            for (_, reader) in of_relay.readers().chain(of_unit.readers()) {
+                if !reader.registration.is_gone() {
                     continue;
                 }
                 match reader.mode {

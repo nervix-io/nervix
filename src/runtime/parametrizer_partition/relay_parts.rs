@@ -160,7 +160,7 @@ impl ParametrizerPartitionService {
     pub(in crate::runtime) fn visit_relay_parts(
         &self,
         relay: &NodeRef,
-        visit: impl Fn(&RelayPart),
+        mut visit: impl FnMut(&RelayPart),
     ) -> Result<(), Superseded> {
         let view = {
             let _structure = self.structure.lock();
@@ -200,7 +200,7 @@ impl ParametrizerPartitionService {
         nervix_lint,
         nervix::dispatch(reason = "a graph change goes over the branches of one partition unit")
     )]
-    fn visit_lifetimes(view: &BranchTableView, visit: impl Fn(&BranchParts)) {
+    fn visit_lifetimes(view: &BranchTableView, mut visit: impl FnMut(&BranchParts)) {
         for entry in view.branches.values() {
             let mut current = Some(entry.parts.clone());
             while let Some(parts) = current {
