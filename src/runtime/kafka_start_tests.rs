@@ -390,7 +390,11 @@ fn swap_to_smaller_layout(fixture: &Fixture) -> (Arc<ExecutionRevision>, EntityS
     let held =
         crate::registry::entity_pause_relays_for_schedule(&fixture.schedule.schedule, &entities);
     let change = EntitySwapExecution {
-        stop_order: SwapStopOrder::plan(&fixture.schedule.schedule, &entities, &held),
+        stop_order: crate::registry::SwapStopOrder::plan(
+            &fixture.schedule.schedule,
+            &entities,
+            &held,
+        ),
         entities,
         reassignments: Vec::new(),
         dynamic_updates: Vec::new(),

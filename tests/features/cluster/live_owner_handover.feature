@@ -2,11 +2,11 @@
 Feature: A live node that was declared gone hands over the work it holds rows for
   A node can answer so late that the other nodes think it is gone and move its work elsewhere,
   although it still runs. Once it learns of the move, it lets go of that work. A processor that
-  holds rows then delivers them into the relay it writes into, although the same move takes that
-  relay from the node too: the node closes the relay only after the processor has ended, and gives
-  it up only after the relay has passed the rows on. So the move ends, every row arrives once in its
-  own branch, a source that waits for a row's acknowledgement hears that it completed, and the
-  domain goes on.
+  holds rows, or whose error arm collected some, then delivers them into the relay it writes into,
+  although the same move takes that relay from the node too: the node closes the relay only after the
+  processor has ended, and gives it up only after the relay has passed the rows on. So the move ends,
+  every row arrives once in its own branch, a source that waits for a row's acknowledgement hears
+  that it completed, and the domain goes on.
 
   Scenario Outline: A live node gives up <processor> together with the relay it writes into and delivers the rows it held
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -130,10 +130,11 @@ Feature: A live node that was declared gone hands over the work it holds rows fo
       """
 
     Examples:
-      | processor                            | kind         | body                                                                                                                                                                                                                                       | later_change                                                 |
-      | a junction                           | JUNCTION     | PARAMETRIZED BY by_tenant TO handover_output INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB                                                                                                                                                 | REPLACE ROUTE TO handover_output INHERIT ALL FLUSH IMMEDIATE |
-      | a deduplicator                       | DEDUPLICATOR | DEDUPLICATE ON SCHEMA event_key INHERIT id MAX TIME 10m PARAMETRIZED BY by_tenant TO handover_output INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB                                                                                         | REPLACE ROUTE TO handover_output INHERIT ALL FLUSH IMMEDIATE |
-      | a junction whose own error arm sends | JUNCTION     | COLLECT FOR 1h MAX BATCH SIZE 1MiB FILTER WHERE 10 / input.v > 0 PARAMETRIZED BY by_tenant ON EVALUATION ERROR SEND TO handover_output SET id = input.id, tenant = input.tenant, v = input.v TO handover_other INHERIT ALL FLUSH IMMEDIATE | DROP COLLECT                                                 |
+      | processor                                        | kind         | body                                                                                                                                                                                                                                       | later_change                                                                                                                                                                |
+      | a junction                                       | JUNCTION     | PARAMETRIZED BY by_tenant TO handover_output INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB                                                                                                                                                 | REPLACE ROUTE TO handover_output INHERIT ALL FLUSH IMMEDIATE                                                                                                                |
+      | a deduplicator                                   | DEDUPLICATOR | DEDUPLICATE ON SCHEMA event_key INHERIT id MAX TIME 10m PARAMETRIZED BY by_tenant TO handover_output INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB                                                                                         | REPLACE ROUTE TO handover_output INHERIT ALL FLUSH IMMEDIATE                                                                                                                |
+      | a junction whose own error arm sends             | JUNCTION     | COLLECT FOR 1h MAX BATCH SIZE 1MiB FILTER WHERE 10 / input.v > 0 PARAMETRIZED BY by_tenant ON EVALUATION ERROR SEND TO handover_output SET id = input.id, tenant = input.tenant, v = input.v TO handover_other INHERIT ALL FLUSH IMMEDIATE | DROP COLLECT                                                                                                                                                                |
+      | a junction whose route's error arm collects rows | JUNCTION     | PARAMETRIZED BY by_tenant TO handover_other INHERIT ALL SET v = 10 / input.v FLUSH EACH 1h MAX BATCH SIZE 1MiB ON ANY ERROR SEND TO handover_output SET id = input.id, tenant = input.tenant, v = input.v                                  | REPLACE ROUTE TO handover_other INHERIT ALL SET v = 10 / input.v FLUSH IMMEDIATE ON ANY ERROR SEND TO handover_output SET id = input.id, tenant = input.tenant, v = input.v |
 
   # The node also gives up the list of the branches, whose next keeper the other nodes follow before
   # this node has made the move, and the relay between the two processors, whose reader stays on a

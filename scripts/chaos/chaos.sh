@@ -51,6 +51,7 @@ Usage:
   just chaos run replaced-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run replaced-state --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run held-rows --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run resumed-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run relocated-chain --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run observed-handoff --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run traded-keys --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -283,6 +284,9 @@ held-rows  A burst of notifications out of order from an acknowledged and an una
            source, held by a reorderer whose server is killed before they are due, judged strictly:
            each delivered in its branch's order, twice only when the acknowledged source sent it
            again, which the verdict counts (three-node)
+resumed-owner  A server that is paused until the cluster takes it for lost and moves its work, while it
+               holds the records an error arm collected. It resumes and hands them over, judged
+               strictly: every record delivered exactly once (three-node)
 relocated-chain  Planned moves while readings are on their way to a window: a collecting junction
                  together with the window it feeds, from two servers, and a window alone under a
                  flood, judged by the exact result ledger of each window (three-node)
@@ -395,7 +399,7 @@ case "${command_name}" in
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal \
-                | held-rows | backup-moving-keys)
+                | held-rows | resumed-owner | backup-moving-keys)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             *)

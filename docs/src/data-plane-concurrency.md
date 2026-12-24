@@ -4135,7 +4135,9 @@ finishing. The Shuttle checks of the relay owner's fan-out race the same steps (
 checks](#protocols-and-their-checks)). The three-node `live_owner_handover` Cucumber scenario moves
 a processor that holds rows, and the relays on both sides of it, away from a node that still runs.
 The `graceful_swap_stops` and `node_arm_changes` scenarios retry a change of two parts in a row on
-one and three nodes. Every row comes out once, and its source hears that it completed.
+one and three nodes. Every row comes out once, and its source hears that it completed. The external
+chaos scenario [resumed-owner](cluster-chaos.md#resumed-owner) pauses a node of a packaged cluster
+until the others have replaced it, while an error arm there holds what a junction could not process.
 
 The three-node attached-emitter move scenario injects a stale zero buffered-batch drain report while
 an owner batch is paused. That puts fan-out beside the local swap even when the coordinator's usual
