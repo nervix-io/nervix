@@ -79,8 +79,8 @@ CREATE DEDUPLICATOR grown_dedup
 
 CREATE KAFKA TOPIC EMITTER grown_out
   FROM grown_accepted
-  ATTACHED
   INSTANCES PER PARTITION
+  ATTACHED
   TO grown_destination TOPIC 'chaos_grown_output'
     MODE ACK SEQUENTIAL ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
     ENCODE USING grown_order_json
