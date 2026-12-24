@@ -211,11 +211,8 @@ Feature: A graph node is copied to its replica after a change gives it another i
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA notification (tenant STRING, sent I64, rank I64);
-      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (
-        tenant string, sent integer, rank integer
-      );
-      CREATE WIRE JSON CODEC notification_codec
-        FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE JAQ JSON CODEC notification_codec TO SCHEMA notification
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA notification PARAMETRIZED BY by_tenant;
@@ -236,10 +233,9 @@ Feature: A graph node is copied to its replica after a change gives it another i
       """
     Then the last cluster status owner for scheduled "reorderer" "held_notifications" is saved as placeholder "owner"
     And the first replica for scheduled "reorderer" "held_notifications" in the last cluster status is saved as placeholder "replica"
-    When http payloads are posted in order to node "{{replica}}" with host "changed-order-{{test_id}}.example.com" path "/notifications"
+    When http payload is posted to node "{{replica}}" with host "changed-order-{{test_id}}.example.com" path "/notifications"
       """
-      {"tenant":"acme","sent":1,"rank":9}
-      {"tenant":"beta","sent":1,"rank":9}
+      [{"tenant":"acme","sent":1,"rank":9},{"tenant":"beta","sent":1,"rank":9}]
       """
     Then within "30s" a client of every node sees reorderer "held_notifications" hold 2 rows
     Given reorderer "held_notifications" has complete checkpoints for both branches on replica "{{replica}}" of owner "{{owner}}"
@@ -252,12 +248,11 @@ Feature: A graph node is copied to its replica after a change gives it another i
       quiesce level: ENTITY_PAUSE
       """
     And within "30s" a client of every node sees reorderer "held_notifications" hold 0 rows
-    When http payloads are posted in order to node "{{replica}}" with host "changed-order-{{test_id}}.example.com" path "/notifications"
+    # Both rows of a tenant come in one message, so its branch takes them at once and its first copy
+    # holds both. After two messages, that copy could still lack the second row.
+    When http payload is posted to node "{{replica}}" with host "changed-order-{{test_id}}.example.com" path "/notifications"
       """
-      {"tenant":"acme","sent":2,"rank":8}
-      {"tenant":"beta","sent":2,"rank":6}
-      {"tenant":"acme","sent":3,"rank":7}
-      {"tenant":"beta","sent":3,"rank":5}
+      [{"tenant":"acme","sent":2,"rank":8},{"tenant":"beta","sent":2,"rank":6},{"tenant":"acme","sent":3,"rank":7},{"tenant":"beta","sent":3,"rank":5}]
       """
     Then within "30s" a client of every node sees reorderer "held_notifications" hold 4 rows
     Given reorderer "held_notifications" has complete checkpoints for both branches on replica "{{replica}}" of owner "{{owner}}"
