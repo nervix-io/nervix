@@ -1028,8 +1028,9 @@ explicitly`; read the text as a `STRING` and convert it with [`PARSE`](#scalar-v
 [`parse_datetime`](#reading-text) for a `DATETIME`, or with a [bytes
 function](#bytes-encodings-and-hashes) for `BYTES`. JSON has no duration either, and no function
 reads one from text, so `DURATION`, including as an element, rejects the statement with
-`JSON_VALUE cannot read DURATION, which no JSON value is`. A `DECIMAL`, including as an element,
-rejects the statement with `DECIMAL<p, s>, which a JSON read does not produce`. A value is never
+`JSON_VALUE cannot read DURATION, which no JSON value is`. A decimal, including a list element,
+reads the digits of a JSON number exactly. For example, `JSON_VALUE::<DECIMAL<10, 2>>(input.doc, '$.price')`
+reads `1.99e1` as `19.90` and refuses `19.999`. A value is never
 converted between kinds: a number is not read as text, and text is not read as a number.
 
 | Declared type | Reads | Fails for |
@@ -1038,6 +1039,7 @@ converted between kinds: a number is not read as text, and text is not read as a
 | `STRING` | A JSON string, with its escapes decoded | Every other value, numbers included |
 | An integer type | A JSON number with no fractional part, so `2`, `2.0`, and `2e0` read as `2` | A number with a fractional part, a number outside the type's range, and every value that is not a number |
 | `F64` | A JSON number, as the nearest `F64` | Every value that is not a number |
+| `DECIMAL<p, s>` | A JSON number whose original digits fit the precision and scale exactly | A number with excess nonzero digits or a value of another kind |
 | `F32` | A JSON number, as the nearest `F32` | A number beyond the `F32` range, and every value that is not a number |
 | `VEC<type>` | A JSON array of any length, each element read as `type` | Every value that is not an array, and an array holding an element that `type` does not read |
 | `ARRAY<type, n>` | A JSON array of exactly `n` elements, each read as `type` | Every value that is not an array of `n` elements, and an array holding an element that `type` does not read |

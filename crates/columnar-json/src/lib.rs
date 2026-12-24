@@ -19,9 +19,11 @@
 use std::io;
 
 use arrow_array::{
-    Array, BinaryArray, BooleanArray, DurationNanosecondArray, FixedSizeListArray, Float32Array,
-    Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, ListArray, RecordBatch,
-    StringArray, TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    Array, BinaryArray, BooleanArray, Decimal128Array, Decimal256Array, DurationNanosecondArray,
+    FixedSizeListArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+    ListArray, PrimitiveArray, RecordBatch, StringArray, TimestampNanosecondArray, UInt8Array,
+    UInt16Array, UInt32Array, UInt64Array,
+    types::{ArrowPrimitiveType, DecimalType},
 };
 use arrow_schema::DataType;
 use base64_simd::AsOut as _;
@@ -152,6 +154,8 @@ pub enum JsonWriteError {
     /// The field's form cannot write the duration; the conversion's refusal lies beneath.
     #[error("JSON field '{field}' cannot be written as a DURATION at row {row}")]
     Duration { field: String, row: usize },
+    #[error("JSON field '{field}' contains a decimal outside its declared digits at row {row}")]
+    Decimal { field: String, row: usize },
 }
 
 macro_rules! write_json_bytes {
@@ -184,6 +188,8 @@ enum JsonColumn<'a> {
     I64(&'a Int64Array),
     F32(&'a Float32Array),
     F64(&'a Float64Array),
+    Decimal128(&'a Decimal128Array),
+    Decimal256(&'a Decimal256Array),
     String {
         values: &'a StringArray,
         escapes: JsonEscapeClassification,
@@ -364,6 +370,16 @@ impl<'a> JsonColumn<'a> {
                 elements: Box::new(elements),
             });
         }
+        if let Some(values) = array.as_any().downcast_ref::<Decimal128Array>()
+            && values.scale() >= 0
+        {
+            return Ok(Self::Decimal128(values));
+        }
+        if let Some(values) = array.as_any().downcast_ref::<Decimal256Array>()
+            && values.scale() >= 0
+        {
+            return Ok(Self::Decimal256(values));
+        }
         Err(Report::new(ColumnBuildError::Unsupported(
             array.data_type().clone(),
         )))
@@ -382,6 +398,8 @@ impl<'a> JsonColumn<'a> {
             Self::I64(values) => values.is_null(row),
             Self::F32(values) => values.is_null(row),
             Self::F64(values) => values.is_null(row),
+            Self::Decimal128(values) => values.is_null(row),
+            Self::Decimal256(values) => values.is_null(row),
             Self::String { values, .. } => values.is_null(row),
             Self::Bytes { values, .. } => values.is_null(row),
             Self::Datetime(values) => values.is_null(row),
@@ -472,6 +490,8 @@ impl<'a> JsonColumn<'a> {
                 }
             }
             Self::F64(values) => write_float!(values),
+            Self::Decimal128(values) => Self::write_decimal(values, position, row, spec, output)?,
+            Self::Decimal256(values) => Self::write_decimal(values, position, row, spec, output)?,
             Self::String { values, escapes } => {
                 let value = values.value(position);
                 if escapes.row_needs_escape(position) {
@@ -526,6 +546,24 @@ impl<'a> JsonColumn<'a> {
                 Self::write_list(elements, start..end, row, spec, nested_nulls, output)?;
             }
         }
+        Ok(())
+    }
+
+    fn write_decimal<T: DecimalType + ArrowPrimitiveType>(
+        values: &PrimitiveArray<T>,
+        position: usize,
+        row: usize,
+        spec: &JsonColumnSpec,
+        output: &mut impl io::Write,
+    ) -> error_stack::Result<(), JsonWriteError> {
+        let value = values.value(position);
+        if T::validate_decimal_precision(value, values.precision(), values.scale()).is_err() {
+            return Err(Report::new(JsonWriteError::Decimal {
+                field: spec.name.clone(),
+                row,
+            }));
+        }
+        write_json_bytes!(output.write_all(values.value_as_string(position).as_bytes()));
         Ok(())
     }
 
@@ -661,6 +699,32 @@ mod tests {
             .write_row(row, &mut output)
             .assured("test row has no rejected nulls");
         output
+    }
+
+    #[test]
+    fn decimal_columns_write_unquoted_numbers_of_both_widths() {
+        let price = arrow_array::Decimal128Array::from(vec![123_456_789_012_345_678])
+            .with_precision_and_scale(20, 2)
+            .assured("the price's digits are valid");
+        let units = "9999999999999999999999999999999999991234"
+            .parse::<arrow_buffer::i256>()
+            .assured("the exact amount fits the wide coefficient");
+        let amount = arrow_array::Decimal256Array::from(vec![units])
+            .with_precision_and_scale(40, 4)
+            .assured("the amount's digits are valid");
+        let batch = batch(vec![
+            ("price", StdArc::new(price)),
+            ("amount", StdArc::new(amount)),
+        ]);
+        let specs = [
+            JsonColumnSpec::new("price", FieldNulls::Reject),
+            JsonColumnSpec::new("amount", FieldNulls::Reject),
+        ];
+
+        assert_eq!(
+            encode(&batch, &specs, 0, NestedNulls::Reject),
+            br#"{"price":1234567890123456.78,"amount":999999999999999999999999999999999999.1234}"#,
+        );
     }
 
     #[test]

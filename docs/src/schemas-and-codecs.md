@@ -171,8 +171,8 @@ outside the bounds is refused where it is written, naming the bound: `invalid DE
 in total`.
 
 - **Writing one.** A decimal enters a graph as an Arrow decimal column of its field's digits through
-  a [client ingestor](ingestors.md#client-ingestors), or in the native decimal form of an AVRO or
-  CBOR wire schema. See [Decimal Wire Fields](#decimal-wire-fields). A value whose unscaled integer
+  a [client ingestor](ingestors.md#client-ingestors), a JSON number, or a native AVRO or CBOR
+  decimal. See [Decimal Wire Fields](#decimal-wire-fields). A value whose unscaled integer
   holds more digits than the precision is refused with the batch, before any row is read, wherever such
   a column enters a node: a client's batch, a peer's stream, a stored checkpoint or a restored
   archive. A route copies, compares and selects decimals; no expression writes a decimal literal,
@@ -195,7 +195,8 @@ in total`.
   another type or other digits, no aggregate and no list arithmetic: each is refused when its
   statement is created, naming the decimal.
 - **Keys and state.** A decimal may be a branch key field, a deduplication or reordering key, a
-  value a correlator's condition compares, and an element of an `ARRAY` or `VEC`. One number of one
+  hash-map key or value, a value a correlator's condition compares, and an element of an `ARRAY`
+  or `VEC`. A hash-map lookup for `19.9` finds the same key as `19.90`. One number of one
   decimal type has one stored form, so equal decimals are equal keys, and decimal keys of one type
   order as their numbers do. A decimal keeps its exact value through relays and between nodes,
   in processor and materialized state, and through backup and restore.
@@ -209,7 +210,9 @@ created, with the field named:
 | Client ingestors and client emitters | An Arrow `Decimal128` or `Decimal256` column of the field's digits |
 | `WIRE AVRO` | `decimal<p, s>` with matching precision and scale, including as an `array` item |
 | `WIRE CBOR` | `decimal`, a native CBOR decimal fraction |
-| `WIRE JSON`, `JAQ`, `PROTOBUF` and `SYSLOG` codecs | Refused when the codec is declared, with the decimal field named |
+| `WIRE JSON` | An exact `number`, including inside a JSON `array` |
+| `JAQ` and `PROTOBUF` codecs | A number in the program's view. The [format's representation](#value-fidelity) determines which numbers survive |
+| `SYSLOG` codec | Refused when the codec is declared, with the decimal field named |
 | WASM processors | Refused, in an input or output schema: `cannot pass DECIMAL field 'price' to its guest` |
 | Roto UDFs | Refused, as an argument or a result, alone and as a list element |
 | `VALUES` of ClickHouse, MongoDB and Iceberg emitters | Native decimal values and lists, subject to [each store's precision and scale rules](emitters.md#decimal-columns) |
@@ -270,7 +273,7 @@ definitions print the types in uppercase, such as `ARRAY<ARRAY<DOUBLE>>`.
 | Wire type | Internal type |
 | --- | --- |
 | JSON `integer` | `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64` |
-| JSON `number` | `F32`, `F64` |
+| JSON `number` | `F32`, `F64`, `DECIMAL<p, s>` |
 | CBOR `integer` | `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64` |
 | CBOR `float` | `F32`, `F64` |
 | JSON, CBOR or AVRO `boolean` | `BOOL` |
@@ -310,7 +313,7 @@ elements, at any nesting depth, and only those elements:
 | `DATETIME` | RFC 3339 string, with `ENCODE <field> AS RFC3339` | RFC 3339 text, with `ENCODE <field> AS RFC3339` | `string`, with `ENCODE <field> AS RFC3339` |
 | `BYTES` | base64 string, with `ENCODE <field> AS BASE64` | byte string, without a rule | `bytes` without a rule, or `string` with `ENCODE <field> AS BASE64` |
 | `DURATION` | ISO 8601 string with `ENCODE <field> AS ISO8601`, or a number with a unit rule | ISO 8601 text with `ENCODE <field> AS ISO8601`, or a number with a unit rule | `string` with `ENCODE <field> AS ISO8601`, or `long` or `double` with a unit rule |
-| `DECIMAL<p, s>` | — | — | `decimal<p, s>` with matching digits |
+| `DECIMAL<p, s>` | number, with its digits read exactly | — | `decimal<p, s>` with matching digits |
 
 ```plexus
 CREATE SCHEMA capture (stamps VEC<DATETIME>, chunks VEC<BYTES>, matrix ARRAY<F64, 2, 3>);
@@ -366,16 +369,24 @@ Its fixed field contract is documented in [Syslog](syslog.md).
 
 ### Decimal Wire Fields
 
-For a payment with a price of `12.30`, a wire schema declares the format's decimal type and
-binds it to a `DECIMAL<10, 2>` field. The codec reads and writes the decimal directly.
+For a payment with a price of `12.30`, bind a JSON `number` or the format's native decimal type
+to a `DECIMAL<10, 2>` field. The codec reads and writes the price exactly.
 
 ```plexus
 CREATE SCHEMA payment (id STRING, price DECIMAL<10, 2>);
+CREATE WIRE JSON SCHEMA payment_json MODE STRICT (id string, price number);
+CREATE WIRE JSON CODEC payment_json_codec FROM WIRE SCHEMA payment_json TO SCHEMA payment;
 CREATE WIRE AVRO SCHEMA payment_avro MODE STRICT (id string, price decimal<10, 2>);
 CREATE WIRE AVRO CODEC payment_avro_codec FROM WIRE SCHEMA payment_avro TO SCHEMA payment;
 CREATE WIRE CBOR SCHEMA payment_cbor MODE STRICT (id text, price decimal);
 CREATE WIRE CBOR CODEC payment_cbor_codec FROM WIRE SCHEMA payment_cbor TO SCHEMA payment;
 ```
+
+JSON supplies the original digits. The same two-place field reads `12.3`, `12.300` and
+`1.23e1` as `12.30`. It refuses a value such as `12.301` or one larger than the field can hold,
+and names the field in the error. The writer emits every digit of the declared scale, so
+`12.30` goes out as an unquoted number. A JSON `array` can bind lists nested to any depth whose
+elements are decimal fields. A JSON decimal field takes `number` and uses no `ENCODE` rule.
 
 In AVRO, `decimal<p, s>` declares the `decimal` logical type over `bytes`. The bytes hold the
 signed unscaled integer in big-endian two's complement. The codec checks that it fits `p` digits.
@@ -736,22 +747,38 @@ that promise:
   another spelling of the same ISO 8601 duration reads as the same length of time. A coarser unit or
   a float carries the values it can write exactly and refuses the rest, unless the rule writes
   `ROUND`, `CEIL` or `FLOOR`, the one way a codec changes a value.
-- A decimal travels as a native AVRO or CBOR decimal. The field keeps its exact value and the
-  scale declared by its internal type. See [Decimal Wire Fields](#decimal-wire-fields).
+- A decimal travels as a JSON number or a native AVRO or CBOR decimal. The field keeps its exact
+  value and the scale declared by its internal type. See [Decimal Wire Fields](#decimal-wire-fields).
 - A `WIRE AVRO` payload is one raw Avro datum, without an object container or a schema registry
   header, and a `WIRE CBOR` payload is one CBOR data item.
 
-The JAQ-native and protobuf codecs are transformations rather than encodings of a row: a program
-decides the shape in each direction. A number a program passes on unchanged keeps its value: a
-64-bit integer exactly, and a finite float to its bits through `JSON`, `YAML`, `TOML`, `CBOR` and
-the `double` and `float` fields of a protobuf message, because every decimal is read as the float
-nearest to it. The formats set two bounds of their own:
+For JAQ-native and protobuf codecs, the program decides the shape of the payload in each direction.
+With a schema that has a decimal field, the program sees decimals as numbers with their exact
+digits. A program that passes a written number through keeps those digits. When JAQ calculates with
+decimal fractions, it uses binary floating-point arithmetic. Nervix admits that result to a
+decimal field only if its exact stored value fits. The same rule applies to an incoming binary
+float. For example, a two-place decimal accepts the binary value `19.75` and refuses the binary
+value closest to `19.99`. The written JSON number `19.99` fits exactly.
 
-- `TOML` holds signed 64-bit integers. A larger unsigned value is written as it stands and refused
-  when it is read.
-- A protobuf message does not carry a field that holds its default value, so its JSON view omits
-  such a field: a zero of either sign, `false`, empty text or an empty list. An ingestion program
-  that needs one restores it, as `(.level // 0)` does; a negative zero comes back positive.
+- **JAQ JSON and YAML** keep the digits of written numbers through a pass-through program.
+- **JAQ TOML** reads whole-number tokens as signed 64-bit integers and fractional or exponent
+  tokens as binary floats. With a decimal schema, writing a number refuses an integer token
+  outside that integer range and any fractional or exponent token whose value changes in
+  binary floating point.
+- **JAQ XML** carries the written digits as element text. On ingestion, the program can turn the
+  text back into a number using `fromjson` before returning the decimal field.
+- **JAQ CBOR** carries integer tokens exactly, including CBOR big integers. Fractional or exponent
+  tokens travel as binary floats when the value fits exactly. Use `WIRE CBOR` to exchange native
+  CBOR decimal fractions.
+- **Protobuf** carries signed and unsigned integers within the declared field's range. Writing
+  through a `float` or `double` field of a protobuf message refuses a number whose value changes.
+  A protobuf message omits default-valued fields from its JSON view. An ingestion program can
+  restore an omitted field, as `(.level // 0)` does. A default zero of either sign comes back
+  positive.
+
+For a schema without decimals, the ordinary transformed number view keeps 64-bit integers and
+interprets decimal fractions as the nearest binary float. TOML may write an unsigned integer
+that its signed 64-bit reader refuses.
 
 The shared `YAML` writer emits JSON-compatible flow syntax, quoting string keys and values. This
 preserves leading and trailing whitespace, control characters and nested member order when the

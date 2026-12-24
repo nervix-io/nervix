@@ -52,17 +52,17 @@ Feature: Backup and restore of DECIMAL values
     Then batch "before" completes
     And within "30s" the relay subscription receives exactly one payload for each fragment set
       """
-      key={"desk":"rates","price":"19.90"} | "id":"q1" | "notional":"999999999999999999999999999999999999.9999"
-      key={"desk":"fx","price":"-99999999.99"} | "id":"q2" | "notional":"-999999999999999999999999999999999999.9999"
-      key={"desk":"rates","price":"20.00"} | "id":"q3" | "notional":"1.5000"
+      key={"desk":"rates","price":"19.90"} | "id":"q1" | "notional":999999999999999999999999999999999999.9999
+      key={"desk":"fx","price":"-99999999.99"} | "id":"q2" | "notional":-999999999999999999999999999999999999.9999
+      key={"desk":"rates","price":"20.00"} | "id":"q3" | "notional":1.5000
       """
     And within "30s" node "node-1" eventually reports materialized state for relay "quotes" containing
       """
-      {"branch":{"desk":"rates","price":"19.90"},"fields":{"desk":"rates","id":"q1","notional":"999999999999999999999999999999999999.9999","price":"19.90","prices":["19.90","19.90"]}}
+      {"branch":{"desk":"rates","price":"19.90"},"fields":{"desk":"rates","id":"q1","notional":999999999999999999999999999999999999.9999,"price":19.90,"prices":[19.90,19.90]}}
       """
     And within "30s" node "node-1" eventually reports materialized state for relay "quotes" containing
       """
-      {"branch":{"desk":"fx","price":"-99999999.99"},"fields":{"desk":"fx","id":"q2","notional":"-999999999999999999999999999999999999.9999","price":"-99999999.99","prices":["-99999999.99","-99999999.99"]}}
+      {"branch":{"desk":"fx","price":"-99999999.99"},"fields":{"desk":"fx","id":"q2","notional":-999999999999999999999999999999999999.9999,"price":-99999999.99,"prices":[-99999999.99,-99999999.99]}}
       """
     Then the current leader node is saved as placeholder "leader"
     When the CLI backs up "domain {{domain}}" from node "{{leader}}" into "decimal.nvxb" reporting JSON
@@ -76,15 +76,15 @@ Feature: Backup and restore of DECIMAL values
     And the CLI restore reports domain "{{domain}}" as "RUNNING" at start version 1
     And within "30s" node "restored-1" eventually reports materialized state for relay "quotes" containing
       """
-      {"branch":{"desk":"rates","price":"19.90"},"fields":{"desk":"rates","id":"q1","notional":"999999999999999999999999999999999999.9999","price":"19.90","prices":["19.90","19.90"]}}
+      {"branch":{"desk":"rates","price":"19.90"},"fields":{"desk":"rates","id":"q1","notional":999999999999999999999999999999999999.9999,"price":19.90,"prices":[19.90,19.90]}}
       """
     And within "30s" node "restored-1" eventually reports materialized state for relay "quotes" containing
       """
-      {"branch":{"desk":"fx","price":"-99999999.99"},"fields":{"desk":"fx","id":"q2","notional":"-999999999999999999999999999999999999.9999","price":"-99999999.99","prices":["-99999999.99","-99999999.99"]}}
+      {"branch":{"desk":"fx","price":"-99999999.99"},"fields":{"desk":"fx","id":"q2","notional":-999999999999999999999999999999999999.9999,"price":-99999999.99,"prices":[-99999999.99,-99999999.99]}}
       """
     And within "30s" node "restored-1" eventually reports materialized state for relay "quotes" containing
       """
-      {"branch":{"desk":"rates","price":"20.00"},"fields":{"desk":"rates","id":"q3","notional":"1.5000","price":"20.00","prices":["20.00","20.00"]}}
+      {"branch":{"desk":"rates","price":"20.00"},"fields":{"desk":"rates","id":"q3","notional":1.5000,"price":20.00,"prices":[20.00,20.00]}}
       """
     When these Plexus commands are executed on the leader node
       """
@@ -115,8 +115,8 @@ Feature: Backup and restore of DECIMAL values
     Then batch "after" completes
     And within "30s" the relay subscription receives exactly one payload for each fragment set
       """
-      key={"desk":"rates","price":"19.90"} | "id":"q5" | "notional":"1.5000"
-      key={"desk":"rates","price":"20.00"} | "id":"q6" | "notional":"1.5100"
+      key={"desk":"rates","price":"19.90"} | "id":"q5" | "notional":1.5000
+      key={"desk":"rates","price":"20.00"} | "id":"q6" | "notional":1.5100
       """
     And the relay subscription does not receive a payload containing fragments within "1s"
       """

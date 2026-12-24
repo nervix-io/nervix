@@ -21947,6 +21947,7 @@ fn http_content_type_for_codec(wire_format: &str) -> &'static str {
         "JSON" => "application/json",
         "AVRO" => "application/avro",
         "CBOR" => "application/cbor",
+        "PROTOBUF" => "application/x-protobuf",
         other => panic!("unsupported codec wire format '{other}'"),
     }
 }

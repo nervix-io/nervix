@@ -15,7 +15,7 @@
 )]
 
 use arrow_array::{
-    Array as _, Decimal128Array, Decimal256Array, Float64Array, ListArray,
+    Array as _, Decimal128Array, Decimal256Array, Float64Array, ListArray, StringArray,
     builder::{Decimal128Builder, ListBuilder},
     cast::AsArray as _,
     types::Decimal128Type,
@@ -496,19 +496,39 @@ fn a_decimal_takes_comparisons_only() {
 }
 
 #[test]
-fn json_value_reads_no_decimal() {
-    // A program takes a read's type from its type argument; the frontend's table of unreadable
-    // types holds a read that takes the type of the decimal field it fills to the same refusal.
-    for source in [
-        "SET result = JSON_VALUE::<DECIMAL<10, 2>>(input.text, '$.price')",
-        "SET result = TRY_JSON_VALUE::<DECIMAL<10, 2>>(input.text, '$.price')",
-    ] {
-        let message = refusal(source, price());
-        assert!(
-            message.contains("DECIMAL<10, 2>, which a JSON read does not produce"),
-            "{source}: {message}"
-        );
-    }
+fn json_value_reads_both_decimal_widths_from_the_written_digits() {
+    let input = StdArc::new(Schema::new(vec![field("text", DataType::Utf8)]));
+    let compiled = compile(
+        "SET result = JSON_VALUE::<DECIMAL<10, 2>>(input.text, '$.price'), wide_result = \
+         JSON_VALUE::<DECIMAL<40, 4>>(input.text, '$.wide'), possible = \
+         TRY_JSON_VALUE::<DECIMAL<10, 2>>(input.text, '$.possible')",
+        &input,
+        vec![
+            field("result", price()),
+            field("wide_result", wide()),
+            field("possible", price()),
+        ],
+    )
+    .expect("each JSON read has a decimal target");
+    let batch = TypedBatch::try_new(
+        input,
+        vec![TypedArray::Utf8(StringArray::from(vec![
+            r#"{"price":19.9,"wide":999999999999999999999999999999999999.1234,"possible":19.999}"#,
+            r#"{"price":-0.05,"wide":0.0,"possible":1.99e1}"#,
+        ]))],
+    )
+    .expect("the input contains one text column");
+    let output = execute_program_sync(&compiled, &batch).expect("the JSON reads must run");
+    assert_eq!(hundredths(&output, "result"), [Some(1_990), Some(-5)]);
+    assert_eq!(hundredths(&output, "possible"), [None, Some(1_990)]);
+    let TypedArray::Decimal256(values) = column(&output, "wide_result") else {
+        panic!("the wide read produces a Decimal256 value");
+    };
+    let exact = "9999999999999999999999999999999999991234"
+        .parse::<i256>()
+        .expect("the exact coefficient fits Decimal256");
+    assert_eq!(values.data_type(), &wide());
+    assert_eq!(values.values().as_ref(), &[exact, i256::ZERO]);
 }
 
 #[test]
