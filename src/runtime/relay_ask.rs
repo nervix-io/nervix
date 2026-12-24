@@ -165,9 +165,7 @@ struct AskParts {
     target: ClusterNodeName,
     delivery: RelayDelivery,
     rows: Arc<RuntimeRecordBatch>,
-    watermarks: RecordMetadataColumns,
-    /// `None` when nobody waits for an answer to the rows.
-    answers: Option<AwaitedAnswers>,
+    described_rows: RowDescriptions,
     /// The encoded batch, if another ask of it still has it by the time this one is written.
     encoded: StdWeak<ChargedBytes>,
     bodies: RelayBodyWriter,
@@ -175,6 +173,13 @@ struct AskParts {
     /// The node's line for deliveries between nodes, in which an encoded batch shows.
     held: HeldLine,
     need: AskNeed,
+}
+
+/// What an ask says about each of its rows.
+struct RowDescriptions {
+    watermarks: RecordMetadataColumns,
+    /// `None` when nobody waits for an answer to the rows.
+    answers: Option<AwaitedAnswers>,
 }
 
 /// Which rows of an ask wait for an answer, and where the answers go.
@@ -227,17 +232,54 @@ impl<'a> OutboundShares<'a> {
     }
 }
 
-impl RecordsPlace<'_> {
-    /// Which rows wait for an answer, and where `registrar` waits for it.
-    fn awaited(&self, registrar: ClusterNodeIdentity) -> AwaitedAnswers {
-        let shares = self.rows.shares;
-        AwaitedAnswers {
-            first: self.position.id(),
-            waiting: BooleanBuffer::collect_bool(shares.len(), |row| !shares[row].is_empty()),
-            registrar,
+impl OutboundBatch<'_> {
+    /// Describes the rows `asked` to their receiver, which sends its decision about them to
+    /// `admission`. What the description says about each row is added as the ask is written.
+    fn described(&self, asked: &AskedRows, admission: RemoteAckRegistration) -> RelayMetadata {
+        let first: u64 = asked.first.arch_into();
+        let route = self
+            .route
+            .at_offset(first)
+            .verified("the relay gave every row of the batch its position");
+        RelayMetadata {
+            ack_timing: self.timing,
+            decoded_bytes: asked.decoded_bytes,
+            route,
+            domain: self.domain.clone(),
+            relay: self.relay.clone(),
+            unit: self.part.unit().unit(),
+            branch: RelayPayloadBranch::new(
+                BranchKey::to_remote_key(&self.records.key),
+                self.part.incarnation(),
+            ),
+            metadata: Vec::new(),
+            acks: Vec::new(),
+            admission: Some(admission),
         }
     }
 
+    /// The payload that the receiver of an ask for every row rebuilds from it and from `body`. The
+    /// receiver's decision goes to `admission`, and the answer to the first row to `first_answer`,
+    /// whose identity the other rows' follow.
+    #[cfg(test)]
+    pub(super) fn payload_for_test(
+        &self,
+        delivery: RelayDelivery,
+        first_answer: RemoteAckRegistration,
+        admission: RemoteAckRegistration,
+        body: ChargedBytes,
+    ) -> RelayPayload {
+        let asked = AskedRows::of(self, 0, self.records.batch.batch().num_rows());
+        let answers = self.shares.answered(asked.range()).map(|rows| {
+            AwaitedAnswers::of(rows.shares, first_answer.ack_id, first_answer.registrar)
+        });
+        let mut described = self.described(&asked, admission);
+        RowDescriptions::of(self, &asked, answers).add_to(&mut described);
+        described.into_payload(delivery, body)
+    }
+}
+
+impl RecordsPlace<'_> {
     /// Stores the records of the rows, whose answers `receiver` sends, under the charge `memory`
     /// that was taken for them.
     fn store(
@@ -353,7 +395,34 @@ impl AskNeed {
     }
 }
 
+impl RowDescriptions {
+    fn of(batch: &OutboundBatch<'_>, asked: &AskedRows, answers: Option<AwaitedAnswers>) -> Self {
+        Self {
+            watermarks: batch.records.metadata.slice(asked.first, asked.count()),
+            answers,
+        }
+    }
+
+    fn add_to(&self, described: &mut RelayMetadata) {
+        described.metadata = self.watermarks.to_remote();
+        described.acks = match &self.answers {
+            Some(answers) => answers.registrations(),
+            None => vec![None; self.watermarks.len()],
+        };
+    }
+}
+
 impl AwaitedAnswers {
+    /// The answers to rows with `shares`, of which `registrar` waits for the first one under
+    /// `first`. A row nobody waits for has an empty share.
+    fn of(shares: &[AckSet], first: u64, registrar: ClusterNodeIdentity) -> Self {
+        Self {
+            first,
+            waiting: BooleanBuffer::collect_bool(shares.len(), |row| !shares[row].is_empty()),
+            registrar,
+        }
+    }
+
     /// Where each row's answer goes, in the order of the rows.
     fn registrations(&self) -> Vec<Option<RemoteAckRegistration>> {
         let mut registrations = Vec::with_capacity(self.waiting.len());
@@ -437,11 +506,7 @@ impl AskContent {
         if let Err(cancelled) = cancellation.check() {
             return Attempt::Finished(Err(parts.failed(Report::new(cancelled))));
         }
-        described.metadata = parts.watermarks.to_remote();
-        described.acks = match &parts.answers {
-            Some(answers) => answers.registrations(),
-            None => vec![None; parts.rows.batch().num_rows()],
-        };
+        parts.described_rows.add_to(&mut described);
         let written = parts.requests.write(
             parts.delivery,
             described,
@@ -463,9 +528,9 @@ impl AskContent {
                 described.metadata = Vec::new();
                 described.acks = Vec::new();
                 drop(description);
+                drop(body);
                 parts.need.request = needed;
-                // Another ask may have the encoded batch by the time this one is written again.
-                let needed = parts.need.charge(false);
+                let needed = parts.need.charge(parts.encoded.strong_count() > 0);
                 Attempt::Short {
                     input: Self { described, parts },
                     needed,
@@ -584,10 +649,6 @@ impl RemoteDispatcher {
             .await
             .change_context_lazy(|| RemoteDispatchError::Send {
                 target: node.clone(),
-            })
-            .change_context_lazy(|| RemoteDispatchError::Unreached {
-                target: node.clone(),
-                sequence: delivery.sequence,
             })?;
         let admission = self.registry.reserve_admission().await?;
         let mut encoded = if asked.whole {
@@ -720,7 +781,11 @@ impl RemoteDispatcher {
         let count = asked.count();
         let (answers, registrar) = match records {
             Some(place) => (
-                Some(place.awaited(self.local_identity())),
+                Some(AwaitedAnswers::of(
+                    place.rows.shares,
+                    place.position.id(),
+                    self.local_identity(),
+                )),
                 Some(self.local_node_id()),
             ),
             None => (None, None),
@@ -747,33 +812,13 @@ impl RemoteDispatcher {
             request: requests.estimate(count, registrar),
             body,
         };
-        let first: u64 = asked.first.arch_into();
-        let route = batch
-            .route
-            .at_offset(first)
-            .verified("the relay gave every row of the batch its position");
         Ok(AskContent {
-            described: RelayMetadata {
-                ack_timing: batch.timing,
-                decoded_bytes: asked.decoded_bytes,
-                route,
-                domain: batch.domain.clone(),
-                relay: batch.relay.clone(),
-                unit: batch.part.unit().unit(),
-                branch: RelayPayloadBranch::new(
-                    BranchKey::to_remote_key(&batch.records.key),
-                    batch.part.incarnation(),
-                ),
-                metadata: Vec::new(),
-                acks: Vec::new(),
-                admission: Some(self.registration(admission.id())),
-            },
+            described: batch.described(asked, self.registration(admission.id())),
             parts: AskParts {
                 target: node.clone(),
                 delivery,
                 rows: asked.rows.clone(),
-                watermarks: batch.records.metadata.slice(asked.first, count),
-                answers,
+                described_rows: RowDescriptions::of(batch, asked, answers),
                 encoded,
                 bodies,
                 requests,

@@ -77,15 +77,9 @@ impl RelayHeldMessages {
         self.waiting.hold_shared(batch.held_bytes())
     }
 
-    /// Count `batch`'s buffers in the node's total as the relay takes it, unless a holder before
-    /// the relay claimed them already. Whatever made the batch, the relay's content is in the
-    /// total.
-    pub(super) fn claim(&self, batch: &mut RelayRecordBatch) {
-        batch.claim_once(&self.pool);
-    }
-
-    /// As [`Self::claim`], for a batch the relay is about to copy into its buffer: the copy shares
-    /// the buffers claimed here.
+    /// Count `batch`'s buffers in the node's total as the relay is about to copy it into its part,
+    /// unless a holder before the relay claimed them already: the copy shares the buffers claimed
+    /// here. Whatever made the batch, the relay's content is in the total.
     pub(super) fn claim_borrowed(&self, batch: &RelayRecordBatch) {
         batch.claim_shared(&self.pool);
     }

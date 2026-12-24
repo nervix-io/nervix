@@ -397,7 +397,7 @@ impl ReaderHold {
         let joined =
             registration
                 .holders
-                .fetch_update(
+                .try_update(
                     Ordering::AcqRel,
                     Ordering::Acquire,
                     |holders| match holders {
@@ -717,9 +717,11 @@ impl ReadersOnlyRelay {
         self.unread.read()
     }
 
-    /// Ends the relay for its readers: each takes what it was handed and then sees the end.
+    /// Ends the relay for its readers: each takes what it was handed and then sees the end. A reader
+    /// that registers afterwards starts afresh, as one does that a node starts again.
     pub(super) fn end_readers(&self) {
-        for reader in self.readers.lock().iter() {
+        let ended = std::mem::take(&mut *self.readers.lock());
+        for reader in ended {
             reader
                 .end
                 .set(ReaderEnd::Gone)

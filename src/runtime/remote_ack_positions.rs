@@ -216,6 +216,16 @@ pub(super) struct LaneStanding {
     pub(super) sealed: bool,
 }
 
+#[cfg(test)]
+impl LaneStanding {
+    /// How many positions deliveries have now.
+    pub(super) fn in_use(&self) -> usize {
+        self.claimed
+            .checked_sub(self.returned)
+            .assured("a position comes back only after it was handed out")
+    }
+}
+
 #[cfg(all(test, not(any(feature = "loom", feature = "shuttle"))))]
 #[path = "remote_ack_positions_tests.rs"]
 mod tests;

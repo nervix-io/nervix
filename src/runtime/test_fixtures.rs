@@ -12,6 +12,8 @@
 //! test needs before it can exercise anything. A fixture used by one module belongs in
 //! that module's own test module instead.
 
+pub(super) mod delivering_nodes;
+
 use std::{collections::BTreeMap, num::NonZeroUsize};
 
 use nervix_primitives::{sync::StdArc, unmodeled::sync::OnceLock};

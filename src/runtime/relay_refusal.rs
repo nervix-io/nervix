@@ -42,8 +42,6 @@ pub(in crate::runtime) enum RelayRefusal {
     ProducerLifetimeEnded,
     #[error("relay channel was retired")]
     ChannelRetired,
-    #[error("relay channel lifetime ended")]
-    ChannelLifetimeEnded,
     #[error("relay service lifetime ended")]
     ServiceLifetimeEnded,
     #[error("relay owner is unavailable")]

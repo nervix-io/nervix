@@ -80,6 +80,16 @@ pub(super) struct ReservedPosition<'a> {
     occupied: bool,
 }
 
+/// How many positions of each lane deliveries have at one moment.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PositionsInUse {
+    /// The ones in which the records of rows wait for their answers.
+    pub(super) records: usize,
+    /// The ones in which asks wait for their receiver's decision.
+    pub(super) admissions: usize,
+}
+
 /// What a position that a lane handed out still stands for.
 enum PositionIdentity {
     /// The route of the next correlation in it.
@@ -525,9 +535,7 @@ impl RemoteDispatchRegistry {
                 lane.retire();
                 Ok(None)
             }
-            PositionIdentity::Ended => {
-                Err(Report::new(RemoteDispatchError::CorrelationOwnerEnded))
-            }
+            PositionIdentity::Ended => Err(Report::new(RemoteDispatchError::CorrelationOwnerEnded)),
         }
     }
 
@@ -853,6 +861,15 @@ impl RemoteDispatchRegistry {
         }
     }
 
+    /// How many positions deliveries have now.
+    #[cfg(test)]
+    pub(super) fn positions_in_use(&self) -> PositionsInUse {
+        PositionsInUse {
+            records: self.deliveries.standing().in_use(),
+            admissions: self.admissions.standing().in_use(),
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn holds_ack(&self, id: u64) -> bool {
         let mut slot = self.slots[self.position(id)].lock();
@@ -1091,8 +1108,8 @@ impl ReservedPosition<'_> {
     /// for the records and stays with them.
     #[cfg_attr(
         nervix_lint,
-        nervix::dispatch(reason = "the delivery supplies one bounded iterator over the shares of \
-                                   its rows and one immediate monotonic clock read")
+        nervix::dispatch(reason = "the delivery supplies one bounded iterator over the shares \
+                                   of its rows and one immediate monotonic clock read")
     )]
     pub(super) fn store_records(
         self,

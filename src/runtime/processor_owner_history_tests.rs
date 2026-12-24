@@ -170,6 +170,8 @@ impl OwnedUnit {
     }
 
     fn start(&self) -> RunningProcessor {
+        // The stop of the unit's run before this one withdrew that run's reader.
+        self.input.end_readers();
         self.fixture
             .start(&self.runtime, &self.domain, &self.input, Vec::new())
     }

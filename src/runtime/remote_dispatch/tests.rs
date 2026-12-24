@@ -282,40 +282,6 @@ async fn joined_runtime() -> (Runtime, StdArc<RemoteDispatcher>) {
 }
 
 #[nervix_primitives::test]
-async fn a_cancelled_remote_delivery_resolves_its_records_and_returns_its_owner() {
-    let (runtime, dispatcher) = joined_runtime().await;
-    let (acks, completion) = AckSet::root();
-    let storage = dispatcher
-        .store_pending_acks(
-            &receiving_node(),
-            vec![acks],
-            Instant::now() + REMOTE_RELAY_TOTAL_TIMEOUT,
-            nervix_models::RemoteAckTiming::default(),
-            std::future::pending(),
-        )
-        .await
-        .assured("the fixture delivery fits");
-    let RemoteAckStorage::Stored(delivery) = storage else {
-        panic!("an uncancelled delivery with room stores its records");
-    };
-    let registration = delivery.registrations()[0]
-        .clone()
-        .assured("the fixture row has an acknowledgement");
-    assert!(dispatcher.registry.holds_ack(registration.ack_id));
-    drop(delivery);
-    assert_eq!(
-        completion.wait().await,
-        AckOutcome::NoAck("remote delivery ended before admission".to_string())
-    );
-    assert!(!dispatcher.registry.holds_ack(registration.ack_id));
-    assert_eq!(
-        dispatcher.executor.snapshot().relay_memory.reserved_bytes,
-        0
-    );
-    runtime.shutdown().await;
-}
-
-#[nervix_primitives::test]
 async fn remote_ack_watcher_memory_is_released_when_the_registrar_run_differs() {
     let (runtime, dispatcher) = joined_runtime().await;
     let (acks, completion) = AckSet::root();
@@ -708,8 +674,8 @@ async fn a_cleared_registration_ignores_a_late_resolution() {
         .register_pending_relay_admission()
         .assured("the fixture has free correlation capacity");
 
-    dispatcher.clear_pending_ack(&acknowledgement);
-    dispatcher.clear_pending_relay_admission(&admission);
+    dispatcher.registry.clear_ack(acknowledgement.ack_id);
+    dispatcher.registry.clear_ack(admission.ack_id);
     runtime.handle_remote_ack_resolution(acknowledgement.resolution(RemoteAckOutcome::Alive));
     runtime.handle_remote_ack_resolution(acknowledgement.resolution(RemoteAckOutcome::Ack));
     runtime.handle_remote_ack_resolution(admission.resolution(RemoteAckOutcome::Ack));
@@ -888,29 +854,6 @@ async fn remote_relay_admission_progress_is_coalesced() {
         &*admission_rx.borrow_and_update(),
         RelayAdmissionUpdate::Admitted
     ));
-}
-
-#[nervix_primitives::test]
-async fn forwarding_to_a_remote_relay_owner_extends_the_ack_chain() {
-    let (acks, completion) = AckSet::root();
-    let forwarded = RemoteDispatcher::forwarded_ack(&acks);
-    let completion = completion.wait();
-    tokio::pin!(completion);
-
-    acks.ack_success();
-    assert!(
-        timeout(Duration::from_millis(50), &mut completion)
-            .await
-            .is_err(),
-        "local producer completion must wait for the remote relay path"
-    );
-    forwarded.ack_success();
-    assert_eq!(
-        timeout(Duration::from_secs(1), &mut completion)
-            .await
-            .expect("remote relay completion should resolve the producer ACK"),
-        AckOutcome::Ack
-    );
 }
 
 #[test]

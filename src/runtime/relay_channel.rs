@@ -225,11 +225,6 @@ impl RelayDispatchGate {
         Some(OwnedRelayDispatchPermit { gate: gate.clone() })
     }
 
-    pub(in crate::runtime) async fn acquire_owned(gate: &Arc<Self>) -> OwnedRelayDispatchPermit {
-        gate.acquire().await;
-        OwnedRelayDispatchPermit { gate: gate.clone() }
-    }
-
     async fn acquire(&self) {
         loop {
             nervix_primitives::task::consume_budget().await;

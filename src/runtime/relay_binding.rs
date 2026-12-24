@@ -354,12 +354,6 @@ impl UnitBranches {
         };
         partition.release_relay_part(key, &self.owner.0.relay, part);
     }
-
-    /// The branches of a partition a test installed by itself.
-    #[cfg(test)]
-    pub(super) fn follow_for_test(&self, partition: &Arc<ParametrizerPartitionService>) {
-        self.followed.store(Some(StdArc::new(partition.clone())));
-    }
 }
 
 #[cfg(all(test, feature = "shuttle"))]

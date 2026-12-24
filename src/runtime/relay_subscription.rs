@@ -141,7 +141,7 @@ impl RelaySubscriptions {
     fn close_attached(&self) {
         #[allow(deprecated)] // until try_update is stabilized
         self.epoch
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |epoch| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |epoch| {
                 epoch.checked_add(1)
             })
             .assured("a relay is not redeclared 2^64 times on one node");
@@ -285,7 +285,7 @@ impl RelaySubscriptionReceiver {
     }
 
     #[cfg(test)]
-    pub(crate) fn try_recv(&mut self) -> RelayTryRecv<RelayRecordBatch> {
+    pub(in crate::runtime) fn try_recv(&mut self) -> RelayTryRecv<RelayRecordBatch> {
         let cx = std::task::Context::from_waker(std::task::Waker::noop());
         match self.poll_next(&cx) {
             std::task::Poll::Ready(Some(

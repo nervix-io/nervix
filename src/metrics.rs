@@ -3575,10 +3575,6 @@ pub(crate) struct RelayMetricsHandle {
 }
 
 impl RelayMetricsHandle {
-    pub(crate) fn from_recorders(inner: Arc<RelayMetricRecorders>) -> Self {
-        Self { inner }
-    }
-
     pub(crate) fn observe_batch(
         &self,
         messages: u64,

@@ -318,7 +318,3 @@ impl ForwardRun {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "relay_forwarding_tests.rs"]
-mod tests;

@@ -891,14 +891,17 @@ async fn a_frame_a_stopped_copy_took_is_answered_once_it_was_delivered() {
 #[nervix_primitives::test]
 async fn a_kept_frame_a_stopped_copy_replayed_is_answered_once_it_was_delivered() {
     let mut websocket = WebsocketDomain::running(&[answering(&event_ingestor())]).await;
+    // The rest of the graph, which acknowledges the frame's row once it has worked it off.
+    let events = websocket
+        .runtime
+        .relay_fanout(&websocket.domain, &named("events"))
+        .expect("the domain runs its relay");
+    let mut graph = events.register_reader(&test_reader("after_events"), AckMode::Attached);
     let connection = websocket.upgrade();
-    // The relay's subscriber holds one batch at a time, so the relay hands on no later frame, and
-    // acknowledges none, before the test reads this one.
-    assert!(connection.send(1).await.is_accepted());
 
     websocket.pause();
     {
-        let mut waiting = std::pin::pin!(connection.send(2));
+        let mut waiting = std::pin::pin!(connection.send(1));
         assert_eq!(
             futures_util::poll!(waiting.as_mut()),
             Poll::Pending,
@@ -911,16 +914,21 @@ async fn a_kept_frame_a_stopped_copy_replayed_is_answered_once_it_was_delivered(
         assert_eq!(
             futures_util::poll!(waiting.as_mut()),
             Poll::Pending,
-            "the frame's answer waits until the relay handed on its row"
+            "the frame's answer waits until the graph acknowledged its row"
         );
-        let (told, rows) = futures_util::future::join(
-            waiting,
-            next_user_ids(&mut websocket.delivered, 2, "the connection's frames"),
-        )
-        .await;
+        let working_off = async {
+            graph
+                .recv()
+                .await
+                .expect("the graph reads the frame's row")
+                .ack_success();
+            next_user_ids(&mut websocket.delivered, 1, "the connection's frame").await
+        };
+        let (told, rows) = futures_util::future::join(waiting, working_off).await;
         assert!(told.is_accepted(), "the frame's client is told {told:?}");
-        assert_eq!(rows, vec![1, 2]);
+        assert_eq!(rows, vec![1]);
     }
+    drop(graph);
     websocket.finish().await;
 }
 

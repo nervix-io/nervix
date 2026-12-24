@@ -35,10 +35,10 @@ use crate::{
     runtime::{
         BranchKey, RecordMetadataColumns, RelayBoundaryFanout, RelayPartitioning,
         parametrizer_partition::BranchStanding,
+        relay_ask::{OutboundBatch, OutboundShares, SharedRelayBody},
         relay_batch::RelayRecordBatch,
         relay_part::{PartBranch, RelayPart},
-        relay_payload::OutboundBatch,
-        test_fixtures::test_reader,
+        test_fixtures::{named, test_reader},
     },
     runtime_ack::AckSet,
     runtime_schema::{
@@ -53,8 +53,14 @@ const CASE_BYTES: usize = 2048;
 /// One relay batch a node sends to another, to the relay's owner or to readers of the relay there.
 struct OutboundCase {
     schema: GeneratedSchema,
+    /// The batch, whose rows have a share where their source waits for an answer.
     batch: RelayRecordBatch,
+    /// Where the answer to the first row goes. The identities of the other rows follow its own.
+    first_answer: RemoteAckRegistration,
+    /// Where the answer to each row goes, unless nobody waits for one.
     acks: Vec<Option<RemoteAckRegistration>>,
+    /// Where the receiver's decision goes.
+    admission: RemoteAckRegistration,
     delivery: RelayDelivery,
     route: RelayPayloadRoute,
     domain: DomainName,
@@ -106,32 +112,50 @@ impl OutboundCase {
         };
         let route = generated_route(arbitrary);
         let registered_rows = arbitrary.entropy().byte();
+        // One node waits for all of it. A delivery's identities leave room for its rows.
+        let registrar = arbitrary.node_identity();
+        let first_answer = RemoteAckRegistration {
+            ack_id: arbitrary.entropy().any_u64() / 2,
+            registrar: registrar.clone(),
+        };
+        let admission = RemoteAckRegistration {
+            ack_id: arbitrary.entropy().any_u64(),
+            registrar: registrar.clone(),
+        };
         let schema = GeneratedDomain::Arrow.schema(arbitrary);
         let rows = GeneratedDomain::Arrow.batch(arbitrary, &schema);
         let row_count = rows.num_rows();
         let mut low = Vec::with_capacity(row_count);
         let mut high = Vec::with_capacity(row_count);
+        let mut shares = Vec::with_capacity(row_count);
         let mut acks = Vec::with_capacity(row_count);
         for row in 0..row_count {
             low.push(arbitrary.entropy().any_i64());
             high.push(arbitrary.entropy().any_i64());
             // A generated view holds fewer rows than the mask has bits.
             let registered = (registered_rows >> row) & 1 == 1;
-            acks.push(if registered {
-                Some(RemoteAckRegistration {
-                    ack_id: arbitrary.entropy().any_u64(),
-                    registrar: arbitrary.node_identity(),
-                })
+            if registered {
+                let (share, _answer) = AckSet::root();
+                shares.push(share);
+                let row = u64::try_from(row).assured("a generated batch has few rows");
+                acks.push(Some(RemoteAckRegistration {
+                    ack_id: first_answer
+                        .ack_id
+                        .checked_add(row)
+                        .assured("half of all identities leaves room for a few rows"),
+                    registrar: registrar.clone(),
+                }));
             } else {
-                None
-            });
+                shares.push(AckSet::empty());
+                acks.push(None);
+            }
         }
         let batch = RelayRecordBatch {
             key: key.clone(),
             keys: vec![key; row_count],
             batch: Arc::new(schema.runtime_batch(rows)),
             metadata: RecordMetadataColumns::from_nanos(low, high),
-            acks: vec![AckSet::empty(); row_count],
+            acks: shares,
             relay_hold: None,
             claimed: false,
         };
@@ -142,7 +166,9 @@ impl OutboundCase {
         Self {
             schema,
             batch,
+            first_answer,
             acks,
+            admission,
             delivery: RelayDelivery {
                 channel_incarnation,
                 sequence: arbitrary.entropy().any_u64(),
@@ -156,10 +182,19 @@ impl OutboundCase {
         }
     }
 
-    /// The sender's part of the relay that this batch belongs to.
-    fn part(&self) -> RelayPart {
-        let unit =
-            RelayBoundaryFanout::unparametrized_with_capacity(NonZeroUsize::MIN).unit(self.unit);
+    /// The part of the relay on `runtime`, the sender, that this batch belongs to.
+    fn part(&self, runtime: &Runtime) -> RelayPart {
+        let fanout = match &self.batch.key {
+            Some(_) => RelayBoundaryFanout::parametrized_with_capacity(
+                runtime,
+                &self.domain,
+                &named("by_key"),
+                &self.relay,
+                NonZeroUsize::MIN,
+            ),
+            None => RelayBoundaryFanout::unparametrized_with_capacity(NonZeroUsize::MIN),
+        };
+        let unit = fanout.unit(self.unit);
         match (&self.batch.key, self.incarnation) {
             (None, _) => RelayPart::of_relay(unit),
             (Some(_), None) => RelayPart::after_branches(unit),
@@ -188,19 +223,27 @@ impl OutboundCase {
         let batch_ipc =
             crate::runtime_schema::granted_relay_body(runtime.executor(), encoded.to_vec());
         drop(encoded);
-        OutboundBatch {
+        let outbound = OutboundBatch {
             domain: &self.domain,
             relay: &self.relay,
-            part: &self.part(),
-            batch: &self.batch,
+            part: &self.part(runtime),
+            records: &self.batch,
+            route: &self.route,
+            shares: OutboundShares::Own(&self.batch.acks),
+            body: &SharedRelayBody::default(),
+            timing: nervix_models::RemoteAckTiming::default(),
+        };
+        let payload = outbound.payload_for_test(
+            self.delivery,
+            self.first_answer.clone(),
+            self.admission.clone(),
             batch_ipc,
-            decoded_bytes: batch_payload_bytes(self.batch.batch.batch()),
-            route: self.route.clone(),
-            delivery: self.delivery,
-            ack_timing: nervix_models::RemoteAckTiming::default(),
-            acks: self.acks.clone(),
-        }
-        .into_payload()
+        );
+        assert_eq!(
+            payload.decoded_bytes,
+            batch_payload_bytes(self.batch.batch.batch())
+        );
+        payload
     }
 }
 
@@ -311,6 +354,7 @@ fn bolero_routed_batches_arrive_with_their_rows_branch_and_watermarks() {
                 assert_eq!(payload.relay, case.relay);
                 assert_eq!(payload.route, case.route);
                 assert_eq!(payload.acks, case.acks, "every row keeps its registration");
+                assert_eq!(payload.admission.as_ref(), Some(&case.admission));
                 assert_eq!(
                     payload.unit, case.unit,
                     "the payload names the unit that owns its key"

@@ -1315,7 +1315,7 @@ async fn dropping_interaction_terminally_resolves_queued_input() {
 
     assert_eq!(
         completion.wait().await,
-        AckOutcome::NoAck("relay interaction dropped queued input".to_string())
+        AckOutcome::NoAck("the relay's reader ended before it took the batch".to_string())
     );
 }
 

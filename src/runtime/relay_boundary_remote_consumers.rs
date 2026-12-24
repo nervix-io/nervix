@@ -99,11 +99,6 @@ impl RemoteRuntimeConsumers {
         }
     }
 
-    #[cfg(test)]
-    pub(in crate::runtime) fn is_empty(&self) -> bool {
-        self.placed.is_empty() && self.unplaced.is_empty()
-    }
-
     /// Where the readers of `unit` run.
     pub(in crate::runtime) fn of_unit(&self, unit: Unit) -> ReadersElsewhere {
         let mut by_node = BTreeMap::new();

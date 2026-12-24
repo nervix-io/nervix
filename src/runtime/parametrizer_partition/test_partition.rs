@@ -68,6 +68,7 @@ impl TestBranchPartition {
 
     /// Puts the partition's next service in this one's place, as a schedule that this node applies
     /// does, and lets the owner's complete table holding `branches` at `version` reach it.
+    #[cfg(feature = "shuttle")]
     pub(in crate::runtime) fn succeed(
         &self,
         runtime: &Runtime,
