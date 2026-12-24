@@ -126,18 +126,19 @@ struct RelayStateRun {
 }
 
 impl RelayStateRun {
-    /// Whether a claimed row or a forget waits for this node to save a revision of the unit.
-    fn awaits_save(&self) -> bool {
-        self.moves
-            .as_ref()
-            .is_some_and(MaterializedPartitionMoves::awaits_save)
+    /// Resolves when the unit's moves can go on with what they left waiting for this node, and never
+    /// while nothing waits.
+    async fn moves_can_go_on(&mut self) {
+        match self.moves.as_mut() {
+            Some(moves) => moves.can_go_on().await,
+            None => std::future::pending().await,
+        }
     }
 
-    /// Lets the claimed rows and the forgets that wait for a save go on as far as this node has
-    /// stored the unit's state and offered it to its replicas.
-    async fn saved(&mut self) {
+    /// Goes on with what the unit's moves left waiting for this node.
+    async fn go_on_with_moves(&mut self) {
         if let Some(moves) = self.moves.as_mut() {
-            moves.saved(&self.runtime, self.state.read()).await;
+            moves.go_on(&self.runtime, self.state.read()).await;
         }
     }
 
@@ -454,11 +455,9 @@ impl Drop for RelayStateRun {
 
 /// What woke a materialized relay unit's state task.
 enum StateTaskWake<T> {
-    /// The unit's ownership freeze ended: the task looks again at what it waits for.
+    /// The unit's ownership freeze ended, or the unit went on with moves that waited for this node:
+    /// the task looks again at what it waits for.
     LookAgain,
-    /// This node stored a newer revision of the unit's state, or offered one to its replicas, while
-    /// a claimed row or a forget waited for that.
-    Saved,
     /// The parametrizer partition published a removal or a drain, or replaced its table here.
     PartitionChanged,
     /// The unit's relay interaction delivered its next event.
@@ -534,6 +533,7 @@ impl Runtime {
                         entity: NodeRef::new(ModelKind::Relay, relay_model_name),
                         schema: state.read().schema().clone(),
                         transition,
+                        saves: runtime.relay_saves(state.read()),
                     };
                     Some(state.read().with_held_keys(|held| {
                         MaterializedPartitionMoves::begin(
@@ -558,12 +558,6 @@ impl Runtime {
                 moves,
             };
             let mut next_holdings_recheck = Instant::now() + holdings_recheck_interval;
-            // A claimed row's holder is asked to forget it once the unit's replicas were offered a
-            // revision with it, and a forget is confirmed once this node stored a revision without
-            // its rows. The announcement of each raise of either wakes the task for both. Only the
-            // task's wait takes note of a raise, so one that comes while the task is busy still
-            // wakes it.
-            let mut saves = run.state.read().save_progress();
             'state_task: loop {
                 nervix_primitives::task::consume_budget().await;
                 let freeze = freeze_watch.observe();
@@ -611,13 +605,15 @@ impl Runtime {
                     Some(moves) => moves.is_full(),
                     None => false,
                 };
-                let awaits_save = run.awaits_save();
                 // A frozen unit deletes nothing while its ownership hands off: a removal the partition
                 // publishes meanwhile stays unseen until the freeze ends, and is followed then.
                 let next = nervix_primitives::select! {
                     biased;
                     () = freeze.changed(), if frozen => StateTaskWake::LookAgain,
-                    _ = saves.changed(), if awaits_save => StateTaskWake::Saved,
+                    () = run.moves_can_go_on() => {
+                        run.go_on_with_moves().await;
+                        StateTaskWake::LookAgain
+                    }
                     () = until_branch_partition_change(
                         &runtime,
                         &domain,
@@ -631,10 +627,6 @@ impl Runtime {
                 };
                 let next = match next {
                     StateTaskWake::LookAgain => continue 'state_task,
-                    StateTaskWake::Saved => {
-                        run.saved().await;
-                        continue 'state_task;
-                    }
                     StateTaskWake::PartitionChanged => {
                         if run.follow_partition().is_break() {
                             break 'state_task;

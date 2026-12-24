@@ -4,9 +4,9 @@
 //!
 //! - **Owns.** Tests of a holding unit's forgets on a node that stores its rows: the save that has
 //!   to leave a row out before its forget is confirmed, which forgets share it, what the unit
-//!   publishes and goes on with until then, and what a forget comes to when the unit ends first or
-//!   a planned move has frozen it.
-//! - **Depends on.** The holding relay unit of the state task tests, the node's answer to a
+//!   publishes and goes on with until then, and what a forget comes to when the unit ends first, a
+//!   planned move has frozen it or an older record brought the row back.
+//! - **Depends on.** The holding relay units of the state task tests, the node's answer to a
 //!   claimant's requests, the relay's state task and checkpoint writer, the state store, the
 //!   freeze of a planned move and the node's test hooks.
 //! - **Must not know.** How a claimant finds or installs a row, or how its requests travel between
@@ -25,7 +25,9 @@ use nervix_interconnect::{
 };
 
 use super::*;
-use crate::runtime::test_fixtures::FreezingMove;
+use crate::runtime::{
+    materialized_snapshot::RestoredMaterializedSnapshot, test_fixtures::FreezingMove,
+};
 
 /// How long a test waits for something that is due at once.
 const AT_ONCE: Duration = Duration::from_secs(30);
@@ -55,23 +57,16 @@ async fn answer_of(
         .assured("the request task completes")
 }
 
-/// Unit 1 of the relay on a node with a state store, which has stored the rows the unit holds:
-/// beta and zeta, which belong in unit 5 now, and gamma, which stays. The node stores them again
-/// in an hour, or as soon as the unit asks for it.
-struct StoredHolder {
+/// A node with a state store in a directory of its own. It stores the state of its units every hour,
+/// and as soon as a unit asks for it.
+struct StoringNode {
     runtime: Runtime,
-    domain: DomainName,
-    input: RelayBroadcast<RelayRecordBatch>,
-    read: MaterializedRelayStateRead,
-    subject: PartitionClaimSubject,
-    schema: Arc<CompiledSchema>,
-    _writer: CheckpointWriter,
-    _directory: tempfile::TempDir,
+    directory: tempfile::TempDir,
 }
 
-impl StoredHolder {
-    /// Starts the unit on a node that admits its work through `executor`.
-    async fn start(executor: Executor) -> Self {
+impl StoringNode {
+    /// The node, which admits its work through `executor`.
+    fn new(executor: Executor) -> Self {
         let directory = tempfile::tempdir().assured("the test host provides a temporary directory");
         let database = fjall::Database::builder(directory.path())
             .open()
@@ -84,19 +79,54 @@ impl StoredHolder {
             .assured("the runtime settings declare no validation");
         let runtime = Runtime::with_environment(environment, settings)
             .assured("the runtime opens its state store");
-        let PreparedHolder {
-            domain,
-            mut spec,
-            input,
-            read,
-            persistence,
-            subject,
-            schema,
-        } = prepare_holder(&runtime, Some(7)).await;
-        runtime
-            .apply_materialized_stream_records(&mut spec.state, &tenant("zeta"), [relay_row(42, 1)])
+        Self { runtime, directory }
+    }
+}
+
+/// Unit 1 of the relay on a node with a state store, which has stored the rows the unit starts with.
+struct StoredHolder {
+    runtime: Runtime,
+    domain: DomainName,
+    input: RelayBroadcast<RelayRecordBatch>,
+    read: MaterializedRelayStateRead,
+    subject: PartitionClaimSubject,
+    schema: Arc<CompiledSchema>,
+    _writer: CheckpointWriter,
+    _directory: tempfile::TempDir,
+}
+
+impl StoredHolder {
+    /// Starts the unit on a node that admits its work through `executor`. It holds beta and zeta,
+    /// which belong in unit 5 now, and gamma, which stays.
+    async fn start(executor: Executor) -> Self {
+        let node = StoringNode::new(executor);
+        let mut prepared = prepare_holder(&node.runtime, Some(7)).await;
+        node.runtime
+            .apply_materialized_stream_records(
+                &mut prepared.unit.spec.state,
+                &tenant("zeta"),
+                [relay_row(42, 1)],
+            )
             .await
             .assured("the holder retains the other row that will move");
+        Self::run(node, prepared).await
+    }
+
+    /// Runs `prepared` on `node` once the node has stored the rows it holds.
+    async fn run(node: StoringNode, prepared: PreparedHolder) -> Self {
+        let StoringNode { runtime, directory } = node;
+        let PreparedHolder {
+            domain,
+            unit:
+                PreparedUnit {
+                    spec,
+                    input,
+                    read,
+                    persistence,
+                    schema,
+                },
+            subject,
+        } = prepared;
         let relay = RuntimeMaterializedRelaySpec::new(
             schema.arrow_schema(),
             VmSchemaSensitivity::default(),
@@ -156,6 +186,24 @@ impl StoredHolder {
         self.subject.entity.in_domain(&self.domain)
     }
 
+    /// The commands of the unit's state task.
+    fn commands(&self) -> mpsc::Sender<RelayStateCommand> {
+        let unit = RelayUnitRef::new(
+            RelayName::from(&self.subject.entity.identifier),
+            self.subject.holder,
+        );
+        self.runtime
+            .inner
+            .executions
+            .get(&self.domain)
+            .assured("the fixture installed the domain's execution")
+            .relay_state_tasks
+            .get(&unit)
+            .assured("the fixture's execution runs the holder")
+            .commands
+            .clone()
+    }
+
     /// Sends the holder's node a claimant's request to forget the rows of `tenants`.
     fn forget(
         &self,
@@ -166,6 +214,14 @@ impl StoredHolder {
             let key = tenant(name).assured("a tenant's key has a field");
             keys.push(PartitionCatalogKey::from(&key));
         }
+        self.forget_keys(keys)
+    }
+
+    /// Sends the holder's node a claimant's request to forget the rows of `keys`.
+    fn forget_keys(
+        &self,
+        keys: Vec<PartitionCatalogKey>,
+    ) -> JoinHandle<Result<PartitionTransitionAnswer, RemoteOperationFailure>> {
         let request = PartitionTransitionRequest::Forget {
             subject: self.subject.clone(),
             keys,
@@ -195,10 +251,9 @@ impl StoredHolder {
         held
     }
 
-    /// The rows the node's store holds of the unit, which the unit restores after a crash.
-    async fn stored_rows(&self) -> BTreeSet<String> {
-        let stored = self
-            .runtime
+    /// What the node's store holds of the unit, which the unit restores after a crash.
+    async fn stored(&self) -> RestoredMaterializedSnapshot {
+        self.runtime
             .open_stored_materialized_snapshot(
                 &self.runtime.inner.executor,
                 None,
@@ -206,9 +261,22 @@ impl StoredHolder {
             )
             .await
             .assured("the unit's stored checkpoint opens")
-            .assured("the fixture stored the unit's rows before it started the unit");
+            .assured("the fixture stored the unit's rows before it started the unit")
+    }
+
+    /// The value of the one row the node's store holds of the unit.
+    async fn stored_value(&self) -> Option<RuntimeValue> {
+        let stored = self.stored().await;
+        let [record] = stored.records.as_slice() else {
+            panic!("the unit holds one row");
+        };
+        record.row.value("value").assured("the row has its schema")
+    }
+
+    /// The names of the rows the node's store holds of the unit.
+    async fn stored_rows(&self) -> BTreeSet<String> {
         let mut rows = BTreeSet::new();
-        for record in &stored.records {
+        for record in &self.stored().await.records {
             let key = record
                 .branch
                 .as_ref()
@@ -443,4 +511,50 @@ async fn a_holder_frozen_by_a_planned_move_forgets_no_row_until_the_move_is_give
     );
     assert_eq!(holder.stored_rows().await, rows_of(&["gamma", "zeta"]));
     assert_eq!(holder.held(), 1);
+}
+
+/// A forget can come so late that an older record has brought the row back to its holder, which then
+/// keeps it. The node has stored only the row that was taken over, though, and a crash would bring
+/// that one back. So this forget is confirmed like any other, once the node has stored the rows the
+/// holder has now.
+#[nervix_primitives::test]
+async fn a_forget_that_leaves_a_row_brought_back_is_confirmed_once_that_row_is_stored() {
+    let node = StoringNode::new(single_worker_executor());
+    let renewed = inherited_tenant("renewed");
+    let prepared = prepare_inherited_holder(&node.runtime, &[&renewed], &[&renewed]).await;
+    let holder = StoredHolder::run(node, prepared).await;
+    let relay = holder.relay();
+    let hooks = &holder.runtime.inner.fault_injection;
+    let commands = holder.commands();
+    bring_back(
+        &renewed,
+        &holder.schema,
+        &holder.input,
+        &commands,
+        &holder.read,
+    )
+    .await;
+    hooks.pause_materialized_checkpoint(relay.clone());
+
+    let forget = holder.forget_keys(vec![PartitionCatalogKey::from(&renewed)]);
+    timeout(AT_ONCE, hooks.wait_for_materialized_checkpoint(&relay))
+        .await
+        .assured("a forget has the holder's node save at once");
+    assert!(
+        !forget.is_finished(),
+        "no forget is confirmed while a crash would bring back the row that was taken over"
+    );
+    assert_eq!(holder.stored_value().await, Some(RuntimeValue::I64(1)));
+
+    hooks.release_materialized_checkpoint(&relay);
+    assert_eq!(
+        answer_of(forget).await,
+        Ok(PartitionTransitionAnswer::Forgotten)
+    );
+    assert_eq!(
+        value_of(&holder.read, &renewed),
+        Some(RuntimeValue::I64(2)),
+        "the holder keeps the row the older record brought back"
+    );
+    assert_eq!(holder.stored_value().await, Some(RuntimeValue::I64(2)));
 }

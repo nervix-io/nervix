@@ -5,9 +5,10 @@
 //!
 //! - **Owns.** Tests of a unit that both partition counts of a change schedule, so it takes rows
 //!   over while it gives others away: a claimed row stays with its holder until the unit's replicas
-//!   were offered it, even when a save made for a forget has stored it already; and a row that a
+//!   were offered it, even when a save made for a forget has stored it already; a row that a
 //!   restarted unit claims again is safe at once, after the replicas were offered what the unit
-//!   restored where a save may have kept that from them.
+//!   restored where a save may have kept that from them; and a copy of the unit's node keeps it from
+//!   taking rows over, but not from confirming what others had it forget.
 //! - **Depends on.** The relay state task, its partition moves, the relay's checkpoint writer and
 //!   the runtime test fixtures.
 //! - **Must not know.** How the leader plans or retires a transition, or how an offer travels to a
@@ -233,6 +234,19 @@ impl ChangingRelay {
         }
     }
 
+    /// Pauses the domain and has this node begin the copy a backup asks it for.
+    fn begin_copy(&self) {
+        install_test_domain_status(&self.runtime, &self.domain, DomainStatus::Paused);
+        self.runtime
+            .hold_domain_for_capture(&self.domain)
+            .assured("this node has the domain");
+    }
+
+    /// Ends the pause, as the backup does once every node ended its copy.
+    fn resume(&self) {
+        install_test_domain_status(&self.runtime, &self.domain, DomainStatus::Running);
+    }
+
     /// Has `holder` forget the row of `tenant`, which `claimant` took over.
     async fn forget(&self, holder: Unit, claimant: Unit, tenant: &str) {
         let key = string_branch_key("tenant", tenant).assured("a tenant's key has a field");
@@ -310,6 +324,34 @@ async fn a_row_claimed_again_is_offered_and_forgotten_long_before_the_next_regul
     holder.until_forgotten("zeta").await;
     assert_eq!(both.offers.newest(), Some(RESTORED));
     assert!(both.holds("zeta"));
+}
+
+/// While a backup copies the unit's node, the unit takes no row over that no record waits for, so
+/// the copies find the rows where they were. What others ask of it goes on: it still confirms that
+/// it forgot a row as soon as its node has stored that.
+#[nervix_primitives::test]
+async fn a_unit_confirms_what_it_forgot_while_a_copy_of_its_node_holds_its_own_claims_back() {
+    let relay = ChangingRelay::new().await;
+    let _bystander = relay.start(BYSTANDER, &[]).await;
+    let _holder = relay.start(HOLDER, &["zeta"]).await;
+    relay.begin_copy();
+    let both = relay.start(BOTH, &["alef", "delta"]).await;
+    // The unit reads which rows belong to it now, and leaves them where they are.
+    MovingRows::settle().await;
+
+    timeout(
+        Duration::from_secs(30),
+        relay.forget(BOTH, NEWCOMER, "delta"),
+    )
+    .await
+    .assured("the unit confirms the forget during the copy");
+    assert!(
+        !both.holds("zeta"),
+        "the unit took over a row during the copy"
+    );
+
+    relay.resume();
+    both.until_held("zeta").await;
 }
 
 /// Nobody claims rows from a unit the former count did not schedule, so nothing makes it save ahead

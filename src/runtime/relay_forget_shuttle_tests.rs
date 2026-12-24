@@ -189,12 +189,15 @@ impl RunningHolder {
             .assured("the runtime opens its state store");
         let PreparedHolder {
             domain,
-            mut spec,
-            input,
-            read,
-            persistence,
+            unit:
+                PreparedUnit {
+                    mut spec,
+                    input,
+                    read,
+                    persistence,
+                    schema: _,
+                },
             mut subject,
-            schema: _,
         } = prepare_holder(&runtime, None).await;
         // No partition removes a branch in the model, so the unit follows none.
         spec.parametrizer = None;
