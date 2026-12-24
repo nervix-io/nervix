@@ -25,7 +25,7 @@ use super::*;
 use crate::{
     runtime::{
         parametrizer_partition::BranchTableView, partition_claims::UnitPartitionTransition,
-        processor_wasm_state_reset::processor_reset_target_keys,
+        processor_wasm_state_reset::processor_reset_targets,
         scheduled_node::ScheduledNodeHandoffError,
     },
     runtime_ack::AckSet,
@@ -50,6 +50,26 @@ fn reset_target_template(entity_kind: ModelKind, parametrized: bool) -> BranchTe
     }
 }
 
+/// The keys of the branches a reset of `scope` reaches in the unit that holds `instances`.
+fn reset_target_keys(
+    processor: &ModelName,
+    template: &BranchTemplate,
+    instances: &ProcessorBranches,
+    scope: WasmStateResetScope,
+    branch_key: Option<BranchKey>,
+    published_view: Option<&BranchTableView>,
+) -> error_stack::Result<Vec<Option<BranchKey>>, WasmStateResetRuntimeError> {
+    let targets = processor_reset_targets(
+        processor,
+        template,
+        instances,
+        scope,
+        branch_key,
+        published_view,
+    )?;
+    Ok(targets.into_iter().map(|target| target.key).collect())
+}
+
 #[test]
 fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
     let processor = named::<ModelName>("counting_guest");
@@ -59,7 +79,7 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
     let alpha_scope = WasmStateResetScope::Branch(alpha.fingerprint());
 
     let not_wasm = reset_target_template(ModelKind::Deduplicator, false);
-    let error = processor_reset_target_keys(
+    let error = reset_target_keys(
         &processor,
         &not_wasm,
         &instances,
@@ -74,7 +94,7 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
     ));
 
     let unparametrized = reset_target_template(ModelKind::WasmProcessor, false);
-    let targets = processor_reset_target_keys(
+    let targets = reset_target_keys(
         &processor,
         &unparametrized,
         &instances,
@@ -86,7 +106,7 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
     assert_eq!(targets, vec![None]);
 
     let parametrized = reset_target_template(ModelKind::WasmProcessor, true);
-    let targets = processor_reset_target_keys(
+    let targets = reset_target_keys(
         &processor,
         &parametrized,
         &instances,
@@ -115,7 +135,7 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
         ],
     )
     .expect("the owner view must decode its two branch keys");
-    let targets = processor_reset_target_keys(
+    let targets = reset_target_keys(
         &processor,
         &parametrized,
         &instances,
@@ -125,7 +145,7 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
     )
     .expect("a published reset recovers its key from the owner when the local branch is absent");
     assert_eq!(targets, vec![Some(alpha.clone())]);
-    let targets = processor_reset_target_keys(
+    let targets = reset_target_keys(
         &processor,
         &parametrized,
         &instances,
@@ -136,7 +156,7 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
     .expect("a published all-branches reset follows the owner's live branches");
     assert_eq!(targets, vec![Some(alpha.clone())]);
 
-    let error = processor_reset_target_keys(
+    let error = reset_target_keys(
         &processor,
         &parametrized,
         &instances,
@@ -216,7 +236,7 @@ fn a_reset_reaches_a_moving_key_in_the_unit_that_holds_it() {
     };
     let select =
         |template: &BranchTemplate, held: &[&BranchKey], view: Option<&BranchTableView>| {
-            let targets = processor_reset_target_keys(
+            let targets = reset_target_keys(
                 &processor,
                 template,
                 &holding(held),

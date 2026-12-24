@@ -58,21 +58,23 @@ impl<'a> ProcessorWasmStateResetContext<'a> {
 /// A published reset names its partition's `published_view` too, since the unit may have restarted
 /// after the reset stopped a branch here. A key that only the view names begins here, unless it may
 /// still lie in another unit: that unit's own reset covers it there, and this unit claims it later.
-pub(super) fn processor_reset_target_keys(
+pub(super) fn processor_reset_targets(
     processor: &ModelName,
     template: &BranchTemplate,
     instances: &ProcessorBranches,
     scope: WasmStateResetScope,
     branch_key: Option<BranchKey>,
     published_view: Option<&BranchTableView>,
-) -> error_stack::Result<Vec<Option<BranchKey>>, WasmStateResetRuntimeError> {
+) -> error_stack::Result<Vec<ResetTarget>, WasmStateResetRuntimeError> {
     if template.owner.node.kind != ModelKind::WasmProcessor {
         return Err(Report::new(WasmStateResetRuntimeError::NotWasmProcessor {
             processor: processor.clone(),
         }));
     }
     match (template.parametrizer.as_ref(), scope, branch_key) {
-        (None, WasmStateResetScope::Unparametrized, None) => return Ok(vec![None]),
+        (None, WasmStateResetScope::Unparametrized, None) => {
+            return Ok(vec![ResetTarget::of(instances, published_view, None)]);
+        }
         (Some(_), WasmStateResetScope::Branch(selected), Some(branch))
             if branch.fingerprint() == selected =>
         {
@@ -82,7 +84,7 @@ pub(super) fn processor_reset_target_keys(
                 None => false,
             };
             if begins_here || instances.contains_key(&branch) {
-                return Ok(vec![branch]);
+                return Ok(vec![ResetTarget::of(instances, published_view, branch)]);
             }
             return Err(Report::new(WasmStateResetRuntimeError::BranchUnavailable {
                 processor: processor.clone(),
@@ -98,7 +100,7 @@ pub(super) fn processor_reset_target_keys(
     let mut targets = Vec::new();
     for entry in instances.snapshot_entries() {
         if scope.contains(entry.key.as_ref().map(BranchKey::fingerprint).as_ref()) {
-            targets.push(entry.key);
+            targets.push(ResetTarget::of(instances, published_view, entry.key));
         }
     }
     let Some(view) = published_view else {
@@ -110,7 +112,7 @@ pub(super) fn processor_reset_target_keys(
         }
         let branch = Some(branch.clone());
         if !instances.contains_key(&branch) && begins_from_view(template, view, &branch) {
-            targets.push(branch);
+            targets.push(ResetTarget::of(instances, published_view, branch));
         }
     }
     Ok(targets)
@@ -134,21 +136,6 @@ fn begins_from_view(
         None => false,
     };
     !entry.draining && !elsewhere
-}
-
-/// The incarnation a reset leaves the branch of `key` under: the one its unit holds it under, or the
-/// one its partition names when the unit has no such branch. None for unparametrized work that is not
-/// running, whose incarnation no partition decides.
-fn kept_incarnation(
-    instances: &ProcessorBranches,
-    published_view: Option<&BranchTableView>,
-    key: &Option<BranchKey>,
-) -> Option<u64> {
-    if let Some(held) = instances.incarnation_of(key) {
-        return Some(held);
-    }
-    let entry = published_view?.entry(key.as_ref()?)?;
-    Some(entry.incarnation)
 }
 
 /// Starts each of `branches`, which a reset stopped, with the lifetime it handed over, in place of
@@ -262,12 +249,41 @@ pub(super) struct ResetPreparationRequest {
     then: AfterPreparation,
 }
 
-/// One branch a reset's preparation reaches: its key, the incarnation it keeps, and its running slot
+/// One branch a reset reaches: its key, the incarnation it keeps, and the slot its unit holds it in,
 /// unless the unit has no branch for the key yet.
 pub(super) struct ResetTarget {
-    key: Option<BranchKey>,
+    pub(super) key: Option<BranchKey>,
     incarnation: Option<u64>,
-    running: Option<Arc<ProcessorBranchSlot>>,
+    slot: Option<Arc<ProcessorBranchSlot>>,
+}
+
+impl ResetTarget {
+    fn of(
+        instances: &ProcessorBranches,
+        published_view: Option<&BranchTableView>,
+        key: Option<BranchKey>,
+    ) -> Self {
+        Self {
+            incarnation: Self::kept_incarnation(instances, published_view, &key),
+            slot: instances.get(&key),
+            key,
+        }
+    }
+
+    /// The incarnation a reset leaves the branch of `key` under: the one its unit holds it under, or
+    /// the one its partition names when the unit has no such branch. None for unparametrized work
+    /// that is not running, whose incarnation no partition decides.
+    fn kept_incarnation(
+        instances: &ProcessorBranches,
+        published_view: Option<&BranchTableView>,
+        key: &Option<BranchKey>,
+    ) -> Option<u64> {
+        if let Some(held) = instances.incarnation_of(key) {
+            return Some(held);
+        }
+        let entry = published_view?.entry(key.as_ref()?)?;
+        Some(entry.incarnation)
+    }
 }
 
 /// What a reset's preparation reports once it has ended.
@@ -409,7 +425,7 @@ impl ProcessorWasmStateResetContext<'_> {
         } else {
             None
         };
-        let targets = match processor_reset_target_keys(
+        let targets = match processor_reset_targets(
             &processor,
             self.template,
             instances,
@@ -422,33 +438,26 @@ impl ProcessorWasmStateResetContext<'_> {
                 return PreparationStart::Ended(PreparationEnd::of(then, Err(error), fence));
             }
         };
-        for key in &targets {
-            if let Some(slot) = instances.get(key)
+        for target in &targets {
+            if let Some(slot) = &target.slot
                 && slot.is_changing()
             {
                 return PreparationStart::Waits(PreparationAsked { preparation, then });
             }
         }
         let mut reached = Vec::with_capacity(targets.len());
-        for key in targets {
-            let running = match instances.get(&key) {
-                Some(slot) => match slot.as_ref() {
-                    ProcessorBranchSlot::Live(_) => Some(slot),
+        for target in targets {
+            if let Some(slot) = &target.slot {
+                match slot.as_ref() {
+                    ProcessorBranchSlot::Live(_) => {
+                        instances.replace_state(&target.key, ProcessorBranchSlot::Changing);
+                    }
                     // A released key's state moves to the unit claiming it, whose own reset covers
                     // it. A changing one kept the preparation waiting above.
                     ProcessorBranchSlot::Released(_) | ProcessorBranchSlot::Changing => continue,
-                },
-                None => None,
-            };
-            let incarnation = kept_incarnation(instances, published_view.as_deref(), &key);
-            if running.is_some() {
-                instances.replace_state(&key, ProcessorBranchSlot::Changing);
+                }
             }
-            reached.push(ResetTarget {
-                key,
-                incarnation,
-                running,
-            });
+            reached.push(target);
         }
         let WasmStateResetPreparation {
             request,
@@ -586,7 +595,7 @@ impl ProcessorWasmStateResetContext<'_> {
         // A branch the preparation never reached kept running and its metric identity: it only
         // takes its input again.
         for target in unreached {
-            let Some(running) = target.running else {
+            let Some(running) = target.slot else {
                 continue;
             };
             instances.restore_state(&target.key, running);
@@ -609,7 +618,7 @@ async fn prepare_reset_targets(
     let mut remaining = targets.into_iter();
     while let Some(target) = remaining.next() {
         nervix_primitives::task::consume_budget().await;
-        let previous = match &target.running {
+        let previous = match &target.slot {
             Some(slot) => {
                 nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
