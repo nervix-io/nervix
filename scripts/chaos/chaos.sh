@@ -36,6 +36,7 @@ Usage:
   just chaos run domain-time --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N]
   just chaos run graceful-stop --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-intake --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run stopped-rate-limit --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-poll --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run alteration-handover --image IMAGE [--nodes 1|3] [--replaces KIND]
       [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -199,9 +200,9 @@ repartition  The stateful graph's partition count changes while every moving key
              partitions); --state-replicas 0 with a declared holder-crash loses the holders' state
              --growth together (default) grows both Kafka sources at once; sequential grows them one
              after the other, and the fault and its restart land while their counts disagree
-endpoints  HTTP intake under MODE ACK through every node's listener into two domains that share one
-           host and path, one domain withdrawn and bound again, a WebSocket kept open across the
-           replacement of its source, then one fault while intake continues
+endpoints  HTTP intake under MODE ACK through every node's listener into one domain's endpoint, a
+           WebSocket kept open across the replacement of its source, then one fault while intake
+           continues
            faults: none (default), owner-crash, owner-partition, cluster-restart
            topologies: one-node (--nodes 1: none, cluster-restart), three-node (--nodes 3, default)
 binding-endpoints  Typed Python-package producer/consumer through node faults
@@ -232,6 +233,7 @@ stopped-intake  A domain STOP while an unacknowledged Kafka source has read a pa
                 it still computes, and nothing else is in motion, then a START, judged strictly:
                 every record exactly once, no error event, and a STOP answer that reports no cut
                 topologies: one-node (--nodes 1), three-node (--nodes 3, default)
+stopped-rate-limit  An excess Kafka payload is refused at intake, and admitted orders survive a domain STOP.
 stopped-poll  A domain STOP while an unacknowledged Prometheus source still reads the answer to a
               poll, and nothing else is in motion, then a START, judged strictly: every sample exactly
               once, no error event, and a STOP answer that reports no cut
@@ -411,7 +413,7 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | replaced-owner | replaced-state | observed-handoff | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | stopped-confirmations | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows)
+            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-rate-limit | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | replaced-owner | replaced-state | observed-handoff | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | stopped-confirmations | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             slow-replica)
