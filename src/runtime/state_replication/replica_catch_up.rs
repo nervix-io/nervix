@@ -469,6 +469,19 @@ impl Runtime {
             .await
         {
             Ok(installed) => StepOutcome::Settled(installed),
+            Err(error)
+                if matches!(
+                    error.current_context(),
+                    RuntimeStateOperationError::Authority
+                ) =>
+            {
+                debug!(
+                    %placement,
+                    error = %format_args!("{error:#}"),
+                    "this node installed another schedule while it fetched a checkpoint"
+                );
+                StepOutcome::Overtaken(held)
+            }
             Err(error) => {
                 warn!(error = %format_args!("{error:#}"), "failed to install replicated branch state checkpoint");
                 // A store that failed a write takes none after it, so this replica cannot take

@@ -412,9 +412,7 @@ impl Runtime {
             None => false,
         };
         if !current {
-            return Err(RuntimeStateOperationError::replication(
-                "runtime state replica assignment changed during synchronization",
-            ));
+            return Err(Report::new(RuntimeStateOperationError::Authority));
         }
         Ok(())
     }

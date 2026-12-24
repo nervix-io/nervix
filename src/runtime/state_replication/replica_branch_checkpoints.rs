@@ -63,8 +63,8 @@ pub(super) struct ReplicaBranchCheckpoints {
         )
     )]
     pending: HashMap<Option<BranchKey>, PendingBranch>,
-    /// Whether a step of the last round found that this node's schedule names another state for its
-    /// branch, which has waited since.
+    /// Whether this node's schedule did not name the state of a step of the last round, either when
+    /// the step began or when it installed what it had fetched. Its branch has waited since.
     awaits_schedule: bool,
 }
 
@@ -130,6 +130,14 @@ pub(super) enum StepOutcome {
     /// and catalogue its checkpoint once, before this node knows it. So the branch waits for that
     /// schedule.
     Unscheduled,
+    /// This node installed another schedule while the step ran, so it refused the checkpoint the
+    /// step had fetched. It was found to hold this before.
+    ///
+    /// A later schedule may name the state again: an entity swap that fails puts the preceding
+    /// schedule back, and the swap is repeated. The owner has nothing more to offer for the branch
+    /// then. So the branch is looked at again like one whose step failed, and it waits for the next
+    /// schedule too.
+    Overtaken(Held),
     /// The step failed before it completed. The branch is looked at again in the next round, with
     /// what this node was found to hold, when the step got that far.
     Failed(Option<Held>),
@@ -321,7 +329,7 @@ impl ReplicaBranchCheckpoints {
     /// Record what happened to `step`. The branch of a step that failed, or whose state this node's
     /// schedule does not name, is looked at again in the next round.
     pub(super) fn settle(&mut self, step: BranchStep, outcome: StepOutcome) {
-        let (held, failed) = match outcome {
+        let (held, looked_at_again) = match outcome {
             StepOutcome::Settled(held) => (Some(held), false),
             StepOutcome::Unscheduled => {
                 // An announcement does not wait with its branch. This node took it while its
@@ -332,6 +340,10 @@ impl ReplicaBranchCheckpoints {
                 }
                 return;
             }
+            StepOutcome::Overtaken(held) => {
+                self.awaits_schedule = true;
+                (Some(held), true)
+            }
             StepOutcome::Failed(held) => (held, true),
         };
         if let Some(held) = held {
@@ -339,7 +351,7 @@ impl ReplicaBranchCheckpoints {
             self.held
                 .insert(step.branch.clone(), HeldCheckpoint { state, held });
         }
-        if !failed {
+        if !looked_at_again {
             return;
         }
         let acknowledge = step.acknowledge;

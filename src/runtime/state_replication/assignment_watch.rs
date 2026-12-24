@@ -24,8 +24,8 @@ use super::super::state_assignment::{ScheduledStateAssignment, SharedStateAssign
 /// Tells the replica task of a unit that this node installed another schedule since the task last
 /// looked.
 ///
-/// Every schedule a node installs publishes a new assignment for each of its units, whatever it
-/// says of them. The task looks before a round, and whatever the round's steps read of the unit's
+/// A schedule publishes a new assignment for each unit of a domain it changes, whatever it says of
+/// the unit. The task looks before a round, and whatever the round's steps read of the unit's
 /// assignment is the one seen here or a later one. So a task that then waits for another schedule
 /// misses none that was installed while the round ran.
 #[derive(Debug)]

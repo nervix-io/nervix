@@ -884,9 +884,10 @@ impl Runtime {
     /// back, so it still reaches everything the owner holds.
     ///
     /// A round can also find a branch in a state this node's schedule does not name yet, because
-    /// each node installs a schedule on its own and the owner can be ahead of this one. The owner
-    /// has nothing more to offer for that branch, so the next schedule this node installs, which
-    /// `schedule` watches for, starts a round too.
+    /// each node installs a schedule on its own and the owner can be ahead of this one, or in a
+    /// state the schedule stopped naming while the round fetched it. The owner has nothing more to
+    /// offer for that branch, so the next schedule this node installs, which `schedule` watches
+    /// for, starts a round too.
     pub(super) async fn follow_branch_state_owner(
         &self,
         owner: &impl StateOwner,

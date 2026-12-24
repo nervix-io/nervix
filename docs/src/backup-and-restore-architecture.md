@@ -1099,11 +1099,11 @@ release unreachable restored chunks without another restore. Its cursors seek pa
 selected headers, indices and receipts and past retained generations, and in the selected chunk
 namespace one header check lets a cursor skip a whole referenced set. Deletion runs in bounded
 batches and synchronizes what it removed, and a cancelled or interrupted sweep resumes from the keys
-that remain. A targeted reclamation takes the installation barrier and reads one database snapshot,
-checks each released chunk set against the store's selected publication, its holds and its headers,
-and deletes and synchronizes the same way. Maintenance never releases a gate or changes a selected
-publication, and never removes a domain's initial namespace, which only a publication's cleanup
-removes.
+that remain. A targeted reclamation takes the installation barrier and a database snapshot for each
+released chunk set. It checks the set against the store's selected publication, its holds and its
+header, and deletes it in the same bounded batches. It synchronizes once, after the last set.
+Maintenance never releases a gate or changes a selected publication, and never removes a domain's
+initial namespace, which only a publication's cleanup removes.
 
 The restore staging quota, `--restore-staging-max-bytes`, by default the smaller of 128 GiB and the
 size of the volume that holds the node database, bounds the key and value bytes of every
