@@ -409,9 +409,11 @@ the end of the session or `CANCEL AFTER <duration>` ends it early. The keys that
 forgotten, and the reply names the partitions that did not finish.
 
 The keys go from memory at once and from the saved state with the next snapshot, so a key can come
-back when the node that ran the partition is lost before that. [Changing
-State](state-inspection.md#changing-state) describes this, alterations and moves that meet the
-statement, and the complete reply. The statement cannot be part of a `BEGIN ... COMMIT` transaction.
+back when the node that ran the partition is lost before that. A
+[`SYNC`](domains-and-time.md#saving-a-domain-on-request) after the statement saves the change at
+once. [Changing State](state-inspection.md#changing-state) describes this, alterations and moves
+that meet the statement, and the complete reply. The statement cannot be part of a `BEGIN ...
+COMMIT` transaction.
 
 ### Altering Deduplicators
 

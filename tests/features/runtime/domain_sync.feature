@@ -570,7 +570,8 @@ Feature: SYNC saves and copies what a domain remembers on request, and answers o
 
   # The statement takes no lock, so nothing here waits for it and nothing here calls it off. It
   # covers what the domain had when it was asked: a node dropped meanwhile needs no copy, and one
-  # created meanwhile is left to the next SYNC.
+  # created meanwhile is left to the next SYNC. A deduplicator whose key changes starts over with
+  # nothing remembered, so the statement goes on with the copies of that new state.
   @domain_sync_meanwhile
   Scenario Outline: A SYNC goes on with an altered node and skips a dropped one on <cluster_size> nodes
     Given runtime replication is configured with replica count <cluster_size> and snapshot interval "10h"
@@ -580,10 +581,10 @@ Feature: SYNC saves and copies what a domain remembers on request, and answers o
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
-      CREATE SCHEMA payment ( tenant STRING, payment_id I64 );
+      CREATE SCHEMA payment ( tenant STRING, payment_id I64, reference I64 );
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE SCHEMA payment_key ( payment_id I64 );
-      CREATE WIRE JSON SCHEMA payment_wire MODE STRICT ( tenant string, payment_id integer );
+      CREATE WIRE JSON SCHEMA payment_wire MODE STRICT ( tenant string, payment_id integer, reference integer );
       CREATE WIRE JSON CODEC payment_codec FROM WIRE SCHEMA payment_wire TO SCHEMA payment;
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY payments SCHEMA payment PARAMETRIZED BY tenants
@@ -598,6 +599,9 @@ Feature: SYNC saves and copies what a domain remembers on request, and answers o
       CREATE DEDUPLICATOR ledger FROM payments
         DEDUPLICATE ON SCHEMA payment_key INHERIT payment_id
         MAX TIME 1h PARAMETRIZED BY tenants TO unique_payments INHERIT ALL FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR rekeyed_ledger FROM payments
+        DEDUPLICATE ON SCHEMA payment_key INHERIT payment_id
+        MAX TIME 1h PARAMETRIZED BY tenants TO unique_payments INHERIT ALL FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR spare_ledger FROM payments
         DEDUPLICATE ON SCHEMA payment_key INHERIT payment_id
         MAX TIME 1h PARAMETRIZED BY tenants TO unique_payments INHERIT ALL FLUSH IMMEDIATE;
@@ -606,8 +610,8 @@ Feature: SYNC saves and copies what a domain remembers on request, and answers o
     And client "operator" is connected to the leader node
     When HTTP load on node "node-1" begins at id 1 with host "domain-sync-{{test_id}}.example.com" path "/payments"
       """
-      {"tenant":"alpha","payment_id":{{load_id}}}
-      {"tenant":"beta","payment_id":{{load_id}}}
+      {"tenant":"alpha","payment_id":{{load_id}},"reference":{{load_id}}}
+      {"tenant":"beta","payment_id":{{load_id}},"reference":{{load_id}}}
       """
     Then the HTTP load admits at least 50 payloads
     When this Plexus command request begins executing in the background on the leader node
@@ -622,6 +626,7 @@ Feature: SYNC saves and copies what a domain remembers on request, and answers o
     When these Plexus commands are executed on the leader node
       """
       ALTER DEDUPLICATOR ledger SET MAX TIME 2h;
+      ALTER DEDUPLICATOR rekeyed_ledger SET DEDUPLICATE ON SCHEMA payment_key SET payment_id = input.reference;
       DROP DEDUPLICATOR spare_ledger;
       CREATE DEDUPLICATOR late_ledger FROM payments
         DEDUPLICATE ON SCHEMA payment_key INHERIT payment_id
@@ -640,10 +645,12 @@ Feature: SYNC saves and copies what a domain remembers on request, and answers o
       parametrizer tenants: reached, <cluster_size> asked
       relay payments: reached, <cluster_size> asked
       deduplicator ledger: reached, <cluster_size> asked
+      deduplicator rekeyed_ledger: reached, <cluster_size> asked
       """
     And the HTTP load admits 20 more payloads
     When the HTTP load ends
     Then within "60s" client "operator" sees deduplicator "ledger" hold one row for each payload the HTTP load got admitted
+    And within "60s" client "operator" sees deduplicator "rekeyed_ledger" hold at least "20" rows
 
     Examples:
       | cluster_size | joining | assigned | listeners      |

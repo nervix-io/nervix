@@ -669,7 +669,8 @@ the domain is stopped and for a partition whose node is gone. Ctrl-C, the end of
 `CANCEL AFTER <duration>` ends it early. The records that went by then stay deleted, and the reply
 names the partitions that did not finish. The records go from memory at once and from the saved
 state with the next snapshot, so a record can come back when the node that ran the partition is lost
-before that. [Changing State](state-inspection.md#changing-state) describes this, alterations and
+before that. A [`SYNC`](domains-and-time.md#saving-a-domain-on-request) after the statement saves the
+change at once. [Changing State](state-inspection.md#changing-state) describes this, alterations and
 moves that meet the statement, and the complete reply. The statement cannot be part of a `BEGIN ...
 COMMIT` transaction.
 

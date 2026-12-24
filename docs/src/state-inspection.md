@@ -787,7 +787,9 @@ the statement waits.
 
 The change is made in the owner's memory. The regular snapshot saves it, and the replicas receive it
 with the next publication. A change made just before its owner is lost can be lost with it, like any
-other update of that state, although the statement reported it as applied.
+other update of that state, although the statement reported it as applied. A
+[`SYNC`](domains-and-time.md#saving-a-domain-on-request) sent after the statement saves and copies
+at once what is left. Once it has succeeded, no loss that its level covers brings a deleted row back.
 
 ## Guarantees And Limits
 
@@ -819,7 +821,8 @@ A change does not provide:
 - one atomic step over several branches, or a way to undo it;
 - the rows that arrive, and the branches that begin, while it runs: it may or may not reach them;
 - a single deletion of a key when an owner is lost in the middle of the statement, as [Moves, Stops
-  And Alterations](#moves-stops-and-alterations) explains, or durability before the next snapshot;
+  And Alterations](#moves-stops-and-alterations) explains, or durability before the next snapshot
+  or a `SYNC`;
 - state a crash left out of sight: a branch that began shortly before a crash can be missing from its
   unit until its next row arrives, and then continue from its own saved state. Neither `SHOW` nor
   `DELETE` finds that state before.
