@@ -24,7 +24,6 @@
 
 use std::{collections::BTreeSet, convert::Infallible};
 
-use error_stack::Report;
 use futures_util::{StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
 use meticulous::ResultExt as _;
 use nervix_interconnect::{
@@ -307,20 +306,19 @@ impl SessionServiceImpl {
             .inner
             .runtime
             .follow_unit_copy(server, &request, progress);
-        followed.await.map_err(|error: Report<_>| {
-            warn!(
-                domain = request.domain.as_str(),
-                kind = request.unit.node.kind.as_str(),
-                name = request.unit.node.identifier.as_str(),
-                unit = ?request.unit.unit,
-                error = %format_args!("{error:#}"),
-                "a sync could not bring this server's copy of a unit up to date"
-            );
-            RemoteOperationFailure::failed(
-                RemoteOperationSubject::domain(&request.domain),
-                format!("{error:#}"),
-            )
-        })
+        let Err(error) = followed.await;
+        warn!(
+            domain = request.domain.as_str(),
+            kind = request.unit.node.kind.as_str(),
+            name = request.unit.node.identifier.as_str(),
+            unit = ?request.unit.unit,
+            error = %format_args!("{error:#}"),
+            "a sync could not bring this server's copy of a unit up to date"
+        );
+        Err(RemoteOperationFailure::failed(
+            RemoteOperationSubject::domain(&request.domain),
+            format!("{error:#}"),
+        ))
     }
 }
 

@@ -227,25 +227,29 @@ impl FollowedCopy<'_> {
     }
 
     /// Where the copies are placed that `reading` finds behind their marks.
-    fn behind(&self, reading: &CopyReading) -> Vec<&RuntimeStatePlacement> {
-        let mut behind = Vec::new();
-        for (state, stored) in self.states.iter().zip(&reading.stored) {
-            if *stored < Some(state.mark) {
-                behind.push(&state.placement);
-            }
-        }
+    fn behind<'c>(
+        &'c self,
+        reading: &'c CopyReading,
+    ) -> impl Iterator<Item = &'c RuntimeStatePlacement> {
+        let states = self
+            .states
+            .iter()
+            .zip(&reading.stored)
+            .filter(|(state, stored)| **stored < Some(state.mark))
+            .map(|(state, _)| &state.placement);
+        let mut list = None;
         if let Some(branches) = &self.branches
             && !branches.are_held_after(reading.branches)
         {
-            behind.push(&branches.list_placement);
+            list = Some(&branches.list_placement);
         }
-        behind
+        states.chain(list)
     }
 
     /// Whether the copy has reached the marks already.
     async fn has_reached_marks(&mut self) -> error_stack::Result<bool, UnitCopyError> {
         let reading = self.read().await?;
-        Ok(self.behind(&reading).is_empty())
+        Ok(self.behind(&reading).next().is_none())
     }
 
     /// Have the unit's tasks copy from its owner until the copy has reached the marks.
@@ -260,28 +264,29 @@ impl FollowedCopy<'_> {
         loop {
             nervix_primitives::task::consume_budget().await;
             let reading = self.read().await?;
-            let behind = self.behind(&reading);
-            if behind.is_empty() {
-                return Ok(());
-            }
-            // The owner of a copy this server declined offers its newest state again once this
-            // server says that it takes offers, which wakes the task. Until then a round would only
-            // repeat what made this server decline.
-            let mut wanted = Vec::with_capacity(behind.len());
-            for placement in behind {
-                if !self.runtime.declines_offers_of(placement) {
-                    wanted.push(placement);
-                }
-            }
             let brought_nothing = woken_at.as_ref() == Some(&reading);
-            if !brought_nothing {
-                for placement in &wanted {
+            let mut is_behind = false;
+            let mut takes_offers = false;
+            for placement in self.behind(&reading) {
+                is_behind = true;
+                // The owner of a copy this server declined offers its newest state again once this
+                // server says that it takes offers, which wakes the task. Until then a round would
+                // only repeat what made this server decline.
+                if self.runtime.declines_offers_of(placement) {
+                    continue;
+                }
+                takes_offers = true;
+                if !brought_nothing {
                     self.runtime.ask_owner_for_newest(placement);
                 }
+            }
+            if !is_behind {
+                return Ok(());
+            }
+            if !brought_nothing {
                 woken_at = Some(reading);
             }
-            let repeats = brought_nothing && !wanted.is_empty();
-            drop(wanted);
+            let repeats = brought_nothing && takes_offers;
             nervix_primitives::select! {
                 finished = self.rounds.changed() => {
                     if finished.is_err() {
