@@ -1,9 +1,10 @@
 //! The clauses every state inspection statement ends with.
 //!
 //! Layer: language.
-//! - **Owns.** The state-table clauses (`<table>`, optional `WHERE`, optional `LIMIT`/`AFTER`,
-//!   optional `FORMAT`) for the six state-table kinds, and the `FOR`/`LIMIT`/`FORMAT` clauses for
-//!   `SHOW WASM PROCESSOR ... STATE`.
+//! - **Owns.** The state table's name, which a statement that changes the table shares, the
+//!   state-table clauses (`<table>`, optional `WHERE`, optional `LIMIT`/`AFTER`, optional `FORMAT`)
+//!   for the six state-table kinds, and the `FOR`/`LIMIT`/`FORMAT` clauses for `SHOW WASM PROCESSOR
+//!   ... STATE`.
 //! - **Depends on.** Shared Plexus tokens, `WHERE` expression parsing, the branch-selection grammar
 //!   and inspection vocabulary.
 //! - **Must not know.** Which entity a statement inspects, runtime state or inspection pages.
@@ -34,9 +35,10 @@ const STATE_TABLE_RESERVED: &[Identifier] = &[
     Identifier::Limit,
     Identifier::After,
     Identifier::Format,
+    Identifier::Cancel,
 ];
 
-/// The required table name in `SHOW <kind> <name> [MATERIALIZED] STATE <table>`.
+/// The required table name in `SHOW` or `DELETE <kind> <name> [MATERIALIZED] STATE <table>`.
 pub(crate) fn state_table_ref<'src>()
 -> impl Parser<'src, &'src [Token], FieldName, extra::Err<ParseError<'src>>> + Clone {
     parse_name_excluding_reserved("ref:state_table", STATE_TABLE_RESERVED, FieldName::parse)
