@@ -51,10 +51,10 @@ Feature: Decimal conversions
       """
     Then within "30s" the relay subscription receives exactly one payload for each fragment set
       """
-      "id":"a" | "price":"19.99" | "wide":"19.9900" | "rounded":"2.35" | "in_band":true | "selected":"2.50" | "default_price":"1234567890123456.7800"
-      "id":"b" | "price":"21.50" | "wide":"21.5000" | "rounded":"-2.35" | "in_band":true | "selected":"2.50"
-      "id":"c" | "price":"20.00" | "wide":"20.0000" | "rounded":"1.01" | "in_band":false | "selected":"20.00"
-      "id":"d" | "rounded":"2.35"
+      "id":"a" | "price":19.99 | "wide":19.9900 | "rounded":2.35 | "in_band":true | "selected":2.50 | "default_price":1234567890123456.7800
+      "id":"b" | "price":21.50 | "wide":21.5000 | "rounded":-2.35 | "in_band":true | "selected":2.50
+      "id":"c" | "price":20.00 | "wide":20.0000 | "rounded":1.01 | "in_band":false | "selected":20.00
+      "id":"d" | "rounded":2.35
       """
     And the relay subscription does not receive a payload within "1s"
 
@@ -133,10 +133,10 @@ Feature: Decimal conversions
       """
     Then within "30s" the relay subscription receives exactly one payload for each fragment set
       """
-      "id":"whole" | "amount":"19.00" | "strict":true
-      "id":"whole" | "amount":"19.00" | "whole":19 | "exact_narrow":"19.0" | "has_amount":true | "has_whole":true | "fits_narrow":true | "invalid_constant_is_null":true
-      "id":"fraction" | "amount":"-0.05" | "strict":true
-      "id":"fraction" | "amount":"-0.05" | "has_amount":true | "has_whole":false | "fits_narrow":false
+      "id":"whole" | "amount":19.00 | "strict":true
+      "id":"whole" | "amount":19.00 | "whole":19 | "exact_narrow":19.0 | "has_amount":true | "has_whole":true | "fits_narrow":true | "invalid_constant_is_null":true
+      "id":"fraction" | "amount":-0.05 | "strict":true
+      "id":"fraction" | "amount":-0.05 | "has_amount":true | "has_whole":false | "fits_narrow":false
       "id":"fraction" | CAST number -0.05 is not a whole number for I64
       "id":"fraction" | CAST number -0.05 would lose a fractional digit for <tenths_type>
       "id":"excess" | "has_amount":false | "has_whole":false | "fits_narrow":false
@@ -229,8 +229,8 @@ Feature: Decimal conversions
       """
     Then within "30s" the relay subscription receives exactly one payload for each fragment set
       """
-      "id":"fraction" | "decimal_text":"19.9900" | "from_integer":"42" | "back_to_integer":42 | "from_f64":"2.35" | "from_f32":"2.35" | "f64_text":"19.99" | "f32_text":"19.99" | "has_small":false | "decimals":["19.900","-0.050"] | "prices":["19.90","-0.05"]
-      "id":"whole" | "decimal_text":"255.0000" | "from_integer":"18446744073709551615" | "back_to_integer":18446744073709551615 | "from_f64":"16777216.00" | "from_f32":"16777216.00" | "small":255 | "decimals":["19.999"] | "has_prices":false
+      "id":"fraction" | "decimal_text":"19.9900" | "from_integer":42 | "back_to_integer":42 | "from_f64":2.35 | "from_f32":2.35 | "f64_text":"19.99" | "f32_text":"19.99" | "has_small":false | "decimals":[19.900,-0.050] | "prices":[19.90,-0.05]
+      "id":"whole" | "decimal_text":"255.0000" | "from_integer":18446744073709551615 | "back_to_integer":18446744073709551615 | "from_f64":16777216.00 | "from_f32":16777216.00 | "small":255 | "decimals":[19.999] | "has_prices":false
       "id":"overflow" | "has_f64_cast":false | "has_f32_cast":false | "has_small":false | "has_prices":false
       "id":"special" | "has_f64_cast":false | "has_f32_cast":true | "has_small":false | "prices":[]
       """

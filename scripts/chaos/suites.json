@@ -350,6 +350,13 @@
           "run": ["kept-connections", "--nodes", "3"]
         },
         {
+          "id": "kept-records",
+          "shard": 2,
+          "budget_minutes": 12,
+          "note": "An MQTT load while alterations outlast the pause of the ingestor that reads it",
+          "run": ["kept-records"]
+        },
+        {
           "id": "mixed-seed-136",
           "shard": 3,
           "budget_minutes": 60,
