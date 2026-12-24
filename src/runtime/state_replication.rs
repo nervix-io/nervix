@@ -1315,7 +1315,7 @@ impl Runtime {
         Ok(())
     }
 
-    fn activate_prepared_ownership_handoff_unit(
+    pub(super) fn activate_prepared_ownership_handoff_unit(
         &self,
         revision: &ExecutionRevision,
         node: &ExecutionNode,
@@ -1461,7 +1461,7 @@ impl Runtime {
         Ok(())
     }
 
-    fn activate_prepared_forced_ownership_recovery_unit(
+    pub(super) fn activate_prepared_forced_ownership_recovery_unit(
         &self,
         revision: &ExecutionRevision,
         node: &ExecutionNode,
