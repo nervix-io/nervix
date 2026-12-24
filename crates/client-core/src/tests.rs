@@ -37,6 +37,7 @@ mod session;
 mod subscription_retention;
 #[cfg(not(feature = "shuttle"))]
 mod transport_settings;
+mod unconnected;
 
 // The producer tests poll the client's own state against the wall clock, which a Shuttle build's
 // models do not keep outside a Shuttle test.
@@ -74,7 +75,7 @@ use nervix_models::{
     TransactionPreviewIdentity, TransactionStatus,
 };
 use nervix_primitives::sync::{Arc, blocking::Mutex, mpsc, watch};
-use tonic::{Status, transport::Channel};
+use tonic::Status;
 use url::Url;
 
 use self::requests::{command_request, listing, register, subscribe_request, unsubscribe_request};
@@ -175,6 +176,7 @@ fn wire_outcome(
         restore: None,
         drop_report: None,
         stop_report: None,
+        state_change: None,
     }
 }
 
@@ -299,7 +301,7 @@ fn ended_frame(handle: SubscriptionHandle) -> VerifiedFrame<ServerFrame> {
 }
 
 /// An exchange served by hand, whose production reader waits until the exchange ends.
-fn detached_exchange(
+pub(crate) fn detached_exchange(
     frames: mpsc::Sender<EncodedFrame<ClientFrame>>,
     emitters: EventTargets,
 ) -> Exchange {
@@ -332,14 +334,14 @@ fn detached_exchange(
         )),
         emitters,
         generation,
-        channel: Channel::from_static("http://127.0.0.1:9").connect_lazy(),
+        channel: unconnected::channel(),
         leadership_announcements,
         ending,
         _poison_watch: poison_watch,
     }
 }
 
-fn client_on(exchange: Exchange, session_domain: Option<DomainName>) -> Client {
+pub(crate) fn client_on(exchange: Exchange, session_domain: Option<DomainName>) -> Client {
     client_reaching(exchange, session_domain, ServerDirectory::default())
 }
 
@@ -369,6 +371,15 @@ fn client_configured(
         emitters,
     };
     Client::assemble(exchange, events, connector, session_domain, servers)
+}
+
+/// Makes `exchange` the client's, as the reconnect that opened it does.
+async fn install(client: &Client, exchange: Exchange) {
+    let guard = client.reconnect_guard().await;
+    client
+        .install(exchange, &guard)
+        .await
+        .assured("an installation nothing stops makes the exchange the client's");
 }
 
 /// A client whose exchange lost its transport: every request finds nothing to send it on.
@@ -520,7 +531,7 @@ impl Loopback {
         let replacement = detached_exchange(frames, emitters);
         self.requests = requests;
         self.pending = replacement.requests.pending.clone();
-        self.client.install(replacement).await;
+        install(&self.client, replacement).await;
     }
 }
 

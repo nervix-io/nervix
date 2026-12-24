@@ -1695,13 +1695,15 @@ Bare fields, `message.field`, and `input.field` read the source row. Direct emit
 `INHERIT` and all current direct emitters reject `INVOKE`.
 
 Nervix checks these mappings against the source schema during `CREATE` and `ALTER`, before opening
-the destination. Database and Iceberg columns accept Plexus scalar, array and vector types, except a
-type the store declares rejected, alone or as a list element: every store refuses a `DURATION` and
-a `DECIMAL`, and Iceberg also a `U64`, with a message such as `VALUES key 'wait' is a DURATION, which
-POSTGRES TABLE declares rejected: no PostgreSQL column holds a DURATION losslessly`. OTEL fields require their documented exact
-types. For example, an I32 source field can supply `severity_number`, while the integer literal `9`
-is inferred as I64 and is refused for that field. OTEL attributes accept supported scalar values and
-arrays or vectors of those values; no OTEL field or attribute takes a `DURATION` or a `DECIMAL`.
+the destination. Row-store emitters accept the scalar, array and vector types their stores declare.
+Each row store refuses `DURATION`, and Iceberg also refuses `U64`. The error names the mapped field
+and the reason. The [decimal column rules](#decimal-columns) cover both scalar fields and list
+elements.
+
+OTEL fields require their documented exact types. For example, an I32 source field can supply
+`severity_number`, while the integer literal `9` is inferred as I64 and is refused for that field.
+OTEL attributes accept supported scalar values and arrays or vectors of those values. OTEL refuses
+`DURATION` and `DECIMAL` in both fields and attributes.
 `RESOURCE` entries
 must be literal expressions. Mapping types are never implicitly coerced. A refused alteration
 preserves the emitter's accepted configuration.
@@ -1719,6 +1721,26 @@ stays out of the message. Other rows keep their own outcomes. A null is stored a
 To store a value a store would refuse, write the conversion in `VALUES`, such as
 `date_trunc('microsecond', input.at)` for MySQL or `date_trunc('millisecond', input.at)` for MongoDB;
 the converted value is then stored exactly.
+
+### Decimal columns
+
+Map a `DECIMAL<p, s>` field directly, for example `VALUES { 'price' = input.price }`. ClickHouse,
+MongoDB and Iceberg write native decimal values. Their native lists use the same rules at every
+level, and a nullable destination holds the field's null.
+
+- **ClickHouse.** The destination's `Decimal(P, S)` determines the precision, scale and 32-, 64-,
+  128- or 256-bit storage width. A column with scale 2 holds `19.900` as `19.90`. A value such as
+  `19.901` loses a digit at that scale, so Nervix refuses its row. A value whose resulting integer
+  needs more than `P` digits also refuses its row. Both errors name the column and leave the other
+  rows eligible to be written.
+- **MongoDB.** BSON `Decimal128` holds types of up to 34 digits. It keeps the field's exponent, so
+  a value of scale 2 retains both places in `19.90`. A field declared with more than 34 digits is
+  refused at `CREATE` or `ALTER`.
+- **Iceberg.** A type of up to 38 digits can be mapped. When the emitter opens the table, its
+  decimal column must have the exact mapped precision and scale. A `DECIMAL<10, 2>` mapping needs
+  a `decimal(10, 2)` column. The emitter reports a mismatch by column as a misconfiguration.
+
+PostgreSQL and MySQL refuse `DECIMAL` mappings.
 
 ## Header invocations
 
@@ -1760,12 +1782,16 @@ Emitter expressions use the same typed surface as other runtime nodes:
 - arithmetic: `+`, `-`, `*`, `/`, `%`
 - comparisons and boolean logic: `=`, `!=`, `>`, `<`, `>=`, `<=`, `AND`, `OR`, `NOT`
 - `CAST` converts a typed value and `PARSE` reads a value from text. Their `TRY_` forms yield
-  a typed null on conversion failure. Write the result type in a `::<TYPE>` argument in
-  `VALUES` and envelope expressions.
+  a typed null on conversion failure.
 - JSON extraction: `JSON_VALUE::<TYPE>(doc, '$.path')`, `TRY_JSON_VALUE::<TYPE>(doc, '$.path')`,
-  and `JSON_EXISTS(doc, '$.path')`. As for a conversion, write the result type in a `::<TYPE>`
-  argument in `VALUES` and envelope expressions.
+  and `JSON_EXISTS(doc, '$.path')`
 - built-ins: string, null-handling, numeric, regex, and contextual functions such as `lower`, `coalesce`, `abs`, `regexp_substr`, `now`, and `uuid_v4`
+
+Nothing [supplies the result type](filter-map-functions.md#where-the-type-comes-from) of a
+conversion or a JSON read in `VALUES` and envelope expressions, so write it after the name, as in
+`PARSE::<I64>(input.amount_text)`. A number on its own takes the type its envelope property
+declares, as in `'priority' = 5`. In `VALUES` it is an `I64` or an `F64`; write `CAST::<I32>(5)`
+for another type.
 
 See [Expression Functions](filter-map-functions.md) for the full function reference.
 
@@ -1774,7 +1800,8 @@ That expression surface applies to the full Nervix internal schema type set:
 - `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`
 - `F32`, `F64`
 - `BOOL`, `STRING`, `DATETIME`, `DURATION`, `BYTES`
-- `DECIMAL<p, s>`, which expressions compare but no codec encodes yet
+- `DECIMAL<p, s>`, which expressions compare and AVRO and CBOR wire codecs encode in their native
+  decimal forms. See [Decimal Wire Fields](schemas-and-codecs.md#decimal-wire-fields).
 
 Nested conditions and chained calls such as `contains(lower(trim(input.raw)), 'warn')` are supported
 before encoding.
@@ -2545,7 +2572,7 @@ CREATE RABBITMQ QUEUE EMITTER notifications FROM events
   MANDATORY
   TIMESTAMP input.occurred_at
   PROPERTIES { 'content_type' = 'application/json', 'message_id' = input.id,
-               'priority' = CAST::<U8>(5) }
+               'priority' = 5 }
   INHERIT ALL
   FLUSH IMMEDIATE;
 ```
@@ -4133,8 +4160,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Network waits | room to run a request when the client sets MAX REQUESTS: unbounded<br>an insert: connection, TLS, upload and the response: `timeout_ms`; required<br>the table's column description, a DESCRIBE TABLE query: connection, TLS and the response: `timeout_ms`; required |
 | Driver limits | None declared. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
-| VALUES held at the top level | `BOOL`: Bool; every value<br>`U8`: UInt8; every value<br>`I8`: Int8; every value<br>`U16`: UInt16; every value<br>`I16`: Int16; every value<br>`U32`: UInt32; every value<br>`I32`: Int32; every value<br>`U64`: UInt64; every value<br>`I64`: Int64; every value<br>`F32`: Float32, including NaN and infinities; every value<br>`F64`: Float64, including NaN and infinities; every value<br>`STRING`: UTF-8 bytes in String; every value<br>`BYTES`: raw octets in String; every value<br>`DATETIME`: DateTime64, checked against the destination column's precision; every value<br>`DURATION`: refused when the statement is created: no ClickHouse column holds a DURATION losslessly<br>`DECIMAL`: refused when the statement is created: a ClickHouse emitter writes no DECIMAL |
-| VALUES held in a list (ClickHouse Array) | `BOOL`: Bool; every value<br>`U8`: UInt8; every value<br>`I8`: Int8; every value<br>`U16`: UInt16; every value<br>`I16`: Int16; every value<br>`U32`: UInt32; every value<br>`I32`: Int32; every value<br>`U64`: UInt64; every value<br>`I64`: Int64; every value<br>`F32`: Float32, including NaN and infinities; every value<br>`F64`: Float64, including NaN and infinities; every value<br>`STRING`: UTF-8 bytes in String; every value<br>`BYTES`: raw octets in String; every value<br>`DATETIME`: DateTime64, checked against the destination column's precision; every value<br>`DURATION`: refused when the statement is created: no ClickHouse column holds a DURATION losslessly<br>`DECIMAL`: refused when the statement is created: a ClickHouse emitter writes no DECIMAL |
+| VALUES held at the top level | `BOOL`: Bool; every value<br>`U8`: UInt8; every value<br>`I8`: Int8; every value<br>`U16`: UInt16; every value<br>`I16`: Int16; every value<br>`U32`: UInt32; every value<br>`I32`: Int32; every value<br>`U64`: UInt64; every value<br>`I64`: Int64; every value<br>`F32`: Float32, including NaN and infinities; every value<br>`F64`: Float64, including NaN and infinities; every value<br>`STRING`: UTF-8 bytes in String; every value<br>`BYTES`: raw octets in String; every value<br>`DATETIME`: DateTime64, checked against the destination column's precision; every value<br>`DURATION`: refused when the statement is created: no ClickHouse column holds a DURATION losslessly<br>`DECIMAL`: Decimal(P, S); values that fit the destination column's precision and scale exactly. A value outside that range refuses its row |
+| VALUES held in a list (ClickHouse Array) | `BOOL`: Bool; every value<br>`U8`: UInt8; every value<br>`I8`: Int8; every value<br>`U16`: UInt16; every value<br>`I16`: Int16; every value<br>`U32`: UInt32; every value<br>`I32`: Int32; every value<br>`U64`: UInt64; every value<br>`I64`: Int64; every value<br>`F32`: Float32, including NaN and infinities; every value<br>`F64`: Float64, including NaN and infinities; every value<br>`STRING`: UTF-8 bytes in String; every value<br>`BYTES`: raw octets in String; every value<br>`DATETIME`: DateTime64, checked against the destination column's precision; every value<br>`DURATION`: refused when the statement is created: no ClickHouse column holds a DURATION losslessly<br>`DECIMAL`: Decimal(P, S); values that fit the destination column's precision and scale exactly. A value outside that range refuses its row |
 
 See the [CLICKHOUSE TABLE capability and mirror reference](connector-capabilities.md#clickhouse-table-emit).
 <!-- connector-matrix:emit-clickhouse-table:end -->
@@ -4253,8 +4280,8 @@ The [ClickHouse capability reference](connector-capabilities.md#clickhouse-table
 native encodings under **VALUES held at the top level** and **VALUES held in a list**. For example,
 `U64` can use the full `UInt64` range, and `BYTES` can store a zero byte in a ClickHouse `String`
 column. `ARRAY<T>` and `VEC<T>` use native ClickHouse arrays and apply the element rules at every
-depth. The emitter refuses `DURATION` and `DECIMAL`, including as a list element, when it is created
-or altered.
+depth. The emitter checks [decimal values](#decimal-columns) against the destination column's
+precision and scale. It refuses `DURATION` mappings at `CREATE` and `ALTER`.
 
 Use a ClickHouse `Nullable` type where the destination should store nulls, including
 `Array(Nullable(String))` for an array with optional strings. The emitter checks that each value
@@ -4840,7 +4867,7 @@ inside arrays, and BSON field order follows `VALUES` order.
 | `BYTES` | Binary with the Generic subtype |
 | `DATETIME` | Date in whole Unix milliseconds; an instant with finer digits refuses its row |
 | `DURATION`, alone or as a list element | Refused when the emitter is created or altered |
-| `DECIMAL<p, s>`, alone or as a list element | Refused when the emitter is created or altered |
+| `DECIMAL<p, s>`, alone or as a list element | Decimal128 with the declared scale, up to 34 digits of precision |
 | `ARRAY`, `VEC` | Array, with each element mapped by this table |
 
 These integer widths and native dates are the current encoding contract. Recreate collections
@@ -4897,8 +4924,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Network waits | connection: name resolution, TCP and TLS: driver default, connectTimeoutMS, 10 s<br>server selection: driver default, 30 s<br>the handshake, a pool wait, and a write: unbounded |
 | Driver limits | A document above the declared BSON document limit is rejected.<br>The driver sends a write again by itself: once after a network error or a retryable server error on a replica set or sharded cluster, and up to twice with its own backoff after an error the server labels as overload. A resent write carries the same transaction number, so the server applies each document once. The connection string's retryWrites, retryReads and maxAdaptiveRetries change this, and RETRY POLICY retries what the driver leaves unresolved. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
-| VALUES held at the top level | `BOOL`: Boolean; every value<br>`U8`, `I8`, `U16`, `I16`: Int32; every value<br>`U32`: Int64; every value<br>`I32`: Int32; every value<br>`U64`: Int64; values up to the signed 64-bit maximum; larger ones are refused<br>`I64`: Int64; every value<br>`F32`: Double, widened from F32, including NaN and infinities; every value<br>`F64`: Double, including NaN and infinities; every value<br>`STRING`: String; every value<br>`BYTES`: Binary with the Generic subtype; every value<br>`DATETIME`: Date, in Unix milliseconds; whole milliseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no BSON type holds a DURATION losslessly<br>`DECIMAL`: refused when the statement is created: a MongoDB emitter writes no DECIMAL |
-| VALUES held in a list (Array) | `BOOL`: Boolean; every value<br>`U8`, `I8`, `U16`, `I16`: Int32; every value<br>`U32`: Int64; every value<br>`I32`: Int32; every value<br>`U64`: Int64; values up to the signed 64-bit maximum; larger ones are refused<br>`I64`: Int64; every value<br>`F32`: Double, widened from F32, including NaN and infinities; every value<br>`F64`: Double, including NaN and infinities; every value<br>`STRING`: String; every value<br>`BYTES`: Binary with the Generic subtype; every value<br>`DATETIME`: Date, in Unix milliseconds; whole milliseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no BSON type holds a DURATION losslessly<br>`DECIMAL`: refused when the statement is created: a MongoDB emitter writes no DECIMAL |
+| VALUES held at the top level | `BOOL`: Boolean; every value<br>`U8`, `I8`, `U16`, `I16`: Int32; every value<br>`U32`: Int64; every value<br>`I32`: Int32; every value<br>`U64`: Int64; values up to the signed 64-bit maximum; larger ones are refused<br>`I64`: Int64; every value<br>`F32`: Double, widened from F32, including NaN and infinities; every value<br>`F64`: Double, including NaN and infinities; every value<br>`STRING`: String; every value<br>`BYTES`: Binary with the Generic subtype; every value<br>`DATETIME`: Date, in Unix milliseconds; whole milliseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no BSON type holds a DURATION losslessly<br>`DECIMAL`: Decimal128; types of up to 34 digits. CREATE and ALTER refuse wider types |
+| VALUES held in a list (Array) | `BOOL`: Boolean; every value<br>`U8`, `I8`, `U16`, `I16`: Int32; every value<br>`U32`: Int64; every value<br>`I32`: Int32; every value<br>`U64`: Int64; values up to the signed 64-bit maximum; larger ones are refused<br>`I64`: Int64; every value<br>`F32`: Double, widened from F32, including NaN and infinities; every value<br>`F64`: Double, including NaN and infinities; every value<br>`STRING`: String; every value<br>`BYTES`: Binary with the Generic subtype; every value<br>`DATETIME`: Date, in Unix milliseconds; whole milliseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no BSON type holds a DURATION losslessly<br>`DECIMAL`: Decimal128; types of up to 34 digits. CREATE and ALTER refuse wider types |
 
 See the [MONGODB COLLECTION capability and mirror reference](connector-capabilities.md#mongodb-collection-emit).
 <!-- connector-matrix:emit-mongodb-collection:end -->
@@ -5040,8 +5067,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Network waits | catalog requests: unbounded<br>object-store metadata operations: stat, directory creation, rename and presign: `timeout_ms`; 1m when omitted<br>object-store reads, writes, lists, copies and deletes: `timeout_ms`; 10s when omitted |
 | Driver limits | None declared. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
-| VALUES held at the top level | `BOOL`: boolean; every value<br>`U8`, `I8`, `U16`, `I16`: int; every value<br>`U32`: long; every value<br>`I32`: int; every value<br>`U64`: refused when the statement is created: Iceberg has no unsigned 64-bit type<br>`I64`: long; every value<br>`F32`: float, including NaN and infinities; every value<br>`F64`: double, including NaN and infinities; every value<br>`STRING`: string; every value<br>`BYTES`: binary; every value<br>`DATETIME`: timestamptz, in microseconds; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no Iceberg type holds a DURATION losslessly<br>`DECIMAL`: refused when the statement is created: an Iceberg emitter writes no DECIMAL |
-| VALUES held in a list (list) | `BOOL`: boolean; every value<br>`U8`, `I8`, `U16`, `I16`: int; every value<br>`U32`: long; every value<br>`I32`: int; every value<br>`U64`: refused when the statement is created: Iceberg has no unsigned 64-bit type<br>`I64`: long; every value<br>`F32`: float, including NaN and infinities; every value<br>`F64`: double, including NaN and infinities; every value<br>`STRING`: string; every value<br>`BYTES`: binary; every value<br>`DATETIME`: timestamptz, in microseconds; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no Iceberg type holds a DURATION losslessly<br>`DECIMAL`: refused when the statement is created: an Iceberg emitter writes no DECIMAL |
+| VALUES held at the top level | `BOOL`: boolean; every value<br>`U8`, `I8`, `U16`, `I16`: int; every value<br>`U32`: long; every value<br>`I32`: int; every value<br>`U64`: refused when the statement is created: Iceberg has no unsigned 64-bit type<br>`I64`: long; every value<br>`F32`: float, including NaN and infinities; every value<br>`F64`: double, including NaN and infinities; every value<br>`STRING`: string; every value<br>`BYTES`: binary; every value<br>`DATETIME`: timestamptz, in microseconds; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no Iceberg type holds a DURATION losslessly<br>`DECIMAL`: decimal(P, S); types of up to 38 digits. CREATE and ALTER refuse wider types |
+| VALUES held in a list (list) | `BOOL`: boolean; every value<br>`U8`, `I8`, `U16`, `I16`: int; every value<br>`U32`: long; every value<br>`I32`: int; every value<br>`U64`: refused when the statement is created: Iceberg has no unsigned 64-bit type<br>`I64`: long; every value<br>`F32`: float, including NaN and infinities; every value<br>`F64`: double, including NaN and infinities; every value<br>`STRING`: string; every value<br>`BYTES`: binary; every value<br>`DATETIME`: timestamptz, in microseconds; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no Iceberg type holds a DURATION losslessly<br>`DECIMAL`: decimal(P, S); types of up to 38 digits. CREATE and ALTER refuse wider types |
 
 See the [ICEBERG TABLE capability and mirror reference](connector-capabilities.md#iceberg-table-emit).
 <!-- connector-matrix:emit-iceberg-table:end -->
@@ -5271,9 +5298,10 @@ including before the Unix epoch; one with finer digits refuses its row, as [ever
 a value it does not hold](#values-a-store-does-not-hold). Write `date_trunc('microsecond', <instant>)`
 in `VALUES` to store it at a whole microsecond. An integer that Iceberg holds in a wider integer keeps
 its value: `I8`, `U8`, `I16` and `U16` write an `int` column and `U32` writes a `long` column. Iceberg
-has no unsigned 64-bit type, so a `U64`, alone or as a list element, is refused when the emitter is
-created or altered, and so are a `DURATION` and a `DECIMAL`.
-An `ARRAY` value writes an Iceberg list of its elements, and `BYTES` writes a `binary` column.
+refuses `U64` and `DURATION` mappings at `CREATE` and `ALTER`, including list elements.
+A [decimal mapping](#decimal-columns) needs an Iceberg `decimal(P, S)` column with the same
+precision and scale. An `ARRAY` value writes an Iceberg list of its elements, and `BYTES` writes
+a `binary` column.
 
 Every commit matches the mapped columns against the table's schema as that commit finds it, by the
 same rules, and writes each mapped column into the table column of its name. An optional column

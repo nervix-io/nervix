@@ -12,6 +12,8 @@ mod request_frames;
 
 mod restore_reply;
 
+mod unsent_batches;
+
 use std::{
     convert::Infallible,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -139,6 +141,7 @@ fn command_outcome(
         restore: None,
         drop_report: None,
         stop_report: None,
+        state_change: None,
     }))
 }
 
