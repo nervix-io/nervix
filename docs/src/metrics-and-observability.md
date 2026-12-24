@@ -117,6 +117,23 @@ metrics:
     messages_total sent relay=notifications physical_node=node-1 total=42 wall_rate_per_sec=12.5 domain_rate_per_sec=10 wall_rate_ema_1m_per_sec=11.2 wall_rate_ema_15m_per_sec=8.7 domain_rate_ema_1m_per_sec=9.8 domain_rate_ema_15m_per_sec=7.4
 ```
 
+## Domain Prometheus Endpoints
+
+To give Prometheus an address to scrape in a running domain, declare a VHOST and an endpoint in
+that domain.
+
+```plexus
+CREATE VHOST telemetry telemetry.example.com;
+CREATE PROMETHEUS ENDPOINT order_metrics ON telemetry PATH '/metrics';
+```
+
+Every live node that runs the domain serves the address. `GET` succeeds with `200` and the
+Prometheus text media type `text/plain; version=0.0.4; charset=utf-8`. An endpoint with no
+registered measurements serves an empty body. The node's own `nervix_*` metrics are served by
+its observability listener at `/metrics`. A VHOST configured for TLS uses the HTTPS listener.
+Other methods receive `405`. A withdrawn route returns `404` once the node has installed its
+route table.
+
 ## Raw Metrics
 
 The [Connector Interaction Metrics](#connector-interaction-metrics) section lists the raw
