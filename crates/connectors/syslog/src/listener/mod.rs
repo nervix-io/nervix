@@ -2,14 +2,16 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** Syslog UDP, TCP and TLS listeners, RFC 6587 stream framing, peer metadata, the
-//!   deadlines of the connections they accept, dropping an oversized datagram, and ingestor
-//!   lifecycle operations.
-//! - **Depends on.** The connector ingestor contract and its client deadlines, connector-owned
-//!   Syslog configuration, execution-sensitive sockets, timers and channels, `memchr`, rustls,
-//!   X.509 client-subject inspection,
-//!   and a test-only accept fault channel supplied by the host.
-//! - **Must not know.** Runtime collectors, relays, branches, schedules, registry state, or Plexus.
+//! - **Owns.** Binding and rebinding UDP, TCP and TLS sockets during `resume`, accepted connection
+//!   deadlines, bounded frame intake, RFC 6587 stream framing, peer metadata, and reporting an
+//!   oversized datagram to the host.
+//! - **Depends on.** The ingestor contract for the node's bind address, buffer accounting and TLS
+//!   policy, typed Syslog vocabulary and local settings, this crate's TLS and peer metadata helpers,
+//!   `nervix-primitives` for sockets and execution primitives, `tokio` I/O traits, `tokio-rustls`,
+//!   `bytes`, `memchr`, `async-trait`, `error-stack`, `meticulous`, `thiserror` and `tracing`.
+//!   The test harness can also supply an accept fault channel.
+//! - **Must not know.** Host placement, retry or quiesce policy, runtime collectors, relays,
+//!   branches, registry state, or Plexus.
 
 #![cfg_attr(
     nervix_lint,

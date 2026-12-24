@@ -289,7 +289,7 @@ Every public method of a handle hands over one service:
 | `pool` | `pool::<K>` | Emitter | The pooled client the host leased for the emitter, as the [pooled-client service](#the-pooled-client-service) describes. |
 | `domain_offsets` | `domain_offsets` | Ingestor | The offsets an ingestor's domain keeps for it: a Kafka ingestor in `DOMAIN` offset mode reads, replaces and commits them, and registers for the next change of the partitions the cluster commits for it, through `DomainOffsets`, which the contract defines. |
 | `session_retirement` | `session_retirement` | Ingestor | The retirement an instance owes the broker session it resumes, which the cluster committed with the alteration that left the session holding a subscription the replacement does not declare. An MQTT topic ingestor takes it once when it opens, retires the session unless the handle says the host already did, records the retirement through `SessionRetirement` and only then subscribes, as [MQTT session retirement](#mqtt-session-retirement) describes. |
-| `listener` | `listener_bind_addr` | Ingestor | The address a listener of this node binds for the one its client configures. Only the test harness gives a node another address than the configured one; `SYSLOG LISTENER` takes it when it opens and binds it on every resume. |
+| `listener` | `listener_bind_addr` | Ingestor | The address this node's listener binds. The service returns the client's configured address, with a per-node override available to the test harness. `SYSLOG LISTENER` takes the address at `open` and uses it whenever `resume` needs to bind a socket. |
 | `signaling` | `signaling_protocol::<P>` | Ingestor | The signaling protocol the host compiled for an ingestor that names one, as the shared value its connector reads. |
 | `signaling` | `deliver_data` | WebSocket signaling session | Delivery of one accepted text or binary frame, including any reply the host owes on that socket. |
 
@@ -5579,6 +5579,16 @@ scheduled, so a capped hint reads shorter there.
   node, independent of leadership and placement. This includes Syslog and server endpoint
   listeners. The host owns their lifecycle across joins, restarts, elections, and shutdown;
   their transport implementations remain in their owning integration or server edge.
+- **Syslog listener and collector.** `SYSLOG LISTENER` declares `IngestorExecution::EveryNode`
+  and a read loop that flushes with its ingest group. The host runs one listener on each live
+  voter with the graph installed, including cordoned voters. It waits for room at intake and
+  manages the ingestor's quiesce buffer. The connector asks `IngestorHost::listener_bind_addr` for
+  its node's address at `open` and binds or rebinds there during `resume` when it needs a socket.
+  The client supplies a literal address. At `open`, `SYSLOG COLLECTOR` takes its resolver and TLS
+  policy from `EmitterHost`, checks its client configuration and loads TLS material. Its `resume`
+  resolves the destination and creates the UDP, TCP or TLS sender when one is needed.
+  The host drives both lifecycles through the shared contract. See [Syslog](syslog.md#ingestor)
+  for the listener and [Syslog emission](syslog.md#emitter) for the collector.
 - **Named Syslog and WebSocket clients.** Outbound Syslog UDP, TCP and TLS senders and WebSocket
   `ws` and `wss` ingestors resolve through the node's asynchronous resolver for each new connection
   attempt. The node resolver owns DNS cache and TTL policy; the connectors keep their framing,
