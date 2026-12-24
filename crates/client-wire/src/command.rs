@@ -4,8 +4,8 @@ use error_stack::Report;
 use flatbuffers::WIPOffset;
 use nervix_models::{
     BackupArchiveSummary, CommandExecutionReference, DropReport, ResourceDescription,
-    RestoreReport, StopReport, TransactionInspection, TransactionOperationAdmission,
-    TransactionPreviewIdentity, TransactionStatus,
+    RestoreReport, StateChangeReport, StopReport, TransactionInspection,
+    TransactionOperationAdmission, TransactionPreviewIdentity, TransactionStatus,
 };
 
 use crate::{
@@ -356,6 +356,8 @@ pub struct CommandOutcome {
     pub drop_report: Option<Box<DropReport>>,
     /// How the stop a STOP requested ended and what it cut.
     pub stop_report: Option<Box<StopReport>>,
+    /// What a statement that changes a state table changed, whether or not it finished.
+    pub state_change: Option<Box<StateChangeReport>>,
 }
 
 impl CommandOutcome {
@@ -455,6 +457,7 @@ impl CommandOutcome {
                 restore,
                 drop_report: reports.drop_report,
                 stop_report: reports.stop_report,
+                state_change: reports.state_change,
             },
         ))
     }
@@ -552,6 +555,7 @@ impl CommandOutcome {
             restore,
             drop_report: reports.drop_report,
             stop_report: reports.stop_report,
+            state_change: reports.state_change,
         })
     }
 }
