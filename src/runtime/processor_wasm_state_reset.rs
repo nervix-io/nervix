@@ -902,6 +902,9 @@ impl ProcessorWasmStateResetContext<'_> {
             );
             branch.activated = true;
         }
+        // Branches outside the reset read on and advance the lifecycle meanwhile. The replicas
+        // confirm a revision that the offer below covers.
+        let lifecycle_version = parts.version();
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
             "a committed guest-state reset offers the recreated branch lifecycle to the replicas \
@@ -938,7 +941,7 @@ impl ProcessorWasmStateResetContext<'_> {
         }
         Ok(ResetConfirmation {
             branch_lru,
-            lifecycle_version: parts.version(),
+            lifecycle_version,
             saves,
         })
     }

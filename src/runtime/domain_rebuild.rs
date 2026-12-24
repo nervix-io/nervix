@@ -715,17 +715,16 @@ impl Runtime {
                         })
                         .change_context(build()));
                     };
-                    // A unit holding only keys the previous count placed in it takes no input.
-                    let input = if node.is_holding_unit(unit) {
-                        relay.fanout().dormant_fan_in()
-                    } else {
-                        relay.fanout().register_unit_reader(
-                            &node.identity,
-                            node_spec.spec.mode,
-                            unit,
-                        )
-                    };
-                    inputs.push((input_relay.clone(), input));
+                    // A unit that only holds keys the previous count placed in it reads nothing.
+                    if node.is_holding_unit(unit) {
+                        continue;
+                    }
+                    let readers = relay.fanout().register_branch_readers(
+                        &node.identity,
+                        node_spec.spec.mode,
+                        unit,
+                    );
+                    inputs.push((input_relay.clone(), readers));
                 }
                 processor_input_specs.push((NodeUnitRef::new(node.identity.clone(), unit), inputs));
             }

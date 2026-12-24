@@ -60,17 +60,19 @@ struct RunningStep {
 /// What a running step holds of its unit.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum StepReach {
-    /// A checkpoint visits every branch, so nothing else changes the branches while it runs and
-    /// the unit takes no input.
+    /// A checkpoint visits every branch, so nothing else changes which branches the unit has while
+    /// it runs, and the unit looks after no batch that waits with it. A branch that reads for itself
+    /// goes on reading.
     WholeUnit,
     /// A WASM reset's preparation or the confirmations of its commit own the branches the reset's
     /// scope selects.
     Reset(WasmStateResetScope),
-    /// The partition removed the branches the step stops, and the unit takes no input until they
-    /// have stopped.
+    /// The partition removed the branches the step stops, and the unit looks after no batch that
+    /// waits with it until they have stopped.
     Removing,
     /// The unit instantiates its part of each branch the partition created. Every branch that has
-    /// its part keeps its input, and a batch that reaches a created branch first builds the part.
+    /// its part keeps its input, and the first batch of a created branch can make the unit open the
+    /// branch before the step comes to it.
     Creating,
     /// A release or a forget changes the branches it marked; every other branch keeps
     /// its input.
@@ -364,7 +366,7 @@ pub(super) fn start_checkpoint(
 }
 
 /// Answers a checkpoint whose visit ended with the branch lifecycle it captured. Nothing changed
-/// the unit's branches while the visit ran.
+/// which branches the unit has while the visit ran.
 pub(super) fn finish_checkpoint(parts: &ProcessorParts, checkpointed: Checkpointed) {
     let Checkpointed { response, visited } = checkpointed;
     let result = match visited {
@@ -379,11 +381,13 @@ pub(super) fn finish_checkpoint(parts: &ProcessorParts, checkpointed: Checkpoint
 fn checkpointed_lifecycle(
     parts: &ProcessorParts,
 ) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {
+    // Branches read on beside this, so the revision is read before what it has to cover.
+    let lsm = parts.version();
     let payload = encode_branch_lru_snapshot(&parts.snapshot_entries())
         .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?;
     Ok(PersistedRuntimeStateEntry {
         lineage: nervix_models::CheckpointLineage::new(0),
-        lsm: parts.version(),
+        lsm,
         payload,
     })
 }

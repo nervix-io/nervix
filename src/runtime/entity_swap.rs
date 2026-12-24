@@ -1060,14 +1060,13 @@ impl Runtime {
             inputs: after,
         }));
         let mode = plan.spec.spec.mode;
-        let mut inputs = Vec::with_capacity(fanouts.len());
-        for (relay, fanout) in fanouts {
-            let input = if plan.holding {
-                fanout.dormant_fan_in()
-            } else {
-                fanout.register_unit_reader(&owner.node, mode, owner.unit)
-            };
-            inputs.push((relay, input));
+        let mut inputs = Vec::new();
+        // A unit that only holds keys the previous count placed in it reads nothing.
+        if !plan.holding {
+            for (relay, fanout) in fanouts {
+                let readers = fanout.register_branch_readers(&owner.node, mode, owner.unit);
+                inputs.push((relay, readers));
+            }
         }
         let Some(mut execution) = self.inner.executions.get_mut(domain) else {
             return Err(unavailable());

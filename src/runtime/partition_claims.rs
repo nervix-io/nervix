@@ -508,15 +508,6 @@ impl<I> PartitionClaimant<I> {
         }
     }
 
-    /// Parks a further input of `key`, whose claim installed its state, behind those that wait.
-    pub(super) fn park_installed(&mut self, key: BranchKey, input: I) {
-        self.park(key, input);
-        self.installed_inputs = self
-            .installed_inputs
-            .checked_add(1)
-            .assured("every parked input occupies memory, so fewer than usize::MAX are parked");
-    }
-
     /// The claim of `key`, which [`Self::claim_installed`] was told of, settled: the input it
     /// parked runs in arrival order.
     pub(super) fn installed_claim_settled(&mut self, key: &BranchKey) -> VecDeque<I> {
@@ -1472,9 +1463,11 @@ mod tests {
     fn an_installed_keys_input_gives_its_place_to_other_keys_and_has_a_bound_of_its_own() {
         let mut claimant = PartitionClaimant::new(1);
         let beta = tenant("beta");
+        let eta = tenant("eta");
         let zeta = tenant("zeta");
         claimant.catalog_read(BTreeMap::from([
             (beta.fingerprint(), Unit::partition(1)),
+            (eta.fingerprint(), Unit::partition(1)),
             (zeta.fingerprint(), Unit::partition(1)),
         ]));
         claimant.admit(beta.clone(), 1);
@@ -1495,15 +1488,15 @@ mod tests {
 
         claimant.claim_installed(&zeta);
         assert!(!claimant.is_full());
-        claimant.park_installed(zeta.clone(), 3);
+        claimant.admit(eta.clone(), 3);
+        claimant.claim_installed(&eta);
         assert!(
             claimant.is_full(),
             "more input of installed keys than the capacity stops the unit as well"
         );
-        assert_eq!(
-            claimant.installed_claim_settled(&zeta),
-            VecDeque::from([2, 3])
-        );
+        assert_eq!(claimant.installed_claim_settled(&zeta), VecDeque::from([2]));
+        assert!(!claimant.is_full());
+        assert_eq!(claimant.installed_claim_settled(&eta), VecDeque::from([3]));
         assert!(!claimant.is_full());
     }
 
@@ -1511,31 +1504,37 @@ mod tests {
     fn both_kinds_of_parked_input_together_never_exceed_twice_the_capacity() {
         let mut claimant = PartitionClaimant::new(2);
         let beta = tenant("beta");
+        let eta = tenant("eta");
+        let theta = tenant("theta");
         let zeta = tenant("zeta");
         claimant.catalog_read(BTreeMap::from([
             (beta.fingerprint(), Unit::partition(1)),
+            (eta.fingerprint(), Unit::partition(1)),
+            (theta.fingerprint(), Unit::partition(1)),
             (zeta.fingerprint(), Unit::partition(1)),
         ]));
         claimant.admit(beta.clone(), 1);
         claimant.claim_installed(&beta);
-        claimant.park_installed(beta.clone(), 2);
-        claimant.admit(zeta.clone(), 3);
-        assert!(!claimant.is_full(), "each kind is still within its bound");
-        claimant.park_installed(beta.clone(), 4);
-        assert!(claimant.is_full(), "four inputs are twice the capacity");
+        claimant.admit(zeta.clone(), 2);
         claimant.claim_installed(&zeta);
+        claimant.admit(eta.clone(), 3);
+        assert!(!claimant.is_full(), "each kind is still within its bound");
+        claimant.admit(theta.clone(), 4);
+        assert!(claimant.is_full(), "four inputs are twice the capacity");
+        claimant.claim_installed(&eta);
         assert!(
             claimant.is_full(),
             "a further installed claim adds no input and frees no place"
         );
-        assert_eq!(
-            claimant.installed_claim_settled(&beta),
-            VecDeque::from([1, 2, 4])
-        );
+        assert_eq!(claimant.installed_claim_settled(&beta), VecDeque::from([1]));
         assert!(!claimant.is_full());
         assert_eq!(
             claimant.drain_parked(),
-            vec![(zeta, VecDeque::from([3]))],
+            vec![
+                (zeta, VecDeque::from([2])),
+                (eta, VecDeque::from([3])),
+                (theta, VecDeque::from([4])),
+            ],
             "a teardown ends the input of installed keys with the rest"
         );
         assert!(!claimant.is_full());

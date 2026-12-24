@@ -3,13 +3,14 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** Building this unit's empty part of every branch the partition created since the unit
-//!   last followed its view, beside the unit's loop.
-//! - **Depends on.** The partition's view on this node and the building of one processor branch.
+//!   last followed its view, beside the unit's loop, and letting the new part read.
+//! - **Depends on.** The partition's view on this node, the unit's relays and the building of one
+//!   processor branch.
 //! - **Must not know.** How the partition decides, or what the unit's loop does meanwhile.
 //!
 //! The partition's decision creates a branch whole, so a unit builds its part without waiting for
-//! the branch's first batch. A batch that arrives first builds the part itself; whichever installs
-//! first wins, and the other build is dropped before it starts.
+//! the branch's first batch. A batch that arrives first makes the unit open the branch itself;
+//! whichever installs first wins, and the other build is dropped before it starts.
 
 #![cfg_attr(
     nervix_lint,
@@ -22,7 +23,7 @@ use super::{
     parametrizer_partition::{BranchParts, BranchTableView, NodePart},
     processor_branch_activity::{BranchActivity, LifecycleRevision},
     processor_branch_task::{
-        PreparedProcessorBranch, ProcessorBranchLifetime, ProcessorBranchStopMode,
+        PreparedProcessorBranch, ProcessorBranchLifetime, ProcessorBranchStopMode, UnitRelays,
         stop_processor_branch_task,
     },
     processor_partition_moves::{ProcessorBranchPart, ProcessorBranchSlot},
@@ -64,6 +65,7 @@ impl FollowedDecisions {
         self,
         context: ProcessorRuntimeContext,
         template: Arc<BranchTemplate>,
+        relays: Arc<UnitRelays>,
         created_at: Timestamp,
     ) -> Followed {
         let Self {
@@ -129,7 +131,7 @@ impl FollowedDecisions {
             let prepared = match prepared {
                 Ok(prepared) => prepared,
                 Err(error) => {
-                    // The branch's first batch builds the part again and answers for a failure.
+                    // The branch's first batch opens the branch again and answers for a failure.
                     warn!(
                         domain = context.domain.as_str(),
                         processor = node.identifier.as_str(),
@@ -156,8 +158,20 @@ impl FollowedDecisions {
                 },
                 |_| (),
             );
-            if prepared.is_none() {
-                followed.created = followed.created.max(Some(decision.incarnation));
+            if prepared.is_some() {
+                continue;
+            }
+            followed.created = followed.created.max(Some(decision.incarnation));
+            // What the relays already hold of the branch waits with the unit. The branch takes it
+            // over, outside the container's lock.
+            let installed = parts.with_part(node, |part| {
+                let part = part?.processor();
+                Some((part.slot.clone(), part.activity.clone()))
+            });
+            if let Some((slot, activity)) = installed
+                && let Some(task) = slot.live()
+            {
+                relays.begin_reading(&branch, decision.incarnation, activity, task);
             }
         }
         followed

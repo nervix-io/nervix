@@ -991,9 +991,11 @@ impl Runtime {
                     };
                     inputs.push((
                         input_relay.clone(),
-                        relay
-                            .fanout()
-                            .register_unit_reader(&identity, node_spec.spec.mode, unit),
+                        relay.fanout().register_branch_readers(
+                            &identity,
+                            node_spec.spec.mode,
+                            unit,
+                        ),
                     ));
                 }
                 processor_input_specs.push((NodeUnitRef::new(identity.clone(), unit), inputs));

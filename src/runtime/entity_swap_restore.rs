@@ -778,14 +778,15 @@ impl Runtime {
                     relay: relay.clone(),
                 }));
             };
-            let input = if held {
-                services.fanout.dormant_fan_in()
-            } else {
+            // A unit that only holds keys the previous count placed in it reads nothing.
+            if held {
+                continue;
+            }
+            let readers =
                 services
                     .fanout
-                    .register_unit_reader(&owner.node, spec.mode, owner.unit)
-            };
-            inputs.push((relay.clone(), input));
+                    .register_branch_readers(&owner.node, spec.mode, owner.unit);
+            inputs.push((relay.clone(), readers));
         }
         // The task reads its retained state as soon as it starts. Its previous identity must
         // already be installed even if the journal still has other units to put back.
