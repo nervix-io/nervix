@@ -23,7 +23,7 @@
 
 use std::time::Duration;
 
-use error_stack::{Report, ResultExt as _};
+use error_stack::Report;
 use meticulous::ResultExt as _;
 use nervix_consensus::{ConsensusRuntimeState, Observer, RuntimeAdmissionReadError};
 use nervix_interconnect::Transport;
