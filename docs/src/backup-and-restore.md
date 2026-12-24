@@ -99,20 +99,21 @@ Every state a cut archives comes from the node the domain's schedule names as th
 primary, never from a replica's copy. A cut whose scheduled state owner the cluster does not report
 live fails, and so does a cut whose schedule places such an entity on no node, as when every node
 that could host it is cordoned or down, and a quiesced cut, before it pauses, while a node that
-runs the domain's work is not reported live, so an archive never lacks a placement's state. A
-`WITHOUT PAUSE` capture holds no lease, so failover or a relocation can move a placement while it
+runs the domain's work is not reported live, so an archive never lacks a placement's state.
+
+A backup can be sent while a parametrizer's [partition count
+changes](./partitioned-branches.md#repartitioning). Neither the backup nor its pause waits for the
+branches that still have to move. A quiesced cut holds every branch, those on their way between two
+partitions included, and the change goes on when the domain runs again. A `WITHOUT PAUSE` capture
+does not notice such a branch. Its archive can lack it, and a restore then begins the branch anew.
+Take such a backup once `DESCRIBE PARAMETRIZER` reports no previous partitions.
+
+A `WITHOUT PAUSE` capture holds no lease, so failover or a relocation can move a placement while it
 runs. Nothing it read by then counts, and it captures the domain where its placements are now. A
 domain that goes on changing until its budget ends fails the backup, which names the last change;
 send it again once the domain stops changing, or without `WITHOUT PAUSE`. After a refusal over a
 node, send the backup again once the node is back, or once failover has moved its
 placements; with replicas, failover promotes one as soon as the failed cut has released its lease.
-
-While a parametrizer's [partition count changes](./partitioned-branches.md#repartitioning), its
-branches move one by one to the nodes of their new partitions, and no backup notices that. The
-archive can then lack a branch that was on its way, and a restore begins it anew. A `WITHOUT PAUSE`
-capture is open to this for as long as its nodes read, a normal one only to a branch that moves
-between the moments at which two of its nodes capture. Back up once `DESCRIBE PARAMETRIZER` reports
-no previous partitions.
 
 The cut captures every kind of runtime state the archive holds: WASM guest saves, Kafka ingestor
 offsets, branch lifecycle, fresh materialized relay generations, deduplicator keyspaces, the rows

@@ -422,6 +422,17 @@ impl SessionServiceImpl {
                     crate::fault_injection::BackupCopyBoundary::Start,
                 )
                 .await;
+            if request.quiesced {
+                // The other owners capture beside this one, and keys may still move between them.
+                // From here on until the domain runs again, a key this node takes over stays where
+                // it came from as well, so the capture of that node holds what this one misses.
+                self.inner
+                    .runtime
+                    .hold_domain_for_capture(&request.domain)
+                    .change_context_lazy(|| {
+                        failure_context(&request.domain, "backup state section operation failed")
+                    })?;
+            }
             // The cut keeps what it captured while it stages it, and staging takes more of the same
             // classes, so the cut and its staging are one attempt within shares of restore metadata
             // and then bulk memory, which the capture waits for while it holds nothing of either.

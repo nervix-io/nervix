@@ -891,9 +891,8 @@ Choose checks relevant to the configured graph:
   while execution continues, and reads the domain again when a statement, a move or a failover
   changed it meanwhile. A domain that keeps changing for the cluster's `DOMAIN_DRAIN_TIMEOUT`, 30
   seconds by default, fails such a backup, which names the last change; send it once the changes are
-  done, or send a normal backup. While a partition count changes, any archive can lack a branch that
-  is on its way between two nodes: back up once `DESCRIBE PARAMETRIZER` reports no previous
-  partitions.
+  done, or send a normal backup. While a partition count changes, an archive taken `WITHOUT PAUSE`
+  can lack a branch that is on its way between two nodes. A normal backup holds it.
   `WITHOUT STATE` captures only configuration.
   `DESCRIBE BACKUP '<file>';` verifies one offline in `nervix-cli` and inventories
   its state, domains, users, and resource versions. Treat an archive as a secret. Kafka offset and

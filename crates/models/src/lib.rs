@@ -302,7 +302,7 @@ pub use connector::{
     SqsQueueEmitterMode, SqsQueueIngestor, SqsQueueIngestorAlteration, SqsQueueIngestorChange,
     SqsQueueName, SqsQueuePublishingMode, SqsReceiveMax, SqsReceiveMaxError, SqsSend,
     StoreEncoding, StoreEncodings, StorePrecision, StoreScalar, StoreTypePosition,
-    SyslogCollectorClient, SyslogCollectorEmitter, SyslogCollectorEmitterChange,
+    StoreTypeRefusal, SyslogCollectorClient, SyslogCollectorEmitter, SyslogCollectorEmitterChange,
     SyslogCollectorEmitterMode, SyslogCollectorPublishingMode, SyslogCollectorTransport,
     SyslogConfigEntry, SyslogEmitter, SyslogEmitterChange, SyslogEmitterEntity, SyslogFrameLimits,
     SyslogFraming, SyslogIngestMode, SyslogIngestor, SyslogIngestorEntity, SyslogListenerClient,
