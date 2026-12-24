@@ -719,6 +719,8 @@ async fn rejected_tls_replacement_keeps_the_previous_identity_usable() {
 }
 
 mod bootstrap;
+mod broken_stream;
+mod cable;
 mod coordination;
 mod one_way_control;
 mod peer_retry;

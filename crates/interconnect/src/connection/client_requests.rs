@@ -13,6 +13,8 @@
     )
 )]
 
+use std::task::Poll;
+
 use super::*;
 
 impl ClientConnection {
@@ -68,18 +70,27 @@ impl ClientConnection {
                 TransportError::with_cause(Report::new(error), TransportError::Http)
             })?;
             let end_stream = body.as_ref().is_none_or(ChargedBytes::is_empty);
-            let (response, mut send_stream) = {
+            let (mut answer, mut send_stream) = {
                 let mut sender = sender;
                 sender
                     .send_request(request, end_stream)
                     .map_err(TransportError::from)?
             };
-            if let Some(body) = body
-                && !body.is_empty()
-            {
-                send_body(&mut send_stream, body).await?;
-            }
-            let response = response.await.map_err(TransportError::from)?;
+            let sent = match body {
+                Some(body) if !body.is_empty() => send_body(&mut send_stream, body).await,
+                Some(_) | None => Ok(()),
+            };
+            let answered = match sent {
+                Ok(()) => answer.await,
+                // A peer can answer, or end the stream, before it took the whole request, and a
+                // lost connection takes no more of it. What ended the stream is the outcome, not
+                // that the rest of the request went nowhere.
+                Err(unsent) => match futures_util::poll!(&mut answer) {
+                    Poll::Ready(answered) => answered,
+                    Poll::Pending => return Err(unsent),
+                },
+            };
+            let response = answered.map_err(TransportError::from)?;
             let status = response.status();
             if !status.is_success() {
                 return Err(read_error_response(

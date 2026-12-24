@@ -765,6 +765,9 @@ enum ClaimStepWait {
     /// A change of what one of these holding units publishes about the transition, or the
     /// domain's next installed revision, which can move them.
     Holders(BTreeSet<Unit>),
+    /// Nothing: the end of the step's unit's moves ended its fetch, which waited for a connection,
+    /// so nobody waits for the step any more.
+    Ended,
     /// Nothing ends the failure, so the step is not taken again.
     Never,
 }
@@ -1284,7 +1287,8 @@ impl Runtime {
 
 impl Runtime {
     /// Takes one claim step with `attempt` until it succeeds or fails on a cause nothing announces
-    /// the end of. Absent once `ended`, the end of the step's unit's moves, ends its wait.
+    /// the end of. Absent once `ended`, the end of the step's unit's moves, ends its wait, or the
+    /// wait of the attempt's fetch for a connection.
     ///
     /// Before each attempt the step subscribes to every announcement that ends a cause it may fail
     /// on, so one that comes while the attempt runs takes the step again. A topology that changed
@@ -1333,6 +1337,9 @@ impl Runtime {
             if let ClaimStepWait::Never = wait {
                 return Some(Err(error));
             }
+            if let ClaimStepWait::Ended = wait {
+                return None;
+            }
             debug!(
                 domain = domain.as_str(),
                 entity = %entity.identifier,
@@ -1340,7 +1347,7 @@ impl Runtime {
                 "a partition claim step waits for what can end its failure"
             );
             let waited = match wait {
-                ClaimStepWait::Never | ClaimStepWait::Now => continue,
+                ClaimStepWait::Never | ClaimStepWait::Ended | ClaimStepWait::Now => continue,
                 // The end of the unit's moves wins over what arrives with it.
                 ClaimStepWait::Revision => {
                     nervix_primitives::select! {
@@ -1428,12 +1435,12 @@ impl Runtime {
                             Err(_) => ClaimStepWait::Revision,
                         }
                     }
+                    Some(RetryEnd::CallerStopped) => ClaimStepWait::Ended,
                     // A request with no end of its retries was never sent: this node has no
                     // interconnect, and nothing announces one, since a node attaches its
                     // interconnect as it joins, before any graph runs.
                     Some(
                         RetryEnd::TransportStopped
-                        | RetryEnd::CallerStopped
                         | RetryEnd::DeadlinePassed
                         | RetryEnd::Unavoidable,
                     )

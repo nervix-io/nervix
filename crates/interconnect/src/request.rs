@@ -520,6 +520,11 @@ pub trait InterconnectDuplexRequest: RkyvMessage {
 }
 
 /// A typed request whose response is an incrementally flow-controlled byte stream.
+///
+/// Answering one only reads what the peer holds. A requester whose connection was lost cannot tell
+/// how much of its request the peer took, so it may ask for the whole stream again, as
+/// [`crate::Transport::retry_stream`] does. A request whose answer has an effect at the peer is a
+/// duplex stream.
 pub trait InterconnectStreamRequest: RkyvMessage {
     const NAME: &'static str;
     const CLASS: PoolClass = PoolClass::Bulk;
@@ -664,6 +669,17 @@ pub enum RequestError {
         request: &'static str,
         reason: String,
     },
+    /// The connection under a one-way stream was lost while the stream opened or arrived. The
+    /// stream is incomplete, and it can be requested again, from its start, over another
+    /// connection.
+    #[error(
+        "the connection to node '{node}' was lost before its streamed response for '{request}' \
+         was complete"
+    )]
+    StreamConnectionLost {
+        node: ClusterNodeName,
+        request: &'static str,
+    },
     #[error("the producer's described state changed while opening '{request}' on node '{node}'")]
     StreamPreconditionChanged {
         node: ClusterNodeName,
@@ -745,6 +761,21 @@ impl RequestError {
         })
     }
 
+    /// The request failure a transport failure means for a one-way stream that opens or arrives:
+    /// the loss of its connection, or what [`Self::stream_with_cause`] makes of any other failure.
+    /// The opening of a duplex stream can have an effect at the peer, so a duplex stream never
+    /// takes this path: its caller decides what a lost connection means.
+    pub(crate) fn one_way_stream_with_cause(
+        cause: Report<super::TransportError>,
+        node: ClusterNodeName,
+        request: &'static str,
+    ) -> Report<Self> {
+        if cause.current_context().is_connection_loss() {
+            return cause.change_context(Self::StreamConnectionLost { node, request });
+        }
+        Self::stream_with_cause(cause, node, request)
+    }
+
     /// A changed stream precondition may be retried only within its original opening deadline.
     /// Whether the producer refused the opening because the state it described changed.
     pub const fn is_stream_precondition_change(&self) -> bool {
@@ -765,6 +796,7 @@ impl RequestError {
             | Self::Transport { .. }
             | Self::ResponseMismatch { .. }
             | Self::Stream { .. }
+            | Self::StreamConnectionLost { .. }
             | Self::StreamPreconditionChanged { .. }
             | Self::StreamLengthMismatch { .. } => false,
             Self::StreamChunkBound { .. } => false,
@@ -1837,7 +1869,7 @@ impl Transport {
         self.inner
             .lease(node, M::CLASS, M::SUBQUOTA, deadline)
             .await
-            .map_err(|error| RequestError::stream_with_cause(error, node.clone(), M::NAME))
+            .map_err(|error| RequestError::one_way_stream_with_cause(error, node.clone(), M::NAME))
     }
 
     /// Open a typed request's response stream and wait for it for as long as its peer and
@@ -1927,7 +1959,7 @@ impl Transport {
                 },
             )
             .await
-            .map_err(|error| RequestError::stream_with_cause(error, node.clone(), M::NAME))
+            .map_err(|error| RequestError::one_way_stream_with_cause(error, node.clone(), M::NAME))
     }
 
     /// Send one typed request that also ends at `deadline`, the deadline its caller names and says

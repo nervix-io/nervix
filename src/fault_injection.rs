@@ -151,6 +151,7 @@ mod start_placement;
 mod state_change;
 mod state_count_answer;
 mod state_replica_offers;
+mod state_transfers;
 mod stop_delays;
 mod storage_keys;
 mod subscription_opening;

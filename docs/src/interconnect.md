@@ -1510,7 +1510,9 @@ forgotten. A waiter names the member and the pool class of the request it will s
 `Transport::link` subscribes, and `LinkState::usable` resolves once a connection of that class
 exists, at once when one exists now. A subscription starts from the link as it is, so a change
 between a waiter's read and its wait wakes it, and a burst of changes costs it one wake. A class the
-transport dials only for a request, such as bulk, starts dialing when a waiter asks for it.
+transport dials only for a request, such as bulk, starts dialing when a waiter asks for it. The
+waiter asks at each link it reads that cannot carry its class, so a target that replaces the
+member's while it waits, as after a restart at another address, is asked too.
 
 The link reports the connection lifecycle that the pings, the health probes and membership above
 already govern. It is not liveness: it changes no health verdict, availability view or membership
@@ -1559,6 +1561,19 @@ taken resets the opening with `REFUSED_STREAM` before it reads any of it, so tha
 as well. When a stream ends while its opener or a sender of frames still writes, the failure names
 what ended it, the peer's answer, its reset or the lost connection, because that decides what follows.
 
+A one-way stream, such as a replica's copy of a checkpoint, a listing of branches or the state of a
+key that moved, only reads at its peer. `Transport::retry_stream` therefore requests it again when
+its connection is lost, while the stream opens or after a part of it arrived, as soon as a
+connection can carry it. A request whose answer names or carries such a stream is one attempt with
+it, so both are sent again. What had arrived is dropped, and the stream starts again from its
+beginning. A stream that its peer resets, or that breaks the length or the chunk bound it declared,
+ends the retries, as a copy whose digest does not match does.
+
+The opening of a duplex stream may already have had its effect at the peer when the connection is
+lost, so the loss ends its retries and its caller decides what follows. The [drain
+exchange](#drain-exchange) moves its outstanding questions to the replacement connection with the
+same identities.
+
 An envelope another node needs and that has no answer, a record acknowledgement, a progress report,
 a relay admission outcome or a replica's acknowledgement of a checkpoint, is sent again the same way
 by `Transport::retry_envelope` until the member takes it. Such an envelope is sent for every
@@ -1574,6 +1589,8 @@ Transfer](#membership-consensus-and-bulk-transfer) describes.
 | Failure on the way | Sent again | What clears it |
 | --- | --- | --- |
 | The connection under the request failed, closed or was reset (`RequestError::Transport` over a transient transport error) | Yes | A connection to the member that can carry the request, which the link announces; while the connection that failed stays, the retry back-off |
+| The connection under a one-way stream was lost while the stream opened or after a part of it arrived (`RequestError::StreamConnectionLost`) | Yes, from its beginning | A connection to the member that can carry the stream, which the link announces; while one stays, the retry back-off |
+| The connection under a duplex stream was lost (`RequestError::Stream`) | No | Nothing: the opening may have had its effect, so the stream's caller decides |
 | The peer sent a GOAWAY, so its connection refuses new requests until it closes | Yes | That connection closing and a new one, which the link announces; until it closes, the retry back-off |
 | A full pool on this node (`ConnectionCapacityExhausted`) or a full queue the peer reports | Yes | Room in the pool or the queue, which nothing announces to the sender: the retry back-off |
 | A stream opening that a connection without a free stream place refused (`REFUSED_STREAM`) | Yes | A free place on the connection, which nothing announces to the sender: the retry back-off |
@@ -1583,6 +1600,7 @@ Transfer](#membership-consensus-and-bulk-transfer) describes.
 | A newer run of the member, or a stale route (`PeerProcessChanged`) | No | The run's end, `Transport::peer_run_ended`, ends the retries of a request addressed to that run |
 | This node's transport stopped (`ShuttingDown`) | No | Nothing: the retries end |
 | The deadline the caller named passed (`DeadlinePassed`) | No | Nothing: the caller's deadline ends them |
+| A stream its peer reset, or one that breaks the length or the chunk bound it declared | No | Nothing: its caller surfaces the failure |
 | A request or answer that cannot be encoded or decoded, a wrong answer, a payload above its class limit, a wrong pool class or a coordination identity of another sender | No | Nothing: every later send meets the same failure, a defect to surface |
 
 Whether a request that finds a pool or a peer's queue full waits for room or is refused is decided
