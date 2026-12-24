@@ -116,9 +116,10 @@ impl RuntimeReconciliation {
     /// The caller reads committed inputs afresh and owns cancellation during an installation. Each
     /// attempt takes and returns its local observation state, including after a refusal. After an
     /// attempt that failed on this node, the next one starts at the retry interval. After one that
-    /// failed on another node, it starts once `barrier_node` shows that the revision can go on. A
-    /// failure is logged when it differs from the one before it. A revision whose graphs do not
-    /// build waits for the next commit instead, and the runtime admission logs why it does not.
+    /// failed on another node, it starts once `barrier_node` shows that the revision can go on.
+    /// After one whose graphs do not build, only the next commit starts another. A failure is
+    /// logged when it differs from the one before it, and the runtime admission logs why graphs do
+    /// not build.
     pub(in crate::application) async fn run<L, A, State, Apply, Applying>(
         mut self,
         barrier_node: BarrierNode<'_, L, A>,
