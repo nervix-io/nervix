@@ -1,7 +1,7 @@
 use std::fmt;
 
 use arrow_schema::{DataType, Schema, TimeUnit};
-use nervix_models::{DecimalType, DecimalWidth};
+use nervix_models::{DecimalType, DecimalValue, DecimalWidth};
 use nervix_primitives::sync::StdArc;
 
 use crate::{
@@ -57,8 +57,7 @@ macro_rules! declare_register_types {
 with_typed_registers!(declare_register_types);
 
 impl RegisterType {
-    /// The type's name as Plexus writes it, which a runtime error names a type by: a `DECIMAL`
-    /// without its digits, which no conversion reads or writes.
+    /// The type's name as Plexus writes it. A decimal's full type also includes its digits.
     pub const fn plexus_name(self) -> &'static str {
         match self {
             Self::UInt8 => "U8",
@@ -178,6 +177,8 @@ pub enum ScalarValue {
     Utf8(String),
     /// A `DURATION`, as its signed count of nanoseconds.
     Duration(i64),
+    /// A decimal prepared from constant text. The box keeps the other literals' size unchanged.
+    Decimal(Box<DecimalValue>),
 }
 
 #[derive(Debug, Clone, PartialEq)]

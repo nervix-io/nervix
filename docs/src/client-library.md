@@ -956,9 +956,11 @@ memory remain in `DESCRIBE`. See [Runtime Nodes](processors.md#inspect-remembere
 guest-state facts instead of row sections: the page's `wasm_binding` holds the pinned module, and
 each unit's `wasm` holds its `WasmUnitStateInspection` with the default generation, the latest reset
 with its request reference, scope, phase, reason, generation and readiness, the complete counts of
-selected entries, checkpoint stages and recovery outcomes, and the returned `branches` in branch
-order. Each branch entry names its opaque fingerprint, absent for the unparametrized execution, and
-carries its current-lifetime checkpoint, its recorded recovery, or both.
+selected entries, of the branches whose copies lag or whose latest save failed, and of recovery
+outcomes, the newest published and persisted revision with each replica's, and the returned
+`branches` in branch order. Each branch entry names its opaque fingerprint, absent for the
+unparametrized execution, and carries how far the saves and copies of its current lifetime have
+come, its recorded recovery, or both.
 
 Use `Client::execute_with_wasm_state_records` to consume each typed record as it arrives without
 assembling a page. The callback runs on the session reader, so keep it short. A terminal refusal

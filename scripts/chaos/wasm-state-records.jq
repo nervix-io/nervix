@@ -12,3 +12,17 @@ def wasm_state_page:
             .outcome = "page" | .counts = $record.counts | .continuation = $record.continuation
         else error("unexpected WASM state record") end)
     | select(.outcome == "page" or .outcome == "rejected");
+
+# True when this page lists the state of BRANCHES branches, with none left unread, and the newest
+# save of each is on its owner's disk and on every one of its REPLICAS replicas.
+def wasm_saves_copied($branches; $replicas):
+    [.units[].wasm.branches[].checkpoint | select(. != null)] as $saves
+    | .outcome == "page" and .continuation == null
+      and ([.units[].wasm.checkpoints.total] | add) == $branches
+      and all(.units[]; .wasm.checkpoints.failed == 0)
+      and ($saves | length) == $branches
+      and all($saves[]; .published_revision as $newest
+              | $newest != null and (.latest_save_failed | not)
+                and .persisted_revision == $newest
+                and (.replicas | length) == $replicas
+                and all(.replicas[]; .replicated_revision == $newest));

@@ -22,7 +22,7 @@ use nervix_models::{
     ClientName, CodecName, ConnectorKind, DomainName, EmitterEntityKind, EndpointName,
     EndpointType, ErrorArmPosition, FieldName, IngestorEntityKind, IngestorMetadataType,
     MessageErrorClass, ModelKind, ModelName, NodeParametrization, ParametrizerName, ReingestorName,
-    RelayName,
+    RelayName, VhostName,
 };
 use nervix_vm::program::WindowAggregateFunction;
 use thiserror::Error;
@@ -503,6 +503,19 @@ pub(crate) enum RegistryError {
          into a graph"
     )]
     CommittedDomain { domain: DomainName, revision: u64 },
+    /// A vhost of the domain claims a hostname that a vhost of another domain serves. A hostname
+    /// belongs to the one domain whose vhost serves it, compared in ASCII lowercase.
+    #[error(
+        "vhost '{vhost}' in domain '{domain}' claims hostname '{hostname}', which vhost \
+         '{owner_vhost}' in domain '{owner_domain}' already serves"
+    )]
+    HostnameServedByAnotherDomain {
+        domain: DomainName,
+        vhost: VhostName,
+        hostname: String,
+        owner_domain: DomainName,
+        owner_vhost: VhostName,
+    },
     #[error("ingestor '{ingestor}' in domain '{domain}' reads payload.{field} in {site}, but {kind} ingestors {}", DeclaredIngestorPayload(*.kind))]
     UndeclaredIngestorPayload {
         domain: DomainName,
