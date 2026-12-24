@@ -21,8 +21,8 @@ use arrow_schema::{DataType, Field, Schema};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{Executor, MemoryClass};
 use nervix_interconnect::{
-    BootstrapExpectation, ConnectionFailureReason, ControlEnvelope, Envelope, InterconnectRequest,
-    JoinTerms, OfferedCheckpoint, PeerResolver, PeerTarget, PoolClass, ReceivedEnvelope,
+    BootstrapExpectation, ConnectionFailureReason, ControlEnvelope, Envelope, IncomingEnvelopes,
+    InterconnectRequest, JoinTerms, OfferedCheckpoint, PeerResolver, PeerTarget, PoolClass,
     RelayDelivery, RelayPayload, RemoteOperationFailure, RemoteOperationSubject, RequestError,
     RequestSubquota, RuntimeState, StateCheckpointAvailable, StatePlacementEnvelope,
     StateReplicationAck, StateSnapshotEnvelope, StateSyncRequest, StateSyncResponse,
@@ -34,7 +34,7 @@ use nervix_models::{
     NodeEndpoint, PrerequisiteTimings, RaftLogDurability, RelayName, RemoteAckRegistration,
     SchemaFingerprint, WasmStateGeneration,
 };
-use nervix_primitives::sync::{StdArc, mpsc, watch};
+use nervix_primitives::sync::{StdArc, watch};
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
     SanType, date_time_ymd,
@@ -326,7 +326,7 @@ async fn bind_with_incoming(
     name: &'static str,
     credentials: Credentials,
     seed: u64,
-) -> (Transport, mpsc::Receiver<ReceivedEnvelope>) {
+) -> (Transport, IncomingEnvelopes) {
     bind_with_incoming_options(name, credentials, seed, TransportOptions::default()).await
 }
 
@@ -335,7 +335,7 @@ async fn bind_with_incoming_options(
     credentials: Credentials,
     seed: u64,
     mut options: TransportOptions,
-) -> (Transport, mpsc::Receiver<ReceivedEnvelope>) {
+) -> (Transport, IncomingEnvelopes) {
     let entropy = SimulatedEntropy::new(seed, name);
     options.entropy = TransportEntropy::from_source(move || entropy.next_u64());
     Transport::bind(

@@ -15,7 +15,9 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use meticulous::ResultExt as _;
-use nervix_interconnect::{BranchPublicationResponse, Transport};
+use nervix_interconnect::{
+    BranchPublicationResponse, InterconnectRequest as _, LinkState, MemberLink, Transport,
+};
 use nervix_models::{
     ClusterSchedule, CreateParametrizer, CreateRelay, CreateSchema, Model, NodeEndpoint,
     NodeSchedule, ParametrizerPartitions, ParseAsType, RelayParametrization,
@@ -207,6 +209,12 @@ struct Checkpoint {
     version: u64,
 }
 
+/// A follower that went out of reach, and its node's link to the owner from before that.
+struct AwayFollower {
+    link: LinkState,
+    before: MemberLink,
+}
+
 /// A partition's owner and its one follower, each on a node of its own.
 pub(in crate::runtime) struct OwnerAndFollower {
     pub(in crate::runtime) owner: TestNode,
@@ -256,7 +264,7 @@ impl OwnerAndFollower {
             follower,
             news,
         };
-        nodes.follower_comes_back();
+        nodes.follower_is_in_reach();
         nodes
     }
 
@@ -267,15 +275,45 @@ impl OwnerAndFollower {
         change(guard.as_mut().expect("the owning node owns the partition"))
     }
 
-    /// The follower stops counting as alive on the owner's node.
-    fn follower_goes_out_of_reach(&self) {
+    /// The follower stops counting as alive on the owner's node, which closes the connections
+    /// between the two.
+    fn follower_goes_out_of_reach(&self) -> AwayFollower {
+        let mut link = self.follower.transport.link(&owning());
+        let before = link.current();
         self.owner
             .transport
             .replace_live_nodes(&BTreeSet::from([owning()]));
+        AwayFollower { link, before }
+    }
+
+    /// The follower counts as alive on the owner's node again, and its own node has connected to
+    /// the owner again.
+    ///
+    /// The follower's node can notice late that the owner closed their old connection. A request
+    /// for the table that it sends there until then fails, and so does the place that caused it.
+    /// An entry point asks again after that. These tests ask once, so that a place that fails for
+    /// any other reason fails the test.
+    async fn follower_comes_back(&self, away: AwayFollower) {
+        let AwayFollower { mut link, before } = away;
+        self.follower_is_in_reach();
+        timeout(HANG_GUARD, async {
+            while !link
+                .current()
+                .established_since(&before, BranchTablePageRequest::CLASS)
+            {
+                nervix_primitives::task::consume_budget().await;
+                assert!(
+                    link.changed().await,
+                    "the follower's transport runs as long as its node"
+                );
+            }
+        })
+        .await
+        .expect("the follower's node connects to the owner again");
     }
 
     /// The follower counts as alive on the owner's node, which reaches it at its address.
-    fn follower_comes_back(&self) {
+    fn follower_is_in_reach(&self) {
         self.owner
             .transport
             .replace_live_nodes(&BTreeSet::from([owning(), following()]));
@@ -343,6 +381,7 @@ impl OwnerAndFollower {
             ttl,
             vec![following()],
             BranchRegistry::new(),
+            nervix_models::CheckpointLineage::new(1).into(),
         );
         for BranchSnapshotEntry {
             key,
@@ -445,9 +484,9 @@ async fn a_follower_catches_up_when_nothing_follows_the_news_that_was_cut_short(
 async fn a_follower_catches_up_with_news_it_was_out_of_reach_for() {
     let nodes = OwnerAndFollower::start().await;
     nodes.place("acme", 1).await;
-    nodes.follower_goes_out_of_reach();
+    let away = nodes.follower_goes_out_of_reach();
     nodes.place("beta", 2).await;
-    nodes.follower_comes_back();
+    nodes.follower_comes_back(away).await;
 
     nodes.place("gamma", 3).await;
     nodes.assert_follower_knows_what_was_decided().await;
@@ -458,9 +497,9 @@ async fn a_follower_catches_up_with_news_it_was_out_of_reach_for() {
 async fn a_follower_that_is_back_catches_up_when_nothing_follows() {
     let nodes = OwnerAndFollower::start().await;
     nodes.place("acme", 1).await;
-    nodes.follower_goes_out_of_reach();
+    let away = nodes.follower_goes_out_of_reach();
     nodes.place("beta", 2).await;
-    nodes.follower_comes_back();
+    nodes.follower_comes_back(away).await;
 
     nodes.start_maintenance().await;
     nodes.follower_learns_what_was_decided().await;
@@ -480,9 +519,9 @@ async fn a_follower_takes_the_table_of_an_owner_that_restarted_behind_it() {
     let seen = nodes.follower.service().view.load().version;
 
     nodes.restart_owner_from(checkpoint).await;
-    nodes.follower_goes_out_of_reach();
+    let away = nodes.follower_goes_out_of_reach();
     nodes.place("delta", 6).await;
-    nodes.follower_comes_back();
+    nodes.follower_comes_back(away).await;
     nodes.place("echo", 7).await;
 
     let decided = nodes.with_owner(|owner| owner.table.version).await;

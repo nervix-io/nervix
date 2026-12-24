@@ -46,7 +46,11 @@ fn a_wait_racing_the_resolution_takes_the_outcome_once() {
         });
         let resolver = nervix_primitives::task::spawn({
             let slots = slots.clone();
-            async move { slots.resolve(id, ProducerOutcome::Completed, credit) }
+            async move {
+                slots
+                    .unresolved(id, credit)
+                    .resolve(ProducerOutcome::Completed)
+            }
         });
         resolver.await.assured(CHECK_TASK_JOINS);
         let taken = waiter
@@ -81,7 +85,11 @@ fn a_cancelled_wait_loses_neither_the_outcome_nor_the_credit() {
         });
         let resolver = nervix_primitives::task::spawn({
             let slots = slots.clone();
-            async move { slots.resolve(id, ProducerOutcome::Completed, credit) }
+            async move {
+                slots
+                    .unresolved(id, credit)
+                    .resolve(ProducerOutcome::Completed)
+            }
         });
         cancelled.abort();
         resolver.await.assured(CHECK_TASK_JOINS);
@@ -136,7 +144,11 @@ fn a_release_racing_the_resolution_returns_the_credit_once() {
         });
         let resolver = nervix_primitives::task::spawn({
             let slots = slots.clone();
-            async move { slots.resolve(id, ProducerOutcome::Completed, credit) }
+            async move {
+                slots
+                    .unresolved(id, credit)
+                    .resolve(ProducerOutcome::Completed)
+            }
         });
         let released = releaser
             .await

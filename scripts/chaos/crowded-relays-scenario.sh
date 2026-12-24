@@ -4,7 +4,7 @@
 # once, judged by a strict delivery ledger. The baseline path keeps its own traffic and exact ledger
 # in its domain.
 #
-# Node-3 is the small server: compose.crowded-relays.yaml gives it 1 GiB of memory, of which it keeps
+# Node-3 is the small server: compose.small-node.yaml gives it 1 GiB of memory, of which it keeps
 # a sixteenth, 64 MiB, for what other nodes send to its relays. A delivery reserves about 16 MiB of
 # that before its rows are sent, so three deliveries fit at a time and every other one waits.
 #

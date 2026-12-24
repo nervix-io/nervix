@@ -258,6 +258,16 @@ schema's exact field names, beside the row's own `state.<column>` columns even w
 coincide, and `WHERE` reads them the same way. Read the CLI chapter for one-shot JSON output;
 programs consume `CommandOutcome.state` directly.
 
+To remove wrong rows from a running graph, use `DELETE DEDUPLICATOR <name> STATE keys [WHERE
+<condition>] [CANCEL AFTER <duration>];` or `DELETE RELAY <name> MATERIALIZED STATE record ...;`. Run
+the `SHOW` with the same condition first, because without `WHERE` every row of every branch goes. No
+other state table accepts a change. Send the statement outside a transaction. Read [Processors →
+Delete Remembered Keys](../../../docs/src/processors.md#delete-remembered-keys), [Relay → Delete
+Materialized Records](../../../docs/src/relay.md#delete-materialized-records) and [State Inspection →
+Changing State](../../../docs/src/state-inspection.md#changing-state) for partial results, lost
+owners, alterations during the statement and what consumers do without a record. Programs read
+`CommandOutcome.state_change`, which is present on a failed command too.
+
 For Model, domain, logical resource and user metadata, read [Entity Labels](../../../docs/src/entity-labels.md)
 for supported targets, limits, staged resource and Model reads, and administrative admission.
 One `SET LABELS` sets keys and removes them with `'key' DROP` entries in a single atomic edit;
@@ -472,8 +482,8 @@ statement must select that same domain. Transactions and commit progress are rep
 resumable, but their content is deliberately limited to that domain's model mutations, domain
 configuration/lifecycle, `CREATE RESOURCE`, and `RESET WASM PROCESSOR ... STATE`. Keep
 `CREATE DOMAIN`, `CREATE USER`, other read-only statements, subscriptions, `USE`,
-`ATTACH DOMAIN CLOCK`/`DETACH DOMAIN CLOCK`, resource uploads, backups, restores, and node
-administration outside the transaction. Plan restore capacity for independently admitted archive
+`ATTACH DOMAIN CLOCK`/`DETACH DOMAIN CLOCK`, `DELETE ... STATE`, resource uploads, backups, restores,
+and node administration outside the transaction. Plan restore capacity for independently admitted archive
 metadata and streamed checkpoint I/O, following the backup guidance in `references/configuring-nervix.md`.
 Size node memory for every execution pool, including active snapshots and optional retained materialized-source reads;
 the default startup requirement is 2,787 MiB, including both database caches but not their memtables, which need
@@ -700,17 +710,21 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   codec, client, guest and UDF, and the edges that refuse it: database, Iceberg and OTEL `VALUES`,
   header writes, envelope expressions and properties, and inferencer tensors. A clause duration such
   as `FLUSH EACH 100ms` is not a `DURATION` value and reads more spellings.
-- Declare an exact amount such as a price or a rate as a `DECIMAL<p, s>`, `p` digits in all from 1
-  to 76 and `s` of them after the point, never as an `F64`. Read `Schemas And Codecs` → `Decimals`:
-  each pair of digits is its own type, a decimal enters only from a client ingestor's Arrow column,
-  comparisons compare decimals of any digits by their numbers, and codecs, WASM guests, UDFs,
-  database, Iceberg and OTEL `VALUES`, header writes, envelopes, inferencer tensors, arithmetic,
-  conversions and aggregates refuse it when the statement is created.
+- Declare an exact amount such as a price or rate as `DECIMAL<p, s>`, with `p` total digits from 1
+  to 76 and `s` fractional digits. Each pair is its own type. A client ingestor can supply it in an
+  Arrow decimal column, and AVRO and CBOR wire codecs carry it in their native decimal forms.
+  For ClickHouse, MongoDB and Iceberg `VALUES`, check the destination's precision and scale for
+  each decimal field and each decimal list element.
+  [Decimal comparisons and supported boundaries](../../../docs/src/schemas-and-codecs.md#decimals) ·
+  [Decimal column rules](../../../docs/src/emitters.md#decimal-columns)
 - For every expression, read `Expression Functions`: `Where Expressions Run` for the functions each
   context allows, `Function Properties` and `Errors` for optional results, sensitivity, and where a
   failure goes, then the section of each operator and function the expression uses. Check that:
-  - literals are `I64` and `F64`, so a narrower operand's literal is cast (`input.count > CAST::<U32>(5)`),
-    a float is one word (`2.5`, never `2 .5`), and there is no exponent, `DATETIME`, `BYTES`, or
+  - a number literal takes the type of the field it fills or of the value beside it
+    (`input.count > 5`), so cast one only where [nothing supplies a
+    type](../../../docs/src/filter-map-functions.md#types-of-number-literals), such as on its own in
+    an emitter's `VALUES`. An integer literal is never a float (`input.ratio > 1.0`, not `1`), a
+    float is one word (`2.5`, never `2 .5`), and there is no exponent, `DATETIME`, `BYTES`, or
     `DECIMAL` literal; a decimal compares only with another decimal, of any digits;
   - a `DURATION` literal is one or more parts, each a number with its unit `ns`, `us`, `ms`, `s`,
     `m`, `h` or `d` written right after it (`30s`, `1h 30m`); months, years, weeks and spellings
@@ -720,30 +734,28 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
     a whole number only through `duration_floor`, `duration_ceil` or `duration_round` and a number
     a duration only through `to_duration`, each with a full unit name (`'second'`), and a result
     outside its type fails the message;
-  - write `NOT (a > b)` to negate a comparison and `CAST::<I8>(-128)` to convert a negative value;
-  - `CAST` changes a type, `PARSE` reads text, and `JSON_VALUE` reads one value of a JSON document.
-    Their `TRY_` forms yield null on failure. Omit `::<TYPE>` on any of them only for the full value
-    or conditional result of a declared assignment. `CAST` and `PARSE` are strict: a value converts
-    only when nothing is lost, so round a fraction with `floor`, `ceil`, `trunc` or `round` before
-    casting it to an integer, cast only `0` or `1` to `BOOL`, and expect a float out of range,
-    untrimmed text and `t`/`yes` booleans to fail. The error shows the value unless the operand reads
-    a sensitive field. See [Conversions](../../../docs/src/filter-map-functions.md#conversions) and
-    [JSON Documents](../../../docs/src/filter-map-functions.md#json-documents);
-  - `SUM`, `AVG`, `sum`, and `mean` return the type of the field they fill, or the type written
-    after the name in a filter, an operand, or an argument (`SUM::<I64>(input.small) > 1000`). A
-    sum of integers returns any integer type, a sum of floats and an average `F32` or `F64`; any
-    other type is reached with `CAST`. See [Result Types Of
-    Totals](../../../docs/src/filter-map-functions.md#result-types-of-totals);
+  - write `NOT (a > b)` to negate a comparison;
+  - `CAST` changes the type of a value, `PARSE` reads text, and `JSON_VALUE` reads one value of a
+    JSON document. Their `TRY_` forms yield null on failure. Leave out `::<TYPE>` on them, and on
+    `SUM`, `AVG`, `sum`, and `mean`, only where the call is the full value or a conditional result
+    of a declared assignment, and write it everywhere else (`SUM::<I64>(input.small) > 1000`);
+  - a conversion succeeds only when nothing is lost, so choose the whole number with `floor`,
+    `ceil`, `trunc` or `round` before casting a fraction to an integer, and trim text before
+    `PARSE`. Read [Conversions](../../../docs/src/filter-map-functions.md#conversions) for every
+    pair, what fails and what an error shows, [JSON
+    Documents](../../../docs/src/filter-map-functions.md#json-documents) for the reads and [Result
+    Types Of Totals](../../../docs/src/filter-map-functions.md#result-types-of-totals) for the types
+    a total can return;
   - a field, call, or `SET`/`INHERIT` target named like a reserved word (`end`, `from`, `in`, `all`,
     `null`, ...) is written between backticks where it stands bare (`` `end` = input.end ``), while
     `input.end` and `udf::case(...)` need none; a statement keyword such as `to`, `on`, or `by` is an
     ordinary name;
   - `AND`, `OR`, and `coalesce` evaluate every operand, so only an `IF` or `CASE` arm shields an
     operand that can fail, such as a division by a field that can be zero;
-  - an optional result (`TRY_CAST`, `TRY_PARSE`, JSON extraction, `nullif`, `LOOKUP_HASH_MAP`, `regexp_substr`,
-    `regexp_extract`, URL components, list `first`/`last`/`nth`/`sum`/`min`/`max`/`mean`, the
-    `list_` statistics, sample window statistics, `CASE` without `ELSE`) reaches a required field
-    only through `coalesce`;
+  - an optional result (`TRY_CAST`, `TRY_PARSE`, JSON extraction, `nullif`, `LOOKUP_HASH_MAP`,
+    `regexp_substr`, `regexp_extract`, URL components, list
+    `first`/`last`/`nth`/`sum`/`min`/`max`/`mean`, the `list_` statistics, sample window statistics,
+    `CASE` without `ELSE`) reaches a required field only through `coalesce`;
   - every route whose functions can fail has an `ON EVALUATION ERROR` arm, or one that covers it,
     which also receives a failed ingestor `PARAMETRIZED BY ... SET`, and expressions that can fail
     stay out of deduplication and reorderer keys, `CORRELATE WHERE`, inferencer `INPUTS`, and a
@@ -752,8 +764,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
     `CASE` can match `WHEN NULL`, and `IN` sets can contain `NULL` alongside constants of the
     operand's exact type. See [Comparison And Equality](../../../docs/src/filter-map-functions.md#comparison-and-equality);
   - string positions count from 1 while `nth`, `list_range`, and JSON path indexes count from 0;
-  - check the full target list type and its nesting depth against the operand. Use [Lists](../../../docs/src/filter-map-functions.md#lists) for accepted conversions
-    and failure handling;
+  - check the full target list type and its nesting depth against the operand. Use
+    [Lists](../../../docs/src/filter-map-functions.md#lists) for accepted conversions and failure
+    handling;
   - before shaping an inferencer input or reading a nested list, read `Expression Functions` →
     `Array And Vector Functions` and `Processors` → `Inferencer`; check the fixed shape and literal
     dimensions rather than treating a change of axes as an element-type conversion;
@@ -789,6 +802,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `Codecs` → `Duration Rules`.
   An AVRO array names its item type (`array<long>`, `array<array<double>>`); a JSON or CBOR
   `array` is bare. A list field's `ENCODE` rule governs its innermost elements: read `List Fields`.
+  An AVRO wire decimal names the same digits as its internal field, for example `decimal<10, 2>`
+  or `array<decimal<10, 2>>`. A CBOR wire `decimal` names a native decimal fraction in a scalar
+  field. Both bindings are direct. Read [Decimal Wire Fields](../../../docs/src/schemas-and-codecs.md#decimal-wire-fields).
   Read `Value Fidelity` before relying on non-finite floats.
 - For every JAQ-backed codec, use `WITH JAQ TRANSFORMATIONS` and declare `ON INGESTION`,
   `ON EMITTING`, or both in that order. At least one direction is required.
@@ -1174,8 +1190,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   failover, forced recovery, move, alteration, drain, stop or backup sends held rows early.
 - Use delivery-mode `MAX <n>` with `ACK PARALLEL` or an endpoint's `ACK`; an ingestor's `NO ACK`
   and an emitter's `NO ACK` have no in-flight ACK window and never accept `MAX`.
-- `STOP` is graceful and has no time limit: it stops intake and waits for the work in motion,
-  cutting and reporting only held work whose kind cannot be saved yet. Add `ENFORCE AFTER <duration>`
+- `STOP` is graceful and has no time limit: it stops intake and waits for the work in motion, the
+  acknowledgements on their way back to their sources included, cutting and reporting only held work
+  whose kind cannot be saved yet. Add `ENFORCE AFTER <duration>`
   when a stop must end by a time, or `CANCEL AFTER <duration>` to call the request off; never both.
   A `STOP` on a stopping domain joins its stop. `Domains And Time` → `Stopping A Domain` has the
   contract.

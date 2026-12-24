@@ -15,9 +15,9 @@
     nervix::layer(harness, reason = "explores completion's round driver under Shuttle")
 )]
 
-use std::{collections::BTreeSet, time::Duration};
+use std::collections::BTreeSet;
 
-use meticulous::{OptionExt as _, ResultExt as _};
+use meticulous::ResultExt as _;
 use nervix_interconnect::ApplicationProgressPhase;
 use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_models::{ClusterNodeIdentity, ClusterNodeName};
@@ -35,7 +35,8 @@ use super::{
     ApplicationProgressState, ApplicationRevisionParticipants, ApplicationRevisionPhase,
     BarrierNode, CompletionExchanges,
     model::{
-        MODEL_THREAD_JOINS, ModelAvailability, ModelLeadership, REVISION, identity, ready, tenure,
+        MODEL_THREAD_JOINS, ModelAvailability, ModelLeadership, REVISION, far_deadline, identity,
+        ready, tenure,
     },
     observation::{LeadershipWatch as _, ObservedLeadership as _},
     rounds::{CompletionRounds, CurrentLeader, FirstRound, Round, Rounds},
@@ -51,13 +52,6 @@ const RANDOM_ITERATIONS: usize = 1_000;
 /// The label of the task whose barrier deadlines a check's clock expires.
 #[derive(Clone, Copy, Debug)]
 struct RoundDeadline;
-
-/// A barrier's deadline far beyond the model: Shuttle expires it only when a check's clock does.
-fn far_deadline() -> nervix_primitives::time::Instant {
-    nervix_primitives::time::Instant::now()
-        .checked_add(Duration::from_secs(3_600))
-        .assured("an hour from now is a representable instant")
-}
 
 /// The leader a model node observes, read from the leadership the check publishes.
 struct ObservedModelLeader {

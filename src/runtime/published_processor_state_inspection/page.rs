@@ -1174,24 +1174,10 @@ async fn evaluate_keys_chunk(
         .filter
         .project_single_branch_columns(branch.as_ref(), chunk.len())
         .map_err(map_processor_filter_error)?;
-    let mut state_columns = Vec::with_capacity(where_filter.filter.state_columns().len());
-    for &col_idx in where_filter.filter.state_columns() {
-        let column = if col_idx < fields.len() {
-            let array = named_key_column(
-                fields[col_idx].data_type(),
-                chunk.iter().map(|row| &row.key.parts()[col_idx]),
-                chunk.len(),
-            )
-            .change_context(ProcessorStatePageError::Columns)?;
-            typed_array_from_arrow(array).map_err(map_processor_filter_error)?
-        } else if col_idx == fields.len() {
-            typed_array_from_arrow(timestamp_column(chunk.iter().map(|row| row.seen_at)))
-                .map_err(map_processor_filter_error)?
-        } else {
-            return Err(Report::new(ProcessorStatePageError::Filter));
-        };
-        state_columns.push(column);
-    }
+    let state_columns = where_filter
+        .filter
+        .project_deduplicator_keys(fields, chunk.iter(), chunk.len())
+        .map_err(map_processor_filter_error)?;
     where_filter
         .filter
         .evaluate_chunk(

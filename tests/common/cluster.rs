@@ -2,6 +2,7 @@ mod byte_pace;
 mod metric_total;
 mod paced_connection;
 mod paced_interconnect;
+mod paced_upstream;
 mod snapshot_receive;
 mod status;
 

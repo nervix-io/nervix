@@ -805,7 +805,7 @@ impl GrowingCharge {
 }
 
 /// An incremental writer produced more than the operation it belongs to is allowed to.
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Error, PartialEq, Eq)]
 #[error("the output grew to {required} bytes, past the {limit} byte limit for this operation")]
 pub struct BufferLimitExceeded {
     pub limit: u64,
@@ -863,13 +863,15 @@ impl GrowthRefusal {
 /// A synchronous writer cannot wait for room. When its class has none for the growth it needs, the
 /// buffer refuses the write and records the charge it needed as its [`Self::shortfall`], so the
 /// job's owner can give back everything the job held, wait for that charge, and run the job again
-/// under it (see [`crate::Executor::run_growing`]).
+/// under it (see [`crate::Executor::run_growing`]). A write past the operation's limit is kept the
+/// same way, as [`Self::limit_exceeded`], because no charge makes that one succeed.
 #[derive(Debug)]
 pub struct BudgetedBuffer {
     reservation: Reservation,
     limit: u64,
     bytes: Vec<u8>,
     shortfall: Option<u64>,
+    limit_exceeded: Option<BufferLimitExceeded>,
 }
 
 impl BudgetedBuffer {
@@ -890,6 +892,7 @@ impl BudgetedBuffer {
             limit,
             bytes: Vec::with_capacity(capacity),
             shortfall: None,
+            limit_exceeded: None,
         }
     }
 
@@ -898,6 +901,13 @@ impl BudgetedBuffer {
     /// wait while holding part of the class can stall behind the very bytes it holds.
     pub fn shortfall(&self) -> Option<u64> {
         self.shortfall
+    }
+
+    /// How a write went past the limit of the operation this buffer belongs to, once one did. A
+    /// serializer may report a refused write with an error of its own that carries no cause, so
+    /// the owner of the job reads the typed one here.
+    pub fn limit_exceeded(&self) -> Option<BufferLimitExceeded> {
+        self.limit_exceeded
     }
 
     pub fn len(&self) -> usize {
@@ -959,10 +969,12 @@ impl BudgetedBuffer {
             .checked_add(additional)
             .ok_or(GrowthRefusal::Unaddressable)?;
         if target > self.limit {
-            return Err(GrowthRefusal::Limit(BufferLimitExceeded {
+            let exceeded = BufferLimitExceeded {
                 limit: self.limit,
                 required: target,
-            }));
+            };
+            self.limit_exceeded = Some(exceeded);
+            return Err(GrowthRefusal::Limit(exceeded));
         }
         if target <= self.reservation.bytes() {
             return Ok(());

@@ -271,7 +271,7 @@ Feature: Relays and materialized state follow the parametrizer partition
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5s MAX BRANCHES 8 EVICT LRU;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 10s MAX BRANCHES 8 EVICT LRU;
       CREATE RELAY tenant_state SCHEMA notification PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY incoming_notifications SCHEMA notification PARAMETRIZED BY by_tenant;
@@ -308,7 +308,13 @@ Feature: Relays and materialized state follow the parametrizer partition
       """
       {"tenant":"acme","user_id":1,"source":"acme-first"}
       """
-    And http payload is acknowledged within "60s" by node "node-1" with host "expiry-{{test_id}}.example.com" path "/ingest"
+    # The acknowledgement does not cover the remembered value: the relay stores it on its own, and
+    # an input that arrives before it reads the default.
+    Then within "30s" node "<reader>" eventually reports materialized state for relay "tenant_state" containing
+      """
+      {"branch":{"tenant":"acme"},"fields":{"tenant":"acme","user_id":1,"source":"acme-first"}}
+      """
+    When http payload is acknowledged within "60s" by node "node-1" with host "expiry-{{test_id}}.example.com" path "/ingest"
       """
       {"tenant":"acme","user_id":10,"source":"input"}
       """
@@ -319,32 +325,32 @@ Feature: Relays and materialized state follow the parametrizer partition
     # acme's input keeps arriving more often than its TTL, so the partition keeps the branch alive
     # past the TTL counted from the materialized relay's last row, which the relay therefore keeps.
     # Every user_id is new, so the deduplicator lets each record through.
-    When physical time passes for "1s"
+    When physical time passes for "2s"
     And http payload is acknowledged within "60s" by node "node-1" with host "expiry-{{test_id}}.example.com" path "/ingest"
       """
       {"tenant":"acme","user_id":11,"source":"input"}
       """
-    And physical time passes for "1s"
+    And physical time passes for "2s"
     And http payload is acknowledged within "60s" by node "node-1" with host "expiry-{{test_id}}.example.com" path "/ingest"
       """
       {"tenant":"acme","user_id":12,"source":"input"}
       """
-    And physical time passes for "1s"
+    And physical time passes for "2s"
     And http payload is acknowledged within "60s" by node "node-1" with host "expiry-{{test_id}}.example.com" path "/ingest"
       """
       {"tenant":"acme","user_id":13,"source":"input"}
       """
-    And physical time passes for "1s"
+    And physical time passes for "2s"
     And http payload is acknowledged within "60s" by node "node-1" with host "expiry-{{test_id}}.example.com" path "/ingest"
       """
       {"tenant":"acme","user_id":14,"source":"input"}
       """
-    And physical time passes for "1s"
+    And physical time passes for "2s"
     And http payload is acknowledged within "60s" by node "node-1" with host "expiry-{{test_id}}.example.com" path "/ingest"
       """
       {"tenant":"acme","user_id":15,"source":"input"}
       """
-    And physical time passes for "1s"
+    And physical time passes for "2s"
     And http payload is acknowledged within "60s" by node "node-1" with host "expiry-{{test_id}}.example.com" path "/ingest"
       """
       {"tenant":"acme","user_id":16,"source":"input"}

@@ -288,7 +288,7 @@ pub(in crate::registry) fn branch_schema_with_types(
 
 /// The inferencer the Plexus statement `text` declares, pinned to resource version 1 as a committed
 /// statement is.
-pub(in crate::registry) fn inferencer_from_plexus(text: &str) -> CreateInferencer {
+pub(crate) fn inferencer_from_plexus(text: &str) -> CreateInferencer {
     let parsed = nervix_plexus::inferencer::parse_create_inferencer(text)
         .expect("the fixture inferencer parses")
         .body;

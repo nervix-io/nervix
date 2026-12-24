@@ -74,6 +74,7 @@ uuid = { workspace = true, features = ["v7"] }
 bolero = { workspace = true }
 flatbuffers = { workspace = true }
 h2 = { workspace = true }
+hyper = { workspace = true }
 nervix-model-harness = { workspace = true }
 nervix-test-environment = { workspace = true }
 serde = { workspace = true }

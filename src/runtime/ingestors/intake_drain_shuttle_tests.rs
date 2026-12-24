@@ -38,7 +38,6 @@ use nervix_models::{
     IngestQuiesceOverflow, NodeUnitRef,
 };
 use nervix_primitives::sync::blocking::{self, Mutex};
-use shuttle::rand::{Rng as _, thread_rng};
 
 use super::{
     super::*,
@@ -47,7 +46,10 @@ use super::{
     composition_shuttle_tests::unit_work,
     connector::RuntimeIngestorHost,
 };
-use crate::runtime::{ingestor_quiesce::IngestorLoopRead, test_fixtures::let_the_raced_work_go_on};
+use crate::runtime::{
+    ingestor_quiesce::IngestorLoopRead,
+    test_fixtures::{let_the_raced_work_go_on, picked},
+};
 
 const JOIN: &str = "the unit runs until the check stops it";
 
@@ -325,11 +327,6 @@ enum HandOver {
 
 impl HandOver {
     const ALL: [Self; 2] = [Self::AtOnce, Self::OnceTheDrainLooked];
-}
-
-/// One of `choices`. The schedule picks it, so a replayed schedule meets the same one.
-fn picked<T: Copy>(choices: &[T]) -> T {
-    choices[thread_rng().gen_range(0..choices.len())]
 }
 
 /// A unit that reads one payload its transport presents once. The check and the drain of the

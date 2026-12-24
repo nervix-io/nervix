@@ -7,19 +7,20 @@
 //!   signal delivery.
 //! - **Must not know.** What a server process runs or why a scenario observes it.
 
-use std::time::Duration;
+use std::{fs::OpenOptions, path::PathBuf, time::Duration};
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nix::{
     sys::signal::{Signal, kill},
     unistd::Pid,
 };
+use tempfile::TempDir;
 use tokio::process::{Child, Command};
 
 use crate::{
     phase_deadline::PhaseDeadline,
     process_observation::{
-        ProcessObservation, ThreadName, ThreadState, ThreadWait, ThreadWaits, WaitChannel,
+        PipeWait, ProcessObservation, ThreadName, ThreadState, ThreadWait, ThreadWaits, WaitChannel,
     },
 };
 
@@ -37,11 +38,14 @@ struct StandInChild {
 
 impl StandInChild {
     fn sleeping() -> Self {
-        let child = Command::new("sleep")
-            .arg("600")
+        Self::running(Command::new("sleep").arg("600"))
+    }
+
+    fn running(command: &mut Command) -> Self {
+        let child = command
             .kill_on_drop(true)
             .spawn()
-            .assured("the test host runs sleep");
+            .assured("the test host runs the stand-in's program");
         let pid = child
             .id()
             .assured("a child that was just spawned has a process id");
@@ -80,6 +84,33 @@ impl StandInChild {
     async fn observe_asleep(&self) -> String {
         self.observe_until(&[": sleeping, ", "sleep ×1"]).await
     }
+
+    /// Observes the child until a pipe holds its one thread as `wait` says.
+    async fn observe_held(&self, wait: PipeWait) {
+        let deadline = PhaseDeadline::after(STATE_BUDGET);
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let observation = ProcessObservation::of(self.pid).await;
+            if observation.threads_waiting_in(wait) == 1 {
+                return;
+            }
+            if deadline.has_passed() {
+                panic!("process {} never waited {wait}:\n{observation}", self.pid);
+            }
+            deadline.pause(STATE_POLL_INTERVAL).await;
+        }
+    }
+}
+
+/// Creates a FIFO in `directory` that no process has open yet.
+fn unopened_fifo(directory: &TempDir) -> PathBuf {
+    let fifo = directory.path().join("fifo");
+    nix::unistd::mkfifo(
+        &fifo,
+        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+    )
+    .assured("the test may create a FIFO in its own temporary directory");
+    fifo
 }
 
 #[nervix_primitives::test]
@@ -216,37 +247,41 @@ async fn a_description_orders_groups_from_the_largest() {
 #[nervix_primitives::test]
 async fn a_child_opening_a_fifo_nothing_writes_to_is_counted_in_its_kernel_wait() {
     let directory = tempfile::tempdir().assured("the test host creates a temporary directory");
-    let fifo = directory.path().join("never-written");
-    nix::unistd::mkfifo(
-        &fifo,
-        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
-    )
-    .assured("the test may create a FIFO in its own temporary directory");
-    let opening = Command::new("cat")
-        .arg(&fifo)
-        .kill_on_drop(true)
-        .spawn()
-        .assured("the test host runs cat");
-    let pid = opening
-        .id()
-        .assured("a child that was just spawned has a process id");
+    let fifo = unopened_fifo(&directory);
+    let opening = StandInChild::running(Command::new("cat").arg(&fifo));
     let sleeping = StandInChild::sleeping();
     sleeping.observe_asleep().await;
 
-    let deadline = PhaseDeadline::after(STATE_BUDGET);
-    loop {
-        nervix_primitives::task::consume_budget().await;
-        let observation = ProcessObservation::of(pid).await;
-        if observation.threads_waiting_in("wait_for_partner") == 1 {
-            break;
-        }
-        if deadline.has_passed() {
-            panic!("cat never waited to open the FIFO:\n{observation}");
-        }
-        deadline.pause(STATE_POLL_INTERVAL).await;
-    }
+    opening.observe_held(PipeWait::Open).await;
 
     let asleep = ProcessObservation::of(sleeping.pid).await;
-    assert_eq!(asleep.threads_waiting_in("wait_for_partner"), 0, "{asleep}");
-    drop(opening);
+    assert_eq!(asleep.threads_waiting_in(PipeWait::Open), 0, "{asleep}");
+}
+
+#[nervix_primitives::test]
+async fn a_child_that_has_a_fifo_open_counts_as_reading_it_only_once_it_reads() {
+    let directory = tempfile::tempdir().assured("the test host creates a temporary directory");
+    let fifo = unopened_fifo(&directory);
+    // The child opens the FIFO, stops itself, and reads the FIFO only once it is continued.
+    let child = StandInChild::running(
+        Command::new("sh")
+            .arg("-c")
+            .arg(r#"exec 3<"$1"; kill -STOP $$; exec dd bs=1 count=1 <&3"#)
+            .arg("sh")
+            .arg(&fifo),
+    );
+    child.observe_held(PipeWait::Open).await;
+    let writer = OpenOptions::new()
+        .write(true)
+        .open(&fifo)
+        .assured("the child waits to open the FIFO, so its write end opens at once");
+
+    child.observe_until(&[": stopped, "]).await;
+    let stopped = ProcessObservation::of(child.pid).await;
+    assert_eq!(stopped.threads_waiting_in(PipeWait::Open), 0, "{stopped}");
+    assert_eq!(stopped.threads_waiting_in(PipeWait::Read), 0, "{stopped}");
+
+    child.signal(Signal::SIGCONT);
+    child.observe_held(PipeWait::Read).await;
+    drop(writer);
 }

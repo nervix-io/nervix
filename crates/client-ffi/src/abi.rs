@@ -350,4 +350,5 @@ neutral_kind!(
     ClockState => Stopped,
     ClockEventKind => Interrupted,
     Admission => Suspended,
+    StateChangeOperation => Delete,
 );

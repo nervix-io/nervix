@@ -617,6 +617,14 @@ impl Outcome {
         })
     }
 
+    fn state_change(&self) -> Result<Option<crate::state_change::StateChangeReport>, Error> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .state_change()
+                .map(crate::state_change::StateChangeReport::new)
+        })
+    }
+
     fn entity_labels(&self) -> Result<Option<crate::entity_labels::EntityLabelsInspection>, Error> {
         crate::errors::guarded_value(None, || {
             self.outcome
@@ -873,6 +881,7 @@ impl Outcome {
         outcome.define_method("node_inspection", method!(Outcome::node_inspection, 0))?;
         outcome.define_method("drop_report", method!(Outcome::drop_report, 0))?;
         outcome.define_method("stop_report", method!(Outcome::stop_report, 0))?;
+        outcome.define_method("state_change", method!(Outcome::state_change, 0))?;
         outcome.define_method("message", method!(Outcome::message, 0))?;
         outcome.define_method(
             "execution_reference",

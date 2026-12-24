@@ -15,17 +15,23 @@ use super::*;
 #[derive(Debug, bolero::TypeGenerator)]
 struct MalformedCase {
     capture: CaptureWireCase,
+    damage: Damage,
+}
+
+/// What a property does to the bytes of a current message before it hands them to the decoder.
+#[derive(Debug, bolero::TypeGenerator)]
+pub(crate) struct Damage {
     position: u16,
     byte: u8,
     arbitrary: [u8; 64],
     arbitrary_length: u8,
 }
 
-impl MalformedCase {
+impl Damage {
     fn damaged(&self, encoded: &[u8]) -> [Vec<u8>; 4] {
         assert!(
             !encoded.is_empty(),
-            "every current backup wire message has archived fields"
+            "every current wire message has archived fields"
         );
         let position = usize::from(self.position) % encoded.len();
         let truncated = encoded[..position].to_vec();
@@ -38,7 +44,9 @@ impl MalformedCase {
         [truncated, flipped, replaced, arbitrary]
     }
 
-    async fn check<M>(&self, executor: &Executor, class: PoolClass, message: M)
+    /// Damages the bytes of `message` in every way: each is refused as a typed decode failure, or
+    /// decodes to a value whose own bytes decode to the same value.
+    pub(crate) async fn check<M>(&self, executor: &Executor, class: PoolClass, message: M)
     where
         M: RkyvMessage + Clone + Debug + PartialEq,
     {
@@ -89,38 +97,42 @@ fn bolero_backup_capture_messages_refuse_damage_or_round_trip() {
         .for_each(|case| {
             runtime.block_on(async {
                 let executor = Executor::default();
-                let capture = &case.capture;
+                let MalformedCase { capture, damage } = case;
                 let class = CaptureDomainStateRequest::CLASS;
                 for purpose in [CapturePurpose::Stage, CapturePurpose::Measure] {
                     nervix_primitives::task::consume_budget().await;
                     let mut request = capture.capture();
                     request.purpose = purpose;
-                    case.check(&executor, class, request).await;
+                    damage.check(&executor, class, request).await;
                 }
                 for captured in capture.captures() {
                     nervix_primitives::task::consume_budget().await;
                     let answer = Ok::<_, RemoteOperationFailure>(captured);
-                    case.check(&executor, class, answer).await;
+                    damage.check(&executor, class, answer).await;
                 }
-                case.check(
-                    &executor,
-                    ReserveCaptureRoom::CLASS,
-                    capture.reservation(capture.length),
-                )
-                .await;
+                damage
+                    .check(
+                        &executor,
+                        ReserveCaptureRoom::CLASS,
+                        capture.reservation(capture.length),
+                    )
+                    .await;
                 for answer in capture.reservations() {
                     nervix_primitives::task::consume_budget().await;
-                    case.check(&executor, ReserveCaptureRoom::CLASS, answer)
+                    damage
+                        .check(&executor, ReserveCaptureRoom::CLASS, answer)
                         .await;
                 }
                 for release in capture.releases() {
                     nervix_primitives::task::consume_budget().await;
-                    case.check(&executor, ReleaseCapturedSections::CLASS, release)
+                    damage
+                        .check(&executor, ReleaseCapturedSections::CLASS, release)
                         .await;
                 }
                 for step in DRAIN_STEPS {
                     nervix_primitives::task::consume_budget().await;
-                    case.check(&executor, DRAIN_CLASS, capture.drain(step))
+                    damage
+                        .check(&executor, DRAIN_CLASS, capture.drain(step))
                         .await;
                 }
                 for counters in [[0; 10], [u64::MAX; 10], capture.counters] {
@@ -130,43 +142,49 @@ fn bolero_backup_capture_messages_refuse_damage_or_round_trip() {
                         DrainUpdate::Pending(status.clone()),
                         DrainUpdate::Answered(Ok(status)),
                     ] {
-                        case.check(&executor, DRAIN_CLASS, capture.drain_progress(update))
+                        damage
+                            .check(&executor, DRAIN_CLASS, capture.drain_progress(update))
                             .await;
                     }
                 }
-                case.check(
-                    &executor,
-                    CaptureInventoryRequest::CLASS,
-                    capture.inventory_request(),
-                )
-                .await;
-                for inventory in [Vec::new(), capture.inventory()] {
-                    nervix_primitives::task::consume_budget().await;
-                    case.check(
+                damage
+                    .check(
                         &executor,
                         CaptureInventoryRequest::CLASS,
-                        Ok::<_, RemoteOperationFailure>(inventory),
+                        capture.inventory_request(),
                     )
                     .await;
+                for inventory in [Vec::new(), capture.inventory()] {
+                    nervix_primitives::task::consume_budget().await;
+                    damage
+                        .check(
+                            &executor,
+                            CaptureInventoryRequest::CLASS,
+                            Ok::<_, RemoteOperationFailure>(inventory),
+                        )
+                        .await;
                 }
                 for failure in capture.failures() {
                     nervix_primitives::task::consume_budget().await;
                     let answer = Err::<DomainStateCapture, _>(failure.clone());
-                    case.check(&executor, class, answer).await;
-                    case.check(
-                        &executor,
-                        DRAIN_CLASS,
-                        capture.drain_progress(DrainUpdate::Answered(Err(failure.clone()))),
-                    )
-                    .await;
-                    case.check(
-                        &executor,
-                        CaptureInventoryRequest::CLASS,
-                        Err::<Vec<CapturedSectionInventory>, _>(failure),
-                    )
-                    .await;
+                    damage.check(&executor, class, answer).await;
+                    damage
+                        .check(
+                            &executor,
+                            DRAIN_CLASS,
+                            capture.drain_progress(DrainUpdate::Answered(Err(failure.clone()))),
+                        )
+                        .await;
+                    damage
+                        .check(
+                            &executor,
+                            CaptureInventoryRequest::CLASS,
+                            Err::<Vec<CapturedSectionInventory>, _>(failure),
+                        )
+                        .await;
                 }
-                case.check(&executor, FetchCapturedSection::CLASS, capture.fetch())
+                damage
+                    .check(&executor, FetchCapturedSection::CLASS, capture.fetch())
                     .await;
             });
         });

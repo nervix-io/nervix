@@ -28,10 +28,12 @@ use nervix_interconnect::{
     DrainStatus, DrainUpdate, DrainWatch, DuplexItems, DuplexReceiver, DuplexResponses,
     DuplexSender, HandlerRegistrationError, InterconnectDuplexRequest as _,
     PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PausedDomainDrainRequest,
-    RecordDeliveryRequest, RequestContext, StreamHandlerError, Transport, TransportError,
+    PublicationRehearsalRequest, RecordDeliveryRequest, RequestContext, StreamHandlerError,
+    Transport, TransportError,
     backup::{BackupCutDrainRequest, BackupDrainStatus},
     domain_stop::{StopDrainRequest, StopDrainStatus, StopReportAnswer, StopReportRequest},
     entity_drop::{DropReportAnswer, DropReportRequest},
+    state_change::{StateChangeRunAnswer, StateChangeRunRequest},
 };
 use nervix_primitives::{
     sync::{Arc, CancellationToken, Notify, blocking::Mutex, watch},
@@ -206,6 +208,27 @@ impl AskedDrain for StopReportRequest {
     }
 }
 
+impl AskedDrain for StateChangeRunRequest {
+    type Status = StateChangeRunAnswer;
+
+    const KIND: &'static str = "state change run";
+
+    fn domain(&self) -> &DomainName {
+        &self.domain
+    }
+
+    fn into_watch(self) -> DrainWatch {
+        DrainWatch::StateChange(self)
+    }
+
+    fn status_of(status: DrainStatus) -> Option<Self::Status> {
+        match status {
+            DrainStatus::StateChange(answer) => Some(answer),
+            _ => None,
+        }
+    }
+}
+
 /// A node asked to deliver records announces nothing and never answers, so no status is this
 /// question's.
 impl AskedDrain for RecordDeliveryRequest {
@@ -223,6 +246,28 @@ impl AskedDrain for RecordDeliveryRequest {
 
     fn status_of(_: DrainStatus) -> Option<Self::Status> {
         None
+    }
+}
+
+/// The answer carries nothing: the leader reads from its own clock how long the step took.
+impl AskedDrain for PublicationRehearsalRequest {
+    type Status = ();
+
+    const KIND: &'static str = "publication rehearsal";
+
+    fn domain(&self) -> &DomainName {
+        &self.domain
+    }
+
+    fn into_watch(self) -> DrainWatch {
+        DrainWatch::PublicationRehearsal(self)
+    }
+
+    fn status_of(status: DrainStatus) -> Option<Self::Status> {
+        match status {
+            DrainStatus::PublicationRehearsal => Some(()),
+            _ => None,
+        }
     }
 }
 
@@ -295,8 +340,10 @@ impl Drop for RegisteredQuestion {
 }
 
 /// When a coordinator asks a node again after the node's question ended without an answer.
-/// Nothing is asked again on a timer: the operation's own ceiling ends a wait for an event that
-/// never comes.
+/// Nothing is asked again on a timer. An operation with a ceiling ends a wait for an event that
+/// never comes by it, and a statement that changes state ends one when it is cancelled. The
+/// rehearsal of a failed topology publication has none, and ends once an input of that publication
+/// changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::application) enum AskAgain {
     /// At once.
@@ -932,6 +979,13 @@ impl SessionServiceImpl {
             DrainWatch::RecordDelivery(request) => {
                 match self.answer_record_delivery(request).await? {}
             }
+            DrainWatch::StateChange(request) => Ok(DrainStatus::StateChange(
+                self.answer_state_change_run(request).await,
+            )),
+            DrainWatch::PublicationRehearsal(request) => {
+                self.answer_publication_rehearsal(request).await?;
+                Ok(DrainStatus::PublicationRehearsal)
+            }
             DrainWatch::PartitionTransition(request) => {
                 // Only the leader retires a transition, so only its question is held.
                 self.wait_for_leading_coordinator(
@@ -957,22 +1011,23 @@ impl SessionServiceImpl {
 
 #[cfg(test)]
 mod tests {
-    use meticulous::ResultExt as _;
     use nervix_interconnect::{
         DomainDrainStatusEnvelope, DrainStatus, EntityDrainRequest, EntityDrainStatusEnvelope,
         PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PausedDomainDrainRequest,
-        UnitPartitionHoldings,
+        PublicationRehearsalRequest, UnitPartitionHoldings,
         backup::{BackupCutDrainRequest, BackupDrainStatus},
         domain_stop::{StopDrainRequest, StopDrainStatus, StopReportAnswer, StopReportRequest},
         entity_drop::{DropReportAnswer, DropReportRequest},
+        state_change::{StateChangeRunAnswer, StateChangeRunRequest},
     };
     use nervix_models::{ModelKind, ModelName, NodeRef, Unit, UnitPartitionCounts};
 
-    use super::AskedDrain;
+    use super::*;
 
     /// Which questions take `status` as theirs, in the order entity gate, paused domain, backup
-    /// cut, drop report, stop drain, stop report and partition transition.
-    fn takers(status: &DrainStatus) -> [bool; 7] {
+    /// cut, drop report, stop drain, stop report, partition transition, state change run and
+    /// publication rehearsal.
+    fn takers(status: &DrainStatus) -> [bool; 9] {
         [
             EntityDrainRequest::status_of(status.clone()).is_some(),
             PausedDomainDrainRequest::status_of(status.clone()).is_some(),
@@ -981,6 +1036,8 @@ mod tests {
             StopDrainRequest::status_of(status.clone()).is_some(),
             StopReportRequest::status_of(status.clone()).is_some(),
             PartitionTransitionDrainRequest::status_of(status.clone()).is_some(),
+            StateChangeRunRequest::status_of(status.clone()).is_some(),
+            PublicationRehearsalRequest::status_of(status.clone()).is_some(),
         ]
     }
 
@@ -1035,34 +1092,43 @@ mod tests {
                 },
             }],
         };
+        let changed = StateChangeRunAnswer::Unknown;
 
         assert_eq!(
             takers(&DrainStatus::Entity(entity.clone())),
-            [true, false, false, false, false, false, false]
+            [true, false, false, false, false, false, false, false, false]
         );
         assert_eq!(
             takers(&DrainStatus::PausedDomain(paused.clone())),
-            [false, true, false, false, false, false, false]
+            [false, true, false, false, false, false, false, false, false]
         );
         assert_eq!(
             takers(&DrainStatus::BackupCut(cut.clone())),
-            [false, false, true, false, false, false, false]
+            [false, false, true, false, false, false, false, false, false]
         );
         assert_eq!(
             takers(&DrainStatus::DropReport(dropped.clone())),
-            [false, false, false, true, false, false, false]
+            [false, false, false, true, false, false, false, false, false]
         );
         assert_eq!(
             takers(&DrainStatus::StopDrain(stopping.clone())),
-            [false, false, false, false, true, false, false]
+            [false, false, false, false, true, false, false, false, false]
         );
         assert_eq!(
             takers(&DrainStatus::StopReport(stopped.clone())),
-            [false, false, false, false, false, true, false]
+            [false, false, false, false, false, true, false, false, false]
         );
         assert_eq!(
             takers(&DrainStatus::PartitionTransition(settled.clone())),
-            [false, false, false, false, false, false, true]
+            [false, false, false, false, false, false, true, false, false]
+        );
+        assert_eq!(
+            takers(&DrainStatus::StateChange(changed.clone())),
+            [false, false, false, false, false, false, false, true, false]
+        );
+        assert_eq!(
+            takers(&DrainStatus::PublicationRehearsal),
+            [false, false, false, false, false, false, false, false, true]
         );
 
         assert_eq!(
@@ -1094,6 +1160,10 @@ mod tests {
                 settled.clone()
             )),
             Some(settled)
+        );
+        assert_eq!(
+            StateChangeRunRequest::status_of(DrainStatus::StateChange(changed.clone())),
+            Some(changed)
         );
     }
 }

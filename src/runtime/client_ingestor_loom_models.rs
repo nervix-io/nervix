@@ -5,8 +5,9 @@
 //!
 //! - **Owns.** The admission-fence invariants: a client batch whose admission races a quiesce is
 //!   either counted by the drain that follows the quiesce, or refused before anything is
-//!   dispatched under it. One invariant holds for a drain that reads the acknowledgement roots, and
-//!   one for a stop's drain, which reads the ingestor's work alone.
+//!   dispatched under it. One invariant holds for a drain that waits for every acknowledgement
+//!   root, and one for a stop's drain, which waits for no root that has yet to resolve and so
+//!   learns of the batch from the ingestor's work alone.
 //! - **Depends on.** `IngestorQuiesceControl::track_client_batch`, the ingestor's acknowledgement
 //!   root trackers and work counts, and the Loom runner of `nervix-model-harness`.
 //! - **Must not know.** The endpoint task, producers, the admission worker, or what a batch holds.

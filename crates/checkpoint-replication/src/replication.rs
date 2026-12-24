@@ -175,11 +175,16 @@ impl CheckpointReplication {
         }
     }
 
-    /// A changed committed owner history has no progress or outstanding offers in common with
-    /// the preceding one, even if its first local revision is smaller.
+    /// Go on in the committed owner history `lineage`.
+    ///
+    /// A later history has no progress or outstanding offers in common with the preceding one, even
+    /// if its first local revision is smaller. An earlier one changes nothing: the installation of
+    /// a history and the publication of a state that carries one can reach this in either order.
     pub fn set_lineage(&self, lineage: CheckpointLineage) {
         let mut state = self.shared.state();
-        if state.lineage == Some(lineage) {
+        if let Some(current) = state.lineage
+            && current >= lineage
+        {
             return;
         }
         *state = ReplicationState {

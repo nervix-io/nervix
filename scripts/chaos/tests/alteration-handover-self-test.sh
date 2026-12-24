@@ -133,6 +133,14 @@ expect_status 'a rebuild standing in for the swap fails' 1 \
 jq -e '[.symptoms[].name] == ["missing-records", "domain-rebuilt"] and .symptoms[1].count == 1' \
     "${tmp_dir}/alter.json" >/dev/null \
     || fail "a domain rebuild was not named: $(jq -c '[.symptoms[].name]' "${tmp_dir}/alter.json")"
+# A strict verdict can name more error events than one argument of a process can hold.
+jq -n '{verdict: "fail", symptoms: [{name: "error-events", count: 2000, distinct: [range(2000)
+        | "[events] runtime ERROR: processor branch \(.) stopped and answered none of the records it held"]}]}' \
+    >"${tmp_dir}/strict-flood.json"
+expect_status 'thousands of error events through the alteration fail' 1 \
+    alter_verdict "${tmp_dir}/strict-flood.json" "${acknowledged}" 0 node-quiet.log
+jq -e '[.symptoms[].name] == ["error-events"] and (.symptoms[0].distinct | length) == 2000' \
+    "${tmp_dir}/alter.json" >/dev/null || fail 'thousands of error events were not named'
 expect_status 'a refused alteration fails' 1 alter_verdict "${tmp_dir}/strict-pass.json" \
     "error: failed runtime activation" 1 node-quiet.log
 jq -e '[.symptoms[].name] == ["alteration-refused"]' "${tmp_dir}/alter.json" >/dev/null \

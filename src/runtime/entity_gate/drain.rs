@@ -23,6 +23,8 @@ use nervix_interconnect::{EntityDrainRequest, RemoteOperationFailure, RemoteOper
 use super::*;
 use crate::runtime_drain_count::DrainCountObserver;
 
+mod planned_holds;
+
 #[derive(Default)]
 struct DrainOwners {
     /// The controls of the held ingestors, which count the reads they have yet to finish.

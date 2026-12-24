@@ -196,10 +196,9 @@ impl<D: EncodingDestination> StagedSnapshotWriter<D> {
     /// until the part is written.
     #[cfg_attr(
         nervix_lint,
-        nervix::dispatch(
-            reason = "the caller encodes through a bounded cancellable writer inside the admitted \
-                      storage job while retaining its memory reservation"
-        )
+        nervix::dispatch(reason = "the caller encodes through a bounded cancellable writer \
+                                   inside the admitted storage job while retaining its memory \
+                                   reservation")
     )]
     pub(crate) async fn encode<T: Send + 'static>(
         &mut self,
@@ -405,6 +404,21 @@ impl StagedSnapshotWriter {
         self.holds_declared()?;
         let executor = self.destination.executor.clone();
         self.finish_written(&executor).await
+    }
+}
+
+#[cfg(test)]
+impl StagedSnapshotWriter {
+    /// Goes on in `file` under the path of its own staging file, which still ends with the writer,
+    /// so a test meets what a real device answers.
+    pub(super) fn go_on_in(&mut self, file: std::fs::File) {
+        let mut open = self
+            .destination
+            .take_open()
+            .assured("a writer has its file between two steps");
+        let (_, path) = open.staged.file.into_parts();
+        open.staged.file = tempfile::NamedTempFile::from_parts(file, path);
+        self.destination.open = Some(open);
     }
 }
 
@@ -647,9 +661,12 @@ impl OpenFile {
             .map_err(Report::new)
             .change_context(SnapshotStagingError::Write)?;
         let mut hasher = Hasher::new();
-        let mut block = vec![0_u8; usize::try_from(length.min(chunk_bytes)).verified(
-            "the block is capped at one bulk chunk, which fits every supported pointer width",
-        )];
+        let mut block = vec![
+            0_u8;
+            usize::try_from(length.min(chunk_bytes)).verified(
+                "the block is capped at one bulk chunk, which fits every supported pointer width",
+            )
+        ];
         let mut position = 0_u64;
         while position < length {
             cancellation
@@ -768,7 +785,12 @@ mod tests {
             .await
             .assured("an empty area has room");
         let header = writer.leave_slot(6).assured("the slot fits the room");
-        for part in [b"body".to_vec(), Vec::new(), large.clone(), b"tail".to_vec()] {
+        for part in [
+            b"body".to_vec(),
+            Vec::new(),
+            large.clone(),
+            b"tail".to_vec(),
+        ] {
             writer
                 .write_chunk(charged(&area.executor, part).await)
                 .await
@@ -994,11 +1016,10 @@ mod tests {
             )
             .assured("the test holds the class but the operation's share");
 
-        let artifact =
-            nervix_primitives::time::timeout(PROGRESS, writer.finish_written(&share))
-                .await
-                .expect("the file is read back within the share instead of waiting beside it")
-                .assured("the file completes");
+        let artifact = nervix_primitives::time::timeout(PROGRESS, writer.finish_written(&share))
+            .await
+            .expect("the file is read back within the share instead of waiting beside it")
+            .assured("the file completes");
 
         assert_eq!(
             std::fs::read(artifact.path()).assured("the artifact reads"),
@@ -1019,8 +1040,7 @@ mod tests {
             .await
             .assured("an empty area has room");
         assert!(
-            area
-                .staging
+            area.staging
                 .reserve_now(1)
                 .assured("one byte is a possible size")
                 .is_none()

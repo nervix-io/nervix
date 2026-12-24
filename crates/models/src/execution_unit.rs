@@ -128,6 +128,15 @@ impl Unit {
         }
     }
 
+    /// The number of the partition this unit runs, or nothing for a unit that is no partition: the
+    /// one execution of a graph node, or one of its instances.
+    pub fn partition_index(self) -> Option<u32> {
+        match self.kind() {
+            UnitKind::Partition(partition) => Some(partition),
+            UnitKind::Single | UnitKind::Instance(_) => None,
+        }
+    }
+
     const fn from_rank(rank: u64) -> Self {
         let [a, b, c, d, e, f, g, h] = rank.to_be_bytes();
         Self {

@@ -6,10 +6,9 @@
 //! - **Must not know.** Whole-node Raft application, Arrow row semantics or runtime ACK shares.
 
 use arch_into::ArchInto as _;
-use nervix_interconnect::{
-    PeerReceiveSettings, RelayMessagePosition, RelayPayloadRoute, RelaySliceCursor,
-};
+use nervix_interconnect::{PeerReceiveSettings, RelayMessagePosition, RelayPayloadRoute};
 use nervix_models::{NodeCapabilities, NodeCapabilityRecord, RemoteAckOutcome, Unit};
+use nervix_relay_slicing::RelaySliceCursor;
 use ubyte::ByteUnit;
 
 use super::*;

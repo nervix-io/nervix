@@ -63,6 +63,7 @@ mod row_batch;
 mod row_text;
 mod server;
 mod session_opened;
+mod state_change;
 mod state_inspection;
 mod state_rows;
 mod subscription;

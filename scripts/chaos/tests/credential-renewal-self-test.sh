@@ -521,6 +521,12 @@ printf '%s\n' '{"verdict": "fail", "symptoms": [{"name": "negative-acknowledgeme
     "distinct": ["[events] runtime ERROR: relay delivery failed"]}]}' >"${ledger}/counters.json"
 expect_symptoms 'negative outcomes and error events through the renewals' "${passing}" \
     '["negative-acknowledgements", "emitter-failures", "error-events"]' --delivery "${ledger}/counters.json"
+# A strict verdict can name more error events than one argument of a process can hold.
+jq -n '{verdict: "fail", symptoms: [{name: "error-events", count: 2000, distinct: [range(2000)
+        | "[events] runtime ERROR: processor branch \(.) stopped and answered none of the records it held"]}]}' \
+    >"${ledger}/flood.json"
+expect_symptoms 'thousands of error events through the renewals' "${passing}" '["error-events"]' \
+    --delivery "${ledger}/flood.json"
 fresh
 jq '.term = "4"' "${passing}/roles-before.json" >"${case_dir}/roles-after.json"
 expect_symptoms 'the scenario and delivery symptoms together' "${case_dir}" \

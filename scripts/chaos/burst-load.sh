@@ -105,15 +105,20 @@ burst_load_accepted() {
 }
 
 # The offset consumer GROUP committed on partition 0 of TOPIC, or -1 while it has none. A source has
-# confirmed everything it read from TOPIC once this reaches the topic's end offset.
+# confirmed everything it read from TOPIC once this reaches the topic's end offset. The broker's tool
+# lists no partition of a group whose readers are all gone and which committed nothing: it says that
+# the group has no active members, or that it does not exist, and exits with status zero.
 burst_load_committed() {
     local group="$1"
     local topic="$2"
     local output
     output="$(broker_offset_query /opt/kafka/bin/kafka-consumer-groups.sh \
-        --bootstrap-server broker:9092 --group "${group}" --describe 2>/dev/null)" || return 1
-    awk -v topic="${topic}" '
+        --bootstrap-server broker:9092 --group "${group}" --describe 2>&1)" || return 1
+    awk -v topic="${topic}" -v named="Consumer group '${group}' " '
         $2 == topic && $3 == "0" { found = 1; offset = ($4 == "-") ? -1 : $4 }
-        END { if (!found) { exit 1 } print offset }
+        index($0, named "has no active members.") || index($0, named "does not exist.") { unread = 1 }
+        END {
+            if (found) { print offset } else if (unread) { print -1 } else { exit 1 }
+        }
     ' <<<"${output}"
 }

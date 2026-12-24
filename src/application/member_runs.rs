@@ -126,6 +126,11 @@ impl MemberRuns {
         })
     }
 
+    /// Whether `member` counts: work can be handed to it and taken from it.
+    pub(in crate::application) fn counts(&self, member: &ClusterNodeName) -> bool {
+        self.runs.contains_key(member)
+    }
+
     /// Every member that counts, voter or learner, in name order.
     pub(in crate::application) fn members(&self) -> impl Iterator<Item = &ClusterNodeName> {
         self.runs.keys()

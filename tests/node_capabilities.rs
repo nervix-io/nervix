@@ -14,6 +14,7 @@
 )]
 
 use cucumber::{given, then, when};
+use meticulous::OptionExt as _;
 use nervix_models::{BranchKeyFingerprint, ClusterNodeIncarnation, ClusterNodeName};
 
 use crate::{ScenarioWorld, cluster_description_block, expand_placeholders};
@@ -148,7 +149,10 @@ async fn refused_branch_rows(
     let domain = expand_placeholders(world, &domain);
     let ready = nervix_primitives::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
-            let refused = world.fault_injection.capability_relay_refusals(&domain);
+            let refused = world
+                .fault_injection
+                .capability_relay_refusals(&domain)
+                .verified("the scenario armed this domain");
             let selected = refused
                 .into_iter()
                 .filter(|refusal| refusal.node.as_str() == node)
@@ -192,7 +196,10 @@ fn admitted_slice_bounds(
         .parse::<ubyte::ByteUnit>()
         .expect("receive bound")
         .as_u64();
-    let observations = world.fault_injection.capability_relay_admissions(&domain);
+    let observations = world
+        .fault_injection
+        .capability_relay_admissions(&domain)
+        .verified("the scenario armed this domain");
     let selected = observations
         .iter()
         .filter(|(peer, _, _)| peer.as_str() == node)

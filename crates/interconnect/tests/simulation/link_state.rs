@@ -957,7 +957,7 @@ struct Taken {
 /// Publishes every acknowledgement `incoming` hands the server's run `run`, until its transport
 /// closes the queue.
 async fn take_acknowledgements(
-    mut incoming: mpsc::Receiver<ReceivedEnvelope>,
+    mut incoming: IncomingEnvelopes,
     run: u64,
     taken: watch::Sender<Vec<Taken>>,
 ) {

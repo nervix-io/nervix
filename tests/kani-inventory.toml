@@ -91,6 +91,54 @@ timeout_seconds = 45
 witnesses = 3
 
 [[proof]]
+assumptions = "none: each unit is the one execution of a graph node or any partition number, the units that hold a branch key; an ingestor or emitter instance holds none; the two numbers of every start, the state, the reader of the copy and the unit's right to ask are arbitrary"
+bound = "zero to three visits of one key with every u32 partition number and every pair of u64 lineage and sequence numbers, against every origin of the state, with starts compared as one u128 by the reference"
+harness = "moved_key::kani_proofs::a_claimed_state_is_changed_exactly_when_no_visit_changed_it_before"
+id = "moved-key-claimed"
+invariant = "a unit leaves a state it claimed alone exactly when a visit settled the key in the unit it came from under the start that gave it away or an earlier one; otherwise it changes that very state, and waits while a reader can still fall back to the copy the other unit kept"
+package = "nervix-branches"
+solver = "cadical"
+source = "crates/branches/src/moved_key/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 6
+
+[[proof]]
+assumptions = "none: each unit is the one execution of a graph node or any partition number, the units that hold a branch key; an ingestor or emitter instance holds none; the two numbers of every start, the state, the reader of the copy and the unit's right to ask are arbitrary"
+bound = "zero to three visits of one key with every u32 partition number and every pair of u64 lineage and sequence numbers"
+harness = "moved_key::kani_proofs::a_state_of_the_units_own_is_changed_unless_the_unit_changed_it"
+id = "moved-key-own"
+invariant = "a unit leaves a state of its own alone exactly when a visit of that very unit settled the key; otherwise it changes that very state, whatever other units did with theirs, and neither waits for another copy nor asks for one"
+package = "nervix-branches"
+solver = "cadical"
+source = "crates/branches/src/moved_key/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 5
+
+[[proof]]
+assumptions = "none: each unit is the one execution of a graph node or any partition number, the units that hold a branch key; an ingestor or emitter instance holds none; the two numbers of every start, the state, the reader of the copy and the unit's right to ask are arbitrary"
+bound = "zero to three visits of one key with every u32 partition number and every pair of u64 lineage and sequence numbers"
+harness = "moved_key::kani_proofs::a_state_of_unknown_origin_is_changed_once_and_never_passed_over"
+id = "moved-key-unknown-origin"
+invariant = "a state whose origin its unit does not know is never changed again after the unit settled it or after every visited unit settled the key, never left alone when no visit settled the key, and never changed while another unit gave the key away, its copy can be read and the unit can still ask for it"
+package = "nervix-branches"
+solver = "cadical"
+source = "crates/branches/src/moved_key/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 5
+
+[[proof]]
+assumptions = "none: each unit is the one execution of a graph node or any partition number, the units that hold a branch key; an ingestor or emitter instance holds none; the two numbers of every start and the unit's right to ask are arbitrary"
+bound = "zero to three visits of one key with every u32 partition number and every pair of u64 lineage and sequence numbers"
+harness = "moved_key::kani_proofs::a_key_without_state_is_asked_for_or_counted_once"
+id = "moved-key-without-state"
+invariant = "a unit without the key's state asks for it exactly while it can and another unit gave the key away; otherwise the key counts as absent exactly when no visit counted its branch and the unit gave nothing away, and is left alone in every other case; a moving key is waited for and one the unit gave away is left alone"
+package = "nervix-branches"
+solver = "cadical"
+source = "crates/branches/src/moved_key/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 5
+
+[[proof]]
 assumptions = "any valid buffer after at most two earlier writes, without a refusal; the new chunk fits"
 bound = "an arbitrary prefix of 0 to 8 bytes, an arbitrary chunk of 0 to 4 bytes, and a limit of 1 to 12 bytes"
 harness = "kani_proofs::a_fitting_write_appends_the_whole_chunk"
@@ -521,3 +569,51 @@ solver = "cadical"
 source = "crates/revision-installation/src/installation/kani_proofs.rs"
 timeout_seconds = 45
 witnesses = 4
+
+[[proof]]
+assumptions = "the batch has rows left: fewer rows are admitted than it has, and the selected part has at least one row and at most all that are left, the only positions a new batch with rows and every step of these four proofs leave while rows are left"
+bound = "every usize batch length, admitted prefix and part with rows left, with every pair of NonZeroU64 bounds a receiver named or with none, and every u64 size judged as decoded bytes or as body bytes"
+harness = "kani_proofs::a_part_is_cut_exactly_when_it_is_above_its_own_bound"
+id = "relay-part-fit"
+invariant = "a part travels as it is unless its size is above the receiver's own bound for that size; a part above it is cut to a shorter one of at least one row that starts at the same row, and a single row above it is reported as too large"
+package = "nervix-relay-slicing"
+solver = "cadical"
+source = "crates/relay-slicing/src/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 6
+
+[[proof]]
+assumptions = "the batch has rows left: fewer rows are admitted than it has, and the selected part has at least one row and at most all that are left, the only positions a new batch with rows and every step of these four proofs leave while rows are left"
+bound = "every usize batch length, admitted prefix and part with rows left"
+harness = "kani_proofs::a_refused_part_is_halved_down_to_one_row"
+id = "relay-part-cut"
+invariant = "a part of several rows keeps exactly its first half, which has at least one row and starts at the same row, and a single row stays selected and is reported as the smallest part"
+package = "nervix-relay-slicing"
+solver = "cadical"
+source = "crates/relay-slicing/src/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 4
+
+[[proof]]
+assumptions = "the batch has rows left: fewer rows are admitted than it has, and the selected part has at least one row and at most all that are left, the only positions a new batch with rows and every step of these four proofs leave while rows are left"
+bound = "every usize length of a new batch, and every usize batch length, admitted prefix and part with rows left"
+harness = "kani_proofs::an_admitted_part_is_followed_by_the_rows_behind_it"
+id = "relay-part-admission"
+invariant = "a new batch is selected whole from its first row; after an admission the next part starts at the first row behind the admitted one and has as many rows as it or all that are left, and the batch ends exactly when no row is left"
+package = "nervix-relay-slicing"
+solver = "cadical"
+source = "crates/relay-slicing/src/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 5
+
+[[proof]]
+assumptions = "the batch has rows left: fewer rows are admitted than it has, and the selected part has at least one row and at most all that are left, the only positions a new batch with rows and every step of these four proofs leave while rows are left"
+bound = "every usize batch length, admitted prefix and part with rows left, every pair of NonZeroU64 bounds named before or none, every pair named by the refusal, and every u64 size"
+harness = "kani_proofs::a_refusal_only_tightens_the_bounds_of_a_batch"
+id = "relay-part-bounds"
+invariant = "after a refusal a size is within the batch's bounds exactly when it is within the bounds of that refusal and of every one before it, for the body and the decoded size apart, and the selected part is unchanged"
+package = "nervix-relay-slicing"
+solver = "cadical"
+source = "crates/relay-slicing/src/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 3

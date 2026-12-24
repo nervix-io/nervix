@@ -93,11 +93,13 @@ for log in "${node_logs[@]}"; do
                first_rebuild: (if $first == "" then null else $first end)}]' <<<"${logs_json}")"
 done
 
-jq -n --argjson strict "${symptoms_json}" --rawfile answer "${answer}" --argjson alter_exit "${alter_exit}" \
-    --argjson acknowledged "${acknowledged}" --argjson logs "${logs_json}" \
+# The strict symptoms name every distinct error event, more than one argument of a process can hold
+# when a run reports thousands. So the verdict reads them as a file.
+jq -n --slurpfile strict <(printf '%s' "${symptoms_json}") --rawfile answer "${answer}" \
+    --argjson alter_exit "${alter_exit}" --argjson acknowledged "${acknowledged}" --argjson logs "${logs_json}" \
     --argjson timing "${timing_json}" --arg acknowledgement "${acknowledgement}" '
     [$logs[] | select(.rebuilds > 0)] as $rebuilt
-    | ($strict
+    | ($strict[0]
        + [if $acknowledged then empty
           else {name: "alteration-refused", exit_code: $alter_exit} end,
           if ($rebuilt | length) > 0

@@ -65,6 +65,39 @@ async fn a_failed_staged_write_reaches_the_owner_and_keeps_its_typed_report() {
     assert_eq!(faults[0].operation, NodeFileOperation::Write);
 }
 
+#[cfg(target_os = "linux")]
+#[nervix_primitives::test]
+async fn a_full_device_write_reports_the_kernel_error_to_the_owner() {
+    let directory = tempfile::tempdir().assured("the staging directory opens");
+    let (staging, _files, executor, recorded) = owned_staging(directory.path(), 1024 * 1024);
+    let mut writer = staging.stage(5).await.assured("a healthy disk stages");
+    // Linux's full device refuses a write as a full disk does.
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .assured("the Linux full device opens for writing");
+    writer.go_on_in(full);
+    let chunk = executor
+        .charge_owned(MemoryClass::Bulk, b"bytes".to_vec())
+        .await
+        .assured("a small test chunk is admitted");
+
+    let error = writer
+        .write_chunk(chunk)
+        .await
+        .expect_err("the kernel refuses the staged write");
+
+    assert!(matches!(
+        error.current_context(),
+        SnapshotStagingError::Write
+    ));
+    let faults = recorded.lock();
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    assert_eq!(faults[0].file, NodeFile::StagedArtifact);
+    assert_eq!(faults[0].operation, NodeFileOperation::Write);
+    assert_eq!(faults[0].code(), libc::ENOSPC);
+}
+
 #[nervix_primitives::test]
 async fn a_failed_read_of_a_staged_artifact_reaches_the_owner() {
     let directory = tempfile::tempdir().assured("the staging directory opens");

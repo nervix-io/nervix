@@ -780,14 +780,16 @@ Feature: Parametrizers inherit their external producers' partitions
   # While every checkpoint read takes 2 s, a move whose source units hold state needs more than a
   # minute to capture, so the publication attempt times out inside its entity gate deadline and the
   # leader reports it to its sessions. A failed attempt discards what it prepared and releases the
-  # readers, which keep delivering. Once the reads are fast again, a later attempt publishes the
-  # growth. Send directly from the reader to the writer so any replay reaches the broker.
+  # readers, which keep delivering. Once the reads are fast again, one later attempt publishes the
+  # growth. The leader makes no further one until an input changes, so the deadline leaves room for
+  # a handoff on a loaded machine. Send directly from the reader to the writer so any replay reaches
+  # the broker.
   @inherited_partition_lifecycle @deloxide_stress
   Scenario Outline: A growing Kafka topology whose handoff times out is published by a later attempt with every record delivered once
     Given Kafka is running
     And runtime replication is configured with replica count <replicas> and snapshot interval "100ms"
     And the production sticky scheduler is configured
-    And entity gate deadline is configured as "10s"
+    And entity gate deadline is configured as "20s"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """

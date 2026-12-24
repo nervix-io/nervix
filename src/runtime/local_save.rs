@@ -7,8 +7,8 @@
 //!   rests, the cut of the held work that has no saved form yet, and the final writes of stopping
 //!   each domain's execution.
 //! - **Depends on.** The stop's view and cut rules of a stopping domain, the local intake
-//!   boundary, the domain force-flush coordinator, the acknowledgement roots its ingestors still
-//!   confirm, and the teardown of a domain execution.
+//!   boundary, the domain force-flush coordinator, the acknowledgement roots whose sources still
+//!   have to hear their outcome, and the teardown of a domain execution.
 //! - **Must not know.** Consensus, ownership moves, the shutdown timeout, or how the cut is
 //!   presented.
 //!
@@ -27,8 +27,9 @@
 //! one for each look.
 //!
 //! Once a domain rests, the save lets every publish on the wire run to its outcome and every
-//! ingestor finish confirming on its transport the positions its graph acknowledged. Held work
-//! whose kind has no saved form yet is cut, as a completed stop's teardown cuts it, and reported.
+//! acknowledgement on its way reach its source: the transport that confirms an ingestor's position,
+//! or the node that forwarded a row. Held work whose kind has no saved form yet is cut, as a
+//! completed stop's teardown cuts it, and reported.
 //! Then every domain's execution stops: each emitter finishes what its client holds, and every
 //! placement writes its final checkpoint, so what the node holds is on its storage once the save
 //! ends.
@@ -182,9 +183,9 @@ impl Runtime {
             Box::pin(self.finish_publishes_on_the_wire(domain)).await;
             debug!(
                 domain = %domain,
-                "the save lets the domain's ingestors confirm the positions its graph acknowledged"
+                "the save lets every acknowledgement of the domain on its way reach its source"
             );
-            Box::pin(self.finish_transport_confirmations(domain)).await;
+            Box::pin(self.finish_acknowledgements_on_their_way(domain)).await;
             let Some(start_version) = self.domain_start_version(domain) else {
                 continue;
             };
@@ -292,24 +293,25 @@ impl Runtime {
         }
     }
 
-    /// Lets every ingestor of `domain` finish confirming on its transport the positions its graph
-    /// acknowledged, such as a Kafka offset commit. The work in motion rested, so every
-    /// acknowledgement that resolves has resolved, and each confirmation it started ends when its
-    /// transport answers or the confirmation's own deadline passes, so the ingestor's stop that
-    /// follows has nothing left to confirm. The wait registers with the tracker's count of
-    /// confirmations before it reads it, so the last one ending between the read and the wait still
-    /// ends the wait.
-    async fn finish_transport_confirmations(&self, domain: &DomainName) {
+    /// Lets every acknowledgement of `domain` that is on its way reach its source: a transport that
+    /// confirms the positions of an ingestor here, such as a Kafka offset commit, or the node that
+    /// forwarded a row this one finished. The save rested with none on its way, so only a publish
+    /// that a retry began since then can have started one, and it ends when its source answers, the
+    /// confirmation's own deadline passes or the forwarding node leaves the cluster. The ingestor's
+    /// stop that follows then has nothing left to confirm. The wait registers with the tracker's
+    /// count of confirmed roots before it reads it, so the last one ending between the read and the
+    /// wait still ends the wait.
+    async fn finish_acknowledgements_on_their_way(&self, domain: &DomainName) {
         let tracker = match self.inner.in_flight_by_domain.get(domain) {
             Some(tracker) => tracker.value().clone(),
             None => return,
         };
         loop {
             nervix_primitives::task::consume_budget().await;
-            let confirmations = tracker.confirming_count().observe();
+            let confirmations = tracker.confirmed_count().observe();
             let ended = confirmations.signal().notified();
             confirmations.synchronize();
-            if tracker.confirming() == 0 {
+            if tracker.confirmations().confirming == 0 {
                 return;
             }
             ended.await;
@@ -396,6 +398,7 @@ mod tests {
                 StopWaitKind::AdmittingRelay,
                 StopWaitKind::EmitterBuffer,
                 StopWaitKind::PublishOnTheWire,
+                StopWaitKind::AcknowledgementOnTheWay,
             ] {
                 assert_eq!(
                     drain.step(&view(&[kind], 0, 7)),
@@ -481,7 +484,7 @@ mod tests {
         let confirming = nervix_primitives::task::spawn({
             let runtime = runtime.clone();
             let domain = domain.clone();
-            async move { runtime.finish_transport_confirmations(&domain).await }
+            async move { runtime.finish_acknowledgements_on_their_way(&domain).await }
         });
         nervix_primitives::time::sleep(Duration::from_secs(10)).await;
         assert!(
@@ -492,7 +495,7 @@ mod tests {
         drop(completion);
         confirming
             .await
-            .expect("the wait for transport confirmations does not panic");
+            .expect("the wait for acknowledgements on their way does not panic");
     }
 
     #[test]

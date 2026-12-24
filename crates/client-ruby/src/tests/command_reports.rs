@@ -51,6 +51,7 @@ fn outcome(drop_report: Option<DropReport>, stop_report: Option<StopReport>) -> 
         restore: None,
         drop_report: drop_report.map(Box::new),
         stop_report: stop_report.map(Box::new),
+        state_change: None,
     })
 }
 

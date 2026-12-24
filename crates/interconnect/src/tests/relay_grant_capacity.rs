@@ -397,7 +397,7 @@ async fn a_grant_still_without_room_when_its_wait_ends_is_refused_for_capacity_a
 
 /// A delivery of one body byte whose every row registers an acknowledgement, at the first position
 /// of the channel `channel` names.
-fn registered_rows(
+pub(super) fn registered_rows(
     channel: u8,
     rows: usize,
     decoded_bytes: u64,
@@ -432,7 +432,7 @@ fn registered_rows(
 }
 
 /// An executor whose relay budget holds 512 KiB, more than two whole operations of 160 KiB.
-fn small_relay_executor() -> Executor {
+pub(super) fn small_relay_executor() -> Executor {
     use nervix_execution::{ExecutionConfig, MemoryBudgets, OperationLimits};
 
     let defaults = ExecutionConfig::default();
@@ -453,7 +453,7 @@ fn small_relay_executor() -> Executor {
 }
 
 /// Two connected transports, the second of which receives deliveries within `executor_b`.
-async fn transports_receiving_within(executor_b: Executor) -> ConnectedTransports {
+pub(super) async fn transports_receiving_within(executor_b: Executor) -> ConnectedTransports {
     let pair = bound_transports_with_options(TransportOptions::default()).await;
     pair.transport_b
         .shutdown(crate::test_teardown_ceiling())

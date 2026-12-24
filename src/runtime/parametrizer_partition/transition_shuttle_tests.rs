@@ -6,10 +6,13 @@
 //!   claimant that has yet to leave the transition, whenever the partition itself leaves it, and
 //!   that no such step touches a branch the partition keeps. The invariant that a claim in the
 //!   transition, a repeated step included, never takes a branch the partition has for a record of
-//!   its own.
-//! - **Depends on.** The production partition owner, its published holdings, the retirement of its
-//!   transition and the server Shuttle runner.
-//! - **Must not know.** How the leader finds a transition settled, or how a request crosses nodes.
+//!   its own. The invariant that the copies two partitions of a paused domain make of themselves
+//!   hold a key that moves between them at least once.
+//! - **Depends on.** The production partition owner, its published holdings, its claims, the copy it
+//!   makes of itself, the retirement of its transition, the domain status this node has installed
+//!   and the server Shuttle runner.
+//! - **Must not know.** How the leader finds a transition settled, how a backup pauses a domain or
+//!   asks for a copy, or how a request crosses nodes.
 
 #![cfg_attr(
     nervix_lint,
@@ -20,15 +23,25 @@ use std::num::NonZeroU16;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_interconnect::{PartitionTransitionAnswer, PartitionTransitionRequest};
-use nervix_model_harness::shuttle::check_interleavings;
-use nervix_models::ResolvedParametrizerPartitions;
+use nervix_model_harness::shuttle::{check_interleavings, check_pct, check_random};
+use nervix_models::{DomainStatus, ResolvedParametrizerPartitions};
 
 use super::{
+    paused_takeover_tests::copied_branches,
     tests::{at, tenant},
-    transition_tests::{changed_epoch, first_epoch, inherited, inherited_tenant},
+    transition_tests::{changed_epoch, first_epoch, inherited, inherited_tenant, scheduled},
     *,
 };
-use crate::runtime::test_fixtures::{domain, named};
+use crate::{
+    registry::ExecutionRevision,
+    runtime::{
+        domain_execution::DomainRoutingSnapshot,
+        test_fixtures::{
+            domain, install_test_domain_revision, install_test_domain_status,
+            install_unpaced_test_domain, let_the_raced_work_go_on, named,
+        },
+    },
+};
 
 const MODEL_TASK_JOINS: &str =
     "Shuttle fails the execution when a model task panics, so no join observes one";
@@ -270,4 +283,191 @@ fn shuttle_a_claim_never_takes_the_branch_an_older_record_got() {
             assert!(!owner.table.is_draining(&named_by_an_older_record));
         });
     });
+}
+
+/// What takes a key over from the partition that held it before the change.
+#[derive(Clone, Copy)]
+enum Takeover {
+    /// The new partition's maintenance, which takes over every key another partition holds for it.
+    Maintenance,
+    /// A record of the key, which gets its branch at once.
+    Demand,
+}
+
+/// A parametrizer went from one partition to two. The first still holds gamma and beta, which belong
+/// to the second now. The second has taken beta over but restarted before the first forgot it, so
+/// only the first's catalog still says that this is left to do. The catalog names beta last, so
+/// nothing else has the second read it again if beta's forget is withheld.
+///
+/// A backup pauses the domain, then has the nodes of both partitions copy them, each in its own
+/// time. The runtime stands for the node of the second partition, so its capture begins with that
+/// partition's copy. At any moment of this, `takeover` moves gamma. The first partition is copied
+/// beside all that and once more at the end, when `takeover` has gone as far as it can. Either copy
+/// and the second partition's hold both keys between them. Once the domain runs again, each key ends
+/// in its new partition alone.
+fn keys_moving_around_a_pause_are_in_a_copy(takeover: Takeover) {
+    const OWNED: &str = "this node owns the partition";
+    const RELEASED: &str = "the former partition releases a key it holds";
+    shuttle::future::block_on(async move {
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        install_unpaced_test_domain(&runtime, &domain);
+        let scheduled = scheduled(&changed_epoch(partitions(1), partitions(2)));
+        runtime.install_schedule_state_identities(&scheduled);
+        install_test_domain_revision(
+            &runtime,
+            &domain,
+            ExecutionRevision::from_scheduled(&scheduled)
+                .assured("the fixture schedules a complete domain revision"),
+            DomainRoutingSnapshot::default(),
+        );
+        let parametrizer = named::<ParametrizerName>("by_tenant");
+        let (gamma, beta) = (tenant("gamma"), tenant("beta"));
+        assert!(
+            gamma.fingerprint() < beta.fingerprint(),
+            "a catalog names its keys in this order"
+        );
+        let install = async |unit| {
+            let partition = runtime.install_test_owned_branch_partition(
+                &domain,
+                &parametrizer,
+                unit,
+                named("node-1"),
+            );
+            {
+                let mut guard = partition.service.owner.lock().await;
+                let owner = guard.as_mut().assured(OWNED);
+                // The owner walks its table in the order of the table's hash seed. A random seed
+                // would have two runs of one schedule come to gamma and beta in different orders.
+                owner.table.branches =
+                    BranchMap::with_hasher(ahash::RandomState::with_seeds(0, 0, 0, 0));
+            }
+            if unit == Unit::SINGLE {
+                partition.place(&gamma, at(1)).await;
+                partition.place(&beta, at(1)).await;
+            }
+            let service = partition.service;
+            let mut guard = service.owner.lock().await;
+            let owner = guard.as_mut().assured(OWNED);
+            begin_transition(&runtime, owner, partitions(1), partitions(2));
+            drop(guard);
+            service
+        };
+        let former = install(Unit::SINGLE).await;
+        let current = install(Unit::partition(1)).await;
+        {
+            let turn = current.claims.lock().await;
+            runtime
+                .claim_partition_key(&current, &turn, &beta, None)
+                .await
+                .assured(RELEASED)
+                .assured(RELEASED);
+            let mut guard = current.owner.lock().await;
+            let owner = guard.as_mut().assured(OWNED);
+            let entry = owner.table.branches.get_mut(&beta);
+            entry
+                .assured("the second partition took the key over")
+                .pending_forget = None;
+        }
+        let clock = runtime
+            .domain_clock_lifecycle(&domain)
+            .assured("this node has the domain");
+
+        let taking_over = {
+            let runtime = runtime.clone();
+            let clock = clock.clone();
+            let current = current.clone();
+            let gamma = gamma.clone();
+            nervix_primitives::task::spawn(async move {
+                let_the_raced_work_go_on().await;
+                match takeover {
+                    Takeover::Maintenance => runtime.claim_moved_keys(&current, &clock).await,
+                    Takeover::Demand => {
+                        let turn = current.claims.lock().await;
+                        let former = runtime
+                            .claim_partition_key(&current, &turn, &gamma, Some(at(2)))
+                            .await
+                            .assured(RELEASED)
+                            .assured(RELEASED);
+                        runtime
+                            .forget_claimed_partition_key(&current, &turn, &gamma, former)
+                            .await
+                            .assured("the former partition answers");
+                    }
+                }
+            })
+        };
+        install_test_domain_status(&runtime, &domain, DomainStatus::Paused);
+        let copies = [Unit::SINGLE, Unit::partition(1)].map(|unit| {
+            let runtime = runtime.clone();
+            let domain = domain.clone();
+            nervix_primitives::task::spawn(async move {
+                let_the_raced_work_go_on().await;
+                if unit != Unit::SINGLE {
+                    runtime
+                        .hold_domain_for_capture(&domain)
+                        .assured("this node has the domain");
+                }
+                copied_branches(&runtime, unit).await
+            })
+        });
+        let [beside, second] = copies;
+        let beside = beside.await.assured(MODEL_TASK_JOINS);
+        let second = second.await.assured(MODEL_TASK_JOINS);
+        taking_over.await.assured(MODEL_TASK_JOINS);
+        let last = copied_branches(&runtime, Unit::SINGLE).await;
+        for first in [beside, last] {
+            for key in [&gamma, &beta] {
+                assert!(
+                    first.contains(key) || second.contains(key),
+                    "neither copy of the paused domain holds the key"
+                );
+            }
+        }
+
+        install_test_domain_status(&runtime, &domain, DomainStatus::Running);
+        runtime.claim_moved_keys(&current, &clock).await;
+        for (service, holds) in [(former, false), (current, true)] {
+            let guard = service.owner.lock().await;
+            let owner = guard.as_ref().assured(OWNED);
+            for key in [&gamma, &beta] {
+                assert_eq!(
+                    owner.registry.contains_key(key),
+                    holds,
+                    "a key ends in its new partition alone"
+                );
+            }
+        }
+        // Tasks of the runtime announce what the partitions stored. They end with the model.
+        runtime.inner.state_replication_tasks.close();
+        runtime.inner.state_replication_tasks.wait().await;
+    });
+}
+
+/// Explores `takeover` around a pause. The takeover and the copies draw how late they begin, which a
+/// depth-first search cannot follow. A takeover that always began at once would be ahead of the
+/// second partition's copy in every schedule, and no key could miss that copy.
+fn explore_keys_moving_around_a_pause(takeover: Takeover) {
+    const SCHEDULES: usize = 1_000;
+    const PCT_DEPTH: usize = 3;
+
+    check_random(
+        move || keys_moving_around_a_pause_are_in_a_copy(takeover),
+        SCHEDULES,
+    );
+    check_pct(
+        move || keys_moving_around_a_pause_are_in_a_copy(takeover),
+        SCHEDULES,
+        PCT_DEPTH,
+    );
+}
+
+#[test]
+fn shuttle_a_key_taken_over_around_a_pause_is_in_one_of_the_two_copies() {
+    explore_keys_moving_around_a_pause(Takeover::Maintenance);
+}
+
+#[test]
+fn shuttle_a_key_demanded_around_a_pause_is_in_one_of_the_two_copies() {
+    explore_keys_moving_around_a_pause(Takeover::Demand);
 }

@@ -16,8 +16,8 @@
 //!
 //! - **Owns.** The bounds of a decimal's digits and the width its value is stored in; the value and
 //!   whether it fits its digits; the exact comparison of two values of any digits; the exact change
-//!   of a value to other digits; its canonical text and the exact reading of decimal text; and the
-//!   little-endian two's complement bytes of its unscaled value.
+//!   of a value to other digits; the exact reading of a coefficient and scale or decimal text;
+//!   its canonical text; and the little-endian two's complement bytes of its unscaled value.
 //! - **Depends on.** Arrow's 256-bit integer, its decimal bounds, its check of a value's digits and
 //!   its decimal formatting, and bigdecimal's reading of decimal text.
 //! - **Must not know.** Anything in Nervix: no Model, type name, codec, wire format, VM or client. A
@@ -251,15 +251,50 @@ impl DecimalValue {
     /// The value decimal text names, in `digits`.
     ///
     /// The text is read by bigdecimal's reader, which takes an optional sign, digits with an
-    /// optional point and an optional exponent, such as `19.99`, `-0.05` or `1.5e3`. The number is
-    /// read exactly: one with a digit after the point that `digits` does not hold is refused rather
-    /// than rounded, as is one with more digits than `digits` holds. Zeros after the last digit are
-    /// no lost digit, so `19.900` reads as `19.90` with two digits after the point. The work done
-    /// is bounded by the length of the text and the 76 digits, whatever exponent it writes.
+    /// optional point and an optional exponent, such as `19.99`, `-0.05` or `1.5e3`. A sign stands
+    /// only before the number and before its exponent, so `-.5` is a number and `.-5` is none. The
+    /// number is read exactly: one with a digit after the point that `digits` does not hold is
+    /// refused rather than rounded, as is one with more digits than `digits` holds. Zeros after the
+    /// last digit are no lost digit, so `19.900` reads as `19.90` with two digits after the point.
+    /// The work done is bounded by the length of the text and the 76 digits, whatever exponent it
+    /// writes.
     pub fn read(text: &str, digits: DecimalDigits) -> Result<Self, TextRefusal> {
+        // bigdecimal joins the digits around the point and reads them as one whole number, so with
+        // nothing before the point it would take a sign after it for the number's own.
+        if text.starts_with(".-") || text.starts_with(".+") {
+            return Err(TextRefusal::Unreadable);
+        }
         let Ok(number) = BigDecimal::from_str(text) else {
             return Err(TextRefusal::Unreadable);
         };
+        Self::fit_number(number, digits).map_err(|refusal| match refusal {
+            RescaleRefusal::LostDigit { scale } => TextRefusal::LostDigit { scale },
+            RescaleRefusal::TooManyDigits { precision } => TextRefusal::TooManyDigits { precision },
+        })
+    }
+
+    /// Reads `coefficient` times ten to the power `-source_scale` in `digits`. The integer and
+    /// scale name an exact number. A nonzero excess fractional digit or a value outside the
+    /// precision is refused.
+    pub fn from_coefficient(
+        coefficient: BigInt,
+        source_scale: i128,
+        digits: DecimalDigits,
+    ) -> Result<Self, RescaleRefusal> {
+        match i64::try_from(source_scale) {
+            Ok(scale) => Self::fit_number(BigDecimal::new(coefficient, scale), digits),
+            Err(_) if coefficient.is_zero() => Ok(Self::zero(digits)),
+            // The scale then exceeds the number of decimal digits any BigInt can hold.
+            Err(_) if source_scale.is_positive() => Err(RescaleRefusal::LostDigit {
+                scale: digits.scale,
+            }),
+            Err(_) => Err(RescaleRefusal::TooManyDigits {
+                precision: digits.precision,
+            }),
+        }
+    }
+
+    fn fit_number(number: BigDecimal, digits: DecimalDigits) -> Result<Self, RescaleRefusal> {
         if number.is_zero() {
             return Ok(Self::zero(digits));
         }
@@ -272,9 +307,9 @@ impl DecimalValue {
             .assured("the difference of two 64-bit counts fits 128 bits");
         // Dropping at least as many digits as the number writes would leave nothing of it, so a
         // number that is not zero loses one. Checked first, this also bounds the rescaling below by
-        // the length of the text.
+        // the number of digits in the coefficient.
         if dropped >= written_digits {
-            return Err(TextRefusal::LostDigit {
+            return Err(RescaleRefusal::LostDigit {
                 scale: digits.scale,
             });
         }
@@ -290,23 +325,27 @@ impl DecimalValue {
                 .assured("a scale is at most its precision"),
         );
         if digits_before_point > room_before_point {
-            return Err(TextRefusal::TooManyDigits {
+            return Err(RescaleRefusal::TooManyDigits {
                 precision: digits.precision,
             });
         }
-        let rescaled = number.with_scale(i64::from(digits.scale));
-        if rescaled != number {
-            return Err(TextRefusal::LostDigit {
-                scale: digits.scale,
-            });
-        }
-        let (unscaled, _) = rescaled.into_bigint_and_scale();
+        let (unscaled, _) = if written_scale == target_scale {
+            number.into_bigint_and_scale()
+        } else {
+            let fitted = number.with_scale(i64::from(digits.scale));
+            if fitted != number {
+                return Err(RescaleRefusal::LostDigit {
+                    scale: digits.scale,
+                });
+            }
+            fitted.into_bigint_and_scale()
+        };
         let unscaled = big_to_i256(&unscaled).verified(
             "the number writes no more digits before the point than the target holds there, so \
              its unscaled value has at most 76 digits, which 256 bits hold",
         );
         Self::new(unscaled, digits).map_err(|ValueRefusal::TooManyDigits { precision }| {
-            TextRefusal::TooManyDigits { precision }
+            RescaleRefusal::TooManyDigits { precision }
         })
     }
 

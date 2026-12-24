@@ -628,16 +628,32 @@ pub(in crate::registry) fn validate_direct_value_mappings(
                 })
             })?;
         if let nervix_models::MappedValueTypes::Columns(encodings) = types
-            && let Some(position) = nervix_models::StoreScalar::innermost_of(&field.data_type)
-            && let nervix_models::StoreEncoding::Rejected { reason } = encodings.at(position)
+            && let Some(refusal) = encodings.type_refusal(&field.data_type)
         {
-            return Err(invalid(ConnectorDeclarationIssue::RejectedType {
-                section: mapping.section,
-                key: mapping.mapping.column.clone(),
-                position,
-                entity: emitter.connector.kind(),
-                reason,
-            }));
+            let issue = match refusal {
+                nervix_models::StoreTypeRefusal::Unsupported { position, reason } => {
+                    ConnectorDeclarationIssue::RejectedType {
+                        section: mapping.section,
+                        key: mapping.mapping.column.clone(),
+                        position,
+                        entity: emitter.connector.kind(),
+                        reason,
+                    }
+                }
+                nervix_models::StoreTypeRefusal::DecimalPrecision {
+                    decimal,
+                    maximum_digits,
+                    nested,
+                } => ConnectorDeclarationIssue::StoreDecimalPrecision {
+                    section: mapping.section,
+                    key: mapping.mapping.column.clone(),
+                    entity: emitter.connector.kind(),
+                    decimal,
+                    maximum_digits,
+                    nested,
+                },
+            };
+            return Err(invalid(issue));
         }
         if !expected.admits(&field.data_type) {
             return Err(invalid(ConnectorDeclarationIssue::MappedType {

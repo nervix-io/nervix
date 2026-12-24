@@ -90,7 +90,7 @@ grep -Fxq 'INGESTOR crowded_acked node-1' "${tmp_dir}/plan.txt" \
 
 # --- What the small server takes in ---------------------------------------------------------------
 
-grep -Fq 'NERVIX_NODE_MEMORY_LIMIT: 1GiB' "${chaos_dir}/compose.crowded-relays.yaml" \
+grep -Fq 'NERVIX_NODE_MEMORY_LIMIT: 1GiB' "${chaos_dir}/compose.small-node.yaml" \
     || fail 'the deployment does not make node-3 small'
 cat >"${tmp_dir}/metrics.txt" <<'EOF'
 # TYPE nervix_execution_memory_capacity_bytes gauge

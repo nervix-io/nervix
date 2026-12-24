@@ -40,6 +40,7 @@ use super::{
     RuntimeStatePlacement, RuntimeStateStore,
     branch_lifecycle_state::BranchLifecycleCheckpoint,
     branch_lru_state::{BranchLruSnapshotError, LifecycleFootprint},
+    state_replication::require_later_own_lifecycle,
 };
 
 #[cfg(test)]
@@ -301,30 +302,6 @@ async fn store_lifecycle(
     match stored {
         Ok(()) => LifecycleSaveEnd::Stored { revision },
         Err(error) => LifecycleSaveEnd::Failed(error),
-    }
-}
-
-/// Checks that the lifecycle the store kept instead of the one of `revision` settles the same
-/// claims, which only a later one of the same unit does. A lifecycle of a later owner history than
-/// the unit's own is another owner's, which never learned of the claims that wait here, so their
-/// holders keep their keys.
-fn require_later_own_lifecycle(
-    store: &RuntimeStateStore,
-    placement: &RuntimeStatePlacement,
-    revision: u64,
-) -> error_stack::Result<(), BranchLruSnapshotError> {
-    let kept = store
-        .latest_checkpoint_revision(placement)
-        .change_context(BranchLruSnapshotError::Persist { lsm: revision })?;
-    match kept {
-        Some(kept)
-            if kept.lineage <= placement.checkpoint_lineage.current() && kept.lsm >= revision =>
-        {
-            Ok(())
-        }
-        _ => Err(Report::new(BranchLruSnapshotError::Superseded {
-            lsm: revision,
-        })),
     }
 }
 

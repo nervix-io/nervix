@@ -246,7 +246,14 @@ Feature: A stop waits for every part of the graph it ends, however long that par
       """
       {"tenant":"globex","tier":"silver"}
       """
-    And http payload is posted to node "node-1" with host "slow-state-{{test_id}}.example.com" path "/orders"
+    # The orders take another way through the graph than the tiers, and REQUIRED SKIP drops an order
+    # that gets there before its tier. The relay holds both tiers before the first order is sent.
+    Then within "60s" node "node-1" eventually reports materialized state for relay "tiers" containing
+      """
+      {"branch":{"tenant":"acme"},"fields":{"tenant":"acme","tier":"gold"}}
+      {"branch":{"tenant":"globex"},"fields":{"tenant":"globex","tier":"silver"}}
+      """
+    When http payload is posted to node "node-1" with host "slow-state-{{test_id}}.example.com" path "/orders"
       """
       {"tenant":"acme","id":"a1"}
       """
@@ -260,7 +267,9 @@ Feature: A stop waits for every part of the graph it ends, however long that par
       key={"tenant":"globex"} | "id":"g1" | "tier":"silver"
       """
     # A new processor in a running domain rebuilds the domain's execution, which ends every state
-    # task of the materialized relay and starts it again from the relay's last checkpoint.
+    # task of the materialized relay and starts it again from the relay's last checkpoint. The
+    # orders that follow wait for nothing: the rebuilt domain must hold both tiers on its own, and
+    # an order whose tier it lost would be dropped.
     When these Plexus commands are executed on the leader node
       """
       CREATE RELAY copies SCHEMA tiered_order PARAMETRIZED BY by_tenant;

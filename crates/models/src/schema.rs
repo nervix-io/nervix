@@ -418,10 +418,12 @@ pub enum CborType {
     Text,
     Bytes,
     Array,
+    /// A CBOR decimal fraction (tag 4).
+    Decimal,
 }
 
-/// A type of an AVRO wire schema field: one of Avro's primitive types, or an array whose `items`
-/// schema is another of these types, arrays included.
+/// An AVRO wire field type, including its logical decimal over bytes and arrays that declare
+/// their item type.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
@@ -441,11 +443,12 @@ pub enum AvroType {
     String,
     /// An Avro `array` whose items are of the boxed type.
     Array(#[rkyv(omit_bounds)] Box<AvroType>),
+    /// An Avro `decimal` logical type over `bytes`, with its declared precision and scale.
+    Decimal(DecimalType),
 }
 
 impl AvroType {
-    /// The item choices of a structured wire schema editor. An array is built around one of these
-    /// by wrapping it, one level at a time, so every level keeps its declared item type.
+    /// The scalar item choices that take no parameters. A decimal also takes precision and scale.
     pub fn scalar_variants() -> &'static [Self] {
         &[
             Self::Boolean,
@@ -486,7 +489,7 @@ impl AvroType {
     }
 }
 
-/// The type as an Avro schema names it: a primitive type's name, or `array<item>`.
+/// The Plexus spelling of an AVRO wire type.
 impl std::fmt::Display for AvroType {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -498,6 +501,14 @@ impl std::fmt::Display for AvroType {
             Self::Bytes => formatter.write_str("bytes"),
             Self::String => formatter.write_str("string"),
             Self::Array(item) => write!(formatter, "array<{item}>"),
+            Self::Decimal(digits) => {
+                write!(
+                    formatter,
+                    "decimal<{}, {}>",
+                    digits.precision(),
+                    digits.scale()
+                )
+            }
         }
     }
 }

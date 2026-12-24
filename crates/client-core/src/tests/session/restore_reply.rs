@@ -10,7 +10,7 @@ pub(super) mod frames;
 
 use nervix_models::{ArchiveDigest, Restore, RestoreScope};
 
-use super::*;
+use super::{super::install, *};
 use crate::wire::{RestoreDisposition, RestoreFrame, RestoreMessage, RestoreReply, RestoreStart};
 
 struct ReplacementSession {
@@ -144,7 +144,7 @@ async fn assert_restore_reply_is_uncertain(fault: frames::ReplyFault, replace: b
         .await
         .assured("the replacement session opens");
         let requests = replacement.requests();
-        client.install(replacement).await;
+        install(&client, replacement).await;
         let replacement_server = server.next_exchange().await;
         Some(ReplacementSession {
             requests,
@@ -196,7 +196,7 @@ async fn assert_restore_reply_is_uncertain(fault: frames::ReplyFault, replace: b
         .await
         .assured("the interrupted client's next exchange opens");
         let requests = replacement.requests();
-        client.install(replacement).await;
+        install(&client, replacement).await;
         let replacement_server = server.next_exchange().await;
         assert!(requests.pending.lock().is_open());
         replacement_server

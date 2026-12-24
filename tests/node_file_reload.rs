@@ -44,6 +44,7 @@ use crate::{
     common::{
         cluster::TestSession,
         presented_certificate::presented_leaf,
+        process_observation::PipeWait,
         server_process::{ServerProcess, ServerProcessOption},
         server_process_cluster::ServerProcessCluster,
     },
@@ -343,9 +344,11 @@ fn when_document_is_held_behind_a_pipe(world: &mut ScenarioWorld, name: String) 
     world.node_file_reload.piped_document = Some(PipedDocument { name, writer: None });
 }
 
-/// Waits until the node has opened the document's pipe to read it, which it does only once its
-/// reload has checked every file it checks before the storage keys. A write end opened without
-/// waiting is refused with ENXIO while no reader has the pipe open.
+/// Waits until the node reads the document through its pipe, which it does only once its reload has
+/// checked every file it checks before the storage keys. A write end opened without waiting is
+/// refused with ENXIO while no reader has the pipe open. Having the pipe open is not yet reading it:
+/// a stop between the two abandons the reload before a read holds any thread. The step therefore
+/// goes on only once the read of the empty pipe holds a thread of the process.
 #[when(expr = "the server process is reading storage key document {string} through its pipe")]
 async fn when_process_reads_piped_document(world: &mut ScenarioWorld, name: String) {
     let path = crate::storage_keys::document_path(world, &name);
@@ -381,6 +384,10 @@ async fn when_process_reads_piped_document(world: &mut ScenarioWorld, name: Stri
         .verified("a preceding step held the document behind a named pipe");
     assert_eq!(piped.name, name, "the scenario holds another document");
     piped.writer = Some(writer);
+    process(world)
+        .wait_for_a_thread_held_by_a_pipe(PipeWait::Read)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
 }
 
 /// Writes the whole document through its pipe and closes the pipe, which ends the node's read.

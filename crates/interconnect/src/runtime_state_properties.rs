@@ -29,7 +29,8 @@ use crate::{
     EntityDrainStatusEnvelope, EntityDrainStep, EntityGatePurpose, EntityGateReleaseRequest,
     EntityGateRequest, OwnershipHandoffFailure, OwnershipHandoffResponse,
     PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PausedDomainDrainRequest,
-    PrepareOwnershipHandoffStateRequest, RecordDeliveryRequest, RemoteOperationSubject,
+    PrepareOwnershipHandoffStateRequest, PublicationRehearsalRequest, PublicationRehearsalStep,
+    RecordDeliveryRequest, RehearsedParkedRecords, RehearsedShare, RemoteOperationSubject,
     TransportError, UnitPartitionHoldings,
     backup::{BackupCutDrainRequest, BackupCutDrainStep, BackupDrainStatus},
     domain_stop::{
@@ -1310,7 +1311,71 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
             let delivery = DrainWatch::RecordDelivery(RecordDeliveryRequest {
                 coordination: coordination.clone(),
                 domain: domain.clone(),
-                graph_nodes,
+                graph_nodes: graph_nodes.clone(),
+            });
+            let parked = if messages.arbitrary.entropy().flag() {
+                RehearsedParkedRecords::LeftParked
+            } else {
+                RehearsedParkedRecords::Awaited
+            };
+            let rehearsed_records = DrainWatch::PublicationRehearsal(PublicationRehearsalRequest {
+                coordination: coordination.clone(),
+                domain: domain.clone(),
+                revision: messages.number(),
+                step: PublicationRehearsalStep::FinishRecords {
+                    graph_nodes,
+                    parked,
+                },
+            });
+            let shares =
+                match std::num::NonZeroU32::new(u32::from(messages.arbitrary.entropy().byte())) {
+                    Some(shares) => shares,
+                    None => std::num::NonZeroU32::MAX,
+                };
+            let handed_over = (0..=messages.arbitrary.entropy().byte() % 3)
+                .map(|_| {
+                    nervix_models::NodeUnitRef::new(
+                        NodeRef::new(
+                            messages.arbitrary.model_kind(),
+                            messages.arbitrary.rule_name::<ModelName>(),
+                        ),
+                        nervix_models::Unit::partition(u32::from(
+                            messages.arbitrary.entropy().byte(),
+                        )),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let share = if messages.arbitrary.entropy().flag() {
+                RehearsedShare::Whole
+            } else {
+                RehearsedShare::Empty
+            };
+            let first = handed_over
+                .first()
+                .verified("the range names at least one unit")
+                .clone();
+            let rehearsed_state = [
+                PublicationRehearsalStep::CopyState {
+                    unit: first.clone(),
+                    share,
+                },
+                PublicationRehearsalStep::ReadState {
+                    units: handed_over,
+                    shares,
+                    recipient: messages.arbitrary.cluster_node(),
+                },
+                PublicationRehearsalStep::MergeState {
+                    unit: first.clone(),
+                },
+                PublicationRehearsalStep::RecordUnit { unit: first },
+            ]
+            .map(|step| {
+                DrainWatch::PublicationRehearsal(PublicationRehearsalRequest {
+                    coordination: coordination.clone(),
+                    domain: domain.clone(),
+                    revision: messages.number(),
+                    step,
+                })
             });
             let cancel = DrainQuestion::Cancel(coordination.clone());
             let publishing = EmitterPublishingDrainStatusEnvelope {
@@ -1397,6 +1462,7 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                 DrainStatus::StopReport(StopReportAnswer::Unknown),
                 DrainStatus::PartitionTransition(transition_status),
                 DrainStatus::PartitionTransition(PartitionTransitionDrainStatus::default()),
+                DrainStatus::PublicationRehearsal,
             ];
             let failed = messages.failure();
             let release = EntityGateReleaseRequest {
@@ -1434,7 +1500,11 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                     stop_report,
                     transition,
                     delivery,
-                ] {
+                    rehearsed_records,
+                ]
+                .into_iter()
+                .chain(rehearsed_state)
+                {
                     round_trip_drain_frame(&codec, DrainQuestion::Watch(watch)).await;
                 }
                 round_trip_drain_frame(&codec, cancel).await;

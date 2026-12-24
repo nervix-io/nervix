@@ -15,7 +15,31 @@ use nervix_interconnect::{
 };
 use nervix_models::{ClusterNodeName, DomainName};
 
-use crate::application::session_service::SessionServiceImpl;
+use crate::{application::session_service::SessionServiceImpl, runtime::Runtime};
+
+/// Takes the `step` of `domain`'s stop drain on the node that runs `runtime`, announcing each new
+/// view to `progress`, and returns the view the step settled on.
+///
+/// The settling step comes after every node confirmed that nothing moves on it. An acknowledgement
+/// one of them sent before that has left the sender's count once this node queued it, and shows in
+/// no count here until this node applied it. So the step first waits for `applied`, which ends
+/// once this node applied everything its peers were told had arrived, and only then reads.
+pub(super) async fn take_drain_step(
+    runtime: &Runtime,
+    applied: impl Future<Output = ()>,
+    domain: &DomainName,
+    step: StopDrainStep,
+    progress: impl FnMut(StopDrainStatus),
+) -> StopDrainStatus {
+    match step {
+        StopDrainStep::Release => match runtime.release_stopping_domain(domain, progress).await {},
+        StopDrainStep::Confirm => runtime.confirm_stopping_domain(domain),
+        StopDrainStep::Settle => {
+            applied.await;
+            runtime.settle_stopping_domain(domain, progress).await
+        }
+    }
+}
 
 impl SessionServiceImpl {
     /// Holds the `step` of `domain`'s stop drain that `coordinator` asks, once this node sees it
@@ -33,15 +57,8 @@ impl SessionServiceImpl {
     ) -> Result<StopDrainStatus, RemoteOperationFailure> {
         self.wait_for_leading_coordinator(coordinator, domain)
             .await?;
-        let runtime = &self.inner.runtime;
-        let view = match step {
-            StopDrainStep::Release => {
-                match runtime.release_stopping_domain(domain, progress).await {}
-            }
-            StopDrainStep::Confirm => runtime.confirm_stopping_domain(domain),
-            StopDrainStep::Settle => runtime.settle_stopping_domain(domain, progress).await,
-        };
-        Ok(view)
+        let applied = self.inner.interconnect.wait_until_incoming_applied();
+        Ok(take_drain_step(&self.inner.runtime, applied, domain, step, progress).await)
     }
 
     /// Answers what this node's teardown cut for the stop that ended `domain` at `start_version`,

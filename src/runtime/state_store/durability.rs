@@ -234,6 +234,13 @@ impl RuntimeStateStore {
             .await
     }
 
+    /// How many synchronizations this store has run, for owner tests that count what an operation
+    /// waits for.
+    #[cfg(test)]
+    pub(in crate::runtime) fn synchronizations(&self) -> u64 {
+        self.durability.rounds()
+    }
+
     /// Puts every write this store applied on stable storage within the calling blocking job,
     /// without sharing the synchronization: for a write its caller may not answer before it is
     /// durable. A failure is the runtime state's failed sync, which stops the node.

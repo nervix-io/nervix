@@ -297,14 +297,10 @@ where
     Ok(())
 }
 
-/// The length the sender declared for a body, which its receiver charges before reading any of it.
-/// Every interconnect body declares its length, so a body without one, or declared longer than
-/// `limit`, is malformed.
-pub(super) fn declared_length(
-    headers: &http::HeaderMap,
-    limit: u64,
-) -> Result<u64, Report<TransportError>> {
-    let declared = headers
+/// The length the sender declared for a body, whatever its receiver accepts. Every interconnect
+/// body declares its length, so a body without one is malformed.
+pub(super) fn declared_bytes(headers: &http::HeaderMap) -> Result<u64, Report<TransportError>> {
+    headers
         .get(http::header::CONTENT_LENGTH)
         .ok_or_else(|| {
             Report::new(TransportError::Decode(
@@ -314,7 +310,16 @@ pub(super) fn declared_length(
         .to_str()
         .map_err(|error| TransportError::with_cause(Report::new(error), TransportError::Decode))?
         .parse::<u64>()
-        .map_err(|error| TransportError::with_cause(Report::new(error), TransportError::Decode))?;
+        .map_err(|error| TransportError::with_cause(Report::new(error), TransportError::Decode))
+}
+
+/// The length the sender declared for a body, which its receiver charges before reading any of it.
+/// A body declared longer than `limit` is malformed, as one that declares no length is.
+pub(super) fn declared_length(
+    headers: &http::HeaderMap,
+    limit: u64,
+) -> Result<u64, Report<TransportError>> {
+    let declared = declared_bytes(headers)?;
     if declared > limit {
         return Err(Report::new(TransportError::Decode(format!(
             "the body declares {declared} bytes, more than its limit of {limit}"

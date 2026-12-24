@@ -585,9 +585,31 @@ fn bolero_runtime_state_checkpoints_read_back_from_the_store() {
 
 /// A small reference model of publication, owner persistence, replica catch-up and restart. A
 /// restarted owner may reuse a local number; only its later committed history makes that copy
-/// newer. Reopening both stores checks the same selection survives a process restart.
+/// newer. A former owner's last save loses to a copy of a later history, and the store says so.
+/// Reopening both stores checks the same selection survives a process restart.
 #[test]
 fn bolero_checkpoint_owner_history_survives_publish_persist_crash_restore_and_catch_up() {
+    /// Persists `copy` in the owner's store, which keeps a later revision instead of it and says
+    /// so, as the model in `persisted` does.
+    fn persist_on_owner(
+        store: Option<&RuntimeStateStore>,
+        placement: &RuntimeStatePlacement,
+        copy: &PersistedRuntimeStateEntry,
+        persisted: &mut Option<PersistedRuntimeStateEntry>,
+    ) {
+        let written = store
+            .assured("the owner store is open")
+            .persist_captured_snapshot(placement, copy)
+            .assured("the owner persists its captured publication");
+        let model_writes = persisted
+            .as_ref()
+            .is_none_or(|previous| copy.revision() >= previous.revision());
+        assert_eq!(written, model_writes);
+        if model_writes {
+            *persisted = Some(copy.clone());
+        }
+    }
+
     bolero::check!()
         .with_iterations(32)
         .with_max_len(64)
@@ -621,17 +643,12 @@ fn bolero_checkpoint_owner_history_survives_publish_persist_crash_restore_and_ca
                     }
                     1 => {
                         if let Some(copy) = published.as_ref() {
-                            owner_store
-                                .as_ref()
-                                .assured("the owner store is open")
-                                .persist_captured_snapshot(&placement, copy)
-                                .assured("the owner persists its captured publication");
-                            if owner_persisted
-                                .as_ref()
-                                .is_none_or(|previous| copy.revision() >= previous.revision())
-                            {
-                                owner_persisted = Some(copy.clone());
-                            }
+                            persist_on_owner(
+                                owner_store.as_ref(),
+                                &placement,
+                                copy,
+                                &mut owner_persisted,
+                            );
                         }
                     }
                     2 => {
@@ -676,6 +693,12 @@ fn bolero_checkpoint_owner_history_survives_publish_persist_crash_restore_and_ca
                     }
                     5 => {
                         if let Some(copy) = late_former.as_ref() {
+                            persist_on_owner(
+                                owner_store.as_ref(),
+                                &placement,
+                                copy,
+                                &mut owner_persisted,
+                            );
                             let installed = replica_store
                                 .as_ref()
                                 .assured("the replica store is open")

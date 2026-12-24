@@ -1,9 +1,10 @@
 //! What a planned handoff or a forced recovery of one unit was prepared against.
 //!
 //! Layer: decisions.
-//! - **Owns.** The fingerprints of one unit's placement and guest-state lifetime beside the Models
-//!   they are owned under: beside all of them for the base a move is planned against, and beside
-//!   the definition of the unit's own node for the target it leaves committed.
+//! - **Owns.** The fingerprint of what one graph node is declared as, and the fingerprints of one
+//!   unit's placement and guest-state lifetime beside the Models they are owned under: beside all of
+//!   them for the base a move is planned against, and beside the definition of the unit's own node
+//!   for the target it leaves committed.
 //! - **Depends on.** The domain schedule and placement vocabulary.
 //! - **Must not know.** How a handoff is prepared, committed or activated.
 //!
@@ -29,10 +30,11 @@ use std::{collections::BTreeMap, num::NonZeroU16};
 use error_stack::Report;
 use meticulous::ResultExt as _;
 use nervix_models::{
-    ClusterNodeName, DomainName, DomainPlacement, DomainSchedule, ModelKind, NodeRef, NodeUnitRef,
-    ParametrizerName, PartitionTopology, PlacementGroup, ResolvedParametrization,
-    ResolvedParametrizerPartitions, ScheduledDomain, ScheduledNode, ScheduledUnit,
-    SchemaDefinition, SchemaFingerprint, Unit, WasmStateGenerations, WasmStateReset,
+    ClusterNodeName, DomainName, DomainPlacement, DomainSchedule, ModelKind,
+    NodeDefinitionFingerprint, NodeRef, NodeUnitRef, ParametrizerName, PartitionTopology,
+    PlacementGroup, ResolvedParametrization, ResolvedParametrizerPartitions, ScheduledDomain,
+    ScheduledNode, ScheduledUnit, SchemaDefinition, SchemaFingerprint, Unit, WasmStateGenerations,
+    WasmStateReset,
 };
 
 use super::execution_revision::{ExecutionRevisionError, ExecutionUnit};
@@ -97,7 +99,7 @@ pub(crate) struct OwnedModels {
     /// All of them together, with the topology the leader observed for them.
     whole: [u8; 32],
     /// What each node is declared as.
-    nodes: BTreeMap<NodeRef, [u8; 32]>,
+    nodes: BTreeMap<NodeRef, NodeDefinitionFingerprint>,
 }
 
 impl OwnedModels {
@@ -129,7 +131,7 @@ impl OwnedModels {
             nodes: schedule
                 .nodes
                 .keys()
-                .map(|identity| (identity, &nodes[identity]))
+                .map(|identity| (identity, nodes[identity].as_digest()))
                 .collect(),
             placement_groups: &schedule.placement_groups,
             partition_topology: &schedule.partition_topology,
@@ -142,6 +144,24 @@ impl OwnedModels {
         Ok(Self { whole, nodes })
     }
 
+    /// The fingerprint of what `schedule` declares `identity` as, which every node that holds the
+    /// same committed declaration computes alike, or none when the schedule has no such node.
+    pub(crate) fn definition_of(
+        schedule: &DomainSchedule,
+        identity: &NodeRef,
+    ) -> error_stack::Result<Option<NodeDefinitionFingerprint>, ExecutionRevisionError> {
+        let Some(node) = schedule.nodes.get(identity) else {
+            return Ok(None);
+        };
+        match Self::definition(identity, node) {
+            Ok(definition) => Ok(Some(definition)),
+            Err(error) => Err(Report::new(ExecutionRevisionError::Fingerprint {
+                domain: schedule.domain.clone(),
+            })
+            .attach_printable(error)),
+        }
+    }
+
     /// The fingerprint of all of them together, with the topology the leader observed for them.
     pub(in crate::registry) fn whole(&self) -> &[u8; 32] {
         &self.whole
@@ -149,7 +169,10 @@ impl OwnedModels {
 
     /// The fingerprint of what `node` is declared as, without anything the leader observed for it.
     /// Non-security BLAKE3: identifies a trusted schedule predecessor, not an ownership credential.
-    fn definition(identity: &NodeRef, node: &ScheduledNode) -> Result<[u8; 32], serde_json::Error> {
+    fn definition(
+        identity: &NodeRef,
+        node: &ScheduledNode,
+    ) -> Result<NodeDefinitionFingerprint, serde_json::Error> {
         #[derive(serde::Serialize)]
         struct OwnedNode<'a> {
             identity: &'a NodeRef,
@@ -170,7 +193,9 @@ impl OwnedModels {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"nervix/ownership-handoff/node-definition");
         hasher.update(&encoded);
-        Ok(*hasher.finalize().as_bytes())
+        Ok(NodeDefinitionFingerprint::from_digest(
+            *hasher.finalize().as_bytes(),
+        ))
     }
 
     /// What a handoff that moves `units` of `node` is planned against.
@@ -197,7 +222,7 @@ impl OwnedModels {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"nervix/ownership-handoff/target");
         if let Some(definition) = self.nodes.get(node) {
-            hasher.update(definition);
+            hasher.update(definition.as_digest());
         }
         hasher.update(&Self::encoded_units(node, units));
         *hasher.finalize().as_bytes()

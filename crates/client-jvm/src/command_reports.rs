@@ -160,7 +160,7 @@ fn stop_cut<'local>(env: &mut Env<'local>, cut: &StopCut) -> Result<JObjectArray
 }
 
 /// Puts `value` at `index` of `array`.
-fn put<'local>(
+pub(crate) fn put<'local>(
     env: &mut Env<'local>,
     array: &JObjectArray<'local>,
     index: usize,
@@ -171,7 +171,10 @@ fn put<'local>(
 }
 
 /// An array of `length` null references.
-fn objects<'local>(env: &mut Env<'local>, length: usize) -> Result<JObjectArray<'local>, Error> {
+pub(crate) fn objects<'local>(
+    env: &mut Env<'local>,
+    length: usize,
+) -> Result<JObjectArray<'local>, Error> {
     marshal::count(length)?;
     Ok(JObjectArray::<JObject>::new(env, length, JObject::null())?)
 }

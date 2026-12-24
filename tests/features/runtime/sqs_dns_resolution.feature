@@ -197,6 +197,9 @@ Feature: SQS name resolution
       | 1            |
       | 3            |
 
+  # Stopping the forwarder cuts the connection, not the receive that still waits at SQS for up to a
+  # second. SQS hands message 42 to that receive, so it reaches nobody and stays hidden until the
+  # queue's visibility timeout ends. The ingestor, back on its resolved name, receives it then.
   Scenario Outline: SQS sources resume once their service name resolves again after <answer>
     Given SQS is running
     And cluster peers are addressed by "DNS names"
@@ -207,7 +210,7 @@ Feature: SQS name resolution
       """
       CREATE UNPACED DOMAIN {{domain}};
       """
-    And SQS queue "dns_in_{{test_id}}" exists
+    And SQS queue "dns_in_{{test_id}}" exists with a visibility timeout of "2s"
     When these Plexus commands are executed
       """
       CREATE SCHEMA notification (user_id I64);
@@ -242,15 +245,15 @@ Feature: SQS name resolution
     And the TCP forwarder at "127.0.5.1" eventually accepts a connection
     When the DNS fixture answers "sqs.nervix.test" with "<answer>"
     And the TCP forwarder at "127.0.5.1" stops
+    And SQS message is published to queue "dns_in_{{test_id}}"
+      """
+      {"user_id":42}
+      """
     Then within "30s" DESCRIBE INGESTOR "sqs_in" on the leader node contains
       """
       resolving 'sqs.nervix.test' failed
       """
-    When SQS message is published to queue "dns_in_{{test_id}}"
-      """
-      {"user_id":42}
-      """
-    And the DNS fixture answers "sqs.nervix.test" with addresses "127.0.5.2"
+    When the DNS fixture answers "sqs.nervix.test" with addresses "127.0.5.2"
     Then the relay subscription receives a payload
       """
       "user_id":42

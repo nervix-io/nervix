@@ -134,7 +134,7 @@ async fn evicting_a_window_branch_withdraws_the_state_of_the_unit_that_evicts_it
     );
     let branch = crate::runtime::test_fixtures::string_branch_key("tenant", "beta");
     let placement = runtime
-        .state_placement_for_unit(
+        .owner_state_placement_for_unit(
             &domain,
             RuntimeStateKind::WindowProcessor,
             ModelKind::WindowProcessor,

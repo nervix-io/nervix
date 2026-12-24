@@ -18,10 +18,12 @@
     nervix::layer(vocabulary, reason = "owns the vocabulary boundary declared above")
 )]
 
+use std::borrow::Cow;
+
 #[cfg(feature = "arrow")]
 use arrow_schema::{DataType, TimeUnit};
 
-use crate::ParseAsType;
+use crate::{DecimalType, ParseAsType};
 
 /// One scalar Nervix type, the unit a store declares its encoding for. A list's elements follow
 /// the encoding the store declares for their innermost scalar type as a list element.
@@ -138,6 +140,12 @@ impl StoreScalar {
     /// list element, or absence for an Arrow type no Nervix type takes.
     #[cfg(feature = "arrow")]
     pub fn innermost_of(data_type: &DataType) -> Option<StoreTypePosition> {
+        let (position, _) = Self::inferred_position(data_type)?;
+        Some(position)
+    }
+
+    #[cfg(feature = "arrow")]
+    fn inferred_position(data_type: &DataType) -> Option<(StoreTypePosition, &DataType)> {
         let mut nested = false;
         let mut current = data_type;
         loop {
@@ -168,7 +176,7 @@ impl StoreScalar {
                 }
                 _ => return None,
             };
-            return Some(StoreTypePosition { scalar, nested });
+            return Some((StoreTypePosition { scalar, nested }, current));
         }
     }
 }
@@ -179,6 +187,20 @@ impl StoreScalar {
 pub struct StoreTypePosition {
     pub scalar: StoreScalar,
     pub nested: bool,
+}
+
+/// A mapped type a row store refuses when the statement is created or altered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreTypeRefusal {
+    Unsupported {
+        position: StoreTypePosition,
+        reason: &'static str,
+    },
+    DecimalPrecision {
+        decimal: DecimalType,
+        maximum_digits: u8,
+        nested: bool,
+    },
 }
 
 /// The part of a type's values a native representation holds exactly. A value outside it is
@@ -195,6 +217,10 @@ pub enum StorePrecision {
     WholeMilliseconds,
     /// Every `DATETIME` that falls on a whole microsecond; one with finer digits is refused.
     WholeMicroseconds,
+    /// Every decimal that fits the destination column's own precision and scale exactly.
+    DestinationDecimal,
+    /// Every value of a decimal type whose declared precision is at most this many digits.
+    DecimalDigits { maximum: u8 },
 }
 
 impl StorePrecision {
@@ -208,14 +234,19 @@ impl StorePrecision {
             Self::WholeMilliseconds | Self::WholeMicroseconds => {
                 matches!(scalar, StoreScalar::Datetime)
             }
+            Self::DestinationDecimal => matches!(scalar, StoreScalar::Decimal),
+            Self::DecimalDigits { maximum } => {
+                matches!(scalar, StoreScalar::Decimal)
+                    && maximum > 0
+                    && maximum <= crate::DecimalDigits::MAX_PRECISION
+            }
         }
     }
 
-    /// The values this domain refuses, as a diagnostic names them, or absence for one that
-    /// refuses none.
+    /// The values the host's static row check refuses, as a diagnostic names them.
     pub const fn refused(self) -> Option<&'static str> {
         match self {
-            Self::Exact => None,
+            Self::Exact | Self::DestinationDecimal | Self::DecimalDigits { .. } => None,
             Self::Finite => Some("a NaN or infinite float"),
             Self::SignedSixtyFourBit => Some("a U64 above the signed 64-bit maximum"),
             Self::WholeMilliseconds => Some("a DATETIME finer than whole milliseconds"),
@@ -224,8 +255,8 @@ impl StorePrecision {
     }
 
     /// The domain as the capability matrix states it.
-    pub const fn description(self) -> &'static str {
-        match self {
+    pub fn description(self) -> Cow<'static, str> {
+        let description = match self {
             Self::Exact => "every value",
             Self::Finite => "finite values; NaN and infinities are refused",
             Self::SignedSixtyFourBit => {
@@ -233,7 +264,17 @@ impl StorePrecision {
             }
             Self::WholeMilliseconds => "whole milliseconds; finer values are refused",
             Self::WholeMicroseconds => "whole microseconds; finer values are refused",
-        }
+            Self::DestinationDecimal => {
+                "values that fit the destination column's precision and scale exactly. A value \
+                 outside that range refuses its row"
+            }
+            Self::DecimalDigits { maximum } => {
+                return Cow::Owned(format!(
+                    "types of up to {maximum} digits. CREATE and ALTER refuse wider types"
+                ));
+            }
+        };
+        Cow::Borrowed(description)
     }
 }
 
@@ -269,7 +310,7 @@ impl StoreEncoding {
         }
     }
 
-    /// The values this encoding refuses one by one, or absence when it refuses none, or the type.
+    /// The value domain the host checks without a destination column's metadata, if any.
     pub const fn refused_values(self) -> Option<StorePrecision> {
         match self {
             Self::Native { precision, .. } => match precision.refused() {
@@ -374,6 +415,32 @@ impl StoreEncodings {
     /// How the store holds a value of `ty`: its innermost scalar's encoding at its position.
     pub fn of(&self, ty: &ParseAsType) -> StoreEncoding {
         self.at(StoreScalar::innermost(ty))
+    }
+
+    /// A refusal based on the inferred type alone, including the precision of nested decimals.
+    #[cfg(feature = "arrow")]
+    pub fn type_refusal(&self, data_type: &DataType) -> Option<StoreTypeRefusal> {
+        let (position, scalar_type) = StoreScalar::inferred_position(data_type)?;
+        match self.at(position) {
+            StoreEncoding::Rejected { reason } => {
+                Some(StoreTypeRefusal::Unsupported { position, reason })
+            }
+            StoreEncoding::Native {
+                precision: StorePrecision::DecimalDigits { maximum },
+                ..
+            } => {
+                let decimal = DecimalType::of_arrow(scalar_type)?;
+                if decimal.precision() <= maximum {
+                    return None;
+                }
+                Some(StoreTypeRefusal::DecimalPrecision {
+                    decimal,
+                    maximum_digits: maximum,
+                    nested: position.nested,
+                })
+            }
+            StoreEncoding::Native { .. } => None,
+        }
     }
 
     /// Every scalar's top-level encoding, in [`StoreScalar::ALL`]'s order.

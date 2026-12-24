@@ -4957,6 +4957,7 @@ fn command_outcome_lines(outcome: CommandOutcome, query: &str) -> Vec<TermLine> 
         diagnostics,
         statements,
         node_inspection,
+        state_change,
         ..
     } = outcome;
     if !statements.is_empty() {
@@ -4985,7 +4986,13 @@ fn command_outcome_lines(outcome: CommandOutcome, query: &str) -> Vec<TermLine> 
         | CommandDisposition::OutcomeUnknown(_)
         | CommandDisposition::ExecutionReferenceConflict(_)
         | CommandDisposition::ExecutionReferenceExpired
-        | CommandDisposition::PreviewStale { .. } => failed_lines(message, diagnostics, query),
+        | CommandDisposition::PreviewStale { .. } => {
+            // The message of a state change tells how each partition ended, so no cause is missing.
+            if state_change.is_some() && diagnostics.is_empty() {
+                return vec![TermLine::error(message)];
+            }
+            failed_lines(message, diagnostics, query)
+        }
     }
 }
 
@@ -9893,11 +9900,13 @@ mod tests {
     };
     use nervix_models::{
         ClusterNodeName, DomainClockObservation, DomainClockObservedState, DomainClockPeriod,
-        DomainClockSkew, DomainClockTickObservation, ImpactPlanningBasis, ImpactReportCompleteness,
-        ModelName, NodeRef, ResourceName, Timestamp, TransactionImpactReport,
+        DomainClockSkew, DomainClockTickObservation, FailedBranchChanges, ImpactPlanningBasis,
+        ImpactReportCompleteness, ModelName, NodeRef, PartitionChangeOutcome, PartitionStateChange,
+        ProcessorStateSection, ResourceName, StateChangeCancellation, StateChangeCounts,
+        StateChangeOperation, StateChangeReport, StateTable, Timestamp, TransactionImpactReport,
         TransactionInspection, TransactionInspectionRejection, TransactionInspectionTarget,
         TransactionLifecycle, TransactionOperationAdmission, TransactionOperationNumber,
-        TransactionPosition, TransactionPreviewIdentity, TransactionStatus,
+        TransactionPosition, TransactionPreviewIdentity, TransactionStatus, Unit,
     };
 
     use super::*;
@@ -13560,6 +13569,65 @@ mod tests {
         );
     }
 
+    /// A deletion that `CANCEL AFTER` ended once partition 0 was done and before partition 1 began.
+    fn half_done_deletion() -> StateChangeReport {
+        let name = ModelName::parse("seen_txns").assured("the test entity name is valid");
+        StateChangeReport {
+            target: NodeRef::new(ModelKind::Deduplicator, name),
+            table: StateTable::Section(ProcessorStateSection::Keys),
+            operation: StateChangeOperation::Delete,
+            partitions: vec![
+                PartitionStateChange {
+                    unit: Unit::partition(0),
+                    counts: StateChangeCounts {
+                        branches_examined: 2,
+                        branches_changed: 1,
+                        rows_changed: 4,
+                        rows_in_flight: 0,
+                    },
+                    outcome: PartitionChangeOutcome::Applied,
+                },
+                PartitionStateChange {
+                    unit: Unit::partition(1),
+                    counts: StateChangeCounts::default(),
+                    outcome: PartitionChangeOutcome::Cancelled(
+                        StateChangeCancellation::LimitPassed,
+                    ),
+                },
+            ],
+            failed_branches: FailedBranchChanges::default(),
+        }
+    }
+
+    #[test]
+    fn a_state_change_that_stopped_part_way_shows_every_partition() {
+        let query = "DELETE DEDUPLICATOR seen_txns STATE keys CANCEL AFTER 10s;";
+        let shown = |outcome| {
+            command_outcome_lines(outcome, query)
+                .into_iter()
+                .map(|line| line.text)
+                .collect::<Vec<_>>()
+        };
+
+        let applied = "deleted 4 rows of table 'keys' of deduplicator 'seen_txns' in 1 of 2 \
+                       examined branches\npartition 0: deleted 4 rows in 1 of 2 examined branches";
+        let mut outcome = completed_outcome(applied);
+        let mut report = half_done_deletion();
+        report.partitions.truncate(1);
+        outcome.state_change = Some(Box::new(report));
+        assert_eq!(shown(outcome), vec![applied]);
+
+        let cancelled = "cancelled in 1 of 2 partitions: the statement's CANCEL AFTER passed; \
+                         deleted 4 rows of table 'keys' of deduplicator 'seen_txns' in 1 of 2 \
+                         examined branches\npartition 0: deleted 4 rows in 1 of 2 examined \
+                         branches\npartition 1: deleted 0 rows in 0 of 0 examined branches; \
+                         cancelled: the statement's CANCEL AFTER passed";
+        let mut outcome = completed_outcome(cancelled);
+        outcome.disposition = CommandDisposition::Failed;
+        outcome.state_change = Some(Box::new(half_done_deletion()));
+        assert_eq!(shown(outcome), vec![format!("error: {cancelled}")]);
+    }
+
     #[test]
     fn a_diagnostic_shows_the_text_of_a_span_only_on_character_boundaries_within_the_query() {
         let query = "CREATE ü";
@@ -14731,6 +14799,7 @@ mod tests {
             restore: None,
             drop_report: None,
             stop_report: None,
+            state_change: None,
         }
     }
 

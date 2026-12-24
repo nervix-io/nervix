@@ -14,11 +14,11 @@ use std::collections::BTreeMap;
 
 use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName};
 
-/// The interested node incarnations for every domain and relay advertised by live gossip state.
+/// The interested node incarnations for every domain and relay, as each node last advertised them.
 ///
 /// Strings are retained only in this cold-path snapshot. A relay owner looks them up through
 /// borrowed `str` keys, then iterates the node map without formatting a gossip key or allocating.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct SubscriptionInterestIndex {
     domains: BTreeMap<
         String,

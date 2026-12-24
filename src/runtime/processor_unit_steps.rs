@@ -612,7 +612,7 @@ fn retained_state_placement(
         _ => return None,
     };
     // A partitioned processor keeps each branch under the unit that owns it.
-    let placement = context.runtime_handle.state_placement_for_unit(
+    let placement = context.runtime_handle.owner_state_placement_for_unit(
         &context.domain,
         state,
         owner.node.kind,
@@ -686,4 +686,4 @@ mod tests;
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 #[path = "deduplicator_branch_removal_tests.rs"]
-mod deduplicator_branch_removal_tests;
+pub(in crate::runtime) mod deduplicator_branch_removal_tests;

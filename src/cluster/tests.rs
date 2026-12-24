@@ -880,7 +880,7 @@ fn subscription_interest_index_tracks_live_advertisements_and_withdrawals() {
         (node_two_id.clone(), node_two_state),
     ]);
 
-    let index = subscription_interests_from_live_nodes(&live_nodes);
+    let index = subscription_interests_of(&live_nodes);
     let expected = BTreeMap::from([
         (
             ClusterNodeName::parse("node-1").assured("the test node name is valid"),
@@ -910,7 +910,7 @@ fn subscription_interest_index_tracks_live_advertisements_and_withdrawals() {
         .get_mut(&node_two_id)
         .assured("the second test node is live")
         .delete(&subscription_interest_key("sales", "events"));
-    let withdrawn = subscription_interests_from_live_nodes(&live_nodes);
+    let withdrawn = subscription_interests_of(&live_nodes);
     let remaining = withdrawn
         .nodes("sales", "events")
         .assured("the first test node remains interested");
@@ -929,7 +929,7 @@ async fn subscription_interest_visibility_requires_the_current_advertisement() {
     let key = subscription_interest_key("sales", "events");
     let previous = BTreeMap::from([(node_id.clone(), state.clone())]);
     let publication = SubscriptionInterestPublication::new();
-    publication.publish(&previous);
+    publication.publish(&previous, &BTreeMap::new());
 
     state.delete(&key);
     let withdrawn = BTreeMap::from([(node_id.clone(), state.clone())]);
@@ -948,14 +948,14 @@ async fn subscription_interest_visibility_requires_the_current_advertisement() {
         "reopening must not accept the advertisement that preceded withdrawal"
     );
     assert!(futures_util::poll!(&mut visible).is_pending());
-    publication.publish(&withdrawn);
+    publication.publish(&withdrawn, &BTreeMap::new());
     assert!(
         !publication
             .load()
             .contains(&subscriber, "sales", "events", minimum_version)
     );
     assert!(futures_util::poll!(&mut visible).is_pending());
-    publication.publish(&BTreeMap::from([(node_id, state)]));
+    publication.publish(&BTreeMap::from([(node_id, state)]), &BTreeMap::new());
     assert!(
         publication
             .load()
@@ -977,18 +977,18 @@ fn membership_publication_replaces_the_process_identity_for_remote_ack_watchers(
     let publication = SubscriptionInterestPublication::new();
     let (node, state) = subscription_state("node-1", 7, 7101, &[]);
     let name = ClusterNodeName::parse("node-1").assured("the fixture node is valid");
-    publication.publish(&BTreeMap::from([(node, state)]));
+    publication.publish(&BTreeMap::from([(node, state)]), &BTreeMap::new());
     assert_eq!(
         publication.live_runs.load().get(&name),
         Some(&ClusterNodeIncarnation::new(7))
     );
     let (node, state) = subscription_state("node-1", 8, 7101, &[]);
-    publication.publish(&BTreeMap::from([(node, state)]));
+    publication.publish(&BTreeMap::from([(node, state)]), &BTreeMap::new());
     assert_eq!(
         publication.live_runs.load().get(&name),
         Some(&ClusterNodeIncarnation::new(8))
     );
-    publication.publish(&BTreeMap::new());
+    publication.publish(&BTreeMap::new(), &BTreeMap::new());
     assert!(publication.live_runs.load().is_empty());
 }
 
@@ -997,7 +997,7 @@ fn subscription_interest_snapshot_load_and_lookup_do_not_allocate() {
     let (node_id, node_state) = subscription_state("node-1", 7, 7101, &[("sales", "events")]);
     let live_nodes = BTreeMap::from([(node_id, node_state)]);
     let publication = SubscriptionInterestPublication::new();
-    publication.publish(&live_nodes);
+    publication.publish(&live_nodes, &BTreeMap::new());
 
     let (allocations, node_count) = alloc_count::alloc_count!({
         let index = publication.load();

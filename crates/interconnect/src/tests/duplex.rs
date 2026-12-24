@@ -2,8 +2,8 @@
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** The pipelined submission and sender-progress scenarios for one ordered duplex
-//!   stream.
+//! - **Owns.** The pipelined submission, sender-progress and lost-connection scenarios for one
+//!   ordered duplex stream.
 //! - **Depends on.** The interconnect test fixture and typed test messages.
 //! - **Must not know.** Product runtime graphs or consensus behavior.
 
@@ -11,6 +11,8 @@
     nervix_lint,
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
+
+use nervix_primitives::sync::CancellationToken;
 
 use super::*;
 use crate::answer_admission_tests::{HeldPermits, eventually};
@@ -150,6 +152,137 @@ async fn a_duplex_opening_a_full_class_cannot_decode_now_waits_and_opens_once_ro
     transport_a.shutdown(crate::test_teardown_ceiling()).await;
     transport_b.shutdown(crate::test_teardown_ceiling()).await;
     assert_eq!(executor_b.memory(MemoryClass::Bulk).reserved_bytes, 0);
+}
+
+/// An opening that can be larger than the window its peer grants a stream.
+#[derive(Debug, Archive, Serialize, Deserialize)]
+struct PaddedOpening {
+    padding: Vec<u8>,
+}
+
+impl InterconnectDuplexRequest for PaddedOpening {
+    type Item = ();
+    type Response = CountingAnswer;
+
+    const NAME: &'static str = "test_padded_opening";
+    const CLASS: PoolClass = PoolClass::Commands;
+    const SETUP_DEADLINE: crate::DuplexSetupDeadline = crate::DuplexSetupDeadline::Liveness;
+}
+
+/// The network between two transports, which a test can cut while both transports live on.
+struct Cable {
+    port: u16,
+    cut: CancellationToken,
+}
+
+impl Cable {
+    async fn to(target: std::net::SocketAddr) -> Self {
+        let listener = nervix_primitives::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the cable binds a free port");
+        let port = listener
+            .local_addr()
+            .expect("the bound cable has an address")
+            .port();
+        let cut = CancellationToken::new();
+        let is_cut = cut.clone();
+        // Cancelling drops the listener and both ends of every connection.
+        nervix_primitives::task::spawn(is_cut.run_until_cancelled_owned(async move {
+            let mut connections = nervix_primitives::task::JoinSet::new();
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                let (mut near, _) = listener
+                    .accept()
+                    .await
+                    .expect("the cable takes each connection");
+                connections.spawn(async move {
+                    let mut far = nervix_primitives::net::TcpStream::connect(target).await?;
+                    tokio::io::copy_bidirectional(&mut near, &mut far).await
+                });
+            }
+        }));
+        Self { port, cut }
+    }
+}
+
+/// A connection lost while its peer still takes an opening ends the opening with that loss. The
+/// sending direction only finds its stream closed, which does not tell the loss from a peer that
+/// ended the stream.
+#[nervix_primitives::test]
+async fn an_opening_a_lost_connection_cuts_fails_with_that_loss() {
+    let window = 64 * 1024;
+    let ConnectedTransports {
+        transport_a,
+        transport_b,
+        node_b,
+        executor_b,
+        ..
+    } = bound_transports_with_options(TransportOptions {
+        initial_stream_window_bytes: window,
+        ..TransportOptions::default()
+    })
+    .await;
+    transport_b
+        .register_duplex_handler::<PaddedOpening, _, _>(|_, _, _| async {
+            Ok(DuplexResponses::new(futures_util::stream::empty()))
+        })
+        .assured("the fresh transport registers one padded opening handler");
+    let cable = Cable::to(transport_b.local_addr()).await;
+    transport_a
+        .register_outbound_target(node_b.clone(), NodeEndpoint::new("localhost", cable.port));
+    let opened = transport_a
+        .open_duplex_stream(
+            &node_b,
+            PaddedOpening {
+                padding: Vec::new(),
+            },
+        )
+        .await
+        .expect("a small opening crosses the cable");
+    drop(opened);
+
+    // A peer without room for an opening reads none of it, so a large one waits for its window.
+    let capacity = executor_b.memory(MemoryClass::Commands).capacity_bytes;
+    let held = executor_b
+        .reserve(MemoryClass::Commands, capacity)
+        .await
+        .expect("the fixture holds the whole class");
+    let padding = vec![
+        3;
+        usize::try_from(window)
+            .expect("the window fits every supported pointer width")
+            .checked_mul(4)
+            .expect("four windows fit every supported pointer width")
+    ];
+    let opener = transport_a.clone();
+    let opening = nervix_primitives::task::spawn(async move {
+        opener
+            .open_duplex_stream(&node_b, PaddedOpening { padding })
+            .await
+            .map(drop)
+    });
+    nervix_primitives::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !opening.is_finished(),
+        "an opening larger than its window waits for a peer that reads nothing"
+    );
+    cable.cut.cancel();
+    let lost = timeout(Duration::from_secs(10), opening)
+        .await
+        .expect("the lost connection ends the opening")
+        .expect("the opening task joins")
+        .expect_err("the connection the opening was sent on is gone");
+    assert!(
+        matches!(
+            lost.downcast_ref::<TransportError>(),
+            Some(TransportError::Http2(cause)) if cause.is_io()
+        ),
+        "{lost:?}"
+    );
+
+    drop(held);
+    transport_a.shutdown(crate::test_teardown_ceiling()).await;
+    transport_b.shutdown(crate::test_teardown_ceiling()).await;
 }
 
 /// Answer every frame with its value plus the stream's starting offset, in arrival order.

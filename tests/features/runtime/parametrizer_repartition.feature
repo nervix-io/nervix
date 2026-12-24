@@ -93,13 +93,16 @@ Feature: Changing a running parametrizer's partition count
       """
       {"tenant":"kappa","tier":"bronze"}
       """
+    # The enriching junction drops an event whose profile the relay does not hold yet, and the
+    # profiles of different tenants arrive in any order, so the events wait for all six.
     Then within "30s" node "<reader>" eventually reports materialized state for relay "profiles" containing
       """
-      {"branch":{"tenant":"kappa"},"fields":{"tenant":"kappa","tier":"bronze"}}
-      """
-    And within "30s" node "<reader>" eventually reports materialized state for relay "profiles" containing
-      """
+      {"branch":{"tenant":"eta"},"fields":{"tenant":"eta","tier":"gold"}}
+      {"branch":{"tenant":"gamma"},"fields":{"tenant":"gamma","tier":"silver"}}
+      {"branch":{"tenant":"beta"},"fields":{"tenant":"beta","tier":"bronze"}}
+      {"branch":{"tenant":"lambda"},"fields":{"tenant":"lambda","tier":"gold"}}
       {"branch":{"tenant":"xi"},"fields":{"tenant":"xi","tier":"silver"}}
+      {"branch":{"tenant":"kappa"},"fields":{"tenant":"kappa","tier":"bronze"}}
       """
     When http payload is posted to node "node-1" with host "repartition-{{test_id}}.example.com" path "/events"
       """

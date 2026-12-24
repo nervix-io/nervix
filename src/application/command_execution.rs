@@ -54,6 +54,7 @@ use super::{
     domain_clock::{current_timestamp, subtract_timestamp_duration},
     maintenance::{LeaderPass, LeaderWork, StepFailure},
     model_mutation::command_error,
+    session::admission::CallingOff,
     session_service::{SessionServiceImpl, conflicting_reference, expired_reference},
     statement_routing::is_persistent_statement,
     subscription::{PendingSessionCommand, SessionCommandOperation, SessionSubscriptions},
@@ -1223,6 +1224,7 @@ impl SessionServiceImpl {
                     return Box::pin(self.process_session_command_operations(
                         vec![SessionCommandOperation::Execute(command)],
                         subscriptions,
+                        CallingOff::Never,
                         &mut super::command_result::discard_command_record,
                     ))
                     .await;

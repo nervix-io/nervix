@@ -42,8 +42,9 @@ pub(super) struct ReplicaBranchCheckpoints {
         )
     )]
     owner: HashMap<Option<BranchKey>, OwnerCheckpoint>,
-    /// What this node holds of each branch the task looked at. A branch the task has not looked
-    /// at since it started is absent: its step reads what this node holds first.
+    /// What this node holds of the state each branch had when the task last looked at it. A branch
+    /// the task has not looked at since it started is absent: its step reads what this node holds
+    /// first.
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -51,7 +52,7 @@ pub(super) struct ReplicaBranchCheckpoints {
             reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
         )
     )]
-    held: HashMap<Option<BranchKey>, Held>,
+    held: HashMap<Option<BranchKey>, HeldCheckpoint>,
     /// The branches to look at in the next round, and why.
     #[cfg_attr(
         nervix_lint,
@@ -70,10 +71,21 @@ struct OwnerCheckpoint {
     revision: CheckpointRevision,
 }
 
-/// What this node holds of one branch.
+/// What this node holds of one state of a branch.
+///
+/// Revisions order the checkpoints of one state only. A new state of the same branch, such as the
+/// guest state a reset starts, numbers its revisions from the beginning, so what this node holds of
+/// the state before it says nothing about the new one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HeldCheckpoint {
+    state: RuntimeState,
+    held: Held,
+}
+
+/// How much of one state of a branch this node holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Held {
-    /// This node holds no checkpoint of the branch.
+    /// This node holds no checkpoint of the state.
     Nothing,
     /// This node holds the checkpoint at this revision.
     Revision(CheckpointRevision),
@@ -93,8 +105,8 @@ pub(super) struct BranchStep {
     pub(super) branch: Option<BranchKey>,
     /// The state the newest known checkpoint of the branch belongs to.
     pub(super) state: RuntimeState,
-    /// What this node holds of the branch, when the task already knows. An unknown branch is read
-    /// from this node's own copy first.
+    /// What this node holds of that state, when the task already knows. What it does not know is
+    /// read from this node's own copy first.
     pub(super) held: Option<Held>,
     /// The newest revision the owner catalogued or announced for the branch.
     pub(super) target: CheckpointRevision,
@@ -106,7 +118,7 @@ pub(super) struct BranchStep {
 /// What happened to one step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StepOutcome {
-    /// The step completed, and this node holds this of the branch afterwards.
+    /// The step completed, and this node holds this of the state it names afterwards.
     Settled(Held),
     /// The state the step names is not the one this node's schedule names for the branch, such as
     /// guest state of a replaced generation. The step is dropped: a checkpoint of the state the
@@ -245,7 +257,8 @@ impl ReplicaBranchCheckpoints {
     /// checkpoint of while `named` is the lifecycle it holds, and that it may not hold at its newest
     /// known revision yet, or whose announcement it has to acknowledge. A waiting branch
     /// the lifecycle does not name is dropped: a checkpoint of it would be refused, and the
-    /// lifecycle that names it brings it back.
+    /// lifecycle that names it brings it back. A step for a state this node has recorded nothing of
+    /// reads its own copy first, whatever it holds of the branch's state before that one.
     pub(super) fn plan(&mut self, named: &NamedBranches) -> Vec<BranchStep> {
         let mut steps = Vec::new();
         for (branch, pending) in self.pending.drain() {
@@ -268,7 +281,10 @@ impl ReplicaBranchCheckpoints {
                 (None, Some(announced)) => announced,
                 (None, None) => continue,
             };
-            let held = self.held.get(&branch).copied();
+            let held = match self.held.get(&branch) {
+                Some(known) if known.state == newest.state => Some(known.held),
+                Some(_) | None => None,
+            };
             let acknowledge = pending.announced.is_some();
             if let Some(held) = held
                 && held.covers(newest.revision)
@@ -295,7 +311,9 @@ impl ReplicaBranchCheckpoints {
             StepOutcome::Failed(held) => (held, true),
         };
         if let Some(held) = held {
-            self.held.insert(step.branch.clone(), held);
+            let state = step.state;
+            self.held
+                .insert(step.branch.clone(), HeldCheckpoint { state, held });
         }
         if !failed {
             return;

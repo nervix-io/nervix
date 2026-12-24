@@ -79,6 +79,8 @@ fi
 mkdir -p "$(dirname "${result}")"
 work="${result%.json}"
 invalid() {
+    # Whatever still reads a ledger ends before the verdict does.
+    wait
     jq -n --arg message "$*" '{verdict: "invalid", message: $message}' >"${result}"
     printf 'strict delivery evidence cannot be judged: %s\n' "$*" >&2
     exit 2
@@ -90,10 +92,31 @@ if [[ -s "${observed}" ]] && ! jq -e -s 'all(type == "object" and (.event_id | t
     invalid 'the observed output holds a record without an event_id'
 fi
 
+# Runs STEP for every source at the same time, each in a process of its own: a ledger of some hundred
+# thousand records takes seconds to read, and no source's needs another one's. A step that cannot
+# judge its source leaves the reason in RESULT-NAME-invalid.txt and fails.
+names=()
+for_every_source() {
+    local step="$1"
+    local name
+    local -A steps=()
+    for name in "${names[@]}"; do
+        "${step}" "${name}" &
+        steps["${name}"]="$!"
+    done
+    local refused=""
+    for name in "${names[@]}"; do
+        wait "${steps[${name}]}" || refused="${refused:-${name}}"
+    done
+    [[ -n "${refused}" ]] || return 0
+    local reason="${work}-${refused}-invalid.txt"
+    [[ -s "${reason}" ]] || printf 'the records of %s could not be read\n' "${refused}" >"${reason}"
+    invalid "$(<"${reason}")"
+}
+
 # Every source's accepted ledger, keyed by its name. Their event IDs must be disjoint, so every
 # output record belongs to at most one source.
 declare -A accepted_of=()
-names=()
 for source in "${sources[@]}"; do
     name="${source%%=*}"
     accepted="${source#*=}"
@@ -101,12 +124,24 @@ for source in "${sources[@]}"; do
         || invalid "a source is NAME=ACCEPTED_NDJSON with a lowercase name, not ${source}"
     [[ -z "${accepted_of[${name}]:-}" ]] || invalid "the source ${name} is named twice"
     [[ -s "${accepted}" ]] || invalid "the accepted ledger of ${name} is missing or empty"
-    jq -e -s 'all(type == "object" and (.event_id | type == "string" and length > 0))' "${accepted}" \
-        >/dev/null 2>&1 || invalid "the accepted ledger of ${name} holds a record without an event_id"
     accepted_of["${name}"]="${accepted}"
     names+=("${name}")
 done
-shared="$(for name in "${names[@]}"; do jq -r '.event_id' "${accepted_of[${name}]}" | sort -u; done | sort | uniq -d | head -n 1)"
+# Lists the event IDs one source accepted, each once and in the order of their bytes.
+list_accepted() {
+    local name="$1"
+    if ! jq -r 'if type == "object" and (.event_id | type == "string" and length > 0) then .event_id
+                else error("a record without an event_id") end' "${accepted_of[${name}]}" 2>/dev/null \
+        | LC_ALL=C sort -u >"${work}-${name}-ids.txt"; then
+        printf 'the accepted ledger of %s holds a record without an event_id\n' "${name}" >"${work}-${name}-invalid.txt"
+        return 1
+    fi
+}
+for_every_source list_accepted
+id_lists=("${names[@]/#/"${work}-"}")
+id_lists=("${id_lists[@]/%/-ids.txt}")
+shared="$(LC_ALL=C sort -m "${id_lists[@]}" | LC_ALL=C uniq -d | sed -n 1p)"
+rm -f "${id_lists[@]}"
 [[ -z "${shared}" ]] || invalid "the event_id ${shared} belongs to more than one source"
 
 # The records each source must fail, keyed by its name: records that source accepted. The rest of
@@ -139,9 +174,16 @@ for name in "${names[@]}"; do
          | inputs | select($ids[.event_id] != true)' "${accepted_of[${name}]}" >"${deliverable_of[${name}]}"
 done
 
-# Partitions the output by the source whose ledger holds each record's event_id, and the records of
-# a source that must fail apart from those it must deliver.
-for name in "${names[@]}"; do
+# An output record no source accepted.
+jq -c -n --slurpfile accepted <(for name in "${names[@]}"; do cat "${accepted_of[${name}]}"; done) \
+    '($accepted | map({key: .event_id, value: true}) | from_entries) as $ids
+     | inputs | select($ids[.event_id] != true)' "${observed}" >"${work}-unattributed.ndjson" &
+unattributed_step="$!"
+
+# Takes from the output the records whose event_id the ledger of one source holds, the records that
+# source must fail apart from those it must deliver, and judges the latter by its exact ledger, strict.
+judge_source() {
+    local name="$1"
     jq -c -n --slurpfile accepted "${deliverable_of[${name}]}" \
         '($accepted | map({key: .event_id, value: true}) | from_entries) as $ids
          | inputs | select($ids[.event_id] == true)' "${observed}" >"${work}-${name}-observed.ndjson"
@@ -150,18 +192,17 @@ for name in "${names[@]}"; do
             '($failing | map({key: .event_id, value: true}) | from_entries) as $ids
              | inputs | select($ids[.event_id] == true)' "${observed}" >"${work}-${name}-failed-delivered.ndjson"
     fi
-done
-jq -c -n --slurpfile accepted <(for name in "${names[@]}"; do cat "${accepted_of[${name}]}"; done) \
-    '($accepted | map({key: .event_id, value: true}) | from_entries) as $ids
-     | inputs | select($ids[.event_id] != true)' "${observed}" >"${work}-unattributed.ndjson"
-
-# Each source's exact ledger, strict.
-for name in "${names[@]}"; do
-    status=0
+    local status=0
     "${script_dir}/verify-ledger.sh" "${deliverable_of[${name}]}" "${work}-${name}-observed.ndjson" \
         "${work}-${name}.json" >"${work}-${name}.txt" 2>&1 || status=$?
-    ((status <= 1)) || invalid "the ledger of ${name} cannot be judged: $(jq -r '.message // empty' "${work}-${name}.json" 2>/dev/null)"
-done
+    if ((status > 1)); then
+        printf 'the ledger of %s cannot be judged: %s\n' "${name}" \
+            "$(jq -r '.message // empty' "${work}-${name}.json" 2>/dev/null)" >"${work}-${name}-invalid.txt"
+        return 1
+    fi
+}
+for_every_source judge_source
+wait "${unattributed_step}" || invalid 'the output records no source accepted could not be read'
 
 # The expected failures: how many each source must fail and how many of them reached the output,
 # with the rise of the message-error counters that report them.
@@ -180,9 +221,9 @@ if ((${#expected_failures[@]} > 0)); then
                          delivered: ([$delivered[].event_id] | unique | length),
                          delivered_ids: ([$delivered[].event_id] | unique)}' <<<"${failure_sources}")"
     done
-    failures_json="$(jq -c --argjson sources "${failure_sources}" --slurpfile counters "${work}-message-errors.json" \
-        '{sources: $sources, expected: ([$sources[].expected] | add), reported: $counters[0].total_increase,
-          message_errors: $counters[0]}' <<<'null')"
+    failures_json="$(jq -c --slurpfile counters "${work}-message-errors.json" \
+        '{sources: ., expected: ([.[].expected] | add), reported: $counters[0].total_increase,
+          message_errors: $counters[0]}' <<<"${failure_sources}")"
 fi
 
 # The negative-outcome counters, which may not increase.
@@ -236,21 +277,23 @@ if [[ -n "${events_window}" ]]; then
          complete: all(.[]; .attached_before_window and (.gaps | length) == 0 and .unstamped_lines == 0)}
         ' <<<"${observers}")"
     if [[ "$(jq -r '.count' <<<"${events_json}")" -eq 0 && "$(jq -r '.complete' <<<"${events_json}")" != true ]]; then
-        jq -n --argjson events "${events_json}" '{verdict: "invalid", message: "an error-event observer did not follow the whole window", error_events: $events}' >"${result}"
+        jq '{verdict: "invalid", message: "an error-event observer did not follow the whole window", error_events: .}' \
+            <<<"${events_json}" >"${result}"
         printf 'strict delivery evidence cannot be judged: an error-event observer did not follow the whole window\n' >&2
         exit 2
     fi
 fi
 
-ledgers='{}'
-for name in "${names[@]}"; do
-    ledgers="$(jq -c --arg name "${name}" --slurpfile ledger "${work}-${name}.json" \
-        '.[$name] = $ledger[0]' <<<"${ledgers}")"
-done
-
-jq -n --argjson ledgers "${ledgers}" --slurpfile unattributed "${work}-unattributed.ndjson" \
-    --argjson outcomes "${outcomes_json}" --argjson events "${events_json}" --argjson failures "${failures_json}" '
-    def per_source(f): [$ledgers | to_entries[] | {source: .key, count: (.value | f)} | select(.count > 0)];
+# The evidence grows with the damage: a run can report thousands of events and lose a whole burst of
+# records, more than one argument of a process can hold. So the verdict reads it as files, the
+# ledgers in the order of the names.
+jq -n --slurpfile judged <(for name in "${names[@]}"; do cat "${work}-${name}.json"; done) \
+    --slurpfile unattributed "${work}-unattributed.ndjson" \
+    --slurpfile outcomes <(printf '%s' "${outcomes_json}") --slurpfile events <(printf '%s' "${events_json}") \
+    --slurpfile failures <(printf '%s' "${failures_json}") '
+    ([$ARGS.positional, $judged] | transpose | map({key: .[0], value: .[1]}) | from_entries) as $ledgers
+    | $outcomes[0] as $outcomes | $events[0] as $events | $failures[0] as $failures
+    | def per_source(f): [$ledgers | to_entries[] | {source: .key, count: (.value | f)} | select(.count > 0)];
     (per_source(.duplicate_records)) as $duplicates
     | (per_source(.missing_ids | length)) as $missing
     | (per_source(.incorrect_content | length)) as $changed
@@ -287,7 +330,7 @@ jq -n --argjson ledgers "${ledgers}" --slurpfile unattributed "${work}-unattribu
        expected_failures: $failures,
        negative_outcomes: $outcomes,
        error_events: $events}
-    ' >"${result}"
+    ' --args "${names[@]}" >"${result}"
 
 verdict="$(jq -r '.verdict' "${result}")"
 printf 'strict delivery verdict: %s\n' "${verdict}"

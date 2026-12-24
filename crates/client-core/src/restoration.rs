@@ -522,7 +522,17 @@ impl RestorationChannel {
                 };
             }
         };
-        if self.requests.frames.send(frame).await.is_err() {
+        let sent = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout(
+                self.request_timeout,
+                self.requests.frames.send(frame),
+            )
+        )
+        .await;
+        // A session that takes no request for as long as it may leave one unanswered is dead.
+        if !matches!(sent, Ok(Ok(()))) {
             self.requests.pending.lock().close();
             let failure = self.requests.pending.lock().failure();
             return SentRestoration {

@@ -1,0 +1,77 @@
+# The overlay of the slow-replica scenario.
+#
+# Every node keeps its node database, where a replica stores each checkpoint it receives, on a
+# filesystem of its own that storage-faults.sh prepared under CHAOS_STORAGE_DIR before the nodes
+# started. The run can then freeze one node's database and nothing else of the node: the consensus
+# database and the resource store stay on ordinary volumes mounted inside the database's directory,
+# so the node keeps voting, answering and holding its place in the cluster while it stores nothing.
+#
+# Docker creates those volumes for root. The volume-owner gives them to the node's user and exits
+# before any node starts.
+#
+# The database's filesystem must hold every resource quota, so the bootstrapping node seeds quotas
+# the small filesystem holds; only that node may supply seeds, and only on the cluster's first start.
+x-run-labels: &run-labels
+  io.nervix.chaos.run: ${CHAOS_RUN_ID:?CHAOS_RUN_ID is required}
+
+x-owned-volumes: &owned-volumes
+  volume-owner:
+    condition: service_completed_successfully
+
+services:
+  nervix-1:
+    environment:
+      NERVIX_RESOURCE_MAX_ARCHIVE_BYTES: ${CHAOS_DATABASE_RESOURCE_QUOTA:?CHAOS_DATABASE_RESOURCE_QUOTA is required}
+      NERVIX_RESOURCE_MAX_EXTRACTED_BYTES: ${CHAOS_DATABASE_RESOURCE_QUOTA:?CHAOS_DATABASE_RESOURCE_QUOTA is required}
+    depends_on: *owned-volumes
+    volumes:
+      - ${CHAOS_STORAGE_DIR:?CHAOS_STORAGE_DIR is required}/nervix-1/node:/var/lib/nervix/db
+      - node-1-consensus:/var/lib/nervix/db/consensus
+      - node-1-resources:/var/lib/nervix/db/resources
+
+  nervix-2:
+    depends_on: *owned-volumes
+    volumes:
+      - ${CHAOS_STORAGE_DIR:?CHAOS_STORAGE_DIR is required}/nervix-2/node:/var/lib/nervix/db
+      - node-2-consensus:/var/lib/nervix/db/consensus
+      - node-2-resources:/var/lib/nervix/db/resources
+
+  nervix-3:
+    depends_on: *owned-volumes
+    volumes:
+      - ${CHAOS_STORAGE_DIR:?CHAOS_STORAGE_DIR is required}/nervix-3/node:/var/lib/nervix/db
+      - node-3-consensus:/var/lib/nervix/db/consensus
+      - node-3-resources:/var/lib/nervix/db/resources
+
+  volume-owner:
+    image: ${CHAOS_PROBE_IMAGE:?CHAOS_PROBE_IMAGE is required}
+    restart: "no"
+    network_mode: none
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: volume-owner
+    volumes:
+      - node-1-consensus:/owned/node-1-consensus
+      - node-1-resources:/owned/node-1-resources
+      - node-2-consensus:/owned/node-2-consensus
+      - node-2-resources:/owned/node-2-resources
+      - node-3-consensus:/owned/node-3-consensus
+      - node-3-resources:/owned/node-3-resources
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - chown 10001:10001 /owned/*
+
+volumes:
+  node-1-consensus:
+    labels: *run-labels
+  node-1-resources:
+    labels: *run-labels
+  node-2-consensus:
+    labels: *run-labels
+  node-2-resources:
+    labels: *run-labels
+  node-3-consensus:
+    labels: *run-labels
+  node-3-resources:
+    labels: *run-labels

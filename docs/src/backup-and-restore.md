@@ -91,6 +91,12 @@ live fails, and so does a cut whose schedule places such an entity on no node, a
 that could host it is cordoned or down, and a quiesced cut, before it pauses, while a node that
 runs the domain's work is not reported live, so the archive of a quiesced or stopped cut never
 lacks a placement's state.
+
+A backup can be sent while a parametrizer's [partition count
+changes](./partitioned-branches.md#repartitioning). Neither the backup nor its pause waits for the
+branches that still have to move. A quiesced cut holds every branch, those on their way between two
+partitions included, and the change goes on when the domain runs again.
+
 A `WITHOUT PAUSE` capture holds no lease, and a placement that failover or relocation moves while it
 runs can be left out. Send the backup again once the node is back, or once failover has moved its
 placements; with replicas, failover promotes one as soon as the failed cut has released its lease.

@@ -134,6 +134,26 @@ pub(super) enum RemoteDispatchError {
     },
     #[error("one relay row exceeds node '{target}' receive bounds")]
     RowAboveReceiveBounds { target: ClusterNodeName },
+    /// The request that asks the receiver for room describes every row of the batch, and it is one
+    /// message of the node `limited_by`, the sender or the receiver, whose limit it outgrew.
+    #[error(
+        "the rows of a relay batch for node '{target}' take more to describe than node \
+         '{limited_by}' allows in one message"
+    )]
+    DescriptionLimit {
+        target: ClusterNodeName,
+        limited_by: ClusterNodeName,
+    },
+    /// One row's request also names the batch, its branch key included, so a single row can outgrow
+    /// a node's limit.
+    #[error(
+        "one relay row for node '{target}' takes more to describe than node '{limited_by}' allows \
+         in one message"
+    )]
+    RowAboveDescriptionLimit {
+        target: ClusterNodeName,
+        limited_by: ClusterNodeName,
+    },
     #[error("remote correlation capacity ({capacity}) is exhausted")]
     CorrelationCapacity { capacity: usize },
     #[error("remote correlation identity space is exhausted")]
@@ -214,6 +234,41 @@ pub(super) enum RemoteDispatchError {
 }
 
 impl RemoteDispatchError {
+    /// What `refusal` asks of a batch for `target` that was too large as it was sent, or `None`
+    /// when the refusal is not about the batch's size. `sender` is the node that sends it.
+    fn too_large(
+        refusal: &TransportError,
+        sender: &ClusterNodeName,
+        target: &ClusterNodeName,
+    ) -> Option<Self> {
+        match refusal {
+            TransportError::RelayBoundsRefused(bounds) => Some(Self::ReceiveBounds {
+                target: target.clone(),
+                bounds: *bounds,
+            }),
+            TransportError::RelayRowDescriptions { .. } => Some(Self::DescriptionLimit {
+                target: target.clone(),
+                limited_by: sender.clone(),
+            }),
+            TransportError::RelayGrantRefused(RelayGrantRefusal::RowDescriptions) => {
+                Some(Self::DescriptionLimit {
+                    target: target.clone(),
+                    limited_by: target.clone(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the batch goes through in smaller parts. Nothing of it reached its receiver, which
+    /// holds no attempt of the delivery, so the first part takes the delivery's position.
+    pub(super) fn asks_for_parts(&self) -> bool {
+        matches!(
+            self,
+            Self::ReceiveBounds { .. } | Self::DescriptionLimit { .. }
+        )
+    }
+
     /// Whether membership removed the receiver of the delivery `report` describes before the
     /// delivery ended: a [`RemoteDispatchError::TargetLeft`] context lies beneath the report's own.
     pub(super) fn receiver_left(report: &Report<Self>) -> bool {
@@ -845,6 +900,7 @@ impl RemoteDispatcher {
             match error.current_context() {
                 // The receiver holds nothing of the delivery to cancel or reconcile.
                 RemoteDispatchError::ReceiveBounds { .. }
+                | RemoteDispatchError::DescriptionLimit { .. }
                 | RemoteDispatchError::GrantRefused {
                     refusal: RelayGrantRefusal::ChannelUnopened,
                     ..
@@ -1346,19 +1402,23 @@ impl RemoteDispatcher {
                     ));
                 }
             };
-            let failure = match error.current_context() {
-                TransportError::RelayBoundsRefused(bounds) => {
-                    if unresolved_attempt {
-                        return Err(error.change_context(RemoteDispatchError::Send {
-                            target: node_id.clone(),
-                        }));
-                    }
-                    let bounds = *bounds;
-                    return Err(error.change_context(RemoteDispatchError::ReceiveBounds {
+            if let Some(too_large) = RemoteDispatchError::too_large(
+                error.current_context(),
+                self.local_node_id(),
+                node_id,
+            ) {
+                // The refusal answers for the attempt that met it. An earlier one that reached the
+                // receiver may still hold the position, so it is resolved before any part is sent.
+                let outcome = if unresolved_attempt {
+                    RemoteDispatchError::Send {
                         target: node_id.clone(),
-                        bounds,
-                    }));
-                }
+                    }
+                } else {
+                    too_large
+                };
+                return Err(error.change_context(outcome));
+            }
+            let failure = match error.current_context() {
                 TransportError::RelayBodyInterrupted => {
                     if progress.earlier_run_may_have_admitted() {
                         return Err(error.change_context(
@@ -1408,7 +1468,10 @@ impl RemoteDispatcher {
                             target: node_id.clone(),
                         }));
                     }
-                    unresolved_attempt = true;
+                    // A send that failed before it asked the receiver for anything, as one with no
+                    // place among this node's outbound attempts does, left nothing there to
+                    // resolve.
+                    unresolved_attempt = progress.receiver_run().is_some();
                     RelaySendFailure::Transport
                 }
             };
@@ -2055,8 +2118,10 @@ impl Runtime {
                 acks.push(AckSet::empty());
                 continue;
             };
+            // The row is finished for a stop only once the node that forwarded it took its outcome,
+            // so its root stays counted here until the watch that sends the outcome ends.
             let (record_acks, completion) =
-                AckSet::tracked_root(services.domain_ack_tracker.clone());
+                AckSet::confirmed_roots(RootCounts::Domain(services.domain_ack_tracker.clone()));
             watches.push(RemoteAckWatch::new(
                 completion,
                 registration,
@@ -2097,6 +2162,8 @@ impl Runtime {
         // to the relay's consumers here or a producer there delivered it to the relay's owner here.
         // Count it on this node before acknowledging admission ends the sender's count, so a
         // cluster drain cannot see the batch missing from both nodes.
+        // The count ends only after the delivery answered its own shares, so a stop that finds it
+        // gone finds the roots those answers resolved.
         let received = services.begin_received_admission(remote.unit);
         if let Some(span) = span {
             // A peer can observe admission through a status request before its ACK. Publish the
@@ -2145,16 +2212,17 @@ impl Runtime {
             )
             .await
         };
-        drop(received);
         if dispatch.is_ok() {
             for ack in &batch.acks {
                 ack.ack_success();
             }
+            drop(received);
             return Ok(());
         }
         for ack in &batch.acks {
             ack.no_ack("failed to dispatch remote relay message through local runtime");
         }
+        drop(received);
         Err(Report::new(RuntimeError::DispatchRemoteRelay {
             domain: remote.domain,
             relay: remote.relay,
@@ -2246,6 +2314,22 @@ impl Runtime {
         let GrantedRelayPayload { payload, .. } = self.granted_relay_payload(remote);
         self.handle_remote_subscription_payload_with_admission(payload, &mut routing, None)
             .await
+    }
+
+    /// Applies the outcome `resolver` returned for a registration of this node, for the loop that
+    /// applies what peers sent in the order it arrived. The loop takes the next envelope only once
+    /// this returns.
+    pub(crate) async fn apply_remote_ack(
+        &self,
+        resolver: &ClusterNodeName,
+        resolution: RemoteAckResolution,
+    ) {
+        if !resolution.outcome.is_progress() {
+            self.fault_injection()
+                .hold_unapplied_remote_acknowledgement_if_armed(resolver, &resolution.registration)
+                .await;
+        }
+        self.handle_remote_ack_resolution(resolution);
     }
 
     /// Resolves the admission or record acknowledgement that `resolution` names.
@@ -2345,6 +2429,14 @@ impl Runtime {
                 let terminal = !outcome.is_progress();
                 trace!(domain = domain.as_str(), ack_id = ack.ack_id, target_node = %ack.registrar,
                     terminal, "sending remote ack progress");
+                if terminal {
+                    fault_injection
+                        .hold_unsent_remote_acknowledgement_if_armed(
+                            dispatcher.local_node_id(),
+                            ack,
+                        )
+                        .await;
+                }
                 let fail_first = terminal
                     && fault_injection.fails_remote_acknowledgement_send(
                         dispatcher.local_node_id(),
@@ -2383,6 +2475,9 @@ impl Runtime {
                     }
                 }
                 if terminal {
+                    // The registrar's node took the outcome or left the cluster, so the row's root
+                    // stops counting here.
+                    drop(watch);
                     charge = charge.release_watch();
                 } else {
                     pending.push(wait_remote_ack_progress(watch, &timing));

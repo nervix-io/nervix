@@ -59,7 +59,7 @@ impl Runtime {
     /// The held rows this node's replication route for `placement` leads to, whether or not the
     /// unit's assignment still names them. A handoff that missed them would carry the last saved
     /// copy, with rows the freeze has just given back to their sources.
-    fn routed_reorderer_state(
+    pub(super) fn routed_reorderer_state(
         &self,
         placement: &RuntimeStatePlacement,
     ) -> Option<Arc<ReplicatedReordererState>> {

@@ -2,8 +2,8 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** The ordering invariants one branch's checkpoint is held to while replicas fetch and
-//!   confirm it, while an inspection reads its progress, and while the acknowledgements it holds,
-//!   and reports alive, race the deliveries of the same inputs.
+//!   confirm it, while an inspection reads its progress, and while the acknowledgements it holds or
+//!   finds undecided, and reports alive, race the other answers to the same inputs.
 //! - **Depends on.** The production checkpoint state, checkpoint holds, acknowledgement sets and
 //!   the model harness's Shuttle runner.
 //! - **Must not know.** Guest execution, stable storage, or how a replica reaches the owner.
@@ -29,7 +29,7 @@ use super::*;
 use crate::{
     runtime::{BranchKey, RuntimeState, wasm_state::WasmCheckpointReplicas},
     runtime_ack::AckOutcome,
-    runtime_schema::RuntimeValue,
+    runtime_schema::{RuntimeValue, test_runtime_row},
 };
 
 const MODEL_TASK_JOINS: &str =
@@ -285,8 +285,12 @@ fn held_input_resolves_once_after_its_checkpoint(checkpoint: CheckpointEnd, deli
         let branch = nervix_primitives::task::spawn(async move {
             processing.ack_success();
             // The checkpoint under way reports the held input alive, racing its delivery's end.
-            SharedRemoteAckTiming::default()
-                .keep_alive_while(&holds, nervix_primitives::task::yield_now())
+            holds
+                .keep_inputs_alive_during(
+                    &WasmAckMap::default(),
+                    &SharedRemoteAckTiming::default(),
+                    nervix_primitives::task::yield_now(),
+                )
                 .await;
             match checkpoint {
                 CheckpointEnd::Completed => {
@@ -350,4 +354,124 @@ fn shuttle_a_held_input_whose_delivery_failed_is_negatively_acknowledged() {
 #[test]
 fn shuttle_a_held_input_whose_checkpoint_and_delivery_failed_resolves_once() {
     check_interleavings(a_held_input_whose_checkpoint_and_delivery_failed_resolves_once);
+}
+
+/// The token the guest of an undecided-input model received its one input with.
+const UNDECIDED_TOKEN: u64 = 1;
+
+/// One input a guest holds without a decision, acknowledged through `acks`.
+fn held_by_its_guest(acks: AckSet) -> WasmAckMap {
+    let row = test_runtime_row([("value".to_string(), RuntimeValue::I32(1))]);
+    let mut held = WasmAckMap::default();
+    held.insert(
+        UNDECIDED_TOKEN,
+        WasmAckContext {
+            acks,
+            metadata: row.metadata().clone(),
+            input_batch: row.batch().clone(),
+            input_row: row.row_index(),
+        },
+    );
+    held
+}
+
+/// One input its guest took and has not decided while the checkpoint of its callback is under way:
+/// the branch's share of the input, which the guest's next callback answers, and the share another
+/// reader of the same relay holds and answers meanwhile. The branch reports the input alive, racing
+/// that answer and the end of the checkpoint. A report answers nothing: the input resolves exactly
+/// once, successfully only when the other reader succeeded and the guest acknowledged the input
+/// after its checkpoint completed, and never before the guest did.
+fn undecided_input_resolves_once_by_its_guest(checkpoint: CheckpointEnd, other: DeliveryEnd) {
+    shuttle::future::block_on(async {
+        let (processing, completion) = AckSet::root();
+        let read_elsewhere = processing.attached();
+        let undecided = held_by_its_guest(processing);
+        let decided = StdArc::new(AtomicBool::new(false));
+
+        let observed_decision = decided.clone();
+        let observer = nervix_primitives::task::spawn(async move {
+            let outcome = completion.wait().await;
+            if outcome == AckOutcome::Ack {
+                assert!(
+                    observed_decision.load(Ordering::SeqCst),
+                    "an input was acknowledged before its guest decided it"
+                );
+            }
+            outcome
+        });
+        let reading = nervix_primitives::task::spawn(async move {
+            match other {
+                DeliveryEnd::Succeeded => read_elsewhere.ack_success(),
+                DeliveryEnd::Failed => read_elsewhere.no_ack("another reader failed"),
+            }
+        });
+        let branch = nervix_primitives::task::spawn(async move {
+            WasmCheckpointHolds::default()
+                .keep_inputs_alive_during(
+                    &undecided,
+                    &SharedRemoteAckTiming::default(),
+                    nervix_primitives::task::yield_now(),
+                )
+                .await;
+            for context in undecided.into_values() {
+                match checkpoint {
+                    // The guest's next callback, which only the completed checkpoint admits.
+                    CheckpointEnd::Completed => {
+                        decided.store(true, Ordering::SeqCst);
+                        context.acks.ack_success();
+                    }
+                    CheckpointEnd::Failed => context.acks.no_ack("checkpoint failed"),
+                }
+            }
+        });
+        branch.await.assured(MODEL_TASK_JOINS);
+        reading.await.assured(MODEL_TASK_JOINS);
+        let outcome = observer.await.assured(MODEL_TASK_JOINS);
+        let succeeded = matches!(
+            (checkpoint, other),
+            (CheckpointEnd::Completed, DeliveryEnd::Succeeded)
+        );
+        assert_eq!(
+            outcome == AckOutcome::Ack,
+            succeeded,
+            "the input resolved {outcome:?}, but it succeeds only when its checkpoint completed, \
+             its guest acknowledged it and its other reader succeeded"
+        );
+    });
+}
+
+fn an_undecided_input_is_left_to_its_guest_by_its_completed_checkpoint() {
+    undecided_input_resolves_once_by_its_guest(CheckpointEnd::Completed, DeliveryEnd::Succeeded);
+}
+
+fn an_undecided_input_whose_checkpoint_failed_is_negatively_acknowledged() {
+    undecided_input_resolves_once_by_its_guest(CheckpointEnd::Failed, DeliveryEnd::Succeeded);
+}
+
+fn an_undecided_input_another_reader_refused_is_negatively_acknowledged() {
+    undecided_input_resolves_once_by_its_guest(CheckpointEnd::Completed, DeliveryEnd::Failed);
+}
+
+fn an_undecided_input_whose_checkpoint_and_other_reader_failed_resolves_once() {
+    undecided_input_resolves_once_by_its_guest(CheckpointEnd::Failed, DeliveryEnd::Failed);
+}
+
+#[test]
+fn shuttle_an_undecided_input_is_left_to_its_guest_by_its_completed_checkpoint() {
+    check_interleavings(an_undecided_input_is_left_to_its_guest_by_its_completed_checkpoint);
+}
+
+#[test]
+fn shuttle_an_undecided_input_whose_checkpoint_failed_is_negatively_acknowledged() {
+    check_interleavings(an_undecided_input_whose_checkpoint_failed_is_negatively_acknowledged);
+}
+
+#[test]
+fn shuttle_an_undecided_input_another_reader_refused_is_negatively_acknowledged() {
+    check_interleavings(an_undecided_input_another_reader_refused_is_negatively_acknowledged);
+}
+
+#[test]
+fn shuttle_an_undecided_input_whose_checkpoint_and_other_reader_failed_resolves_once() {
+    check_interleavings(an_undecided_input_whose_checkpoint_and_other_reader_failed_resolves_once);
 }

@@ -510,6 +510,10 @@ fn an_envelope_failure_no_later_send_avoids_ends_its_sends_as_a_requests_does() 
             },
             RetryEnd::Unavoidable,
         ),
+        (
+            TransportError::RelayRowDescriptions { limit: 1 },
+            RetryEnd::Unavoidable,
+        ),
     ];
     for (failure, end) in cases {
         let failed = Report::new(failure);
@@ -836,6 +840,34 @@ fn a_stream_opening_refused_until_later_is_opened_again_and_any_other_refusal_en
             RetryEnd::after(&refused(status)),
             Some(RetryEnd::Unavoidable),
             "{status}"
+        );
+    }
+}
+
+/// A peer resets the stream of an opening its connection has no place for before it takes any of
+/// it. Any other reset can come after the peer took some of the stream.
+#[test]
+fn a_stream_opening_reset_by_a_full_connection_is_opened_again_and_any_other_reset_ends() {
+    let reset = |reason: h2::Reason| {
+        Report::new(TransportError::from(h2::Error::from(reason))).change_context(
+            RequestError::Stream {
+                node: node_b(),
+                request: "drain",
+                reason: String::from("reset"),
+            },
+        )
+    };
+    assert_eq!(RetryEnd::after(&reset(h2::Reason::REFUSED_STREAM)), None);
+    for reason in [
+        h2::Reason::CANCEL,
+        h2::Reason::INTERNAL_ERROR,
+        h2::Reason::PROTOCOL_ERROR,
+        h2::Reason::ENHANCE_YOUR_CALM,
+    ] {
+        assert_eq!(
+            RetryEnd::after(&reset(reason)),
+            Some(RetryEnd::Unavoidable),
+            "{reason}"
         );
     }
 }

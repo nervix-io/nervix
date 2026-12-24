@@ -49,6 +49,7 @@ use super::{
     },
     schedule_planning::DomainSchedulePlanningSnapshot,
     scheduling::ScheduleTransition,
+    session::admission::CallingOff,
     session_service::{SessionServiceImpl, create_registry_error_response, find_identifier_span},
     statement_routing::{
         requires_existing_domain, requires_leader, requires_request_domain, waits_for_admitted_view,
@@ -2142,6 +2143,7 @@ impl SessionServiceImpl {
         query: &str,
         request_domain: Option<&DomainName>,
         session: InspectingSession<'_>,
+        calling_off: CallingOff<'_>,
         output: &mut super::command_result::CommandRecordOutput<'_>,
     ) -> CommandResult {
         let statement = match client_statement {
@@ -2260,6 +2262,12 @@ impl SessionServiceImpl {
                  restore stream beside the session"
                     .to_string(),
             ),
+            Statement::DeleteState(delete) => {
+                let domain = domain
+                    .as_ref()
+                    .verified("this statement requires a request domain, which was resolved above");
+                Box::pin(self.delete_state(domain, delete, calling_off)).await
+            }
             Statement::StartDomain(_) => command_error(
                 "START runs only as an admitted command under its execution reference".to_string(),
             ),

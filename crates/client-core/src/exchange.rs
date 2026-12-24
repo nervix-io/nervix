@@ -27,10 +27,10 @@ use ahash::{HashMap, HashSet};
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{
-    self as wire, BufferedWasmStateRead, CancelRequest, ClientFrame, ClientMessage, ClientRequest,
-    ClientRequestKind, DescribeRecord, DomainInfo, EncodedFrame, Leadership,
-    OpenIngestorDisposition, ProducerId, RefusedOpenAvailable, RefusedOpenKind, Reply, ReplyBody,
-    ReplyBodyKind, RequestId, RowSchema, ServerFrame, ServerMessage, SessionLimits,
+    self as wire, AttachDisposition, BufferedWasmStateRead, CancelRequest, ClientFrame,
+    ClientMessage, ClientRequest, ClientRequestKind, DescribeRecord, DomainInfo, EncodedFrame,
+    Leadership, OpenIngestorDisposition, ProducerId, RefusedOpenAvailable, RefusedOpenKind, Reply,
+    ReplyBody, ReplyBodyKind, RequestId, RowSchema, ServerFrame, ServerMessage, SessionLimits,
     SubscribeDisposition, SubscriptionHandle, SubscriptionOpened, TransferAssembly, TransferPart,
     UnsubscribeDisposition, VerifiedFrame, WaitingOperation, WasmStateReadSequence,
     WasmStateRecord, grpc::EXCHANGE_PATH,
@@ -937,10 +937,24 @@ pub(crate) enum PendingReplies {
         /// The refused opens that wait for the server to announce they can be sent again. They are
         /// dropped with the open state, so each waiter observes the end of its exchange.
         refused: RefusedOpenWaiters,
+        takeover: Takeover,
     },
     /// The exchange ended. Its waiters were dropped, so each observed the closed session once,
     /// and a request registered now would never be answered.
     Closed(ExchangeEnd),
+}
+
+/// How far an exchange's session has taken over what the client holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Takeover {
+    /// The client is still sending what it restores here. A session that holds a transaction
+    /// refuses to open anything, so nothing that gives it one is sent yet.
+    Restoring,
+    /// Everything was sent. No reply has shown yet that the session holds the client's
+    /// transaction.
+    TransactionOwed,
+    /// The session holds whatever transaction the client holds.
+    Complete,
 }
 
 /// One outstanding reply and what it must be to answer its request.
@@ -1143,6 +1157,51 @@ impl PendingReplies {
             reader_ending: watch::channel(()).0,
             answered: watch::channel(0).0,
             refused: RefusedOpenWaiters::default(),
+            takeover: Takeover::Complete,
+        }
+    }
+
+    /// Notes that the exchange takes over from another one: the client restores here what it holds,
+    /// and the session holds no transaction yet.
+    pub(crate) fn take_over(&mut self) {
+        if let Self::Open { takeover, .. } = self {
+            *takeover = Takeover::Restoring;
+        }
+    }
+
+    /// Notes that everything the client restores here was sent.
+    pub(crate) fn restoration_sent(&mut self) {
+        if let Self::Open { takeover, .. } = self
+            && let Takeover::Restoring = takeover
+        {
+            *takeover = Takeover::TransactionOwed;
+        }
+    }
+
+    /// Notes what a reply shows of the exchange's session: one that attached a transaction, or
+    /// answered a command with the transaction it began or ran in, holds it.
+    pub(crate) fn observe_transaction(&mut self, reply: &ReplyBody) {
+        let held = match reply {
+            ReplyBody::Attach(outcome) => {
+                matches!(outcome.disposition, AttachDisposition::Attached(_))
+            }
+            ReplyBody::Command(outcome) => match &outcome.transaction {
+                Some(status) => status.lifecycle().is_active(),
+                None => false,
+            },
+            _ => false,
+        };
+        if held && let Self::Open { takeover, .. } = self {
+            *takeover = Takeover::Complete;
+        }
+    }
+
+    /// How far the exchange has taken over from the one before it. An exchange that ended takes
+    /// over nothing more: a request sent on it fails.
+    pub(crate) fn takeover(&self) -> Takeover {
+        match self {
+            Self::Open { takeover, .. } => *takeover,
+            Self::Closed(_) => Takeover::Complete,
         }
     }
 

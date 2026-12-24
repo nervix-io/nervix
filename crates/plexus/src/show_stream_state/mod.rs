@@ -1,6 +1,6 @@
 use chumsky::prelude::*;
 use meticulous::OptionExt as _;
-use nervix_models::{FieldName, ShowRelayMaterializedState, StateTableTarget};
+use nervix_models::{FieldName, RelayName, ShowRelayMaterializedState, StateTableTarget};
 
 use crate::{
     lexer::{Identifier, Token},
@@ -11,14 +11,20 @@ use crate::{
     state_inspection_clauses::{state_table_clauses, state_table_ref},
 };
 
+/// `RELAY <name> MATERIALIZED STATE`: the relay whose state table a statement reads or changes.
+pub(crate) fn materialized_state_head<'src>()
+-> impl Parser<'src, &'src [Token], RelayName, extra::Err<ParseError<'src>>> + Clone {
+    kw(Identifier::Relay)
+        .ignore_then(relay_ref())
+        .then_ignore(kw(Identifier::Materialized))
+        .then_ignore(kw(Identifier::State))
+}
+
 pub fn show_stream_materialized_state_parser<'src>()
 -> impl Parser<'src, &'src [Token], ShowRelayMaterializedState, extra::Err<ParseError<'src>>> + Clone
 {
     kw(Identifier::Show)
-        .ignore_then(kw(Identifier::Relay))
-        .ignore_then(relay_ref())
-        .then_ignore(kw(Identifier::Materialized))
-        .then_ignore(kw(Identifier::State))
+        .ignore_then(materialized_state_head())
         .then(state_table_clauses())
         .map(|(relay, clauses)| ShowRelayMaterializedState {
             relay,
@@ -32,10 +38,7 @@ pub fn show_stream_materialized_state_parser<'src>()
 /// Reads the relay head and optional table name from a statement prefix for completion.
 pub(crate) fn state_table_head(tokens: &[Token]) -> Option<(StateTableTarget, Option<FieldName>)> {
     kw(Identifier::Show)
-        .ignore_then(kw(Identifier::Relay))
-        .ignore_then(relay_ref())
-        .then_ignore(kw(Identifier::Materialized))
-        .then_ignore(kw(Identifier::State))
+        .ignore_then(materialized_state_head())
         .then(state_table_ref().or_not())
         .then_ignore(any().repeated())
         .then_ignore(end())

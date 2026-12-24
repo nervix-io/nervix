@@ -46,7 +46,7 @@ impl Runtime {
 
         let branch_entries = if scheduled.keeps(OwnershipStateComponent::BranchLifecycle) {
             let placement = self
-                .state_placement_for_unit(
+                .owner_state_placement_for_unit(
                     domain,
                     RuntimeStateKind::BranchLru,
                     scheduled.kind(),
@@ -96,7 +96,7 @@ impl Runtime {
         for (component, state) in Self::global_recovery_state_components(&scheduled) {
             nervix_primitives::task::consume_budget().await;
             let placement = self
-                .state_placement_for_unit(
+                .owner_state_placement_for_unit(
                     domain,
                     state,
                     scheduled.kind(),
@@ -130,7 +130,7 @@ impl Runtime {
             for entry in entries {
                 nervix_primitives::task::consume_budget().await;
                 let placement = self
-                    .state_placement_for_unit(
+                    .owner_state_placement_for_unit(
                         domain,
                         state,
                         scheduled.kind(),

@@ -77,6 +77,67 @@ impl Runtime {
         }
     }
 
+    /// End everything this node holds in memory for every placement `ended` names: a unit's list of
+    /// branches, its states, and the copies received or prepared for it. The caller ends the routes
+    /// of the same placements first, so nothing resolves a state that has ended.
+    ///
+    /// Rows a branch prepared itself stay. Its task installs them in the same step, and without them
+    /// it would begin with nothing.
+    ///
+    /// Every registry keyed by a placement ends here, so none outlives the others. An entry that
+    /// stayed would be found again when its unit's identity returns, and it would publish no route:
+    /// its owner would offer it to no replica, and a replica would take its list for the newest one.
+    ///
+    /// `ended` runs under one shard lock of a registry at a time, so it takes no lock of its own.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller names the placements whose lifetime has ended")
+    )]
+    pub(super) fn end_held_states(&self, ended: impl Fn(&RuntimeStatePlacement) -> bool) {
+        let held = &self.inner;
+        held.replicated_deduplicator_states
+            .retain(|placement, _| !ended(placement));
+        held.replicated_kafka_offset_states
+            .retain(|placement, _| !ended(placement));
+        held.replicated_materialized_stream_states
+            .retain(|placement, _| !ended(placement));
+        held.replicated_window_processor_states
+            .retain(|placement, _| !ended(placement));
+        held.replicated_wasm_processor_states
+            .retain(|placement, _| !ended(placement));
+        held.replicated_branch_aggregated_states
+            .retain(|placement, _| !ended(placement));
+        held.replicated_branch_lifecycles
+            .retain(|placement, _| !ended(placement));
+        held.passive_runtime_state_snapshots
+            .retain(|placement, _| !ended(placement));
+        held.restored_materialized_stream_states
+            .retain(|placement, _| placement.branch_key.is_some() || !ended(placement));
+    }
+
+    /// Start the task that keeps this node's copies of `unit`'s branches current, as
+    /// [`Self::spawn_branch_state_replica_poll_task`] does, with the list of branches this node has
+    /// stored: one it already holds in memory under the unit's identity ends first, with its route.
+    pub(in crate::runtime) fn restart_branch_state_replica_poll_task(
+        &self,
+        shutdown_tx: &watch::Sender<bool>,
+        domain: &DomainName,
+        node: &ExecutionNode,
+        unit: Unit,
+    ) -> error_stack::Result<Option<JoinHandle<()>>, StateIdentityError> {
+        let list = self.owner_state_placement_for_unit(
+            domain,
+            RuntimeStateKind::BranchLru,
+            node.kind(),
+            node.identifier.clone(),
+            unit,
+            None,
+        )?;
+        self.inner.state_replication_routing.retire(&list);
+        self.inner.replicated_branch_lifecycles.remove(&list);
+        self.spawn_branch_state_replica_poll_task(shutdown_tx, domain, node, unit)
+    }
+
     /// Drop the published state of a deduplicator, inferencer, window or reorderer branch that has
     /// left its unit: its entry on this node, its replication route and its registration in the
     /// checkpoint catalog. The branch's task wrote an empty last checkpoint before it ended. That

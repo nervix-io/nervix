@@ -1,7 +1,8 @@
 //! Lifecycle observations retained with a task's domain clock.
 //!
 //! Layer: data plane.
-//! - **Owns.** Pause, generation and start-point observations in the complete clock publication.
+//! - **Owns.** Pause, generation and start-point observations in the complete clock publication,
+//!   and the hold this node's capture of a paused domain puts on the keys it takes over.
 //! - **Depends on.** Clock capabilities, domain lifecycle vocabulary and publication snapshots.
 //! - **Must not know.** Connector drivers, graph planning or task scheduling.
 
@@ -18,11 +19,13 @@
 )]
 
 use error_stack::Report;
+use meticulous::ResultExt as _;
 use nervix_models::{DomainName, DomainState};
+use nervix_primitives::sync::watch;
 
 use super::{
     DomainClock, DomainClockAccessError, DomainClockAccessResult, DomainClockLifecycle,
-    DomainExecutionSnapshot, DomainIngestionSnapshot, NodeSave, Runtime,
+    DomainClockPublication, DomainExecutionSnapshot, DomainIngestionSnapshot, NodeSave, Runtime,
 };
 
 /// Lifecycle information read by recurring task paths from the clock's coherent publication.
@@ -31,6 +34,14 @@ pub(in crate::runtime) struct DomainTaskState {
     pub(in crate::runtime) status: nervix_models::DomainStatus,
     pub(in crate::runtime) generation: u64,
     pub(in crate::runtime) last_start: nervix_models::DomainStartPoint,
+}
+
+/// Whether this node has begun to capture a domain for the backup that paused it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PausedCapture {
+    NotBegun,
+    /// The domain stays paused until every other node has captured its part as well.
+    Begun,
 }
 
 impl From<&DomainState> for DomainTaskState {
@@ -93,7 +104,61 @@ impl DomainClockLifecycle {
     }
 }
 
+/// The hold that this node's capture of a paused domain puts on the keys the node takes over.
+///
+/// The nodes capture a paused domain one beside the other, while its keys may still move between
+/// them. A key this node takes over after its own capture began can be missing from that capture,
+/// so the capture of the node it came from has to contain it. That one may still be to come. So
+/// from the beginning of its capture until the domain leaves the pause, which is after every node
+/// ended its own, this node asks no former holder to forget a key.
+///
+/// A forget that this node does send went out before its capture began, and after the key was
+/// installed here. This node's capture then contains the key.
+impl DomainClockLifecycle {
+    /// Holds the domain for the capture this node begins now. A domain that is not paused is not
+    /// held: the backup that asked for the capture gave it up when it ended the pause.
+    pub(in crate::runtime) fn hold_for_capture(&self) {
+        self.mark(DomainClockPublication::capturing);
+    }
+
+    /// Whether this node's capture holds the domain.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "a partition reads the publication before each key it takes over"
+        )
+    )]
+    pub(in crate::runtime) fn is_held_for_capture(&self) -> bool {
+        self.inner.published.load().capture == PausedCapture::Begun
+    }
+
+    /// Subscribes to the ends of the captures of this node. A caller reads
+    /// [`Self::is_held_for_capture`] after it subscribed, so an end after that read wakes it.
+    pub(in crate::runtime) fn subscribe_capture_ends(&self) -> watch::Receiver<()> {
+        self.inner.capture_ends.subscribe()
+    }
+
+    /// Resolves once no capture of this node holds the domain, at once when none does now.
+    pub(in crate::runtime) async fn capture_hold_ended(&self) {
+        let mut ends = self.subscribe_capture_ends();
+        while self.is_held_for_capture() {
+            nervix_primitives::task::consume_budget().await;
+            ends.changed()
+                .await
+                .assured("this lifecycle holds the sender of its capture ends");
+        }
+    }
+}
+
 impl DomainClock {
+    /// The owner of the installations this clock reads.
+    pub(in crate::runtime) fn lifecycle(&self) -> DomainClockLifecycle {
+        DomainClockLifecycle {
+            inner: self.inner.clone(),
+        }
+    }
+
     /// Whether the domain is stopping on this node: a stop of the domain, or the save of the node
     /// it runs on, lets the work in motion finish and waits for no work that cannot move on.
     pub(in crate::runtime) fn is_stopping(&self) -> bool {
@@ -124,7 +189,55 @@ impl DomainClock {
     }
 }
 
+impl DomainClockLifecycle {
+    /// Whether the domain's work comes to rest on this node, so nothing new may begin that is not
+    /// part of that: the domain pauses, stops or is stopped, or its node saves what it holds to stop.
+    fn comes_to_rest(&self) -> bool {
+        let publication = self.inner.published.load();
+        if publication.node == NodeSave::Saving {
+            return true;
+        }
+        match publication.task_state.as_ref().map(|state| &state.status) {
+            Some(
+                nervix_models::DomainStatus::Paused
+                | nervix_models::DomainStatus::Stopping
+                | nervix_models::DomainStatus::Stopped,
+            ) => true,
+            Some(nervix_models::DomainStatus::Running) | None => false,
+        }
+    }
+}
+
 impl Runtime {
+    /// Whether the work of `domain` comes to rest on this node, as the newest revision it applied
+    /// and its own save say. A domain this node does not know has no work to bring to rest.
+    pub(in crate::runtime) fn domain_comes_to_rest(&self, domain: &DomainName) -> bool {
+        match self.domain_clock_lifecycle(domain) {
+            Ok(lifecycle) => lifecycle.comes_to_rest(),
+            Err(_) => false,
+        }
+    }
+
+    /// Resolves once `domain` takes new work on this node.
+    ///
+    /// The nodes hear of a pause or a stop, and of its end, through the revisions they apply. A node
+    /// that saves its state never leaves that, and ends its tasks instead.
+    pub(in crate::runtime) async fn until_domain_runs(&self, domain: &DomainName) {
+        let mut applied = self.inner.applied_runtime_revisions.subscribe();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            // Marked seen before the read, so a revision applied after it wakes the wait.
+            applied.mark_unchanged();
+            if !self.domain_comes_to_rest(domain) {
+                return;
+            }
+            if applied.changed().await.is_err() {
+                // The runtime owns the sender for as long as it lives, and `self` keeps it alive.
+                return std::future::pending().await;
+            }
+        }
+    }
+
     pub(crate) fn domain_clock_lifecycle(
         &self,
         domain: &DomainName,
@@ -136,6 +249,22 @@ impl Runtime {
         })?;
         Ok(entry.clock.clone())
     }
+
+    /// Whether this node's capture holds `domain`. None holds a domain this node no longer has.
+    pub(in crate::runtime) fn is_domain_held_for_capture(&self, domain: &DomainName) -> bool {
+        self.domain_clock_lifecycle(domain)
+            .is_ok_and(|clock| clock.is_held_for_capture())
+    }
+
+    /// Begins this node's capture of `domain` for the backup that paused it. From here on until the
+    /// pause ends, no key this node takes over leaves the node it came from.
+    pub(crate) fn hold_domain_for_capture(
+        &self,
+        domain: &DomainName,
+    ) -> DomainClockAccessResult<()> {
+        self.domain_clock_lifecycle(domain)?.hold_for_capture();
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -144,13 +273,62 @@ impl Runtime {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, pin::pin};
 
-    use meticulous::{OptionExt as _, ResultExt as _};
+    use futures_util::FutureExt as _;
+    use meticulous::OptionExt as _;
     use nervix_models::{DomainStatus, Timestamp};
 
     use super::*;
-    use crate::runtime::{domain, named, paced_domain_state};
+    use crate::runtime::{
+        domain, install_test_domain_status, named, paced_domain_state, test_domain_clock_authority,
+        unpaced_domain_state,
+    };
+
+    /// How a pause can end on a node: with the domain in another status, or without the domain.
+    #[derive(Debug)]
+    enum PauseEnd {
+        Status(DomainStatus),
+        DomainRemoved,
+    }
+
+    #[test]
+    fn a_domain_comes_to_rest_until_it_runs_and_on_a_node_that_saves_for_good() {
+        let runtime = Runtime::new();
+        let domain = domain("orders");
+        assert!(
+            !runtime.domain_comes_to_rest(&domain),
+            "a node has nothing to bring to rest in a domain it does not know"
+        );
+
+        for (status, comes_to_rest) in [
+            (DomainStatus::Running, false),
+            (DomainStatus::Paused, true),
+            (DomainStatus::Stopping, true),
+            (DomainStatus::Stopped, true),
+            (DomainStatus::Running, false),
+        ] {
+            let state = nervix_models::DomainState {
+                status: status.clone(),
+                ..unpaced_domain_state(domain.as_str())
+            };
+            runtime.sync_domains(&BTreeMap::from([(domain.clone(), state)]));
+            assert_eq!(
+                runtime.domain_comes_to_rest(&domain),
+                comes_to_rest,
+                "{status:?}"
+            );
+        }
+
+        runtime
+            .domain_clock_lifecycle(&domain)
+            .assured("the node runs the domain")
+            .mark_node_saving();
+        assert!(
+            runtime.domain_comes_to_rest(&domain),
+            "a node that saves its state to stop begins nothing more"
+        );
+    }
 
     #[test]
     fn a_retained_subscription_clock_follows_start_pause_restart_and_stop() {
@@ -227,6 +405,117 @@ mod tests {
                 .assured("STOP withdraws execution time from the retained owner")
                 .current_context(),
             DomainClockAccessError::Stopped { generation: 2, .. }
+        ));
+    }
+
+    /// The hold of a capture lasts exactly as long as the pause, however the pause ends, and its
+    /// end reaches whoever waits for it.
+    #[test]
+    fn a_capture_holds_its_domain_until_the_pause_ends() {
+        for end in [
+            PauseEnd::Status(DomainStatus::Running),
+            PauseEnd::Status(DomainStatus::Stopping),
+            PauseEnd::Status(DomainStatus::Stopped),
+            PauseEnd::DomainRemoved,
+        ] {
+            let runtime = Runtime::new();
+            let domain = domain("captured");
+            install_test_domain_status(&runtime, &domain, DomainStatus::Paused);
+            let lifecycle = runtime
+                .domain_clock_lifecycle(&domain)
+                .assured("the paused domain owns its lifecycle");
+            assert!(
+                !lifecycle.is_held_for_capture(),
+                "a pause holds nothing before this node captures the domain"
+            );
+            let ends = lifecycle.subscribe_capture_ends();
+
+            runtime
+                .hold_domain_for_capture(&domain)
+                .assured("this node has the domain");
+            let mut ended = pin!(lifecycle.capture_hold_ended());
+            assert!(ended.as_mut().now_or_never().is_none());
+            // What this node hears again during the pause, and its own shutdown, end no pause.
+            install_test_domain_status(&runtime, &domain, DomainStatus::Paused);
+            lifecycle.mark_node_saving();
+            assert!(lifecycle.is_held_for_capture());
+            assert!(ended.as_mut().now_or_never().is_none());
+            assert!(
+                !ends
+                    .has_changed()
+                    .assured("the lifecycle keeps its notifications"),
+                "nothing has ended yet"
+            );
+
+            match &end {
+                PauseEnd::Status(status) => {
+                    install_test_domain_status(&runtime, &domain, status.clone());
+                }
+                PauseEnd::DomainRemoved => runtime.sync_domains(&BTreeMap::new()),
+            }
+
+            assert!(!lifecycle.is_held_for_capture(), "after {end:?}");
+            assert!(ended.now_or_never().is_some(), "after {end:?}");
+            assert!(
+                ends.has_changed()
+                    .assured("the lifecycle keeps its notifications"),
+                "after {end:?}"
+            );
+            // The next pause starts without a hold.
+            install_test_domain_status(&runtime, &domain, DomainStatus::Paused);
+            assert!(!lifecycle.is_held_for_capture(), "after {end:?}");
+        }
+    }
+
+    /// The clock of a paused domain can lose its authority and get a new one. That replaces what the
+    /// clock reads and not the pause, so the hold goes on.
+    #[test]
+    fn a_new_clock_authority_ends_no_hold() {
+        let lifecycle = DomainClockLifecycle::new(domain("captured"));
+        let mut state = paced_domain_state("captured");
+        state.status = DomainStatus::Paused;
+        state.clock = Some(nervix_models::DomainClockState::new(
+            Timestamp::now(),
+            Timestamp::from_unix_nanos(0),
+            nervix_models::DomainTimeRate::ONE,
+        ));
+        lifecycle.synchronize(&state, &test_domain_clock_authority());
+        lifecycle.hold_for_capture();
+
+        for authority in [
+            nervix_models::DomainClockAuthority::initial(),
+            test_domain_clock_authority(),
+        ] {
+            lifecycle.synchronize(&state, &authority);
+            assert!(lifecycle.is_held_for_capture(), "after {authority:?}");
+        }
+    }
+
+    /// A backup that gave its cut up has ended the pause, so a capture that only begins then holds
+    /// nothing. A node that no longer has the domain says so.
+    #[test]
+    fn a_capture_holds_only_a_paused_domain() {
+        let runtime = Runtime::new();
+        let domain = domain("captured");
+        install_test_domain_status(&runtime, &domain, DomainStatus::Running);
+        let lifecycle = runtime
+            .domain_clock_lifecycle(&domain)
+            .assured("the running domain owns its lifecycle");
+
+        runtime
+            .hold_domain_for_capture(&domain)
+            .assured("this node has the domain");
+
+        assert!(!lifecycle.is_held_for_capture());
+        assert!(lifecycle.capture_hold_ended().now_or_never().is_some());
+        runtime.sync_domains(&BTreeMap::new());
+        assert!(matches!(
+            runtime
+                .hold_domain_for_capture(&domain)
+                .err()
+                .assured("this node no longer has the domain")
+                .current_context(),
+            DomainClockAccessError::Missing { .. }
         ));
     }
 }
