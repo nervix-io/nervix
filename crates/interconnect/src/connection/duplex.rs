@@ -63,6 +63,8 @@ mod ended_stream_tests;
 #[cfg(test)]
 mod small_frame_tests;
 #[cfg(test)]
+mod waiting_chunk_tests;
+#[cfg(test)]
 mod write_progress_tests;
 use crate::{
     PoolClass, RequestError, TransportError,

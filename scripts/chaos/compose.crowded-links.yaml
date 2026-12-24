@@ -1,0 +1,41 @@
+# The overlay of the crowded-links scenario: a node-3 that keeps little memory for what other nodes
+# send to its relays, and the client program that confirms deliveries and submits batches while other
+# work holds that memory. The program runs in the prepared client image, outside the nodes.
+x-run-labels: &run-labels
+  io.nervix.chaos.run: ${CHAOS_RUN_ID:?CHAOS_RUN_ID is required}
+
+services:
+  nervix-3:
+    environment:
+      NERVIX_EXECUTION_RELAY_MEMORY_BYTES: 8MiB
+
+  crowded-links-client:
+    image: ${CHAOS_BINDING_IMAGE:?CHAOS_BINDING_IMAGE is required}
+    profiles:
+      - crowded-links
+    restart: "no"
+    entrypoint:
+      - python3
+      - -I
+      - /opt/chaos/crowded_links_client.py
+    command:
+      - --run-id
+      - ${CHAOS_RUN_ID:?CHAOS_RUN_ID is required}
+      - --password
+      - ${CHAOS_PASSWORD:?CHAOS_PASSWORD is required}
+      - --paths
+      - ${CHAOS_CROWDED_LINKS_PATHS:-1}
+      - --crowd
+      - ${CHAOS_CROWDED_LINKS_CROWD:-1}
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: load
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/crowded_links_client.py:/opt/chaos/crowded_links_client.py:ro
+    logging:
+      driver: local
+      options:
+        max-file: "2"
+        max-size: 8m
+    networks:
+      - chaos
