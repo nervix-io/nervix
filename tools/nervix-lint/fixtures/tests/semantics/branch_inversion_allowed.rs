@@ -24,6 +24,11 @@ pub struct ReceivedRow {
     pub payload: Vec<u8>,
 }
 
+/// Another type of the name the partition's own collection has.
+pub struct LinkedBranches {
+    pub entries: Lookup<u64, u32>,
+}
+
 /// Where a read goes on, which names one branch.
 pub struct Position {
     pub branch: Option<ActualBranchSortKey>,
@@ -35,6 +40,7 @@ pub struct Processor {
     pub tasks: Vec<BranchTask>,
     pub deadlines: Lookup<u64, u32>,
     pub sorted: Lookup<BranchSortKey, u32>,
+    pub linked: LinkedBranches,
     pub reached: Position,
     pub key: ActualBranchKey,
     pub received: Vec<ReceivedRow>,

@@ -34,6 +34,7 @@ use nervix_primitives::{
 use nonzero_ext::nonzero;
 
 use super::{
+    linked_branches::LinkedBranches,
     tests::{at, ordered, tenant},
     *,
 };
@@ -131,11 +132,11 @@ fn scheduled() -> ScheduledDomain {
 }
 
 /// The incarnation of each tenant's branch in `branches`.
-fn incarnations(branches: &BranchMap) -> BTreeMap<&'static str, u64> {
+fn incarnations(branches: &LinkedBranches) -> BTreeMap<&'static str, u64> {
     let mut held = BTreeMap::new();
     for name in TENANTS {
-        if let Some(branch) = branches.get(ordered(&tenant(name)).sort_key()) {
-            held.insert(name, branch.entry.incarnation);
+        if let Some(entry) = branches.get(&tenant(name)) {
+            held.insert(name, entry.incarnation);
         }
     }
     assert_eq!(

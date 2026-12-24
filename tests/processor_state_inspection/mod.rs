@@ -880,6 +880,14 @@ impl DefaultLimitRead {
     }
 }
 
+/// The rows one reply takes when a node starts without a bound of its own.
+fn default_row_bound() -> usize {
+    nervix_models::StateInspectionSettings::default()
+        .max_rows
+        .value()
+        .get()
+}
+
 /// Reads a processor's state to its end at the node's default row bound. Every reply that goes on
 /// must carry at least one row. The reply that ends the read may find no row left.
 async fn read_at_default_limit(
@@ -888,10 +896,7 @@ async fn read_at_default_limit(
     kind: &str,
     name: &str,
 ) -> DefaultLimitRead {
-    let limit = nervix_models::StateInspectionSettings::default()
-        .max_rows
-        .value()
-        .get();
+    let limit = default_row_bound();
     let stmt_kind = statement_kind(kind);
     let table_name = primary_table(kind);
     let mut rows = Vec::new();
@@ -1106,33 +1111,30 @@ async fn save_page(world: &mut ScenarioWorld, client: String, kind: String, name
 
 #[when(expr = "client {string} resumes the saved {word} {string} state page")]
 async fn resume(world: &mut ScenarioWorld, client: String, kind: String, name: String) {
-    read_behind_saved_page(world, &client, &kind, &name, Some(1)).await;
+    read_behind_saved_page(world, &client, &kind, &name, 1).await;
 }
 
 #[when(expr = "client {string} reads everything behind the saved {word} {string} state page")]
 async fn read_the_rest(world: &mut ScenarioWorld, client: String, kind: String, name: String) {
-    read_behind_saved_page(world, &client, &kind, &name, None).await;
+    // A continuation resumes only behind an explicit LIMIT, here the node's default bound.
+    read_behind_saved_page(world, &client, &kind, &name, default_row_bound()).await;
 }
 
-/// Reads `rows` rows behind the saved page, or as many as one reply takes by default.
+/// Reads at most `limit` rows behind the saved page.
 async fn read_behind_saved_page(
     world: &mut ScenarioWorld,
     client: &str,
     kind: &str,
     name: &str,
-    rows: Option<u64>,
+    limit: usize,
 ) {
     let token = world
         .processor_state_observations
         .continuation
         .clone()
         .assured("a page was saved before it is resumed");
-    let limit = match rows {
-        Some(rows) => format!("LIMIT {rows} "),
-        None => String::new(),
-    };
     let statement = format!(
-        "SHOW {} {} STATE {} {limit}AFTER '{}' FORMAT JSON;",
+        "SHOW {} {} STATE {} LIMIT {limit} AFTER '{}' FORMAT JSON;",
         statement_kind(kind),
         expand_placeholders(world, name),
         primary_table(kind),

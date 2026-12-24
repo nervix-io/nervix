@@ -1121,7 +1121,6 @@ mod framing_tests {
     use arrow_array::{ArrayRef, Int32Array, Int64Array};
     use arrow_schema::{DataType, Field};
     use futures_util::FutureExt as _;
-    use meticulous::OptionExt as _;
 
     use super::{super::ipc_stream::CONTINUATION_MARKER, *};
 
@@ -1624,7 +1623,6 @@ mod decoding_charge_tests {
     use arrow_array::{ArrayRef, BooleanArray, Int64Array, ListArray, StringArray};
     use arrow_buffer::OffsetBuffer;
     use arrow_schema::{DataType, Field};
-    use meticulous::OptionExt as _;
 
     use super::*;
 

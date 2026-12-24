@@ -488,6 +488,56 @@ Feature: State reads in key order
       | node-2 |
       | node-3 |
 
+  # A reply can have to wait for a partition. The operator need not: an interrupt stops the read at
+  # once, changes nothing and leaves the session free for its next statement.
+  Scenario Outline: An interrupted state read stops at once and frees its session on <cluster_size> nodes
+    # The held page must not use up the time of the statement that follows it.
+    Given node-1 starts with state-inspection-read-timeout = 5m
+    And node-2 starts with state-inspection-read-timeout = 5m
+    And node-3 starts with state-inspection-read-timeout = 5m
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE JAQ JSON CODEC event_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE VHOST edge interrupted-read-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      START;
+      """
+    When http payload is posted to node "node-1" with host "interrupted-read-{{test_id}}.example.com" path "/events"
+      """
+      [ {"tenant":"eta","seq":1}, {"tenant":"gamma","seq":2} ]
+      """
+    Then within "30s" a client of every node sees relay "events" hold 2 materialized rows
+    Given client "reader" is connected to node "node-1"
+    And the next page of partition 1 of RELAY "events" is held before a reply asks for it
+    When client "reader" runs this state read in the background
+      """
+      SHOW RELAY events MATERIALIZED STATE record FORMAT JSON;
+      """
+    Then a reply is held before it asks for the page of partition 1 of RELAY "events"
+    When the background state read is interrupted
+    Then within "10s" the background state read ends as cancelled with nothing changed
+    And within "10s" client "reader" completes these Plexus statements
+      """
+      SHOW RELAY events MATERIALIZED STATE record WHERE branch.tenant = 'eta';
+      """
+    When the held page of partition 1 of RELAY "events" is released
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   # A node learns that a partition is its own now before it has taken the partition over. A reply that
   # asks it meanwhile has to wait, for the node has none of the partition's rows yet and must not
   # answer that there are none. Here node-2 already knows which branches the partition has, because

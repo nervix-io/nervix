@@ -25,6 +25,7 @@ use nervix_models::{
 use nonzero_ext::nonzero;
 
 use super::{
+    linked_branches::LinkedBranches,
     tests::{at, subject},
     transition_tests::{begin_transition, changed_epoch, first_epoch, inherited},
     *,
@@ -136,14 +137,14 @@ struct Shown {
 }
 
 /// The branches of `table` in the order it holds them.
-fn shown(table: &BranchMap) -> Vec<Shown> {
+fn shown(table: &LinkedBranches) -> Vec<Shown> {
     let mut branches = Vec::new();
-    for branch in table.values() {
+    for (key, entry) in table.checked() {
         branches.push(Shown {
-            customer: Customer::of(&branch.key),
-            origin: branch.key.inherited_origin(),
-            incarnation: branch.entry.incarnation,
-            draining: branch.entry.draining,
+            customer: Customer::of(key),
+            origin: key.inherited_origin(),
+            incarnation: entry.incarnation,
+            draining: entry.draining,
         });
     }
     branches
@@ -430,16 +431,16 @@ fn bolero_every_table_holds_the_registrys_branches_in_the_order_of_their_keys() 
 }
 
 /// The canonical texts of the keys of `table`, in the order it holds them.
-fn listed(table: &BranchMap) -> Vec<String> {
+fn listed(table: &LinkedBranches) -> Vec<String> {
     let mut keys = Vec::new();
-    for branch in table.values() {
-        keys.push(branch.key.as_str().to_owned());
+    for (key, _) in table.checked() {
+        keys.push(key.as_str().to_owned());
     }
     keys
 }
 
-/// A partition of many branches, which a search tree keeps in more than one of its nodes, holds
-/// them in the order of their keys while others take their places and while they expire.
+/// A partition of many branches, which both maps of its table keep in more than one of their nodes,
+/// holds them in the order of their keys while others take their places and while they expire.
 #[test]
 fn a_table_of_many_branches_keeps_their_order_while_most_of_them_go() {
     const BRANCHES: usize = 700;

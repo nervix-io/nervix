@@ -168,8 +168,8 @@ struct StoredBranch {
 impl StoredBranches {
     /// Orders the branches of `rows`, the keys of a stored copy in its own order. Each row belongs
     /// to a branch whose key has the schema of `order`. The slots are charged to `memory` already
-    /// ([`Self::slot_bytes`]). What a long key keeps beside its slot is added to the charge as the
-    /// order comes to it.
+    /// ([`Self::slot_bytes`]). What each key sorts by is added to the charge as the order comes to
+    /// it.
     pub(in crate::runtime) fn of<'a>(
         order: &BranchKeyOrder,
         rows: impl ExactSizeIterator<Item = Option<&'a BranchKey>>,
@@ -182,16 +182,13 @@ impl StoredBranches {
                 .check()
                 .change_context(ProcessorStatePageError::Admission)?;
             let key = key.ok_or_else(|| Report::new(ProcessorStatePageError::Branch))?;
-            let sort_bytes = order
-                .sort_bytes(key)
+            let sort_key = order
+                .sort_key(key)
                 .ok_or_else(|| Report::new(ProcessorStatePageError::Branch))?;
-            let beside_slot = sort_bytes.kept_beside_slot();
-            if beside_slot > 0 {
-                page_memory::require(memory, beside_slot.arch_into())?;
-            }
+            page_memory::require(memory, sort_key.beside_slot().arch_into())?;
             branches.push(StoredBranch {
                 branch: WalkedBranch {
-                    sort_key: sort_bytes.stored(),
+                    sort_key,
                     key: key.clone(),
                 },
                 row,

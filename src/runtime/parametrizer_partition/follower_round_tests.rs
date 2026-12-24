@@ -20,7 +20,10 @@ use meticulous::ResultExt as _;
 use nonzero_ext::nonzero;
 
 use super::{
-    super::tests::{at, ordered, subject, tenant},
+    super::{
+        linked_branches::LinkedBranches,
+        tests::{at, ordered, subject, tenant},
+    },
     *,
 };
 
@@ -71,11 +74,11 @@ impl Table {
         Some(Self::of(view.version, &view.branches))
     }
 
-    fn of(version: u64, entries: &BranchMap) -> Self {
+    fn of(version: u64, entries: &LinkedBranches) -> Self {
         let mut branches = BTreeMap::new();
         for name in TENANTS {
-            if let Some(branch) = entries.get(ordered(&tenant(name)).sort_key()) {
-                branches.insert(name, branch.entry);
+            if let Some(entry) = entries.get(&tenant(name)) {
+                branches.insert(name, *entry);
             }
         }
         assert_eq!(

@@ -21,6 +21,7 @@ pub(super) mod follower_tests;
 mod followers;
 mod install;
 mod lifecycle_offers;
+mod linked_branches;
 mod maintenance;
 #[cfg(test)]
 mod named_branch_tests;
@@ -64,8 +65,6 @@ use nervix_primitives::{
     time::Instant,
 };
 use nervix_recovery::Reported as _;
-#[cfg(test)]
-use table::BranchMap;
 pub(super) use table::{BranchTable, BranchTableEntry, BranchTableView};
 pub(super) use walk::{BranchWalk, WalkedBranch};
 
@@ -783,7 +782,7 @@ impl ParametrizerPartitionService {
     /// `key` in the order of this partition's table, or nothing when its parametrizer declares other
     /// key fields here.
     fn ordered(&self, key: BranchKey) -> Option<OrderedBranchKey> {
-        self.view.load().order.ordered(key)
+        self.view.load().branches.order().ordered(key)
     }
 
     /// The claim this partition makes of a key that the partition `holder` holds.
@@ -923,9 +922,9 @@ impl ParametrizerPartitionService {
             .table
             .branches
             .iter()
-            .filter(|(sort_key, branch)| {
-                let held = missed.branches.get(*sort_key);
-                held.map(|held| held.entry.incarnation) != Some(branch.entry.incarnation)
+            .filter(|(key, entry)| {
+                let held = missed.entry(key);
+                held.map(|held| held.incarnation) != Some(entry.incarnation)
             })
             .count();
         self.replace_view(BranchTableView::of_table(
@@ -1573,12 +1572,8 @@ impl Runtime {
                 return Err(Report::new(BranchOwnershipError::UnexpectedAnswer));
             }
             if received == page_total {
-                let order = self
-                    .branch_partition_service(subject)?
-                    .view
-                    .load()
-                    .order
-                    .clone();
+                let service = self.branch_partition_service(subject)?;
+                let order = service.view.load().branches.order().clone();
                 return BranchTableView::replace_from_wire(order, owner, page_version, entries)
                     .ok_or_else(|| Report::new(BranchOwnershipError::UnexpectedAnswer));
             }
@@ -2533,7 +2528,7 @@ mod tests {
         assert!(service.publish_own(owner, &created));
         let view = service.view.load_full();
         assert!(
-            view.branches.ptr_eq(&owner.table.branches),
+            view.branches.is_version_of(&owner.table.branches),
             "the owner's node keeps each branch of its table once"
         );
         assert_eq!(view.version, created.version);
@@ -2783,15 +2778,9 @@ mod tests {
             .expect("create")
             .apply(&publication)
             .expect("keep");
-        assert_eq!(follower.branches.len(), 1);
-        assert_eq!(
-            follower
-                .branches
-                .values()
-                .next()
-                .and_then(|branch| branch.key.inherited_origin()),
-            new.inherited_origin(),
-        );
+        let kept = follower.branches.checked();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].0.inherited_origin(), new.inherited_origin());
     }
 
     #[test]

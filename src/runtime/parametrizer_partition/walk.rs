@@ -94,13 +94,13 @@ impl BranchTableView {
         place: &impl Comparable<BranchSortKey>,
         keys: &KeyRange,
     ) -> Option<WalkedBranch> {
-        let (sort_key, branch) = self.branches.get_next(place)?;
+        let (sort_key, key) = self.branches.following(place)?;
         if !keys.reaches(sort_key) {
             return None;
         }
         Some(WalkedBranch {
             sort_key: sort_key.clone(),
-            key: branch.key.clone(),
+            key: key.clone(),
         })
     }
 }

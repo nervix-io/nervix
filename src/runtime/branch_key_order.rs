@@ -2,10 +2,8 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** How two keys of one parametrizer compare, and the bytes a table sorts and finds them
-//!   by.
-//! - **Depends on.** Branch keys, the fields a key schema declares and the lookup contract of an
-//!   ordered map.
+//! - **Owns.** How two keys of one parametrizer compare, and the bytes a table sorts them by.
+//! - **Depends on.** Branch keys and the fields a key schema declares.
 //! - **Must not know.** What a table keeps for a branch, who decides a branch's lifetime, or how a
 //!   table reaches other nodes.
 
@@ -17,9 +15,6 @@
     )
 )]
 
-use std::cmp::Ordering;
-
-use equivalent::{Comparable, Equivalent};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{DecimalType, DecimalWidth, FieldName, ParseAsType, SchemaField, i256};
 use nervix_primitives::sync::Arc;
@@ -30,41 +25,6 @@ use crate::runtime_schema::RuntimeValue;
 mod range;
 
 pub(super) use range::{AfterKey, KeyEdge, KeyRange};
-
-/// How many words of its sort bytes a key keeps in its slot of a table. A comparison these words
-/// decide reads no other memory. They have room for the text of a UUID and ten bytes behind it, so
-/// one text in front of a key's other fields rarely fills them.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the in-memory layout of one slot of an ordered branch table, measured against \
-                  the lookups and the memory of a hashed one"
-    )
-)]
-const HEAD_WORDS: usize = 6;
-
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(fixed, reason = "the size of the words a slot keeps")
-)]
-const HEAD_BYTES: usize = HEAD_WORDS * size_of::<u64>();
-
-/// How many sort bytes one lookup writes on its stack before it needs the heap.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "one stack frame's room for the sort bytes of a key, enough for the text of six \
-                  UUIDs; a longer key takes the heap"
-    )
-)]
-const STACK_BYTES: usize = 256;
-
-const _: () = assert!(
-    HEAD_BYTES <= STACK_BYTES,
-    "a head is read from the stack whenever the bytes fit there"
-);
 
 /// Ends a text. It sorts before every byte the text could go on with.
 const TEXT_END: [u8; 2] = [0, 1];
@@ -127,38 +87,31 @@ impl BranchKeyOrder {
         }
     }
 
-    /// The bytes `key` sorts by, or nothing when it is not a key of this parametrizer's schema.
-    pub(super) fn sort_bytes(&self, key: &BranchKey) -> Option<SortBytes> {
+    /// What `key` sorts by, or nothing when it is not a key of this parametrizer's schema.
+    pub(super) fn sort_key(&self, key: &BranchKey) -> Option<BranchSortKey> {
         if key.field_count() != self.fields.len() {
             return None;
         }
-        // The bytes are written where the caller reads them, because a copy of the buffer would
-        // cost a lookup in a small table a quarter of its time.
-        let mut bytes = SortBytes {
-            head: [0; HEAD_WORDS],
-            buffer: SortBuffer::new(),
-        };
-        let buffer = &mut bytes.buffer;
+        let mut bytes = SortBytes::default();
         for field in self.fields.iter() {
             let value = key.field_at(field.position, &field.name)?;
-            if !buffer.write(value, &field.ty) {
+            if !bytes.write(value, &field.ty) {
                 return None;
             }
         }
-        if buffer.values_hide_identity {
-            buffer.push(&IDENTITY);
+        if bytes.values_hide_identity {
+            bytes.push(&IDENTITY);
             for field in self.fields.iter() {
-                buffer.write_identity(key.field_at(field.position, &field.name)?);
+                bytes.write_identity(key.field_at(field.position, &field.name)?);
             }
         }
-        bytes.read_head();
-        Some(bytes)
+        Some(BranchSortKey(Arc::from(bytes.written)))
     }
 
     /// `key` beside what it sorts by, or nothing when it is not a key of this parametrizer's
     /// schema.
     pub(super) fn ordered(&self, key: BranchKey) -> Option<OrderedBranchKey> {
-        let sort_key = self.sort_bytes(&key)?.stored();
+        let sort_key = self.sort_key(&key)?;
         Some(OrderedBranchKey { sort_key, key })
     }
 }
@@ -175,216 +128,45 @@ impl OrderedBranchKey {
         &self.key
     }
 
-    #[cfg(test)]
-    pub(super) fn sort_key(&self) -> &BranchSortKey {
-        &self.sort_key
-    }
-
     pub(super) fn into_parts(self) -> (BranchSortKey, BranchKey) {
         (self.sort_key, self.key)
     }
 }
 
-/// What an ordered table sorts and finds one branch by: the values of its key, as bytes that
-/// compare the way the values do.
+/// What a table sorts one branch by: the values of its key, as bytes that compare the way the values
+/// do.
 ///
-/// The key itself stands in the table's entry. A table copies a path of its tree for every change
-/// it publishes. These bytes are copied without reading any other memory, where a copy of the key
-/// would have to count one more owner of it.
-#[derive(Clone)]
-pub(super) struct BranchSortKey {
-    head: [u64; HEAD_WORDS],
-    /// The sort bytes the head has no room for, shared by every copy of this value. A comparison
-    /// that needs them reads one place in memory, whose length stands here.
-    rest: Option<Arc<[u8]>>,
-}
+/// The bytes hold the values of a key, so this value has no `Debug` text.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct BranchSortKey(Arc<[u8]>);
 
 impl BranchSortKey {
-    fn sorted(&self) -> Sorted<'_> {
-        Sorted {
-            head: &self.head,
-            rest: match &self.rest {
-                Some(rest) => rest,
-                None => &[],
-            },
-        }
-    }
-}
-
-impl Ord for BranchSortKey {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.sorted().compare(other.sorted())
-    }
-}
-
-impl PartialOrd for BranchSortKey {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl PartialEq for BranchSortKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-impl Eq for BranchSortKey {}
-
-/// The bytes one key sorts by, which find it in a table without a copy of the key.
-pub(super) struct SortBytes {
-    /// The first bytes of the buffer, once all of them are written.
-    head: [u64; HEAD_WORDS],
-    buffer: SortBuffer,
-}
-
-impl SortBytes {
-    fn read_head(&mut self) {
-        let Self { head, buffer } = self;
-        let start = match buffer.heap.first_chunk::<HEAD_BYTES>() {
-            Some(start) => start,
-            None => buffer
-                .stack
-                .first_chunk::<HEAD_BYTES>()
-                .assured("the stack has room for a head, as asserted above"),
-        };
-        let (words, _) = start.as_chunks();
-        for (word, bytes) in head.iter_mut().zip(words) {
-            *word = u64::from_be_bytes(*bytes);
-        }
-    }
-
-    fn rest(&self) -> &[u8] {
-        match self.buffer.bytes().get(HEAD_BYTES..) {
-            Some(rest) => rest,
-            None => &[],
-        }
-    }
-
-    fn sorted(&self) -> Sorted<'_> {
-        Sorted {
-            head: &self.head,
-            rest: self.rest(),
-        }
-    }
-
-    /// What a table keeps of these bytes beside the slot it stores them in.
-    pub(super) fn kept_beside_slot(&self) -> usize {
-        let rest = self.rest();
-        if rest.is_empty() {
-            return 0;
-        }
+    /// What the bytes take in memory beside the slot that holds this value.
+    pub(super) fn beside_slot(&self) -> usize {
         let counted = size_of::<usize>()
-            .checked_add(rest.len())
+            .checked_add(self.0.len())
             .assured("bytes that are in memory have room for a count of their owners");
         counted
             .checked_next_multiple_of(align_of::<usize>())
             .assured("an allocation of a few bytes more has room in memory too")
-    }
-
-    /// These bytes as a table stores them.
-    pub(super) fn stored(&self) -> BranchSortKey {
-        let rest = match self.rest() {
-            [] => None,
-            rest => Some(Arc::from(rest)),
-        };
-        BranchSortKey {
-            head: self.head,
-            rest,
-        }
-    }
-}
-
-impl Equivalent<BranchSortKey> for SortBytes {
-    fn equivalent(&self, key: &BranchSortKey) -> bool {
-        self.compare(key) == Ordering::Equal
-    }
-}
-
-impl Comparable<BranchSortKey> for SortBytes {
-    fn compare(&self, key: &BranchSortKey) -> Ordering {
-        self.sorted().compare(key.sorted())
-    }
-}
-
-/// Sort bytes as they are compared: whole words first, then whatever is left.
-#[derive(Clone, Copy)]
-struct Sorted<'a> {
-    head: &'a [u64; HEAD_WORDS],
-    rest: &'a [u8],
-}
-
-impl Sorted<'_> {
-    #[inline]
-    fn compare(self, other: Sorted<'_>) -> Ordering {
-        for (word, other) in self.head.iter().zip(other.head) {
-            if word != other {
-                return word.cmp(other);
-            }
-        }
-        // Most keys end within their head. Comparing two empty slices would still call `memcmp`
-        // with addresses that name no memory, which costs more than the rest of a lookup.
-        match (self.rest, other.rest) {
-            ([], []) => Ordering::Equal,
-            ([], _) => Ordering::Less,
-            (_, []) => Ordering::Greater,
-            (rest, other) => rest.cmp(other),
-        }
     }
 }
 
 /// Sort bytes while they are written.
 ///
 /// The values of one key never begin those of another, because every value has a fixed width or an
-/// end of its own, and what may follow them begins with a byte that is not zero. A head can
-/// therefore pad a short key with zeros and still tell it from every other.
-struct SortBuffer {
-    stack: [u8; STACK_BYTES],
-    /// How many bytes of the stack are written, while the heap holds none.
-    written: usize,
-    /// Every byte, once they outgrow the stack.
-    heap: Vec<u8>,
+/// end of its own. So the bytes of two keys differ first where their values do. Only keys of equal
+/// values can begin one another: what tells them apart follows the values.
+#[derive(Default)]
+struct SortBytes {
+    written: Vec<u8>,
     /// Whether a value was written that compares equal to one of another key.
     values_hide_identity: bool,
 }
 
-impl SortBuffer {
-    fn new() -> Self {
-        Self {
-            stack: [0; STACK_BYTES],
-            written: 0,
-            heap: Vec::new(),
-            values_hide_identity: false,
-        }
-    }
-
-    fn bytes(&self) -> &[u8] {
-        if self.heap.is_empty() {
-            self.stack
-                .get(..self.written)
-                .verified("a write that would pass the end of the stack moves to the heap")
-        } else {
-            &self.heap
-        }
-    }
-
-    #[inline]
+impl SortBytes {
     fn push(&mut self, bytes: &[u8]) {
-        if self.heap.is_empty() {
-            let end = self
-                .written
-                .checked_add(bytes.len())
-                .assured("two lengths of allocated bytes fit a usize together");
-            if let Some(room) = self.stack.get_mut(self.written..end) {
-                room.copy_from_slice(bytes);
-                self.written = end;
-                return;
-            }
-            let mut heap = Vec::with_capacity(end);
-            heap.extend_from_slice(self.bytes());
-            self.heap = heap;
-        }
-        self.heap.extend_from_slice(bytes);
+        self.written.extend_from_slice(bytes);
     }
 
     /// Writes `value` so that the bytes of two values of `ty` compare as the values do. Answers
@@ -568,7 +350,7 @@ impl SortBuffer {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use std::{collections::BTreeMap, num::NonZeroU32, ops::Bound};
+    use std::{cmp::Ordering, collections::BTreeMap, num::NonZeroU32, ops::Bound};
 
     use chrono::{DateTime, FixedOffset, TimeZone as _, Utc};
     use imbl::{GenericOrdMap, shared_ptr::DefaultSharedPtr};
@@ -802,10 +584,10 @@ mod tests {
                 .map(text)
                 .to_vec(),
             ),
-            // One text that begins the next, across the end of the head and of the stack.
+            // One text that begins the next.
             (
                 ParseAsType::String,
-                (0..200).map(|length| text(&"x".repeat(length))).collect(),
+                (0..40).map(|length| text(&"x".repeat(length))).collect(),
             ),
             (
                 list_of(ParseAsType::I8),
@@ -889,21 +671,20 @@ mod tests {
                 (0..values.len()).collect::<Vec<_>>()
             );
             for (index, value) in values.iter().enumerate() {
-                let probe = order.sort_bytes(&key(&fields, [value.clone()]));
-                let probe = probe.assured("the value is of the declared type");
-                assert_eq!(table.get(&probe), Some(&index));
+                let place = placed(&order, key(&fields, [value.clone()]));
+                assert_eq!(table.get(&place), Some(&index));
             }
         }
     }
 
     #[test]
-    fn a_table_finds_its_keys_and_walks_them_from_any_of_them() {
+    fn a_table_is_walked_from_any_of_its_keys() {
         let fields = [
             field("tenant", ParseAsType::String),
             field("user_id", ParseAsType::U32),
         ];
         let order = BranchKeyOrder::of(&fields);
-        // Each tenant's name begins the next one's, and the fourth fills the head of its keys.
+        // Each tenant's name begins the next one's.
         let branch = |tenant: usize, user: u32| {
             key(
                 &fields,
@@ -919,20 +700,16 @@ mod tests {
         let mut expected = Vec::new();
         for tenant in 0..5 {
             for user in 0..100 {
-                let probe = order.sort_bytes(&branch(tenant, user));
-                let probe = probe.assured("the key is of the declared schema");
-                assert_eq!(table.get(&probe), Some(&(tenant, user)));
+                let place = placed(&order, branch(tenant, user));
+                assert_eq!(table.get(&place), Some(&(tenant, user)));
                 expected.push((tenant, user));
             }
-            let absent = order.sort_bytes(&branch(tenant, 100));
-            let absent = absent.assured("the key is of the declared schema");
-            assert_eq!(table.get(&absent), None);
+            assert_eq!(table.get(&placed(&order, branch(tenant, 100))), None);
         }
         assert_eq!(table.values().copied().collect::<Vec<_>>(), expected);
-        let last = order.sort_bytes(&branch(2, 16));
-        let last = last.assured("the key is of the declared schema");
+        let last = placed(&order, branch(2, 16));
         let walked = table
-            .range::<_, SortBytes>((Bound::Excluded(&last), Bound::Unbounded))
+            .range::<_, BranchSortKey>((Bound::Excluded(&last), Bound::Unbounded))
             .map(|(_, branch)| *branch)
             .collect::<Vec<_>>();
         assert_eq!(walked, expected[217..]);
@@ -949,7 +726,7 @@ mod tests {
             RuntimeValue::Array(levels.iter().copied().map(RuntimeValue::U8).collect())
         };
         let refused = |fields: &[SchemaField], values: Vec<RuntimeValue>| {
-            order.sort_bytes(&key(fields, values)).is_none()
+            order.ordered(key(fields, values)).is_none()
         };
         assert!(!refused(&pair, vec![text("a"), levels(&[1, 2])]));
         // Too few fields, too many, another name and another type.
@@ -980,7 +757,7 @@ mod tests {
         let takes_place = |precision: u64, scale: u64| {
             let ty = DecimalType::new(precision, scale).assured("a test decimal is within bounds");
             let price = decimal(ty, i256::ZERO);
-            order.sort_bytes(&key(&priced, [price])).is_some()
+            order.ordered(key(&priced, [price])).is_some()
         };
         assert!(takes_place(10, 2));
         assert!(!takes_place(11, 2));
@@ -1041,7 +818,7 @@ mod tests {
                 "\u{1}",
                 "\u{e9}",
                 "\u{10ffff}",
-                "a text that fills the head of a key",
+                "a longer text",
             ]));
         }
         text
@@ -1197,12 +974,6 @@ mod tests {
                     assert_eq!(found, expected, "{left:?} against {right:?}");
                 }
                 assert_eq!(after.cmp(&before), found.reverse());
-                // A lookup compares its bytes as the stored key would compare.
-                let probe = order
-                    .sort_bytes(&left)
-                    .assured("the key is of the declared schema");
-                assert_eq!(probe.compare(&after), found);
-                assert_eq!(probe.equivalent(&after), found == Ordering::Equal);
             });
     }
 
@@ -1234,8 +1005,7 @@ mod tests {
                 let key = BranchKey::from_fields(held).assured("the key keeps a field");
                 let conforms = key.conform_to(&declared).is_ok();
                 let order = BranchKeyOrder::of(&declared);
-                assert_eq!(order.sort_bytes(&key).is_some(), conforms, "{key:?}");
-                assert_eq!(order.ordered(key).is_some(), conforms);
+                assert_eq!(order.ordered(key.clone()).is_some(), conforms, "{key:?}");
             });
     }
 }

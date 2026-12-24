@@ -146,16 +146,16 @@ impl Runtime {
         turn: &MutexGuard<'_, ()>,
         table: &BranchTable,
     ) {
-        for branch in table.branches.values() {
+        for (key, entry) in table.branches.iter() {
             nervix_primitives::task::consume_budget().await;
-            let Some(holder) = branch.entry.pending_forget else {
+            let Some(holder) = entry.pending_forget else {
                 continue;
             };
             nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "a moved key is forgotten only after its claimant has the branch lifetime; a \
                  failed attempt retries on the next maintenance tick",
-                self.forget_claimed_partition_key(service, turn, &branch.key, holder),
+                self.forget_claimed_partition_key(service, turn, key, holder),
             )
             .await
             .reported("have a claimed key's former partition forget it again");

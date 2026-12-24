@@ -360,6 +360,46 @@ async fn a_page_without_rows_arrives_without_a_body() {
     carried.close().await;
 }
 
+/// An owner that had no time to examine anything says so, whatever kind of rows the read asks for.
+#[nervix_primitives::test]
+async fn a_page_that_examined_nothing_arrives_for_every_table() {
+    let connection = Connection::open().await;
+    let executor = Executor::default();
+    let mut tables = vec![first_rows().table];
+    for (kind, section) in [
+        (ModelKind::WindowProcessor, ProcessorStateSection::Rows),
+        (ModelKind::WindowProcessor, ProcessorStateSection::Header),
+        (
+            ModelKind::WindowProcessor,
+            ProcessorStateSection::Accumulators,
+        ),
+        (ModelKind::Correlator, ProcessorStateSection::Left),
+        (ModelKind::Correlator, ProcessorStateSection::Right),
+        (ModelKind::Reorderer, ProcessorStateSection::Pending),
+        (ModelKind::Deduplicator, ProcessorStateSection::Keys),
+        (ModelKind::Inferencer, ProcessorStateSection::Header),
+        (ModelKind::Inferencer, ProcessorStateSection::State),
+    ] {
+        tables.push(section_of(kind, section));
+    }
+    for table in tables {
+        let request = ReadStateTablePage {
+            table,
+            ..first_rows()
+        };
+        let answer = OwnerAnswer {
+            executor: executor.clone(),
+            page: Ok(StateTablePage::unexamined()),
+        };
+        let arrived = connection
+            .carry(&request, answer, &executor, &layout(&numbered_columns()))
+            .await
+            .assured("a page that had no time is no refusal");
+        assert_eq!(arrived.reached, None);
+    }
+    connection.transport.shutdown(test_teardown_ceiling()).await;
+}
+
 /// The reader learns why an owner answers no page, and which later state outdates its plan.
 #[nervix_primitives::test]
 async fn an_owners_refusal_arrives_as_that_refusal() {

@@ -19,10 +19,9 @@ use std::{cmp::Ordering, ops::Bound};
 
 use arch_into::ArchInto as _;
 use equivalent::{Comparable, Equivalent};
-use meticulous::OptionExt as _;
 use nervix_models::BranchKeyPosition;
 
-use super::{BranchKeyOrder, BranchSortKey, SortBuffer, Sorted};
+use super::{BranchKeyOrder, BranchSortKey, SortBytes};
 use crate::{runtime::BranchKey, runtime_schema::RuntimeValue};
 
 /// Follows the bytes of a key in the place right after it. The bytes of another key that begin
@@ -124,12 +123,14 @@ impl Equivalent<BranchSortKey> for KeyEdge {
 
 impl Comparable<BranchSortKey> for KeyEdge {
     fn compare(&self, key: &BranchSortKey) -> Ordering {
-        let Sorted { head, rest } = key.sorted();
-        let head = head.map(u64::to_be_bytes);
-        let key = head.as_flattened().iter().chain(rest);
+        let key: &[u8] = &key.0;
+        let beginning = match key.get(..self.bytes.len()) {
+            Some(beginning) => beginning,
+            None => key,
+        };
         self.bytes
-            .iter()
-            .cmp(key.take(self.bytes.len()))
+            .as_slice()
+            .cmp(beginning)
             .then(self.side.beside_its_keys())
     }
 }
@@ -214,22 +215,22 @@ impl BranchKeyOrder {
         next: Option<&RuntimeValue>,
         side: EdgeSide,
     ) -> Option<KeyEdge> {
-        let mut buffer = SortBuffer::new();
+        let mut bytes = SortBytes::default();
         let mut fields = self.fields.iter();
         for value in fixed.iter().chain(next) {
-            if !buffer.write(value, &fields.next()?.ty) {
+            if !bytes.write(value, &fields.next()?.ty) {
                 return None;
             }
         }
         Some(KeyEdge {
-            bytes: buffer.bytes().to_vec(),
+            bytes: bytes.written,
             side,
         })
     }
 
     /// The position of `key`, or nothing when it is not a key of this parametrizer's schema.
     pub(crate) fn position(&self, key: &BranchKey) -> Option<BranchKeyPosition> {
-        Some(self.sort_bytes(key)?.sorted().position())
+        Some(self.sort_key(key)?.position())
     }
 }
 
@@ -237,23 +238,12 @@ impl BranchSortKey {
     /// The position of the key these bytes were made from, which names its place in the order
     /// outside a table.
     pub(in crate::runtime) fn position(&self) -> BranchKeyPosition {
-        self.sorted().position()
+        BranchKeyPosition::new(self.0.to_vec())
     }
 
     /// How many bytes that position has.
     pub(in crate::runtime) fn position_bytes(&self) -> u64 {
-        let Sorted { head, rest } = self.sorted();
-        let head: u64 = std::mem::size_of_val(head).arch_into();
-        let rest: u64 = rest.len().arch_into();
-        head.checked_add(rest)
-            .assured("the bytes of one key in memory are countable")
-    }
-}
-
-impl Sorted<'_> {
-    fn position(self) -> BranchKeyPosition {
-        let head = self.head.map(u64::to_be_bytes);
-        BranchKeyPosition::new([head.as_flattened(), self.rest].concat())
+        self.0.len().arch_into()
     }
 }
 
@@ -264,6 +254,7 @@ impl Sorted<'_> {
 )]
 mod tests {
     use imbl::{GenericOrdMap, shared_ptr::DefaultSharedPtr};
+    use meticulous::OptionExt as _;
     use nervix_arbitrary::{Arbitrary, Domain};
     use nervix_models::ParseAsType;
 

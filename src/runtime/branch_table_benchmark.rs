@@ -33,7 +33,7 @@ pub enum BranchTableKeys {
     /// Two identifiers, whose first repeats across keys: a tenant's and a user's.
     TwoIdentifiers,
     /// Three identifiers, whose first two repeat across keys: a tenant's, a site's and a device's.
-    /// Keys of one site differ only far behind the bytes a slot of the table has room for.
+    /// Keys of one site differ only behind their first 72 characters.
     ThreeIdentifiers,
     /// One `U64`.
     Number,
@@ -240,11 +240,11 @@ impl BranchTableBenchmark {
         let entries = owner
             .table
             .branches
-            .values()
-            .map(|branch| BranchTableEntryWire {
-                key: BranchKey::to_remote_key(&Some(branch.key.clone())),
-                incarnation: branch.entry.incarnation,
-                draining: branch.entry.draining,
+            .iter()
+            .map(|(key, entry)| BranchTableEntryWire {
+                key: BranchKey::to_remote_key(&Some(key.clone())),
+                incarnation: entry.incarnation,
+                draining: entry.draining,
             })
             .collect();
         BranchTableView::replace_from_wire(keys.order(), Self::node(), owner.table.version, entries)
