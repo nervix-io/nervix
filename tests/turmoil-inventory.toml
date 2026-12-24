@@ -102,6 +102,8 @@ tests = [
   "transport::node_loss::a_restarted_cluster_loses_only_a_node_that_stays_silent_for_the_interval",
   "transport::entity_drop::a_held_drop_report_question_is_answered_over_the_repaired_link_once_its_node_applied_the_drop",
   "transport::client_endpoints::an_awaited_client_endpoint_is_answered_once_it_executes_across_a_broken_link",
+  "transport::handoff_releases::a_release_behind_a_broken_link_is_answered_once_the_link_returns",
+  "transport::handoff_releases::a_restarted_node_answers_at_once_though_it_released_as_many_holds",
   "transport::link_state::a_flapping_peer_is_dialled_no_sooner_than_the_least_spacing",
   "transport::link_state::a_member_leaving_ends_a_request_waiting_for_its_link",
   "transport::link_state::a_member_leaving_ends_an_acknowledgement_waiting_for_its_link",

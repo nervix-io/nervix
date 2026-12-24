@@ -244,6 +244,38 @@ async fn reingestor_tasks_that_take_long_to_stop_are_waited_for_together_until_t
     );
 }
 
+/// A domain told to stop only once another one has ended would run on until then, taking in what
+/// other nodes send it.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_stopping_runtime_tells_every_domain_to_stop_before_it_waits_for_any() {
+    let runtime = Runtime::default();
+    let finished = Arc::new(nervix_primitives::sync::atomic::AtomicU32::new(0));
+    for index in 0..SLOW_TASKS {
+        let domain = domain(&format!("domain_{index}"));
+        let mut execution = idle_execution(&domain);
+        let generator = named::<GeneratorName>("produce");
+        execution.generator_tasks.insert(
+            NodeUnitRef::new(NodeRef::new(ModelKind::Generator, &generator), Unit::SINGLE),
+            GeneratorTask::standing_for(slow_task(execution.shutdown.subscribe(), &finished)),
+        );
+        runtime.inner.executions.insert(domain, execution);
+    }
+    let started = Instant::now();
+
+    runtime.shutdown().await;
+
+    assert_eq!(
+        started.elapsed(),
+        SLOW_STOP,
+        "{SLOW_TASKS} domains whose generators end slowly end together"
+    );
+    assert_eq!(
+        finished.load(nervix_primitives::sync::atomic::Ordering::Acquire),
+        SLOW_TASKS,
+        "every domain's generator finished the work in its hands"
+    );
+}
+
 #[nervix_primitives::test(start_paused = true)]
 async fn an_enforced_stop_ends_tasks_that_would_never_end_at_once() {
     let mut tasks = Vec::new();

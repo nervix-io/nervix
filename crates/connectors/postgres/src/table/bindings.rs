@@ -17,8 +17,8 @@ use arrow_array::{
     Array, RecordBatch,
     cast::AsArray as _,
     types::{
-        Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
-        TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+        Decimal128Type, Decimal256Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
+        Int64Type, TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
     },
 };
 use arrow_schema::DataType;
@@ -27,6 +27,7 @@ use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
     MappedEmitterMember, MappedEmitterRows, PerRecordOutcome, RejectedEmitterMember,
+    SqlDecimalDigits, SqlDecimalRefusal,
 };
 use sqlx::{
     postgres::{PgArguments, PgBindIterExt, Postgres},
@@ -35,6 +36,7 @@ use sqlx::{
 
 use super::{
     ARRAY_HEADER_BYTES, ColumnType, ELEMENT_LENGTH_BYTES, GUARD_PARAMETERS, PostgresTableEmitter,
+    decimals::NumericParameter,
 };
 
 /// PostgreSQL's MAXDIM. An outer empty list, unlike a list holding empty sublists, has a native
@@ -77,14 +79,22 @@ enum ArrayShapeError {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("mapped column {column} has an array shape Postgres cannot hold")]
+#[error("mapped column {column} cannot be stored: {cause}")]
 #[cfg_attr(
     nervix_lint,
     nervix::error_boundary(outcome, reason = "the shape refusal names the column of one record")
 )]
-struct RefusedArray {
+struct RefusedColumn {
     column: usize,
-    shape: ArrayShapeError,
+    cause: ValueRefusal,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum ValueRefusal {
+    #[error(transparent)]
+    Array(#[from] ArrayShapeError),
+    #[error(transparent)]
+    Decimal(#[from] SqlDecimalRefusal),
 }
 
 /// A write packs independent one-dimensional driver parameters. For a list column, the first
@@ -107,10 +117,25 @@ impl<'a> Bindings<'a> {
         rows: &MappedEmitterRows<'a>,
         outcome: &mut PerRecordOutcome<nervix_connector::EmitterRecordPosition>,
     ) -> error_stack::Result<Self, UnsupportedMappedColumn> {
+        Self::for_members(rows, outcome, rows.members(), &[])
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "Arrow supplies the typed arrays of each projected record")
+    )]
+    pub(super) fn for_members(
+        rows: &MappedEmitterRows<'a>,
+        outcome: &mut PerRecordOutcome<nervix_connector::EmitterRecordPosition>,
+        members: impl IntoIterator<Item = MappedEmitterMember>,
+        decimals: &[Option<SqlDecimalDigits>],
+    ) -> error_stack::Result<Self, UnsupportedMappedColumn> {
+        let members = members.into_iter();
+        let (count, _) = members.size_hint();
         let mut bindings = Self {
             columns: Vec::new(),
-            members: Vec::with_capacity(rows.member_count()),
-            element_ends: Vec::with_capacity(rows.member_count()),
+            members: Vec::with_capacity(count),
+            element_ends: Vec::with_capacity(count),
         };
         let Some(first) = rows.carriers.first() else {
             return Ok(bindings);
@@ -126,11 +151,21 @@ impl<'a> Bindings<'a> {
             bindings.columns.push(binding);
         }
 
+        if decimals.is_empty()
+            && bindings
+                .columns
+                .iter()
+                .all(|column| column.array_rows.is_none())
+        {
+            bindings.bind_scalar_rows(rows, members);
+            return Ok(bindings);
+        }
+
         let mut slices = Vec::with_capacity(bindings.columns.len());
         let mut bytes = 0;
-        for member in rows.members() {
+        for member in members {
             let batch = rows.carriers[member.carrier].batch;
-            if let Err(refused) = bindings.slices(batch, member.row, &mut slices) {
+            if let Err(refused) = bindings.slices(batch, member.row, decimals, &mut slices) {
                 let name = &rows.target_columns[refused.column];
                 outcome.reject(RejectedEmitterMember::invalid(
                     rows.position(member),
@@ -138,7 +173,7 @@ impl<'a> Bindings<'a> {
                     format!(
                         "{} VALUES column '{name}': {}",
                         PostgresTableEmitter::KIND,
-                        refused.shape
+                        refused.cause
                     ),
                     [PostgresTableEmitter::mapped_field(name)],
                 ));
@@ -153,20 +188,52 @@ impl<'a> Bindings<'a> {
         Ok(bindings)
     }
 
+    /// Scalar rows carry no list shape or decimal constraint to check before binding.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the selected rows and Arrow columns supply the scalar bindings")
+    )]
+    fn bind_scalar_rows(
+        &mut self,
+        rows: &MappedEmitterRows<'a>,
+        members: impl Iterator<Item = MappedEmitterMember>,
+    ) {
+        let mut bytes = 0;
+        for member in members {
+            let batch = rows.carriers[member.carrier].batch;
+            let end = member.row.checked_add(1).assured("the row is in its array");
+            for (index, column) in self.columns.iter_mut().enumerate() {
+                let array = batch.column(index).as_ref();
+                bytes = add_bytes(bytes, column.values.append(array, member.row..end));
+            }
+            self.members.push(member);
+            self.element_ends.push(bytes);
+        }
+    }
+
     fn slices(
         &self,
         batch: &'a RecordBatch,
         row: usize,
+        decimals: &[Option<SqlDecimalDigits>],
         slices: &mut Vec<ColumnSlice<'a>>,
-    ) -> Result<(), RefusedArray> {
+    ) -> Result<(), RefusedColumn> {
         slices.clear();
         for (index, column) in self.columns.iter().enumerate() {
             let array = batch.column(index).as_ref();
-            let slice = column.slice(array, row).map_err(|shape| RefusedArray {
+            let slice = column.slice(array, row).map_err(|shape| RefusedColumn {
                 column: index,
-                shape,
+                cause: shape.into(),
             })?;
             slices.push(slice);
+        }
+        for (index, (slice, digits)) in slices.iter().zip(decimals).enumerate() {
+            if let Some(digits) = digits {
+                slice.check_digits(*digits).map_err(|cause| RefusedColumn {
+                    column: index,
+                    cause: cause.into(),
+                })?;
+            }
         }
         Ok(())
     }
@@ -316,6 +383,41 @@ enum ColumnSlice<'a> {
         elements: Range<usize>,
         strides: [usize; MAX_DIMENSIONS],
     },
+}
+
+impl ColumnSlice<'_> {
+    fn check_digits(&self, digits: SqlDecimalDigits) -> Result<(), SqlDecimalRefusal> {
+        match self {
+            Self::Scalar { array, row } => Self::check_element(*array, *row, digits),
+            Self::NullArray => Ok(()),
+            Self::Array {
+                values, elements, ..
+            } => {
+                for element in elements.clone() {
+                    Self::check_element(*values, element, digits)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "Arrow supplies the null and decimal type of the bound element")
+    )]
+    fn check_element(
+        array: &dyn Array,
+        row: usize,
+        digits: SqlDecimalDigits,
+    ) -> Result<(), SqlDecimalRefusal> {
+        if array.is_null(row) {
+            return Ok(());
+        }
+        if let DataType::Decimal128(_, _) = array.data_type() {
+            return digits.check(&array.as_primitive::<Decimal128Type>().value_as_string(row));
+        }
+        digits.check(&array.as_primitive::<Decimal256Type>().value_as_string(row))
+    }
 }
 
 impl<'a> Column<'a> {
@@ -554,6 +656,7 @@ enum Values<'a> {
     Int8(Vec<Option<i64>>),
     Float4(Vec<Option<f32>>),
     Float8(Vec<Option<f64>>),
+    Numeric(Vec<Option<NumericParameter>>),
     Text(Vec<Option<&'a str>>),
     Bytea(Vec<Option<&'a [u8]>>),
     Timestamptz(Vec<Option<DateTime<Utc>>>),
@@ -568,6 +671,7 @@ impl<'a> Values<'a> {
             DataType::UInt32 | DataType::Int64 | DataType::UInt64 => Self::Int8(Vec::new()),
             DataType::Float32 => Self::Float4(Vec::new()),
             DataType::Float64 => Self::Float8(Vec::new()),
+            DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => Self::Numeric(Vec::new()),
             DataType::Utf8 => Self::Text(Vec::new()),
             DataType::Binary => Self::Bytea(Vec::new()),
             DataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, _) => {
@@ -585,6 +689,7 @@ impl<'a> Values<'a> {
             Self::Int8(values) => values.len(),
             Self::Float4(values) => values.len(),
             Self::Float8(values) => values.len(),
+            Self::Numeric(values) => values.len(),
             Self::Text(values) => values.len(),
             Self::Bytea(values) => values.len(),
             Self::Timestamptz(values) => values.len(),
@@ -650,6 +755,16 @@ impl<'a> Values<'a> {
             Self::Float8(values) => append_fixed(values, array, elements, size_of::<f64>(), |i| {
                 array.as_primitive::<Float64Type>().value(i)
             }),
+            Self::Numeric(values) => append_values(values, array, elements, |i| {
+                let text = if let DataType::Decimal128(_, _) = data_type {
+                    array.as_primitive::<Decimal128Type>().value_as_string(i)
+                } else {
+                    array.as_primitive::<Decimal256Type>().value_as_string(i)
+                };
+                let encoded = NumericParameter::encode(&text);
+                let bytes = encoded.len();
+                (encoded, bytes)
+            }),
             Self::Text(values) => append_values(values, array, elements, |i| {
                 let value = array.as_string::<i32>().value(i);
                 (value, value.len())
@@ -680,6 +795,7 @@ impl<'a> Values<'a> {
             Self::Int8(values) => bind!(values),
             Self::Float4(values) => bind!(values),
             Self::Float8(values) => bind!(values),
+            Self::Numeric(values) => bind!(values),
             Self::Text(values) => bind!(values),
             Self::Bytea(values) => bind!(values),
             Self::Timestamptz(values) => bind!(values),
@@ -687,7 +803,7 @@ impl<'a> Values<'a> {
     }
 
     fn cast(&self, expression: &str, target: &ColumnType) -> String {
-        let target_name = &target.name;
+        let target_name = target.cast_name();
         let needs_utc =
             matches!(self, Self::Timestamptz(_)) && target_name == "timestamp without time zone";
         if needs_utc {
@@ -696,12 +812,12 @@ impl<'a> Values<'a> {
         // An explicit numeric cast can turn a boolean into an integer or round a float
         // to an integer. Use the destination's input checks for those conversions.
         let needs_input_check = match self {
-            Self::Bool(_) => !matches!(target_name.as_str(), "boolean" | "boolean[]"),
+            Self::Bool(_) => !matches!(target_name, "boolean" | "boolean[]"),
             Self::Int2(_) | Self::Int4(_) | Self::Int8(_) => {
-                matches!(target_name.as_str(), "boolean" | "boolean[]")
+                matches!(target_name, "boolean" | "boolean[]")
             }
             Self::Float4(_) | Self::Float8(_) => !matches!(
-                target_name.as_str(),
+                target_name,
                 "real" | "double precision" | "real[]" | "double precision[]"
             ),
             _ => false,

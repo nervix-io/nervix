@@ -399,6 +399,7 @@ pub(in crate::registry) fn endpoint(
             nervix_models::EndpointType::Websockets => nervix_models::EndpointKind::Websockets {
                 signaling_protocol: None,
             },
+            nervix_models::EndpointType::Prometheus => nervix_models::EndpointKind::Prometheus,
         },
     })
 }

@@ -74,6 +74,7 @@ async fn releasing_an_ended_unit_leaves_its_prepared_replacement_and_sibling_ins
     );
     Runtime::release_entity_alter_hold(
         &runtime.inner.frozen_ownership_handoff_entities,
+        &runtime.inner.handoff_releases,
         &domain,
         EntityAlterHold {
             coordination: coordination("coordinator", 1, 1),
@@ -115,21 +116,36 @@ fn bolero_freeze_sequences_publish_exact_coordination_owners() {
     bolero::check!().with_type::<[u8; 64]>().for_each(|steps| {
         let state = Arc::new(OwnershipHandoffFreezeState::default());
         let watch = OwnershipHandoffFreezeWatch::over(state.clone());
-        let mut expected = BTreeSet::new();
+        let mut expected = BTreeMap::new();
         for step in steps {
-            let owner = coordination("coordinator", 1, u64::from((step / 2) % 8) + 1);
-            if step % 2 == 0 {
-                state.insert(owner.clone());
-                expected.insert(owner);
-            } else {
-                state.remove(&owner);
-                expected.remove(&owner);
+            let owner = coordination("coordinator", 1, u64::from((step / 3) % 8) + 1);
+            match step % 3 {
+                0 => {
+                    state.insert(owner.clone());
+                    // A move that copied the unit already keeps its copy.
+                    expected.entry(owner).or_insert(FrozenUnit::Drained);
+                }
+                1 => {
+                    let still_freezes = expected.contains_key(&owner);
+                    assert_eq!(state.mark_copied(&owner), still_freezes);
+                    if still_freezes {
+                        expected.insert(owner, FrozenUnit::Copied);
+                    }
+                }
+                _ => {
+                    state.remove(&owner);
+                    expected.remove(&owner);
+                }
             }
             assert_eq!(&**state.published.load(), &expected);
             assert_eq!(watch.observe().is_frozen(), !expected.is_empty());
+            assert_eq!(
+                state.is_copied(),
+                expected.values().any(|unit| *unit == FrozenUnit::Copied)
+            );
             for sequence in 1..=8 {
                 let owner = coordination("coordinator", 1, sequence);
-                assert_eq!(state.contains(&owner), expected.contains(&owner));
+                assert_eq!(state.contains(&owner), expected.contains_key(&owner));
             }
         }
     });

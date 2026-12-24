@@ -138,6 +138,10 @@ pub(crate) struct AppliedRuntimeRevisions {
     /// Each domain that still runs something the latest revision drops, so as to answer a hostname
     /// until its next owner does, with the newest revision this run applied to it in full.
     holding: BTreeMap<DomainName, Option<u64>>,
+    /// How many applications ended in this run. One that failed counts as well: it can have
+    /// installed part of its revision, so whoever holds what the node ran before resolves it
+    /// again.
+    applications: u64,
 }
 
 impl AppliedRuntimeRevisions {
@@ -154,6 +158,11 @@ impl AppliedRuntimeRevisions {
         }
     }
 
+    /// How many applications ended in this run, failed ones included.
+    pub(super) fn applications(&self) -> u64 {
+        self.applications
+    }
+
     /// Records that this run applied `revision`, all of it but what the domains `holding` names
     /// still run of what it drops.
     fn apply<'a>(&mut self, revision: u64, holding: impl IntoIterator<Item = &'a DomainName>) {
@@ -166,6 +175,14 @@ impl AppliedRuntimeRevisions {
             self.first = Some(revision);
         }
         self.latest = Some(revision);
+        self.end_application();
+    }
+
+    /// Records that one more application ended.
+    fn end_application(&mut self) {
+        self.applications = self.applications.checked_add(1).assured(
+            "each application takes far longer than a nanosecond, so no run of a node ends 2^64",
+        );
     }
 }
 
@@ -180,6 +197,14 @@ impl Runtime {
         self.inner
             .applied_runtime_revisions
             .send_modify(|applied| applied.apply(revision, holding));
+    }
+
+    /// Records that an application ended without applying its revision to every domain. What it
+    /// installed before it failed runs, so every wait registered with what ran before looks again.
+    pub(in crate::runtime) fn record_failed_runtime_application(&self) {
+        self.inner
+            .applied_runtime_revisions
+            .send_modify(AppliedRuntimeRevisions::end_application);
     }
 
     /// Records that this run of the node has nothing to change for `revision`, because it runs no
@@ -972,6 +997,23 @@ mod tests {
                 first: Some(7),
                 latest: Some(9),
                 holding: BTreeMap::new(),
+                applications: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn a_failed_application_counts_and_applies_no_revision() {
+        let mut applied = AppliedRuntimeRevisions::default();
+        applied.apply(7, []);
+        applied.end_application();
+        assert_eq!(
+            applied,
+            AppliedRuntimeRevisions {
+                first: Some(7),
+                latest: Some(7),
+                holding: BTreeMap::new(),
+                applications: 2,
             }
         );
     }

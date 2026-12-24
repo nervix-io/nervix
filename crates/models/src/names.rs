@@ -310,7 +310,7 @@ declare_names! {
     VhostName => Allowed,
     /// A parametrizer declared with `CREATE PARAMETRIZER`.
     ParametrizerName => Allowed,
-    /// A listening endpoint declared with `CREATE HTTP ENDPOINT` or `CREATE WEBSOCKETS ENDPOINT`.
+    /// A listening endpoint declared with a kinded `CREATE ... ENDPOINT` head.
     EndpointName => Allowed,
     /// A signaling protocol declared with `CREATE SIGNALING PROTOCOL`.
     SignalingProtocolName => Allowed,

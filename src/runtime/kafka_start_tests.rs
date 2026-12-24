@@ -13,7 +13,7 @@
 
 use nervix_models::{
     DomainStartPoint, DomainStatus, DomainTimeRate, IngestorEntity, IngestorInput,
-    IngestorInstances, KafkaIngestor, Model, NodeUnitRef, ScheduledDomain, Statement,
+    IngestorInstances, KafkaIngestor, Model, NodeUnitRef, ScheduledDomain,
 };
 
 use super::{entity_swap_restore::EntitySwapJournal, *};
@@ -101,17 +101,7 @@ impl Fixture {
             "CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' }",
             &source_statement,
         ] {
-            let Statement::Create(statement) = nervix_plexus::statement::parse_statement(source)
-                .assured("the fixture uses complete current statements")
-            else {
-                panic!("the fixture only creates graph Models");
-            };
-            let model: nervix_models::Model = (*statement.body)
-                .try_map_resource_versions(|_, _| -> Result<u64, std::convert::Infallible> {
-                    unreachable!("these literal statements bind no resources")
-                })
-                .assured("models without resource references need no resolution");
-            nodes.push(scheduled_model(model));
+            nodes.push(scheduled_statement(source));
         }
         let schedule = ScheduledDomain::new(domain.clone(), nodes, Vec::new());
         runtime

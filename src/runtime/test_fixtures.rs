@@ -35,7 +35,7 @@ use nervix_models::{
     FieldScope, IngestQuiesceMode, IngestorName, InheritedPartitionOrigin, ModelKind, ModelName,
     NodeParametrization, ParametrizerName, ParseAsType, PartitionEpochNumber, ProcessorOutput,
     ProcessorOutputs, RelayName, ResolvedParametrization, RouteParametrization, SchemaField,
-    SchemaFingerprint, SchemaName, StopEnding, Timestamp,
+    SchemaFingerprint, SchemaName, Statement, StopEnding, Timestamp,
 };
 use nervix_primitives::{
     sync::{Arc, watch},
@@ -81,6 +81,7 @@ pub(super) fn scheduled_unit_without_reads(
         reads,
         change_turn: crate::runtime::state_change::ChangeTurn::default(),
         held_rows,
+        told_to_end: CancellationToken::new(),
         task,
     }
 }
@@ -644,6 +645,17 @@ pub(super) async fn attach_loopback_cluster_over(
     incarnation
 }
 
+/// Makes each of two loopback transports dial the other, as membership does for the nodes of one
+/// cluster.
+pub(super) fn connect_transports(first: &Transport, second: &Transport) {
+    for (dialing, dialled) in [(first, second), (second, first)] {
+        dialing.register_outbound_target(
+            dialled.node_id().clone(),
+            nervix_models::NodeEndpoint::from(dialled.local_addr()),
+        );
+    }
+}
+
 /// What a materialized relay offers its replicas, read in the place of the announcer that would send
 /// it to them. While this holds the relay's announcement, an offer joins it instead of starting an
 /// announcer, so a test sees each offer as soon as it is made.
@@ -758,6 +770,77 @@ impl SilentOwner {
                 .local
                 .node_id()
                 .clone()]));
+    }
+}
+
+/// A planned move of a partition whose owner is on this node, from the copy of the owner's registry
+/// on. The owner rests until the move ends.
+pub(super) struct RestingOwner {
+    runtime: Runtime,
+    domain: DomainName,
+    /// What the move holds: the partition's unit alone.
+    targets: EntityGateTargets,
+    coordination: CoordinationIdentity,
+}
+
+impl RestingOwner {
+    /// Holds the only partition of `parametrizer` and copies its owner's registry, as the leader of
+    /// the move asks this node to.
+    pub(super) async fn copied_from(
+        runtime: &Runtime,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+    ) -> Self {
+        let partition = NodeRef::new(ModelKind::Parametrizer, ModelName::from(parametrizer));
+        let targets =
+            EntityGateTargets::Units(vec![NodeUnitRef::new(partition.clone(), Unit::SINGLE)]);
+        let coordination = CoordinationIdentity::new(named("node-1"), 1, 1);
+        let held = runtime.freeze_drained_ownership_handoff(&coordination, domain, &[], &targets);
+        assert!(
+            held.is_drained(),
+            "no relay feeds a parametrizer, so its hold has nothing to wait for"
+        );
+        runtime
+            .copy_parametrizer_partition_for_move(&coordination, domain, &partition, Unit::SINGLE)
+            .await
+            .expect("the move holds the partition it copies");
+        Self {
+            runtime: runtime.clone(),
+            domain: domain.clone(),
+            targets,
+            coordination,
+        }
+    }
+
+    /// Whether a question on this node watches for the end of the move.
+    pub(super) fn is_waited_for(&self) -> bool {
+        self.runtime
+            .inner
+            .handoff_releases
+            .is_awaited(nervix_interconnect::HandoffRelease::ServicesChanged)
+    }
+
+    /// Waits until a question on this node watches for the end of the move.
+    pub(super) async fn until_waited_for(&self) {
+        timeout(Duration::from_secs(30), async {
+            while !self.is_waited_for() {
+                nervix_primitives::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a question meets the owner that rests");
+    }
+
+    /// Ends the move without another owner, as this node does once the move is given up.
+    pub(super) fn give_up(self) {
+        let node = &self.runtime.inner;
+        Runtime::lift_ownership_freeze(
+            &node.frozen_ownership_handoff_entities,
+            &node.handoff_releases,
+            &self.domain,
+            &self.targets,
+            &self.coordination,
+        );
     }
 }
 
@@ -927,12 +1010,18 @@ pub(super) fn publish_state_identity(
     kind: ModelKind,
     identifier: impl Into<ModelName>,
 ) {
+    let node = nervix_models::DomainNodeRef::node_in(domain.clone(), kind, identifier.into());
+    publish_unit_state_identity(runtime, DomainNodeUnitRef::single(node));
+}
+
+/// The same for `unit`, one of the units its node runs as.
+pub(super) fn publish_unit_state_identity(runtime: &super::Runtime, unit: DomainNodeUnitRef) {
     let mut wasm_state_generations = None;
-    if kind == ModelKind::WasmProcessor {
+    if unit.entity.kind() == ModelKind::WasmProcessor {
         wasm_state_generations = Some(nervix_models::WasmStateGenerations::first());
     }
-    runtime.publish_state_assignment(
-        nervix_models::DomainNodeRef::node_in(domain.clone(), kind, identifier.into()),
+    runtime.publish_unit_state_assignment(
+        unit,
         ScheduledStateAssignment {
             checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
             identity: super::ScheduledStateIdentity {
@@ -1762,6 +1851,22 @@ pub(super) fn scheduled_model(model: nervix_models::Model) -> NodeSchedule {
         )
 }
 
+/// The graph node that `statement` creates, scheduled as [`scheduled_model`] schedules its Model.
+/// The statement names no resource.
+pub(super) fn scheduled_statement(statement: &str) -> NodeSchedule {
+    let Statement::Create(created) = nervix_plexus::statement::parse_statement(statement)
+        .assured("the fixture uses complete current statements")
+    else {
+        panic!("the fixture only creates graph Models");
+    };
+    let model: nervix_models::Model = (*created.body)
+        .try_map_resource_versions(|_, _| -> Result<u64, std::convert::Infallible> {
+            unreachable!("these literal statements bind no resources")
+        })
+        .assured("models without resource references need no resolution");
+    scheduled_model(model)
+}
+
 /// `domain` with `by_tenant`, a parametrizer of one partition which `owner` owns.
 pub(super) fn scheduled_single_partition(domain: &DomainName, owner: &str) -> ScheduledDomain {
     let owner = named::<ClusterNodeName>(owner);
@@ -1862,6 +1967,49 @@ pub(super) fn install_test_domain_execution(
         test_execution_revision(domain, nodes),
         routing,
     );
+}
+
+/// One record a domain keeps in motion until this node installs the revision it waits for, as a
+/// record whose partition moved does.
+pub(crate) struct RecordInMotion {
+    runtime: Runtime,
+    work: NodeQuiesceWorkGuard,
+}
+
+impl RecordInMotion {
+    /// Ends the application of `revision`, which installs `domain` on `runtime` with one record in
+    /// motion.
+    #[cfg(feature = "shuttle")]
+    pub(crate) fn installed_by(runtime: &Runtime, domain: &DomainName, revision: u64) -> Self {
+        let record = Self::run(runtime, domain);
+        runtime.record_applied_runtime_revision(revision, []);
+        record
+    }
+
+    /// Runs `domain` on `runtime` with one record in motion.
+    pub(crate) fn run(runtime: &Runtime, domain: &DomainName) -> Self {
+        install_test_domain_execution(
+            runtime,
+            domain,
+            test_event_relays(&["orders"]),
+            DomainRoutingSnapshot::default(),
+        );
+        let counters = runtime.node_quiesce_counters(
+            domain,
+            NodeRef::new(ModelKind::Junction, named::<ModelName>("route")),
+        );
+        Self {
+            runtime: runtime.clone(),
+            work: NodeQuiesceWorkGuard::begin(counters),
+        }
+    }
+
+    /// Ends the application of `revision`, which lets the record go on and leave the node.
+    pub(crate) fn apply(self, revision: u64) {
+        let Self { runtime, work } = self;
+        runtime.record_applied_runtime_revision(revision, []);
+        drop(work);
+    }
 }
 
 /// The revision of `domain` that schedules no node and commits `topology`, as the cluster commits
@@ -2745,7 +2893,7 @@ pub(crate) fn picked<T: Copy>(choices: &[T]) -> T {
 /// takes far fewer turns than the work it meets, so without them nearly every schedule finds that
 /// work where it waited as the race began, and none finds it further on.
 #[cfg(feature = "shuttle")]
-pub(super) async fn let_the_raced_work_go_on() {
+pub(crate) async fn let_the_raced_work_go_on() {
     use shuttle::rand::{Rng as _, thread_rng};
 
     const MOST_TURNS: usize = 64;

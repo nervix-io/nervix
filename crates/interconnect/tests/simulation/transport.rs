@@ -67,6 +67,8 @@ mod client_endpoints;
 mod connection_replacement;
 #[path = "entity_drop.rs"]
 mod entity_drop;
+#[path = "handoff_releases.rs"]
+mod handoff_releases;
 #[path = "link_state.rs"]
 mod link_state;
 #[path = "local_credentials.rs"]

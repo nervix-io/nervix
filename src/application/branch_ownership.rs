@@ -2,9 +2,10 @@
 //!
 //! Layer: control plane.
 //! - **Owns.** Registration of the interconnect handlers a partition's owner and its followers
-//!   answer, and which of their refusals say that this node runs no graph.
-//! - **Depends on.** The runtime's partition owner, its node's view, this node's own application
-//!   progress and the transport's typed requests.
+//!   answer, of the one that answers when this node did what can end a wait for a planned move,
+//!   and which of their refusals say that this node runs no graph.
+//! - **Depends on.** The runtime's partition owner, its node's view, its counts of what can end
+//!   such a wait, this node's own application progress and the transport's typed requests.
 //! - **Must not know.** A branch's key, eviction order or follower state.
 
 #![cfg_attr(
@@ -19,7 +20,7 @@ use error_stack::ResultExt as _;
 use nervix_interconnect::{
     BranchExchangeRefusal, BranchOwnershipRequest, BranchOwnershipResponse,
     BranchPublicationRequest, BranchPublicationResponse, BranchTablePageRequest,
-    RemoteOperationFailure,
+    HandoffReleasesRequest, RemoteOperationFailure,
 };
 
 use super::{AppError, completion::ApplicationProgressState, session_service::SessionServiceImpl};
@@ -89,6 +90,23 @@ impl SessionServiceImpl {
                     BranchOwnershipResponse {
                         result: answer.map_err(|failure| progress.branch_exchange_refusal(failure)),
                     }
+                }
+            })
+            .change_context(AppError::RegisterInterconnectRequestHandler)?;
+        // A question that an owner resting for a planned move could not decide waits for this
+        // answer at the node that asked it.
+        let service = self.clone();
+        self.inner
+            .interconnect
+            .register_handler::<HandoffReleasesRequest, _, _>(move |_context, request| {
+                let service = service.clone();
+                async move {
+                    let run = service.inner.cluster.local_incarnation();
+                    service
+                        .inner
+                        .runtime
+                        .answer_handoff_releases(run, request)
+                        .await
                 }
             })
             .change_context(AppError::RegisterInterconnectRequestHandler)

@@ -280,6 +280,13 @@
           "run": ["observed-handoff", "--nodes", "3"]
         },
         {
+          "id": "moved-partition",
+          "shard": 8,
+          "budget_minutes": 12,
+          "note": "new branches beginning while a drain moves the partition that owns them",
+          "run": ["moved-partition", "--nodes", "3"]
+        },
+        {
           "id": "paused-endpoint-1",
           "shard": 4,
           "budget_minutes": 12,
@@ -996,7 +1003,7 @@
         },
         {
           "id": "full-staging-1",
-          "shard": 8,
+          "shard": 10,
           "budget_minutes": 12,
           "note": "one node restarts in order while a materialized relay's saves wait for room in its snapshot staging area",
           "run": ["full-staging", "--nodes", "1"]

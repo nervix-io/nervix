@@ -366,6 +366,21 @@ fn codec_corpus_reaches_every_family_head() {
 }
 
 #[test]
+fn the_prometheus_endpoint_corpus_reaches_its_kinded_head() {
+    let input = include_bytes!(
+        "__fuzz__/canonical_round_trip_tests__bolero_model_roundtrip_canonical_plexus/corpus/\
+         prometheus-endpoint"
+    );
+    let model = Arbitrary::new(input, Domain::Plexus).model();
+    let Model::Endpoint(endpoint) = &model else {
+        panic!("the seed must generate an endpoint");
+    };
+    assert_eq!(endpoint.kind, nervix_models::EndpointKind::Prometheus);
+    let statement = Statement::Create(CreateStatement::new(Box::new(model), false));
+    assert_statement_round_trips(&ClientStatement::Server(statement));
+}
+
+#[test]
 fn bolero_model_roundtrip_canonical_plexus() {
     bolero::check!()
         .with_iterations(256)

@@ -172,9 +172,8 @@ impl<T> SeatOccupancy<T> {
             ) => SeatAdmission::Through(binding),
             (Self::Reseated { .. }, EndpointType::Websockets) => SeatAdmission::Reseated,
             (Self::Departed { .. }, EndpointType::Websockets)
-            | (Self::Vacated, EndpointType::Http | EndpointType::Websockets) => {
-                SeatAdmission::Ended
-            }
+            | (Self::Vacated, EndpointType::Http | EndpointType::Websockets)
+            | (_, EndpointType::Prometheus) => SeatAdmission::Ended,
         }
     }
 }
@@ -416,12 +415,20 @@ impl<T> Clone for EndpointIntakeRoute<T> {
 
 impl<T> EndpointIntakeRoute<T> {
     pub(crate) fn endpoint_type(&self) -> EndpointType {
-        self.declaration.definition.kind.endpoint_type()
+        self.declaration.definition.endpoint_type()
     }
 
     pub(crate) fn signaling_protocol(&self) -> Option<&Arc<CompiledSignalingProtocol>> {
-        let installed = self.declaration.definition.kind.signaling_protocol()?;
+        let installed = self.declaration.definition.signaling_protocol()?;
         Some(installed.compiled())
+    }
+
+    /// The domain's measurements are served from the registry retained by the resolved route.
+    pub(crate) fn prometheus_registry(&self) -> Option<&prometheus::Registry> {
+        self.declaration
+            .definition
+            .prometheus_registry()
+            .map(StdArc::as_ref)
     }
 
     /// The domain that declares this route.
@@ -458,6 +465,7 @@ impl<T> EndpointIntakeRoute<T> {
         match client {
             EndpointType::Websockets if answers_ended && !answers_remain => Vec::new(),
             EndpointType::Websockets | EndpointType::Http => handoffs,
+            EndpointType::Prometheus => Vec::new(),
         }
     }
 
@@ -939,11 +947,7 @@ impl<T> EndpointRouteTable<T> {
                 if revision.keeps(host, domain) {
                     let previous = &route.declaration.definition;
                     let definition = match definitions.definition(path, domain) {
-                        Some(next)
-                            if next.kind.endpoint_type() == previous.kind.endpoint_type() =>
-                        {
-                            next
-                        }
+                        Some(next) if next.endpoint_type() == previous.endpoint_type() => next,
                         Some(_) | None => previous,
                     };
                     staying.declare(path, domain, definition);
@@ -990,6 +994,7 @@ impl<T> EndpointRouteTable<T> {
         let mut left = None;
         if self.held.admits(&listed.key.host, listed.seat.identity())
             && let Some(definition) = self.published.definition(&listed.key, listed.domain())
+            && definition.endpoint_type() != EndpointType::Prometheus
         {
             let definition = definition.clone();
             if let Some(opened_with) = &listed.opened_with

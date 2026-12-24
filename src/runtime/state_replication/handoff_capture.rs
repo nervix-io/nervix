@@ -49,7 +49,7 @@ impl Runtime {
         self.verify_local_handoff_schedule(domain, &member, base_schedule_fingerprint)?;
         match selection {
             nervix_interconnect::OwnershipHandoffSelection::Unit => {
-                self.capture_frozen_ownership_handoff_state(domain, entity, unit)
+                self.capture_frozen_ownership_handoff_state(coordination, domain, entity, unit)
                     .await
             }
             nervix_interconnect::OwnershipHandoffSelection::IngestorUnits {
@@ -70,6 +70,7 @@ impl Runtime {
 
     async fn capture_frozen_ownership_handoff_state(
         &self,
+        coordination: &CoordinationIdentity,
         domain: &DomainName,
         entity: &NodeRef,
         unit: nervix_models::Unit,
@@ -91,16 +92,9 @@ impl Runtime {
                 None
             } else {
                 Some(
-                    self.checkpoint_parametrizer_partition(
-                        &nervix_models::DomainNodeRef::node_in(
-                            domain.clone(),
-                            entity.kind,
-                            entity.identifier.clone(),
-                        ),
-                        unit,
-                    )
-                    .await
-                    .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?,
+                    self.copy_parametrizer_partition_for_move(coordination, domain, entity, unit)
+                        .await
+                        .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?,
                 )
             }
         } else if entity.kind.is_processor() {

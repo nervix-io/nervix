@@ -1,4 +1,4 @@
-//! HTTP and WebSocket endpoint controls.
+//! Browser controls for endpoint declarations.
 //!
 //! Layer: edges.
 //!
@@ -61,6 +61,13 @@ pub(super) fn EndpointEditor(
                         signals.endpoint.update(|draft| draft.select_websockets());
                         signals.edit();
                     }>"WEBSOCKETS"</button>
+                <button type="button" data-kind="prometheus"
+                    class:active=move || signals.endpoint.get().endpoint_type() == Some(EndpointType::Prometheus)
+                    disabled=pending
+                    on:click=move |_| {
+                        signals.endpoint.update(|draft| draft.select_prometheus());
+                        signals.edit();
+                    }>"PROMETHEUS"</button>
             </div>
         </fieldset>
         <Show when=move || signals.endpoint.get().endpoint_type() == Some(EndpointType::Websockets) fallback=|| ()>

@@ -736,6 +736,7 @@ entity = "MYSQL TABLE EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/mysql_emission.feature", scenario = "MySQL emitter handles insert conflicts with <conflict_action>" },
   { feature = "tests/features/runtime/mysql_declarations.feature", scenario = "MySQL declarations preserve qualified names and conflict choices on <nodes> nodes" },
+  { feature = "tests/features/runtime/sql_decimal_emission.feature", scenario = "<database> writes exact decimal values and JSON text, and refuses rows beyond the column's digits" },
 ]
 
 [[capability]]
@@ -1037,6 +1038,7 @@ capability = "ON CONFLICT DO UPDATE"
 entity = "POSTGRES TABLE EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/postgres_emission.feature", scenario = "Postgres emitter handles insert conflicts with <conflict_action>" },
+  { feature = "tests/features/runtime/sql_decimal_emission.feature", scenario = "PostgreSQL writes exact numeric values and arrays, and refuses rows beyond the column's digits" },
 ]
 
 [[capability]]

@@ -3,9 +3,10 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Coverage of which coordinator may keep a hold here and how long another waits for it,
-//!   of a release that waits for its settled revision and for the committed placement, of the
-//!   reconciliation that ends the holds of former coordinators, of a dropped coordinator that settles
-//!   its proposed move first, and of the end of the leadership a move is coordinated under.
+//!   of a release that waits for its settled revision and for the committed placement, on a
+//!   stopping node too, of the reconciliation that ends the holds of former coordinators, of a
+//!   dropped coordinator that settles its proposed move first, and of the end of the leadership a
+//!   move is coordinated under.
 //! - **Depends on.** The hold's control plane, the entity gate of a running domain and the server
 //!   test fixture.
 //! - **Must not know.** Connector implementations or how a move's state travels.
@@ -342,6 +343,41 @@ async fn a_settled_release_waits_until_this_node_runs_the_committed_placement() 
             .running_unit_owners(&fixture.domain, &fixture.targets),
         Some(committed.placement.unit_owners(&fixture.targets))
     );
+    fixture.remove();
+}
+
+/// A stopping node saves what it holds once its service work has ended. A record the hold keeps
+/// back is part of that, and moves on only when the hold ends.
+#[nervix_primitives::test]
+async fn a_settled_release_ends_the_hold_of_a_stopping_node_that_runs_the_committed_placement() {
+    let fixture = HeldJunction::build().await;
+    let coordination = fixture.local_coordination();
+    fixture.engage(&coordination).await;
+    fixture
+        .take_up(&coordination)
+        .assured("the leader reads the drain of its own hold");
+    let elsewhere: ClusterNodeName = named("elsewhere");
+    let settled_at = fixture.commit_move_to(&elsewhere).await;
+    fixture.service.inner.service_tasks.stop();
+    fixture.service.inner.service_tasks.wait_stopped().await;
+
+    fixture
+        .service
+        .release_local_entity_gate(&coordination, &fixture.domain, Some(settled_at))
+        .await
+        .assured("the node takes the release");
+    fixture.let_waits_look_again().await;
+    assert!(
+        fixture.is_held(&coordination),
+        "the source stays held until this node runs the move its state was captured for"
+    );
+
+    fixture
+        .service
+        .apply_current_cluster_state()
+        .await
+        .assured("this node applies the committed move");
+    fixture.wait_until_ended(&coordination).await;
     fixture.remove();
 }
 

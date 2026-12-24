@@ -4359,25 +4359,29 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 See the [WEBSOCKETS ENDPOINT capability and mirror reference](connector-capabilities.md#websockets-endpoint-ingest).
 <!-- connector-matrix:ingest-websockets-endpoint:end -->
 
-This is how Nervix receives inbound HTTP requests and WebSocket connections on its own server-side
-endpoints. Declare the endpoint kind in its head:
+Nervix receives inbound HTTP requests and WebSocket connections on its server endpoints. A
+Prometheus endpoint serves measurements from its domain. The declaration names its kind in the head.
 
 ```text
 CREATE [IF NOT EXISTS] HTTP ENDPOINT <name> ON <vhost> PATH '<path>';
 CREATE [IF NOT EXISTS] WEBSOCKETS ENDPOINT <name> ON <vhost> PATH '<path>'
   [WITH SIGNALING PROTOCOL <protocol>];
+CREATE [IF NOT EXISTS] PROMETHEUS ENDPOINT <name> ON <vhost> PATH '<path>';
 ```
 
 The path starts with `/`. Only the WebSockets endpoint body accepts a signaling protocol.
 `SHOW CREATE ENDPOINT <name>` renders the same kinded declaration, and `DESCRIBE ENDPOINT <name>`
-reports `kind: HTTP ENDPOINT` or `kind: WEBSOCKETS ENDPOINT`. Inspection and deletion address an
-endpoint by name with `SHOW CREATE ENDPOINT`, `DESCRIBE ENDPOINT`, or `DROP ENDPOINT`.
+reports the declared kind. Inspection and deletion address an endpoint by name with
+`SHOW CREATE ENDPOINT`, `DESCRIBE ENDPOINT`, or `DROP ENDPOINT`.
 
 An `HTTP ENDPOINT` ingestor reads an `HTTP ENDPOINT`, and a `WEBSOCKETS ENDPOINT` ingestor reads a
 `WEBSOCKETS ENDPOINT`; completion after `FROM` offers only endpoints of that kind. An endpoint of
 the other kind is refused when the statement is applied, with a message such as
 `requires a HTTP ENDPOINT, but endpoint 'stream' is WEBSOCKETS ENDPOINT`. Both ingestor heads take
 the same body.
+
+Prometheus takes no ingestor binding. To configure the address and scrape it, see
+[Domain Prometheus endpoints](metrics-and-observability.md#domain-prometheus-endpoints).
 
 Both endpoint entities accept `MODE NO ACK` or `MODE ACK MAX <n> ACK TIMEOUT <duration>`.
 The ACK window is explicit: `MAX` is 1–65,535 outstanding requests per ingestor on each node,

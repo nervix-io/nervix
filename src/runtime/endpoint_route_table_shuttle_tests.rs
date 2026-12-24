@@ -53,13 +53,15 @@ fn key(path: &str) -> HttpRouteKey {
 }
 
 fn endpoint(endpoint_type: EndpointType) -> RoutedEndpoint {
-    let kind = match endpoint_type {
-        EndpointType::Http => nervix_models::EndpointKind::Http,
-        EndpointType::Websockets => nervix_models::EndpointKind::Websockets {
+    match endpoint_type {
+        EndpointType::Http => RoutedEndpoint::Http,
+        EndpointType::Websockets => RoutedEndpoint::Websockets {
             signaling_protocol: None,
         },
-    };
-    RoutedEndpoint { kind }
+        EndpointType::Prometheus => {
+            RoutedEndpoint::Prometheus(nervix_primitives::sync::StdArc::default())
+        }
+    }
 }
 
 /// The request or frame that `route` lets through its one seat.

@@ -544,12 +544,13 @@ again. The first scheduling pass delay derives from the gossip round. Failure de
 its first health round immediately. Membership starts its first pass as soon as its inputs are
 available. Derived values have no independent flag.
 
-Gate release and engagement retries and restore conversion admission have their own
-`--control-plane-*` capabilities. Their defaults are 100ms for gate release and engagement, and a
-30s restore conversion wait retried every 50ms. A change to the Raft heartbeat changes none of them.
-Backups wait for the domain's lease and local alteration guard to become available within each
-cut's budget. After the cut, a section waits for a stream while its owner is live.
-[The Quiesced Cut](backup-and-restore-architecture.md#the-quiesced-cut)
+Gate release and engagement retries have their own `--control-plane-*` capabilities. Their defaults
+are 100ms, and a change to the Raft heartbeat changes neither. Backups wait for the domain's lease
+and local alteration guard to become available within each cut's budget. After the cut, a section
+waits for a stream while its owner is live.
+[The Quiesced Cut](backup-and-restore-architecture.md#the-quiesced-cut) A backup and a restore wait
+for room in a node's staging area. No setting limits that wait.
+[Staging Room](backup-and-restore.md#staging-room)
 A clock-progress delivery, a receiver's clock attachment, a subscription's interest check and a
 joining node's clock probe that fail on the way are sent again on the interconnect's retry back-off
 as soon as a connection can carry them. [Sending A Request Again](./interconnect.md#sending-a-request-again)
@@ -1264,7 +1265,7 @@ environment variable, formed by uppercasing the option and replacing hyphens wit
 | `--state-replica-catch-up-concurrency` | 16 | Checkpoint fetches admitted in one catch-up round |
 | `--state-replica-catch-up-pages-per-pass` | 64 | Catalog pages visited in one catch-up round |
 | `--state-replica-retained-catalog-removals` | 1024 | Catalog removals retained for incremental replication |
-| `--runtime-snapshot-staging-bytes` | smaller of 128GiB and temporary volume capacity | Concurrent temporary snapshot staging quota |
+| `--runtime-snapshot-staging-bytes` | smaller of 128GiB and temporary volume capacity | Size of the node's [staging area](backup-and-restore.md#staging-room), which the temporary files of backups, restores and copied state share. An operation that needs room waits for it, and only one that needs more than the whole area is refused |
 | `--runtime-event-capacity` | 256 | Runtime events retained for a lagging observer |
 | `--runtime-wasm-recovery-capacity` | 32 | Guest-state recovery requests awaiting a decision |
 | `--runtime-immediate-flush-minimum` | 100us | Minimum timer interval for immediate branch flushes |
