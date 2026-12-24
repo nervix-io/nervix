@@ -24,17 +24,17 @@ Feature: SYNC saves and copies what a domain remembers on request, and answers o
     # Where to save and who must have it are both part of the statement, and neither has a default.
     # The owner has its state in memory already, so IN MEMORY TO OWNER asks for nothing.
     And each of these Plexus statements is refused with its diagnostic
-      | statement                                     | diagnostic                                                                  |
-      | SYNC;                                         | expected DURABLE \| IN MEMORY, found end of input                           |
-      | SYNC DURABLE;                                 | expected TO, found end of input                                             |
-      | SYNC IN MEMORY;                               | expected TO, found end of input                                             |
-      | SYNC TO OWNER;                                | expected DURABLE \| IN MEMORY, found TO                                     |
-      | SYNC DURABLE TO;                              | expected OWNER \| ALL REPLICAS \| replica_count, found end of input         |
-      | SYNC DURABLE TO 1;                            | expected REPLICAS, found end of input                                       |
-      | SYNC DURABLE TO 0 REPLICAS;                   | SYNC counts at least 1 replica; write TO OWNER for a save without a copy    |
-      | SYNC IN MEMORY TO OWNER;                      | expected ALL REPLICAS \| replica_count, found OWNER                         |
-      | SYNC DURABLE TO OWNER ENFORCE AFTER 5s;       | CANCEL AFTER                                                                |
-      | SYNC DURABLE TO OWNER WHERE tenant = 'acme';  | CANCEL AFTER                                                                |
+      | statement                                    | diagnostic                                                               |
+      | SYNC;                                        | expected DURABLE \| IN MEMORY, found end of input                        |
+      | SYNC DURABLE;                                | expected TO, found end of input                                          |
+      | SYNC IN MEMORY;                              | expected TO, found end of input                                          |
+      | SYNC TO OWNER;                               | expected DURABLE \| IN MEMORY, found TO                                  |
+      | SYNC DURABLE TO;                             | expected OWNER \| ALL REPLICAS \| replica_count, found end of input      |
+      | SYNC DURABLE TO 1;                           | expected REPLICAS, found end of input                                    |
+      | SYNC DURABLE TO 0 REPLICAS;                  | SYNC counts at least 1 replica; write TO OWNER for a save without a copy |
+      | SYNC IN MEMORY TO OWNER;                     | expected ALL REPLICAS \| replica_count, found OWNER                      |
+      | SYNC DURABLE TO OWNER ENFORCE AFTER 5s;      | CANCEL AFTER                                                             |
+      | SYNC DURABLE TO OWNER WHERE tenant = 'acme'; | CANCEL AFTER                                                             |
     # Nothing runs in a domain that was not started, so there is nothing to save.
     And these Plexus commands fail with "domain '{{domain}}' is not running: SYNC saves what a running domain holds"
       """
@@ -45,7 +45,7 @@ Feature: SYNC saves and copies what a domain remembers on request, and answers o
       START;
       """
     And each of these Plexus statements is refused with its diagnostic
-      | statement                                     | diagnostic                                                                                       |
+      | statement                                     | diagnostic                                                                                         |
       | SYNC DURABLE TO 2 REPLICAS;                   | SYNC asks for 2 replicas of every partition, and the cluster keeps 1 (RUNTIME_STATE_REPLICA_COUNT) |
       | SYNC IN MEMORY TO 2 REPLICAS CANCEL AFTER 1s; | SYNC asks for 2 replicas of every partition, and the cluster keeps 1 (RUNTIME_STATE_REPLICA_COUNT) |
     And these Plexus commands are executed on the leader node
@@ -53,10 +53,10 @@ Feature: SYNC saves and copies what a domain remembers on request, and answers o
       ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 0;
       """
     And each of these Plexus statements is refused with its diagnostic
-      | statement                                     | diagnostic                                                                                       |
-      | SYNC DURABLE TO ALL REPLICAS;                 | SYNC asks for all replicas, and the cluster keeps none (RUNTIME_STATE_REPLICA_COUNT is 0)        |
-      | SYNC IN MEMORY TO ALL REPLICAS;               | SYNC asks for all replicas, and the cluster keeps none (RUNTIME_STATE_REPLICA_COUNT is 0)        |
-      | SYNC IN MEMORY TO 1 REPLICAS;                 | SYNC asks for 1 replicas of every partition, and the cluster keeps 0 (RUNTIME_STATE_REPLICA_COUNT) |
+      | statement                       | diagnostic                                                                                         |
+      | SYNC DURABLE TO ALL REPLICAS;   | SYNC asks for all replicas, and the cluster keeps none (RUNTIME_STATE_REPLICA_COUNT is 0)          |
+      | SYNC IN MEMORY TO ALL REPLICAS; | SYNC asks for all replicas, and the cluster keeps none (RUNTIME_STATE_REPLICA_COUNT is 0)          |
+      | SYNC IN MEMORY TO 1 REPLICAS;   | SYNC asks for 1 replicas of every partition, and the cluster keeps 0 (RUNTIME_STATE_REPLICA_COUNT) |
     # A refused statement leaves nothing waiting behind.
     And these Plexus commands are executed on the leader node
       """

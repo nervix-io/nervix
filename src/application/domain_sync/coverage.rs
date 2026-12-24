@@ -25,6 +25,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use meticulous::OptionExt as _;
 use nervix_consensus::CommittedDomain;
 use nervix_models::{
     CheckpointLineage, ClusterNodeIncarnation, ClusterNodeName, DomainSchedule, DomainStatus,
@@ -401,11 +402,16 @@ impl SyncCoverage {
             return 1;
         };
         let now = schedule.partition_epoch_of(parametrizer).get();
-        // A lower number belongs to another parametrizer that took the name of a dropped one, and the
-        // keys of the dropped one went with it.
-        let begun_since = now.checked_sub(requested.number).unwrap_or(0);
-        let already_moving = u64::from(requested.keys_move);
-        begun_since.saturating_add(already_moving).saturating_add(1)
+        // A lower number belongs to a parametrizer created since the request under the name of a
+        // dropped one, and the keys of the dropped one went with it.
+        let Some(begun_since) = now.checked_sub(requested.number) else {
+            return 1;
+        };
+        // The questions of the request itself, asked twice when keys were moving at that time.
+        let at_request = if requested.keys_move { 2 } else { 1 };
+        begun_since
+            .checked_add(at_request)
+            .assured("a domain commits far fewer than 2^64 changes of one parametrizer's count")
     }
 
     /// Begins another round for every graph node whose keys may have slipped between two saves of the
@@ -415,7 +421,10 @@ impl SyncCoverage {
         let mut begun = false;
         for node in self.nodes.values_mut() {
             if node.round < node.rounds_needed {
-                node.round = node.round.saturating_add(1);
+                node.round = node
+                    .round
+                    .checked_add(1)
+                    .verified("a round below the number of rounds needed has a next one");
                 begun = true;
             }
         }

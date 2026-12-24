@@ -133,6 +133,14 @@ pub enum PartitionSyncLevel {
 /// Why the cluster's replica count can never meet a `SYNC`, so the request is refused at once
 /// instead of waiting for copies nobody will make.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "holding the replicas a SYNC asks for against those the cluster keeps is a pure \
+                  refusal"
+    )
+)]
 pub enum SyncReplicasError {
     #[error(
         "SYNC asks for {asked} replicas of every partition, and the cluster keeps {kept} \
