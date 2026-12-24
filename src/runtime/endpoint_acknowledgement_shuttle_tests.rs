@@ -126,12 +126,7 @@ fn ending_a_retained_intake_resolves_its_held_response_and_preserves_replacement
         };
         let declared = DomainRoutes {
             visibility: RouteVisibility::Published,
-            definitions: HashMap::from_iter([(
-                key.clone(),
-                RoutedEndpoint {
-                    kind: nervix_models::EndpointKind::Http,
-                },
-            )]),
+            definitions: HashMap::from_iter([(key.clone(), RoutedEndpoint::Http)]),
         };
         routes.install_revision(&RevisionRoutes {
             domains: BTreeMap::from([(domain.clone(), declared)]),
