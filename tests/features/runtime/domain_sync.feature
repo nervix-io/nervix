@@ -568,6 +568,83 @@ Feature: SYNC saves and copies what a domain remembers on request, and answers o
       relay payments: reached, 2 asked
       """
 
+  # A filter keeps the first payment of beta from the guest, so the guest has saved nothing for beta
+  # yet. There is nothing to copy of it then, and the servers that keep copies lack nothing. The
+  # guest's first save for beta is one like any other.
+  @domain_sync_guest_without_save
+  Scenario Outline: A SYNC <level> does not wait for a guest that has saved nothing yet on <cluster_size> nodes
+    Given runtime replication is configured with replica count <kept> and snapshot interval "10h"
+    And a <cluster_size> node nervix cluster is started
+    And node "node-1" has state-counting WASM processor fixture resource directory "guest_module"
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE RESOURCE guests;
+      UPLOAD RESOURCE guests VERSION '{{guest_module}}';
+      CREATE SCHEMA payment ( tenant STRING, payment_id I64 );
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE SCHEMA counted_event ( tenant STRING OPTIONAL, note STRING OPTIONAL );
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY payments SCHEMA payment PARAMETRIZED BY tenants;
+      CREATE RELAY counted_events SCHEMA counted_event PARAMETRIZED BY tenants;
+      CREATE CLIENT PRODUCER INGESTOR intake FROM SCHEMA payment
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO payments INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE WASM PROCESSOR counting_guest FROM payments FILTER WHERE input.payment_id > 0
+        USING RESOURCE guests VERSION 1 FILE 'processors/filter_even.wasm'
+        MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096
+        PARAMETRIZED BY tenants
+        TO counted_events SET tenant = branch.tenant, note = coalesce(note, "even");
+      START;
+      """
+    And client "operator" is connected to the leader node
+    When client "operator" opens producer "payments" on ingestor "intake" expecting fields "tenant STRING, payment_id I64"
+    And producer "payments" submits batch "first" with rows
+      | tenant | payment_id |
+      | alpha  | 1          |
+      | beta   | 0          |
+    Then batch "first" completes
+    When client "operator" begins this Plexus command request in the background
+      """
+      SYNC <level>;
+      """
+    Then within "60s" the background command request of client "operator" ends
+    And the typed sync report is
+      """
+      domain: {{domain}}
+      level: <level>
+      ending: reached
+      ingestor intake: reached, <asked> asked
+      parametrizer tenants: reached, <asked> asked
+      wasm_processor counting_guest: reached, <asked> asked
+      """
+    When producer "payments" submits batch "second" with rows
+      | tenant | payment_id |
+      | beta   | 1          |
+    Then batch "second" completes
+    When client "operator" begins this Plexus command request in the background
+      """
+      SYNC <level>;
+      """
+    Then within "60s" the background command request of client "operator" ends
+    And the typed sync report is
+      """
+      domain: {{domain}}
+      level: <level>
+      ending: reached
+      ingestor intake: reached, <asked> asked
+      parametrizer tenants: reached, <asked> asked
+      wasm_processor counting_guest: reached, <asked> asked
+      """
+
+    Examples:
+      | cluster_size | kept | asked | level                 |
+      | 1            | 0    | 0     | DURABLE TO OWNER      |
+      | 3            | 1    | 1     | DURABLE TO 1 REPLICAS |
+
   # The statement takes no lock, so nothing here waits for it and nothing here calls it off. It
   # covers what the domain had when it was asked: a node dropped meanwhile needs no copy, and one
   # created meanwhile is left to the next SYNC. A deduplicator whose key changes starts over with

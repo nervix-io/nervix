@@ -566,6 +566,10 @@ The leader runs every `SYNC`, so another node answers `known to the leader` ther
 What a partition waits for is what its owner said last. The leader keeps showing it while it cannot
 reach that server, until the server answers again or the cluster no longer sees it as live.
 
+A replica counts from its confirmation until the cluster no longer sees it as live. One that is lost
+just before the answer may therefore still be counted, like one that is lost right after it. A
+replica stores its copy before it confirms, so one that only restarts still has it.
+
 While the keys of a repartitioned parametrizer move to their new partitions, the partitions they
 leave are covered as well. A key could move from a partition that has not saved it yet to one that
 already did, so the statement then asks the partitions once more. A key that moves after the answer

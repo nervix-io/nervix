@@ -406,9 +406,10 @@ async fn a_server_saves_its_part_of_a_unit_every_server_runs_whatever_the_first_
 /// A processor without a parametrizer tells its replicas of its one branch as the branch appears,
 /// before the list that names it is stored. An enforced stop that finds the processor at work cuts it
 /// off without another save, and the next start goes on with the list this server still has in
-/// memory. The sync finds a list the replicas were told of and no disk has.
+/// memory. Nothing changes that list any more, so the start has to store it. A sync would otherwise
+/// answer for a list that no disk has.
 #[nervix_primitives::test]
-async fn a_sync_stores_the_list_an_enforced_stop_left_in_memory_alone() {
+async fn a_list_that_an_enforced_stop_left_in_memory_alone_is_stored_once_a_sync_answers() {
     let server = SyncedServer::start(OWNER).await;
     server.install(&[]).await;
     server.work().await;
@@ -425,7 +426,7 @@ async fn a_sync_stores_the_list_an_enforced_stop_left_in_memory_alone() {
     let stored = server.stored(&ledger, RuntimeStateKind::BranchLru);
     assert!(
         stored >= Some(told),
-        "the replicas were told of {told:?}, and the sync stored {stored:?}"
+        "the replicas were told of {told:?}, and the disk holds {stored:?}"
     );
 }
 

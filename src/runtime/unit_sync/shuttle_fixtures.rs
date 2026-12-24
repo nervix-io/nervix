@@ -62,6 +62,7 @@ use crate::{
         spawn_processor_node_runtime_with_handoffs,
         state_replication::{FollowedEntity, InProcessOwner},
         string_branch_key,
+        test_fixtures::FreezingMove,
     },
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
@@ -411,6 +412,18 @@ impl CheckedServer {
             .handoff()
             .await
             .expect("the unit hands its branches over")
+    }
+
+    /// Begins a planned move of the unit, which freezes the unit once it has no work left.
+    pub(super) async fn begin_move(&self) -> FreezingMove {
+        let unit = DomainNodeUnitRef::new(self.unit.node.in_domain(&self.domain), self.unit.unit);
+        loop {
+            task::consume_budget().await;
+            if let Some(begun) = FreezingMove::begin(&self.runtime, &unit) {
+                return begun;
+            }
+            task::yield_now().await;
+        }
     }
 
     /// Follows `plan`, which gives the unit another owner or other replicas, in the order in which a

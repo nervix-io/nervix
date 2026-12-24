@@ -1387,7 +1387,7 @@ mod owner_question;
 
 use entrypoint::{refuse_batch_for_stop, refuse_unnamed_batch};
 use list_saves::wait_for_asked_list_save;
-pub(super) use list_saves::{save_asked_branch_list, save_branch_list};
+pub(super) use list_saves::{save_branch_list, save_restored_branch_list};
 use owner_question::{OwnerQuestion, ReportedActivity, RouteBranch};
 
 impl BranchExecutionRuntime {

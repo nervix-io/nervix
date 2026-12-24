@@ -261,7 +261,8 @@ impl Runtime {
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "a sync asks the store once for the list a unit counts as saved"
+            reason = "a unit that restored its list, or a sync of an ingestor without a reader, \
+                      asks the store for the list once"
         )
     )]
     pub(in crate::runtime) fn stores_branch_list(

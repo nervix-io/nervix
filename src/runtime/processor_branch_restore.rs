@@ -40,7 +40,7 @@ use error_stack::ResultExt as _;
 use nervix_execution::CapacityWaits;
 
 use super::{
-    branch_runtime::save_branch_list,
+    branch_runtime::save_restored_branch_list,
     capacity_attempt::CapacityAttempt,
     reorderer::held_copy::{report_continued_branches, report_lost_branches},
     *,
@@ -331,7 +331,7 @@ impl InstalledBranches {
     /// is sent only what this process published. Branches that take no input do not change their
     /// lifecycle, so a replica assigned since the process started would keep nothing of them until
     /// their next input. The lifecycle a previous task of the unit in this process published is
-    /// neither stored nor published again.
+    /// neither stored nor published again, unless the task was cut off before it stored it.
     ///
     /// A lifecycle that the replicas may not have been told of before counts as changed: the unit's
     /// next periodic snapshot tells them, which is no sooner than they are to hear of a key it no
@@ -350,7 +350,7 @@ impl InstalledBranches {
         if offered != instances.version() {
             return;
         }
-        if let Err(error) = save_branch_list(
+        if let Err(error) = save_restored_branch_list(
             &context.runtime_handle,
             &context.domain,
             template,

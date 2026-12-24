@@ -214,6 +214,47 @@ async fn a_sync_beside_a_move(store: CheckStore) {
     server.stop().await;
 }
 
+/// A planned move freezes the unit while a sync has it save, and is given up.
+///
+/// Nothing saved before the move stands once the move has begun, because the unit's branches then
+/// publish what they hand over instead of what they hold. The sync goes on once the move is given
+/// up, and ends with everything the unit had answered as it began. One that counted an earlier save
+/// would report what the move could have emptied, and one that missed the end of the move would wait
+/// for good.
+#[test]
+fn shuttle_a_sync_saves_again_after_a_move_that_is_given_up() {
+    explore(a_sync_beside_a_move_that_is_given_up);
+}
+
+async fn a_sync_beside_a_move_that_is_given_up(store: CheckStore) {
+    let OwnedUnit { server, input } = OwnedUnit::start(&store, &[], None);
+    let answered = AnsweredUsers::default();
+    input.send("acme", 1, &answered).await;
+    let sync = task::spawn({
+        let server = server.clone();
+        let answered = answered.clone();
+        async move { save_what_was_answered(&server, &answered).await }
+    });
+    let_the_raced_work_go_on().await;
+    let planned = server.begin_move().await;
+    let_the_raced_work_go_on().await;
+    let saved_before_the_move = sync.is_finished();
+    planned.give_up();
+    let saved = sync
+        .await
+        .assured("a panicking check task fails its Shuttle execution");
+    if saved_before_the_move {
+        assert_eq!(
+            server.runtime.replicas_of_saved(&saved, None).await,
+            None,
+            "a move ends what was saved before it, even one that is given up"
+        );
+    }
+    save_what_was_answered(&server, &answered).await;
+    server.stop().await;
+    server.assert_stores(&answered.by_now());
+}
+
 /// The unit's replicas change while a sync has it save. The owner replaces the unit's writers and
 /// goes on in the same history.
 ///

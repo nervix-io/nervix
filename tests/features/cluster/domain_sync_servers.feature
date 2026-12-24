@@ -234,6 +234,68 @@ Feature: SYNC waits for a server that is down and never claims a safety it did n
       """
     And within "60s" client "observer" sees window "payment_window" hold 2 rows
 
+  # Every server runs a part of an endpoint and saves it for itself. The cluster numbers the runs of
+  # such an endpoint by its first server alone. When that server starts again, the other servers still
+  # have what they had, and the statement asks them for nothing else.
+  @domain_sync_first_server_restarted
+  Scenario: A SYNC covers the part of an endpoint on every server after the first server started again
+    Given a 3 node nervix-server process cluster is started with state snapshot interval "10h"
+    And the server process cluster is configured with these Plexus commands
+      """
+      ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 5m;
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA payment (tenant STRING, payment_id STRING);
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE SCHEMA payment_count (tenant STRING, count I64);
+      CREATE WIRE JSON SCHEMA payment_wire MODE STRICT (tenant string, payment_id string);
+      CREATE WIRE JSON CODEC payment_codec FROM WIRE SCHEMA payment_wire TO SCHEMA payment;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY payments SCHEMA payment PARAMETRIZED BY tenants;
+      CREATE RELAY payment_counts SCHEMA payment_count PARAMETRIZED BY tenants;
+      CREATE VHOST edge sync-servers-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT payment_ingress ON edge PATH '/payments';
+      CREATE HTTP ENDPOINT INGESTOR payments_in FROM payment_ingress MODE ACK MAX 8 ACK TIMEOUT 30s
+        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING payment_codec
+        TO payments INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE WINDOW PROCESSOR payment_window FROM payments
+        WIDTH 100 MESSAGES 1h DURATION STEP 100 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY tenants
+        TO payment_counts SET tenant = FIRST(input.tenant), count = COUNT(input.payment_id);
+      START;
+      """
+    When server process node "node-1" eventually acknowledges http payload with host "sync-servers-{{test_id}}.example.com" path "/payments"
+      """
+      {"tenant":"alpha","payment_id":"paid-1"}
+      """
+    And server process node "node-2" eventually acknowledges http payload with host "sync-servers-{{test_id}}.example.com" path "/payments"
+      """
+      {"tenant":"beta","payment_id":"paid-1"}
+      """
+    And server process node "node-1" receives SIGKILL
+    Then server process node "node-1" is terminated by SIGKILL
+    When server process node "node-1" restarts from its existing database
+    And server process node "node-1" eventually acknowledges http payload with host "sync-servers-{{test_id}}.example.com" path "/payments"
+      """
+      {"tenant":"gamma","payment_id":"paid-1"}
+      """
+    # The server that led the cluster may be the one that was killed.
+    Given the server process cluster leader is saved as placeholder "leader"
+    And client "operator" is connected to server process node "{{leader}}"
+    When client "operator" begins this Plexus command request in the background
+      """
+      SYNC DURABLE TO OWNER;
+      """
+    Then within "60s" the background command request of client "operator" ends
+    And the typed sync report is
+      """
+      domain: {{domain}}
+      level: DURABLE TO OWNER
+      ending: reached
+      ingestor payments_in: reached, 0 asked, on 3 servers
+      parametrizer tenants: reached, 0 asked
+      window_processor payment_window: reached, 0 asked
+      """
+
   # A disk that failed once can no longer promise anything, so the server that has it stops. The
   # statement must not answer that the state is on that disk.
   @domain_sync_disk_failure
