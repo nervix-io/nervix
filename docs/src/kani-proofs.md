@@ -100,6 +100,7 @@ The registered families cover the decisions listed below.
 | Relay byte budget and publication keys | `nervix-relay-channel` | `relay-exact-fit`, `relay-admission-precedence`, `relay-budget-word-encoding`, `relay-budget-word-decoding`, `relay-inline-reservation`, `relay-inline-head-grant`, `relay-inline-return-charge`, `relay-slot-key-encoding`, `relay-slot-key-decoding` | Full width: every `u64` limit, charge, weight and budget word, every `usize` waiter count, every `u32` slot index and every generation below 2^31 | [Standalone weighted relay channel](./data-plane-concurrency.md#standalone-weighted-relay-channel) |
 | Bounded writes | `nervix-bounded-write` | `bounded-write-accept`, `bounded-write-refuse`, `bounded-write-outcome`, `bounded-write-sticky-example` | Bounded sequences: up to three writes of zero to four arbitrary bytes under limits of one to twelve bytes, with every encoder result | [Value Models](./wire-schema-binding.md#value-models) |
 | Replica checkpoint progress | `nervix-checkpoint-replication` | `replica-progress-report`, `replica-progress-holding`, `replica-progress-awaiting` | Bounded sequences of up to four reports over three replica identities, every membership, full-width `u64` revisions | [Checkpoint replication](./data-plane-concurrency.md#checkpoint-replication) |
+| Replica readiness | `nervix-checkpoint-replication` | `replica-readiness-order`, `replica-readiness-run` | Full width: one event from every record an owner can have of a replica, with every `u64` run and every `u64` number of an answer | [Whether a replica takes offers](./data-plane-concurrency.md#whether-a-replica-takes-offers) |
 | Whole-unit durations | `nervix-duration-interchange` | `duration-write-` and `duration-read-` for `nanoseconds`, `microseconds`, `milliseconds` and `seconds` | Full width: every `i64` nanosecond count written under every rounding rule, every `i128` whole count read | [Encoding Rules](./wire-schema-binding.md#encoding-rules) |
 | Decimal digits | `nervix-decimal` | `decimal-digits-bound` | Full width: every 256-bit unscaled integer under every precision from 1 to 76 and every scale up to it | [Decimals](./schemas-and-codecs.md#decimals) |
 | Float conversions | `nervix-vm` | `conversion-float-whole-` for `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `u64` and `i64`, and `conversion-float-narrowing` | Full width: every `F64` bit pattern, against each integer type's range and against `F32` | [Conversions](./filter-map-functions.md#conversions) |
@@ -115,7 +116,16 @@ word and slot keys are encodings whose fields must neither bleed into one anothe
 the inline tag. The bounded writer decides whether an encoding fit, and a caller deciding whether
 to split an oversized result must tell a full buffer from a bad encoding. The progress ledger
 decides which replicas hold a checkpoint, and a stale report counted as current misstates what
-recovery can rely on. The duration conversion decides which whole number a duration becomes, and a
+recovery can rely on. The readiness record decides whether an owner goes on offering its copies to a
+replica. One wrong comparison lets a refusal stand after the replica took it back, or lets the
+refusal of a run that has ended count for the next one. The owner then offers that replica nothing,
+and losing the owner loses everything since the replica's last copy. Each proof lets one event reach
+every record the events before can leave: an answer that arrives in time, late or twice, or word of
+which run of the replica's node is live. The runs are arbitrary numbers, because the clock that names
+a run can be set back. The record is held to the newest answer of the run, which the proofs keep
+apart from it. The record of a silent replica is one of the starting points, and every event leaves
+another one, so the claims hold after any number of events. The duration conversion decides which
+whole number a duration becomes, and a
 tie rounded the wrong way or a count past the range changes a value without the rule the codec
 wrote. A float conversion decides whether a float is a whole number an integer type holds and
 whether an `F64` has a closest `F32` inside the `F32` range; a wrong answer turns `2.9` into `2` or

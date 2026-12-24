@@ -2336,9 +2336,18 @@ step or starts the next announcer. Nothing offers a revision again on a timer: t
 an offer until it is delivered or the replica leaves, and a replica that cannot take an offer says
 so. An offer, or an offer of an entity's changed branches, that ends because membership dropped the
 replica is made again, with the newest revision, once membership lists the replica as live again;
-membership wakes that wait. It also ends when this node stops being the placement's primary, when the replicated state goes
-away, and when the runtime stops. An announcer whose task ends before it finished hands its
-announcement back to the next offer.
+membership wakes that wait. The announcer reads who the replicas are while it holds the placement's
+replication, so a replica that a schedule names as an announcement ends is offered the revision by
+that announcer or by the next one. An announcement also ends when this node stops being the
+placement's primary, when the replicated state goes away, and when the runtime stops. An announcer
+whose task ends before it finished hands its announcement back to the next offer.
+
+An owner that installs a schedule offers its newest revision once more to each replica which that
+schedule names and the one before did not. Such a replica may never have seen the schedule that left
+it out. For it nothing changed then, so it goes on with the copy it had and asks for nothing, and
+only the owner knows what it offered in between. An owner that runs anew or takes a unit over needs
+no such offer, because it goes on in a later owner history and offers what it restored as the first
+of it.
 
 The way back is as reliable as the offer. `src/runtime/state_replication/replica_acknowledgement.rs`
 delivers a replica's acknowledgements for every kind of state. It sends one until the owner takes it.
@@ -2352,26 +2361,15 @@ No more of them wait than the copies the replica had installed when the owner le
 fetches nothing from an owner that is away. Being told to stop ends only the wait for the owner's
 return. A send to an owner that is still a member runs to its end.
 
-Whether a replica takes a placement's offers is a protocol of its own. A replica that cannot take an
-offer, because it has not installed the schedule that names the offering node its owner yet, keeps
-no copy of the state yet, or its store failed a write, answers that it is not ready, and the owner
-offers it nothing more. When the cause clears, installing the schedule or starting the replica task,
-the replica says it is ready again, and the owner offers it its newest revision. Each switch carries
-the replica run's incarnation and a number that run raises at every switch, so a late switch never
-overrides a newer one, and a switch of a later run replaces every switch of an earlier one. A
-replica that never declined says nothing, and an owner starts with every replica ready. The branch
-states of a branch-keyed entity share the readiness of the entity's branch lifecycle: a replica
-says it is ready or not for the lifecycle, and the owner offers the entity's branch checkpoints only
-to the replicas that take the lifecycle's offers. A replica keeps the owners it declined in a map
-keyed by the placement it declined, never by a branch, touched only while it declines and when it
-is ready again; offers it takes never reach it.
+[Whether a replica takes offers](#whether-a-replica-takes-offers) is a protocol of its own.
 
 A replica's requests to its owner are sent until the owner answers them: one that fails on the way
 is sent again at once when a new connection to the owner exists, with no timer while none does, and
 after the interconnect's shared back-off while the connection that carried the failure stays. The
 owner leaving or its run ending, and a failure no later send avoids, end them. A copy that arrives
 damaged or that the replica's store fails to take is reported and never fetched again: the replica
-declines the placement's offers from then on.
+refuses the placement's offers for as long as it runs and the owner stays in that history. Neither
+an installed schedule nor a replica task that starts takes this refusal back.
 
 The owner of a node's metric totals saves and offers totals that changed at most once every
 publication interval while the placement has replicas, and its offer describes the stored copy
@@ -2451,6 +2449,86 @@ slot the lifecycle retains. Cold assignment cleanup also discards superseded pas
 promotion consumes the passive revision and reads the copy from the store under one
 `restore_metadata` charge of its exact length; non-branch handoff snapshots keep their revision and
 length in a cold recovery registry the same way.
+
+### Whether a replica takes offers
+
+A replica lets an offer go while it has not installed the schedule that names the offering node the
+owner and itself a replica, and while it keeps no copy of the state yet. It answers that it is not
+ready, and the owner offers it nothing more. Once it can take the offers it says that it is ready
+again, and the owner offers it its newest revision. An owner starts with every replica ready, and a
+replica that never refused says nothing.
+
+An owner may be wrong about its replica in two ways, and they cost very different things. If it
+thinks that the replica is ready, it makes an offer the replica lets go, and the replica answers
+once more. If it thinks that the replica is not ready, it offers nothing, nobody notices, and losing
+the owner then loses everything since the replica's last copy. So the protocol keeps one invariant:
+no order of events leaves an owner with a refusal whose cause has gone. Wherever two events race, an
+owner that ends up offering too much is right.
+
+**What the replica keeps.** `src/runtime/state_replication/replica_readiness.rs` keeps one note for
+each owner whose offers it let go and each unit's state, never for a branch. Each owner has a note of
+its own, because a former owner's last offer can arrive after the schedule named another one, and the
+answer to it says nothing to the other. Offers the replica takes never reach the notes.
+
+- **It looks twice.** A replica that cannot take an offer notes that and looks once more while it
+  holds the note. An installation publishes the schedule or the copy first and looks at the notes
+  afterwards. So the second look sees what was installed, or the installation finds the note. When
+  the second look finds that the replica takes the offers after all, the owner still has to make this
+  one again, so the replica answers that it is ready again. The second look asks at least what the
+  first one asked. If it asked less, the replica could let every offer go and answer each that it is
+  ready, and the two nodes would go on like that without end.
+- **It numbers its answers while it holds the note.** So the numbers of its answers to one owner rise
+  in the order it gave them.
+- **One task tells an owner.** It sends the newest answer until the owner heard it, and then the one
+  that was noted meanwhile, if there is one. When membership drops the owner first, the task waits
+  until membership lists the owner as live again and sends the newest answer then, as an
+  acknowledgement does. A note goes only once its owner heard that the replica takes its offers
+  again.
+
+The branch states of a branch-keyed entity share the readiness of the entity's branch lifecycle: a
+replica is ready or not for the lifecycle, and the owner offers the entity's branch checkpoints only
+to the replicas that take the lifecycle's offers. An offer of a branch's state that the replica's
+schedule does not name is no reason to refuse. Either that state has ended, and nobody needs its copy
+any more, or the replica's next schedule names it, and its replica task looks at the branch again
+then ([Replica catch-up](#replica-catch-up)). A materialized relay's replica likewise answers for the
+whole relay unit: a branch it holds no copy of yet is no reason to refuse, because the replica task
+of that copy fetches the newest revision as it starts.
+
+**What the owner records.** `crates/checkpoint-replication` keeps the newest answer of each replica.
+Every answer names the run of the replica's node that gave it.
+
+- **Within a run the higher number is the newer answer.** An answer can arrive twice, and an older
+  one after a newer one, while two connections of the same run overlap.
+- **Of two runs the one that arrives later is the newer one.** The interconnect lets the next run of
+  a node in only once the connections of the run before have closed ([Cluster
+  Interconnect](./interconnect.md#traffic-and-resource-isolation)). So everything one run said
+  arrives before the first word of the next one. The runs themselves carry no order: a run is named
+  by the clock of its start, and that clock can be set back.
+- **A refusal ends with the run that made it.** A replica keeps its notes in memory only, so its next
+  run knows nothing of them and would never take a refusal back. A refusal therefore counts only
+  while the member list names the run that made it. And when the member list begins to name a run,
+  the owner forgets what any other run of that node refused and offers the new run its newest copies.
+  The first check reads the member list while it holds the placement's replication, and the second
+  one takes the same lock after the list changed. So the owner finds the refusal to forget, or the
+  refusal finds the new run in the list.
+- **What another run said it takes stays on record.** It can be the next run, heard before the member
+  list names it, and an older refusal of that run can still arrive.
+
+One task follows the member list for a whole node and visits every replicated state when a run
+begins (`src/runtime/state_replication/renewed_offers.rs`). Gossip can name a run, another one and
+the first one again between two looks of that task. Each publication of the list has a number, and
+the list keeps the number since which it names each run, so the task finds that a run was named
+anew although the list looks as it did before (`src/cluster/live_runs.rs`).
+
+An owner history that begins later leaves what the replicas said in place, because it is about the
+replicas and not about the history.
+
+None of this uses a timer. The notes are touched only when an offer is let go, when a copy arrives
+damaged, when an answer was heard, and when a schedule is installed or a replica task starts. The
+registered [Kani
+proofs](./kani-proofs.md), `just test-kani replica-readiness`, check the owner's record for every
+possible record and every full-width run and number: the newest answer of a run stands whatever
+arrives late, and a run that ended refuses nothing for the next one.
 
 ### Naming a new branch to its replicas
 

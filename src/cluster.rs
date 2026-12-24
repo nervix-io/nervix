@@ -291,6 +291,9 @@ impl SubscriptionInterestPublication {
 
     /// Puts `index` and `runs` in place, then announces them, so a waiter that marks the
     /// announcements it saw before it reads the index misses none.
+    ///
+    /// The membership task alone publishes, so no other publication comes between the runs this
+    /// reads and the ones it puts in their place.
     fn install(
         &self,
         index: SubscriptionInterestIndex,

@@ -389,13 +389,19 @@ keeps.
 
 ### Replicas
 
-A replica takes an offer only while the placement is current on it and the offering node is the
-owner its schedule names; otherwise it answers that it is not ready, and says it is ready again once
-it installs that schedule or starts keeping the processor's branches, which has the owner offer it
-the processor's changes then. The offer wakes the replica task that keeps the processor's branches
-current, which asks the owner for the checkpoint in its next round. The owner stores its newest save
-before it answers, unless its disk already holds what it offered last, so a replica never learns of
-a save the owner could lose, and describes the stored checkpoint by its revision, length and digest.
+A replica takes the processor's offers while the offering node is the owner its schedule names and it
+keeps the processor's branches; otherwise it answers that it is not ready, and says it is ready again
+once it installs that schedule or starts keeping them, which has the owner offer it the processor's
+changes then ([Whether a replica takes
+offers](./data-plane-concurrency.md#whether-a-replica-takes-offers)). An offer of a guest state the
+replica's schedule does not name is no reason to refuse: after a reset or a rebinding that state may
+have ended, or the replica has not installed the change yet and looks at the branch again once it
+has.
+
+The offer wakes the replica task that keeps the processor's branches current, which asks the owner
+for the checkpoint in its next round. The owner stores its newest save before it answers, unless its
+disk already holds what it offered last, so a replica never learns of a save the owner could lose,
+and describes the stored checkpoint by its revision, length and digest.
 
 The replica then fetches exactly that revision through the bulk pool in configured bulk chunks, 64
 KiB by default, and writes each chunk to its own store as it arrives. The checkpoint is installed

@@ -24,7 +24,7 @@
 
 use std::collections::BTreeMap;
 
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName};
 use nervix_primitives::sync::{StdArc, watch};
 
