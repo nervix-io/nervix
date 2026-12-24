@@ -6099,6 +6099,14 @@ memory was full in at least half of the looks at it, and a confirmation and a ba
 seconds or longer for their answer, across a heartbeat of their link. A run without that fails as an
 observation failure.
 
+**On the base revision.** Two runs on a developer worker, one against a debug build and one against
+CI's release image, showed all four symptoms. Node-3's memory was full at every look, and no node,
+connection or container failed. Of the 56 confirmations, 6 and 8 got no answer before the emitters'
+minute ended their consumers, and exactly those records were handed out again. Of the 56 batches
+sent during the press, 5 and 3 got no answer within two minutes, and their records never arrived.
+Every path had lost at least one confirmation, and none handed out a record of the press before that
+minute was over.
+
 **Evidence.** `crowded-links/` keeps the owners in `placement.txt`, everything the client sent and
 received with every answer and every look at node-3's memory in `client.ndjson`, every node's metrics,
 `delivery.json` and `verdict.json`. `results/crowded-links-progress.json` summarizes them. `just
@@ -6974,7 +6982,11 @@ A few soak entries need explanation:
   worker against the image of the fix measure it again.
 - **`crowded-links`.** The chaos reproduction of [a server that forgets a message while it waits for
   memory](https://app.clickup.com/t/1k5v1m79aw6), so a confirmation or a batch that gets no answer
-  cannot return unnoticed. It joins shard 10, one of the lightest, with 12 minutes.
+  cannot return unnoticed. It joins shard 10, one of the lightest, with 12 minutes. On a loaded
+  developer worker, a run against the image of the base revision took under four minutes without the
+  verifier self-check, which a suite runs once for every entry. Two of them went to the wait for
+  answers that never come there. The first runs on the CI worker against the image of the fix
+  measure it again.
 - **`stopped-confirmations`.** The chaos reproduction of [Graceful stop: Kafka consumer group had no
   committed offset 10s after STOP delivered every payload](https://app.clickup.com/t/1k5v1m797b5),
   so a stop that ends before the source heard of its records cannot return unnoticed. It joins soak
