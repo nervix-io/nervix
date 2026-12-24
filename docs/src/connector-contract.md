@@ -2853,9 +2853,9 @@ hold that outlasts the five-minute bound fails the rows, and the ingestor delive
 
 ### Read budgets and rate-limit holds
 
-An ingestor's [`RATE LIMIT`](./ingestors.md#rate-limits) is host policy: the entity declares only
-whether each delivery mode holds its source or immediately consumes excess payloads as `THROTTLED`
-errors, and the host owns the allowance of each execution unit, its waits and its rejections. A
+An ingestor's [`RATE LIMIT`](./ingestors.md#rate-limits) is host policy. The entity declares
+whether each delivery mode can budget reads before taking payloads. The host owns the allowance
+of each execution unit and consumes each excess payload as a `THROTTLED` error once read. A
 connector learns of an allowance through the size of the reads it is asked for and the optional
 `IngestorReadHold` session-control hook, which the host also drives while a payload it took waits for a data-path
 permit.
@@ -2875,16 +2875,14 @@ cadence; a quiesce change or a stop ends the hold, and every turn asks for the b
 `IngestorLoopServices::record_rate_limit_hold_started` counts each hold as it starts and
 `record_rate_limit_hold_ended` adds its length once it ended.
 
-The host drives that hook during both waits for the allowance, before a read and when the
-allowance is still refilling for a measured payload the host already holds, and while a payload it
-took waits for a data-path permit. An allowance hold passes its deadline; a wait for a data-path
-permit has none, and the host stops polling the hook once the payload has its permit. The hook services transport control without deciding the outcome of records already
-held by the host. A transport that must read to keep its session, such as a WebSocket client that
-answers pings, parks what it reads in a declared read-ahead that its next read hands over first,
-and reads nothing further once that read-ahead is full. A transport error before a read goes
-through the broker loop's [retry cadence](#retry-cadence). During intake the host reports and retries
-transport maintenance on the same cadence while the held batch continues through its allowance, its
-wait and normal settlement.
+The host drives that hook during a pre-read allowance wait and while admitted work waits for
+a data-path permit. A pre-read wait passes its allowance deadline. A wait for a data-path permit
+has no deadline, and the host stops polling the hook once the payload has its permit. The hook
+services transport control. A transport that must read to keep its session, such as a WebSocket
+client that answers pings, parks what it reads in a declared read-ahead that its next read hands
+over first. It reads nothing further once that read-ahead is full. A transport error before a
+read follows the broker loop's [retry cadence](#retry-cadence). During intake the host reports and
+retries transport maintenance on the same cadence while admitted work continues to settlement.
 
 Every Kafka consumer group and every WebSocket client offers the hook. A Kafka consumer's
 maintenance is due half of librdkafka's configured `max.poll.interval.ms` after the last poll that
@@ -2933,20 +2931,15 @@ and local file reads have no timer. Creation takes the retirement charge before 
 If its caller stops waiting after creation started, a resulting client still retires on a connector
 worker. An emitter waits for that retirement before opening another producer.
 
-A clause with `OF` is paid once the read returned: the host measures every payload of the read
-once, before decoding, and admits each in order, dispatching what it admitted before it holds a
-payload that does not fit yet. Admission happens inside `intake_unacknowledged` and
-`intake_acknowledged`, so an acknowledged batch's `ACK TIMEOUT` starts only once its last payload
-was admitted. A payload no allowance can ever admit, or whose measure fails, is consumed as a
-`rate_limit` rejection, like a decode rejection. A quiesce that meets an intake hold flushes the
-open ingest group at once and leaves the payload held. No drain waits for the allowance: the read
-that returned the payload does not count as [underway](#interrupted-reads) while the hold lasts. A
-stop that meets an intake hold ends the intake with `IngestorIntakeError::Stopped`: nothing the host
-had not yet taken in was dispatched, and the loop leaves the batch's positions unconfirmed, records
-them as an unconfirmed stop and ends, so the transport presents them again by its own redelivery
-contract. RabbitMQ counts a payload of `MODE NO ACK` as delivered and presents it to nobody again,
-so a stop loses it. [Deliver a record that a rate limit holds back when a STOP, a move or an
-alteration begins](https://app.clickup.com/t/1k5v1m796xp) records that loss.
+A clause with `OF` is paid once the read returns. The host measures the payloads once before
+decoding, then decides each in order. It records an excess payload as `THROTTLED` immediately. A
+cost above the burst or a failed measure is consumed through its corresponding `rate_limit`
+error. Admission happens inside `intake_unacknowledged` and `intake_acknowledged`, and the
+host includes an acknowledged refusal in the same settlement as the admitted part of the batch.
+The batch's `ACK TIMEOUT` begins after dispatch. A planned operation drains work already in hand,
+including the handling of a refusal. The only allowance wait is before a read, with unread
+payloads at their source. A quiesce can keep a payload only after the allowance admits it, and
+the unit delivers that retained payload without charging it again.
 
 ### Interrupted reads
 
@@ -5826,9 +5819,10 @@ scheduled, so a capped hint reads shorter there.
   left, they alone decide what the client is told. An ingestor whose next lifetime replies to frames
   otherwise, or whose route changed its signaling protocol, takes another seat, and the connections
   of the first close the same way, as do those that lose their last ingestor in `MODE ACK`.
-  Domain teardown removes only that domain's definitions and ends its bound lifetimes, preserving
-  other domains publishing the same host and path. The host continues to own quiesce, buffering,
-  decoding, routing, flush cadence, and error reporting.
+  Each host and path belongs to the one domain whose VHOST serves the hostname, and reaches only
+  that domain's ingestors. Domain teardown removes only that domain's routes and ends its bound
+  lifetimes. The host continues to own quiesce, buffering, decoding, routing, flush cadence, and
+  error reporting.
   Both entities execute on every live node, independently of leadership and placement. The host
   captures HTTP method, path, raw query, TCP peer and routed host, or WebSocket data-frame kind,
   upgrade path and TCP peer. Requested metadata columns are projected from this retained context,

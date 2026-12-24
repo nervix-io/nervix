@@ -397,6 +397,11 @@ pub(in crate::application) fn create_registry_error_response(
             format!("{err}"),
             find_identifier_span(query, &ModelName::from(endpoint)),
         ),
+        // The vhost that claims another domain's hostname is what the statement got wrong.
+        RegistryError::HostnameServedByAnotherDomain { vhost, .. } => failed_at(
+            format!("{err}"),
+            find_identifier_span(query, &ModelName::from(vhost)),
+        ),
         // The refused key is the frame beneath the binding's context.
         RegistryError::IngestorClientConfig { client, .. }
         | RegistryError::EmitterClientConfig { client, .. } => failed_at(

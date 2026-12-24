@@ -25,7 +25,9 @@ use nervix_models::{
 use super::{
     super::*,
     composition::{BrokerLoop, IngestorComposition, PacedLoop},
-    composition_fixture::{ComposingNode, FakeMode, FakeStartPlan, UNTIL_RELEASED, message},
+    composition_fixture::{
+        ComposingNode, FakeMode, FakeStartPlan, UNTIL_RELEASED, byte_allowance, message, payload,
+    },
 };
 use crate::runtime::{
     domain_stop::StopTeardown, entity_drop::DiscardedWorkCounts,
@@ -193,6 +195,48 @@ async fn a_pause_that_ends_between_two_copies_leaves_what_it_kept_to_the_next_on
         checked, buffering,
         "the check covers every entity that buffers"
     );
+}
+
+/// A buffering pause can keep an admitted payload for the next copy. A payload that exceeds the
+/// allowance is refused even while that pause is active.
+#[nervix_primitives::test]
+async fn a_buffering_pause_keeps_only_the_payload_that_the_allowance_admitted() {
+    let mut node = ComposingNode::buffering(Executor::default()).await;
+    let burst = payload(1)
+        .len()
+        .checked_add(1)
+        .assured("the fixture's one-digit payload plus a byte fits usize");
+    node.rate_limit = Some(byte_allowance(burst));
+    let ingestor = node.ingestor();
+    let refusals = node.runtime.inner.metrics.ingestor_rate_limit_counters(
+        &node.domain,
+        &ingestor.name,
+        ingestor.unit,
+        None,
+        FakeNatsSubject::KIND,
+    );
+    let (transport, plan) = copy::<FakeNatsSubject, BrokerLoop>(FakeMode::NoAck);
+    let quiesce = node.start_copy(plan).await;
+    let hold = node.hold(UNTIL_RELEASED).await;
+    arrive(&transport, [1, 2]).await;
+    until(
+        "the allowance refuses the second payload during the pause",
+        || refusals.throttled.get() == 1,
+    )
+    .await;
+    node.stop_copy().await;
+    assert_eq!(quiesce.counters().buffered_records, 1);
+    hold.end().await;
+
+    let (_transport, plan) = copy::<FakeNatsSubject, BrokerLoop>(FakeMode::NoAck);
+    node.start_copy(plan).await;
+    let delivered = nervix_primitives::time::timeout(SOON, node.delivered(1))
+        .await
+        .expect("the next copy delivers the admitted payload");
+    node.stop_copy().await;
+    assert_eq!(delivered, [1]);
+    assert!(node.delivered_now().is_empty());
+    assert_eq!(refusals.throttled.get(), 1);
 }
 
 /// The hold of a change ends at its deadline, which can pass after one copy stopped and before the

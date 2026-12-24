@@ -912,6 +912,15 @@ move of its units that it was not planned for, so what a move prepared stays goo
 commit plan keeps what each of its steps depends on, each derived from what the steps before it
 write, and a resumed commit is refused only when one of those inputs changed.
 
+A change of the Models is also judged by the hostnames its vhosts claim, compared in ASCII
+lowercase. A hostname a vhost of the domain did not serve before is a claim, and the change is
+refused whole with the typed `Hostname` conflict, which names both vhosts and both domains, when a
+vhost of another domain serves it: in that domain's Models, or in the Models an applying transaction
+step of that domain found, which undoing the step gives back. A hostname the domain served before is
+no claim, so a change that keeps a hostname where it was is never refused by it. The registry refuses
+such a claim before the change is proposed; this check settles two domains that claim one hostname
+at the same moment, so only the claim that commits first takes it.
+
 An observed partition topology changes the generation of the Models. Consensus therefore defers
 that publication while an admitted transaction for the same domain has an uncommitted step.
 Raft orders the topology proposal and the transaction's commit progress, so this rule also holds
