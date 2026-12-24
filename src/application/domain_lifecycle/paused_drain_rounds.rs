@@ -1,4 +1,4 @@
-//! The rounds in which a paused domain drains before the change that paused it applies.
+//! The rounds in which a paused domain drains, before the change that paused it applies and after.
 //!
 //! Layer: control plane.
 //!
@@ -21,6 +21,9 @@
 //! would sit on some node. Either it reached a relay there after the node's first reading began,
 //! which the second one shows in the number, or the node had it in hand for the whole of the first.
 //! Every unit rests by then, so nothing starts afterwards either.
+//!
+//! After the change one round is enough, because no rebuild follows that a result could run into.
+//! The same rounds follow a step that failed before its change applied.
 
 #![cfg_attr(
     nervix_lint,
@@ -44,8 +47,8 @@ pub(super) enum PausedRound {
     Release,
     /// The end of everything in motion, while the domain's units rest.
     Rest,
-    /// The outcome of every record after the change applied. The units the change started rest until
-    /// the domain runs on, because another node can still run the relays of the graph that ends.
+    /// The outcome of every record, once every node applied the change. The units rest, because until
+    /// then another node can still run the relays of the graph that ends.
     AfterChange,
 }
 
@@ -82,8 +85,9 @@ impl PausedRound {
 
     fn is_done_with(self, status: &DomainDrainStatusEnvelope) -> bool {
         match self {
-            Self::Release | Self::AfterChange => status.is_drained(),
+            Self::Release => status.is_drained(),
             Self::Rest => status.is_still(),
+            Self::AfterChange => status.is_drained() || status.is_still(),
         }
     }
 
@@ -103,52 +107,76 @@ impl PausedRound {
                 relay_admissions.insert(node.clone(), rest.relay_admissions);
             }
         }
+        if awaits_state {
+            return Some(PausedRoundEnd::AwaitsState);
+        }
         match self {
             Self::Release | Self::AfterChange => Some(PausedRoundEnd::Released),
-            Self::Rest if awaits_state => Some(PausedRoundEnd::AwaitsState),
             Self::Rest => Some(PausedRoundEnd::Still { relay_admissions }),
         }
     }
 }
 
-/// Decides the rounds of one paused domain's drain before its change applies.
+/// Decides the rounds of one paused domain's drain.
 #[derive(Debug)]
 pub(super) struct PausedDrainRounds {
-    /// Whether the domain runs a processor that starts results as time passes.
-    starts_results_in_time: bool,
-    /// Whether the change ends the state of one of them. Nothing goes on from that state, so its
-    /// units send what falls due in them until they end, and two rounds can always differ.
+    first: PausedRound,
+    /// Whether the units have to rest before the drain ends: a change follows it, and the domain
+    /// runs a processor that starts results as time passes.
+    ends_at_rest: bool,
+    /// Whether the change ends the state of such a processor. Nothing goes on from that state, so
+    /// its units send what falls due in them until they end, and two rounds can always differ.
     ends_such_a_processor: bool,
     /// What each node's relays had admitted when the previous round of rest ended.
     earlier: Option<BTreeMap<ClusterNodeName, u64>>,
 }
 
 impl PausedDrainRounds {
-    /// The rounds for a domain that runs `processors`, among them those of `ending`, whose state the
-    /// change ends.
-    pub(super) fn new<'a>(
+    /// The rounds before a change to a domain that runs `processors`, among them those of `ending`,
+    /// whose state the change ends.
+    pub(super) fn before_change<'a>(
         processors: impl IntoIterator<Item = &'a NodeRef>,
         ending: &[NodeRef],
     ) -> Self {
-        let mut starts_results_in_time = false;
+        let mut ends_at_rest = false;
         for processor in processors {
-            starts_results_in_time |= processor.kind.starts_results_in_time();
+            ends_at_rest |= processor.kind.starts_results_in_time();
         }
         let mut ends_such_a_processor = false;
         for processor in ending {
             ends_such_a_processor |= processor.kind.starts_results_in_time();
         }
         Self {
-            starts_results_in_time,
+            first: PausedRound::Release,
+            ends_at_rest,
             ends_such_a_processor,
             earlier: None,
         }
     }
 
-    /// The round that follows the one that ended with `ended`, or nothing once the change can apply.
+    /// The rounds once the change applied, or once the step that needed the pause failed. The domain
+    /// runs on after them.
+    pub(super) fn after_change() -> Self {
+        Self {
+            first: PausedRound::AfterChange,
+            ends_at_rest: false,
+            ends_such_a_processor: false,
+            earlier: None,
+        }
+    }
+
+    /// The round the drain begins with.
+    pub(super) fn first(&self) -> PausedRound {
+        self.first
+    }
+
+    /// The round that follows the one that ended with `ended`, or nothing once the drain is over.
+    ///
+    /// Units that run on can bring the state that waiting records need. After the change that is safe
+    /// once a round ended, because every node announced a reading then, and so applied the change.
     pub(super) fn after(&mut self, ended: PausedRoundEnd) -> Option<PausedRound> {
         match ended {
-            PausedRoundEnd::Released => self.starts_results_in_time.then_some(PausedRound::Rest),
+            PausedRoundEnd::Released => self.ends_at_rest.then_some(PausedRound::Rest),
             PausedRoundEnd::AwaitsState => {
                 self.earlier = None;
                 Some(PausedRound::Release)
@@ -236,13 +264,13 @@ mod tests {
         );
     }
 
-    /// While the units run on, and after the change applied, only the outcome of every record
-    /// counts, waiting ones included.
+    /// While the units run on, and after the change applied, the outcome of every record is all a
+    /// round waits for.
     #[test]
     fn the_other_rounds_end_with_the_outcome_of_every_record() {
         for round in [PausedRound::Release, PausedRound::AfterChange] {
             assert_eq!(
-                round.end(&parts(resting(0, 0, 1, 5), resting(0, 0, 0, 8))),
+                round.end(&parts(resting(0, 1, 0, 5), resting(0, 0, 0, 8))),
                 None
             );
             assert_eq!(
@@ -252,12 +280,50 @@ mod tests {
         }
     }
 
+    /// Units that run on can still bring the state a record waits for, so their round goes on. Units
+    /// that rest after the change can't, so theirs ends and says so.
+    #[test]
+    fn a_round_after_the_change_does_not_wait_for_a_state_that_resting_units_leave() {
+        let waiting = parts(resting(0, 0, 1, 5), resting(0, 0, 0, 8));
+        assert_eq!(PausedRound::Release.end(&waiting), None);
+        assert_eq!(
+            PausedRound::AfterChange.end(&waiting),
+            Some(PausedRoundEnd::AwaitsState)
+        );
+        assert_eq!(
+            PausedRound::AfterChange.end(&parts(resting(0, 0, 1, 5), resting(0, 1, 0, 8))),
+            None
+        );
+    }
+
     /// Without a window or a WASM guest nothing starts as time passes, so the first round is the
     /// only one, as it always was.
     #[test]
     fn a_domain_that_starts_nothing_in_time_drains_in_one_round() {
         let reorderer = processor(ModelKind::Reorderer, "sorted");
-        let mut rounds = PausedDrainRounds::new([&reorderer], std::slice::from_ref(&reorderer));
+        let mut rounds =
+            PausedDrainRounds::before_change([&reorderer], std::slice::from_ref(&reorderer));
+        assert_eq!(rounds.first(), PausedRound::Release);
+        assert_eq!(rounds.after(PausedRoundEnd::Released), None);
+    }
+
+    /// No rebuild follows once the change applied, so the outcome of every record ends the drain.
+    #[test]
+    fn a_drain_after_the_change_ends_with_the_outcome_of_every_record() {
+        let mut rounds = PausedDrainRounds::after_change();
+        assert_eq!(rounds.first(), PausedRound::AfterChange);
+        assert_eq!(rounds.after(PausedRoundEnd::Released), None);
+    }
+
+    /// A new leader can find records in a pause whose step failed before its change applied. If they
+    /// wait for a result that a resting window leaves, only a window that runs on ends the wait.
+    #[test]
+    fn a_drain_after_the_change_lets_the_units_run_on_for_records_that_wait_for_a_state() {
+        let mut rounds = PausedDrainRounds::after_change();
+        assert_eq!(
+            rounds.after(PausedRoundEnd::AwaitsState),
+            Some(PausedRound::Release)
+        );
         assert_eq!(rounds.after(PausedRoundEnd::Released), None);
     }
 
@@ -265,7 +331,7 @@ mod tests {
     #[test]
     fn a_domain_with_a_window_rests_until_two_rounds_agree() {
         let window = processor(ModelKind::WindowProcessor, "totals");
-        let mut rounds = PausedDrainRounds::new([&window], &[]);
+        let mut rounds = PausedDrainRounds::before_change([&window], &[]);
         assert_eq!(
             rounds.after(PausedRoundEnd::Released),
             Some(PausedRound::Rest)
@@ -281,7 +347,7 @@ mod tests {
     #[test]
     fn records_that_wait_for_a_state_let_the_units_run_on_again() {
         let guest = processor(ModelKind::WasmProcessor, "scored");
-        let mut rounds = PausedDrainRounds::new([&guest], &[]);
+        let mut rounds = PausedDrainRounds::before_change([&guest], &[]);
         assert_eq!(
             rounds.after(PausedRoundEnd::Released),
             Some(PausedRound::Rest)
@@ -306,7 +372,7 @@ mod tests {
         let ending = processor(ModelKind::WindowProcessor, "totals");
         let going_on = processor(ModelKind::WindowProcessor, "peaks");
         let mut rounds =
-            PausedDrainRounds::new([&ending, &going_on], std::slice::from_ref(&ending));
+            PausedDrainRounds::before_change([&ending, &going_on], std::slice::from_ref(&ending));
         assert_eq!(
             rounds.after(PausedRoundEnd::Released),
             Some(PausedRound::Rest)

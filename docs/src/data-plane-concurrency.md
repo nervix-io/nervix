@@ -1733,7 +1733,9 @@ The units a change starts rest as well, until a node applies the state in which 
 nodes rebuild at different times, so another node can still run the old relays when a new unit
 starts. Once the domain runs, an overdue window sends its result at once. The drain that follows the
 change keeps the units at rest but waits only for what the first step waits for: the change is
-committed by then, and a drain that fails takes it back.
+committed by then, and a drain that fails takes it back. If it finds nothing but records parked on
+`REQUIRED WAIT`, it lets the units run on, because every node has applied the change by then. A new
+leader can find such records in a pause whose step failed before its change applied.
 
 A question can reach a node late, after its coordinator gave up and the domain ran on. The node
 remembers the revision under which the units last began to run on, and a question about an older

@@ -706,35 +706,28 @@ impl SessionServiceImpl {
             .await?;
         let schedule = self.inner.consensus.current_schedule().await;
         let scheduled = schedule.domain(domain);
-        let mut rounds = PausedDrainRounds::new(
+        let rounds = PausedDrainRounds::before_change(
             scheduled
                 .iter()
                 .flat_map(|scheduled| scheduled.schedule.nodes.keys()),
             ending_processors,
         );
-        let mut next = Some(PausedRound::Release);
-        while let Some(round) = next {
-            nervix_primitives::task::consume_budget().await;
-            let ended = self.run_paused_drain_round(&drain, round).await?;
-            next = rounds.after(ended);
-        }
-        Ok(())
+        self.run_paused_drain(&drain, rounds).await
     }
 
     /// Drains the paused domain after the change that paused it applied, or while a new leader
     /// recovers it, when no processor's state is left to end.
     ///
-    /// The change is committed, so this waits for the outcome of every record alone: a failure here
-    /// takes back a change that applied, and nothing beyond that outcome may cause one.
+    /// The change can be committed by then, so this waits for the outcome of every record alone: a
+    /// failure here takes back a change that applied, and nothing beyond that outcome may cause one.
     pub(in crate::application) async fn wait_for_paused_domain_drain(
         &self,
         domain: &DomainName,
     ) -> Result<(), Report<DomainAlterError>> {
         let timeout = self.inner.runtime.domain_drain_timeout();
         let drain = self.begin_paused_drain(domain, timeout, &[]).await?;
-        self.run_paused_drain_round(&drain, PausedRound::AfterChange)
-            .await?;
-        Ok(())
+        self.run_paused_drain(&drain, PausedDrainRounds::after_change())
+            .await
     }
 
     /// Begins a drain of the paused domain on every live node, which has to end within `timeout`.
@@ -772,6 +765,21 @@ impl SessionServiceImpl {
             deadline: Instant::now() + timeout,
             ending_processors,
         })
+    }
+
+    /// Runs `drain` in the rounds that `rounds` decides, until the last of them ended.
+    async fn run_paused_drain(
+        &self,
+        drain: &PausedDrain<'_>,
+        mut rounds: PausedDrainRounds,
+    ) -> Result<(), Report<DomainAlterError>> {
+        let mut next = Some(rounds.first());
+        while let Some(round) = next {
+            nervix_primitives::task::consume_budget().await;
+            let ended = self.run_paused_drain_round(drain, round).await?;
+            next = rounds.after(ended);
+        }
+        Ok(())
     }
 
     /// Runs one round of a paused domain's drain. Each node is asked once, all at once, and
