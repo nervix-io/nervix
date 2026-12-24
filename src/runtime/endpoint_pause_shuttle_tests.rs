@@ -466,10 +466,8 @@ fn a_connections_frames_cross_a_rebuild_once_and_in_order(
             visibility: RouteVisibility::Published,
             definitions: HashMap::from_iter([(
                 key.clone(),
-                RoutedEndpoint {
-                    kind: nervix_models::EndpointKind::Websockets {
-                        signaling_protocol: None,
-                    },
+                RoutedEndpoint::Websockets {
+                    signaling_protocol: None,
                 },
             )]),
         };

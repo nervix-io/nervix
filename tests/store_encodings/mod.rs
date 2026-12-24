@@ -7,6 +7,8 @@
 //! - **Depends on.** The scenario's dependency endpoints and the database drivers its observers use.
 //! - **Must not know.** How an emitter encodes a value or what its store declares.
 
+use nervix_test_environment::MARIADB_ADDR;
+
 use super::*;
 
 /// How long an observer waits for what an emitter writes. It ends as soon as the rows match.
@@ -111,8 +113,39 @@ async fn postgres_table_holds_rows(
 
 #[given(expr = "MySQL table {string} exists with columns {string}")]
 async fn mysql_table_with_columns(world: &mut ScenarioWorld, table: String, columns: String) {
-    let table = expand_placeholders(world, &table);
     let pool = mysql_pool(world.dependencies.endpoints(), false).expect("failed to build a pool");
+    mysql_store_table(world, &table, &columns, pool).await;
+}
+
+#[given("MariaDB is running")]
+async fn mariadb_is_running(world: &mut ScenarioWorld) {
+    initialize_scenario_identity(world);
+    world
+        .dependencies
+        .start_mariadb(&world.test_id)
+        .await
+        .expect("MariaDB test container should start");
+    refresh_dependency_configuration(world);
+}
+
+fn mariadb_pool(world: &ScenarioWorld) -> MySqlPool {
+    let address = world
+        .dependencies
+        .endpoints()
+        .get(MARIADB_ADDR)
+        .expect("MariaDB is running");
+    let options = MySqlOpts::from_url(address).expect("the MariaDB test address is valid");
+    MySqlPool::new(options)
+}
+
+#[given(expr = "MariaDB table {string} exists with columns {string}")]
+async fn mariadb_table_with_columns(world: &mut ScenarioWorld, table: String, columns: String) {
+    let pool = mariadb_pool(world);
+    mysql_store_table(world, &table, &columns, pool).await;
+}
+
+async fn mysql_store_table(world: &mut ScenarioWorld, table: &str, columns: &str, pool: MySqlPool) {
+    let table = expand_placeholders(world, table);
     let mut conn = pool.get_conn().await.expect("failed to connect to MySQL");
     conn.query_drop(format!("DROP TABLE IF EXISTS `{table}`"))
         .await
@@ -133,18 +166,39 @@ async fn mysql_table_holds_rows(
     columns: String,
     #[step] step: &Step,
 ) {
-    let table = expand_placeholders(world, &table);
+    let pool = mysql_pool(world.dependencies.endpoints(), false).expect("failed to build a pool");
+    mysql_store_holds_rows(world, &table, &columns, step, pool).await;
+}
+
+#[then(expr = "the MariaDB table {string} eventually holds exactly these rows of {string}")]
+async fn mariadb_table_holds_rows(
+    world: &mut ScenarioWorld,
+    table: String,
+    columns: String,
+    #[step] step: &Step,
+) {
+    let pool = mariadb_pool(world);
+    mysql_store_holds_rows(world, &table, &columns, step, pool).await;
+}
+
+async fn mysql_store_holds_rows(
+    world: &ScenarioWorld,
+    table: &str,
+    columns: &str,
+    step: &Step,
+    pool: MySqlPool,
+) {
+    let table = expand_placeholders(world, table);
     let expected = expected_rows(world, step);
     let mut printed = Vec::new();
-    for column in column_list(&columns) {
+    for column in column_list(columns) {
         printed.push(format!("COALESCE(CAST(`{column}` AS CHAR), 'NULL')"));
     }
     let query = format!(
         "SELECT CONCAT_WS(' | ', {}) FROM `{table}`",
         printed.join(", ")
     );
-    let pool = mysql_pool(world.dependencies.endpoints(), false).expect("failed to build a pool");
-    eventually_rows("the MySQL table", expected, || {
+    eventually_rows(&table, expected, || {
         let query = query.clone();
         let pool = pool.clone();
         async move {
@@ -156,6 +210,32 @@ async fn mysql_table_holds_rows(
     })
     .await;
     pool.disconnect().await.expect("failed to disconnect MySQL");
+}
+
+#[when(expr = "the {word} store table {string} changes column {string} to {string}")]
+async fn mysql_store_changes_column(
+    world: &mut ScenarioWorld,
+    store: String,
+    table: String,
+    column: String,
+    ty: String,
+) {
+    let pool = match store.as_str() {
+        "MySQL" => mysql_pool(world.dependencies.endpoints(), false).expect("MySQL is running"),
+        "MariaDB" => mariadb_pool(world),
+        _ => panic!("unsupported MySQL-compatible store '{store}'"),
+    };
+    let table = expand_placeholders(world, &table);
+    let mut conn = pool.get_conn().await.expect("the store is running");
+    conn.query_drop(format!(
+        "ALTER TABLE `{table}` MODIFY COLUMN `{column}` {ty}"
+    ))
+    .await
+    .expect("the test column accepts its new type");
+    drop(conn);
+    pool.disconnect()
+        .await
+        .expect("failed to disconnect the store");
 }
 
 #[then(expr = "the MySQL table {string} eventually holds exact datetime and bytes rows")]

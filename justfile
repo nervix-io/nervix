@@ -736,12 +736,12 @@ test-ingestor-interactions filter="runtime::ingestors::connector::" *args: build
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-server --features testing --lib {{ quote(filter) }} -- {{ quote(args) }}
 
-# Endpoint inspection/refusal cases use in-process nodes and the native session client.
+# Endpoint declarations and scrapes use in-process nodes and their public listeners.
 test-endpoint-heads *args: build-deps build-plexus-format build-test-cli build-deadlock-report
     #!/usr/bin/env bash
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
-    cargo test --package nervix-scenarios --test scenarios -- --input tests/features/runtime/kinded_endpoint_heads.feature {{ quote(args) }}
+    cargo test --package nervix-scenarios --test scenarios -- --input 'tests/features/runtime/{kinded_endpoint_heads,prometheus_exposition_endpoint}.feature' {{ quote(args) }}
 
 # Qualify live outward TLS policy without preparing unrelated paced client drivers.
 test-outward-tls-policy *args: build-deps build-plexus-format build-test-cli build-deadlock-report
@@ -2676,6 +2676,10 @@ test-clickhouse *args:
 # Run the MySQL declaration consumers, statement builder and binding owners without a server.
 test-mysql *args:
     cargo test --package nervix-connector-mysql --lib -- {{ args }}
+
+# Run the PostgreSQL statement, catalog and native binding owners.
+test-postgres *args:
+    cargo test --package nervix-connector-postgres --lib -- {{ args }}
 
 # Run the WebSockets transport and signaling owners without unrelated connector test roots.
 test-websockets *args:
