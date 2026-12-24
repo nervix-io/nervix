@@ -1711,11 +1711,12 @@ Feature: Changing a running parametrizer's partition count
 
   # xi, beta, lambda and kappa move from partitions 0 to 3 into 4 to 7. The leader runs the partitions
   # they leave, a second node the ones the change adds, and only the third node may run the windows.
-  # The leader goes on hearing both others, so no unit moves to another node while the second one has
-  # lost the third. chi, zeta, tau and omega are new, and each belongs to another added partition.
-  # Their windows show that the third node knows the branches of all eight partitions, so it ends a
-  # window whose branch none of them names. The added partitions take the moved keys over without a
-  # record of them.
+  # A partition's owner follows its relays, so the third node takes nothing until they have a rule that
+  # keeps them off it. The leader goes on hearing both others, so no unit moves to another node while
+  # the second one has lost the third. chi, zeta, tau and omega are new, and each belongs to another
+  # added partition. Their windows show that the third node knows the branches of all eight partitions,
+  # so it ends a window whose branch none of them names. The added partitions take the moved keys over
+  # without a record of them.
   Scenario: Windows go on when their node misses which partitions took their keys over
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And branch expiration scan interval is configured as "100ms"
@@ -1731,6 +1732,7 @@ Feature: Changing a running parametrizer's partition count
     When these Plexus commands are executed on the leader node
       """
       CORDON NODE {{added}};
+      CORDON NODE {{windows}};
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA metric ( tenant STRING, value I32 );
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( tenant string, value integer );
@@ -1751,6 +1753,9 @@ Feature: Changing a running parametrizer's partition count
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO metrics INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE PLACEMENT relays_elsewhere FOR metrics, summaries
+        REQUIRE NODES WHERE node.name IN ('{{former}}', '{{added}}');
+      UNCORDON NODE {{windows}};
       CREATE WINDOW PROCESSOR pair_window FROM metrics
         WIDTH 2 MESSAGES
         STEP 2 MESSAGES
@@ -1760,8 +1765,6 @@ Feature: Changing a running parametrizer's partition count
               first_value = FIRST(input.value), last_value = LAST(input.value);
       CREATE PLACEMENT windows_alone FOR pair_window
         REQUIRE NODES WHERE node.name = '{{windows}}';
-      CREATE PLACEMENT relays_elsewhere FOR metrics, summaries
-        REQUIRE NODES WHERE node.name IN ('{{former}}', '{{added}}');
       START;
       """
     And http payload is posted to node "{{former}}" with host "missed-move-{{test_id}}.example.com" path "/metrics"
