@@ -365,13 +365,10 @@ impl<'a> TableReply<'a> {
         if let UnitOwner::Remote(owner) = owner {
             return self.remote_page(owner, ask).await;
         }
-        let query = &self.units.query;
-        let search = match self.search.take() {
-            Some(search) => search,
-            None => self.service.table_search(query)?,
-        };
-        let search = self.search.insert(search);
-        let page = self.service.local_table_page(query, search, ask).await?;
+        let page = self
+            .service
+            .local_table_page(&self.units.query, &mut self.search, ask)
+            .await?;
         Ok(page)
     }
 

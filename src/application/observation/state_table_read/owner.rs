@@ -95,22 +95,21 @@ struct KeptPage<'a> {
 }
 
 impl SessionServiceImpl {
-    /// How this node looks for the rows `query` selects.
-    pub(super) fn table_search(
-        &self,
-        query: &TableQuery,
-    ) -> Result<TableSearch, StateInspectionRejection> {
+    /// How this node looks for the rows `query` selects. A condition can call the functions of the
+    /// domain, which a node has once it runs the domain. So a page waits for its unit first.
+    fn table_search(&self, query: &TableQuery) -> Result<TableSearch, StateInspectionRejection> {
         let condition = match &query.condition {
             Some(condition) => {
-                let functions = self.inner.runtime.udf_executor(&query.domain);
-                let filter = CompiledStateTableFilter::compile(
-                    condition,
-                    query.scopes(),
-                    functions.as_ref(),
-                )
-                .map_err(|error| {
-                    inspection_refusal(error, StateInspectionRejection::InvalidCondition)
-                })?;
+                let functions = self
+                    .inner
+                    .runtime
+                    .udf_executor(&query.domain)
+                    .ok_or(StateInspectionRejection::OwnerUnavailable)?;
+                let filter =
+                    CompiledStateTableFilter::compile(condition, query.scopes(), Some(&functions))
+                        .map_err(|error| {
+                            inspection_refusal(error, StateInspectionRejection::InvalidCondition)
+                        })?;
                 Some(filter)
             }
             None => None,
@@ -122,11 +121,12 @@ impl SessionServiceImpl {
     }
 
     /// The page `ask` describes, for a reply this node puts together itself, or nothing when the
-    /// page has waited for others as long as it may and has examined nothing yet.
+    /// page has waited for others as long as it may and has examined nothing yet. The reply keeps
+    /// `search` for its later pages.
     pub(super) async fn local_table_page(
         &self,
         query: &TableQuery,
-        search: &TableSearch,
+        search: &mut Option<TableSearch>,
         ask: &PageAsk,
     ) -> Result<Option<StateTablePage>, StateInspectionRejection> {
         let executor = self.inner.runtime.inspection_executor();
@@ -148,9 +148,16 @@ impl SessionServiceImpl {
                     Ok(placed) => placed,
                     Err(refusal) => return Ok(Err(refusal)),
                 };
+                let compiled = match search.take() {
+                    Some(compiled) => compiled,
+                    None => match self.table_search(query) {
+                        Ok(compiled) => compiled,
+                        Err(refusal) => return Ok(Err(refusal)),
+                    },
+                };
                 let page = &KeptPage {
                     query,
-                    search,
+                    search: search.insert(compiled),
                     ask,
                     placed: &placed,
                 };
@@ -217,7 +224,7 @@ impl SessionServiceImpl {
             }
             nervix_primitives::select! {
                 biased;
-                () = self.inner.runtime.follow_read_unit(read, &placement) => {
+                () = self.inner.runtime.follow_read_unit(read, &placement, revision) => {
                     return Ok(placement);
                 }
                 later = consensus.wait_for_runtime_revision_after(revision) => {

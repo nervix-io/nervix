@@ -239,7 +239,7 @@ impl Runtime {
         if let Err(error) = applied {
             // The pass ends unfinished here, so the revision is applied again rather than being
             // suppressed as one this node already holds.
-            self.record_failed_runtime_application();
+            self.record_failed_runtime_application(revision);
             return Err(error);
         }
         if revision_plan.transfers.hostnames.is_empty() {
@@ -478,8 +478,6 @@ impl Runtime {
                 self.inner
                     .domain_instantiation_errors
                     .insert(domain.clone(), format!("{error:#}"));
-                // A wait for this installation has nothing to wait for any more.
-                self.announce_installed_revision(domain);
             }
         }
         rebuilt

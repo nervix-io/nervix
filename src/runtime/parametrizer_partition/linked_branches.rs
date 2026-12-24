@@ -134,6 +134,18 @@ impl LinkedBranches {
 
 #[cfg(test)]
 impl LinkedBranches {
+    /// No branches, in a table that hashes with the same seed in every run. A model that is run
+    /// twice then goes through [`Self::iter`] in the same order.
+    #[cfg(feature = "shuttle")]
+    pub(super) fn empty_with_fixed_seed(order: BranchKeyOrder) -> Self {
+        let seed = ahash::RandomState::with_seeds(0, 0, 0, 0);
+        Self {
+            order,
+            entries: GenericHashMap::with_hasher(seed),
+            sorted: GenericOrdMap::new(),
+        }
+    }
+
     /// The branches in their order, each beside what the table keeps for it, once it is certain that
     /// both maps hold the same ones.
     pub(super) fn checked(&self) -> Vec<(&BranchKey, &BranchTableEntry)> {

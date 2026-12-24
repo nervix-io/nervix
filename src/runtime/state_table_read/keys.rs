@@ -23,7 +23,7 @@ use std::ops::Bound;
 
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
-use meticulous::OptionExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{Cancellation, Reservation};
 use nervix_interconnect::{HandoffRelease, StateTableCopies};
 use nervix_models::{
@@ -39,6 +39,8 @@ use crate::{
     runtime::{
         BranchKey, RelayPartitioning, Runtime,
         branch_key_order::{BranchKeyOrder, BranchSortKey, KeyEdge, KeyRange},
+        entity_drop::AppliedRuntimeRevisions,
+        handoff_releases::ReleaseWatch,
         parametrizer_partition::{BranchOwnershipError, BranchTableView, BranchWalk, WalkedBranch},
         partition_holdings::UnitHoldings,
         processor_state_inspection::{ProcessorStatePageError, memory as page_memory},
@@ -304,67 +306,132 @@ enum AwaitedStep {
     BranchTable(watch::Receiver<u64>),
 }
 
+/// The announcements by which a node tells a waiting page that it may find something else now.
+struct NodeAnnouncements {
+    /// The node has put a partition in place, or taken one away.
+    partitions: ReleaseWatch,
+    /// The node has applied a committed state, or failed to.
+    applications: watch::Receiver<AppliedRuntimeRevisions>,
+    /// The domains of the node have changed.
+    domains: watch::Receiver<u64>,
+    /// The node has installed another revision of the page's domain. It announces nothing before
+    /// it has the domain.
+    revisions: Option<watch::Receiver<u64>>,
+}
+
+impl NodeAnnouncements {
+    /// The announcements of `runtime` from now on, for a page of `domain`.
+    fn of(runtime: &Runtime, domain: &DomainName) -> Self {
+        let partitions = runtime
+            .inner
+            .handoff_releases
+            .subscribe(HandoffRelease::ServicesChanged);
+        let applications = runtime.inner.applied_runtime_revisions.subscribe();
+        // The domain can arrive while this runs. It is either found here or announced.
+        let domains = runtime.subscribe_domain_state();
+        let revisions = runtime.installed_revisions(domain);
+        Self {
+            partitions,
+            applications,
+            domains,
+            revisions,
+        }
+    }
+
+    /// Resolves with the next of them. Whichever comes, the page looks again.
+    async fn next(self) {
+        let Self {
+            mut partitions,
+            mut applications,
+            mut domains,
+            mut revisions,
+        } = self;
+        let installed = async {
+            match &mut revisions {
+                Some(revisions) => revisions.changed().await.discarded(
+                    "the announcements end with a domain this node no longer has, and the unit is \
+                     looked up again either way",
+                ),
+                None => std::future::pending().await,
+            }
+        };
+        nervix_primitives::select! {
+            biased;
+            _ = partitions.changed() => {}
+            applied = applications.changed() => applied.assured(
+                "the runtime that the page waits in holds the sender of its own applications",
+            ),
+            changed = domains.changed() => changed.assured(
+                "the runtime that the page waits in holds the sender of its own domains",
+            ),
+            () = installed => {}
+        }
+    }
+}
+
 impl Runtime {
     /// Waits until this node runs the unit of `read` where and as `placed` says the committed state
-    /// has it, and shows every branch table that a page of the unit walks.
+    /// of runtime `revision` has it, and shows every branch table that a page of the unit walks.
     ///
-    /// A node has applied a committed state before it has installed all of it. A unit that has just
-    /// moved to it can still be missing here then, or stand here as this node last had it. And a
-    /// partition it has just installed shows an empty table until the partition's owner has sent
-    /// the one it decides by. A page waits for both before it takes any memory, and its caller
-    /// bounds the wait. What else a page may miss does not arrive by waiting, and the page then
-    /// says so.
-    pub(crate) async fn follow_read_unit(&self, read: ReadUnit<'_>, placed: &ScheduledUnit) {
+    /// A node learns of a committed state before it has installed all of it. A unit that has just
+    /// moved to it can still be missing here then, or stand here as this node last had it, and a
+    /// node that has just started has nothing yet. And a partition it has just installed shows an
+    /// empty table until the partition's owner has sent the one it decides by. A page waits for
+    /// both before it takes any memory, and its caller bounds the wait.
+    ///
+    /// The unit comes with the application of the revision. Once one has ended, a unit that is not
+    /// there is not known to come: the application failed, or this node runs no graph. What else a
+    /// page may miss does not arrive by waiting either. The page then says so.
+    pub(crate) async fn follow_read_unit(
+        &self,
+        read: ReadUnit<'_>,
+        placed: &ScheduledUnit,
+        revision: u64,
+    ) {
         loop {
             nervix_primitives::task::consume_budget().await;
             // Joined first: whatever this node installs from now on can be what the page waits for,
             // or put another partition in the place of the one whose table is awaited. A move does
             // the latter before the node installs the rest of the move's schedule.
-            let mut services = self
-                .inner
-                .handoff_releases
-                .subscribe(HandoffRelease::ServicesChanged);
-            let Some(mut installed) = self.installed_revisions(read.domain) else {
+            let announcements = NodeAnnouncements::of(self, read.domain);
+            let Some(awaited) = self.awaited_step(read, placed, revision) else {
                 return;
-            };
-            let Some(awaited) = self.awaited_step(read, placed) else {
-                return;
-            };
-            let installation = async {
-                installed.changed().await.discarded(
-                    "the announcements end with a domain this node no longer has, and the unit is \
-                     looked up again either way",
-                );
             };
             match awaited {
-                AwaitedStep::Installation => installation.await,
+                AwaitedStep::Installation => announcements.next().await,
                 AwaitedStep::BranchTable(mut table) => nervix_primitives::select! {
+                    biased;
                     announced = table.changed() => announced.discarded(
                         "the announcements end with a partition this node no longer has, and the \
                          tables are looked up again either way",
                     ),
-                    _ = services.changed() => {}
-                    () = installation => {}
+                    () = announcements.next() => {}
                 },
             }
         }
     }
 
     /// What a page of `read` has to wait for next, or nothing when waiting brings it no further.
-    fn awaited_step(&self, read: ReadUnit<'_>, placed: &ScheduledUnit) -> Option<AwaitedStep> {
+    fn awaited_step(
+        &self,
+        read: ReadUnit<'_>,
+        placed: &ScheduledUnit,
+        revision: u64,
+    ) -> Option<AwaitedStep> {
+        // Read before the unit is looked up, which then finds whatever an application that has
+        // ended brought.
+        let is_being_applied = self
+            .inner
+            .applied_runtime_revisions
+            .borrow()
+            .may_still_bring(read.domain, revision);
         let branches = match self.table_branches(read, placed) {
             Ok(branches) => branches,
             Err(refused) => {
-                // An installation that failed is not known to come, and its failure is announced as
-                // an installation is.
-                let failed = self
-                    .inner
-                    .domain_instantiation_errors
-                    .contains_key(read.domain);
-                if failed || !refused.current_context().awaits_installation() {
-                    return None;
+                if is_being_applied && refused.current_context().awaits_installation() {
+                    return Some(AwaitedStep::Installation);
                 }
-                return Some(AwaitedStep::Installation);
+                return None;
             }
         };
         let divided = branches.divided?;

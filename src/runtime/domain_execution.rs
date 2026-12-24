@@ -823,10 +823,9 @@ impl Runtime {
             .is_some_and(|execution| execution.passive_only)
     }
 
-    /// Announces that this node installed a new execution revision of `domain`, or failed to, to
-    /// every wait that reads what the installed revision commits for it. Each place that installs a
-    /// revision calls it once the revision is installed, never while it holds the domain's
-    /// execution.
+    /// Announces that this node installed a new execution revision of `domain`, to every wait that
+    /// reads what the installed revision commits for it. Each place that installs a revision calls
+    /// it once the revision is installed, never while it holds the domain's execution.
     pub(super) fn announce_installed_revision(&self, domain: &DomainName) {
         let Some(state) = self.inner.domains.get(domain) else {
             // A domain whose lifecycle this node does not hold has no unit, so nothing waits on it.

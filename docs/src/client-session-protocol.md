@@ -711,7 +711,8 @@ timeout; such a session ends only with its transport.
 `Requested` when the target is in flight, or `NotInFlight` when it is not. The target still receives
 its own terminal reply: `RequestCancelled`, or its ordinary reply if it finished before the
 cancellation took hold or answers its cancellation itself, as a statement that changes state rows
-does. The two replies can arrive in either order.
+does. The two replies can arrive in either order. Nothing of the target follows its terminal reply:
+a record it was still sending ends with the parts already queued.
 
 Whether a cancellation stops an effect depends on one atomic decision per request. A request admits
 itself immediately before its first effect, and a cancellation that arrives first decides the

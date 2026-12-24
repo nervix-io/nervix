@@ -149,15 +149,15 @@ last one:
 
 A constant is a literal, a negated literal, or a literal cast to the field's type; a `DATETIME`
 field takes a `PARSE` of RFC 3339 text, and a `DECIMAL` field a `PARSE` of a number's text or a
-`CAST` of an integer, to a decimal of any digits, as long as the field can hold the number exactly.
-A condition that begins anywhere else in the key, such as `branch.user_id = 7` alone, walks the
-partition in key order. When it reads the key alone, the owner judges it before it looks a branch's
-state up. Every other condition is judged over the rows themselves: the owner projects only the
-columns `WHERE` references, the VM evaluates the predicate over at most 1,024 rows at a time, and
-`LIMIT` counts matching rows, so nothing past the limit is built or transmitted. A seek leaves out
-only branches the condition rejects, and the whole condition is still judged for every row it finds.
-Reads of a stopped domain's stored state filter identically, and a read without a condition performs
-no VM work.
+`CAST` of an integer, to a decimal of any digits, as long as the constant converts to it and the
+field can hold the number exactly. A condition that begins anywhere else in the key, such as
+`branch.user_id = 7` alone, walks the partition in key order. When it reads the key alone, the owner
+judges it before it looks a branch's state up. Every other condition is judged over the rows
+themselves: the owner projects only the columns `WHERE` references, the VM evaluates the predicate
+over at most 1,024 rows at a time, and `LIMIT` counts matching rows, so nothing past the limit is
+built or transmitted. A seek leaves out only branches the condition rejects, and the whole condition
+is still judged for every row it finds. Reads of a stopped domain's stored state filter identically,
+and a read without a condition performs no VM work.
 
 A row matches when the condition is true for it. A row for which the condition is null does not
 match, and neither does one on which the condition fails, as `100 / state.reading > 10` does on a
@@ -359,10 +359,17 @@ another, so the owner can also be the one that is behind. Say `node-2` is asked 
 before it has taken the partition over. It then has nothing of the partition, or a copy from the
 last time it ran it, and answers from neither. It waits until it has applied the state the read was
 planned by and runs the partition as that state places it, within the time its page has to wait,
-and holds no memory meanwhile. It waits in the same way for the branch table of a partition it has
-only just begun to follow, as right after a domain starts. When a node could not put the new state
-in place, it runs nothing of the domain, and nothing says when it will. A page does not wait for
-that and is refused as `owner_unavailable`. A node that [runs no graph at
+and holds no memory meanwhile. A node that has only just started waits in the same way until it runs
+its units again. So does a page for the branch table of a partition its node has only just begun to
+follow, as right after a domain starts. The functions a condition calls come with the domain, so the
+owner compiles the condition once this wait is over.
+
+A move can also change who owns a partition right after that wait, while the page waits for memory.
+The page then gives its memory back and waits for the new owner's branch table.
+
+When a node could not put the new state in place, nothing says when it will. No page waits once the
+attempt has ended without the unit, also when it was another domain that failed. The read is refused
+as `owner_unavailable`. A node that [runs no graph at
 all](control-plane.md#a-node-that-runs-no-graph) refuses every page the same way, until its units
 have moved to nodes that do.
 
@@ -509,7 +516,7 @@ complete chain where the refusal is constructed, and no refusal names a branch f
 | `invalid_selection` | The selector does not fit the entity's parametrization, or a branch key is incomplete or mistyped | Write a selector its key schema admits |
 | `invalid_limit` | `LIMIT` exceeds the serving node's row bound or the session's collection bound | Ask for fewer rows |
 | `stale_continuation` | The continuation does not open for this read (it was changed, shortened, sealed for another read or under a secret replaced since), or it belongs to [another state](#continuations). A change of the state it reads never refuses it | Start a new read |
-| `owner_unavailable` | A unit has no running owner, as a stopped domain's processor has none, its node could not put the domain's new state in place, the unit is stopping, liveness ended its owner before it answered, or the serving node still had no connection to it when the page's time to wait was up | Read again once the unit runs |
+| `owner_unavailable` | A unit has no running owner, as a stopped domain's processor has none, its node could not put the committed state in place that gives it the unit, the unit is stopping, liveness ended its owner before it answered, or the serving node still had no connection to it when the page's time to wait was up | Read again once the unit runs |
 | `not_ready` | The owner cannot answer yet: the unit still restores its branches, [two copies of a moving branch](#partition-transitions) count the same, the table changed its schema or partition count after the reply had read rows, a count or a WASM read met an owner that has applied another committed state than its own, a count met one that has yet to put that state in place, a count's census of moving keys raced a branch's installation or removal, the entity's schema or parametrization is not resolved, or the owner admits no more work; or the reply needs a continuation before the new cluster's leader committed its continuation secret | Read again. A unit whose restore failed for good answers this until it moves to another node or its node restarts |
 | `deadline` | The read could not be planned within `state-inspection-read-timeout`, or a WASM read reached that time. A table read whose time ends later replies with what it found, and a summary in `DESCRIBE`, which has no time limit, never reports it | Read again |
 | `reply_too_large` | A single row could never fit the memory class of its owner or of the reading node, the snapshot section bound or the reply; the continuation, or the message projecting the reply, exceeds the session's string bound; or the complete reply exceeds the session's reply bound | Ask for fewer rows; a single oversized row cannot be read |

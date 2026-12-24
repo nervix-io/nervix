@@ -3,7 +3,8 @@
 //! Layer: decisions.
 //! - **Owns.** Which values and bounds of a branch key's first fields the top-level `AND` conjuncts
 //!   of a condition fix.
-//! - **Depends on.** Structured expressions, the key's declared fields and typed runtime values.
+//! - **Depends on.** Structured expressions, the expression VM's rules for converting a constant, the
+//!   key's declared fields and typed runtime values.
 //! - **Must not know.** How a table orders its keys, who holds them, Arrow batches, sessions or
 //!   clocks.
 
@@ -14,8 +15,6 @@
 
 use std::ops::Bound;
 
-use chrono::DateTime;
-use nervix_approx_into::ApproxInto as _;
 use nervix_models::{
     BinaryOperator, ConversionFunction, DurationValue, Expression, FieldScope, Literal,
     ParseAsType, RangeOperator, SchemaField, UnaryOperator,
@@ -248,13 +247,9 @@ fn written_integer<N: TryFrom<i128>>(written: &Expression) -> Option<N> {
     N::try_from(extract_signed_integer(written)?).ok()
 }
 
-/// The number a literal writes in single precision, when it is a finite one there.
+/// The number a literal writes in single precision, when it converts to one.
 fn written_single(written: &Expression) -> Option<f32> {
-    let narrowed: f32 = extract_float_literal(written)?.approx_into();
-    if !narrowed.is_finite() {
-        return None;
-    }
-    Some(narrowed)
+    nervix_vm::closest_f32(extract_float_literal(written)?)
 }
 
 fn written_duration(written: &Expression) -> Option<DurationValue> {
@@ -283,8 +278,7 @@ fn parsed_instant(expression: &Expression, ty: &ParseAsType) -> Option<RuntimeVa
     let Expression::Literal(Literal::String(text)) = expression else {
         return None;
     };
-    let written = DateTime::parse_from_rfc3339(text).ok()?;
-    let instant = DateTime::from_timestamp_nanos(written.timestamp_nanos_opt()?);
+    let instant = nervix_vm::read_datetime(text)?;
     Some(RuntimeValue::Datetime(instant.fixed_offset()))
 }
 
@@ -294,6 +288,7 @@ fn parsed_instant(expression: &Expression, ty: &ParseAsType) -> Option<RuntimeVa
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
+    use chrono::DateTime;
     use meticulous::ResultExt as _;
     use nervix_models::{
         DecimalType, DecimalValue, FieldName, FieldReference, Float64Literal, MembershipOperator,
@@ -648,7 +643,7 @@ mod tests {
 
     #[test]
     fn an_expression_that_writes_no_value_of_the_field_gives_nothing() {
-        use ConversionFunction::{Cast, Parse};
+        use ConversionFunction::{Cast, Parse, TryCast, TryParse};
 
         for (ty, written) in [
             (
@@ -662,6 +657,10 @@ mod tests {
             ),
             (ParseAsType::F64, integer(1)),
             (ParseAsType::F32, float(f64::MAX)),
+            (
+                ParseAsType::F32,
+                converted(TryCast, ParseAsType::F32, float(1e-60)),
+            ),
             (ParseAsType::String, integer(1)),
             (ParseAsType::String, Expression::Literal(Literal::Null)),
             (ParseAsType::Duration, integer(30)),
@@ -683,6 +682,14 @@ mod tests {
             (
                 decimal(4, 2),
                 converted(Parse, decimal(10, 2), string("100.00")),
+            ),
+            (
+                decimal(10, 2),
+                converted(TryParse, decimal(10, 1), string("19.95")),
+            ),
+            (
+                decimal(10, 2),
+                converted(TryParse, decimal(10, 2), string("1.99e1")),
             ),
             (decimal(10, 2), converted(Cast, decimal(10, 2), float(19.9))),
             (

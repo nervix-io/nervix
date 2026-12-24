@@ -29,6 +29,7 @@ use nervix_model_harness::shuttle::{check_interleavings, check_pct, check_random
 use nervix_models::{DomainStatus, ResolvedParametrizerPartitions};
 
 use super::{
+    linked_branches::LinkedBranches,
     paused_takeover_tests::copied_branches,
     tests::{at, ordered, tenant},
     transition_tests::{
@@ -319,6 +320,14 @@ fn keys_moving_around_a_pause_are_in_a_copy(takeover: Takeover) {
                 unit,
                 named("node-1"),
             );
+            {
+                let mut guard = partition.service.owner.lock().await;
+                let owner = guard.as_mut().assured(OWNED);
+                // The owner walks its table in the order of the table's hash seed. A random seed
+                // would have two runs of one schedule come to gamma and beta in different orders.
+                let order = owner.table.branches.order().clone();
+                owner.table.branches = LinkedBranches::empty_with_fixed_seed(order);
+            }
             if unit == Unit::SINGLE {
                 partition.place(&gamma, at(1)).await;
                 partition.place(&beta, at(1)).await;

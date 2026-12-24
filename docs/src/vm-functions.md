@@ -1077,7 +1077,10 @@ who decides it, and what a new type, function or connector has to follow.
 `conversion.rs` owns every rule: the values each type converts to every other type, the text each
 type reads and writes, the range each type holds, and the reason a value does not convert. A
 column, a list element, a constant element of an `IN` set, and a float literal that takes `F32`
-from its place all follow it, so one value gets one answer anywhere in an expression.
+from its place all follow it, so one value gets one answer anywhere in an expression. A decision
+that reads a constant without running its expression asks the module too, through `read_decimal`,
+`read_datetime` and `closest_f32`. A state read does so when it goes straight to the branches its
+condition names.
 
 Conversions preserve values exactly except for conversions into floats and casts from floats to
 decimals. A conversion into a float gives the closest value the type holds. It fails for a finite

@@ -6728,22 +6728,31 @@ keeps no list of keys, takes no lock on the table, and adds no work to a record,
 acknowledgement. A branch may begin, change or end while a page runs. None of that waits for the
 page, and the page finds each branch as it is when its turn comes.
 
-A node learns of a committed state before it has installed what the state gives it. In between, a
-unit that has just moved to the node stands there as nothing, or as the node had it the last time it
-ran the unit. So a page compares the placement its node's committed state records for the unit with
-the one the node has installed, the move that brought the unit there included. Every move has an
-identity of its own, so a unit that left and came back is not taken for the one that was there
-before. The page waits until the two agree (`Runtime::follow_read_unit`), before it takes any memory
-and within the time it has to wait.
+A node learns of a committed state before it has installed what the state gives it, and a node that
+has just started has installed nothing yet. In between, a unit that has just moved to the node
+stands there as nothing, or as the node had it the last time it ran the unit. So a page compares the
+placement its node's committed state records for the unit with the one the node has installed, the
+move that brought the unit there included. Every move has an identity of its own, so a unit that
+left and came back is not taken for the one that was there before. The page waits until the two
+agree (`Runtime::follow_read_unit`), before it takes any memory and within the time it has to wait.
+It compiles its condition afterwards, because the functions a condition calls are installed with the
+domain.
 
 The same wait covers the branch tables. A node that has just installed a partition, or follows a new
-owner of it, shows no table until the owner's has reached it. The page subscribes to the domain's
-installed revisions, to the changes of its node's partition services and to the partition's
-announcements before it looks at any of them. A move puts another service in the place of the one
-the page waits for, before the node installs the rest of the move's schedule. The page then waits
-for the table of that one. It waits for no partition its node has not installed, and for no
-installation that is known to have failed: a failure is announced as an installation is, and the
-page is refused. A later committed state that moves the unit on ends the wait as well.
+owner of it, shows no table until the owner's has reached it. The page subscribes to all its node
+announces before it looks at any of it: the committed states the node has applied or failed to
+apply, its domains, the domain's installed revisions, the changes of its partition services, and the
+partition's table. A move puts another service in the place of the one the page waits for, before
+the node installs the rest of the move's schedule. The page then waits for the table of that one.
+When that happens after the wait, while the page waits for memory, its walk finds no table. The page
+then gives its memory back and waits again, within the same time.
+
+A unit comes with the application of the committed state that places it. So the page waits for the
+unit only until an application of that state, or of a later one, has ended
+(`AppliedRuntimeRevisions::may_still_bring`). It reads this before it looks the unit up, so it finds
+all that the application brought. A unit that is not there by then is not known to come: the
+application failed, perhaps at another domain, or the node runs no graph. The page is refused. A
+later committed state that moves the unit on ends the wait as well.
 
 While keys move to other partitions, a branch can stand in the table of the unit that held its key,
 in the table of the unit that claimed it, or in both. The page then loads the tables of every unit

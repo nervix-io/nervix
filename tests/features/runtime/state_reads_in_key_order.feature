@@ -677,6 +677,71 @@ Feature: State reads in key order
       | node-1 |
       | node-2 |
 
+  # A node that has just started takes statements before it runs its domains again. Until then it has
+  # neither their state nor the functions that a condition calls.
+  Scenario Outline: A reply through node "<reader>" waits until a node that has just started runs its state again on <cluster_size> nodes
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    # The reply waits until the node goes on, and that must not use up its time.
+    And node-1 starts with state-inspection-read-timeout = 5m
+    And node-2 starts with state-inspection-read-timeout = 5m
+    And node-3 starts with state-inspection-read-timeout = 5m
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE UDF is_late
+        WITH ROTO_0_13
+        ARGS (seq I64)
+        RETURNS BOOL
+        CODE $roto$
+          fn is_late(seq: I64Column) -> BoolColumn {
+              seq.gt_s(1)
+          }
+        $roto$;
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE JAQ JSON CODEC event_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 1 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE VHOST edge just-started-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      START;
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status owner for scheduled "relay" "events" is saved as placeholder "owner"
+    When a node other than "{{owner}}", when the cluster has one, is saved as placeholder "other"
+    And http payload is posted to node "node-1" with host "just-started-{{test_id}}.example.com" path "/events"
+      """
+      [ {"tenant":"gamma","seq":3}, {"tenant":"beta","seq":1}, {"tenant":"eta","seq":2} ]
+      """
+    Then within "30s" a client of every node sees relay "events" hold 3 materialized rows
+    When the cluster is restarted while runtime installation on node "{{owner}}" waits
+    Then node "{{owner}}" reaches its runtime installation pause
+    Given client "reader" is connected to node "<reader>"
+    When client "reader" begins executing these Plexus commands in the background
+      """
+      SHOW RELAY events MATERIALIZED STATE record WHERE udf::is_late(state.seq) FORMAT JSON;
+      """
+    Then the background Plexus execution is still running after "2s"
+    When runtime installation on node "{{owner}}" is released
+    Then within "60s" the background Plexus execution reaches a successful outcome
+    And the last command output is a state table with exactly these rows in this order
+      | partition | branch.tenant | state.seq |
+      | 0         | eta           | 2         |
+      | 0         | gamma         | 3         |
+
+    Examples:
+      | cluster_size | reader    |
+      | 1            | {{owner}} |
+      | 3            | {{owner}} |
+      | 3            | {{other}} |
+
   # While a partition count changes, some keys still lie in partitions that only the former count
   # had. Once the last of them has moved those partitions are gone, also for a reply that was about
   # to ask one of them. It goes on by the partitions there are and reads every key once.

@@ -6,8 +6,8 @@
 //!   from top-level `WHERE` conjuncts, mapping scheduled units to partition numbers, building flat
 //!   state-table column declarations, and formatting offered-table / offered-column refusal details.
 //! - **Depends on.** Vocabulary models (`Expression`, `SchemaField`, `ResolvedParametrization`,
-//!   `BranchKeyFingerprint`, `StateTableColumn`, `Unit`), typed runtime values and canonical JSON
-//!   value serialization.
+//!   `BranchKeyFingerprint`, `StateTableColumn`, `Unit`), the expression VM's rules for converting a
+//!   constant, typed runtime values and canonical JSON value serialization.
 //! - **Must not know.** Runtime tasks, Arrow batches, interconnect exchanges, sessions or clocks.
 
 #![cfg_attr(
@@ -18,7 +18,6 @@
 use std::collections::BTreeMap;
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_approx_into::ApproxInto as _;
 use nervix_models::{
     BinaryOperator, BranchKeyFingerprint, ConversionFunction, DecimalDigits, DecimalValue,
     Expression, FieldName, FieldReference, FieldScope, Literal, ModelKind, ParseAsType,
@@ -331,10 +330,7 @@ fn extract_branch_float_literal(
     }
     match expected {
         ParseAsType::F32 => {
-            let narrowed: f32 = value.approx_into();
-            if !narrowed.is_finite() || narrowed == 0.0 {
-                return None;
-            }
+            let narrowed = nervix_vm::closest_f32(value)?;
             Some(RuntimeValue::F32(OrderedFloat(narrowed)))
         }
         ParseAsType::F64 => Some(RuntimeValue::F64(OrderedFloat(value))),
@@ -398,33 +394,35 @@ pub(super) fn extract_float_literal(expr: &Expression) -> Option<f64> {
     }
 }
 
-/// The number a decimal constant writes, in the `digits` of the field it is compared with: the text
-/// a `PARSE` reads or an integer that is cast.
+/// The number of a decimal constant, which is the text a `PARSE` reads or an integer that is cast,
+/// in the `digits` of the field it is compared with.
 ///
-/// Two decimals compare by their numbers, whatever digits each of them is declared with, so the
-/// digits the constant itself names do not matter here. A number that `digits` cannot hold exactly
-/// gives nothing.
+/// Two decimals compare by their numbers, whatever digits each of them is declared with. A constant
+/// that does not convert to the digits it names itself gives nothing, and neither does a number
+/// that `digits` cannot hold exactly.
 pub(super) fn extract_decimal(expr: &Expression, digits: DecimalDigits) -> Option<DecimalValue> {
     let Expression::Conversion {
         expression,
         function,
-        target: Some(ParseAsType::Decimal(_)),
+        target: Some(ParseAsType::Decimal(named)),
     } = expr
     else {
         return None;
     };
-    match function {
+    let named = named.digits();
+    let number = match function {
         ConversionFunction::Parse | ConversionFunction::TryParse => {
             let Expression::Literal(Literal::String(text)) = expression.as_ref() else {
                 return None;
             };
-            DecimalValue::read(text, digits).ok()
+            nervix_vm::read_decimal(text, named).ok()?
         }
         ConversionFunction::Cast | ConversionFunction::TryCast => {
             let value = extract_signed_integer(expression)?;
-            DecimalValue::from_integer(value, digits).ok()
+            DecimalValue::from_integer(value, named).ok()?
         }
-    }
+    };
+    number.rescale(digits).ok()
 }
 
 /// Builds the ordered flat columns of a `StateTablePage`:
@@ -852,12 +850,20 @@ mod tests {
 
         // No price has this number, and the condition says so for every branch it is judged on.
         let between_two_prices = eq(branch_ref("price"), parsed(price(10, 3), "19.995"));
-        // A decimal compares with no other type, so the condition is refused as a whole.
+        // The condition is refused as a whole when its constant does not convert to the digits it
+        // names, and when a decimal is compared with a value of another type.
+        let more_digits_than_it_names = eq(branch_ref("price"), parsed(price(10, 1), "19.95"));
+        let no_text_of_a_decimal = eq(branch_ref("price"), parsed(price(10, 2), "1.995e1"));
         let written_as_a_text = eq(
             branch_ref("price"),
             Expression::Literal(Literal::String("19.90".to_string())),
         );
-        for open in [between_two_prices, written_as_a_text] {
+        for open in [
+            between_two_prices,
+            more_digits_than_it_names,
+            no_text_of_a_decimal,
+            written_as_a_text,
+        ] {
             assert_eq!(fixed_branch(&open, &fields), FixedBranch::Open, "{open:?}");
         }
     }

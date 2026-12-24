@@ -370,10 +370,17 @@ impl RuntimeAdmission {
             schedule: &state.schedule,
             domains: &state.domains,
         };
-        let planned = applied
-            .installed
-            .plan(local_node_id, committed, &runtime.served_hostnames())
-            .change_context(RuntimeError::PlanScheduleRevision)?;
+        let planned =
+            match applied
+                .installed
+                .plan(local_node_id, committed, &runtime.served_hostnames())
+            {
+                Ok(planned) => planned,
+                Err(error) => {
+                    runtime.record_failed_runtime_application(state.revision);
+                    return Err(error.change_context(RuntimeError::PlanScheduleRevision));
+                }
+            };
         let application = runtime
             .apply_planned_cluster_state(
                 local_node_id,

@@ -120,6 +120,18 @@ enum ControlFrame {
     Replaceable(ReplaceableControlFrame),
 }
 
+/// Room on the control lane for one frame. Its holder decides without waiting whether to use it.
+pub(in crate::application) struct ControlPlace<'a> {
+    permit: mpsc::Permit<'a, ControlFrame>,
+}
+
+impl ControlPlace<'_> {
+    /// Queues `frame`, behind every frame queued before it.
+    pub(in crate::application) fn queue(self, frame: EncodedFrame<ServerFrame>) {
+        self.permit.send(ControlFrame::Direct(frame));
+    }
+}
+
 impl ControlFrame {
     fn take(self) -> Option<EncodedFrame<ServerFrame>> {
         match self {
@@ -214,6 +226,19 @@ impl SessionOutbound {
             biased;
             _ = self.inner.ending.ended.cancelled() => Err(LaneClosed),
             sent = self.inner.control.send(ControlFrame::Direct(frame)) => sent.map_err(|_| LaneClosed),
+        }
+    }
+
+    /// Room on the control lane for one frame, waiting for it until the session ends. Dropping the
+    /// place gives the room back.
+    pub(in crate::application) async fn place(&self) -> Result<ControlPlace<'_>, LaneClosed> {
+        nervix_primitives::select! {
+            biased;
+            _ = self.inner.ending.ended.cancelled() => Err(LaneClosed),
+            reserved = self.inner.control.reserve() => match reserved {
+                Ok(permit) => Ok(ControlPlace { permit }),
+                Err(_) => Err(LaneClosed),
+            },
         }
     }
 

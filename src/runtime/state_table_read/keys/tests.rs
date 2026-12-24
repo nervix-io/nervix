@@ -28,7 +28,7 @@ use super::{
     *,
 };
 use crate::runtime::{
-    named,
+    install_unpaced_test_domain, named,
     parametrizer_partition::{TestBranchPartition, tenant_order},
     partition_claims::KeyPartitionTarget,
     partition_holdings::{MisplacedKey, MisplacedKeys, UnitHoldingsPublication},
@@ -324,6 +324,9 @@ impl AwaitedPage {
     pub(super) const FORMER: Unit = Unit::partition(1);
     pub(super) const CURRENT: Unit = Unit::partition(3);
 
+    /// The runtime revision of the committed state that places the page's unit on the node.
+    pub(super) const REVISION: u64 = 2;
+
     pub(super) fn planned() -> Self {
         let epoch = ParametrizerPartitionEpoch::changed(None, direct(2), direct(4));
         let number = epoch.number;
@@ -369,7 +372,7 @@ impl AwaitedPage {
         let read = self.read(&table);
         self.node
             .runtime
-            .follow_read_unit(read.read_unit(), read.placed)
+            .follow_read_unit(read.read_unit(), read.placed, Self::REVISION)
             .await;
     }
 
@@ -456,25 +459,73 @@ async fn a_page_waits_while_its_domain_is_rebuilt() {
     page.assert_comes_to(&page.moving[..1]);
 }
 
-/// Nothing says when an installation that failed will succeed, so a page does not wait for it. One
-/// that already waits is told of the failure.
+/// A node that has just started has none of its domains yet. It gets them with the first committed
+/// state it applies, and a page that comes before that waits for it.
 #[nervix_primitives::test]
-async fn a_page_waits_for_no_installation_that_failed() {
+async fn a_page_waits_until_its_node_has_started() {
+    let kind = ModelKind::Relay;
+    let running = TableNode::unparametrized(Runtime::default(), kind, "events");
+    let table = table();
+    let read = running.read(&table, &layout(&[]));
+    let started = Runtime::default();
+    let followed = started.follow_read_unit(read.read_unit(), read.placed, AwaitedPage::REVISION);
+    let mut followed = pin!(followed);
+    assert!(futures_util::poll!(followed.as_mut()).is_pending());
+    install_unpaced_test_domain(&started, &running.domain);
+    assert!(
+        futures_util::poll!(followed.as_mut()).is_pending(),
+        "the node has the domain and none of what it runs"
+    );
+    let _node = TableNode::unparametrized(started.clone(), kind, "events");
+    started.announce_installed_revision(&running.domain);
+    timeout(PATIENCE, followed)
+        .await
+        .assured("the node runs the unit");
+}
+
+/// Nothing says when an application that failed will succeed, so a page does not wait for it. One
+/// that already waits is told of the failure, whichever domain failed. An earlier revision that
+/// failed says nothing about the one that brings the page's unit.
+#[nervix_primitives::test]
+async fn a_page_waits_for_no_application_that_failed() {
     let page = AwaitedPage::planned();
+    let runtime = &page.node.runtime;
     let mut followed = pin!(page.follow());
     assert!(futures_util::poll!(followed.as_mut()).is_pending());
-    let runtime = &page.node.runtime;
-    runtime
-        .inner
-        .domain_instantiation_errors
-        .insert(page.node.domain.clone(), "the test's failure".to_owned());
-    runtime.announce_installed_revision(&page.node.domain);
+    runtime.record_failed_runtime_application(1);
+    assert!(
+        futures_util::poll!(followed.as_mut()).is_pending(),
+        "the page's revision has yet to be applied"
+    );
+    runtime.record_failed_runtime_application(AwaitedPage::REVISION);
     timeout(PATIENCE, followed)
         .await
         .assured("the failure ends the wait");
+    assert!(matches!(
+        page.refused().current_context(),
+        ProcessorStatePageError::Unapplied
+    ));
     timeout(PATIENCE, page.follow())
         .await
         .assured("a page that comes later finds the failure");
+}
+
+/// A node that runs no graph passes a revision over, because it has nothing to change for it. No
+/// unit comes to it then, and a page says so at once.
+#[nervix_primitives::test]
+async fn a_page_waits_for_no_unit_of_a_node_that_runs_no_graph() {
+    let page = AwaitedPage::planned();
+    let table = table();
+    let read = page.read(&table);
+    let without_graphs = Runtime::default();
+    let revision = AwaitedPage::REVISION;
+    let mut followed =
+        pin!(without_graphs.follow_read_unit(read.read_unit(), read.placed, revision));
+    assert!(futures_util::poll!(followed.as_mut()).is_pending());
+    without_graphs.pass_over_runtime_revision(revision);
+    timeout(PATIENCE, followed)
+        .await
+        .assured("the node has passed the page's revision over");
 }
 
 /// A node shows no branch of a partition it has just installed until the partition's owner has sent
@@ -560,9 +611,10 @@ async fn a_page_waits_for_no_partition_its_node_has_not_installed() {
     let stopped = TableNode::without_partition(Runtime::default(), ModelKind::Relay, "events");
     let table = table();
     let read = stopped.read(&table, &layout(&[]));
-    let followed = stopped
-        .runtime
-        .follow_read_unit(read.read_unit(), read.placed);
+    let followed =
+        stopped
+            .runtime
+            .follow_read_unit(read.read_unit(), read.placed, AwaitedPage::REVISION);
     timeout(PATIENCE, followed)
         .await
         .assured("a stopped domain has no branch table");
