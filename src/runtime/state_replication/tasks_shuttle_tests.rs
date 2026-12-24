@@ -28,7 +28,7 @@ use nervix_primitives::{
     task::JoinHandle,
 };
 
-use super::{CheckpointWriter, StateSnapshotTasks};
+use super::{CheckpointWriter, RuntimeStateKind, StateSnapshotTasks, UnitSaves};
 
 const MODEL_TASK_JOINS: &str =
     "Shuttle fails the whole execution when a model task panics, so no join observes one";
