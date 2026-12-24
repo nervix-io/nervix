@@ -20,8 +20,8 @@ use super::*;
 use crate::{
     runtime::{
         HeldRowsJournal, OptionalTestField, ReorderKeyPart, ReordererOrdering, ReordererRowOrder,
-        SnapshotStagingLimits, named, record_metadata::RecordMetadataColumns, test_key_plan,
-        test_optional_schema,
+        SnapshotStagingLimits, named, record_metadata::RecordMetadataColumns,
+        snapshot_staging::written_in_order, test_key_plan, test_optional_schema,
     },
     runtime_schema::{RuntimeRecordMetadata, RuntimeValue},
 };
@@ -401,35 +401,12 @@ pub(super) fn staging_within(
     (directory, staging)
 }
 
-impl ReordererCopy {
-    /// The copy of `generation` at `revision` in a staging area that nothing else uses.
-    pub(super) async fn with_room(
-        generation: Option<&ReordererGeneration>,
-        revision: u64,
-        executor: &Executor,
-        staging: &SnapshotStaging,
-    ) -> SnapshotResult<Self> {
-        match Self::of(generation, revision, executor, staging, None).await? {
-            StagingAttempt::Finished(copy) => Ok(copy),
-            StagingAttempt::Short { needed } => {
-                panic!("an area nothing else uses has no room for {needed} bytes")
-            }
-        }
-    }
-
+impl ReordererCopy<'_> {
     /// The bytes the store takes.
-    ///
-    /// Non-security BLAKE3: checks that a sealed test copy reads back as the bytes it recorded.
-    pub(super) fn into_bytes(self) -> Vec<u8> {
+    pub(super) async fn into_bytes(self, executor: &Executor) -> Vec<u8> {
         match self {
             Self::Resident { payload, .. } => payload,
-            Self::Sealed(artifact) => {
-                let payload = std::fs::read(artifact.path()).assured("the sealed copy reads");
-                let length: u64 = payload.len().arch_into();
-                assert_eq!(artifact.length(), length);
-                assert_eq!(artifact.digest(), *blake3::hash(&payload).as_bytes());
-                payload
-            }
+            Self::LaidOut(copy) => written_in_order(&copy, executor).await,
         }
     }
 }

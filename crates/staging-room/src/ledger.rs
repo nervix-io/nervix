@@ -94,30 +94,6 @@ enum Hold {
     CallIn { claim: RequestId },
 }
 
-/// The open claim's request for the rest of what its operation needs.
-#[derive(Debug, Clone, Copy)]
-struct Raise {
-    id: RequestId,
-    claim: RequestId,
-    blocks: u64,
-}
-
-/// Whether an operation knows all the room it needs when it claims it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Knowledge {
-    /// The claim is everything the operation needs.
-    Whole,
-    /// The operation learns the rest from what it is about to write.
-    Partial,
-}
-
-/// A request for a promise.
-#[derive(Debug, Clone, Copy)]
-struct Wanted {
-    blocks: u64,
-    knowledge: Knowledge,
-}
-
 /// What a change of the ledger decided about the requests that waited.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Decided {
@@ -136,10 +112,7 @@ pub(crate) struct Decided {
 /// 2. Files, in the order they arrived. A file that will fit once the files before it end is waited
 ///    for, so later and smaller ones cannot keep it out. One that needs a claim to end first is
 ///    passed over, because that can take as long as an operation lasts.
-/// 3. The rest of the open claim, the one whose operation did not know all it needs when it began.
-///    There is one open claim at a time, because it waits for more while it holds room: every other
-///    claim is whole and ends without needing more, so the open one's turn always comes.
-/// 4. New claims, in the order they arrived, as long as the area could keep every promise at once
+/// 3. New claims, in the order they arrived, as long as the area could keep every promise at once
 ///    and still hold any file that waited longer.
 #[derive(Debug)]
 pub(crate) struct Ledger {
@@ -148,12 +121,9 @@ pub(crate) struct Ledger {
     next: u64,
     files: BTreeMap<RequestId, File>,
     claims: BTreeMap<RequestId, Claim>,
-    /// The claim whose operation does not know yet all the room it needs.
-    open: Option<RequestId>,
     waiting_holds: BTreeMap<RequestId, Hold>,
     waiting_files: BTreeMap<RequestId, u64>,
-    waiting_raise: Option<Raise>,
-    waiting_claims: BTreeMap<RequestId, Wanted>,
+    waiting_claims: BTreeMap<RequestId, u64>,
     /// The requests given room a claim keeps free, which nothing has to be settled for.
     given: Vec<RequestId>,
     /// The kept copies, the one kept longest first.
@@ -167,10 +137,8 @@ impl Ledger {
             next: 0,
             files: BTreeMap::new(),
             claims: BTreeMap::new(),
-            open: None,
             waiting_holds: BTreeMap::new(),
             waiting_files: BTreeMap::new(),
-            waiting_raise: None,
             waiting_claims: BTreeMap::new(),
             given: Vec::new(),
             kept: BTreeMap::new(),
@@ -220,21 +188,11 @@ impl Ledger {
         Ok(id)
     }
 
-    /// Asks for a promise of `blocks` for one operation.
-    pub(crate) fn request_claim(
-        &mut self,
-        blocks: NonZeroU64,
-        knowledge: Knowledge,
-    ) -> Result<RequestId, RoomRefusal> {
+    /// Asks for a promise of the `blocks` one operation needs in all.
+    pub(crate) fn request_claim(&mut self, blocks: NonZeroU64) -> Result<RequestId, RoomRefusal> {
         self.within_area(blocks.get())?;
         let id = RequestId(self.number());
-        self.waiting_claims.insert(
-            id,
-            Wanted {
-                blocks: blocks.get(),
-                knowledge,
-            },
-        );
+        self.waiting_claims.insert(id, blocks.get());
         Ok(id)
     }
 
@@ -292,26 +250,6 @@ impl Ledger {
         self.totals.release(excess);
     }
 
-    /// Asks for the `blocks` that complete the granted `claim`, whose operation now knows all it
-    /// needs.
-    pub(crate) fn request_rest(
-        &mut self,
-        claim: RequestId,
-        blocks: u64,
-    ) -> Result<RequestId, RoomRefusal> {
-        let Some(whole) = self.claim(claim).promised.checked_add(blocks) else {
-            // No area has as many blocks as this sum, which has no number of its own.
-            return Err(Report::new(RoomRefusal::LargerThanArea {
-                asked: u64::MAX,
-                area: self.totals.area(),
-            }));
-        };
-        self.within_area(whole)?;
-        let id = RequestId(self.number());
-        self.waiting_raise = Some(Raise { id, claim, blocks });
-        Ok(id)
-    }
-
     /// What `claim` was promised and neither holds nor asks to hold.
     pub(crate) fn left(&self, claim: RequestId) -> u64 {
         self.claim(claim).left()
@@ -336,7 +274,6 @@ impl Ledger {
         self.waiting_files.contains_key(&id)
             || self.waiting_holds.contains_key(&id)
             || self.waiting_claims.contains_key(&id)
-            || matches!(self.waiting_raise, Some(raise) if raise.id == id)
     }
 
     /// Ends the request `id`: it stops waiting, or gives back what it was given.
@@ -350,9 +287,6 @@ impl Ledger {
         }
         if let Some(claim) = self.claims.get_mut(&id) {
             claim.ended = true;
-            if self.open == Some(id) {
-                self.open = None;
-            }
             self.lend(id);
             self.trim_ended(id);
             return;
@@ -367,10 +301,6 @@ impl Ledger {
                 .checked_sub(blocks)
                 .assured("a claim counts what each of its requests asks for");
             self.trim_ended(of);
-            return;
-        }
-        if matches!(self.waiting_raise, Some(raise) if raise.id == id) {
-            self.waiting_raise = None;
             return;
         }
         self.waiting_files.remove(&id);
@@ -463,7 +393,7 @@ impl Ledger {
     /// Promises the granted claim `id` `more` blocks now, unless that would pass over a claim that
     /// waits or keep out a file that waits. Returns whether it did.
     pub(crate) fn raise_now(&mut self, id: RequestId, more: u64) -> bool {
-        if self.waiting_raise.is_some() || !self.waiting_claims.is_empty() {
+        if !self.waiting_claims.is_empty() {
             return false;
         }
         let longest_file = self.waiting_files.values().copied().max();
@@ -504,13 +434,6 @@ impl Ledger {
             .checked_add(more)
             .assured("a claim is promised no more than the area has");
         self.totals.promise(more);
-    }
-
-    /// The operation of the granted claim `id` needs no more than it was promised.
-    pub(crate) fn complete(&mut self, id: RequestId) {
-        if self.open == Some(id) {
-            self.open = None;
-        }
     }
 
     /// Joins the room of the granted file `from` to the granted file `into`, both of one claim.
@@ -571,10 +494,7 @@ impl Ledger {
         if !holds_wait {
             self.settle_files(&mut decided);
         }
-        let rest_waits = self.settle_rest(&mut decided);
-        if !rest_waits {
-            self.settle_claims(&mut decided);
-        }
+        self.settle_claims(&mut decided);
         decided
     }
 
@@ -686,48 +606,23 @@ impl Ledger {
         })
     }
 
-    /// Completes the open claim, if the area can promise the rest of it. Returns whether it still
-    /// waits.
-    ///
-    /// A file that waits does not hold this back: it may itself be waiting for the open claim to
-    /// end.
-    fn settle_rest(&mut self, decided: &mut Decided) -> bool {
-        let Some(raise) = self.waiting_raise else {
-            return false;
-        };
-        if !self.totals.can_promise(raise.blocks, 0) {
-            return true;
-        }
-        self.waiting_raise = None;
-        self.raise(raise.claim, raise.blocks);
-        self.complete(raise.claim);
-        decided.granted.push(raise.id);
-        false
-    }
-
     fn settle_claims(&mut self, decided: &mut Decided) {
-        while let Some((id, wanted)) = self.waiting_claims.first_key_value() {
-            let (id, wanted) = (*id, *wanted);
-            if wanted.knowledge == Knowledge::Partial && self.open.is_some() {
-                return;
-            }
+        while let Some((id, blocks)) = self.waiting_claims.first_key_value() {
+            let (id, blocks) = (*id, *blocks);
             let longest_file = self
                 .waiting_files
                 .range(..id)
                 .map(|(_, blocks)| *blocks)
                 .max();
-            if !self
-                .totals
-                .can_promise(wanted.blocks, longest_file.unwrap_or(0))
-            {
+            if !self.totals.can_promise(blocks, longest_file.unwrap_or(0)) {
                 return;
             }
             self.waiting_claims.remove(&id);
-            self.totals.promise(wanted.blocks);
+            self.totals.promise(blocks);
             self.claims.insert(
                 id,
                 Claim {
-                    promised: wanted.blocks,
+                    promised: blocks,
                     held: 0,
                     asked: 0,
                     free: 0,
@@ -735,9 +630,6 @@ impl Ledger {
                     ended: false,
                 },
             );
-            if wanted.knowledge == Knowledge::Partial {
-                self.open = Some(id);
-            }
             decided.granted.push(id);
         }
     }

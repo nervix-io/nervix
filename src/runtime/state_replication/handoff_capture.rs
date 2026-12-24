@@ -213,16 +213,27 @@ impl Runtime {
             .collect::<Vec<_>>();
         for (placement, state) in materialized {
             nervix_primitives::task::consume_budget().await;
-            let snapshot = state
-                .persisted_entry(&self.inner.executor, &self.inner.snapshot_staging)
+            // A relay's rows can exceed what a memory class holds, so they go to this node's store
+            // without being collected here first. The next owner refuses rows captured under an
+            // earlier assignment, so this capture replaces a save of the same revision.
+            let revision = state
+                .save_after(
+                    self.handoff_store()?,
+                    &self.inner.executor,
+                    &self.inner.snapshot_staging,
+                    None,
+                    CopySelection::NotOlder,
+                )
                 .await
-                .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?
+                .change_context(OwnershipHandoffError::Persistence)?
                 .ok_or_else(|| {
                     OwnershipHandoffError::checkpoint(
                         "the materialized relay state produced no checkpoint generation",
                     )
                 })?;
-            checkpoints.push((placement, snapshot));
+            self.announce_stored_checkpoint(&placement, revision.lsm);
+            let descriptor = self.stored_handoff_checkpoint(&placement, revision)?;
+            described.push((placement, descriptor));
         }
         #[cfg_attr(
             nervix_lint,
@@ -398,26 +409,8 @@ impl Runtime {
         for (placement, snapshot) in checkpoints {
             let revision = snapshot.revision();
             drop(snapshot);
-            let store = self.inner.state_store.as_ref().ok_or_else(|| {
-                OwnershipHandoffError::checkpoint("this node has no state store to hand off from")
-            })?;
-            let selected = store
-                .selected_copy(&placement)
-                .change_context(OwnershipHandoffError::Persistence)?;
-            let stored = match selected {
-                Some(copy) if copy.metadata.revision() == revision => copy,
-                selected => {
-                    return Err(OwnershipHandoffError::checkpoint(format!(
-                        "{placement} no longer holds its captured revision {revision:?}; selected \
-                         revision is {:?}",
-                        selected.map(|copy| copy.metadata.revision())
-                    )));
-                }
-            };
-            described.push((
-                placement,
-                crate::runtime::state_checkpoint_transfer::envelope_of(stored.metadata),
-            ));
+            let descriptor = self.stored_handoff_checkpoint(&placement, revision)?;
+            described.push((placement, descriptor));
         }
         described.sort_by(|(left, _), (right, _)| {
             u8::from(left.state.kind())
@@ -438,6 +431,36 @@ impl Runtime {
                 },
             )
             .collect())
+    }
+
+    /// This node's state store, which describes every checkpoint a handoff carries.
+    fn handoff_store(&self) -> OwnershipHandoffResult<&Arc<RuntimeStateStore>> {
+        self.inner.state_store.as_ref().ok_or_else(|| {
+            OwnershipHandoffError::checkpoint("this node has no state store to hand off from")
+        })
+    }
+
+    /// The description of the copy of `placement` that this node stored for a handoff at
+    /// `revision`.
+    fn stored_handoff_checkpoint(
+        &self,
+        placement: &RuntimeStatePlacement,
+        revision: nervix_models::CheckpointRevision,
+    ) -> OwnershipHandoffResult<StateSnapshotEnvelope> {
+        let selected = self
+            .handoff_store()?
+            .selected_copy(placement)
+            .change_context(OwnershipHandoffError::Persistence)?;
+        match selected {
+            Some(copy) if copy.metadata.revision() == revision => Ok(
+                crate::runtime::state_checkpoint_transfer::envelope_of(copy.metadata),
+            ),
+            selected => Err(OwnershipHandoffError::checkpoint(format!(
+                "{placement} no longer holds its captured revision {revision:?}; selected \
+                 revision is {:?}",
+                selected.map(|copy| copy.metadata.revision())
+            ))),
+        }
     }
 
     /// The checkpoint a handoff carries for an expected placement that no walk of the frozen

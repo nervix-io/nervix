@@ -15,7 +15,7 @@
 use super::*;
 use crate::runtime::{
     materialized_snapshot::{ContainerPlan, SealedContainer},
-    snapshot_staging::{StagedDestination, StagedSlot, StagedSnapshotWriter, StagingReservation},
+    snapshot_staging::{LaidOutCheckpoint, StagedDestination, StagedSlot, StagedSnapshotWriter},
 };
 
 /// What a window checkpoint records beyond the rows its window retains.
@@ -323,6 +323,9 @@ pub(super) struct LiveWindowCheckpoint<'w> {
     generations: WindowGenerations,
     input: ContainerPlan,
     arguments: ContainerPlan,
+    /// What the parts written after what follows them take: the header, and the header of each
+    /// nested container.
+    late_bytes: u64,
     /// The most bytes the whole checkpoint takes.
     bound: u64,
 }
@@ -361,56 +364,66 @@ impl<'w> LiveWindowCheckpoint<'w> {
             parts.push(section.bound()?);
         }
         let bound = total_bytes(parts)?;
+        let late_bytes = total_bytes([
+            header,
+            SealedContainer::header_bytes(),
+            SealedContainer::header_bytes(),
+        ])?;
         Ok(Self {
             head,
             first_sequence: snapshot.entries.first().map(|entry| entry.sequence),
             generations,
             input,
             arguments,
+            late_bytes,
             bound,
         })
     }
+}
 
-    /// The most bytes the checkpoint takes, which is the room its file needs.
-    pub(super) fn bound(&self) -> u64 {
+/// The same container [`encode_window_processor_snapshot`] writes in memory, for a window too large
+/// to hold whole.
+impl LaidOutCheckpoint for LiveWindowCheckpoint<'_> {
+    type Error = WindowSnapshotError;
+
+    fn bound(&self) -> u64 {
         self.bound
     }
 
-    /// Seals the checkpoint into one file in `room`, which covers its bound: the same container
-    /// [`encode_window_processor_snapshot`] writes in memory, for a window too large to hold whole.
-    /// It needs no more room than it was given, so it ends by itself.
-    pub(super) async fn seal_into(
-        self,
-        room: StagingReservation,
+    fn late_bytes(&self) -> u64 {
+        self.late_bytes
+    }
+
+    /// Nothing: the window's rows are encoded from where they are retained.
+    fn working_bytes(&self) -> u64 {
+        0
+    }
+
+    async fn write_into<D: StagedDestination>(
+        &self,
+        output: &mut StagedSnapshotWriter<D>,
         executor: &Executor,
-    ) -> Result<StagedArtifact, Report<WindowSnapshotError>> {
-        let mut file = room
-            .open()
-            .await
-            .change_context(WindowSnapshotError::Execution)?;
-        let mut rows = WindowCheckpointRows::start(self.head, &mut file, executor)?;
+    ) -> Result<(), Report<WindowSnapshotError>> {
+        let mut rows = WindowCheckpointRows::start(self.head, output, executor)?;
         // A window without rows has no schema either, so both of its containers stay empty.
         let Some(first_sequence) = self.first_sequence else {
-            rows.arguments(executor).await?.finish(executor).await?;
-            return file
-                .finish_written(executor)
-                .await
-                .change_context(WindowSnapshotError::Execution);
+            return rows.arguments(executor).await?.finish(executor).await;
         };
         rows.append_planned(
             executor,
             first_sequence,
             &self.generations.input,
-            self.input,
+            self.input.clone(),
         )
         .await?;
         let mut arguments = rows.arguments(executor).await?;
         arguments
-            .append_planned(executor, &self.generations.arguments, self.arguments)
+            .append_planned(
+                executor,
+                &self.generations.arguments,
+                self.arguments.clone(),
+            )
             .await?;
-        arguments.finish(executor).await?;
-        file.finish_written(executor)
-            .await
-            .change_context(WindowSnapshotError::Execution)
+        arguments.finish(executor).await
     }
 }

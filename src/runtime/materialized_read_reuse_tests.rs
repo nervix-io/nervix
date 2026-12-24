@@ -677,7 +677,8 @@ async fn an_owner_without_staging_room_answers_a_read() {
     let fixture = RemoteGenerationFixture::new().await;
     let owner = Runtime::with_staging_area(1, None);
     let held = owner
-        .stage_artifact(1)
+        .snapshot_staging()
+        .stage(1)
         .await
         .assured("an empty staging area has room for one file");
     let expected = fixture.replace_generation_in(owner, 10, 6);

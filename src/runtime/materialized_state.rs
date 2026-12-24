@@ -3,7 +3,8 @@
 //! Layer: data plane.
 //! - **Owns.** Exclusive branch records and immutable row and membership publications,
 //!   assignment-fenced installation, exact branch-generation capture and sealed artifact retention.
-//! - **Depends on.** Typed placements, assignment fences, Arrow row views, codecs and admission.
+//! - **Depends on.** Typed placements, assignment fences, Arrow row views, codecs, admission and the
+//!   state store that saves a captured generation.
 //! - **Must not know.** Models, Plexus text, archive layouts or consensus restore policies.
 
 #![cfg_attr(
@@ -37,15 +38,19 @@ use nervix_primitives::{
 use nervix_staging_room::KeptRoom;
 
 use super::{
-    BranchKey, RuntimeStateOperationError, RuntimeStatePlacement, StateAssignmentAuthority,
-    StateAssignmentToken, StateCapability, StateReplicationRoles,
+    BranchKey, CopySelection, RuntimePersistenceError, RuntimeStateOperationError,
+    RuntimeStatePlacement, RuntimeStateStore, StateAssignmentAuthority, StateAssignmentToken,
+    StateCapability, StateReplicationRoles,
     lsm_sequence::LsmSequence,
     materialized_snapshot::{
-        ContainerParts, ContainerPlan, MaterializedGeneration, MaterializedGenerationRecord,
+        ContainerParts, LaidOutGeneration, MaterializedGeneration, MaterializedGenerationRecord,
         MaterializedSnapshotError, RestoredMaterializedSnapshot, SealedMaterializedSnapshot,
         SealedSnapshotDescriptor,
     },
-    snapshot_staging::{SnapshotStaging, StagedArtifact, StagingAttempt, StagingReservation},
+    snapshot_staging::{
+        LaidOutCheckpoint, SnapshotStaging, StagedArtifact, StagedDestination,
+        StagedSnapshotWriter, StagingReservation,
+    },
 };
 use crate::runtime_schema::RuntimeRow;
 
@@ -211,10 +216,7 @@ enum OfferedContents {
     File(KeptRoom<Arc<StagedArtifact>>),
     /// Still in the captured rows, which encode to the same bytes every time. The staging area had
     /// no room for a file when another node asked for them.
-    Rows {
-        generation: MaterializedGeneration,
-        plan: ContainerPlan,
-    },
+    Rows(LaidOutGeneration),
 }
 
 impl OfferedGeneration {
@@ -233,6 +235,23 @@ enum OfferAnswer {
         /// Its file, where it has one.
         file: Option<Arc<StagedArtifact>>,
     },
+}
+
+/// What a save of a relay's rows is written from.
+enum PreparedSave {
+    /// The store already holds this revision.
+    Current,
+    /// The file the generation was sealed into.
+    File(SealedMaterializedSnapshot),
+    /// The captured rows. The staging area had no room for a file.
+    Rows(LaidOutGeneration),
+}
+
+/// Captured rows as one save of them is written, for as long as the assignment they were captured
+/// under holds.
+struct OwnedRows<'s> {
+    relay: &'s MaterializedRelayStateRead,
+    rows: &'s LaidOutGeneration,
 }
 
 /// The bytes of one described generation, for the node that takes them.
@@ -783,17 +802,58 @@ impl MaterializedRelayStateRead {
         )
     }
 
-    /// Saves a generation of this state that is newer than `after_revision` to a file, or reports
-    /// that the requester already holds the current one.
+    /// Saves a generation of this state that is newer than `after_revision` as the checkpoint of its
+    /// placement in `store`, and answers its revision once it is on stable storage. Answers nothing
+    /// when `after_revision` is already the current one. The placement keeps the checkpoint it
+    /// selects where `when` says so.
     ///
-    /// One build runs per placement: a requester arriving while another build is in flight waits
-    /// for it and takes its result when it covers the same revision. A requester that is already
-    /// current causes no scan of the entries and no encoding at all.
+    /// A save never waits for staging room, because a stop, a planned move and every other change
+    /// of this node wait for the save. Without room for a file, the rows are encoded straight into
+    /// the store, and they are kept for no other node.
+    pub(super) async fn save_after(
+        &self,
+        store: &Arc<RuntimeStateStore>,
+        executor: &Executor,
+        staging: &SnapshotStaging,
+        after_revision: Option<CheckpointRevision>,
+        when: CopySelection,
+    ) -> Result<Option<CheckpointRevision>, Report<RuntimePersistenceError>> {
+        let placement = &self.state.placement;
+        let lineage = placement.checkpoint_lineage.current();
+        let prepared = self
+            .prepare_save(executor, staging, after_revision, lineage)
+            .await
+            .change_context(RuntimePersistenceError::EncodeState)?;
+        match prepared {
+            PreparedSave::Current => Ok(None),
+            PreparedSave::File(sealed) => {
+                let revision = CheckpointRevision::new(lineage, sealed.descriptor.revision);
+                store
+                    .publish_checkpoint_artifact(placement, revision, sealed.artifact, when)
+                    .await?;
+                Ok(Some(revision))
+            }
+            PreparedSave::Rows(rows) => {
+                let revision = CheckpointRevision::new(lineage, rows.generation().revision());
+                let owned = OwnedRows {
+                    relay: self,
+                    rows: &rows,
+                };
+                RuntimeStateStore::save_in_chunks(
+                    store, placement, revision, &owned, when, executor,
+                )
+                .await?;
+                Ok(Some(revision))
+            }
+        }
+    }
+
+    /// Captures a generation newer than `after_revision` for a save, and seals it into a file while
+    /// the staging area has room for one.
     ///
-    /// The file takes `room`, which the caller waited for, or what the staging area has now. A save
-    /// that has neither gives back everything it captured and says what to wait for, so nobody
-    /// waits for staging room while it holds rows a newer record replaced, or while another node
-    /// waits for the same build.
+    /// One build runs per placement: a save arriving while another build is in flight waits for it
+    /// and takes its file when it covers the same revision. A store that is already current causes
+    /// no scan of the entries and no encoding at all.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -804,118 +864,69 @@ impl MaterializedRelayStateRead {
                      generation"
         )
     )]
-    pub(super) async fn try_seal_after(
+    async fn prepare_save(
         &self,
         executor: &Executor,
         staging: &SnapshotStaging,
         after_revision: Option<CheckpointRevision>,
-        room: Option<StagingReservation>,
-    ) -> Result<
-        StagingAttempt<Option<SealedMaterializedSnapshot>>,
-        Report<MaterializedSnapshotError>,
-    > {
-        let lineage = self.state.placement.checkpoint_lineage.current();
-        if let Some(saved) = self.saved_after(after_revision, lineage) {
-            return Ok(StagingAttempt::Finished(saved.sealed));
+        lineage: CheckpointLineage,
+    ) -> Result<PreparedSave, Report<MaterializedSnapshotError>> {
+        if let Some(prepared) = self.saved_after(after_revision, lineage) {
+            return Ok(prepared);
         }
         let _build = self.state.build.lock().await;
-        // A build that finished while this requester waited may already answer it.
-        if let Some(saved) = self.saved_after(after_revision, lineage) {
-            return Ok(StagingAttempt::Finished(saved.sealed));
+        // A build that finished while this save waited may already answer it.
+        if let Some(prepared) = self.saved_after(after_revision, lineage) {
+            return Ok(prepared);
         }
-        let generation = self.capture();
-        if after_revision
-            .is_some_and(|after| CheckpointRevision::new(lineage, generation.revision()) <= after)
-        {
-            return Ok(StagingAttempt::Finished(None));
-        }
-        let plan = generation.plan(executor)?;
-        let room = staging
-            .room_now(room, plan.bound())
-            .change_context(MaterializedSnapshotError::Execution)?;
-        let room = match room {
-            StagingAttempt::Finished(room) => room,
-            StagingAttempt::Short { needed } => return Ok(StagingAttempt::Short { needed }),
+        let Some(rows) = self.lay_out_after(executor, after_revision, lineage)? else {
+            return Ok(PreparedSave::Current);
         };
-        let sealed = self
-            .seal_captured(&generation, plan, room, lineage, executor)
-            .await?;
-        Ok(StagingAttempt::Finished(Some(sealed)))
+        let Some(room) = staging.spare(rows.bound()) else {
+            return Ok(PreparedSave::Rows(rows));
+        };
+        let sealed = self.seal_captured(&rows, room, lineage, executor).await?;
+        Ok(PreparedSave::File(sealed))
     }
 
-    /// Saves this state as [`Self::try_seal_after`] does, waiting for the room of its file for as
-    /// long as that takes. Every wait holds nothing.
+    /// Captures the current generation and lays it out, or answers nothing when `after_revision` is
+    /// already the current one.
+    fn lay_out_after(
+        &self,
+        executor: &Executor,
+        after_revision: Option<CheckpointRevision>,
+        lineage: CheckpointLineage,
+    ) -> Result<Option<LaidOutGeneration>, Report<MaterializedSnapshotError>> {
+        let generation = self.capture();
+        let current = CheckpointRevision::new(lineage, generation.revision());
+        if after_revision.is_some_and(|after| current <= after) {
+            return Ok(None);
+        }
+        LaidOutGeneration::of(generation, executor).map(Some)
+    }
+
+    /// The file a save of a generation newer than `after_revision` goes through, for a test that
+    /// reads it.
+    #[cfg(test)]
     pub(super) async fn seal_after(
         &self,
         executor: &Executor,
         staging: &SnapshotStaging,
         after_revision: Option<CheckpointRevision>,
     ) -> Result<Option<SealedMaterializedSnapshot>, Report<MaterializedSnapshotError>> {
-        let mut room = None;
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let attempt = self
-                .try_seal_after(executor, staging, after_revision, room.take())
-                .await?;
-            match attempt {
-                StagingAttempt::Finished(sealed) => return Ok(sealed),
-                StagingAttempt::Short { needed } => {
-                    let waited = staging
-                        .reserve(needed)
-                        .await
-                        .change_context(MaterializedSnapshotError::Execution)?;
-                    room = Some(waited);
-                }
-            }
+        let lineage = self.state.placement.checkpoint_lineage.current();
+        let prepared = self
+            .prepare_save(executor, staging, after_revision, lineage)
+            .await?;
+        match prepared {
+            PreparedSave::Current => Ok(None),
+            PreparedSave::File(sealed) => Ok(Some(sealed)),
+            PreparedSave::Rows(_) => Err(Report::new(MaterializedSnapshotError::Execution)
+                .attach("the test's staging area has no room for the file")),
         }
     }
 
-    /// This state whole in memory, as a planned move hands it to the unit's next owner.
-    ///
-    /// The unit's gate is closed meanwhile, so the capture does without staging room where it can:
-    /// it reads the state back from its file where there is one or room for one, and otherwise
-    /// encodes the rows in memory. Only a state too large for that waits for the room of a file.
-    pub(super) async fn persisted_entry(
-        &self,
-        executor: &Executor,
-        staging: &SnapshotStaging,
-    ) -> Result<Option<super::PersistedRuntimeStateEntry>, Report<MaterializedSnapshotError>> {
-        let attempt = self.try_seal_after(executor, staging, None, None).await?;
-        let sealed = match attempt {
-            StagingAttempt::Finished(sealed) => sealed,
-            StagingAttempt::Short { .. } => {
-                if let Some(entry) = self.encoded_entry(executor).await? {
-                    return Ok(Some(entry));
-                }
-                self.seal_after(executor, staging, None).await?
-            }
-        };
-        let Some(sealed) = sealed else {
-            return Ok(None);
-        };
-        Ok(Some(sealed.into_persisted_entry(executor).await?))
-    }
-
-    /// This state encoded in memory, or nothing when the bulk class can never hold it whole.
-    async fn encoded_entry(
-        &self,
-        executor: &Executor,
-    ) -> Result<Option<super::PersistedRuntimeStateEntry>, Report<MaterializedSnapshotError>> {
-        let lineage = self.state.placement.checkpoint_lineage.current();
-        let generation = self.capture();
-        let plan = generation.plan(executor)?;
-        let Some(payload) = generation.encode_whole(&plan, executor).await? else {
-            return Ok(None);
-        };
-        self.still_owned(&generation)?;
-        Ok(Some(super::PersistedRuntimeStateEntry {
-            lineage,
-            lsm: generation.revision(),
-            payload,
-        }))
-    }
-
-    /// Writes `generation` to a file in `room`, and offers it to the next node that needs it.
+    /// Seals `rows` into a file in `room`, and offers it to the next node that needs it.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -928,15 +939,14 @@ impl MaterializedRelayStateRead {
     )]
     async fn seal_captured(
         &self,
-        generation: &MaterializedGeneration,
-        plan: ContainerPlan,
+        rows: &LaidOutGeneration,
         room: StagingReservation,
         lineage: CheckpointLineage,
         executor: &Executor,
     ) -> Result<SealedMaterializedSnapshot, Report<MaterializedSnapshotError>> {
-        let mut sealed = generation.seal_into(room, plan, executor).await?;
+        let mut sealed = rows.seal_into(room, executor).await?;
         sealed.descriptor.lineage = lineage;
-        self.still_owned(generation)?;
+        self.still_owned(rows.generation())?;
         let copy = sealed.artifact.clone();
         self.offer(OfferedGeneration {
             descriptor: sealed.descriptor,
@@ -1047,25 +1057,19 @@ impl MaterializedRelayStateRead {
             Some(OfferAnswer::Newer { descriptor, .. }) => return Ok(Some(descriptor)),
             None => {}
         }
-        let generation = self.capture();
-        if after_revision
-            .is_some_and(|after| CheckpointRevision::new(lineage, generation.revision()) <= after)
-        {
+        let Some(rows) = self.lay_out_after(executor, after_revision, lineage)? else {
             return Ok(None);
-        }
-        let plan = generation.plan(executor)?;
-        if let Some(room) = staging.spare(plan.bound()) {
-            let sealed = self
-                .seal_captured(&generation, plan, room, lineage, executor)
-                .await?;
+        };
+        if let Some(room) = staging.spare(rows.bound()) {
+            let sealed = self.seal_captured(&rows, room, lineage, executor).await?;
             return Ok(Some(sealed.descriptor));
         }
-        let mut descriptor = generation.measure(plan.clone(), executor).await?;
+        let mut descriptor = rows.measure(executor).await?;
         descriptor.lineage = lineage;
-        self.still_owned(&generation)?;
+        self.still_owned(rows.generation())?;
         self.offer(OfferedGeneration {
             descriptor,
-            contents: OfferedContents::Rows { generation, plan },
+            contents: OfferedContents::Rows(rows),
         });
         Ok(Some(descriptor))
     }
@@ -1111,8 +1115,8 @@ impl MaterializedRelayStateRead {
         if !unmoved {
             return Ok(None);
         }
-        let plan = generation.plan(executor)?;
-        let mut measured = generation.measure(plan.clone(), executor).await?;
+        let rows = LaidOutGeneration::of(generation, executor)?;
+        let mut measured = rows.measure(executor).await?;
         measured.lineage = described.lineage;
         if measured != described {
             // A record that replaced its predecessor while the described rows were read stands in
@@ -1121,7 +1125,7 @@ impl MaterializedRelayStateRead {
         }
         self.offer(OfferedGeneration {
             descriptor: described,
-            contents: OfferedContents::Rows { generation, plan },
+            contents: OfferedContents::Rows(rows),
         });
         Ok(self.offered_bytes(&described))
     }
@@ -1145,9 +1149,7 @@ impl MaterializedRelayStateRead {
         }
         let source = match &offered.contents {
             OfferedContents::File(kept) => OfferedSource::File(kept.get()?),
-            OfferedContents::Rows { generation, plan } => OfferedSource::Rows(Box::new(
-                ContainerParts::new(generation.clone(), plan.clone()),
-            )),
+            OfferedContents::Rows(rows) => OfferedSource::Rows(Box::new(rows.parts())),
         };
         Some(OfferedBytes {
             length: offered.descriptor.length,
@@ -1175,7 +1177,7 @@ impl MaterializedRelayStateRead {
         })
     }
 
-    /// What the file saved last answers for `after_revision`, when it answers at all.
+    /// What the file sealed last answers a save for `after_revision`, when it answers at all.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1190,15 +1192,15 @@ impl MaterializedRelayStateRead {
         &self,
         after_revision: Option<CheckpointRevision>,
         lineage: CheckpointLineage,
-    ) -> Option<UsableSealedSnapshot> {
+    ) -> Option<PreparedSave> {
         match self.offer_after(after_revision, lineage)? {
-            OfferAnswer::Current => Some(UsableSealedSnapshot { sealed: None }),
-            OfferAnswer::Newer { descriptor, file } => Some(UsableSealedSnapshot {
-                sealed: Some(SealedMaterializedSnapshot {
+            OfferAnswer::Current => Some(PreparedSave::Current),
+            OfferAnswer::Newer { descriptor, file } => {
+                Some(PreparedSave::File(SealedMaterializedSnapshot {
                     descriptor,
                     artifact: file?,
-                }),
-            }),
+                }))
+            }
         }
     }
 
@@ -1238,7 +1240,7 @@ impl MaterializedRelayStateRead {
         }
         let file = match &offered.contents {
             OfferedContents::File(kept) => Some(kept.get()?),
-            OfferedContents::Rows { .. } => None,
+            OfferedContents::Rows(_) => None,
         };
         Some(OfferAnswer::Newer { descriptor, file })
     }
@@ -1325,10 +1327,31 @@ impl MaterializedRelayStateRead {
     }
 }
 
-/// Whether the file saved last answers a requester, and with what. An answer of `None` inside means
-/// the requester is already current: no scan, no encoding, nothing to save.
-struct UsableSealedSnapshot {
-    sealed: Option<SealedMaterializedSnapshot>,
+impl LaidOutCheckpoint for OwnedRows<'_> {
+    type Error = MaterializedSnapshotError;
+
+    fn bound(&self) -> u64 {
+        self.rows.bound()
+    }
+
+    /// The rows are written in order.
+    fn late_bytes(&self) -> u64 {
+        0
+    }
+
+    /// The rows are encoded from the captured generation itself.
+    fn working_bytes(&self) -> u64 {
+        0
+    }
+
+    async fn write_into<D: StagedDestination>(
+        &self,
+        output: &mut StagedSnapshotWriter<D>,
+        executor: &Executor,
+    ) -> Result<(), Report<MaterializedSnapshotError>> {
+        self.rows.parts().write_into(output, executor).await?;
+        self.relay.still_owned(self.rows.generation())
+    }
 }
 
 impl MaterializedRelayStateOriginator {

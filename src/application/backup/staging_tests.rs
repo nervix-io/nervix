@@ -378,7 +378,8 @@ impl BackingNode {
             .open(&reference, &Self::user(), current_timestamp())
             .assured("the archive is retained for its download");
         let bytes = read_archive(lease.archive()).await;
-        assert_eq!(summary.total_bytes.get(), bytes.len().arch_into());
+        let length: u64 = bytes.len().arch_into();
+        assert_eq!(summary.total_bytes.get(), length);
         assert_eq!(
             summary.digest,
             ArchiveDigest::from_bytes(*SectionDigester::digest_of(&bytes).as_bytes())

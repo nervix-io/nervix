@@ -15,7 +15,7 @@
     )
 )]
 
-use std::{num::NonZeroU64, pin::Pin};
+use std::num::NonZeroU64;
 
 use error_stack::Report;
 use meticulous::OptionExt as _;
@@ -137,42 +137,6 @@ pub(crate) enum StagingAttempt<T> {
     },
 }
 
-/// The room one task waits for beside its other work. The wait holds nothing until the area gives
-/// the room, and dropping it withdraws it.
-#[derive(Default)]
-pub(crate) struct AwaitedRoom {
-    wait: Option<Pin<Box<dyn Future<Output = Option<StagingReservation>> + Send>>>,
-}
-
-impl AwaitedRoom {
-    /// Waits for the room of one file of at most `bytes` from now on.
-    pub(crate) fn wait_for(&mut self, staging: &SnapshotStaging, bytes: u64) {
-        let staging = staging.clone();
-        self.wait = Some(Box::pin(async move {
-            match staging.reserve(bytes).await {
-                Ok(room) => Some(room),
-                // The area refuses only a file it could never hold. The attempt that runs next asks
-                // for the same room, so it meets that refusal itself and reports it.
-                Err(_) => None,
-            }
-        }));
-    }
-
-    /// Whether the task waits for room.
-    pub(crate) fn is_pending(&self) -> bool {
-        self.wait.is_some()
-    }
-
-    /// The room, once the area gave it, or nothing at once while the task waits for none. A caller
-    /// that stops polling it keeps the place its wait has in the line.
-    pub(crate) async fn given(&mut self) -> Option<StagingReservation> {
-        let wait = self.wait.as_mut()?;
-        let room = wait.await;
-        self.wait = None;
-        room
-    }
-}
-
 /// The room one operation was promised for all of its files. Room it was promised and has not
 /// taken yet is lent to files that end by themselves.
 #[derive(Debug)]
@@ -280,29 +244,6 @@ impl StagingClaim {
     /// themselves again.
     pub(crate) fn lend(&self) {
         self.claim.lend();
-    }
-
-    /// Completes an open claim with the room of `more`, if the area can promise it now without
-    /// passing over anyone who waits. Returns whether it did.
-    pub(crate) fn complete_now(&self, more: StagingNeed) -> bool {
-        self.claim.complete_now(more.blocks)
-    }
-
-    /// Waits until the area can promise the room of `more`, which an open claim's operation turned
-    /// out to need, ahead of every new claim.
-    pub(crate) async fn complete(
-        &self,
-        more: StagingNeed,
-    ) -> Result<(), Report<SnapshotStagingError>> {
-        self.claim
-            .complete(more.blocks)
-            .await
-            .map_err(SnapshotStaging::refused_operation)
-    }
-
-    /// Says that an open claim's operation needs nothing more.
-    pub(crate) fn completed(&self) {
-        self.claim.completed();
     }
 
     /// Gives back what is promised above the room of `needed`, but never what the operation's files
@@ -457,22 +398,6 @@ impl SnapshotStaging {
             .claim_now(needed.blocks_to_claim())
             .map_err(Self::refused_operation)?;
         Ok(claim.map(|claim| self.claimed(claim)))
-    }
-
-    /// Waits for a promise of the room an operation needs first, when it learns the rest from what
-    /// it is about to write. See [`StagingClaim::complete`].
-    ///
-    /// Dropping the wait withdraws it.
-    pub(crate) async fn open_claim(
-        &self,
-        needed: StagingNeed,
-    ) -> Result<StagingClaim, Report<SnapshotStagingError>> {
-        let claim = self
-            .room
-            .open_claim(needed.blocks_to_claim())
-            .await
-            .map_err(Self::refused_operation)?;
-        Ok(self.claimed(claim))
     }
 
     fn claimed(&self, claim: RoomClaim) -> StagingClaim {

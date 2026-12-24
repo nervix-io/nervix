@@ -32,6 +32,7 @@ mod encoding;
 #[cfg(all(test, feature = "testing"))]
 mod fault_tests;
 mod mapped;
+mod ordered;
 mod room;
 #[cfg(test)]
 mod test_area;
@@ -51,10 +52,13 @@ use nervix_staging_room::{HeldRoom, KeptRoom, StagingRoom};
 use thiserror::Error;
 
 pub(in crate::runtime) use self::mapped::MappedArtifact;
+#[cfg(test)]
+pub(crate) use self::test_area::written_in_order;
 use self::writer::StagedFile;
 pub(crate) use self::{
     assembly::{StagedAssembly, StagedAssemblyBuilder, StagedAssemblyReader},
-    room::{AwaitedRoom, StagingAttempt, StagingClaim, StagingNeed, StagingReservation},
+    ordered::{LaidOutCheckpoint, LateParts, MeasuredOutput, Measuring, OrderedOutput},
+    room::{StagingAttempt, StagingClaim, StagingNeed, StagingReservation},
     volume::{EncodedPart, StagedVolume, StagedVolumeWriter, VolumePart},
     writer::{CountedOutput, StagedDestination, StagedSlot, StagedSnapshotWriter},
 };
@@ -103,6 +107,8 @@ pub(crate) enum SnapshotStagingError {
     LengthMismatch { actual: u64, declared: u64 },
     #[error("the staged snapshot does not match the digest its source declared")]
     DigestMismatch,
+    #[error("an output written again does not hold the bytes it held before")]
+    Unrepeatable,
 }
 
 impl SnapshotStagingError {

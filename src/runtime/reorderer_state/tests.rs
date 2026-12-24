@@ -1,9 +1,8 @@
 //! How a reorderer branch's copy is saved and opened again.
 //!
 //! Layer: harness.
-//! - **Owns.** The form a copy is saved in at the edges of a snapshot section and of the bulk
-//!   class, the staging room its file waits for, saving before another node reads, and what an
-//!   ended branch leaves.
+//! - **Owns.** The form a copy is saved in at the edges of a snapshot section, of the bulk class
+//!   and of the staging area, saving before another node reads, and what an ended branch leaves.
 //! - **Depends on.** The replicated state of held rows, a state store in a temporary directory and
 //!   numbered held rows.
 //! - **Must not know.** When a branch publishes, or which node reads a copy.
@@ -27,7 +26,7 @@ const LIFETIME: u64 = 41;
 struct SavedBranch {
     executor: Executor,
     staging: SnapshotStaging,
-    store: RuntimeStateStore,
+    store: Arc<RuntimeStateStore>,
     state: ReplicatedReordererState,
     _directories: [tempfile::TempDir; 2],
 }
@@ -69,7 +68,7 @@ impl SavedBranch {
         Self {
             executor,
             staging,
-            store,
+            store: Arc::new(store),
             state,
             _directories: [staging_directory, directory],
         }
@@ -110,19 +109,14 @@ impl SavedBranch {
     /// The form the newest generation is saved in, and its bytes.
     async fn encoded(&self) -> (SavedForm, Vec<u8>) {
         let newest = self.state.generations.load();
-        let copy = ReordererCopy::with_room(
-            newest.value.as_ref(),
-            newest.revision,
-            &self.executor,
-            &self.staging,
-        )
-        .await
-        .assured("the branch's rows encode");
+        let copy = ReordererCopy::of(newest.value.as_ref(), newest.revision, &self.executor)
+            .await
+            .assured("the branch's rows encode");
         let form = match &copy {
             ReordererCopy::Resident { .. } => SavedForm::InMemory,
-            ReordererCopy::Sealed(_) => SavedForm::InOneFile,
+            ReordererCopy::LaidOut(_) => SavedForm::PartByPart,
         };
-        (form, copy.into_bytes())
+        (form, copy.into_bytes(&self.executor).await)
     }
 
     async fn save_newest(&self) -> CheckpointRevision {
@@ -130,14 +124,6 @@ impl SavedBranch {
             .store_newest(&self.store, &self.executor, &self.staging)
             .await
             .assured("the newest generation saves")
-    }
-
-    /// Saves the newest generation as the request of another node does.
-    async fn save_newest_now(&self) -> CheckpointRevision {
-        self.state
-            .store_newest_now(&self.store, &self.executor, &self.staging)
-            .await
-            .assured("a full staging area is no failure")
     }
 
     /// The rows the store's newest copy restores.
@@ -168,20 +154,20 @@ struct HeldShape {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SavedForm {
     InMemory,
-    InOneFile,
+    PartByPart,
 }
 
-/// A branch whose rows fit one snapshot section is saved in memory. One that holds more is sealed
-/// into one file, whether its rows arrived one at a time or in a batch that alone takes several
+/// A branch whose rows fit one snapshot section is saved in memory. One that holds more is written
+/// part by part, whether its rows arrived one at a time or in a batch that alone takes several
 /// sections, and either copy restores every row.
 #[nervix_primitives::test]
-async fn rows_beyond_one_section_are_saved_in_one_file_however_they_arrived() {
+async fn rows_beyond_one_section_are_saved_part_by_part_however_they_arrived() {
     let fixture = HeldRowsFixture::sequence();
     for (rows, one_batch, form) in [
         (2, false, SavedForm::InMemory),
         (2, true, SavedForm::InMemory),
-        (300, false, SavedForm::InOneFile),
-        (300, true, SavedForm::InOneFile),
+        (300, false, SavedForm::PartByPart),
+        (300, true, SavedForm::PartByPart),
     ] {
         nervix_primitives::task::consume_budget().await;
         let branch = SavedBranch::new(executor_with(8192, 1024));
@@ -249,7 +235,7 @@ async fn a_batch_larger_than_a_section_divides_into_parts_of_its_rows() {
     assert_eq!(next_arrival, 300);
 }
 
-/// A branch can hold more than the bulk class of its node: its copy is sealed one portion at a
+/// A branch can hold more than the bulk class of its node: its copy is written one portion at a
 /// time, so no step ever needs the whole of it, and the store then holds every byte.
 #[nervix_primitives::test]
 async fn a_branch_larger_than_its_nodes_bulk_memory_is_saved() {
@@ -280,7 +266,7 @@ async fn a_branch_larger_than_its_nodes_bulk_memory_is_saved() {
         },
     );
     let (form, payload) = branch.encoded().await;
-    assert_eq!(form, SavedForm::InOneFile);
+    assert_eq!(form, SavedForm::PartByPart);
     let length: u64 = payload.len().arch_into();
     assert!(length > bulk, "the copy takes {length} of {bulk} bytes");
 
@@ -295,84 +281,11 @@ async fn a_branch_larger_than_its_nodes_bulk_memory_is_saved() {
     assert_eq!(branch.executor.snapshot().bulk_memory.reserved_bytes, 0);
 }
 
-/// A copy too large for memory takes the room of one file, however many portions it has: an area
-/// exactly that large holds it. While another file has some of that room, the save writes nothing
-/// and names the room to wait for, which is then enough.
+/// A copy too large for memory is saved while other files fill the staging area, both by the
+/// branch's periodic save and before another node reads it. Neither waits for one of those files,
+/// and the store then holds every row.
 #[nervix_primitives::test]
-async fn a_large_copy_waits_for_the_room_of_one_file_and_takes_it_once() {
-    let fixture = HeldRowsFixture::sequence();
-    let shape = HeldShape {
-        rows: 6_000,
-        note_bytes: 400,
-        one_batch: true,
-    };
-    let sized = SavedBranch::new(executor_with(64 * 1024, 16 * 1024));
-    let held = sized.hold(&fixture, shape);
-    let portions =
-        HeldPortion::of(&held, &sized.executor).assured("the batch agrees with its order");
-    assert!(portions.len() > 1, "the copy takes several portions");
-    let bound = PlannedCopy::of(&held, 1, portions, &sized.executor)
-        .await
-        .assured("the copy is laid out")
-        .bound();
-
-    let branch = SavedBranch::within(
-        executor_with(64 * 1024, 16 * 1024),
-        SnapshotStagingLimits {
-            staging_bytes: bound,
-        },
-    );
-    branch.hold(&fixture, shape);
-    let other = branch
-        .staging
-        .reserve(1)
-        .await
-        .assured("an empty area has room for one file");
-    let short = branch
-        .state
-        .persist_published(&branch.store, &branch.executor, &branch.staging, None)
-        .await
-        .assured("a full staging area is no failure");
-    let StagingAttempt::Short { needed } = short else {
-        panic!("a save beside another file found room for {bound} bytes");
-    };
-    assert_eq!(needed, bound, "the copy needs one file");
-    assert!(
-        branch.state.generations.holds_unsaved_publication(),
-        "nothing was saved"
-    );
-
-    drop(other);
-    let room = branch
-        .staging
-        .reserve(needed)
-        .await
-        .assured("the area is as large as the copy needs");
-    let saved = branch
-        .state
-        .persist_published(&branch.store, &branch.executor, &branch.staging, Some(room))
-        .await
-        .assured("the copy saves in the room it waited for");
-    assert!(matches!(saved, StagingAttempt::Finished(Some(1))));
-    let stored = branch
-        .stored_rows(&fixture)
-        .await
-        .assured("the stored branch had not ended");
-    assert_same_rows(&stored, &held);
-    assert!(
-        branch
-            .staging
-            .reserve_now(bound)
-            .assured("the area is as large as the copy needs")
-            .is_some(),
-        "a saved copy leaves the whole area to others"
-    );
-}
-
-/// Another node's request never waits for staging room: it is answered with the copy saved last,
-/// and the branch's snapshot task is asked to save the newest rows ahead of its interval.
-#[nervix_primitives::test]
-async fn another_nodes_request_takes_the_copy_saved_last_while_the_area_is_full() {
+async fn a_large_copy_is_saved_while_the_staging_area_is_full() {
     let fixture = HeldRowsFixture::sequence();
     let branch = SavedBranch::within(
         executor_with(8192, 1024),
@@ -380,42 +293,43 @@ async fn another_nodes_request_takes_the_copy_saved_last_while_the_area_is_full(
             staging_bytes: 1024 * 1024,
         },
     );
-    let few = HeldShape {
-        rows: 2,
+    let other = branch
+        .staging
+        .stage(1)
+        .await
+        .assured("an empty area has room for one file");
+    let one_at_a_time = HeldShape {
+        rows: 300,
         note_bytes: 100,
         one_batch: false,
     };
-    let many = HeldShape { rows: 300, ..few };
-    let first = branch.hold(&fixture, few);
-    let saved = branch.save_newest().await;
-    let other = branch
-        .staging
-        .reserve(1)
+    let held = branch.hold(&fixture, one_at_a_time);
+    let saved = branch
+        .state
+        .persist_published(&branch.store, &branch.executor, &branch.staging)
         .await
-        .assured("an empty area has room for one file");
-
-    let newest = branch.hold(&fixture, many);
-    let answered = branch.save_newest_now().await;
-    assert_eq!(answered, saved, "the copy saved last answers the request");
-    assert!(branch.state.generations.is_persistence_wanted());
+        .assured("a periodic save needs no room for a file");
+    assert_eq!(saved, Some(1));
     let stored = branch
         .stored_rows(&fixture)
         .await
         .assured("the stored branch had not ended");
-    assert_same_rows(&stored, &first);
+    assert_same_rows(&stored, &held);
 
+    let in_one_batch = HeldShape {
+        rows: 200,
+        one_batch: true,
+        ..one_at_a_time
+    };
+    let held = branch.hold(&fixture, in_one_batch);
+    assert_eq!(branch.save_newest().await.lsm, 2);
+    let stored = branch
+        .stored_rows(&fixture)
+        .await
+        .assured("the stored branch had not ended");
+    assert_same_rows(&stored, &held);
+    assert_eq!(branch.executor.snapshot().bulk_memory.reserved_bytes, 0);
     drop(other);
-    let answered = branch.save_newest_now().await;
-    assert_eq!(answered.lsm, 2, "an area with room saves the newest rows");
-    assert!(
-        !branch.state.generations.is_persistence_wanted(),
-        "nothing is left to save ahead of the interval"
-    );
-    let stored = branch
-        .stored_rows(&fixture)
-        .await
-        .assured("the stored branch had not ended");
-    assert_same_rows(&stored, &newest);
 }
 
 /// Another node reads a copy from the store alone, so the newest generation is saved before it is

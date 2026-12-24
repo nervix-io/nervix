@@ -56,7 +56,7 @@ use std::{
 
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
-use meticulous::{OptionExt as _, ResultExt as _};
+use meticulous::OptionExt as _;
 use nervix_backup::{
     ArchiveLayout, ArchivePiece, ArchiveScope, BackupManifest, DomainCapture, RaftLogPosition,
     SectionContent, SectionDigest, SectionDigester, SectionEntry, SectionPath,

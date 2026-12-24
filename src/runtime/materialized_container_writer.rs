@@ -21,10 +21,8 @@
 use std::ops::Range;
 
 use arch_into::ArchInto as _;
-/// Non-security BLAKE3: a sealed container's digest checks its bytes against the ones described.
-use blake3::Hasher;
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{AdmissionError, ChargedBytes, Executor, MemoryClass};
+use nervix_execution::{ChargedBytes, Executor, MemoryClass};
 use nervix_primitives::sync::Arc;
 
 use super::{
@@ -34,7 +32,7 @@ use super::{
     materialized_container_header, section_frame,
 };
 use crate::runtime::snapshot_staging::{
-    StagedDestination, StagedSlot, StagedSnapshotWriter, StagingReservation,
+    Measuring, StagedDestination, StagedSlot, StagedSnapshotWriter, StagingReservation,
 };
 
 /// One generation's container, laid out before any of it is encoded.
@@ -50,7 +48,7 @@ pub(in crate::runtime) struct ContainerPlan {
 }
 
 impl ContainerPlan {
-    /// The most bytes the container takes, which is the room its file needs.
+    /// The most bytes the container takes.
     pub(in crate::runtime) fn bound(&self) -> u64 {
         self.bound
     }
@@ -97,93 +95,6 @@ impl MaterializedGeneration {
         }
     }
 
-    /// Seals this generation into one container on disk, laid out as `plan` says, in `room`, which
-    /// covers the plan's bound.
-    ///
-    /// The encoding runs behind the data-path semaphore and holds no mutation lock, so updates and
-    /// deletions continue against the live state while this immutable generation is written out. It
-    /// needs no more room than it was given, so it ends by itself.
-    pub(in crate::runtime) async fn seal_into(
-        &self,
-        room: StagingReservation,
-        plan: ContainerPlan,
-        executor: &Executor,
-    ) -> Result<SealedMaterializedSnapshot, Report<MaterializedSnapshotError>> {
-        let mut parts = ContainerParts::new(self.clone(), plan);
-        let mut file = room
-            .open()
-            .await
-            .change_context(MaterializedSnapshotError::Execution)?;
-        while let Some(part) = parts.next(executor).await? {
-            nervix_primitives::task::consume_budget().await;
-            file.write_chunk(part)
-                .await
-                .change_context(MaterializedSnapshotError::Execution)?;
-        }
-        let artifact = file
-            .finish_written(executor)
-            .await
-            .change_context(MaterializedSnapshotError::Execution)?;
-        Ok(SealedMaterializedSnapshot {
-            descriptor: self.descriptor_of(artifact.length(), artifact.digest()),
-            artifact: Arc::new(artifact),
-        })
-    }
-
-    /// Encodes this generation's container once without keeping it, for the exact length and digest
-    /// every later encoding of the same generation has too.
-    /// Non-security BLAKE3: checksums the container this node will send.
-    pub(in crate::runtime) async fn measure(
-        &self,
-        plan: ContainerPlan,
-        executor: &Executor,
-    ) -> Result<SealedSnapshotDescriptor, Report<MaterializedSnapshotError>> {
-        let unit: usize = nervix_execution::COOPERATIVE_UNIT_BYTES.arch_into();
-        let mut parts = ContainerParts::new(self.clone(), plan);
-        let mut digest = Hasher::new();
-        while let Some(part) = parts.next(executor).await? {
-            nervix_primitives::task::consume_budget().await;
-            for piece in part.chunks(unit) {
-                digest.update(piece);
-                nervix_execution::yield_unit().await;
-            }
-        }
-        Ok(self.descriptor_of(digest.count(), *digest.finalize().as_bytes()))
-    }
-
-    /// Encodes this generation's container whole in memory, for a caller that does without the room
-    /// of a file, or answers nothing when the bulk class can never hold the encoding.
-    ///
-    /// The encoding holds every section it built while it builds the next one, so it takes its whole
-    /// working set as one share of the class, which it waits for while holding nothing: its sections
-    /// and the container that copies them are about three times what the container takes. A
-    /// generation that needs more gives everything back and is encoded again within the share it
-    /// needed.
-    pub(in crate::runtime) async fn encode_whole(
-        &self,
-        plan: &ContainerPlan,
-        executor: &Executor,
-    ) -> Result<Option<Vec<u8>>, Report<MaterializedSnapshotError>> {
-        let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
-        let mut share = capacity;
-        if let Some(tripled) = plan.bound.checked_mul(3) {
-            share = tripled.min(capacity);
-        }
-        let encoded = executor
-            .within_allowance(MemoryClass::Bulk, share, |bulk| async move {
-                let container = self.encode_resident_container(&bulk).await?;
-                Ok(container.bytes.to_vec())
-            })
-            .await;
-        match encoded {
-            Ok(encoded) => encoded.map(Some),
-            Err(refusal) => match refusal.current_context() {
-                AdmissionError::ExceedsBudget { .. } => Ok(None),
-                _ => Err(refusal.change_context(MaterializedSnapshotError::Admission)),
-            },
-        }
-    }
-
     /// Seals this generation into a file, waiting for its room, as a test needs one.
     #[cfg(test)]
     pub(in crate::runtime) async fn seal(
@@ -191,12 +102,88 @@ impl MaterializedGeneration {
         executor: &Executor,
         staging: &crate::runtime::snapshot_staging::SnapshotStaging,
     ) -> Result<SealedMaterializedSnapshot, Report<MaterializedSnapshotError>> {
-        let plan = self.plan(executor)?;
+        let laid_out = LaidOutGeneration::of(self.clone(), executor)?;
         let room = staging
-            .reserve(plan.bound())
+            .reserve(laid_out.bound())
             .await
             .change_context(MaterializedSnapshotError::Execution)?;
-        self.seal_into(room, plan, executor).await
+        laid_out.seal_into(room, executor).await
+    }
+}
+
+/// One generation with its container laid out, which is the same bytes each time it is encoded.
+///
+/// The encoding runs behind the data-path semaphore and holds no mutation lock, so updates and
+/// deletions continue against the live state while this immutable generation is written out.
+#[derive(Debug, Clone)]
+pub(in crate::runtime) struct LaidOutGeneration {
+    generation: MaterializedGeneration,
+    plan: ContainerPlan,
+}
+
+impl LaidOutGeneration {
+    /// Lays out the container of `generation`. Nothing is encoded.
+    pub(in crate::runtime) fn of(
+        generation: MaterializedGeneration,
+        executor: &Executor,
+    ) -> Result<Self, Report<MaterializedSnapshotError>> {
+        let plan = generation.plan(executor)?;
+        Ok(Self { generation, plan })
+    }
+
+    pub(in crate::runtime) fn generation(&self) -> &MaterializedGeneration {
+        &self.generation
+    }
+
+    /// The most bytes the container takes, which is the room its file needs.
+    pub(in crate::runtime) fn bound(&self) -> u64 {
+        self.plan.bound()
+    }
+
+    /// Every part of the container, each encoded when it is asked for.
+    pub(in crate::runtime) fn parts(&self) -> ContainerParts {
+        ContainerParts::new(self.generation.clone(), self.plan.clone())
+    }
+
+    /// Seals the container into a file in `room`, which covers its bound. It needs no more room
+    /// than it was given, so it ends by itself.
+    pub(in crate::runtime) async fn seal_into(
+        &self,
+        room: StagingReservation,
+        executor: &Executor,
+    ) -> Result<SealedMaterializedSnapshot, Report<MaterializedSnapshotError>> {
+        let mut file = room
+            .open()
+            .await
+            .change_context(MaterializedSnapshotError::Execution)?;
+        self.parts().write_into(&mut file, executor).await?;
+        let artifact = file
+            .finish_written(executor)
+            .await
+            .change_context(MaterializedSnapshotError::Execution)?;
+        Ok(SealedMaterializedSnapshot {
+            descriptor: self
+                .generation
+                .descriptor_of(artifact.length(), artifact.digest()),
+            artifact: Arc::new(artifact),
+        })
+    }
+
+    /// Encodes the container once without keeping it, for the exact length and digest every other
+    /// encoding of it has too.
+    pub(in crate::runtime) async fn measure(
+        &self,
+        executor: &Executor,
+    ) -> Result<SealedSnapshotDescriptor, Report<MaterializedSnapshotError>> {
+        let mut output = StagedSnapshotWriter::in_order(Measuring::default(), Arc::default());
+        self.parts().write_into(&mut output, executor).await?;
+        let measured = output
+            .finish_written(executor)
+            .await
+            .change_context(MaterializedSnapshotError::Execution)?;
+        Ok(self
+            .generation
+            .descriptor_of(measured.length, measured.digest))
     }
 }
 
@@ -227,7 +214,7 @@ enum NextPart {
 
 impl ContainerParts {
     /// Every part of the container of `generation`, laid out as `plan` says.
-    pub(in crate::runtime) fn new(generation: MaterializedGeneration, plan: ContainerPlan) -> Self {
+    fn new(generation: MaterializedGeneration, plan: ContainerPlan) -> Self {
         Self {
             generation,
             plan,
@@ -289,6 +276,22 @@ impl ContainerParts {
         let frame = charged_frame(executor, &section)?;
         self.behind_frame = Some(section.bytes);
         Ok(Some(frame))
+    }
+
+    /// Writes every part behind what `output` holds so far.
+    pub(in crate::runtime) async fn write_into<D: StagedDestination>(
+        mut self,
+        output: &mut StagedSnapshotWriter<D>,
+        executor: &Executor,
+    ) -> Result<(), Report<MaterializedSnapshotError>> {
+        while let Some(part) = self.next(executor).await? {
+            nervix_primitives::task::consume_budget().await;
+            output
+                .write_chunk(part)
+                .await
+                .change_context(MaterializedSnapshotError::Execution)?;
+        }
+        Ok(())
     }
 
     async fn header(
@@ -378,14 +381,9 @@ impl SealedContainer {
     ) -> Result<(), Report<MaterializedSnapshotError>> {
         let records = generation.records.len();
         let groups = plan.group_count()?;
-        let mut parts = ContainerParts::groups_of(generation.clone(), plan);
-        while let Some(part) = parts.next(executor).await? {
-            nervix_primitives::task::consume_budget().await;
-            output
-                .write_chunk(part)
-                .await
-                .change_context(MaterializedSnapshotError::Execution)?;
-        }
+        ContainerParts::groups_of(generation.clone(), plan)
+            .write_into(output, executor)
+            .await?;
         self.count(records, groups)
     }
 

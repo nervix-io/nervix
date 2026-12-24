@@ -119,13 +119,10 @@ fn shuttle_copies_given_up_from_two_sides_are_all_dropped() {
 }
 
 #[test]
-fn shuttle_a_promise_waits_for_its_borrower_and_the_open_claim_for_the_whole_one() {
+fn shuttle_promises_are_held_once_their_borrower_ends_and_a_new_one_once_they_end() {
     check(|| async {
         let room = StagingRoom::new(blocks(3));
-        let restore = room
-            .open_claim(blocks(1))
-            .await
-            .assured("the area is empty");
+        let restore = room.claim(blocks(1)).await.assured("the area is empty");
         let backup = room.claim(blocks(2)).await.assured("it fits beside it");
         let borrowed = room.file(blocks(3)).await.assured("promises are lent");
         let borrower = spawn(async move { drop(borrowed) });
@@ -134,12 +131,20 @@ fn shuttle_a_promise_waits_for_its_borrower_and_the_open_claim_for_the_whole_one
             drop(backup);
             drop(archive);
         });
+        let next_room = room.clone();
+        let next = spawn(async move {
+            next_room
+                .claim(blocks(3))
+                .await
+                .assured("the whole area is possible")
+        });
         let archive = restore.hold(blocks(1)).await.assured("it was promised");
-        restore.complete(2).await.assured("the whole claim fits");
-        let converted = restore.hold(blocks(2)).await.assured("it was promised");
         borrower.await.assured("the borrower ended");
         writing.await.assured("the backup ended");
-        drop((archive, converted));
+        drop(restore);
+        drop(archive);
+        let next = next.await.assured("the next operation was promised it all");
+        assert_eq!(next.left(), 3);
     });
 }
 

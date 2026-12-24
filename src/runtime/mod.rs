@@ -740,7 +740,7 @@ use scheduled_node::{
     ScheduledNodePlacement, ScheduledNodeTask,
 };
 pub(in crate::runtime) use shared_clients::SharedClientError;
-use snapshot_staging::{AwaitedRoom, SnapshotStagingLimits, StagingAttempt};
+use snapshot_staging::{SnapshotStagingLimits, StagingAttempt};
 pub(crate) use snapshot_staging::{
     EncodedPart, SnapshotStaging, SnapshotStagingError, StagedArtifact, StagedArtifactReader,
     StagedAssembly, StagedAssemblyBuilder, StagedAssemblyReader, StagedDestination,
@@ -758,7 +758,9 @@ pub(in crate::runtime) use state_store::{
     RuntimeStateKind, RuntimeStateOperationError, RuntimeStateResult, RuntimeStateStore,
     ScheduledStateIdentity, StateAssignmentAuthority, StateAssignmentBinding, StateAssignmentToken,
     StateAuthorityError, StateCapability, StateIdentityError, StateReplicationRoles,
-    StoredStateIssue, copies::HeldCopy, generation::CheckpointMetadata,
+    StoredStateIssue,
+    copies::{CopySelection, HeldCopy},
+    generation::CheckpointMetadata,
 };
 #[cfg(test)]
 pub(in crate::runtime) use test_fixtures::STUPID_CHANNEL_CAPACITY_REMOVE_ME;

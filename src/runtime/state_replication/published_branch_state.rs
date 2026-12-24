@@ -41,8 +41,8 @@ impl PublishedBranchState {
         }
     }
 
-    /// Signals the first change of the branch's live state after each publication, every
-    /// publication, and every save another node wants.
+    /// Signals the first change of the branch's live state after each publication, and every
+    /// publication.
     pub(super) fn changed(&self) -> &Notify {
         match self {
             Self::Deduplicator(state) => state.generations.changed(),
@@ -94,12 +94,10 @@ impl PublishedBranchState {
     }
 
     /// Whether the state published last asks to be persisted at the snapshot task's next poll
-    /// rather than on its interval: a window's first running copy after a final one, and held rows a
-    /// replica asked for while this node had no staging room to save them.
+    /// rather than on its interval: a window's first running copy after a final one.
     pub(super) fn persists_promptly(&self) -> bool {
         match self {
-            Self::Deduplicator(_) | Self::Inferencer(_) => false,
-            Self::Reorderer(state) => state.generations.is_persistence_wanted(),
+            Self::Deduplicator(_) | Self::Inferencer(_) | Self::Reorderer(_) => false,
             Self::WindowProcessor(state) => state.persists_promptly(),
         }
     }
@@ -117,36 +115,18 @@ impl PublishedBranchState {
         }
     }
 
-    /// Persist the selected owner's latest publication, including after its branch task ends, in
-    /// `room` where an earlier attempt waited for it.
+    /// Persist the selected owner's latest publication, including after its branch task ends.
     pub(super) async fn persist_published(
         &self,
-        store: &RuntimeStateStore,
+        store: &Arc<RuntimeStateStore>,
         executor: &Executor,
         staging: &SnapshotStaging,
-        room: Option<StagingReservation>,
-    ) -> RuntimeStateResult<StagingAttempt<Option<u64>>> {
+    ) -> RuntimeStateResult<Option<u64>> {
         match self {
-            Self::Deduplicator(state) => {
-                state
-                    .persist_published(store, executor, staging, room)
-                    .await
-            }
-            Self::Inferencer(state) => {
-                state
-                    .persist_published(store, executor, staging, room)
-                    .await
-            }
-            Self::Reorderer(state) => {
-                state
-                    .persist_published(store, executor, staging, room)
-                    .await
-            }
-            Self::WindowProcessor(state) => {
-                state
-                    .persist_published(store, executor, staging, room)
-                    .await
-            }
+            Self::Deduplicator(state) => state.persist_published(store, executor, staging).await,
+            Self::Inferencer(state) => state.persist_published(store, executor, staging).await,
+            Self::Reorderer(state) => state.persist_published(store, executor, staging).await,
+            Self::WindowProcessor(state) => state.persist_published(store, executor, staging).await,
         }
     }
 }

@@ -1,22 +1,22 @@
-//! A copy of held rows too large to encode in memory, sealed in order into one staged file.
+//! A copy of held rows too large to encode in memory, written part by part.
 //!
 //! Layer: data plane.
-//! - **Owns.** How much room such a copy takes before any of it is encoded, the order its parts are
+//! - **Owns.** How much such a copy takes before any of it is encoded, the order its parts are
 //!   written in, and the sections ahead of them, which count them and are therefore written last.
 //! - **Depends on.** The portions a generation's rows are laid out in, the frame of a copy, the
-//!   sealed containers nested in it, and the staged file they land in.
-//! - **Must not know.** When a branch is saved, what waits for the file's room, or who reads the
-//!   copy.
+//!   sealed containers nested in it, and the staged writer they land in.
+//! - **Must not know.** When a branch is saved, whether the parts become a file or go straight into
+//!   the store, or who reads the copy.
 
 #![cfg_attr(
     nervix_lint,
-    nervix::layer(data_plane, reason = "seals published held rows into one staged file")
+    nervix::layer(data_plane, reason = "writes a large copy of published held rows part by part")
 )]
 
 use super::{portions::PortionSide, *};
 use crate::runtime::{
     materialized_snapshot::{ContainerPlan, SealedContainer},
-    snapshot_staging::{StagedSnapshotWriter, StagingReservation},
+    snapshot_staging::{LaidOutCheckpoint, StagedDestination, StagedSnapshotWriter},
 };
 
 /// One portion of a copy, and how each of its sides is sealed.
@@ -36,6 +36,11 @@ pub(super) struct PlannedCopy<'g> {
     /// What the frame, the header and the route table take. What the header counts does not change
     /// how long it is.
     leading: u64,
+    /// What the parts take that are written after the rows and orders they count: the leading
+    /// sections and the header of each container.
+    late: u64,
+    /// The most a side of one portion holds while its groups are sealed.
+    widest_side: u64,
     /// The most bytes the whole copy takes.
     bound: u64,
 }
@@ -55,13 +60,16 @@ impl<'g> PlannedCopy<'g> {
         let unaddressable = || ReordererSnapshotIssue::Length.report();
         let sections = FramedSections::of(generation, revision, 0, 0, 0, executor)?;
         let leading: u64 = sections.leading().len().arch_into();
+        let mut late = leading;
+        for _container in [PortionSide::Rows, PortionSide::Order] {
+            late = late
+                .checked_add(SealedContainer::header_bytes())
+                .ok_or_else(unaddressable)?;
+        }
         let mut planned = Vec::with_capacity(portions.len());
         let mut rows = 0_u64;
-        let mut parts = vec![
-            leading,
-            SealedContainer::header_bytes(),
-            SealedContainer::header_bytes(),
-        ];
+        let mut widest_side = 0_u64;
+        let mut bound = late;
         for portion in portions {
             nervix_primitives::task::consume_budget().await;
             rows = rows
@@ -76,17 +84,17 @@ impl<'g> PlannedCopy<'g> {
             };
             let portion_rows = layout.planned(PortionSide::Rows).await?;
             let portion_order = layout.planned(PortionSide::Order).await?;
-            parts.push(portion_rows.groups_bound());
-            parts.push(portion_order.groups_bound());
+            for side in [&portion_rows, &portion_order] {
+                widest_side = widest_side.max(side.held_bytes);
+                bound = bound
+                    .checked_add(side.container.groups_bound())
+                    .ok_or_else(unaddressable)?;
+            }
             planned.push(PlannedPortion {
                 portion,
-                rows: portion_rows,
-                order: portion_order,
+                rows: portion_rows.container,
+                order: portion_order.container,
             });
-        }
-        let mut bound = 0_u64;
-        for part in parts {
-            bound = bound.checked_add(part).ok_or_else(unaddressable)?;
         }
         Ok(Self {
             generation,
@@ -94,73 +102,25 @@ impl<'g> PlannedCopy<'g> {
             portions: planned,
             rows,
             leading,
+            late,
+            widest_side,
             bound,
         })
     }
 
-    /// The most bytes the copy takes, which is the room its file needs.
-    pub(super) fn bound(&self) -> u64 {
-        self.bound
-    }
-
-    /// Seals the copy into one file in `room`, which covers its bound: the same copy
-    /// [`ReordererCopy::resident`] encodes in memory.
-    ///
-    /// The file takes every row before it takes any of their order. Each side of a portion is laid
-    /// out for the time its groups are sealed, and each sealed group's bulk charge ends once the
-    /// group is written, so no step holds the whole copy. The file needs no more room than it was
-    /// given, so the copy ends by itself.
-    pub(super) async fn seal_into(
-        self,
-        room: StagingReservation,
-        executor: &Executor,
-    ) -> SnapshotResult<StagedArtifact> {
-        let mut file = room
-            .open()
-            .await
-            .change_context(ReordererSnapshotError::Execution)?;
-        let slot = file
-            .leave_slot(self.leading)
-            .change_context(ReordererSnapshotError::Execution)?;
-        let rows_bytes = self
-            .seal_side(PortionSide::Rows, &mut file, executor)
-            .await?;
-        let order_bytes = self
-            .seal_side(PortionSide::Order, &mut file, executor)
-            .await?;
-        let sections = FramedSections::of(
-            self.generation,
-            self.revision,
-            self.rows,
-            rows_bytes,
-            order_bytes,
-            executor,
-        )?;
-        let leading = executor
-            .charge_owned(MemoryClass::Bulk, sections.leading().to_vec())
-            .await
-            .change_context(ReordererSnapshotError::Admission)?;
-        file.fill_slot(slot, leading)
-            .await
-            .change_context(ReordererSnapshotError::Execution)?;
-        file.finish_written(executor)
-            .await
-            .change_context(ReordererSnapshotError::Execution)
-    }
-
-    /// Seals one side of every portion as the next container of `file`, and answers how many bytes
-    /// the container takes.
-    async fn seal_side(
+    /// Seals one side of every portion as the next container of `output`, and answers how many
+    /// bytes the container takes.
+    async fn seal_side<D: StagedDestination>(
         &self,
         side: PortionSide,
-        file: &mut StagedSnapshotWriter,
+        output: &mut StagedSnapshotWriter<D>,
         executor: &Executor,
     ) -> SnapshotResult<u64> {
         let encode = ReordererSnapshotError::Encode {
             section: side.section(),
         };
         let mut container =
-            SealedContainer::start(file, self.revision, 0, self.generation.incarnation)
+            SealedContainer::start(output, self.revision, 0, self.generation.incarnation)
                 .change_context(encode)?;
         for planned in &self.portions {
             nervix_primitives::task::consume_budget().await;
@@ -177,14 +137,64 @@ impl<'g> PlannedCopy<'g> {
                 PortionSide::Order => planned.order.clone(),
             };
             container
-                .append_planned(file, executor, &laid_out.generation, plan)
+                .append_planned(output, executor, &laid_out.generation, plan)
                 .await
                 .change_context(encode)?;
         }
         container
-            .finish(file, executor)
+            .finish(output, executor)
             .await
             .change_context(encode)
+    }
+}
+
+impl LaidOutCheckpoint for PlannedCopy<'_> {
+    type Error = ReordererSnapshotError;
+
+    fn bound(&self) -> u64 {
+        self.bound
+    }
+
+    fn late_bytes(&self) -> u64 {
+        self.late
+    }
+
+    /// One side of one portion is laid out at a time.
+    fn working_bytes(&self) -> u64 {
+        self.widest_side
+    }
+
+    /// Writes the same copy [`ReordererCopy::resident`] encodes in memory.
+    ///
+    /// The output takes every row before it takes any of their order. Each side of a portion is
+    /// laid out for the time its groups are sealed, and each sealed group's bulk charge ends once
+    /// the group is written, so no step holds the whole copy.
+    async fn write_into<D: StagedDestination>(
+        &self,
+        output: &mut StagedSnapshotWriter<D>,
+        executor: &Executor,
+    ) -> SnapshotResult<()> {
+        let slot = output
+            .leave_slot(self.leading)
+            .change_context(ReordererSnapshotError::Execution)?;
+        let rows_bytes = self.seal_side(PortionSide::Rows, output, executor).await?;
+        let order_bytes = self.seal_side(PortionSide::Order, output, executor).await?;
+        let sections = FramedSections::of(
+            self.generation,
+            self.revision,
+            self.rows,
+            rows_bytes,
+            order_bytes,
+            executor,
+        )?;
+        let leading = executor
+            .charge_owned(MemoryClass::Bulk, sections.leading().to_vec())
+            .await
+            .change_context(ReordererSnapshotError::Admission)?;
+        output
+            .fill_slot(slot, leading)
+            .await
+            .change_context(ReordererSnapshotError::Execution)
     }
 }
 
@@ -196,9 +206,15 @@ struct PortionLayout<'p> {
     executor: &'p Executor,
 }
 
+/// How the groups of one side of a portion are sealed.
+struct PlannedSide {
+    container: ContainerPlan,
+    /// What the side holds of the state-read class while they are.
+    held_bytes: u64,
+}
+
 impl PortionLayout<'_> {
-    /// How the groups of one side are sealed, and the most bytes they take.
-    async fn planned(&self, side: PortionSide) -> SnapshotResult<ContainerPlan> {
+    async fn planned(&self, side: PortionSide) -> SnapshotResult<PlannedSide> {
         let laid_out = HeldPortion::lay_out_side(
             self.portion,
             side,
@@ -207,11 +223,14 @@ impl PortionLayout<'_> {
             self.executor,
         )
         .await?;
-        laid_out
-            .generation
-            .plan(self.executor)
-            .change_context(ReordererSnapshotError::Encode {
+        let container = laid_out.generation.plan(self.executor).change_context(
+            ReordererSnapshotError::Encode {
                 section: side.section(),
-            })
+            },
+        )?;
+        Ok(PlannedSide {
+            container,
+            held_bytes: laid_out.held_bytes(),
+        })
     }
 }

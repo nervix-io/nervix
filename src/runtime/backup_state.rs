@@ -1771,8 +1771,13 @@ mod tests {
                 | CapturedBranchStateKind::StoredWindow(checkpoint) => checkpoint,
                 _ => panic!("the stopped cut retains its unopened stored checkpoint"),
             };
+            let room = runtime
+                .snapshot_staging()
+                .reserve(checkpoint.stored_bytes())
+                .await
+                .assured("the untouched staging area has room for a small checkpoint");
             let refusal = {
-                let mut opening = std::pin::pin!(checkpoint.open(&runtime, &share));
+                let mut opening = std::pin::pin!(checkpoint.open(room, &share));
                 let polled = std::future::poll_fn(|context| {
                     std::task::Poll::Ready(std::future::Future::poll(opening.as_mut(), context))
                 })

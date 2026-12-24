@@ -21,18 +21,23 @@ use super::{generation::*, *};
 pub(in crate::runtime) struct CheckpointStreamWriter {
     writer: LatestSnapshotWriter,
     chunks: Keyspace,
+    /// When what it writes replaces the checkpoint its placement selects.
+    when: copies::CopySelection,
 }
 
 impl RuntimeStateStore {
+    /// A writer whose checkpoint replaces only an older one.
     pub(in crate::runtime) fn checkpoint_stream_writer(&self) -> CheckpointStreamWriter {
         CheckpointStreamWriter {
             writer: self.latest_snapshot_writer(),
             chunks: self.checkpoint_chunks.clone(),
+            when: copies::CopySelection::Newer,
         }
     }
 
     /// Publish the sealed checkpoint `artifact` holds as the checkpoint of `placement` at
     /// `revision`, in bounded segments whose data is durable before the header that selects them.
+    /// The placement keeps the checkpoint it selects where `when` says so.
     ///
     /// The namespace is pinned before the write waits for admission. The write runs on the storage
     /// workers under the fixed restore working reservation and retains the artifact until it ends,
@@ -42,8 +47,12 @@ impl RuntimeStateStore {
         placement: &RuntimeStatePlacement,
         revision: nervix_models::CheckpointRevision,
         artifact: Arc<crate::runtime::StagedArtifact>,
+        when: copies::CopySelection,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
-        let writer = self.checkpoint_stream_writer();
+        let writer = CheckpointStreamWriter {
+            when,
+            ..self.checkpoint_stream_writer()
+        };
         let placement = placement.clone();
         let reservation = self
             .executor
@@ -109,10 +118,7 @@ impl CheckpointStreamWriter {
             }
             let placement_key = namespace.key(placement)?;
             let current = writer.selected(&writer.db.snapshot(), &placement_key)?;
-            if current
-                .revision
-                .is_some_and(|revision| revision >= metadata.revision())
-            {
+            if self.when.keeps(&current, &metadata) {
                 return Ok(());
             }
             let prefix = chunk_prefix(&placement_key, &metadata);

@@ -2,7 +2,7 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** One publication of what a reorderer branch holds, encoding it into a stored copy in
-//!   memory or in one staged file, opening a copy again, and its persistence.
+//!   memory or part by part, opening a copy again, and its persistence.
 //! - **Depends on.** The shared replicated branch-state owner, the journal of held rows, sealed
 //!   Arrow containers, typed key columns and the bounded executor.
 //! - **Must not know.** When a route releases its rows, acknowledgements, Plexus text or placement
@@ -54,7 +54,7 @@ use super::{
     RuntimeStateOperationError, RuntimeStatePlacement, RuntimeStateResult, RuntimeStateStore,
     published_generation::{Generation, PublishedGenerations},
     replicated_branch_state::{BranchSnapshotCodec, ReplicatedBranchState},
-    snapshot_staging::{SnapshotStaging, StagedArtifact, StagingAttempt, StagingReservation},
+    snapshot_staging::SnapshotStaging,
 };
 use crate::{registry::ProcessorKeyPlan, runtime_schema::CompiledSchema};
 
@@ -251,38 +251,31 @@ impl ReordererGeneration {
     }
 }
 
-/// A stored copy of one generation, ready to be written.
-enum ReordererCopy {
+/// The stored copy of one generation, ready to be written.
+enum ReordererCopy<'g> {
     /// A copy small enough to encode in memory, written as one value, with the charge that covers
     /// it until it is written.
     Resident {
         payload: Vec<u8>,
         charge: Reservation,
     },
-    /// A copy sealed into one staged file, published in segments.
-    Sealed(StagedArtifact),
+    /// A copy too large for that, laid out before any of it is encoded.
+    LaidOut(PlannedCopy<'g>),
 }
 
-impl ReordererCopy {
-    /// Encode what `generation` holds at `revision`.
+impl<'g> ReordererCopy<'g> {
+    /// The copy of what `generation` holds at `revision`.
     ///
-    /// Rows that fit one snapshot section are encoded in memory. More are sealed one portion at a
-    /// time into one file of the staging area, so the size of that area bounds what a branch can
-    /// hold and still copy, never a memory class.
-    ///
-    /// The file takes `room`, which the caller waited for, or what the area has now. Without either
-    /// nothing is encoded, and the answer is how much room to wait for.
+    /// Rows that fit one snapshot section are encoded in memory. More are laid out, to be encoded
+    /// one portion at a time as they are written, so the node's disks bound what a branch can hold
+    /// and still copy, never a memory class.
     async fn of(
-        generation: Option<&ReordererGeneration>,
+        generation: Option<&'g ReordererGeneration>,
         revision: u64,
         executor: &Executor,
-        staging: &SnapshotStaging,
-        room: Option<StagingReservation>,
-    ) -> SnapshotResult<StagingAttempt<Self>> {
+    ) -> SnapshotResult<Self> {
         let Some(generation) = generation else {
-            drop(room);
-            let empty = Self::empty(revision, executor).await?;
-            return Ok(StagingAttempt::Finished(empty));
+            return Self::empty(revision, executor).await;
         };
         let portions = HeldPortion::of(generation, executor)?;
         let fits_in_memory = match portions.as_slice() {
@@ -291,23 +284,11 @@ impl ReordererCopy {
             _ => false,
         };
         if fits_in_memory {
-            // Other files take the room while this copy waits for memory.
-            drop(room);
             let portion = portions.into_iter().next().unwrap_or_default();
-            let resident = Self::resident(generation, revision, portion, executor).await?;
-            return Ok(StagingAttempt::Finished(resident));
+            return Self::resident(generation, revision, portion, executor).await;
         }
         let planned = PlannedCopy::of(generation, revision, portions, executor).await?;
-        let room = staging
-            .room_now(room, planned.bound())
-            .change_context(ReordererSnapshotError::Execution)?;
-        match room {
-            StagingAttempt::Finished(room) => {
-                let artifact = planned.seal_into(room, executor).await?;
-                Ok(StagingAttempt::Finished(Self::Sealed(artifact)))
-            }
-            StagingAttempt::Short { needed } => Ok(StagingAttempt::Short { needed }),
-        }
+        Ok(Self::LaidOut(planned))
     }
 
     /// The copy of a branch that has ended, or handed over what it held, without rows of its own.
@@ -460,8 +441,7 @@ impl ReplicatedReordererState {
         true
     }
 
-    /// Make sure this node's store holds the newest publication, and return its revision. A copy too
-    /// large for memory waits for the staging room of its file while it holds nothing.
+    /// Make sure this node's store holds the newest publication, and return its revision.
     ///
     /// A replica and a handoff read a copy from the store alone, in pieces, so a branch can hold
     /// more rows than any memory class of its node and still be copied.
@@ -469,77 +449,16 @@ impl ReplicatedReordererState {
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "a handoff persists an immutable generation before it reads it back"
+            reason = "a replica's request and a handoff persist an immutable generation before \
+                      they read it back"
         )
     )]
     pub(super) async fn store_newest(
         &self,
-        store: &RuntimeStateStore,
+        store: &Arc<RuntimeStateStore>,
         executor: &Executor,
         staging: &SnapshotStaging,
     ) -> RuntimeStateResult<CheckpointRevision> {
-        let mut room = None;
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let stored = self
-                .store_newest_in(store, executor, staging, room.take())
-                .await?;
-            match stored {
-                StagingAttempt::Finished(revision) => return Ok(revision),
-                StagingAttempt::Short { needed } => {
-                    let given = staging
-                        .reserve(needed)
-                        .await
-                        .change_context(RuntimeStateOperationError::Persistence)?;
-                    room = Some(given);
-                }
-            }
-        }
-    }
-
-    /// The newest copy of this state another node can read from this node's store now: the newest
-    /// publication, which is stored first, or the copy stored before it where a file would have to
-    /// wait for staging room.
-    ///
-    /// The request of another node never waits for that room. The branch's snapshot task is asked to
-    /// store the newest publication ahead of its interval instead, and offers it to the replicas
-    /// once it has.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "a replica's request persists an immutable generation before it is read back"
-        )
-    )]
-    pub(super) async fn store_newest_now(
-        &self,
-        store: &RuntimeStateStore,
-        executor: &Executor,
-        staging: &SnapshotStaging,
-    ) -> RuntimeStateResult<CheckpointRevision> {
-        match self.store_newest_in(store, executor, staging, None).await? {
-            StagingAttempt::Finished(revision) => Ok(revision),
-            StagingAttempt::Short { .. } => {
-                self.generations
-                    .want_persisted(self.generations.load().revision);
-                let lineage = self.placement.checkpoint_lineage.current();
-                Ok(CheckpointRevision::new(
-                    lineage,
-                    self.generations.last_persisted_lsm(),
-                ))
-            }
-        }
-    }
-
-    /// Store the newest publication unless this node's store holds it already, in `room` where an
-    /// earlier attempt waited for it, and return its revision.
-    async fn store_newest_in(
-        &self,
-        store: &RuntimeStateStore,
-        executor: &Executor,
-        staging: &SnapshotStaging,
-        room: Option<StagingReservation>,
-    ) -> RuntimeStateResult<StagingAttempt<CheckpointRevision>> {
         let newest = self.generations.load();
         let lineage = self.placement.checkpoint_lineage.current();
         let revision = CheckpointRevision::new(lineage, newest.revision);
@@ -547,55 +466,53 @@ impl ReplicatedReordererState {
             .latest_checkpoint_revision(&self.placement)
             .change_context(RuntimeStateOperationError::Persistence)?;
         if stored != Some(revision) {
-            let written = self
-                .write(&newest, revision, store, executor, staging, room)
+            self.write(&newest, revision, store, executor, staging)
                 .await?;
-            if let StagingAttempt::Short { needed } = written {
-                return Ok(StagingAttempt::Short { needed });
-            }
             self.generations.record_persisted(newest.revision);
         }
-        Ok(StagingAttempt::Finished(revision))
+        Ok(revision)
     }
 
     /// Write `published`, one generation of this state, as `revision`, and return whether the store
     /// took it. A store that holds a later revision keeps that one.
     ///
-    /// A copy that needs a file takes `room` or what the staging area has now, and otherwise writes
-    /// nothing and answers how much room to wait for.
+    /// A copy too large for memory goes through a file while the staging area has room for one, and
+    /// straight into the store otherwise, so no save waits for that room.
     async fn write(
         &self,
         published: &Generation<Option<ReordererGeneration>>,
         revision: CheckpointRevision,
-        store: &RuntimeStateStore,
+        store: &Arc<RuntimeStateStore>,
         executor: &Executor,
         staging: &SnapshotStaging,
-        room: Option<StagingReservation>,
-    ) -> RuntimeStateResult<StagingAttempt<bool>> {
-        let held = published.value.as_ref();
-        let copy = ReordererCopy::of(held, revision.lsm, executor, staging, room)
+    ) -> RuntimeStateResult<bool> {
+        let copy = ReordererCopy::of(published.value.as_ref(), revision.lsm, executor)
             .await
             .change_context(RuntimeStateOperationError::Persistence)?;
         match copy {
-            StagingAttempt::Short { needed } => Ok(StagingAttempt::Short { needed }),
-            StagingAttempt::Finished(ReordererCopy::Resident { payload, charge }) => {
+            ReordererCopy::Resident { payload, charge } => {
                 let snapshot = PersistedRuntimeStateEntry {
                     lineage: revision.lineage,
                     lsm: revision.lsm,
                     payload,
                 };
-                let written = store
+                store
                     .persist_owned_snapshot(&self.placement, snapshot, charge)
                     .await
-                    .change_context(RuntimeStateOperationError::Persistence)?;
-                Ok(StagingAttempt::Finished(written))
+                    .change_context(RuntimeStateOperationError::Persistence)
             }
-            StagingAttempt::Finished(ReordererCopy::Sealed(artifact)) => {
-                store
-                    .publish_checkpoint_artifact(&self.placement, revision, Arc::new(artifact))
-                    .await
-                    .change_context(RuntimeStateOperationError::Persistence)?;
-                Ok(StagingAttempt::Finished(true))
+            ReordererCopy::LaidOut(copy) => {
+                RuntimeStateStore::save_laid_out(
+                    store,
+                    staging,
+                    &self.placement,
+                    revision,
+                    &copy,
+                    executor,
+                )
+                .await
+                .change_context(RuntimeStateOperationError::Persistence)?;
+                Ok(true)
             }
         }
     }
@@ -626,25 +543,18 @@ impl BranchSnapshotCodec for ReordererSnapshotCodec {
     async fn persist_after(
         state: &ReplicatedReordererState,
         after_lsm: u64,
-        store: &RuntimeStateStore,
+        store: &Arc<RuntimeStateStore>,
         executor: &Executor,
         staging: &SnapshotStaging,
-        room: Option<StagingReservation>,
-    ) -> RuntimeStateResult<StagingAttempt<Option<u64>>> {
+    ) -> RuntimeStateResult<Option<u64>> {
         let Some(published) = state.generations.load_after(Some(after_lsm)) else {
-            return Ok(StagingAttempt::Finished(None));
+            return Ok(None);
         };
         let lineage = state.placement.checkpoint_lineage.current();
         let revision = CheckpointRevision::new(lineage, published.revision);
         let written = state
-            .write(&published, revision, store, executor, staging, room)
+            .write(&published, revision, store, executor, staging)
             .await?;
-        match written {
-            StagingAttempt::Finished(true) => {
-                Ok(StagingAttempt::Finished(Some(published.revision)))
-            }
-            StagingAttempt::Finished(false) => Ok(StagingAttempt::Finished(None)),
-            StagingAttempt::Short { needed } => Ok(StagingAttempt::Short { needed }),
-        }
+        Ok(written.then_some(published.revision))
     }
 }

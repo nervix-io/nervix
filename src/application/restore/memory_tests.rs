@@ -311,7 +311,8 @@ impl Node {
         let length = u64::try_from(bytes.len()).assured("a test archive's length fits 64 bits");
         let mut writer = self
             .runtime()
-            .stage_artifact(length)
+            .snapshot_staging()
+            .stage(length)
             .await
             .assured("the staging quota holds the test archive");
         for chunk in bytes.chunks(64 * 1024) {

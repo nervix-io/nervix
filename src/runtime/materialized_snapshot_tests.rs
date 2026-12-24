@@ -46,11 +46,12 @@ async fn sealed_payload(
         .seal(executor, &staging)
         .await
         .assured("the bounded generation seals");
-    let entry = sealed
-        .into_persisted_entry(executor)
-        .await
-        .assured("the sealed generation admits its resident entry");
-    (schema, entry.payload)
+    (schema, sealed_bytes(&sealed))
+}
+
+/// Every byte of the file a generation was sealed into.
+fn sealed_bytes(sealed: &SealedMaterializedSnapshot) -> Vec<u8> {
+    std::fs::read(sealed.artifact.path()).assured("the sealed file reads")
 }
 
 /// One record per tenant, whose one column is its index.
@@ -931,7 +932,7 @@ fn wide_generation() -> MaterializedGeneration {
 }
 
 #[nervix_primitives::test]
-async fn admitted_handoff_preserves_the_generation_and_validates_its_frames() {
+async fn a_sealed_container_preserves_the_generation_and_validates_its_frames() {
     let executor = narrow_executor();
     let root = tempfile::tempdir().assured("handoff staging directory opens");
     let staging = SnapshotStaging::new(
@@ -958,18 +959,15 @@ async fn admitted_handoff_preserves_the_generation_and_validates_its_frames() {
     .await
     .assured("the bounded generation seals");
     let descriptor = sealed.descriptor;
-    let entry = sealed
-        .into_persisted_entry(&executor)
-        .await
-        .assured("the handoff admits its resident entry");
-    assert_eq!(entry.lsm, 7);
+    let payload = sealed_bytes(&sealed);
+    assert_eq!(descriptor.revision, 7);
     assert_eq!(
-        u64::try_from(entry.payload.len()).verified("the admitted payload length fits"),
+        u64::try_from(payload.len()).verified("the sealed length fits"),
         descriptor.length
     );
-    assert_eq!(*blake3::hash(&entry.payload).as_bytes(), descriptor.digest);
+    assert_eq!(*blake3::hash(&payload).as_bytes(), descriptor.digest);
     let header_limit = executor.limits().snapshot_header_bytes.as_u64();
-    let summary = inspect_sealed_container(&entry.payload, header_limit)
+    let summary = inspect_sealed_container(&payload, header_limit)
         .assured("the complete handoff frame validates without decoding columns");
     assert_eq!(
         summary,
@@ -984,7 +982,7 @@ async fn admitted_handoff_preserves_the_generation_and_validates_its_frames() {
     let restored = RestoredMaterializedSnapshot::open_relay(
         &executor,
         &schema,
-        RelayContainerSource::Sealed(SealedSource::borrowed(&executor, &entry.payload)),
+        RelayContainerSource::Sealed(SealedSource::borrowed(&executor, &payload)),
     )
     .await
     .assured("the handoff opens against the installed schema");
@@ -994,15 +992,15 @@ async fn admitted_handoff_preserves_the_generation_and_validates_its_frames() {
         restored.records[0].row.value_at(0).assured("value loads"),
         Some(RuntimeValue::I64(42))
     );
-    for length in [0, 8, 11, 12, entry.payload.len() - 1] {
-        let error = inspect_sealed_container(&entry.payload[..length], header_limit)
+    for length in [0, 8, 11, 12, payload.len() - 1] {
+        let error = inspect_sealed_container(&payload[..length], header_limit)
             .expect_err("a truncated frame cannot be admitted for handoff");
         assert!(matches!(
             error.current_context(),
             MaterializedSnapshotError::Truncated { .. }
         ));
     }
-    let mut bytes = entry.payload.clone();
+    let mut bytes = payload.clone();
     bytes[0] ^= 1;
     assert!(matches!(
         inspect_sealed_container(&bytes, header_limit)
@@ -1010,7 +1008,7 @@ async fn admitted_handoff_preserves_the_generation_and_validates_its_frames() {
             .current_context(),
         MaterializedSnapshotError::NotASnapshot
     ));
-    let mut bytes = entry.payload.clone();
+    let mut bytes = payload.clone();
     bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(matches!(
         inspect_sealed_container(&bytes, header_limit)
@@ -1019,13 +1017,13 @@ async fn admitted_handoff_preserves_the_generation_and_validates_its_frames() {
         MaterializedSnapshotError::HeaderTooLarge { .. }
     ));
     let header_length: usize = u32::from_le_bytes(
-        entry.payload[8..12]
+        payload[8..12]
             .try_into()
             .assured("the header length is four bytes"),
     )
     .arch_into();
     let first_section = CONTAINER_FRAME_BYTES + header_length;
-    let mut bytes = entry.payload.clone();
+    let mut bytes = payload.clone();
     bytes[first_section] = u8::from(SealedSectionKind::RecordColumns);
     assert!(matches!(
         inspect_sealed_container(&bytes, header_limit)
@@ -1033,7 +1031,7 @@ async fn admitted_handoff_preserves_the_generation_and_validates_its_frames() {
             .current_context(),
         MaterializedSnapshotError::UnexpectedSection { .. }
     ));
-    let mut bytes = entry.payload.clone();
+    let mut bytes = payload.clone();
     bytes[first_section + 1..first_section + SECTION_FRAME_BYTES]
         .copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(matches!(
@@ -1042,7 +1040,7 @@ async fn admitted_handoff_preserves_the_generation_and_validates_its_frames() {
             .current_context(),
         MaterializedSnapshotError::Truncated { .. }
     ));
-    let mut bytes = entry.payload.clone();
+    let mut bytes = payload.clone();
     bytes.push(17);
     assert!(matches!(
         inspect_sealed_container(&bytes, header_limit)
@@ -1158,16 +1156,6 @@ async fn a_snapshot_larger_than_the_transfer_budget_moves_through_bounded_chunks
         sealed.descriptor.length > four_sections,
         "a snapshot that fits a few sections does not exercise a sectioned transfer"
     );
-    let error = sealed
-        .clone()
-        .into_persisted_entry(&executor)
-        .await
-        .expect_err("resident handoff refuses a generation above its memory budget");
-    assert!(matches!(
-        error.current_context(),
-        MaterializedSnapshotError::Admission
-    ));
-
     // Move it exactly as a transfer does: bounded chunks into staging, then a length and
     // digest check, then one bounded section read at a time.
     let mut writer = staging

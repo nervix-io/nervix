@@ -258,27 +258,3 @@ async fn an_operation_that_called_its_room_in_is_given_it_without_waiting() {
     waiting.await.assured("the rest of the promise is over");
     drop(volume);
 }
-
-#[nervix_primitives::test]
-async fn an_operation_that_learns_its_need_late_waits_ahead_of_new_ones() {
-    let room = area(10);
-    let restore = room
-        .open_claim(blocks(4))
-        .await
-        .assured("the area is empty");
-    let archive = restore.hold(blocks(4)).await.assured("it was promised");
-    let backup = room.claim(blocks(6)).await.assured("it fits beside it");
-    assert!(!restore.complete_now(1), "the backup was promised the rest");
-
-    let mut next = Box::pin(room.claim(blocks(5)));
-    assert!(once(next.as_mut()).await.is_pending());
-    let mut rest = Box::pin(restore.complete(3));
-    assert!(once(rest.as_mut()).await.is_pending());
-    drop(backup);
-    assert!(once(next.as_mut()).await.is_pending());
-    rest.await.assured("the backup ended");
-    assert_eq!((restore.promised(), restore.left()), (7, 3));
-    drop(archive);
-    drop(restore);
-    next.await.assured("the restore ended");
-}

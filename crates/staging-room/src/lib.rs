@@ -20,10 +20,8 @@
 //!   write while it holds something others wait for calls its room in first.
 //!
 //! Together these keep the area from standing still. Nobody waits for room while it holds part of
-//! the area, with two exceptions that always end. An operation may wait for room it was promised,
-//! which only files can be using. And one operation at a time may learn what it needs only after it
-//! began, as a restore does from the archive it receives: every other claim is whole and ends, so
-//! the one that waits is given the rest next.
+//! the area, with one exception that always ends: an operation may wait for room it was promised,
+//! which only files can be using.
 
 #![cfg_attr(
     nervix_lint,

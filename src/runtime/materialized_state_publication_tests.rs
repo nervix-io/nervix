@@ -12,14 +12,14 @@ use ahash::HashMap;
 use meticulous::ResultExt as _;
 use nervix_models::{
     CreateSchema, DomainName, FieldName, ModelKind, ModelName, ParseAsType, SchemaField,
-    SchemaFingerprint, SchemaName, Timestamp,
+    SchemaFingerprint, SchemaName, SettingDefinition as _, Timestamp,
 };
 
 use super::*;
 use crate::{
     runtime::{
-        RetainedStateOpening, RuntimeState,
-        materialized_snapshot::{RelayContainerSource, SealedSource},
+        PersistedRuntimeStateEntry, RestoreStagingMaxBytes, RetainedStateOpening, RuntimeState,
+        materialized_snapshot::{RelayContainerSource, SealedSource, inspect_sealed_container},
     },
     runtime_schema::{RuntimeRecordMetadata, RuntimeValue, compile_schema},
 };
@@ -412,10 +412,6 @@ async fn rebinding_reseals_the_current_revision_under_its_current_fence() {
         .assured("successor originates");
 }
 
-/// How long a test watches an operation that must not end while the staging room it needs is held.
-/// The room is released only afterwards, so a loaded host can never fail the watch.
-const HELD_BACK: std::time::Duration = std::time::Duration::from_millis(250);
-
 /// How long a test waits for an operation nothing holds back any more.
 const PROGRESS: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -437,6 +433,98 @@ fn staging_of(
     (directory, staging)
 }
 
+/// The state store of a node and its staging area, through which its relays are saved.
+struct SavingNode {
+    executor: Executor,
+    staging: SnapshotStaging,
+    store: Arc<RuntimeStateStore>,
+    _directories: [tempfile::TempDir; 2],
+}
+
+impl SavingNode {
+    /// A node whose staging area takes `mebibytes`.
+    fn with_mebibytes(mebibytes: u64) -> Self {
+        let executor = Executor::default();
+        let (staging_directory, staging) = staging_of(&executor, mebibytes);
+        let state_directory = tempfile::tempdir().assured("the state directory opens");
+        let database = fjall::Database::builder(state_directory.path())
+            .open()
+            .assured("the state database opens");
+        let store = RuntimeStateStore::from_database(
+            database,
+            executor.clone(),
+            RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
+        )
+        .assured("an empty database opens as a state store");
+        Self {
+            executor,
+            staging,
+            store: Arc::new(store),
+            _directories: [staging_directory, state_directory],
+        }
+    }
+
+    /// Takes one mebibyte of the staging area for as long as the file is kept.
+    async fn fill(&self) -> StagedSnapshotWriter {
+        self.staging
+            .stage(1)
+            .await
+            .assured("the staging area has a mebibyte left")
+    }
+
+    /// Saves what `relay` holds, and returns the copy the store selects afterwards.
+    async fn save(
+        &self,
+        relay: &MaterializedRelayStateRead,
+        when: CopySelection,
+    ) -> PersistedRuntimeStateEntry {
+        let save = relay.save_after(&self.store, &self.executor, &self.staging, None, when);
+        let saved = nervix_primitives::time::timeout(PROGRESS, save)
+            .await
+            .expect("a save waits for no room another file holds")
+            .assured("the save succeeds");
+        assert_eq!(
+            saved.map(|revision| revision.lsm),
+            Some(relay.current_lsm()),
+            "a save that names no earlier revision writes the current one"
+        );
+        self.store
+            .latest_snapshot(relay.placement())
+            .assured("the stored copy reads")
+            .assured("the store holds a copy")
+    }
+
+    /// Saves what `relay` holds, and returns the fence the stored copy was captured under.
+    async fn save_and_read_fence(
+        &self,
+        relay: &MaterializedRelayStateRead,
+        when: CopySelection,
+    ) -> u64 {
+        let stored = self.save(relay, when).await;
+        let header_limit = self.executor.limits().snapshot_header_bytes.as_u64();
+        inspect_sealed_container(&stored.payload, header_limit)
+            .assured("the stored copy is a whole container")
+            .fence
+    }
+}
+
+/// A relay that keeps one row for each of `count` branches.
+fn relay_of_branches(count: i64) -> MaterializedRelayStateOriginator {
+    let state = Arc::new(ReplicatedMaterializedRelayState::new(
+        1,
+        placement(),
+        row(1, 1, 1).arrow_schema(),
+    ));
+    let mut originator = owner(&state);
+    for value in 1..=count {
+        originator
+            .update_last_by_timestamp(&key(&format!("tenant-{value}")), row(value, value, value))
+            .assured("current assignment");
+    }
+    originator
+}
+
 /// A relay that keeps one row, with the originator that may still change it.
 fn relay_of_one_row(value: i64) -> MaterializedRelayStateOriginator {
     let first = row(value, 1, 1);
@@ -452,39 +540,100 @@ fn relay_of_one_row(value: i64) -> MaterializedRelayStateOriginator {
     originator
 }
 
-/// A save that finds the staging area full waits for room, however long that takes, and ends as
-/// soon as there is some.
+/// A save that finds the staging area full stores the bytes its file would have held, whether they
+/// fit one stored chunk or take several, and keeps nothing for other nodes.
 #[nervix_primitives::test]
-async fn a_save_waits_for_staging_room_and_ends_once_it_frees() {
-    let executor = Executor::default();
-    let (_directory, staging) = staging_of(&executor, 1);
-    let held = staging
-        .stage(1024 * 1024)
-        .await
-        .assured("an empty staging area holds a file of its size");
-    let relay = relay_of_one_row(1);
-    let read = relay.read().clone();
-    let mut save = nervix_primitives::task::spawn({
-        let executor = executor.clone();
-        let staging = staging.clone();
-        async move { read.seal_after(&executor, &staging, None).await }
-    });
-    if let Ok(ended) = nervix_primitives::time::timeout(HELD_BACK, &mut save).await {
-        let saved = ended.assured("the save task does not panic");
-        panic!(
-            "a save must wait while the staging area is full, but it ended: {:?}",
-            saved.map(|sealed| sealed.is_some())
+async fn rows_saved_while_the_staging_area_is_full_are_the_bytes_of_their_file() {
+    for (branches, chunks) in [(1, 0), (2_000, 2)] {
+        let through_file = SavingNode::with_mebibytes(8)
+            .save(relay_of_branches(branches).read(), CopySelection::Newer)
+            .await;
+        assert!(
+            through_file.payload.len() > chunks * 64 * 1024,
+            "a container of {} bytes does not fill {chunks} chunks",
+            through_file.payload.len()
+        );
+
+        let node = SavingNode::with_mebibytes(1);
+        let _held = node.fill().await;
+        let relay = relay_of_branches(branches);
+        let direct = node.save(relay.read(), CopySelection::Newer).await;
+        assert_eq!(direct.revision(), through_file.revision());
+        assert!(
+            direct.payload == through_file.payload,
+            "both ways of saving {branches} rows store the same bytes"
+        );
+        assert!(
+            relay.read().sealed_at(direct.revision()).is_none(),
+            "a save without a file keeps none"
         );
     }
+}
 
-    drop(held);
-    let sealed = nervix_primitives::time::timeout(PROGRESS, save)
-        .await
-        .expect("the save ends once the staging area has room")
-        .assured("the save task does not panic")
-        .assured("the save succeeds")
-        .assured("the relay holds an unsaved revision");
-    assert_eq!(sealed.descriptor.revision, relay.read().current_lsm());
+/// A stored copy names the assignment its rows were captured under, and the next owner of a moved
+/// relay refuses the copy of an earlier one. A move's save therefore replaces the copy of the same
+/// revision, which a periodic save keeps.
+#[nervix_primitives::test]
+async fn a_moves_save_replaces_the_copy_of_an_earlier_assignment() {
+    for full in [false, true] {
+        let node = SavingNode::with_mebibytes(1);
+        let _held = if full { Some(node.fill().await) } else { None };
+        let first = relay_of_one_row(1);
+        let saved = node
+            .save_and_read_fence(first.read(), CopySelection::Newer)
+            .await;
+        let successor = owner(&first.read().state);
+        let current = successor.read().capture().fence();
+        assert!(current > saved, "a new assignment has a newer fence");
+
+        let kept = node
+            .save_and_read_fence(successor.read(), CopySelection::Newer)
+            .await;
+        assert_eq!(kept, saved, "a periodic save keeps the copy it finds");
+        let moved = node
+            .save_and_read_fence(successor.read(), CopySelection::NotOlder)
+            .await;
+        assert_eq!(moved, current, "a move's save names the current assignment");
+    }
+}
+
+/// The assignment a save captured its rows under can end while they are encoded. Such a save
+/// stores nothing, as this node no longer owns what it captured.
+#[nervix_primitives::test]
+async fn rows_of_an_ended_assignment_are_not_saved() {
+    let node = SavingNode::with_mebibytes(1);
+    let relay = relay_of_one_row(1);
+    let rows = LaidOutGeneration::of(relay.read().capture(), &node.executor)
+        .assured("one row is laid out");
+    let _successor = owner(&relay.read().state);
+    let owned = OwnedRows {
+        relay: relay.read(),
+        rows: &rows,
+    };
+    let refused = RuntimeStateStore::save_in_chunks(
+        &node.store,
+        relay.read().placement(),
+        CheckpointRevision::new(CheckpointLineage::new(0), relay.read().current_lsm()),
+        &owned,
+        CopySelection::Newer,
+        &node.executor,
+    )
+    .await
+    .expect_err("the captured assignment has ended");
+    assert!(
+        matches!(
+            refused.downcast_ref::<MaterializedSnapshotError>(),
+            Some(MaterializedSnapshotError::OwnershipChanged { .. })
+        ),
+        "{refused:?}"
+    );
+    assert!(
+        node.store
+            .latest_snapshot(relay.read().placement())
+            .assured("the store reads")
+            .is_none(),
+        "nothing is stored for the ended assignment"
+    );
 }
 
 /// A save needs the room of the one file it leaves, not that of its parts beside it.
@@ -654,6 +803,17 @@ fn bolero_materialized_sequences_preserve_selection_lifetimes_and_complete_snaps
                 assert_eq!(sealed.descriptor.revision, captured.revision());
                 assert_eq!(sealed.descriptor.fence, captured.fence());
                 assert_eq!(sealed.descriptor.branch_generation, branch_generation);
+                let measured = runtime
+                    .block_on(async {
+                        LaidOutGeneration::of(captured.clone(), &executor)?
+                            .measure(&executor)
+                            .await
+                    })
+                    .assured("a current generation is measured");
+                assert_eq!(
+                    measured, sealed.descriptor,
+                    "a generation is the same bytes each time it is encoded"
+                );
                 let restored = runtime
                     .block_on(async {
                         RestoredMaterializedSnapshot::open_relay(

@@ -1,6 +1,6 @@
 //! What a node assembles before it is served or stored, written in order into a destination: one
-//! file of the staging area, inside room its operation already holds, or a count of what the file
-//! would hold.
+//! file of the staging area, inside room its operation already holds, a count of what the file
+//! would hold, or an output that takes the same bytes strictly in order.
 //!
 //! Layer: engines and infrastructure.
 //! - **Owns.** Where the next bytes go, a slot left for what is known only later, the bounded
@@ -41,7 +41,7 @@ use crate::node_files::{NodeFile, NodeFileOperation as Op, NodeFileWriter, NodeF
 
 /// Bytes that something already pays for, so writing them waits for no memory: a charge of their
 /// own, or the receive window of the stream they arrived on.
-pub(crate) trait AdmittedBytes: AsRef<[u8]> + Send + 'static {}
+pub(crate) trait AdmittedBytes: AsRef<[u8]> + Send + Sync + 'static {}
 
 impl AdmittedBytes for ChargedBytes {}
 
@@ -49,14 +49,11 @@ impl AdmittedBytes for ReceivedChunk {}
 
 /// Where a writer's bytes go.
 ///
-/// The same assembly runs into a file, or into a count that tells its operation how much room the
-/// file needs, so the two never disagree.
+/// The same assembly runs into a file, into a count that tells its operation how much room the file
+/// needs, or into an output that keeps the bytes elsewhere, so none of them ever disagree.
 pub(crate) trait StagedDestination: Sized + Send + 'static {
     /// What the complete output is.
     type Finished: Send + 'static;
-
-    /// The executor that admits the destination's jobs.
-    fn executor(&self) -> &Executor;
 
     /// Refuses bytes that would end at `end`, past the most the destination may hold.
     fn admit_end(&self, end: u64) -> Result<(), Report<SnapshotStagingError>>;
@@ -69,6 +66,23 @@ pub(crate) trait StagedDestination: Sized + Send + 'static {
         bytes: impl AdmittedBytes,
     ) -> impl Future<Output = Result<(), Report<SnapshotStagingError>>> + Send;
 
+    /// Told once a part is written after what follows it.
+    fn left_order(&mut self);
+
+    /// Completes the output at `length` bytes, charging what that takes through `executor`, which
+    /// may draw from its caller's allowance.
+    fn finish(
+        self,
+        executor: &Executor,
+        length: u64,
+    ) -> impl Future<Output = Result<Self::Finished, Report<SnapshotStagingError>>> + Send;
+}
+
+/// A destination an encoder can write straight into, from inside the job that encodes.
+pub(crate) trait EncodingDestination: StagedDestination {
+    /// The executor that admits the destination's jobs.
+    fn executor(&self) -> &Executor;
+
     /// Runs `encode` in one admitted storage job under `charge`, taking at most `maximum` bytes
     /// from `position`, and answers how many it wrote beside what it returned.
     fn encode_at<T: Send + 'static>(
@@ -80,17 +94,6 @@ pub(crate) trait StagedDestination: Sized + Send + 'static {
         + Send
         + 'static,
     ) -> impl Future<Output = Result<Encoded<T>, Report<SnapshotStagingError>>> + Send;
-
-    /// Told once a part is written after what follows it.
-    fn left_order(&mut self);
-
-    /// Completes the output at `length` bytes, charging what that takes through `executor`, which
-    /// may draw from its caller's allowance.
-    fn finish(
-        self,
-        executor: &Executor,
-        length: u64,
-    ) -> impl Future<Output = Result<Self::Finished, Report<SnapshotStagingError>>> + Send;
 }
 
 /// One transfer or artifact being written in order into its destination.
@@ -146,6 +149,48 @@ impl<D: StagedDestination> StagedSnapshotWriter<D> {
         Ok(())
     }
 
+    /// Leaves room for `length` bytes behind the bytes before it, such as a header that counts what
+    /// follows. [`Self::fill_slot`] writes them.
+    pub(crate) fn leave_slot(
+        &mut self,
+        length: u64,
+    ) -> Result<StagedSlot, Report<SnapshotStagingError>> {
+        let position = self.written;
+        self.written = self.end_of(length)?;
+        self.destination.left_order();
+        Ok(StagedSlot { position, length })
+    }
+
+    /// Writes the bytes `slot` was left for, which are exactly as many as it has room for.
+    pub(crate) async fn fill_slot(
+        &mut self,
+        slot: StagedSlot,
+        bytes: ChargedBytes,
+    ) -> Result<(), Report<SnapshotStagingError>> {
+        let length: u64 = bytes.len().arch_into();
+        if length != slot.length {
+            return Err(Report::new(SnapshotStagingError::LengthMismatch {
+                actual: length,
+                declared: slot.length,
+            }));
+        }
+        self.destination.write_at(slot.position, bytes).await
+    }
+
+    /// Completes an output its operation assembled within a bound: a file is synchronized, sealed
+    /// with the digest of what it holds, and gives back the room it did not need.
+    ///
+    /// A file with a slot is read once for its digest, one chunk at a time charged through
+    /// `executor`, which may draw from its caller's allowance.
+    pub(crate) async fn finish_written(
+        self,
+        executor: &Executor,
+    ) -> Result<D::Finished, Report<SnapshotStagingError>> {
+        self.destination.finish(executor, self.written).await
+    }
+}
+
+impl<D: EncodingDestination> StagedSnapshotWriter<D> {
     /// Encodes the next part of the output, of at most `maximum` bytes, straight behind the bytes
     /// before it. The supplied reservation and anything the encoder retains stay owned by the job
     /// until the part is written.
@@ -220,46 +265,6 @@ impl<D: StagedDestination> StagedSnapshotWriter<D> {
         let result = self.encode(u64::MAX, charge, encode).await?;
         let finished = self.finish_written(&executor).await?;
         Ok((finished, result))
-    }
-
-    /// Leaves room for `length` bytes behind the bytes before it, such as a header that counts what
-    /// follows. [`Self::fill_slot`] writes them.
-    pub(crate) fn leave_slot(
-        &mut self,
-        length: u64,
-    ) -> Result<StagedSlot, Report<SnapshotStagingError>> {
-        let position = self.written;
-        self.written = self.end_of(length)?;
-        self.destination.left_order();
-        Ok(StagedSlot { position, length })
-    }
-
-    /// Writes the bytes `slot` was left for, which are exactly as many as it has room for.
-    pub(crate) async fn fill_slot(
-        &mut self,
-        slot: StagedSlot,
-        bytes: ChargedBytes,
-    ) -> Result<(), Report<SnapshotStagingError>> {
-        let length: u64 = bytes.len().arch_into();
-        if length != slot.length {
-            return Err(Report::new(SnapshotStagingError::LengthMismatch {
-                actual: length,
-                declared: slot.length,
-            }));
-        }
-        self.destination.write_at(slot.position, bytes).await
-    }
-
-    /// Completes an output its operation assembled within a bound: a file is synchronized, sealed
-    /// with the digest of what it holds, and gives back the room it did not need.
-    ///
-    /// A file with a slot is read once for its digest, one chunk at a time charged through
-    /// `executor`, which may draw from its caller's allowance.
-    pub(crate) async fn finish_written(
-        self,
-        executor: &Executor,
-    ) -> Result<D::Finished, Report<SnapshotStagingError>> {
-        self.destination.finish(executor, self.written).await
     }
 }
 
@@ -406,10 +411,6 @@ impl StagedSnapshotWriter {
 impl StagedDestination for StagedFileOutput {
     type Finished = StagedArtifact;
 
-    fn executor(&self) -> &Executor {
-        &self.executor
-    }
-
     fn admit_end(&self, end: u64) -> Result<(), Report<SnapshotStagingError>> {
         if end > self.declared {
             return Err(Report::new(SnapshotStagingError::LengthMismatch {
@@ -430,6 +431,35 @@ impl StagedDestination for StagedFileOutput {
             open.write_at(files, position, bytes.as_ref(), cancellation)
         })
         .await
+    }
+
+    fn left_order(&mut self) {
+        if let Some(open) = &mut self.open {
+            open.digest = Digesting::WhenComplete;
+        }
+    }
+
+    async fn finish(
+        self,
+        executor: &Executor,
+        length: u64,
+    ) -> Result<StagedArtifact, Report<SnapshotStagingError>> {
+        let staging_executor = self.executor.clone();
+        let files = self.files.clone();
+        let complete = self.complete(executor, length, None).await?;
+        Ok(StagedArtifact::new(
+            complete.staged,
+            length,
+            complete.digest,
+            staging_executor,
+            files,
+        ))
+    }
+}
+
+impl EncodingDestination for StagedFileOutput {
+    fn executor(&self) -> &Executor {
+        &self.executor
     }
 
     #[cfg_attr(
@@ -456,29 +486,6 @@ impl StagedDestination for StagedFileOutput {
             open.encode_at(files, position, maximum, buffer_bytes, cancellation, encode)
         })
         .await
-    }
-
-    fn left_order(&mut self) {
-        if let Some(open) = &mut self.open {
-            open.digest = Digesting::WhenComplete;
-        }
-    }
-
-    async fn finish(
-        self,
-        executor: &Executor,
-        length: u64,
-    ) -> Result<StagedArtifact, Report<SnapshotStagingError>> {
-        let staging_executor = self.executor.clone();
-        let files = self.files.clone();
-        let complete = self.complete(executor, length, None).await?;
-        Ok(StagedArtifact::new(
-            complete.staged,
-            length,
-            complete.digest,
-            staging_executor,
-            files,
-        ))
     }
 }
 
@@ -685,10 +692,6 @@ impl StagedDestination for CountedOutput {
     /// How many bytes the output takes.
     type Finished = u64;
 
-    fn executor(&self) -> &Executor {
-        &self.executor
-    }
-
     /// A count has no bound of its own: whoever asks for the counted room learns whether the area
     /// could ever hold it.
     fn admit_end(&self, _end: u64) -> Result<(), Report<SnapshotStagingError>> {
@@ -701,6 +704,22 @@ impl StagedDestination for CountedOutput {
         _bytes: impl AdmittedBytes,
     ) -> Result<(), Report<SnapshotStagingError>> {
         Ok(())
+    }
+
+    fn left_order(&mut self) {}
+
+    async fn finish(
+        self,
+        _executor: &Executor,
+        length: u64,
+    ) -> Result<u64, Report<SnapshotStagingError>> {
+        Ok(length)
+    }
+}
+
+impl EncodingDestination for CountedOutput {
+    fn executor(&self) -> &Executor {
+        &self.executor
     }
 
     #[cfg_attr(
@@ -725,16 +744,6 @@ impl StagedDestination for CountedOutput {
             })
             .await
             .change_context(SnapshotStagingError::Execution)?
-    }
-
-    fn left_order(&mut self) {}
-
-    async fn finish(
-        self,
-        _executor: &Executor,
-        length: u64,
-    ) -> Result<u64, Report<SnapshotStagingError>> {
-        Ok(length)
     }
 }
 
@@ -800,7 +809,7 @@ mod tests {
     /// holds no room and leaves no file.
     #[nervix_primitives::test]
     async fn a_count_takes_as_many_bytes_as_the_file_it_stands_for() {
-        async fn assemble<D: StagedDestination>(
+        async fn assemble<D: EncodingDestination>(
             executor: &Executor,
             mut output: StagedSnapshotWriter<D>,
         ) -> D::Finished {

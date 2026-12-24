@@ -83,7 +83,14 @@ pub(super) enum PortionSide {
 /// order, its columns.
 pub(super) struct LaidOutSide {
     pub(super) generation: MaterializedGeneration,
-    _charge: Reservation,
+    charge: Reservation,
+}
+
+impl LaidOutSide {
+    /// What the side holds of the state-read class.
+    pub(super) fn held_bytes(&self) -> u64 {
+        self.charge.bytes()
+    }
 }
 
 impl PortionSide {
@@ -314,7 +321,7 @@ impl HeldPortion {
                 move |charge, cancellation| {
                     Ok(LaidOutSide {
                         generation: portion.side(side, &layout, cancellation)?,
-                        _charge: charge,
+                        charge,
                     })
                 },
             )

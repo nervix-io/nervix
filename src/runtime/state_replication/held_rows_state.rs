@@ -74,14 +74,12 @@ impl Runtime {
     /// Answer a replica that asks for the held rows of `state` after `after`, from this node's
     /// store, which holds the newest publication before another node is offered it.
     ///
-    /// The copy is saved as the snapshot task saves it, through a file when it is large, so it never
-    /// has to fit one memory class for the sake of a replica. Where that file would have to wait for
-    /// staging room, the replica is answered with the copy saved before it, if that is new to the
-    /// replica, and is offered the newest one once the branch's snapshot task has saved it.
+    /// The copy is saved as the snapshot task saves it, part by part when it is large, so it never
+    /// has to fit one memory class for the sake of a replica.
     pub(super) async fn answer_held_rows_request(
         &self,
         state: &ReplicatedReordererState,
-        store: &RuntimeStateStore,
+        store: &Arc<RuntimeStateStore>,
         after: Option<nervix_models::CheckpointRevision>,
     ) -> error_stack::Result<Option<CheckpointSource>, StateReplicationError> {
         let placement = &state.placement;
@@ -99,14 +97,11 @@ impl Runtime {
             nervix::lifecycle_call,
             "the explicit state-snapshot response stores one branch's newest generation outside \
              record execution",
-            state.store_newest_now(store, &self.inner.executor, &self.inner.snapshot_staging)
+            state.store_newest(store, &self.inner.executor, &self.inner.snapshot_staging)
         )
         .await
         .change_context_lazy(capture)?;
-        if after.is_some_and(|after| revision <= after) {
-            return Ok(None);
-        }
-        // Only a revision the live state stored answers the request.
+        // Only the revision the live state holds answers the request.
         let selected = store
             .selected_copy(placement)
             .change_context_lazy(capture)?;
@@ -126,7 +121,7 @@ impl Runtime {
     pub(super) async fn held_rows_handoff_checkpoint(
         &self,
         placement: &RuntimeStatePlacement,
-        store: &RuntimeStateStore,
+        store: &Arc<RuntimeStateStore>,
     ) -> OwnershipHandoffResult<Option<PersistedRuntimeStateEntry>> {
         if let Some(state) = self.routed_reorderer_state(placement) {
             state

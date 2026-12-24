@@ -51,7 +51,8 @@ async fn an_uploaded_archive_waits_for_staging_room() {
         digest: ArchiveDigest::from_bytes(*blake3::hash(&archive).as_bytes()),
     };
     let held = runtime
-        .stage_artifact(1)
+        .snapshot_staging()
+        .stage(1)
         .await
         .assured("an empty staging area has room for one file");
     let parts = stream::iter([Ok::<_, &'static str>(RestoreStreamPart::Chunk(

@@ -13,7 +13,7 @@ use nervix_recovery::Discarded as _;
 
 use crate::{
     RoomRefusal,
-    ledger::{Knowledge, Ledger, RequestId},
+    ledger::{Ledger, RequestId},
 };
 
 /// The room of one staging area. Clones share the area.
@@ -111,24 +111,7 @@ impl StagingRoom {
     ///
     /// Dropping the wait withdraws it.
     pub async fn claim(&self, blocks: NonZeroU64) -> Result<RoomClaim, RoomRefusal> {
-        self.promised(blocks, Knowledge::Whole).await
-    }
-
-    /// Waits for a promise of the `blocks` one operation needs first. It asks for the rest with
-    /// [`RoomClaim::complete`] once it knows it, or says with [`RoomClaim::completed`] that it
-    /// needs nothing more. Until then no other claim of this kind is granted.
-    ///
-    /// Dropping the wait withdraws it.
-    pub async fn open_claim(&self, blocks: NonZeroU64) -> Result<RoomClaim, RoomRefusal> {
-        self.promised(blocks, Knowledge::Partial).await
-    }
-
-    async fn promised(
-        &self,
-        blocks: NonZeroU64,
-        knowledge: Knowledge,
-    ) -> Result<RoomClaim, RoomRefusal> {
-        let request = Area::ask(&self.area, |ledger| ledger.request_claim(blocks, knowledge))?;
+        let request = Area::ask(&self.area, |ledger| ledger.request_claim(blocks))?;
         Ok(RoomClaim {
             given: request.given().await,
         })
@@ -136,9 +119,7 @@ impl StagingRoom {
 
     /// Takes a promise of `blocks` if the area can make it now.
     pub fn claim_now(&self, blocks: NonZeroU64) -> Result<Option<RoomClaim>, RoomRefusal> {
-        let request = Area::ask(&self.area, |ledger| {
-            ledger.request_claim(blocks, Knowledge::Whole)
-        })?;
+        let request = Area::ask(&self.area, |ledger| ledger.request_claim(blocks))?;
         Ok(request.given_now().map(|given| RoomClaim { given }))
     }
 }
@@ -439,37 +420,6 @@ impl RoomClaim {
         self.given
             .area
             .change(|state| state.ledger.shrink_claim(self.given.id, blocks));
-    }
-
-    /// Completes an open claim with `more` blocks if the area can promise them now without passing
-    /// over anyone who waits. Returns whether it did.
-    pub fn complete_now(&self, more: u64) -> bool {
-        self.given.area.change(|state| {
-            let raised = state.ledger.raise_now(self.given.id, more);
-            if raised {
-                state.ledger.complete(self.given.id);
-            }
-            raised
-        })
-    }
-
-    /// Waits until the area can promise the `more` blocks an open claim's operation turned out to
-    /// need, ahead of every new claim.
-    ///
-    /// Dropping the wait withdraws it and leaves the claim open.
-    pub async fn complete(&self, more: u64) -> Result<(), RoomRefusal> {
-        let request = Area::ask(&self.given.area, |ledger| {
-            ledger.request_rest(self.given.id, more)
-        })?;
-        request.given().await;
-        Ok(())
-    }
-
-    /// Says that an open claim's operation needs nothing more.
-    pub fn completed(&self) {
-        self.given
-            .area
-            .change(|state| state.ledger.complete(self.given.id));
     }
 }
 

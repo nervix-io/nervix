@@ -1,7 +1,9 @@
-//! A staging area of a chosen size, as the staging owner's unit tests use one.
+//! A staging area of a chosen size, and an output that keeps what it takes in order, as unit tests
+//! use them.
 //!
 //! Layer: test harness.
-//! - **Owns.** A throwaway directory, its area and an executor.
+//! - **Owns.** A throwaway directory, its area and an executor, and the bytes an ordered output
+//!   took.
 //! - **Depends on.** Snapshot staging and the executor.
 //! - **Must not know.** What a test writes.
 
@@ -12,10 +14,16 @@
 
 use std::time::Duration;
 
-use meticulous::ResultExt as _;
+use arch_into::ArchInto as _;
+use error_stack::Report;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{ChargedBytes, ExecutionConfig, Executor, MemoryClass};
+use nervix_primitives::sync::Arc;
 
-use super::{SnapshotStaging, SnapshotStagingLimits};
+use super::{
+    LaidOutCheckpoint, MeasuredOutput, Measuring, OrderedOutput, SnapshotStaging,
+    SnapshotStagingError, SnapshotStagingLimits, StagedDestination, StagedSnapshotWriter,
+};
 
 /// How long a test watches a wait that must not end.
 #[cfg_attr(
@@ -36,6 +44,73 @@ pub(super) async fn charged(executor: &Executor, bytes: impl Into<Vec<u8>>) -> C
         .charge_owned(MemoryClass::Bulk, bytes.into())
         .await
         .assured("a small test chunk is admitted")
+}
+
+/// Keeps the bytes it took.
+#[derive(Default)]
+pub(super) struct Taken(Vec<u8>);
+
+impl OrderedOutput for Taken {
+    type Finished = Vec<u8>;
+
+    async fn take(&mut self, bytes: &[u8]) -> Result<(), Report<SnapshotStagingError>> {
+        self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    async fn finish(self) -> Result<Vec<u8>, Report<SnapshotStagingError>> {
+        Ok(self.0)
+    }
+}
+
+/// The bytes of `layout` in the order a save without a file writes them: once for its late parts,
+/// once for its length and digest, and once for its bytes. The layout states exactly what it writes
+/// late, and its measurement names exactly its bytes.
+pub(crate) async fn written_in_order<L: LaidOutCheckpoint>(
+    layout: &L,
+    executor: &Executor,
+) -> Vec<u8> {
+    let held = || executor.memory(MemoryClass::StateRead).reserved_bytes;
+    let held_before = held();
+    let late = run(layout, StagedSnapshotWriter::late_parts(executor), executor).await;
+    let late_bytes = held()
+        .checked_sub(held_before)
+        .assured("nothing else gives memory back meanwhile");
+    assert_eq!(
+        late_bytes,
+        layout.late_bytes(),
+        "a layout states exactly what it writes late"
+    );
+    let late = Arc::new(late);
+    let measured = StagedSnapshotWriter::in_order(Measuring::default(), late.clone());
+    let measured = run(layout, measured, executor).await;
+    let taken = StagedSnapshotWriter::in_order(Taken::default(), late);
+    let taken = run(layout, taken, executor).await;
+    assert_eq!(
+        measured,
+        MeasuredOutput {
+            length: taken.len().arch_into(),
+            digest: *blake3::hash(&taken).as_bytes(),
+        },
+        "the measurement names the bytes written in order"
+    );
+    taken
+}
+
+/// Writes `layout` into `output` once.
+async fn run<L: LaidOutCheckpoint, D: StagedDestination>(
+    layout: &L,
+    mut output: StagedSnapshotWriter<D>,
+    executor: &Executor,
+) -> D::Finished {
+    layout
+        .write_into(&mut output, executor)
+        .await
+        .assured("the checkpoint is written");
+    output
+        .finish_written(executor)
+        .await
+        .assured("the output is complete")
 }
 
 pub(super) struct TestArea {

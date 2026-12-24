@@ -1521,17 +1521,11 @@ async fn materialized_relay_snapshot_task_owns_persistence() {
     );
 }
 
-/// How long a test watches work that must not end while the staging room it needs is held. The
-/// room is released only afterwards, so a loaded host can never fail the watch.
-const HELD_BACK: Duration = Duration::from_millis(250);
-
-/// How long a test waits for work nothing holds back any more.
-const PROGRESS: Duration = Duration::from_secs(20);
-
-/// A relay is saved once more as its domain stops. While the staging area is full that save waits,
-/// and the stop waits for it: giving it up would lose rows whose senders were told they are kept.
+/// A relay is saved once more as its domain stops, whatever room the staging area has. Giving that
+/// save up would lose rows whose senders were told they are kept, and the stop would hold back
+/// every other change of its node if the save waited for room.
 #[nervix_primitives::test]
-async fn a_stop_waits_until_its_relays_last_save_has_staging_room() {
+async fn a_stop_saves_its_relays_last_rows_while_the_staging_area_is_full() {
     use meticulous::{OptionExt as _, ResultExt as _};
 
     let dir = tempdir().assured("the state directory opens");
@@ -1573,26 +1567,20 @@ async fn a_stop_waits_until_its_relays_last_save_has_staging_room() {
         .apply_materialized_stream_records(&mut state, &None, [record])
         .await
         .assured("the relay takes the row");
-    let held = runtime
-        .stage_artifact(1)
+    let _held = runtime
+        .snapshot_staging()
+        .stage(1)
         .await
         .assured("an empty staging area has room for one file");
 
     writer.write_last();
-    let mut stopped = Box::pin(
-        runtime
-            .inner
-            .state_snapshot_tasks
-            .wait_for_domain(&placement.domain),
-    );
-    assert!(
-        timeout(HELD_BACK, &mut stopped).await.is_err(),
-        "the stop waits for the last save while the staging area is full"
-    );
-    drop(held);
-    timeout(PROGRESS, stopped)
+    let stopped = runtime
+        .inner
+        .state_snapshot_tasks
+        .wait_for_domain(&placement.domain);
+    timeout(Duration::from_secs(20), stopped)
         .await
-        .expect("the stop ends once the staging area has room for the last save");
+        .expect("the last save waits for no room another file holds");
     let stored = runtime
         .inner
         .state_store

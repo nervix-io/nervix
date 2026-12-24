@@ -27,16 +27,6 @@ use crate::runtime::{
     },
 };
 
-/// How long a test gives a save that must happen.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "a bound that a broken wait passes and a loaded host keeps"
-    )
-)]
-const PROGRESS: Duration = Duration::from_secs(20);
-
 /// A node that keeps the held rows of one branch in its own store.
 struct KeepingNode {
     runtime: Runtime,
@@ -105,7 +95,7 @@ impl KeepingNode {
         self
     }
 
-    fn store(&self) -> &RuntimeStateStore {
+    fn store(&self) -> &Arc<RuntimeStateStore> {
         self.runtime
             .inner
             .state_store
@@ -259,69 +249,27 @@ async fn a_replica_is_answered_with_the_newest_rows_once_they_are_saved() {
     assert_same_rows(&continued, &second);
 }
 
-/// While the staging area is full, a replica is answered with the rows saved last instead of
-/// waiting. The branch's snapshot task then saves the newest ones as soon as the area has room,
-/// long before its next interval, so the replica gets them too.
+/// While other files fill the node's staging area, a replica still gets the newest rows, however
+/// many there are: saving them before the answer waits for none of those files.
 #[nervix_primitives::test]
-async fn a_replica_catches_up_once_a_full_staging_area_has_room() {
-    let node = KeepingNode::running_within(16);
-    let (stop, _) = watch::channel(false);
-    let (snapshot_requests, _served) = mpsc::channel(1);
-    let saves = node
-        .runtime
-        .spawn_published_branch_state_snapshot_task(
-            &stop,
-            PublishedBranchState::Reorderer(Arc::clone(&node.state)),
-            snapshot_requests,
-            (),
-        )
-        .assured("a node with a store saves its branches");
-    node.hold(1);
-    let saved = node.save().await;
+async fn a_replica_is_answered_with_the_newest_rows_while_the_staging_area_is_full() {
+    let node = KeepingNode::running_within(1);
     let other = node
         .runtime
         .snapshot_staging()
-        .reserve(8 * 1024 * 1024)
+        .stage(1)
         .await
         .assured("an empty area has room for one file");
-
-    // More than one snapshot section of rows is saved through a file.
-    let newest = node.hold_with_notes(12, 1024 * 1024);
-    assert_eq!(node.answered(None).await, Some(saved.lsm));
-    assert_eq!(
-        node.answered(Some(saved)).await,
-        None,
-        "the replica holds the newest saved copy"
-    );
-    assert_eq!(
-        node.stored().assured("the first copy was saved").lsm,
-        saved.lsm
-    );
-
-    drop(other);
-    let caught_up = nervix_primitives::time::timeout(PROGRESS, async {
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let stored = node.stored().assured("the first copy was saved");
-            if stored.lsm > saved.lsm {
-                return stored;
-            }
-            nervix_primitives::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the branch's rows are saved once the staging area has room");
-    assert_eq!(caught_up.lsm, 2);
-    assert_eq!(node.answered(Some(saved)).await, Some(2));
+    // More than one snapshot section of rows, which are never encoded in memory together.
+    let held = node.hold_with_notes(12, 1024 * 1024);
+    assert_eq!(node.answered(None).await, Some(1));
+    let stored = node.stored().assured("the answer's copy was saved first");
     let continued = node
-        .continued(caught_up)
+        .continued(stored)
         .await
         .assured("the branch holds rows");
-    assert_same_rows(&continued, &newest);
-    stop.send_replace(true);
-    saves
-        .await
-        .assured("the snapshot task ends with its branch");
+    assert_same_rows(&continued, &held);
+    drop(other);
 }
 
 /// A forced recovery that finds no copy of a branch reports the reset, and stages a copy that holds

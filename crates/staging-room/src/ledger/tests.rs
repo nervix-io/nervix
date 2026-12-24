@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, num::NonZeroU64};
 use bolero::{TypeGenerator, check};
 use meticulous::{OptionExt as _, ResultExt as _};
 
-use super::{Decided, Keeping, Knowledge, Ledger, RequestId};
+use super::{Decided, Keeping, Ledger, RequestId};
 use crate::RoomRefusal;
 
 fn blocks(count: u64) -> NonZeroU64 {
@@ -29,13 +29,7 @@ fn file(ledger: &mut Ledger, count: u64) -> RequestId {
 
 fn claim(ledger: &mut Ledger, count: u64) -> RequestId {
     ledger
-        .request_claim(blocks(count), Knowledge::Whole)
-        .assured("the claim fits the area")
-}
-
-fn open_claim(ledger: &mut Ledger, count: u64) -> RequestId {
-    ledger
-        .request_claim(blocks(count), Knowledge::Partial)
+        .request_claim(blocks(count))
         .assured("the claim fits the area")
 }
 
@@ -197,64 +191,17 @@ fn a_new_claim_leaves_room_for_a_file_that_waited_longer() {
 }
 
 #[test]
-fn the_open_claim_is_completed_before_a_new_one_begins() {
-    let mut ledger = area(10);
-    let restore = open_claim(&mut ledger, 4);
-    granted(&ledger.settle(), &[restore]);
-    let backup = claim(&mut ledger, 6);
-    granted(&ledger.settle(), &[backup]);
-    let next = claim(&mut ledger, 1);
-    let rest = ledger
-        .request_rest(restore, 3)
-        .assured("the whole claim fits the area");
-    granted(&ledger.settle(), &[]);
-
-    ledger.end(backup);
-    granted(&ledger.settle(), &[rest, next]);
-    assert_eq!(ledger.promised(restore), 7);
-}
-
-#[test]
-fn a_file_that_waits_for_the_open_claim_does_not_keep_it_from_ending() {
-    let mut ledger = area(10);
-    let restore = open_claim(&mut ledger, 4);
-    let archive = hold_granted(&mut ledger, restore, 4);
-    let large = file(&mut ledger, 9);
-    let rest = ledger
-        .request_rest(restore, 2)
-        .assured("the whole claim fits the area");
-    granted(&ledger.settle(), &[rest]);
-    ledger.end(archive);
-    ledger.end(restore);
-    granted(&ledger.settle(), &[large]);
-}
-
-#[test]
-fn only_one_claim_is_open_at_a_time() {
-    let mut ledger = area(10);
-    let first = open_claim(&mut ledger, 2);
-    let second = open_claim(&mut ledger, 2);
-    granted(&ledger.settle(), &[first]);
-    ledger.complete(first);
-    granted(&ledger.settle(), &[second]);
-    let third = open_claim(&mut ledger, 2);
-    granted(&ledger.settle(), &[]);
-    ledger.end(second);
-    granted(&ledger.settle(), &[third]);
-}
-
-#[test]
-fn a_claim_that_never_fits_beside_what_it_holds_is_refused() {
+fn a_claim_larger_than_the_area_is_refused_and_so_is_a_file_larger_than_its_claim() {
     let mut ledger = area(4);
-    let restore = open_claim(&mut ledger, 3);
-    granted(&ledger.settle(), &[restore]);
     let refusal = ledger
-        .request_rest(restore, 2)
-        .expect_err("the whole claim is larger than the area");
+        .request_claim(blocks(5))
+        .expect_err("no wait could ever make this promise");
     assert_eq!(
         *refusal.current_context(),
         RoomRefusal::LargerThanArea { asked: 5, area: 4 }
     );
+    let restore = claim(&mut ledger, 3);
+    granted(&ledger.settle(), &[restore]);
     let refusal = ledger
         .request_hold(restore, blocks(4))
         .expect_err("the claim has less left");
@@ -317,10 +264,8 @@ fn a_promise_is_raised_at_once_only_when_nobody_waits_for_it() {
 #[derive(Debug, Clone, Copy, TypeGenerator)]
 enum Step {
     File { blocks: u8 },
-    Claim { blocks: u8, open: bool },
+    Claim { blocks: u8 },
     Hold { claim: u8, blocks: u8 },
-    Rest { blocks: u8 },
-    Complete,
     Raise { claim: u8, blocks: u8 },
     Shrink { file: u8, blocks: u8 },
     Lower { claim: u8, blocks: u8 },
@@ -337,7 +282,6 @@ struct Expected {
     files: BTreeMap<RequestId, ExpectedFile>,
     claims: BTreeMap<RequestId, ExpectedClaim>,
     waiting: BTreeMap<RequestId, Asks>,
-    open: Option<RequestId>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -358,10 +302,9 @@ struct ExpectedClaim {
 #[derive(Debug, Clone, Copy)]
 enum Asks {
     File { blocks: u64 },
-    Claim { blocks: u64, open: bool },
+    Claim { blocks: u64 },
     Hold { claim: RequestId, blocks: u64 },
     CallIn { claim: RequestId },
-    Rest { claim: RequestId, blocks: u64 },
 }
 
 impl Expected {
@@ -447,7 +390,7 @@ impl Expected {
                 called.called_in = true;
                 called.free = unheld;
             }
-            Asks::Claim { blocks, open } => {
+            Asks::Claim { blocks } => {
                 self.claims.insert(
                     id,
                     ExpectedClaim {
@@ -457,22 +400,6 @@ impl Expected {
                         ended: false,
                     },
                 );
-                if open {
-                    assert_eq!(self.open, None, "one claim is open at a time");
-                    self.open = Some(id);
-                }
-            }
-            Asks::Rest { claim, blocks } => {
-                assert_eq!(self.open, Some(claim), "only the open claim is completed");
-                self.open = None;
-                let completed = self
-                    .claims
-                    .get_mut(&claim)
-                    .assured("the open claim was granted");
-                completed.promised = completed
-                    .promised
-                    .checked_add(blocks)
-                    .assured("the area bounds it");
             }
         }
     }
@@ -539,9 +466,6 @@ impl Expected {
             claim.ended = true;
             claim.called_in = false;
             claim.free = 0;
-            if self.open == Some(id) {
-                self.open = None;
-            }
         }
         if let Some(file) = self.files.remove(&id) {
             self.gave_back(file.claim, file.blocks);
@@ -568,9 +492,7 @@ impl Expected {
     /// An operation cannot end while it waits for room it asked its claim for.
     fn waits_for_its_claim(&self, claim: RequestId) -> bool {
         self.waiting.values().any(|asks| match asks {
-            Asks::Hold { claim: of, .. }
-            | Asks::CallIn { claim: of }
-            | Asks::Rest { claim: of, .. } => *of == claim,
+            Asks::Hold { claim: of, .. } | Asks::CallIn { claim: of } => *of == claim,
             Asks::File { .. } | Asks::Claim { .. } => false,
         })
     }
@@ -612,17 +534,8 @@ impl Expected {
     fn run(&mut self, ledger: &mut Ledger, step: Step) {
         match step {
             Step::File { blocks } => self.ask_file(ledger, blocks),
-            Step::Claim { blocks, open } => self.ask_claim(ledger, blocks, open),
+            Step::Claim { blocks } => self.ask_claim(ledger, blocks),
             Step::Hold { claim, blocks } => self.ask_hold(ledger, claim, blocks),
-            Step::Rest { blocks } => self.ask_rest(ledger, blocks),
-            Step::Complete => {
-                if let Some(open) = self.open
-                    && !self.waits_for_its_claim(open)
-                {
-                    ledger.complete(open);
-                    self.open = None;
-                }
-            }
             Step::Raise { claim, blocks } => {
                 let Some(id) = choose(&self.live_claims(), claim) else {
                     return;
@@ -730,22 +643,16 @@ impl Expected {
         }
     }
 
-    fn ask_claim(&mut self, ledger: &mut Ledger, count: u8, open: bool) {
+    fn ask_claim(&mut self, ledger: &mut Ledger, count: u8) {
         let Some(count) = NonZeroU64::new(u64::from(count)) else {
             return;
         };
-        let knowledge = if open {
-            Knowledge::Partial
-        } else {
-            Knowledge::Whole
-        };
-        match ledger.request_claim(count, knowledge) {
+        match ledger.request_claim(count) {
             Ok(id) => {
                 self.waiting.insert(
                     id,
                     Asks::Claim {
                         blocks: count.get(),
-                        open,
                     },
                 );
             }
@@ -777,32 +684,6 @@ impl Expected {
                 );
             }
             Err(_) => assert!(count.get() > left, "only more than the claim has left"),
-        }
-    }
-
-    fn ask_rest(&mut self, ledger: &mut Ledger, count: u8) {
-        let Some(open) = self.open else {
-            return;
-        };
-        if self.waits_for_its_claim(open) {
-            return;
-        }
-        let blocks = u64::from(count);
-        let whole = ledger
-            .promised(open)
-            .checked_add(blocks)
-            .assured("the area bounds it");
-        match ledger.request_rest(open, blocks) {
-            Ok(request) => {
-                self.waiting.insert(
-                    request,
-                    Asks::Rest {
-                        claim: open,
-                        blocks,
-                    },
-                );
-            }
-            Err(_) => assert!(whole > ledger.area(), "only an impossible size"),
         }
     }
 }

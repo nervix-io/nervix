@@ -49,7 +49,9 @@ use container_memory::{
     empty_section_length, header_bytes, identity_kept_bound, identity_kept_bytes,
     identity_open_scratch,
 };
-pub(in crate::runtime) use container_writer::{ContainerParts, ContainerPlan, SealedContainer};
+pub(in crate::runtime) use container_writer::{
+    ContainerParts, ContainerPlan, LaidOutGeneration, SealedContainer,
+};
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_execution::{
@@ -492,52 +494,6 @@ impl<'a> SliceCursor<'a> {
             .try_into()
             .map_err(|_| Report::new(MaterializedSnapshotError::Truncated { section }))?;
         Ok(u32::from_le_bytes(bytes))
-    }
-}
-
-impl SealedMaterializedSnapshot {
-    /// The handoff metadata boundary accepts an admitted resident entry. Large checkpoint
-    /// transfer and persistence use the artifact directly, independently of this memory bound.
-    pub(in crate::runtime) async fn into_persisted_entry(
-        self,
-        executor: &Executor,
-    ) -> Result<super::PersistedRuntimeStateEntry, Report<MaterializedSnapshotError>> {
-        let length = self.descriptor.length;
-        let chunk_bytes = executor.limits().bulk_chunk_bytes.as_u64();
-        // The payload and the one chunk it is read in at a time are one share of the bulk class,
-        // which the read waits for while holding nothing, so no chunk waits while the payload
-        // holds part of the class.
-        let share = length
-            .checked_add(chunk_bytes.min(length))
-            .ok_or_else(|| Report::new(MaterializedSnapshotError::Admission))?;
-        let bulk = executor
-            .reserve_allowance(MemoryClass::Bulk, share)
-            .await
-            .change_context(MaterializedSnapshotError::Admission)?;
-        let _payload_charge = bulk
-            .reserve(MemoryClass::Bulk, length)
-            .await
-            .change_context(MaterializedSnapshotError::Admission)?;
-        let mut reader = self
-            .artifact
-            .open_reader_with(&bulk)
-            .await
-            .change_context(MaterializedSnapshotError::Execution)?;
-        let mut payload = Vec::with_capacity(
-            usize::try_from(self.descriptor.length).map_err(MaterializedSnapshotError::encoding)?,
-        );
-        while let Some(chunk) = reader
-            .next_chunk(chunk_bytes)
-            .await
-            .change_context(MaterializedSnapshotError::Execution)?
-        {
-            payload.extend_from_slice(&chunk);
-        }
-        Ok(super::PersistedRuntimeStateEntry {
-            lineage: self.descriptor.lineage,
-            lsm: self.descriptor.revision,
-            payload,
-        })
     }
 }
 
