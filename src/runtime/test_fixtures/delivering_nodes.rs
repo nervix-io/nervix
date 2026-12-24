@@ -15,13 +15,14 @@
 
 use std::net::SocketAddr;
 
-use nervix_execution::{MemoryClass, Reservation};
+use nervix_execution::{ExecutionConfig, MemoryBudgets, MemoryClass, OperationLimits, Reservation};
 use nervix_interconnect::{
     IncomingEnvelopes, RelayAdmission, RelayAdmissionDecision, RelayPayload, RelayPayloadRoute,
     TransportOptions,
 };
 use nervix_models::{NodeEndpoint, RemoteAckOutcome, RemoteAckTiming, Unit};
 use nervix_primitives::time::timeout;
+use ubyte::ByteUnit;
 
 use super::*;
 use crate::{
@@ -78,8 +79,31 @@ fn loopback() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 0))
 }
 
+/// An executor whose whole relay memory is 288 KiB, for tests of asks too large for it.
+pub(in crate::runtime) fn small_relay_memory() -> Executor {
+    Executor::new(ExecutionConfig {
+        budgets: MemoryBudgets {
+            relay: ByteUnit::Kibibyte(288),
+            ..MemoryBudgets::default()
+        },
+        limits: OperationLimits {
+            relay_encoded_bytes: ByteUnit::Kibibyte(64),
+            relay_decoded_bytes: ByteUnit::Kibibyte(64),
+            relay_scratch_bytes: ByteUnit::Kibibyte(16),
+            ..OperationLimits::default()
+        },
+        ..ExecutionConfig::default()
+    })
+    .assured("the small relay memory holds two of the small relay operations")
+}
+
 impl DeliveringNode {
     pub(in crate::runtime) async fn start() -> Self {
+        Self::start_with(Executor::default()).await
+    }
+
+    /// The node over `executor`, which admits everything its deliveries hold.
+    pub(in crate::runtime) async fn start_with(executor: Executor) -> Self {
         let authority = TestCertificateAuthority::generate();
         let name = named::<ClusterNodeName>("node-1");
         let (transport, mut received) = authority
@@ -91,7 +115,7 @@ impl DeliveringNode {
                 Executor::default(),
             )
             .await;
-        let runtime = Runtime::default();
+        let runtime = Runtime::with_executor(executor);
         attach_loopback_cluster_over(&runtime, &name, transport).await;
         let dispatcher = runtime
             .inner

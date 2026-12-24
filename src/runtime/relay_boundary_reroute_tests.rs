@@ -597,6 +597,18 @@ async fn a_batch_held_before_its_grant_follows_the_route_that_replaces_its_depar
 async fn a_batch_waiting_to_store_its_records_follows_the_route_that_replaces_its_departed_owner() {
     let (runtime, services) = runtime_forwarding_to_a_departed_owner().await;
     let local = named::<ClusterNodeName>("node-1");
+    // This node still knows where the stopped owner listened, so the delivery gets its turn there
+    // and goes on to the memory its ask takes.
+    let interconnect = &services
+        .remote_dispatcher
+        .as_ref()
+        .assured("the fixture gives its relay a dispatcher")
+        .interconnect;
+    let nothing_listens = nervix_primitives::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .and_then(|listener| listener.local_addr())
+        .expect("loopback has a free port");
+    interconnect.register_outbound_target(named("node-2"), nothing_listens.into());
     runtime
         .inner
         .fault_injection

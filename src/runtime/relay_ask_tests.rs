@@ -27,7 +27,9 @@ use crate::{
         relay_boundary::RelayOutboundSlot,
         remote_ack_owner::PositionsInUse,
         test_fixtures::{
-            delivering_nodes::{DeliveringNode, HANG_GUARD, LeavingBatch, ReceivingRun},
+            delivering_nodes::{
+                DeliveringNode, HANG_GUARD, LeavingBatch, ReceivingRun, small_relay_memory,
+            },
             named,
         },
     },
@@ -39,7 +41,12 @@ const ROW_BYTES: usize = 64 * 1024;
 
 /// A delivering node, and a receiver that it can reach.
 async fn delivering() -> (DeliveringNode, ClusterNodeName, ReceivingRun) {
-    let node = DeliveringNode::start().await;
+    delivering_with(Executor::default()).await
+}
+
+/// A delivering node over `executor`, and a receiver that it can reach.
+async fn delivering_with(executor: Executor) -> (DeliveringNode, ClusterNodeName, ReceivingRun) {
+    let node = DeliveringNode::start_with(executor).await;
     let receiver = named("node-2");
     let run = node.run_of(&receiver, TransportOptions::default()).await;
     (node, receiver, run)
@@ -106,7 +113,7 @@ async fn an_ask_that_waits_for_relay_memory_holds_none() {
     let (node, receiver, _run) = delivering().await;
     let (batch, _answers) = LeavingBatch::acknowledged(2, ROW_BYTES);
     let others = node.leave_relay_memory(1024);
-    let held = node.relay_memory();
+    let charged = grants(node.dispatcher.executor());
 
     let mut preparing = pin!(prepare(&node, &receiver, &batch, 0..2));
     nervix_primitives::task::yield_now().await;
@@ -118,7 +125,11 @@ async fn an_ask_that_waits_for_relay_memory_holds_none() {
             admissions: 1,
         }
     );
-    assert_eq!(node.relay_memory(), held, "the ask holds no relay memory");
+    assert_eq!(
+        grants(node.dispatcher.executor()),
+        charged,
+        "the ask holds no charge of relay memory"
+    );
 
     drop(others);
     let ask = timeout(HANG_GUARD, preparing)
@@ -306,18 +317,12 @@ async fn an_ask_without_a_turn_holds_up_no_other_receiver() {
 /// preparation says so and the delivery can ask for fewer.
 #[nervix_primitives::test]
 async fn rows_above_the_whole_relay_memory_are_told_apart() {
-    let (node, receiver, _run) = delivering().await;
-    let capacity = node
-        .dispatcher
-        .executor()
-        .memory(MemoryClass::Relay)
-        .capacity_bytes;
-    let half = usize::try_from(capacity / 2).expect("half of the relay memory fits in memory");
-    let batch = LeavingBatch::unanswered(2, half);
-    let error = prepare(&node, &receiver, &batch, 0..2)
+    let (node, receiver, _run) = delivering_with(small_relay_memory()).await;
+    let (batch, _answers) = LeavingBatch::acknowledged(2_000, 1);
+    let error = prepare(&node, &receiver, &batch, 0..2_000)
         .await
         .err()
-        .expect("two rows of half the relay memory do not fit beside their framing");
+        .expect("what describes and records this many rows does not fit the relay memory");
     assert_eq!(
         *error.current_context(),
         RemoteDispatchError::ExceedsRelayMemory {
@@ -326,9 +331,9 @@ async fn rows_above_the_whole_relay_memory_are_told_apart() {
     );
     assert_eq!(positions(&node), NO_POSITIONS);
     assert_eq!(node.relay_memory(), 0);
-    prepare(&node, &receiver, &batch, 0..1)
+    prepare(&node, &receiver, &batch, 0..100)
         .await
-        .expect("one of the rows fits")
+        .expect("some of the rows fit")
         .take_back();
 }
 

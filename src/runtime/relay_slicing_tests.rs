@@ -34,7 +34,9 @@ use crate::{
     runtime::{
         relay_boundary::RelayOutboundSlot,
         test_fixtures::{
-            delivering_nodes::{DeliveringNode, HANG_GUARD, LeavingBatch, ReceivingRun},
+            delivering_nodes::{
+                DeliveringNode, HANG_GUARD, LeavingBatch, ReceivingRun, small_relay_memory,
+            },
             named,
         },
     },
@@ -95,19 +97,20 @@ fn undelivered(end: DeliveryEnd) -> (usize, Report<RemoteDispatchError>) {
 async fn a_delivery_in_parts_gives_its_whole_ask_back_before_a_part_waits_for_memory() {
     let node = DeliveringNode::start().await;
     let receiver = named("node-2");
-    // Four rows of 64 KiB exceed the bound together, and two of them fit it.
+    // Seven rows of 64 KiB exceed the bound together, and three of them fit it.
     let mut run = node
-        .run_of(&receiver, taking_at_most(ByteUnit::Kibibyte(192)))
+        .run_of(&receiver, taking_at_most(ByteUnit::Kibibyte(256)))
         .await;
-    let batch = LeavingBatch::unanswered(4, ROW_BYTES);
-    // The whole batch fits into the room, but no part of it does beside the whole.
-    let others = node.leave_relay_memory(5 * 64 * 1024);
+    let batch = LeavingBatch::unanswered(7, ROW_BYTES);
+    // The column of seven such rows has allocated eight of them, and the ask starts from that. So
+    // the whole ask fits into the room, but three rows do not fit beside it.
+    let others = node.leave_relay_memory(8 * 64 * 1024 + 32 * 1024);
     let held = node.relay_memory();
     let slot = RelayOutboundSlot::new();
 
     let taking = async {
         let mut parts = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..3 {
             parts.push(run.admit_next().await.metadata.len());
         }
         parts
@@ -118,9 +121,49 @@ async fn a_delivery_in_parts_gives_its_whole_ask_back_before_a_part_waits_for_me
     .await
     .expect("a part takes the room its whole batch gave back");
     assert!(matches!(end, DeliveryEnd::Admitted), "{end:?}");
-    assert_eq!(parts, [2, 2]);
+    assert_eq!(parts, [3, 3, 1]);
     assert_eq!(node.relay_memory(), held);
     drop(others);
+    run.stop().await;
+}
+
+/// A batch whose ask takes more relay memory than its node has altogether would wait for room that
+/// never comes, so it goes in parts that fit. The records of the rows a part delivered keep their
+/// memory until the receiver answers them.
+#[nervix_primitives::test]
+async fn a_delivery_above_the_whole_relay_memory_arrives_in_parts() {
+    const ROWS: usize = 2_000;
+    let node = DeliveringNode::start_with(small_relay_memory()).await;
+    let receiver = named("node-2");
+    let mut run = node.run_of(&receiver, TransportOptions::default()).await;
+    let (batch, answers) = LeavingBatch::acknowledged(ROWS, 1);
+    let slot = RelayOutboundSlot::new();
+    let taking = async {
+        let mut parts = 0_usize;
+        let mut rows = 0_usize;
+        while rows < ROWS {
+            nervix_primitives::task::consume_budget().await;
+            let part = run.admit_next().await;
+            for registration in part.acks.iter().flatten() {
+                node.runtime
+                    .handle_remote_ack_resolution(registration.resolution(RemoteAckOutcome::Ack));
+            }
+            rows += part.metadata.len();
+            parts += 1;
+        }
+        parts
+    };
+    let (end, parts) = timeout(HANG_GUARD, async {
+        tokio::join!(node.deliver(&receiver, &slot, &batch), taking)
+    })
+    .await
+    .expect("every part finds room");
+    assert!(matches!(end, DeliveryEnd::Admitted), "{end:?}");
+    assert!(parts > 1, "the whole batch never fits");
+    for answer in answers {
+        assert_eq!(answer.wait().await, AckOutcome::Ack);
+    }
+    assert_eq!(node.relay_memory(), 0);
     run.stop().await;
 }
 
