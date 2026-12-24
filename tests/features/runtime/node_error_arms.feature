@@ -475,11 +475,11 @@ Feature: Error arms of the node itself
     And the relay subscription does not receive a payload within "3s"
 
     Examples:
-      | arm                          | definition                                                                   | level        | cluster_size |
-      | an arm that logs             | ON LIMIT ERROR LOG                                                           | DYNAMIC      | 1            |
-      | an arm that logs             | ON LIMIT ERROR LOG                                                           | DYNAMIC      | 3            |
-      | an arm that sends to a relay | ON LIMIT ERROR SEND TO refused SET tenant = input.tenant, v = input.v        | ENTITY_PAUSE | 1            |
-      | an arm that sends to a relay | ON LIMIT ERROR SEND TO refused SET tenant = input.tenant, v = input.v        | ENTITY_PAUSE | 3            |
+      | arm                          | definition                                                            | level        | cluster_size |
+      | an arm that logs             | ON LIMIT ERROR LOG                                                    | DYNAMIC      | 1            |
+      | an arm that logs             | ON LIMIT ERROR LOG                                                    | DYNAMIC      | 3            |
+      | an arm that sends to a relay | ON LIMIT ERROR SEND TO refused SET tenant = input.tenant, v = input.v | ENTITY_PAUSE | 1            |
+      | an arm that sends to a relay | ON LIMIT ERROR SEND TO refused SET tenant = input.tenant, v = input.v | ENTITY_PAUSE | 3            |
 
   # Correlators, inferencers and WASM processors had no ALTER statement before their own arms; each
   # now alters its own list by position, and a correlator its route's list beside it.
