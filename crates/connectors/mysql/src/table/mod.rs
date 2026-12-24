@@ -51,22 +51,22 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use mysql_async::{
     ClientIdentity, Conn, DriverError, Opts, OptsBuilder, Params, Pool as DriverPool,
-    PoolConstraints, Value, prelude::Queryable as _,
+    PoolConstraints, TxOpts, Value, prelude::Queryable as _,
 };
 use nervix_connector::{
     ClientConfigError, ClientPlaces, ConfiguredDeadline, EmitterFinish, EmitterFinishResult,
     EmitterHost, EmitterLifecycle, EmitterOpenError, EmitterRecordPosition, EmitterStartResult,
     EmitterWriteError, EmitterWriteResult, EntityVerification, EntityVerificationError, KeptPool,
-    MappedEmitterMember, MappedEmitterRows, MeasuredRequest, MissingExternalEntity,
-    PerRecordOutcome, PoolMinimum, PooledClient, PooledClientHost, PooledClientLease,
-    RejectedEmitterMember, RowEmitter, RowRequest, RowRequestLimits, client_config_value,
-    client_tls_paths,
+    MappedEmitterMember, MappedEmitterRows, MappedSqlDecimal, MeasuredRequest,
+    MissingExternalEntity, PerRecordOutcome, PoolMinimum, PooledClient, PooledClientHost,
+    PooledClientLease, RejectedEmitterMember, RowEmitter, RowRequest, RowRequestLimits,
+    client_config_value, client_tls_paths,
 };
 use nervix_execution::Executor;
 use nervix_models::{
     ClientConfigEntry, ClientPoolBounds, ConnectorKind, ConnectorOutcome, EmitterBatchPolicy,
-    ExternalErrorCode, ExternalResponseCode, MYSQL_MAX_PLACEHOLDERS, MYSQL_SERVER_ERROR_CODES,
-    MySqlTableName, Timestamp,
+    ExternalErrorCode, ExternalResponseCode, FieldPath, MYSQL_MAX_PLACEHOLDERS,
+    MYSQL_SERVER_ERROR_CODES, MySqlTableName, Timestamp,
 };
 use nervix_primitives::{
     sync::{OwnedSemaphorePermit, StdArc, atomic::Ordering},
@@ -74,6 +74,7 @@ use nervix_primitives::{
 };
 use tracing::{debug, trace};
 
+mod decimals;
 mod pool_policy;
 mod tls_files;
 
@@ -89,6 +90,7 @@ impl nervix_connector::EmitterConnector for MySqlTableEmitter {
 #[path = "client_tests.rs"]
 mod client_tests;
 
+use decimals::{DecimalColumn, DecimalDestinationError, decimal_command};
 use pool_policy::MySqlPoolPolicy;
 use tls_files::MySqlTlsFiles;
 
@@ -252,18 +254,9 @@ impl MySqlConnection {
         &mut self,
         table: &MySqlTableName,
     ) -> error_stack::Result<Vec<String>, MySqlLookupError> {
-        // The locator names a table, or a database and a table: one or two parts.
-        let mut parts = table.parts();
-        let first = parts
-            .next()
-            .assured("a validated MySQL table name has at least one part");
-        let (database, name) = match parts.next() {
-            Some(name) => (Some(first), name),
-            None => (None, first),
-        };
         let lookup = self
             .connection
-            .exec::<String, _, _>(TABLE_COLUMNS_SQL, (database, name));
+            .exec::<String, _, _>(TABLE_COLUMNS_SQL, table_location(table));
         let looked_up = match self.timeout {
             Some(deadline) => match nervix_primitives::declare_timer!(
                 deadline,
@@ -284,6 +277,17 @@ impl MySqlConnection {
             None => lookup.await,
         };
         looked_up.change_context(MySqlLookupError::Columns)
+    }
+}
+
+fn table_location(table: &MySqlTableName) -> (Option<&str>, &str) {
+    let mut parts = table.parts();
+    let first = parts
+        .next()
+        .assured("a validated MySQL table name has at least one part");
+    match parts.next() {
+        Some(name) => (Some(first), name),
+        None => (None, first),
     }
 }
 
@@ -344,6 +348,7 @@ pub struct MySqlTableEmitterConfig {
     /// The columns the emitter's `VALUES` map, in their order, which every insert names and the
     /// check of the table before the emitter writes prepares.
     pub columns: Vec<String>,
+    pub decimals: Vec<MappedSqlDecimal>,
     pub conflict_action: MySqlConflictAction,
     /// The emitter's `BATCH` limits, which bound the rows and the measured bytes of every insert.
     pub batch: EmitterBatchPolicy,
@@ -363,6 +368,7 @@ pub struct MySqlTableEmitter {
     connections: Box<dyn ConnectionCheckout>,
     table: MySqlTableName,
     columns: Vec<String>,
+    decimals: Vec<MappedSqlDecimal>,
     /// Whether MySQL has prepared the emitter's insert since it opened or since an insert's answer
     /// said its setup was wrong, so the table and every mapped column are there for it.
     verified: bool,
@@ -372,6 +378,8 @@ pub struct MySqlTableEmitter {
 
 #[derive(Debug, thiserror::Error)]
 enum MySqlWriteError {
+    #[error(transparent)]
+    DecimalDestination(DecimalDestinationError),
     #[error("{MYSQL} ON CONFLICT DO NOTHING requires at least one VALUES column")]
     MissingInsertColumn,
     #[error("{MYSQL} ON CONFLICT DO UPDATE requires at least one VALUES column")]
@@ -630,6 +638,7 @@ impl MySqlWriteError {
             | Self::CheckOut
             | Self::Validate
             | Self::Deadline
+            | Self::DecimalDestination(_)
             | Self::Execute => None,
         }
     }
@@ -648,6 +657,9 @@ impl MySqlWriteError {
     /// needs is gone, or the table cannot take the insert. The emitter checks its table again
     /// before its next insert.
     fn refuses_setup(&self) -> bool {
+        if let Self::DecimalDestination(_) = self {
+            return true;
+        }
         match self.answer() {
             Some(answer) => answer.outcome() == ConnectorOutcome::Misconfiguration,
             None => false,
@@ -706,6 +718,7 @@ impl MySqlWriteError {
             Self::MissingInsertColumn | Self::MissingUpdateColumn => {
                 Some(report.current_context().to_string())
             }
+            Self::DecimalDestination(error) => Some(error.to_string()),
             Self::Server { state, code } => Some(format!(
                 "{MYSQL} request failed with SQLSTATE {} and code {}",
                 state, code
@@ -721,6 +734,8 @@ impl MySqlWriteError {
         if let Some(refusal) = &refusal {
             outcome = refusal.outcome();
             external_code = refusal.external_code();
+        } else if let Self::DecimalDestination(_) = report.current_context() {
+            outcome = ConnectorOutcome::Misconfiguration;
         }
         let missing_table = match report.current_context() {
             Self::Server { code, .. } => TABLE_MISSING_ANSWERS.contains(code),
@@ -731,6 +746,7 @@ impl MySqlWriteError {
             | Self::CheckOut
             | Self::Validate
             | Self::Deadline
+            | Self::DecimalDestination(_)
             | Self::Execute => false,
         };
         let failed = match outcome {
@@ -1057,6 +1073,7 @@ impl MySqlTableEmitter {
         let MySqlTableEmitterConfig {
             table,
             columns,
+            decimals,
             conflict_action,
             batch,
         } = config;
@@ -1069,6 +1086,7 @@ impl MySqlTableEmitter {
             connections: Box::new(pool),
             table,
             columns,
+            decimals,
             verified: false,
             conflict_action,
             limits: RowRequestLimits::from(batch),
@@ -1155,7 +1173,22 @@ impl MySqlTableEmitter {
             Err(failure) => return Err(failure.change_context(self.incompatible_table())),
         };
         let failure = match connection.prepare(statement.sql(1)).await {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                if self.decimals.is_empty() {
+                    return Ok(());
+                }
+                let timeout = connection.timeout;
+                let destinations = self
+                    .decimal_destinations(&mut connection.connection, timeout)
+                    .await;
+                return match destinations {
+                    Ok(_) => Ok(()),
+                    Err(error) if error.current_context().refuses_setup() => {
+                        Err(error.change_context(self.incompatible_table()))
+                    }
+                    Err(error) => Err(self.undecided_check(error)),
+                };
+            }
             Err(failure) => failure,
         };
         match self.prepared_insert_refusal(failure) {
@@ -1357,11 +1390,24 @@ impl RowEmitter for MySqlTableEmitter {
         &mut self,
         rows: MappedEmitterRows<'_>,
     ) -> PerRecordOutcome<EmitterRecordPosition> {
+        if self.decimals.is_empty() {
+            self.publish_columns::<StandardColumn<'_>>(rows).await
+        } else {
+            self.publish_columns::<MappedMySqlColumn<'_>>(rows).await
+        }
+    }
+}
+
+impl MySqlTableEmitter {
+    async fn publish_columns<'a, C: ParameterColumn<'a>>(
+        &mut self,
+        rows: MappedEmitterRows<'a>,
+    ) -> PerRecordOutcome<EmitterRecordPosition> {
         let members = rows.members();
         let mut outcome = PerRecordOutcome::with_capacity(members.len());
         let mut carriers = Vec::with_capacity(rows.carriers.len());
         for carrier in &rows.carriers {
-            match MappedMySqlColumns::new(carrier.batch, rows.target_columns) {
+            match MappedMySqlColumns::<C>::new(carrier.batch, rows.target_columns) {
                 Ok(columns) => carriers.push(columns),
                 Err(error) => {
                     outcome.fail(error.change_context(EmitterWriteError::Publish {
@@ -1412,6 +1458,21 @@ impl RowEmitter for MySqlTableEmitter {
                     size,
                     ..
                 } => {
+                    if C::CHECK_DECIMAL_COLUMNS {
+                        let mut input = DecimalInsert {
+                            statement: &statement,
+                            carriers: &carriers,
+                            members: &members,
+                            rows: &rows,
+                            values: &mut values,
+                            outcome: &mut outcome,
+                        };
+                        if let Err(error) = self.insert_decimals(&mut input, written).await {
+                            outcome.fail(self.failed_insert(error));
+                            return outcome;
+                        }
+                        continue;
+                    }
                     self.host.record_prepared_payload(
                         nervix_connector::EmitterPayloadMeasurement::sized(
                             u64::try_from(written.len())
@@ -1495,6 +1556,184 @@ impl RowEmitter for MySqlTableEmitter {
     }
 }
 
+/// The members and the measured values of one bounded insert.
+struct DecimalInsert<'a, 'b, C> {
+    statement: &'a MultiRowInsert,
+    carriers: &'a [MappedMySqlColumns<C>],
+    members: &'a [MappedEmitterMember],
+    rows: &'a MappedEmitterRows<'b>,
+    values: &'a mut BoundValues,
+    outcome: &'a mut PerRecordOutcome<EmitterRecordPosition>,
+}
+
+struct DecimalInsertResult {
+    delivered: Vec<MappedEmitterMember>,
+    rejected: Vec<RejectedEmitterMember<EmitterRecordPosition>>,
+}
+
+impl MySqlTableEmitter {
+    async fn insert_decimals<'a, C: ParameterColumn<'a>>(
+        &self,
+        input: &mut DecimalInsert<'_, 'a, C>,
+        written: Range<usize>,
+    ) -> error_stack::Result<(), MySqlWriteError> {
+        let mut connection = self.connection().await?;
+        let deadline = connection.timeout;
+        let mut transaction = decimal_command(
+            deadline,
+            "beginning the decimal insert",
+            connection.connection.start_transaction(TxOpts::default()),
+        )
+        .await?;
+
+        // EXPLAIN acquires the insert's metadata lock on both MySQL and MariaDB without writing
+        // a row or requiring a separate read privilege. It holds the column definitions through
+        // commit, including when an ALTER would otherwise race the check against the insert.
+        let explain = format!("EXPLAIN {}", input.statement.sql(1));
+        let unused = Params::Positional(vec![Value::NULL; self.columns.len()]);
+        decimal_command(
+            deadline,
+            "locking the decimal insert's column definitions",
+            transaction.exec_drop(explain, unused),
+        )
+        .await?;
+        let destinations = self
+            .decimal_destinations(&mut transaction, deadline)
+            .await?;
+        let mut accepted = Vec::with_capacity(written.len());
+        let mut params = Vec::new();
+        for index in written {
+            let mapped = input.members[index];
+            let values = input.values.row(index);
+            let refusal = destinations.iter().find_map(|destination| {
+                match destination.check(&values[destination.index]) {
+                    Ok(()) => None,
+                    Err(error) => Some((destination.index, error)),
+                }
+            });
+            if let Some((column, error)) = refusal {
+                let name = &self.columns[column];
+                let keyword = MYSQL.keyword();
+                let mut field = format!("{keyword}.{name}");
+                field[..keyword.len()].make_ascii_lowercase();
+                input.outcome.reject(RejectedEmitterMember::invalid(
+                    input.rows.position(mapped),
+                    input.rows.occurred_at(mapped),
+                    format!("{MYSQL} TABLE VALUES column '{name}': {error}"),
+                    [FieldPath::new(field)],
+                ));
+                continue;
+            }
+            accepted.push(mapped);
+            input.values.append_row(index, &mut params);
+        }
+        if accepted.is_empty() {
+            return decimal_command(
+                deadline,
+                "ending an empty decimal insert",
+                transaction.rollback(),
+            )
+            .await;
+        }
+        let sql = input.statement.sql(accepted.len());
+        self.observe_decimal_insert(sql.len(), accepted.len(), &params);
+        let attempt = decimal_command(
+            deadline,
+            "the decimal insert",
+            transaction.exec_drop(sql, Params::Positional(params)),
+        )
+        .await;
+        let result = match attempt {
+            Ok(()) => DecimalInsertResult {
+                delivered: accepted,
+                rejected: Vec::new(),
+            },
+            Err(error) if error.current_context().is_record_error() => {
+                input
+                    .isolate_decimal_rows(&mut transaction, accepted, deadline, error)
+                    .await?
+            }
+            Err(error) => return Err(error),
+        };
+        decimal_command(
+            deadline,
+            "committing the decimal insert",
+            transaction.commit(),
+        )
+        .await?;
+        for member in result.delivered {
+            input.outcome.deliver(input.rows.position(member));
+        }
+        for rejection in result.rejected {
+            input.outcome.reject(rejection);
+        }
+        Ok(())
+    }
+
+    fn observe_decimal_insert(&self, statement_bytes: usize, rows: usize, params: &[Value]) {
+        let mut bytes = u64::try_from(statement_bytes).assured("the statement fits in memory");
+        for parameter in params {
+            bytes = bytes
+                .checked_add(parameter.bin_len())
+                .assured("the request fits in memory");
+        }
+        self.host
+            .record_prepared_payload(nervix_connector::EmitterPayloadMeasurement::sized(
+                u64::try_from(rows).assured("the request rows fit in memory"),
+                bytes,
+            ));
+    }
+}
+
+impl<'a, C: ParameterColumn<'a>> DecimalInsert<'_, 'a, C> {
+    async fn isolate_decimal_rows(
+        &self,
+        transaction: &mut mysql_async::Transaction<'_>,
+        rows: Vec<MappedEmitterMember>,
+        deadline: Option<ConfiguredDeadline>,
+        failure: Report<MySqlWriteError>,
+    ) -> error_stack::Result<DecimalInsertResult, MySqlWriteError> {
+        if rows.len() == 1 {
+            let member = rows[0];
+            return Ok(DecimalInsertResult {
+                delivered: Vec::new(),
+                rejected: vec![self.rejection(member, failure.current_context())],
+            });
+        }
+        let mut delivered = Vec::with_capacity(rows.len());
+        let mut rejected = Vec::new();
+        for member in rows {
+            nervix_primitives::task::consume_budget().await;
+            let params = self.carriers[member.carrier].row_values(member.row);
+            let result = decimal_command(
+                deadline,
+                "isolating a decimal row",
+                transaction.exec_drop(self.statement.sql(1), Params::Positional(params)),
+            )
+            .await;
+            match result {
+                Ok(()) => delivered.push(member),
+                Err(error) if error.current_context().is_record_error() => {
+                    rejected.push(self.rejection(member, error.current_context()));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(DecimalInsertResult {
+            delivered,
+            rejected,
+        })
+    }
+
+    fn rejection(
+        &self,
+        member: MappedEmitterMember,
+        failure: &MySqlWriteError,
+    ) -> RejectedEmitterMember<EmitterRecordPosition> {
+        failure.record_rejection(self.rows.position(member), self.rows.occurred_at(member))
+    }
+}
+
 /// The statement of a multi-row insert, which repeats one placeholder group per row it carries.
 struct MultiRowInsert {
     /// `INSERT INTO <table> (<columns>) VALUES `.
@@ -1560,8 +1799,8 @@ struct BoundValues {
 }
 
 impl BoundValues {
-    fn bind(
-        carriers: &[MappedMySqlColumns<'_>],
+    fn bind<'a, C: ParameterColumn<'a>>(
+        carriers: &[MappedMySqlColumns<C>],
         members: &[MappedEmitterMember],
         column_count: usize,
     ) -> Self {
@@ -1636,6 +1875,27 @@ impl BoundValues {
         }
         params
     }
+
+    fn row_indices(&self, index: usize) -> Range<usize> {
+        let start = index
+            .checked_mul(self.column_count)
+            .assured("a row's first value is held within the bound values");
+        let end = start
+            .checked_add(self.column_count)
+            .assured("a row's last value is held within the bound values");
+        start..end
+    }
+
+    fn row(&self, index: usize) -> &[Value] {
+        &self.values[self.row_indices(index)]
+    }
+
+    fn append_row(&mut self, index: usize, params: &mut Vec<Value>) {
+        let range = self.row_indices(index);
+        for value in &mut self.values[range] {
+            params.push(std::mem::replace(value, Value::NULL));
+        }
+    }
 }
 
 /// A mapped column this emitter cannot bind, named with the exact type it carries.
@@ -1647,11 +1907,11 @@ struct UnsupportedMappedColumn {
 }
 
 /// The mapped columns of one batch, downcast once so every row binds from the column that holds it.
-struct MappedMySqlColumns<'a> {
-    values: Vec<MappedMySqlColumn<'a>>,
+struct MappedMySqlColumns<C> {
+    values: Vec<C>,
 }
 
-impl<'a> MappedMySqlColumns<'a> {
+impl<'a, C: ParameterColumn<'a>> MappedMySqlColumns<C> {
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(
@@ -1665,7 +1925,7 @@ impl<'a> MappedMySqlColumns<'a> {
         let mut values = Vec::with_capacity(target_columns.len());
         for (index, column) in target_columns.iter().enumerate() {
             let array = batch.column(index);
-            let mapped = MappedMySqlColumn::new(array).ok_or_else(|| {
+            let mapped = C::map(array).ok_or_else(|| {
                 Report::new(UnsupportedMappedColumn {
                     column: column.clone(),
                     data_type: array.data_type().clone(),
@@ -1686,8 +1946,76 @@ impl<'a> MappedMySqlColumns<'a> {
     }
 }
 
+/// The ordinary insert uses the original native encoders. An insert with mapped decimals uses
+/// the decimal-aware encoders and verifies the remote destinations.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "the emitter maps each batch and encodes each row during publishing"
+    )
+)]
+trait ParameterColumn<'a>: Sized + Send + Sync {
+    const CHECK_DECIMAL_COLUMNS: bool;
+    fn map(array: &'a ArrayRef) -> Option<Self>;
+    fn value(&self, row: usize) -> Value;
+}
+
 /// One mapped column, held as the typed Arrow array it arrived in.
 enum MappedMySqlColumn<'a> {
+    Standard(StandardColumn<'a>),
+    Decimal(DecimalColumn<'a>),
+}
+
+impl<'a> ParameterColumn<'a> for MappedMySqlColumn<'a> {
+    const CHECK_DECIMAL_COLUMNS: bool = true;
+
+    fn map(array: &'a ArrayRef) -> Option<Self> {
+        let array = array.as_ref();
+        if let Some(decimal) = DecimalColumn::new(array) {
+            return Some(Self::Decimal(decimal));
+        }
+        StandardColumn::new(array).map(Self::Standard)
+    }
+
+    fn value(&self, row: usize) -> Value {
+        match self {
+            Self::Standard(values) => values.value(row),
+            Self::Decimal(values) => values.value(row),
+        }
+    }
+}
+
+impl<'a> ParameterColumn<'a> for StandardColumn<'a> {
+    const CHECK_DECIMAL_COLUMNS: bool = false;
+
+    fn map(array: &'a ArrayRef) -> Option<Self> {
+        Self::new(array.as_ref())
+    }
+
+    fn value(&self, row: usize) -> Value {
+        Self::value(self, row)
+    }
+}
+
+#[inline]
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(reason = "Arrow reads the value that the encoder binds to a MySQL parameter")
+)]
+fn scalar_parameter<A: arrow_array::ArrayAccessor>(
+    array: A,
+    row: usize,
+    encode: impl FnOnce(A::Item) -> Value,
+) -> Value {
+    if array.is_null(row) {
+        Value::NULL
+    } else {
+        encode(array.value(row))
+    }
+}
+
+enum StandardColumn<'a> {
     Bool(&'a BooleanArray),
     U8(&'a UInt8Array),
     I8(&'a Int8Array),
@@ -1705,24 +2033,23 @@ enum MappedMySqlColumn<'a> {
     Datetime(&'a TimestampNanosecondArray),
     List {
         offsets: &'a ListArray,
-        elements: Box<MappedMySqlColumn<'a>>,
+        elements: Box<Self>,
     },
     /// A fixed-size array, such as an array literal, whose rows all hold the same element count.
     FixedList {
         list: &'a FixedSizeListArray,
-        elements: Box<MappedMySqlColumn<'a>>,
+        elements: Box<Self>,
     },
 }
 
-impl<'a> MappedMySqlColumn<'a> {
+impl<'a> StandardColumn<'a> {
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(
             reason = "external Arrow access and MySQL driver insertion own their effects"
         )
     )]
-    fn new(array: &'a ArrayRef) -> Option<Self> {
-        let array = array.as_ref();
+    fn new(array: &'a dyn Array) -> Option<Self> {
         if let Some(values) = array.as_any().downcast_ref::<BooleanArray>() {
             return Some(Self::Bool(values));
         }
@@ -1766,14 +2093,14 @@ impl<'a> MappedMySqlColumn<'a> {
             return Some(Self::Datetime(values));
         }
         if let Some(list) = array.as_any().downcast_ref::<FixedSizeListArray>() {
-            let elements = Self::new(list.values())?;
+            let elements = Self::new(list.values().as_ref())?;
             return Some(Self::FixedList {
                 list,
                 elements: Box::new(elements),
             });
         }
         let values = array.as_any().downcast_ref::<ListArray>()?;
-        let elements = Self::new(values.values())?;
+        let elements = Self::new(values.values().as_ref())?;
         Some(Self::List {
             offsets: values,
             elements: Box::new(elements),
@@ -1782,28 +2109,47 @@ impl<'a> MappedMySqlColumn<'a> {
 
     /// The bind parameter for one row, read from the column that holds it.
     fn value(&self, row: usize) -> Value {
-        if self.is_null(row) {
-            return Value::NULL;
-        }
         match self {
-            Self::Bool(values) => Value::Int(i64::from(values.value(row))),
-            Self::U8(values) => Value::Int(i64::from(values.value(row))),
-            Self::I8(values) => Value::Int(i64::from(values.value(row))),
-            Self::U16(values) => Value::Int(i64::from(values.value(row))),
-            Self::I16(values) => Value::Int(i64::from(values.value(row))),
-            Self::U32(values) => Value::Int(i64::from(values.value(row))),
-            Self::I32(values) => Value::Int(i64::from(values.value(row))),
-            Self::U64(values) => match i64::try_from(values.value(row)) {
-                Ok(value) => Value::Int(value),
-                Err(_) => Value::UInt(values.value(row)),
-            },
-            Self::I64(values) => Value::Int(values.value(row)),
-            Self::F32(values) => Value::Double(f64::from(values.value(row))),
-            Self::F64(values) => Value::Double(values.value(row)),
-            Self::String(values) => Value::Bytes(values.value(row).as_bytes().to_vec()),
-            Self::Bytes(values) => Value::Bytes(values.value(row).to_vec()),
-            Self::Datetime(values) => {
-                let timestamp = DateTime::from_timestamp_nanos(values.value(row));
+            Self::Bool(values) => {
+                scalar_parameter(*values, row, |value| Value::Int(i64::from(value)))
+            }
+            Self::U8(values) => {
+                scalar_parameter(*values, row, |value| Value::Int(i64::from(value)))
+            }
+            Self::I8(values) => {
+                scalar_parameter(*values, row, |value| Value::Int(i64::from(value)))
+            }
+            Self::U16(values) => {
+                scalar_parameter(*values, row, |value| Value::Int(i64::from(value)))
+            }
+            Self::I16(values) => {
+                scalar_parameter(*values, row, |value| Value::Int(i64::from(value)))
+            }
+            Self::U32(values) => {
+                scalar_parameter(*values, row, |value| Value::Int(i64::from(value)))
+            }
+            Self::I32(values) => {
+                scalar_parameter(*values, row, |value| Value::Int(i64::from(value)))
+            }
+            Self::U64(values) => {
+                scalar_parameter(*values, row, |value| match i64::try_from(value) {
+                    Ok(signed) => Value::Int(signed),
+                    Err(_) => Value::UInt(value),
+                })
+            }
+            Self::I64(values) => scalar_parameter(*values, row, Value::Int),
+            Self::F32(values) => {
+                scalar_parameter(*values, row, |value| Value::Double(f64::from(value)))
+            }
+            Self::F64(values) => scalar_parameter(*values, row, Value::Double),
+            Self::String(values) => scalar_parameter(*values, row, |value| {
+                Value::Bytes(value.as_bytes().to_vec())
+            }),
+            Self::Bytes(values) => {
+                scalar_parameter(*values, row, |value| Value::Bytes(value.to_vec()))
+            }
+            Self::Datetime(values) => scalar_parameter(*values, row, |value| {
+                let timestamp = DateTime::from_timestamp_nanos(value);
                 let year = u16::try_from(timestamp.year())
                     .assured("i64-nanosecond timestamps cover years 1677 through 2262");
                 let month = u8::try_from(timestamp.month())
@@ -1825,11 +2171,16 @@ impl<'a> MappedMySqlColumn<'a> {
                     second,
                     timestamp.timestamp_subsec_micros(),
                 )
-            }
+            }),
             // A list binds as the JSON text of its elements, which is what a JSON column reads and
             // a text column stores.
             Self::List { .. } | Self::FixedList { .. } => {
-                Value::Bytes(self.json_value(row).to_string().into_bytes())
+                let json = self.json_value(row);
+                if json.is_null() {
+                    Value::NULL
+                } else {
+                    Value::Bytes(json.to_string().into_bytes())
+                }
             }
         }
     }

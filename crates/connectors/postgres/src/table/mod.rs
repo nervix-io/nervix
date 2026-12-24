@@ -46,9 +46,10 @@ use nervix_connector::{
     ClientConfigError, ClientPlaces, ConfiguredDeadline, EmitterFinish, EmitterFinishResult,
     EmitterHost, EmitterLifecycle, EmitterOpenError, EmitterRecordPosition, EmitterStartResult,
     EmitterWriteError, EmitterWriteResult, EntityVerification, EntityVerificationError,
-    MappedEmitterMember, MappedEmitterRows, MeasuredRequest, MissingExternalEntity,
-    PerRecordOutcome, PooledClient, PooledClientHost, PooledClientLease, RejectedEmitterMember,
-    RowEmitter, RowRequest, RowRequestLimits, client_tls_paths, optional_bool_client_config_value,
+    MappedEmitterMember, MappedEmitterRows, MappedSqlDecimal, MeasuredRequest,
+    MissingExternalEntity, PerRecordOutcome, PooledClient, PooledClientHost, PooledClientLease,
+    RejectedEmitterMember, RowEmitter, RowRequest, RowRequestLimits, SqlDecimalDigits,
+    SqlDecimalShape, client_tls_paths, optional_bool_client_config_value,
     optional_client_config_value,
 };
 use nervix_execution::Executor;
@@ -68,10 +69,12 @@ use tracing::{debug, trace};
 use url::Url;
 
 mod bindings;
+mod decimals;
 mod statement_deadline;
 mod tls_files;
 
 use bindings::{Bindings, BindingsSql, add_bytes, count};
+use decimals::{NumericColumn, NumericColumnRequired};
 use statement_deadline::PostgresStatementDeadline;
 use tls_files::PostgresTlsFiles;
 
@@ -185,6 +188,7 @@ pub struct PostgresTableEmitterConfig {
     pub table: PostgresTableName,
     /// The columns the emitter's `VALUES` maps, in the order every write carries their values.
     pub columns: Vec<String>,
+    pub decimals: Vec<MappedSqlDecimal>,
     pub conflict_action: PostgresConflictAction,
     /// The emitter's `BATCH` limits, which bound the rows and the measured bytes of every insert.
     pub batch: EmitterBatchPolicy,
@@ -205,6 +209,7 @@ pub struct PostgresTableEmitter {
     table: PostgresTableName,
     /// The columns the emitter's `VALUES` maps, in the order every write carries their values.
     columns: Vec<String>,
+    decimals: Vec<MappedSqlDecimal>,
     /// The declared type of each mapped column, in the order of `columns`, as the emitter last read
     /// them from its table, or nothing until it reads them again: when it opens, and after an
     /// answer that says the table, a mapped column or a type its insert names is gone.
@@ -307,11 +312,31 @@ const COLUMN: &str = "column";
 /// through this one query, so an insert compares exactly what verification kept.
 macro_rules! column_types_sql {
     () => {
-        "SELECT array_agg(a.atttypid::regtype::text ORDER BY c.number), \
-         array_agg(COALESCE(t.typcategory = 'A' OR t.typndims > 0, false) ORDER BY c.number) FROM \
-         unnest($2::text[]) WITH ORDINALITY AS c(name, number) LEFT JOIN pg_catalog.pg_attribute a \
-         ON a.attrelid = to_regclass($1) AND a.attname = c.name AND a.attnum > 0 AND NOT \
-         a.attisdropped LEFT JOIN pg_catalog.pg_type t ON t.oid = a.atttypid"
+        column_types_sql!("a.atttypid::regtype::text")
+    };
+    ($name:literal) => {
+        concat!(
+            "SELECT array_agg(",
+            $name,
+            " ORDER BY c.number), ",
+            "array_agg(COALESCE(t.typcategory = 'A' OR t.typndims > 0, false) ORDER BY c.number) \
+             FROM unnest($2::text[]) WITH ORDINALITY AS c(name, number) LEFT JOIN \
+             pg_catalog.pg_attribute a ON a.attrelid = to_regclass($1) AND a.attname = c.name AND \
+             a.attnum > 0 AND NOT a.attisdropped LEFT JOIN pg_catalog.pg_type t ON t.oid = \
+             a.atttypid"
+        )
+    };
+}
+
+/// A decimal emitter's guard also compares numeric precision and scale. Other destination types
+/// keep their usual casts, and an emitter with no decimals keeps its original catalog query.
+macro_rules! decimal_column_types_sql {
+    () => {
+        column_types_sql!(
+            "CASE WHEN a.atttypid IN ('pg_catalog.numeric'::regtype, \
+             'pg_catalog.numeric[]'::regtype) THEN pg_catalog.format_type(a.atttypid, \
+             a.atttypmod) ELSE a.atttypid::regtype::text END"
+        )
     };
 }
 
@@ -320,6 +345,12 @@ macro_rules! column_types_sql {
 const TABLE_LOOKUP_SQL: &str = concat!(
     "WITH \"column types\"(types, arrays) AS (",
     column_types_sql!(),
+    ") SELECT to_regclass($1) IS NOT NULL, types, arrays FROM \"column types\""
+);
+
+const DECIMAL_TABLE_LOOKUP_SQL: &str = concat!(
+    "WITH \"column types\"(types, arrays) AS (",
+    decimal_column_types_sql!(),
     ") SELECT to_regclass($1) IS NOT NULL, types, arrays FROM \"column types\""
 );
 
@@ -774,6 +805,7 @@ impl PostgresTableEmitter {
         let PostgresTableEmitterConfig {
             table,
             columns,
+            decimals,
             conflict_action,
             batch,
         } = config;
@@ -786,6 +818,7 @@ impl PostgresTableEmitter {
             connections: Box::new(pool),
             table,
             columns,
+            decimals,
             column_types: None,
             conflict_action,
             limits: RowRequestLimits::from(batch)
@@ -838,7 +871,12 @@ impl PostgresTableEmitter {
             Err(failure) => return Err(self.undecided_lookup(failure)),
         };
         let statement = connection.statement;
-        let reading = sqlx::query(TABLE_LOOKUP_SQL)
+        let lookup = if self.decimals.is_empty() {
+            TABLE_LOOKUP_SQL
+        } else {
+            DECIMAL_TABLE_LOOKUP_SQL
+        };
+        let reading = sqlx::query(lookup)
             .bind(self.table_sql())
             .bind(self.columns.as_slice())
             .fetch_one(&mut *connection.connection);
@@ -880,6 +918,35 @@ impl PostgresTableEmitter {
         TableLookup { exists, catalog }.column_types(&self.table, &self.columns)
     }
 
+    fn decimal_digits(
+        &self,
+        columns: &[ColumnType],
+    ) -> Result<Vec<Option<SqlDecimalDigits>>, Report<EntityVerificationError>> {
+        let mut digits = vec![None; self.columns.len()];
+        for mapped in &self.decimals {
+            let Some(numeric) = columns[mapped.index].numeric(mapped.shape) else {
+                let required = match mapped.shape {
+                    SqlDecimalShape::Scalar => "a PostgreSQL numeric column for a DECIMAL",
+                    SqlDecimalShape::List => "a PostgreSQL numeric array column for a decimal list",
+                };
+                let detail = NumericColumnRequired {
+                    column: self.columns[mapped.index].clone(),
+                    required,
+                };
+                return Err(Report::new(detail).change_context(
+                    EntityVerificationError::Incompatible {
+                        kind: TABLE,
+                        name: self.table.as_str().to_string(),
+                    },
+                ));
+            };
+            if let NumericColumn::Constrained(constraint) = numeric {
+                digits[mapped.index] = Some(constraint);
+            }
+        }
+        Ok(digits)
+    }
+
     /// What a lookup that gave no answer it can keep means for the table's verification: a refused
     /// access where the server refused the client as it is configured, and an undecided lookup
     /// otherwise, with `failure` beneath either.
@@ -917,7 +984,11 @@ impl PostgresTableEmitter {
              t({unnest_columns}) WHERE (SELECT types FROM \"column types\") IS NOT DISTINCT FROM \
              $3::text[] AND (SELECT arrays FROM \"column types\") IS NOT DISTINCT FROM \
              $4::boolean[]{conflict_clause}) SELECT types, arrays FROM \"column types\"",
-            column_types_sql!(),
+            if self.decimals.is_empty() {
+                column_types_sql!()
+            } else {
+                decimal_column_types_sql!()
+            },
             self.table_sql(),
         ))
     }
@@ -1176,6 +1247,9 @@ impl EmitterLifecycle for PostgresTableEmitter {
         }
         Some(Box::pin(async move {
             let column_types = self.look_up_table().await?;
+            if !self.decimals.is_empty() {
+                self.decimal_digits(&column_types)?;
+            }
             self.column_types = Some(column_types);
             Ok(())
         }))
@@ -1204,38 +1278,36 @@ impl RowEmitter for PostgresTableEmitter {
         rows: MappedEmitterRows<'_>,
     ) -> PerRecordOutcome<EmitterRecordPosition> {
         let mut outcome = PerRecordOutcome::with_capacity(rows.member_count());
-        let Some(column_types) = self.column_types.clone() else {
-            let unverified = Report::new(PostgresWriteError::Unverified);
-            outcome.fail(PostgresWriteError::into_report(unverified, &self.table));
-            return outcome;
-        };
-        let bindings = match Bindings::new(&rows, &mut outcome) {
-            Ok(bindings) => bindings,
+        let PreparedWrite {
+            mut column_types,
+            mut bindings,
+        } = match self.prepare_write(&rows, &mut outcome).await {
+            Ok(write) => write,
             Err(error) => {
-                outcome.fail(error.change_context(EmitterWriteError::Publish {
-                    connector: POSTGRES.keyword(),
-                }));
+                outcome.fail(error);
                 return outcome;
             }
         };
+        let with_decimals = !self.decimals.is_empty();
         if bindings.members.is_empty() {
             return outcome;
         }
-        let mut column_types = column_types;
         // The first row of the write with no answer yet, from which a write the table's changed
         // column types interrupted is divided again.
         let mut first = 0;
         let mut retyped = false;
         'write: while first < bindings.members.len() {
             nervix_primitives::task::consume_budget().await;
-            column_types = match self.check_array_columns(column_types, &bindings).await {
-                Ok(types) => types,
-                Err(error) => {
-                    self.column_types = None;
-                    outcome.fail(error);
-                    return outcome;
-                }
-            };
+            if !with_decimals {
+                column_types = match self.check_array_columns(column_types, &bindings).await {
+                    Ok(types) => types,
+                    Err(error) => {
+                        self.column_types = None;
+                        outcome.fail(error);
+                        return outcome;
+                    }
+                };
+            }
             if let Some(index) = bindings
                 .array_columns()
                 .find(|index| !column_types[*index].is_array)
@@ -1348,7 +1420,25 @@ impl RowEmitter for PostgresTableEmitter {
                              types"
                         );
                         column_types = current;
-                        first = unanswered;
+                        if with_decimals {
+                            let remaining = bindings.members[unanswered..].iter().copied();
+                            bindings = match self.bind_decimals(
+                                &rows,
+                                &mut outcome,
+                                remaining,
+                                &column_types,
+                            ) {
+                                Ok(bindings) => bindings,
+                                Err(error) => {
+                                    self.column_types = None;
+                                    outcome.fail(error);
+                                    return outcome;
+                                }
+                            };
+                            first = 0;
+                        } else {
+                            first = unanswered;
+                        }
                         continue 'write;
                     }
                     Err(error) => {
@@ -1368,6 +1458,83 @@ impl RowEmitter for PostgresTableEmitter {
             "emitter published postgres rows"
         );
         outcome
+    }
+}
+
+struct PreparedWrite<'a> {
+    column_types: Vec<ColumnType>,
+    bindings: Bindings<'a>,
+}
+
+impl PostgresTableEmitter {
+    async fn prepare_write<'a>(
+        &mut self,
+        rows: &MappedEmitterRows<'a>,
+        outcome: &mut PerRecordOutcome<EmitterRecordPosition>,
+    ) -> EmitterWriteResult<PreparedWrite<'a>> {
+        let Some(verified) = &self.column_types else {
+            let unverified = Report::new(PostgresWriteError::Unverified);
+            return Err(PostgresWriteError::into_report(unverified, &self.table));
+        };
+        if self.decimals.is_empty() {
+            let bindings =
+                Bindings::new(rows, outcome).change_context(EmitterWriteError::Publish {
+                    connector: POSTGRES.keyword(),
+                })?;
+            return Ok(PreparedWrite {
+                column_types: verified.clone(),
+                bindings,
+            });
+        }
+
+        // Read before rejecting any rows. A wider column could take a row that the cached
+        // catalog would refuse, and the insert's guard catches a change after this read.
+        let column_types = match self.look_up_table().await {
+            Ok(columns) => columns,
+            Err(error) => {
+                self.column_types = None;
+                let context = match error.current_context().outcome() {
+                    ConnectorOutcome::Misconfiguration => EmitterWriteError::Misconfigured {
+                        connector: POSTGRES.keyword(),
+                    },
+                    _ => EmitterWriteError::Publish {
+                        connector: POSTGRES.keyword(),
+                    },
+                };
+                return Err(error.change_context(context));
+            }
+        };
+        let bindings = match self.bind_decimals(rows, outcome, rows.members(), &column_types) {
+            Ok(bindings) => bindings,
+            Err(error) => {
+                self.column_types = None;
+                return Err(error);
+            }
+        };
+        self.column_types = Some(column_types.clone());
+        Ok(PreparedWrite {
+            column_types,
+            bindings,
+        })
+    }
+
+    fn bind_decimals<'a>(
+        &self,
+        rows: &MappedEmitterRows<'a>,
+        outcome: &mut PerRecordOutcome<EmitterRecordPosition>,
+        members: impl IntoIterator<Item = MappedEmitterMember>,
+        columns: &[ColumnType],
+    ) -> EmitterWriteResult<Bindings<'a>> {
+        let digits =
+            self.decimal_digits(columns)
+                .change_context(EmitterWriteError::Misconfigured {
+                    connector: POSTGRES.keyword(),
+                })?;
+        Bindings::for_members(rows, outcome, members, &digits).change_context(
+            EmitterWriteError::Publish {
+                connector: POSTGRES.keyword(),
+            },
+        )
     }
 }
 
