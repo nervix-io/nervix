@@ -155,7 +155,8 @@ node_fault_kill_inject() {
 }
 
 # Requires HOSTS still killed, starts each original container with one Docker call, and verifies
-# that each kept its image and volume. Waiting for the hosts to serve again is the caller's.
+# that each kept its image and volume. A run with its own name server starts the last of its nodes
+# late when all of them were killed. Waiting for the hosts to serve again is the caller's.
 node_fault_kill_restart() {
     local case_dir="$1"
     shift
@@ -172,7 +173,11 @@ node_fault_kill_restart() {
             "${case_dir}/held-${host}.json" "${case_dir}/kill-events-${host}.ndjson"
         container_ids+=("${container_id}")
     done
-    run_bounded 60 docker start "${container_ids[@]}" >"${case_dir}/docker-start.txt"
+    if [[ "${own_name_server}" == true && "${#hosts[@]}" -eq "${node_count}" ]]; then
+        name_server_start_last_late "${case_dir}" "${container_ids[@]}"
+    else
+        run_bounded 60 docker start "${container_ids[@]}" >"${case_dir}/docker-start.txt"
+    fi
     local index
     for index in "${!container_ids[@]}"; do
         host="${hosts[${index}]}"

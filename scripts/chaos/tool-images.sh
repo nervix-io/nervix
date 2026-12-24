@@ -7,7 +7,8 @@
 # the nettools helper published with it. The iceberg-commit-drop scenario adds its Iceberg
 # destination, the RustFS 1.1.0 object store, the AWS CLI 2.17.65 that creates its bucket and the
 # Iceberg 1.10.1 REST catalog fixture, and the Ubuntu 24.04 image whose mkfs.ext4, mount and
-# fsfreeze the storage stall's privileged helper runs. Every one of them except kcat is pinned by
+# fsfreeze the storage stall's privileged helper runs. A moved-branch run that crashes all three nodes
+# adds CoreDNS 1.14.1, its own name server. Every one of them except kcat is pinned by
 # multi-architecture index digest; kcat 1.7.1 is published for linux/amd64 only, so its digest names
 # that single manifest.
 
@@ -25,6 +26,8 @@ chaos_python_image="docker.io/library/python@sha256:bbc0290146ebe0a8b9a8ed07d3f2
 chaos_pumba_image="ghcr.io/alexei-led/pumba@sha256:780505fe261932765921c94a23e24bda107c72927654c26a5893a238d7708bf0"
 # shellcheck disable=SC2034
 chaos_nettools_image="ghcr.io/alexei-led/pumba-alpine-nettools@sha256:bdcfacdd0c42f64cd280319d6dd5d3911f33425ce4a5168bb1b7de9570b72cd1"
+# shellcheck disable=SC2034
+chaos_name_server_image="docker.io/coredns/coredns@sha256:82b57287b29beb757c740dbbe68f2d4723da94715b563fffad5c13438b71b14a"
 # shellcheck disable=SC2034
 chaos_object_store_image="docker.io/rustfs/rustfs@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620"
 # shellcheck disable=SC2034

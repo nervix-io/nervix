@@ -272,9 +272,10 @@ returning-branch  A window branch that returns after its key's former branch end
                   every node that leaves a list of branches older than the returning branch's saved
                   window, judged by an exact result ledger (one-node, three-node by default)
 moved-branch  Branches that a partition count change moves to new partitions, and a crash of every
-              node, or of the former partitions' node alone, before the partitions' next regular
-              save, judged by an exact result ledger and by the branches every partition says it
-              holds (one-node, three-node by default)
+              node, after which the last of three starts late, or of the former partitions' node
+              alone, before the partitions' next regular save, judged by an exact result ledger, by
+              the branches every partition says it holds and by the nodes a leader gave up
+              (one-node, three-node by default)
 replaced-owner  A window whose node is paused until another one replaces it, which returns as the
                 replica of its successor and takes over again once that one is lost, judged by an
                 exact result ledger (three-node)
