@@ -170,7 +170,7 @@ impl UnitRelays {
             Timestamp::from_unix_nanos(1),
             &LifecycleRevision::begin(),
         );
-        let reads = relays.begin_reading(&None, 1, Arc::new(activity), task);
+        let reads = relays.begin_reading(&None, 1, activity, task);
         assert!(
             reads,
             "an unparametrized relay has the part its one branch reads"
