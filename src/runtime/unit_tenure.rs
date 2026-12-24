@@ -59,7 +59,8 @@ impl UnitTenure {
         }
     }
 
-    /// Whether a row the unit confirmed into its state now would be lost, asked for every batch.
+    /// Whether a row the unit confirmed into its state now would be lost, asked for every batch and
+    /// before each save of a guest.
     ///
     /// A unit never marks what it is told as seen, so until it is told something for the first
     /// time one atomic read answers this.

@@ -1443,7 +1443,6 @@ async fn processor_handoff_drains_ready_batches_from_every_input() {
             commands: command_rx,
             reads: read_rx,
             claim_reports: None,
-            tenure: staying_unit(),
         },
         Vec::new(),
         Duration::from_secs(60),

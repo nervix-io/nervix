@@ -505,13 +505,15 @@ impl OpenWindowFixture {
         let (commands, command_rx) = mpsc::channel(1);
         let (reads, read_rx) = mpsc::channel(1);
         let (tenure, tenure_rx) = watch::channel(UnitTenure::Stays);
+        let mut context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
+        context.tenure = tenure_rx;
         let claim_reports = if in_transition {
             Some(commands.clone())
         } else {
             None
         };
         let task = nervix_primitives::task::spawn(run_processor_node_runtime(
-            ProcessorRuntimeContext::new(runtime.clone(), domain.clone()),
+            context,
             self.template.clone(),
             vec![(
                 self.input_relay.clone(),
@@ -522,7 +524,6 @@ impl OpenWindowFixture {
                 commands: command_rx,
                 reads: read_rx,
                 claim_reports,
-                tenure: tenure_rx,
             },
             handoffs,
             expiration_scan_interval,

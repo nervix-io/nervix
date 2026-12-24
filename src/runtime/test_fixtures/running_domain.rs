@@ -21,8 +21,17 @@ pub(in crate::runtime) async fn node_running(
     domain: &DomainName,
     scheduled: ScheduledDomain,
 ) -> Runtime {
+    node_running_on(Runtime::default(), name, domain, scheduled).await
+}
+
+/// [`node_running`] over `runtime`, which holds the resources `scheduled` binds.
+pub(in crate::runtime) async fn node_running_on(
+    runtime: Runtime,
+    name: &str,
+    domain: &DomainName,
+    scheduled: ScheduledDomain,
+) -> Runtime {
     let node = named::<ClusterNodeName>(name);
-    let runtime = Runtime::default();
     attach_loopback_cluster(&runtime, &node).await;
     runtime.sync_domains(&BTreeMap::from([(
         domain.clone(),

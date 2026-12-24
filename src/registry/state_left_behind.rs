@@ -14,8 +14,9 @@
 //! unit's state from then on is lost with it, so a row that ends there may not count as done: its
 //! source has to send it again, to the new owner.
 //!
-//! Three kinds of units answer for such rows.
+//! Four kinds of units answer for such rows.
 //! - A processor that aggregates its rows, a window, confirms each row as it takes it in.
+//! - A WASM processor confirms the rows its guest has decided as it saves the guest's state.
 //! - A `DETACHED` processor answers for none of its rows. The relay answers as it hands them over,
 //!   so where the processor keeps rows it took, its input relay beside it confirms them.
 //! - A relay with materialized state confirms a row once it has handed it on, also to the task
@@ -76,6 +77,11 @@ impl StateLeftBehind {
             let access = node.config.relay_access();
             match access.acknowledgement {
                 RowAcknowledgement::EndsHere => {
+                    confirming.insert(unit.clone());
+                }
+                // Whatever the guest passes on, a row it has decided leaves its trace in the
+                // guest's state, and the processor confirms the row with that state.
+                RowAcknowledgement::PassedOn if unit.node.kind == ModelKind::WasmProcessor => {
                     confirming.insert(unit.clone());
                 }
                 RowAcknowledgement::AnsweredByRelay => {

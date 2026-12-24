@@ -2855,9 +2855,10 @@ see [Message errors](processors.md#message-errors). A `DETACHED` consumer receiv
 share, because relay fan-out answers the upstream share as it hands the batch over, so in either role
 it passes nothing on and answers nothing. A change that adds a node kind adds its row to this table.
 
-A window, and a relay that answers for rows others keep, confirm a row only while the state it ends
-in goes on. When a forced recovery left that state behind on a node that still runs, both refuse the
-row instead ([The holds of a schedule swap](#the-holds-of-a-schedule-swap)).
+A window, a WASM processor and a relay that answers for rows others keep confirm a row only while the
+state that counted it goes on. When a forced recovery left that state behind on a node that still
+runs, each of them refuses the row instead ([The holds of a schedule
+swap](#the-holds-of-a-schedule-swap)).
 
 Every holder answers each share it keeps exactly once. When one output route fails, its owner
 reports only rows that route could not hand on; rows already accepted by another relay remain
@@ -4389,6 +4390,10 @@ would send it again. So from its start on, the swap has nothing here confirm suc
 (`Runtime::tell_of_state_left_behind`):
 
 - A window that another node took over refuses each batch it has yet to take in.
+- A WASM processor that another node took over still runs its guest, and what the guest makes of a
+  row goes out as before. It then refuses to save the guest, and with that every row the callback
+  decided and every row the guest still buffers, as at any other [save that
+  fails](wasm-state.md#when-a-save-fails).
 - A `DETACHED` processor answers for no row, and its input relay does so in its place. Where the
   processor keeps rows it took, as a window, a reorderer, a correlator, a WASM guest and a processor
   with a `REQUIRED WAIT` dependency do, the relay's owner beside it refuses them.
@@ -4400,21 +4405,22 @@ share of each row, and answers that one with the refusal. The source sends the r
 node that has the state now, so another reader of the relay can get it twice, as after any takeover.
 A row that nobody sends again, from a `MODE NO ACK` source or an error arm, still reaches those
 readers. When the swap fails, everything that runs on here confirms rows again until the next try.
-The unit or owner reads its answer from one published value per batch (`UnitTenure`), and until a
-swap first tells it something, that read is one atomic load.
+The unit or owner reads its answer from one published value per batch (`UnitTenure`), and a branch
+with a guest reads it before each save. Until a swap first tells the unit something, that read is
+one atomic load.
 
 `src/runtime/swap_stops_tests.rs` runs the whole swap over a chain of two junctions and their error
 arm. Each row a part, an error arm or a leaving owner holds comes out once and is acknowledged once,
 also when the swap fails at one of its steps and is tried again, and when a reader or the lost owner
-of a relay keeps it from finishing. `src/runtime/state_left_behind_tests.rs` swaps a window out from
-under its rows. The Shuttle checks of the relay owner's fan-out and of the emptying race the same
-steps ([Protocols and their checks](#protocols-and-their-checks)). The three-node
-`live_owner_handover` Cucumber scenario moves
-a processor that holds rows, and the relays on both sides of it, away from a node that still runs.
-The `graceful_swap_stops` and `node_arm_changes` scenarios retry a change of two parts in a row on
-one and three nodes. Every row comes out once, and its source hears that it completed. The external
-chaos scenario [resumed-owner](cluster-chaos.md#resumed-owner) pauses a node of a packaged cluster
-until the others have replaced it, while an error arm there holds what a junction could not process.
+of a relay keeps it from finishing. `src/runtime/state_left_behind_tests.rs` swaps a window and a
+WASM processor out from under their rows. The Shuttle checks of the relay owner's fan-out and of the
+emptying race the same steps ([Protocols and their checks](#protocols-and-their-checks)). The
+three-node `live_owner_handover` Cucumber scenario moves a processor that holds rows, and the relays
+on both sides of it, away from a node that still runs. The `graceful_swap_stops` and
+`node_arm_changes` scenarios retry a change of two parts in a row on one and three nodes. Every row
+comes out once, and its source hears that it completed. The external chaos scenario
+[resumed-owner](cluster-chaos.md#resumed-owner) pauses a node of a packaged cluster until the others
+have replaced it, while an error arm there holds what a junction could not process.
 
 The three-node attached-emitter move scenario injects a stale zero buffered-batch drain report while
 an owner batch is paused. That puts fan-out beside the local swap even when the coordinator's usual

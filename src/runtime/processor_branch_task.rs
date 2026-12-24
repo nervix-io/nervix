@@ -309,9 +309,6 @@ pub(super) struct ProcessorNodeChannels {
     /// A sender into `commands` the supervisor hands its claim tasks, present while its
     /// parametrizer's keys move between units.
     pub(super) claim_reports: Option<mpsc::Sender<ProcessorNodeCommand>>,
-    /// What the unit's handle told it of its end. The unit reads it where it cannot take a command,
-    /// while a batch in its hands waits for the owner of its partition, and before each batch.
-    pub(super) tenure: watch::Receiver<UnitTenure>,
 }
 
 /// Whether the key that admitted the rows a reorderer holds outlives the unit that holds them.
@@ -368,17 +365,23 @@ pub(in crate::runtime) struct ProcessorRuntimeContext {
     /// The unit's publication of whether the key its held rows were admitted under ended, which a
     /// reorderer branch follows and every branch reads again as it stops.
     pub(super) held_rows: watch::Receiver<HeldRowOrdering>,
+    /// What the unit's handle told it of its end and of its state. The unit reads it where it
+    /// cannot take a command, while a batch in its hands waits for the owner of its partition, and
+    /// before each batch. A branch reads it before each save of its WASM guest.
+    pub(super) tenure: watch::Receiver<UnitTenure>,
 }
 
 impl ProcessorRuntimeContext {
-    /// A context whose held rows keep their ordering. A unit's spawn installs the publication its
-    /// scheduled handle sets.
+    /// A context of a unit that stays and whose held rows keep their ordering. A unit's spawn
+    /// installs the publications its scheduled handle sets.
     pub(in crate::runtime) fn new(runtime_handle: Runtime, domain: DomainName) -> Self {
         let (_unit, held_rows) = watch::channel(HeldRowOrdering::Continues);
+        let (_unit, tenure) = watch::channel(UnitTenure::Stays);
         Self {
             runtime_handle,
             domain,
             held_rows,
+            tenure,
         }
     }
 }
@@ -410,10 +413,11 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
 ) -> ScheduledNodeTask {
     let (held_rows, held_rows_rx) = watch::channel(HeldRowOrdering::Continues);
     context.held_rows = held_rows_rx;
+    let (tenure, tenure_rx) = watch::channel(UnitTenure::Stays);
+    context.tenure = tenure_rx;
     let shutdown_rx = shutdown_tx.subscribe();
     let (commands, command_rx) = mpsc::channel(RELAY_INTERACTION_COMMAND_CAPACITY);
     let (reads, read_rx) = mpsc::channel(PROCESSOR_UNIT_READ_CAPACITY);
-    let (tenure, tenure_rx) = watch::channel(UnitTenure::Stays);
     // While its parametrizer's keys move between units, the supervisor's claim tasks report through
     // its own command channel. It stops on shutdown or handoff, never on its commands closing.
     let claim_reports = if template.partition_transition.is_some() {
@@ -425,7 +429,6 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
         commands: command_rx,
         reads: read_rx,
         claim_reports,
-        tenure: tenure_rx,
     };
     let metrics = if template.owner.node.kind == ModelKind::Inferencer {
         Some(context.runtime_handle.inferencer_state_metrics(
@@ -707,8 +710,13 @@ impl ProcessorNodeDispatchContext<'_> {
     /// Refuses `batch` for `key`'s branch and answers `true` when nobody goes on from the state
     /// the unit would confirm the batch's rows into. Their source sends them again, to the node
     /// that has the state now.
+    ///
+    /// The guest of a WASM processor passes on what it makes of its rows before the processor
+    /// confirms them, and some sources never send a row again. So its branch takes the batch, and
+    /// refuses the rows only as it would save the guest.
     fn refuses_for_lost_state(&self, key: &Option<BranchKey>, batch: &RelayRecordBatch) -> bool {
-        let refuses = UnitTenure::loses_state(self.tenure);
+        let refuses = self.template.owner.node.kind != ModelKind::WasmProcessor
+            && UnitTenure::loses_state(self.tenure);
         if refuses {
             self.runtime_handle
                 .handle_internal_processor_error_for_acks(
@@ -943,7 +951,7 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
         nervix::lifecycle_call,
         "the missing or replacement branch builds one retained task under its branch key and \
          incarnation",
-        first.begin_build(runtime_handle, domain, template, context.held_rows)
+        first.begin_build(context)
     );
     let progress = nervix_primitives::expect_lint!(
         nervix::lifecycle_call,
@@ -1100,22 +1108,21 @@ impl FirstBatch {
     )]
     fn begin_build(
         &self,
-        runtime: &Runtime,
-        domain: &DomainName,
-        template: &Arc<BranchTemplate>,
-        held_rows: &watch::Receiver<HeldRowOrdering>,
+        unit: &ProcessorNodeDispatchContext<'_>,
     ) -> CapacityAttempt<NewBranchBuild> {
         let waits = CapacityWaits::new();
-        let opening =
-            RetainedStateOpening::ReportingWaits(runtime.executor().reporting_waits_to(&waits));
-        // The branch follows its unit's held-row ordering, so a change that ends the key reaches
-        // every branch of the unit, whether a first batch or a restore built it.
+        let opening = RetainedStateOpening::ReportingWaits(
+            unit.runtime_handle.executor().reporting_waits_to(&waits),
+        );
+        // The branch follows what its unit is told, so a change reaches every branch of the unit,
+        // whether a first batch or a restore built it.
         let context = ProcessorRuntimeContext {
-            runtime_handle: runtime.clone(),
-            domain: domain.clone(),
-            held_rows: held_rows.clone(),
+            runtime_handle: unit.runtime_handle.clone(),
+            domain: unit.domain.clone(),
+            held_rows: unit.held_rows.clone(),
+            tenure: unit.tenure.clone(),
         };
-        let template = Arc::clone(template);
+        let template = Arc::clone(unit.template);
         let key = self.key.clone();
         let incarnation = self.incarnation;
         CapacityAttempt::start(waits, async move {
@@ -1571,7 +1578,9 @@ async fn run_processor_branch_task(
         runtime_handle,
         domain,
         mut held_rows,
+        tenure,
     } = context;
+    branch.unit_tenure = Some(tenure);
     // Whether the key the branch holds rows under ended with its unit, kept beside the branch's
     // other state and updated only when the unit publishes a change. Only a reorderer holds rows
     // under a key, so no other branch waits for a change. A context without a unit, as a test

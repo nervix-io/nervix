@@ -1778,7 +1778,7 @@ pub(super) fn scheduled_model(model: nervix_models::Model) -> NodeSchedule {
 }
 
 /// The nodes the `CREATE` statements `statements` describe, in written order, each placed on
-/// node-1. The statements bind no resources.
+/// node-1. A statement that binds a resource names its version.
 pub(super) fn scheduled_statements(statements: &[&str]) -> Vec<NodeSchedule> {
     let mut nodes = Vec::with_capacity(statements.len());
     for source in statements {
@@ -1789,10 +1789,11 @@ pub(super) fn scheduled_statements(statements: &[&str]) -> Vec<NodeSchedule> {
             panic!("the fixture only creates graph Models");
         };
         let model: nervix_models::Model = (*statement.body)
-            .try_map_resource_versions(|_, _| -> Result<u64, std::convert::Infallible> {
-                unreachable!("these literal statements bind no resources")
+            .try_map_resource_versions(|resource, requested| match requested {
+                nervix_models::RequestedResourceVersion::Number(version) => Ok(version),
+                nervix_models::RequestedResourceVersion::Latest => Err(resource.clone()),
             })
-            .assured("models without resource references need no resolution");
+            .assured("the fixture's statements name the version of each resource they bind");
         nodes.push(scheduled_model(model));
     }
     nodes

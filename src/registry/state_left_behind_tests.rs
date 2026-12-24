@@ -111,6 +111,14 @@ fn reorderer(mode: &str) -> String {
     )
 }
 
+fn guest(mode: &str) -> String {
+    format!(
+        "CREATE WASM PROCESSOR reader FROM incoming {mode} USING RESOURCE guest VERSION 1 FILE \
+         'guest.wasm' MAX FUEL 1000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 UNPARAMETRIZED TO \
+         outgoing SET k = k, v = v;"
+    )
+}
+
 fn junction(mode: &str, state: &str) -> String {
     format!(
         "CREATE JUNCTION reader FROM incoming {mode} UNPARAMETRIZED {state} TO outgoing INHERIT \
@@ -134,6 +142,20 @@ fn a_window_that_a_forced_recovery_takes_away_confirms_its_rows_itself() {
             [single(ModelKind::WindowProcessor, "reader")]
         );
     }
+}
+
+/// Its guest may pass a row on or end it. Either way the guest's state has counted the row, and the
+/// processor confirms it with that state.
+#[test]
+fn a_wasm_processor_that_a_forced_recovery_takes_away_confirms_its_rows_itself() {
+    let guest = installed(&guest("ATTACHED"));
+    let reader = single(ModelKind::WasmProcessor, "reader");
+    let units = [
+        single(ModelKind::Relay, "incoming"),
+        reader.clone(),
+        single(ModelKind::Relay, "outgoing"),
+    ];
+    assert_eq!(confirming(&guest, &units, LOST), [reader]);
 }
 
 #[test]
@@ -160,6 +182,11 @@ fn the_relay_beside_a_detached_reader_that_keeps_rows_confirms_them() {
             vec!["answers", "incoming"],
         ),
         (waiting, ModelKind::Junction, vec!["incoming"]),
+        (
+            guest("DETACHED"),
+            ModelKind::WasmProcessor,
+            vec!["incoming"],
+        ),
     ];
     for (shape, kind, relays) in cases {
         let installed = installed(&shape);
