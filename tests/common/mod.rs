@@ -19,6 +19,7 @@ pub(crate) mod http_proxy;
 pub(crate) mod http_receiver;
 pub(crate) mod iceberg_catalog_gate;
 pub(crate) mod kafka_group_member;
+pub(crate) mod kafka_group_report;
 pub(crate) mod kafka_mock_broker;
 pub(crate) mod kafka_mock_cluster;
 pub(crate) mod materialized_state_diagnostics;

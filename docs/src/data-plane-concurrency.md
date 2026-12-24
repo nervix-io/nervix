@@ -1869,6 +1869,14 @@ tracks the floors' lock, which the lane's refused-commit shutdown workloads reac
 the rejection of the refused batch and at the commit that reads it again; the mock-cluster
 regressions and the one- and three-node broker restart scenario own the driver evidence.
 
+The same lock keeps which partitions a [read hold](./connector-contract.md#read-budgets-and-rate-limit-holds)
+paused, from the job that pauses them to the job that resumes them, and whether the driver refused to
+pause one the group assigned. A connector worker takes it to record the partitions before it asks the
+driver to pause them, both as the hold starts and for each assignment during it, to note a refusal,
+and again to read and to forget them as it resumes them. The ingestor takes it to read that note
+before it polls a consumer it already paused. The job of a hold that was stopped may hold the lock
+beside the ingestor, which then waits no longer than it takes to copy one set of partition numbers.
+
 ### Kafka producer retention
 
 A Kafka emitter counts the records its producer holds itself, because librdkafka's own out-queue
@@ -4398,9 +4406,10 @@ it:
   lock scoped to that entity, one newest announcement per branch, and taken all at once by the
   entity's one replica task, never across an await; see [Replica catch-up](#replica-catch-up)
 - an ACK root locks only its single terminal sender transition
-- a Kafka consumer-group ingestor's rejected-partition floors sit behind one lock per consumer, taken
-  once per rejection, once per acknowledged batch while a floor is outstanding, and once per
-  rebalance, never across an await or a driver call that waits on the broker; see
+- a Kafka consumer-group ingestor's rejected-partition floors and the partitions its read hold paused
+  sit behind one lock per consumer, taken once per rejection, once per acknowledged batch while a
+  floor is outstanding, as a rebalance is taken and applied, and as a hold starts, pauses or resumes
+  the consumer, never across an await or a driver call that waits on the broker; see
   [Kafka ingestor rejection floors](#kafka-ingestor-rejection-floors)
 
 These sites are accepted for the contract and bound named above. A lock that merely makes shared
@@ -6034,6 +6043,7 @@ A family of names means each member runs independently through the recipe.
 | Shutdown (`src/application/shutdown.rs`) | `shuttle_racing_stop_requests_accept_exactly_one` retains the first stop request. `shuttle_phases_only_advance_and_every_completion_waiter_observes_the_one_outcome` keeps the order of the phases and of terminal teardown's steps, and one completion. `shuttle_what_the_runtime_stop_relies_on_ends_only_after_it_and_every_step_wait_ends` moves terminal teardown through its steps beside a task that waits for the signal that ends what the runtime's stop relies on and one that waits for the end of each step: the signal is never observed before the runtime's step has ended, and no wait for a step misses its end. |
 | Brokered emitter confirmation window (`crates/connector/src/confirmation_window_shuttle_tests.rs`) | Each check hands records to the production `ConfirmationWindow` while broker tasks answer them concurrently through channels of their own, each recording when its answer could be read, and the check notes which answers were given before the publish began to end. `shuttle_a_failure_settles_every_answer_its_broker_gave_before_it` ends the publish with the driver's failure: every record whose answer was given before it is delivered or rejected as answered, and a failed answer leaves its record unresolved. `shuttle_answers_racing_a_full_window_settle_each_record_exactly_once` hands five records through a window of two whose answers arrive in any order: the window holds fewer than two answers after each hand-over, and every record is settled exactly once as its answer says. `shuttle_an_expired_oldest_settles_the_answers_given_before_it` lets a check-triggered timeout expire the publish's deadlines at any point among the answers, which a Shuttle timeout does before it polls the answer: a missed deadline still settles every answer given before it, the oldest's own included. `shuttle_a_failed_oldest_answer_settles_the_younger_answers_given_before_it` ends the publish with the oldest's failed answer and still settles a younger answer given before the end. `shuttle_driver_backpressure_settles_below_max_in_flight` hands five records through MAX eight with a driver capacity of two, requests the oldest answer on demand as that capacity fills, and checks exact complete settlement and the driver-capacity bound while broker answers race those waits. `shuttle_a_give_up_settles_every_answer_its_driver_gives` ends the publish with the driver's failure through `fail_once_given_up`, with no deadline passing, while each broker task answers before or after the give-up: every record is settled exactly once as its answer says, and both confirmed records are delivered. `shuttle_an_expired_give_up_settles_the_answers_given_before_it` lets a check-triggered timeout expire the give-up's bound at any point among the answers: every answer given before the give-up began is still settled, and none twice. |
 | Kafka producer retention (`crates/connectors/kafka/src/topic/delivery_shuttle_tests.rs`) | `shuttle_the_count_holds_every_record_until_its_report_is_served` hands three records to a task that serves their delivery reports as librdkafka's polling thread does, counting after each hand-over: no count exceeds the records handed over or misses a record whose report was not yet being served, and the count returns to zero once every report was served. `shuttle_a_publish_that_reads_a_report_finds_its_record_no_longer_retained` serves a confirmed record's report while the publish awaits it: a publish that reads the report never finds the record still counted. `shuttle_a_finish_waits_for_the_last_report_and_no_longer` starts a finish's wait before, while or after a task serves the reports of three records: the wait ends, and only once every report was being served and the count is zero. `shuttle_a_finish_after_one_that_stopped_waiting_is_woken_by_the_last_report` drops a wait it polled once before it starts the next, which still ends with the last report. |
+| Kafka control turn and read holds (`crates/connectors/kafka/src/topic/ingestor_control_shuttle_tests.rs`; `crates/connectors/kafka/src/topic/ingestor_control.rs`, `ingestor_allowance.rs`) | `shuttle_a_cancelled_read_leaves_its_rebalance_ordered_before_the_next_read` drops a read while a worker applies the rebalance it took: the next read waits for that native change and submits no second one. `shuttle_a_hold_or_read_stopped_anywhere_leaves_the_next_read_no_paused_partition` lets the host stop a hold, a read and a second hold at any point while the group moves one partition away and returns it beside another: a hold polls its consumer only while every assigned partition is paused, and the read after the last hold finds none paused. `shuttle_a_hold_pauses_anew_after_a_rebalance_whose_failure_nobody_saw` adds a driver that refuses the pause of the last assignment, which a stopped hold does not see: the next hold pauses again before it polls. `shuttle_a_hold_pauses_anew_after_an_acknowledgement_ended_a_failed_rebalance` finishes that rebalance on behalf of an acknowledgement between the holds, and the next hold still pauses again. The fake driver keeps a partition paused through its revocation, as librdkafka does; the broker, the native calls and the wakes are outside the claim. |
 | MQTT read cancellation (`crates/connectors/mqtt/src/topic/ingestor_shuttle_tests.rs`; `crates/connectors/mqtt/src/topic/ingestor.rs`) | `shuttle_a_cancelled_read_hands_over_every_publish_the_broker_delivered` lets the host cancel an MQTT read at any point while a broker task delivers two publishes, or three that fill the batch, into the connection through the ingestor's publish seam, which retains the reply of an interrupted wait for the next read. Every publish the broker delivered reaches the host exactly once and in order, from the read or from the connection's next read, and a batch that is not full ends only because the host cancelled it. `shuttle_a_read_whose_batch_timeout_races_the_cancellation_hands_over_every_publish` also lets a clock expire the batch timeout at any point: every publish still reaches the host exactly once. The first check fails under a gathering that ignores the host's cancellation until its batch timeout passes. |
 | MQTT ingestor connection (`crates/connectors/mqtt/src/topic/ingestor/driver_shuttle_tests.rs`; `crates/connectors/mqtt/src/topic/ingestor/driver.rs`) | The fake event loop supplies an ordered stream and writes requested acknowledgements. `shuttle_an_acknowledgement_returns_once_the_loop_wrote_every_acknowledgement_it_requested` confirms all writes. `shuttle_an_acknowledgement_stays_writable_while_reads_are_paused` holds a later publish in the fake broker stream, writes the first acknowledgement and reads the remaining publishes in order. `shuttle_a_cancelled_demand_reuses_its_reply` withdraws then resumes interest while a publish arrives. `shuttle_admitted_publishes_keep_order_while_the_first_acknowledgement_is_written` verifies stream order, and `shuttle_an_acknowledgement_whose_connection_ends_fails_with_the_loss` checks the typed connection failure or confirms a completed write. `shuttle_a_cancelled_discard_preserves_acknowledgement_and_batch_order` requires acknowledgements in order and a single size outcome across cancellation. The grant and refusal checks read publishes that precede the subscription answer. |
 | SQS receive cancellation (`crates/connectors/sqs/src/queue/ingestor_shuttle_tests.rs`; `crates/connectors/sqs/src/queue/ingestor.rs`) | `shuttle_a_cancelled_read_hands_over_every_message_its_receives_took` lets the host cancel an SQS read at any point while a service task answers its receives through the ingestor's receive seam: a receive that brings a message, or one that brings nothing and a second that brings a message. Every message the service took off the queue for a receive reaches the host, and a cancelled read sends at most the one receive it had already decided to send. `shuttle_a_cancelled_read_waits_for_an_unanswered_receive_only_until_its_budget` lets a service take the read's receive and never answer it while the host cancels the read and a clock expires its deadlines at any point: the read ends only after the host cancelled it, with the typed unanswered-receive failure, or interrupted before it sent a receive. The first check fails under a read that abandons the receive it has in flight when the host cancels it. |
@@ -6424,14 +6434,26 @@ the engine's Shuttle and Loom evidence, and `rate-limit-capacity` holds the read
 equal to what admission takes at the same instant. The host path is async and takes no tracked
 lock, so the Deloxide detector does not see it.
 
-Kafka's allowance maintenance executes each native pause and single stream poll through the
-existing per-consumer connector control turn. The driver wakes the held future for its next
-poll. A host stop or quiesce ends the future, and a subsequent read waits through the same
-control turn before reopening paused partitions. Settlement and teardown also wait for a
-poll that may still be in flight. The held stream can reach the existing rejection-floor
-lock when a real broker rebalance runs its callback. The active, order and stressed
-`kafka-allowance-rebalance` workloads exercise that callback during the hold. Pause bookkeeping
-and native wake delivery are outside detector evidence.
+Kafka's allowance maintenance pauses the consumer's fetches in one job of the existing per-consumer
+connector control turn and then polls the driver's stream on the ingestor's own task, as a read does,
+so what wakes the held future costs no job. A rebalance the stream yields takes one more job, which
+applies it and pauses the partitions it assigned. A host stop or quiesce ends the future at any point
+and leaves a job it started running. The hold therefore notes that its pauses are changing before it
+admits a job, and that they are settled only once it saw the job end; a later read or hold that finds
+them changing takes the same control turn and resumes or pauses them anew. An acknowledgement or a
+rejection can finish a rebalance the hold left behind, so a refused pause is noted with the consumer
+rather than told to whoever waited for the job.
+`shuttle_a_hold_or_read_stopped_anywhere_leaves_the_next_read_no_paused_partition`,
+`shuttle_a_hold_pauses_anew_after_a_rebalance_whose_failure_nobody_saw` and
+`shuttle_a_hold_pauses_anew_after_an_acknowledgement_ended_a_failed_rebalance` explore that protocol
+over the production control turn, hold and consumer context.
+
+The held stream reaches the existing rejection-floor lock when a real broker rebalance runs its
+callback, and the jobs reach it as they record what they paused. The active, order and stressed
+`kafka-allowance-rebalance` workloads exercise both during the hold, with a quiet driver and with one
+that logs. Native wake delivery is outside detector evidence, and so is a pause that meets the driver
+starting the same partition: that race is between the driver's own threads, and the regression in
+Nervix's fork of librdkafka owns it.
 
 ### Ingestor Acknowledgement Observations
 
