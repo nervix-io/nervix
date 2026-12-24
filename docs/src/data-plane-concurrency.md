@@ -1360,41 +1360,52 @@ and a quiesced backup ask for. A new key's branch build waits for nothing there:
 branch has no processors, and a relay part opens its materialized state on the dispatch task at
 its first batch. So the supervisor builds inline, and holds no heavy work of its own.
 
-A branch whose lifetime its partition ends while a dispatch delivers it keeps that dispatch and
-the batches queued behind it. The partition ends a lifetime as its limit retires the least recently
+While a batch in its hand waits, the supervisor takes nothing further, whatever the branch of the
+next batch. A batch waits for its place in its branch's part of the relay, at a closed gate, for its
+turn on the branch's channel to the relay's owner on another node, or behind the dispatch of its
+branch that is in hand. The supervisor's input and the route's input hold one batch each, so the
+wait reaches the source, and no buffer grows behind a slow key. A dispatch announces that its batch
+departed as soon as the relay holds the batch here, or the batch is on its way to the relay's owner
+on another node. From then on the supervisor takes the next one. The batches of a relay whose owner
+is this node therefore enter it in the order their source gave them, across branches too. Batches of
+different branches travel to an owner on another node at the same time, one of each branch. The
+departure is the dispatch's own signal: the supervisor waits for it beside its commands, and a
+dispatch that ends without one, such as a refused batch, ends the wait as well.
+
+A branch whose lifetime its partition ends while a dispatch delivers it keeps that dispatch and the
+batch that waits behind it. The partition ends a lifetime as its limit retires the least recently
 used branch, as its TTL expires it, or as it creates the key anew. The supervisor ends the branch
-once no dispatch holds it: when the branch's last dispatch completes with nothing queued behind it,
-or when the next queued batch takes its turn, and that batch and the ones behind it go to the
-key's new lifetime, placed again if the table no longer holds the key. A batch of the key's new
-lifetime that arrives meanwhile waits behind the dispatch in hand, so the key keeps its order.
-Ending the branch while a dispatch holds it would refuse the batch in hand and every batch behind
-it, and an acknowledging source would send each of their whole batches again, to every path that
-had already taken them. Whether a dispatch holds a branch is the branch's own state: the lock on its
-runtime, which only the supervisor and the dispatches it starts take, and which the supervisor reads
-between its own steps. While the dispatch waits for room, the relay holds the retired branch's
-batches as it holds every removed branch's, and the parametrizer's count does not include the
-branch (see [Relay branch parts](#relay-branch-parts)).
+once no dispatch holds it: when the branch's last dispatch completes with nothing waiting behind it,
+or when the batch that waits takes its turn, and that batch and later ones go to the key's new
+lifetime, placed again if the table no longer holds the key. A batch of the key's new lifetime that
+arrives meanwhile waits behind the dispatch in hand, so the key keeps its order. Ending the branch
+while a dispatch holds it would refuse the batch in hand and the one behind it, and an acknowledging
+source would send each of their whole batches again, to every path that had already taken them.
+Whether a dispatch holds a branch is the branch's own state: the lock on its runtime, which only the
+supervisor and the dispatches it starts take, and which the supervisor reads between its own steps.
+While the dispatch waits for room, the relay holds the retired branch's batches as it holds every
+removed branch's, and the parametrizer's count does not include the branch (see [Relay branch
+parts](#relay-branch-parts)).
 
 A checkpoint is answered once every hand-over the entry point accepted before the request has been
-handed on, the dispatches in hand and the batches queued behind them alike. Hand-overs accepted
-after the request do not delay the answer, so input that keeps arriving behind a full relay never
-holds a checkpoint back. The wait for the earlier ones is the contract both callers rely on: they
-stop the entry point's input before they ask, and they treat the answer as the point where
-everything it accepted has been handed on. Every hand-over carries its node's count of the batch:
-the route counts a batch while it buffers it, the hand-over takes up that count before the route
-lowers its own, and the dispatch releases it once the root relay holds the batch. A drain therefore
-sees a hand-over, acknowledged or not (`MODE NO ACK` input, an endpoint request that waits for no
-reply), while it waits in the supervisor's channel or behind its branch's dispatch in hand, and
-never reads the node as holding nothing in between. For a planned move the checkpoint's wait also
-keeps the move from capturing, and the successor from starting, while the old owner still holds an
-accepted batch, so a key's batches never reach its relay out of order. A planned move therefore
-still waits behind a slow consumer, as backpressure, until a batch waiting for room in a relay can
-be carried with the move.
+handed on, the dispatches in hand and the batch that waits behind one alike. A hand-over accepted
+after the request does not delay the answer, so input that arrives behind a full relay never holds a
+checkpoint back. The wait for the earlier ones is the contract both callers rely on: they stop the
+entry point's input before they ask, and they treat the answer as the point where everything it
+accepted has been handed on. Every hand-over carries its node's count of the batch: the route counts
+a batch while it buffers it, the hand-over takes up that count before the route lowers its own, and
+the dispatch releases it once the root relay holds the batch. A drain therefore sees a hand-over,
+acknowledged or not (`MODE NO ACK` input, an endpoint request that waits for no reply), while it
+waits in the supervisor's channel or behind its branch's dispatch in hand, and never reads the node
+as holding nothing in between. For a planned move the checkpoint's wait also keeps the move from
+capturing, and the successor from starting, while the old owner still holds an accepted batch, so a
+key's batches never reach its relay out of order. A planned move therefore still waits behind a slow
+consumer, as backpressure, until a batch waiting for room in a relay can be carried with the move.
 
-The supervisor holds one checkpoint request at a time. It marks the request's place in the order
-of admissions, counts the hand-overs admitted before it, and answers once each of them has left:
-its dispatch completed, or the branch it was queued for expired or was evicted. The count is the
-supervisor's own; no other task reads it.
+The supervisor holds one checkpoint request at a time. It marks the request's place in the order of
+admissions, counts the hand-overs admitted before it, and answers once each of them has left: its
+dispatch completed, or the route refused it. The count is the supervisor's own; no other task reads
+it.
 
 ## Mutable Execution State
 
@@ -5687,7 +5698,8 @@ A family of names means each member runs independently through the recipe.
 | Entity gate and node quiesce (`src/runtime/entity_gate_shuttle_tests.rs`) | `shuttle_an_entity_gate_hold_fences_every_relay_and_admits_no_work_until_it_is_released` requires admitted work to drain before quiescence and prevents new admission while closed. `shuttle_a_work_item_parked_for_materialized_state_is_never_missing_from_a_drain` and `shuttle_every_node_quiesce_gauge_withdraws_exactly_what_it_contributed` keep parked, buffered, and branch work counted without underflow and back to zero. `shuttle_every_engagement_waiter_wakes_and_exactly_one_release_takes_the_hold`, `shuttle_a_hold_dropped_before_its_fence_completes_reopens_every_relay_it_engaged`, and `shuttle_a_failed_engagement_wakes_every_waiter_with_its_failure` cover release, drop, and failure. `shuttle_releasing_an_ownership_handoff_wakes_every_waiter_frozen_by_it` holds release-before-wake; `shuttle_an_ownership_handoff_freeze_observation_registers_before_its_read` holds register-before-read against that release. `shuttle_taking_up_a_hold_as_its_deadline_ends_it_either_keeps_it_or_is_refused` races the coordinator that takes a planned move's hold up with the deadline that ends a hold nobody took up: the hold is kept past the deadline or refused, never both, and its release always ends the task that waits for its end. `shuttle_an_asked_end_is_asked_once_and_leaves_the_hold_to_its_release` races the releases and reconciliations that ask for the end of a settled hold with its coordinator taking it up: one of them waits for that end, and the hold lasts until it is released. `shuttle_a_batch_passing_between_moved_junctions_is_taken_in_before_the_freeze` races a planned move's drain with a batch that leaves one moved junction, passes through the relay the hold leaves open and reaches the next one: whichever of the relay, the second junction's queue and its work holds the batch, the drain sees it, and both junctions freeze only after it was taken in. `shuttle_a_timer_racing_the_freeze_leaves_no_batch_at_a_frozen_junction` lets a timer of the first junction fall due as the drain settles: either the junction sees its freeze and leaves the timer alone, or the drain lifts the freeze until the second junction has taken in what the timer released. `shuttle_a_wait_for_the_end_of_a_hold_registers_before_its_read` holds register-before-read for the wait with which a destination's preparation for the leader waits until a hold a former coordinator left over the same unit has ended. A stopping runtime ends a lease through the same exact-instance release and an interrupted engagement through the same failure that these checks cover; `runtime_shutdown_ends_an_entity_gate_lease_held_past_its_stop` and `runtime_shutdown_ends_an_engagement_still_waiting_for_its_relays` cover that teardown reaches them, and `a_stopped_runtime_refuses_a_new_entity_gate_engagement` that a stopped runtime engages nothing. |
 | Commands that wait for other commands (`crates/interconnect/src/connection/stream_slots/branch_ownership_shuttle_checks.rs`) | Each check lets two nodes ask each other over the production stream slots until every slot they ask on is taken, while whoever has to answer needs a command of its own first. `shuttle_two_owners_publish_to_each_other_while_placements_hold_every_shared_stream` sends the owners' news to their followers, `shuttle_two_owners_claim_keys_from_each_other_while_placements_hold_every_shared_stream` has the two partitions take keys over from each other, each step of which is answered only after such news, and `shuttle_two_processors_claim_keys_from_each_other_while_they_report_activity` sends claims on processor state whose holders report activity first. Every request is answered in every schedule. With one group of slots for all of them, each check ends with every task waiting, which Shuttle reports as a deadlock. |
 | Followers of a parametrizer partition (`src/runtime/parametrizer_partition/followers.rs`, `follower_round_shuttle_tests.rs`) | `shuttle_late_news_of_rounds_cut_short_never_takes_back_later_news` cuts two rounds of a partition owner's news short once a change has left the owner's node or the pages of a complete table are on their way, and completes two more rounds while what is left of the first two arrives at any point. After each complete round the follower's view equals the owner's table, and nothing that arrives later changes it. |
-| Entry point branch retirement (`src/runtime/branch_runtime/retirement_shuttle_tests.rs`) | `shuttle_a_lifetime_its_partition_ends_while_a_dispatch_delivers_it_refuses_no_batch` races a parametrizer partition's publication, which ends a key's branch lifetime and creates the key anew, against the production entry point supervisor, the dispatches it starts for the key's rows and the relay's reader. Whichever comes first, no row's acknowledgement fails, and every row reaches the relay once, in order: a dispatch that still delivers the old branch keeps its row and the rows queued behind it, and the supervisor ends the branch only once no dispatch holds it. |
+| Entry point branch retirement (`src/runtime/branch_runtime/retirement_shuttle_tests.rs`) | `shuttle_a_lifetime_its_partition_ends_while_a_dispatch_delivers_it_refuses_no_batch` races a parametrizer partition's publication, which ends a key's branch lifetime and creates the key anew, against the production entry point supervisor, the dispatches it starts for the key's rows and the relay's reader. Whichever comes first, no row's acknowledgement fails, and every row reaches the relay once, in order: a dispatch that still delivers the ended lifetime keeps its row and the row that waits behind it, and the supervisor ends the branch only once no dispatch holds it. |
+| Entry point input (`src/runtime/waiting_hand_over_tests.rs`) | `shuttle_no_batch_passes_one_that_waits_in_its_routes_hand` races the relay's reader against the production supervisor and the dispatches it starts for two rows of one branch and one of another, over a relay with one place for each branch. Whenever the reader frees the place, the relay gets the rows in the order of their source, across branches too, each once. `shuttle_an_enforced_stop_ends_a_routes_wait_wherever_it_finds_it` announces an enforced stop while nobody reads the relay: wherever the announcement finds the route, the task that feeds it ends, then the route, and a row is acknowledged exactly when the relay took it. A route that held a row back after the announcement would leave its feeder waiting for good, which Shuttle reports as a deadlock. |
 | Entity gate drain (`src/runtime/entity_gate/drain/shuttle_tests.rs`) | `shuttle_an_alteration_drains_a_row_its_branch_takes_in_after_a_flush` and `shuttle_a_planned_move_drains_a_row_its_branch_takes_in_after_a_flush` race the production drain with a supervisor that hands a counted row to its branch task, and with that task's registration for force flushes. Whatever flush the branch answers before it holds the row, another one follows and the drain ends. |
 | Interconnect slots and membership (`crates/interconnect/src/connection/stream_slots/shuttle_checks.rs`, `request/shuttle_checks.rs`) | `management_drain_stops_leasing_and_waits_for_every_leased_slot`, `commands_drain_stops_leasing_and_waits_for_every_leased_slot`, `replication_drain_stops_leasing_and_waits_for_every_leased_slot`, `bulk_drain_stops_leasing_and_waits_for_every_leased_slot`, and `relay_drain_stops_leasing_and_waits_for_every_leased_slot` keep partition and subquota reservations isolated, forbid leases after drain starts, and wait for every lease to return. `racing_registrations_lose_no_handler_and_publish_each_name_once` prevents a lost handler registration and duplicate name. `a_membership_change_between_a_callers_check_and_its_wait_is_never_lost` prevents a missed discovery wakeup. |
 | Peer runs (`crates/interconnect/src/connection/relay_owner.rs`, `relay_owner_tests.rs`) | `shuttle_a_wait_for_a_runs_end_is_never_missed_when_its_next_run_binds` and `shuttle_a_wait_for_a_runs_end_is_never_missed_when_membership_retires_its_peer` race a delivery's wait for the end of the receiver run that admitted it against the transport republishing the peer runs twice, as it does: once for another connection to the same run, which wakes the wait without ending it, and once for the run's end, a connection binding the receiver's next run or membership retiring the receiver. The wait registers before it reads the published runs, so the republication that ends its run always wakes it, and it never ends while that run is still bound. |

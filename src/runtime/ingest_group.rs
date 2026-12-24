@@ -1632,6 +1632,7 @@ impl Runtime {
                 part: part.part(),
                 batch,
                 producer: None,
+                departure: None,
             })
             .await
     }

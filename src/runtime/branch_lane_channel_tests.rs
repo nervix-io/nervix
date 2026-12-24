@@ -274,7 +274,7 @@ async fn an_expiring_entrypoint_branch_ends_only_the_channels_it_publishes_throu
     instances.insert_restored(key.clone(), last_input(), 1, branch);
 
     lane.remove(ACME);
-    let expired = expire_branches(
+    expire_branches(
         &lane.runtime,
         &lane.domain,
         &named::<IngestorName>("orders_source"),
@@ -285,7 +285,7 @@ async fn an_expiring_entrypoint_branch_ends_only_the_channels_it_publishes_throu
     )
     .await;
 
-    assert_eq!(expired, vec![key]);
+    assert!(!instances.contains_key(&key), "the idle branch leaves");
     channels.assert_only_the_published_channel_ended();
 }
 
@@ -301,7 +301,7 @@ async fn a_branchs_channel_outlives_its_producers_and_ends_with_the_branch() {
     let mut instances = BranchRegistry::new();
     instances.insert_restored(key.clone(), last_input(), 1, idle);
 
-    let expired = expire_branches(
+    expire_branches(
         &lane.runtime,
         &lane.domain,
         &named::<IngestorName>("idle_source"),
@@ -312,7 +312,7 @@ async fn a_branchs_channel_outlives_its_producers_and_ends_with_the_branch() {
     )
     .await;
 
-    assert_eq!(expired, vec![key.clone()]);
+    assert!(!instances.contains_key(&key), "the idle branch leaves");
     let second_delivery = lane.published_channel(ACME).next_delivery();
     assert_eq!(
         second_delivery.channel_incarnation, first_delivery.channel_incarnation,
@@ -359,7 +359,7 @@ async fn an_evicted_entrypoint_branch_ends_only_the_channels_it_publishes_throug
     );
 
     lane.remove(ACME);
-    let evicted_keys = evict_branches_to_capacity(
+    evict_branches_to_capacity(
         &lane.runtime,
         &lane.domain,
         &named::<IngestorName>("orders_source"),
@@ -369,7 +369,14 @@ async fn an_evicted_entrypoint_branch_ends_only_the_channels_it_publishes_throug
     )
     .await;
 
-    assert_eq!(evicted_keys, vec![evicted]);
+    assert!(
+        !instances.contains_key(&evicted),
+        "the branch that took input longest ago leaves"
+    );
+    assert!(
+        instances.contains_key(&key_of("globex")),
+        "the branch that took input last stays"
+    );
     evicted_channels.assert_only_the_published_channel_ended();
     retained_channels.assert_both_channels_stay();
 }

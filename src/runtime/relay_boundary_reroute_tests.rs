@@ -208,7 +208,9 @@ async fn a_produced_batch_forwarded_to_a_departed_owner_follows_the_route_that_r
     let mut producer = relay_producer(&runtime, &services, &lifetime);
     let (batch, acks, completion) = acknowledged_batch();
     let forward =
-        nervix_primitives::task::spawn(async move { producer.dispatch_boundary(&batch).await });
+        nervix_primitives::task::spawn(
+            async move { producer.dispatch_boundary(&batch, None).await },
+        );
     // The delivery now waits for a connection to `node-2`.
     sleep(Duration::from_millis(100)).await;
     assert!(
@@ -238,7 +240,9 @@ async fn a_producer_that_ends_during_the_failover_fails_its_forwarded_rows() {
     let mut producer = relay_producer(&runtime, &services, &lifetime);
     let (batch, _acks, completion) = acknowledged_batch();
     let forward =
-        nervix_primitives::task::spawn(async move { producer.dispatch_boundary(&batch).await });
+        nervix_primitives::task::spawn(
+            async move { producer.dispatch_boundary(&batch, None).await },
+        );
     // The delivery now waits for a connection to `node-2`.
     sleep(Duration::from_millis(100)).await;
     assert!(

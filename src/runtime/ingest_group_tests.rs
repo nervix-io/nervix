@@ -33,6 +33,7 @@ use crate::{
     runtime::{
         branch_runtime::{BranchExecutionRuntime, BranchHandOver, ENFORCED_ROUTE_STOP},
         ingest_decoding::stopped_decoding,
+        relay_sending::Departure,
         test_fixtures::{FilledCpuPlace, single_worker_executor},
     },
     runtime_ack::{AckOutcome, AckProgress, AckRootTracker, AckSet},
@@ -1772,6 +1773,7 @@ async fn parametrized_root_without_children_acks_success() {
             acks,
         )
         .expect("batch should build"),
+        &Departure::new(),
     )
     .await;
 
@@ -2002,16 +2004,18 @@ impl UnreadEntrypoint {
     }
 }
 
-/// More rows than the relay's buffers hold, so the last of them wait behind a delivery in hand.
-const ROWS_PAST_THE_RELAY_BUFFERS: u32 = 8;
+/// As many rows as an entrypoint takes from its source while nobody reads its relay, which has one
+/// place: the relay holds the first, the second waits for that place, and the third waits until the
+/// supervisor takes it. A fourth would wait at its source.
+const ROWS_OF_A_FULL_ENTRYPOINT: u32 = 3;
 
 /// A planned stop of a parametrized route has no limit of its own: it waits for every delivery in
-/// hand and every batch queued behind it, however long the relay keeps them waiting, and loses
-/// none of them.
+/// hand and every batch behind it, however long the relay keeps them waiting, and loses none of
+/// them.
 #[nervix_primitives::test(start_paused = true)]
 async fn a_planned_route_stop_finishes_every_delivery_however_long_it_waits() {
     let mut entrypoint = UnreadEntrypoint::start();
-    let completions = entrypoint.send(1..=ROWS_PAST_THE_RELAY_BUFFERS).await;
+    let completions = entrypoint.send(1..=ROWS_OF_A_FULL_ENTRYPOINT).await;
     let parametrized = entrypoint.parametrized.clone();
     let stop =
         nervix_primitives::task::spawn(async move { parametrized.stop(RouteStop::Finish).await });
@@ -2027,7 +2031,7 @@ async fn a_planned_route_stop_finishes_every_delivery_however_long_it_waits() {
         .await
         .expect("the stop ends once every delivery is in")
         .expect("the stop does not panic");
-    let expected = (1..=ROWS_PAST_THE_RELAY_BUFFERS)
+    let expected = (1..=ROWS_OF_A_FULL_ENTRYPOINT)
         .map(RuntimeValue::U32)
         .collect::<Vec<_>>();
     assert_eq!(delivered, expected, "every row arrives once, in order");
@@ -2042,11 +2046,11 @@ async fn a_planned_route_stop_finishes_every_delivery_however_long_it_waits() {
 }
 
 /// An enforced stop ends a parametrized route at once: the delivery in hand ends and every batch
-/// queued behind it is refused with the stop's reason, without waiting for the relay.
+/// behind it is refused with the stop's reason, without waiting for the relay.
 #[nervix_primitives::test(start_paused = true)]
 async fn an_enforced_route_stop_ends_its_deliveries_at_once_and_refuses_what_it_holds() {
     let entrypoint = UnreadEntrypoint::start();
-    let completions = entrypoint.send(1..=ROWS_PAST_THE_RELAY_BUFFERS).await;
+    let completions = entrypoint.send(1..=ROWS_OF_A_FULL_ENTRYPOINT).await;
     let UnreadEntrypoint {
         fan_in,
         parametrized,
@@ -2064,20 +2068,20 @@ async fn an_enforced_route_stop_ends_its_deliveries_at_once_and_refuses_what_it_
 
 /// A checkpoint of the branch record waits for every hand-over the entry point accepted before the
 /// request, however long the relay keeps it waiting, and for nothing accepted after it: input that
-/// keeps arriving behind a full relay never holds the answer back.
+/// arrives behind a full relay never holds the answer back.
 #[nervix_primitives::test(start_paused = true)]
 async fn a_checkpoint_waits_only_for_the_hand_overs_accepted_before_it() {
     let mut entrypoint = UnreadEntrypoint::start();
-    let before = entrypoint.send(1..=ROWS_PAST_THE_RELAY_BUFFERS).await;
+    let before = entrypoint.send(1..=2).await;
+    // Every task is idle before the paused clock advances. So the relay has the first row, and the
+    // second waits for its place, when the supervisor takes the request, and it has taken the request
+    // before the third row reaches it.
+    nervix_primitives::time::sleep(Duration::from_secs(1)).await;
     let parametrized = entrypoint.parametrized.clone();
     let checkpoint =
         nervix_primitives::task::spawn(async move { parametrized.checkpoint().await.is_ok() });
-    // Every task is idle before the paused clock advances, so the supervisor has taken the
-    // request before the rows below reach it.
     nervix_primitives::time::sleep(Duration::from_secs(1)).await;
-    let after = entrypoint
-        .send(ROWS_PAST_THE_RELAY_BUFFERS + 1..=2 * ROWS_PAST_THE_RELAY_BUFFERS)
-        .await;
+    let after = entrypoint.send(3..=3).await;
 
     nervix_primitives::time::sleep(Duration::from_secs(60)).await;
     assert!(
@@ -2085,20 +2089,22 @@ async fn a_checkpoint_waits_only_for_the_hand_overs_accepted_before_it() {
         "the checkpoint waits for the hand-overs accepted before it while the relay is full"
     );
 
-    let mut delivered = entrypoint.receive(before.len()).await;
+    // The second row takes the place of the first, and the third waits for it.
+    let mut delivered = entrypoint.receive(1).await;
     timeout(Duration::from_secs(60), checkpoint)
         .await
         .expect(
-            "the checkpoint is answered once the hand-overs before it are in, while later ones \
-             still wait",
+            "the checkpoint is answered once the hand-overs before it are in, while a later one \
+             still waits",
         )
         .expect("the checkpoint requester does not panic");
 
-    delivered.extend(entrypoint.receive(after.len()).await);
-    let expected = (1..=2 * ROWS_PAST_THE_RELAY_BUFFERS)
-        .map(RuntimeValue::U32)
-        .collect::<Vec<_>>();
-    assert_eq!(delivered, expected, "every row arrives once, in order");
+    delivered.extend(entrypoint.receive(2).await);
+    assert_eq!(
+        delivered,
+        [1, 2, 3].map(RuntimeValue::U32),
+        "every row arrives once, in order"
+    );
     for completion in before.into_iter().chain(after) {
         assert_eq!(
             timeout(Duration::from_secs(60), completion.wait())
@@ -2107,8 +2113,8 @@ async fn a_checkpoint_waits_only_for_the_hand_overs_accepted_before_it() {
             AckOutcome::Ack
         );
     }
-    // Nothing is in hand or queued any more, so the next request is answered at once. The fixture
-    // places no runtime state, so the answer is the capture's placement refusal.
+    // Nothing is in hand and nothing waits any more, so the next request is answered at once. The
+    // fixture places no runtime state, so the answer is the capture's placement refusal.
     let answer = timeout(Duration::from_secs(1), entrypoint.parametrized.checkpoint())
         .await
         .expect("a checkpoint with nothing admitted before it is answered at once");
@@ -2151,9 +2157,9 @@ async fn send_keyed_row(
     completion
 }
 
-/// A branch whose lifetime its parametrizer's partition ends while the entry point's deliveries of
-/// it wait for room keeps delivering: the row in hand, the rows queued behind it and a row of the
-/// key's next lifetime arrive once, in order, and none is refused. The partition ends a lifetime as
+/// A branch whose lifetime its parametrizer's partition ends while the entry point's delivery of it
+/// waits for room keeps delivering: the row in hand, the row behind it and a row of the key's next
+/// lifetime arrive once, in order, and none is refused. The partition ends a lifetime as
 /// its limit retires the least recently used branch, and creates the key anew for a later record.
 /// A refusal fails the row's acknowledgement, and an acknowledging source then sends its whole
 /// batch again, so every path that took that batch the first time takes it twice.
@@ -2191,11 +2197,11 @@ async fn a_branch_its_partition_replaces_while_its_deliveries_wait_delivers_ever
     );
     let sender = route.sender();
     let mut completions = Vec::new();
-    for user_id in 1..=ROWS_PAST_THE_RELAY_BUFFERS {
+    for user_id in 1..=ROWS_OF_A_FULL_ENTRYPOINT {
         completions.push(send_keyed_row(&sender, &acme, user_id).await);
     }
-    // Every task is idle before the paused clock advances, so the route has taken every row and
-    // its delivery of acme waits for room.
+    // Every task is idle before the paused clock advances, so the route's delivery of acme's second
+    // row waits for room.
     nervix_primitives::time::sleep(Duration::from_secs(1)).await;
     // The partition ends acme's first lifetime and creates acme anew in one publication, so acme's
     // later rows find their branch in the table.
@@ -2211,12 +2217,18 @@ async fn a_branch_its_partition_replaces_while_its_deliveries_wait_delivers_ever
         ],
     );
     nervix_primitives::time::sleep(Duration::from_secs(1)).await;
-    let last_row = ROWS_PAST_THE_RELAY_BUFFERS + 1;
-    completions.push(send_keyed_row(&sender, &acme, last_row).await);
+    // The route has room for the last row once the relay's reader has taken one, so the row comes
+    // beside the read.
+    let last_row = ROWS_OF_A_FULL_ENTRYPOINT + 1;
+    let last =
+        nervix_primitives::task::spawn(
+            async move { send_keyed_row(&sender, &acme, last_row).await },
+        );
 
     // A refused row never arrives, so the read ends when the relay stays quiet.
+    let expected = (1..=last_row).map(RuntimeValue::U32).collect::<Vec<_>>();
     let mut delivered = Vec::new();
-    while delivered.len() < completions.len() {
+    while delivered.len() < expected.len() {
         let Ok(Some(batch)) = timeout(Duration::from_secs(60), fan_in.recv()).await else {
             break;
         };
@@ -2226,6 +2238,7 @@ async fn a_branch_its_partition_replaces_while_its_deliveries_wait_delivers_ever
         }
         batch.ack_success();
     }
+    completions.push(last.await.expect("the route takes the last row"));
     let mut refused = Vec::new();
     for (user_id, completion) in (1..=last_row).zip(completions) {
         let outcome = timeout(Duration::from_secs(60), completion.wait())
@@ -2239,7 +2252,6 @@ async fn a_branch_its_partition_replaces_while_its_deliveries_wait_delivers_ever
         refused.is_empty(),
         "no row is refused while its branch still delivers, got {refused:?}"
     );
-    let expected = (1..=last_row).map(RuntimeValue::U32).collect::<Vec<_>>();
     assert_eq!(delivered, expected, "every row arrives once, in order");
     route.stop(RouteStop::Finish).await;
 }

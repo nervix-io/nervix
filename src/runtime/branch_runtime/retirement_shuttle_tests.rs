@@ -32,11 +32,11 @@ use crate::{
 const MODEL_TASK_JOINS: &str =
     "Shuttle fails the execution when a model task panics, so no join observes one";
 
-/// Rows of acme the route takes before the partition's change. They outnumber what the relay's
-/// buffers hold, and nobody reads the relay yet, so a dispatch waits for room with a row in hand and
-/// the last of them wait behind it, or are still on their way to the supervisor.
-const ROWS_BEFORE_THE_CHANGE: u32 = 6;
-/// Every row of acme: those above and one the route takes once acme's new lifetime is in the table.
+/// Rows of acme on their way before the partition's change. The relay has a place for the first, and
+/// nobody reads it yet. So a dispatch waits for that place with the second row in hand, and the third
+/// waits until the supervisor takes it.
+const ROWS_BEFORE_THE_CHANGE: u32 = 3;
+/// Every row of acme: those above and one that comes once acme's new lifetime is in the table.
 const ROWS: u32 = ROWS_BEFORE_THE_CHANGE + 1;
 
 /// Hands `route` one row of `key` carrying `user_id`, and returns its acknowledgement completion.
@@ -62,13 +62,14 @@ async fn send_keyed_row(
 }
 
 /// The partition ends acme's first lifetime and creates acme anew in one publication while the
-/// route's delivery of acme waits for room with a row in hand and rows behind it. The relay's reader
-/// starts only then, so the supervisor's reaction to the change races the dispatch's completion,
-/// the queued rows' turns and a row of acme's new lifetime. The route ends acme's first branch only
-/// once no dispatch holds it, so every row reaches the relay once, in order, and no acknowledgement
-/// fails. An acknowledging source would send a refused row's whole batch again.
+/// route's delivery of acme waits for room with a row in hand and another row behind it. The relay's
+/// reader starts only then, so the supervisor's reaction to the change races the dispatch's
+/// completion, the turns of the rows behind it and a row of acme's new lifetime. The route ends
+/// acme's first branch only once no dispatch holds it, so every row reaches the relay once, in order,
+/// and no acknowledgement fails. An acknowledging source would send a refused row's whole batch
+/// again.
 ///
-/// A refused delivery and a queued batch the route refuses both fail their acknowledgements, and
+/// A refused delivery and a waiting batch the route refuses both fail their acknowledgements, and
 /// with them the assertions below.
 #[test]
 fn shuttle_a_lifetime_its_partition_ends_while_a_dispatch_delivers_it_refuses_no_batch() {
@@ -134,7 +135,7 @@ fn shuttle_a_lifetime_its_partition_ends_while_a_dispatch_delivers_it_refuses_no
                     (acme_key, 3, BranchDecisionKind::Create),
                 ],
             );
-            let rows = usize::try_from(ROWS).assured("seven rows fit in usize");
+            let rows = usize::try_from(ROWS).assured("four rows fit in usize");
             let reader = nervix_primitives::task::spawn(async move {
                 let mut delivered = Vec::with_capacity(rows);
                 while delivered.len() < rows {

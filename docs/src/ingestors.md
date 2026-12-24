@@ -882,6 +882,9 @@ maximum branch count.
   root identifier
 - the parametrizer defines both the branch identity and its key shape; downstream relays and parametrization-preserving processors must reference that same parametrizer
 - decoded rows are appended to matching destination relays inside that group's branch
+- while a batch of one branch waits for its place in the destination relay, its route takes nothing
+  further, whatever the branch of the next row, and the ingestor reads nothing further from its
+  source; see [Capacity](relay.md#capacity)
 - downstream normal processors keep the same group until a `REINGESTOR` or `EMITTER` boundary
 
 Per-group behavior such as downstream deduplication, reordering, and window aggregation stays scoped to that branch.

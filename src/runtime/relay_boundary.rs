@@ -32,7 +32,7 @@ use super::{
     relay_held_messages::RelayHeldMessages,
     relay_part::{PartUse, RelayEnd, RelayPart},
     relay_readers::{KeptReaders, ReaderEnd, RelayRuntimeFanIn, UnreadBatch},
-    relay_sending::Sending,
+    relay_sending::{Departure, Sending},
     relay_unit::{
         LocalReaders, OwnedUnitMetrics, ReaderIntake, RelayGates, RelayHold, RelayUnit, RouteChange,
     },
@@ -1368,9 +1368,12 @@ impl ConcreteRelayRuntime {
         self.part = None;
     }
 
+    /// Sends `batch` into the producer's part of the relay, and tells `departure` once the batch
+    /// waits here no longer.
     pub(super) async fn dispatch_boundary(
         &mut self,
         batch: &RelayRecordBatch,
+        departure: Option<&Departure>,
     ) -> RelayDispatchResult {
         debug_assert_eq!(&self.key, &batch.key);
         if self.delivery_lifetime.is_cancelled() {
@@ -1393,6 +1396,7 @@ impl ConcreteRelayRuntime {
                 part: part.part(),
                 batch,
                 producer: Some(&self.delivery_lifetime),
+                departure,
             })
             .await;
         if !part.part().is_dedicated_to(&self.key) {

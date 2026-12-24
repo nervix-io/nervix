@@ -586,6 +586,7 @@ pub(super) async fn flush_generator_rows(
                     part: part.part(),
                     batch: &batch,
                     producer: None,
+                    departure: None,
                 })
                 .await
         }

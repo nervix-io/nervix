@@ -140,6 +140,9 @@ impl RelayBoundaryServices {
         let Some(owner_node) = route.owner() else {
             return reject_owner_delivery(batch, RelayRefusal::OwnerUnavailable);
         };
+        // What is left is the batch's way to its owner, on which each of the relay's branches has one
+        // batch at a time.
+        sending.depart();
         let timing = dispatcher.registry.timing();
         let deadline = dispatcher.delivery_deadline(timing);
         // The owner answers one further share of each row. The batch keeps its own, which its next

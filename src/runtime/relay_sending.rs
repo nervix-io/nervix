@@ -39,6 +39,29 @@ use super::{
     *,
 };
 
+/// Tells the producer of a batch that the batch waits for nothing of its relay on this node any
+/// more: the relay holds it here, or it is on its way to the relay's owner on another node.
+///
+/// Until then the batch waits for its place, or for its turn on its branch's way to that owner, or at
+/// a closed gate. A batch that never gets past them announces nothing. Its sending ends.
+#[derive(Debug, Clone)]
+pub(super) struct Departure(CancellationToken);
+
+impl Departure {
+    pub(super) fn new() -> Self {
+        Self(CancellationToken::new())
+    }
+
+    fn announce(&self) {
+        self.0.cancel();
+    }
+
+    /// Resolves once the batch departed.
+    pub(super) async fn announced(&self) {
+        self.0.cancelled().await;
+    }
+}
+
 /// A batch that a producer on this node sends into its branch's part of a relay.
 #[derive(Clone, Copy)]
 pub(super) struct Sending<'a> {
@@ -49,6 +72,17 @@ pub(super) struct Sending<'a> {
     pub(super) batch: &'a RelayRecordBatch,
     /// Ends the batch's waits when the producer has a lifetime of its own.
     pub(super) producer: Option<&'a CancellationToken>,
+    /// Told when the batch departs, for a producer that takes nothing further until then.
+    pub(super) departure: Option<&'a Departure>,
+}
+
+impl Sending<'_> {
+    /// Tells the producer, if it asked, that the batch waits here no longer.
+    pub(super) fn depart(&self) {
+        if let Some(departure) = self.departure {
+            departure.announce();
+        }
+    }
 }
 
 /// A batch on its way into a part of this node.
@@ -415,7 +449,11 @@ impl RelayBoundaryServices {
             };
             let refusal = match entrance.pass(self).await {
                 // The producer counts the batch among its own work until it answered its share.
-                Ok(_) | Err(NotEntered::RelayEnded(RelayEnd::Dropped)) => return Ok(()),
+                Ok(_) => {
+                    sending.depart();
+                    return Ok(());
+                }
+                Err(NotEntered::RelayEnded(RelayEnd::Dropped)) => return Ok(()),
                 Err(NotEntered::RouteChanged) => continue,
                 Err(NotEntered::SenderGone) => RelayRefusal::ProducerLifetimeEnded,
                 Err(NotEntered::RelayEnded(RelayEnd::Stopped)) => {

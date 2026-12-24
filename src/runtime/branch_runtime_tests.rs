@@ -27,6 +27,13 @@ use crate::{
 )]
 mod route_teardown;
 
+#[path = "waiting_hand_over_tests.rs"]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod waiting_hand_over;
+
 #[nervix_primitives::test]
 async fn a_grouped_new_branch_waits_with_one_record_and_one_acknowledgement() {
     let tracker = Arc::new(AckRootTracker::default());
@@ -1063,7 +1070,7 @@ fn lane_batch(user_id: u32) -> EntrypointInput {
     .expect("lane batch should build")
 }
 
-/// A checkpoint request taken while nothing is in hand or queued is answered at once.
+/// A checkpoint request taken while nothing is in hand and nothing waits is answered at once.
 #[test]
 fn a_checkpoint_with_nothing_admitted_before_it_is_answered_at_once() {
     let mut lanes = BranchDispatchLanes::default();
@@ -1075,16 +1082,17 @@ fn a_checkpoint_with_nothing_admitted_before_it_is_answered_at_once() {
     assert!(!lanes.holds_checkpoint());
 }
 
-/// A held checkpoint is released by the hand-overs admitted before it and by nothing admitted
-/// after it.
+/// A held checkpoint is released by the hand-overs admitted before it, the one in hand and the one
+/// that waits behind it, and by nothing admitted after it.
 #[test]
 fn a_held_checkpoint_counts_only_the_hand_overs_admitted_before_it() {
     let mut lanes = BranchDispatchLanes::default();
-    let first = lanes.admit(BranchHandOver::counted_apart(lane_batch(1)));
-    let second = lanes.admit(BranchHandOver::counted_apart(lane_batch(2)));
-    let earlier = [first.admission, second.admission];
-    lanes.queue(None, first);
-    lanes.queue(None, second);
+    let in_hand = lanes.admit(BranchHandOver::counted_apart(lane_batch(1)));
+    let waiting = lanes.admit(BranchHandOver::counted_apart(lane_batch(2)));
+    let earlier = [in_hand.admission, waiting.admission];
+    lanes.active.insert(None);
+    lanes.pending.push(Box::pin(std::future::pending()));
+    lanes.wait_behind_its_branch(waiting);
     let (reply, _answer) = oneshot::channel();
     assert!(matches!(
         lanes.request_checkpoint(reply),
@@ -1098,36 +1106,42 @@ fn a_held_checkpoint_counts_only_the_hand_overs_admitted_before_it() {
     lanes.release(earlier[0]);
     assert!(
         lanes.take_released_checkpoint().is_none(),
-        "one hand-over admitted before the request is still queued"
+        "one hand-over admitted before the request still waits"
     );
     lanes.release(earlier[1]);
     assert!(lanes.take_released_checkpoint().is_some());
     assert!(!lanes.holds_checkpoint());
 }
 
-/// Refusing the queued hand-overs of an expired or evicted branch releases them from a held
-/// checkpoint, the hand-overs admitted after the request alike, which it never counted.
-#[test]
-fn refusing_queued_hand_overs_releases_a_held_checkpoint() {
+/// An enforced stop refuses the hand-over that waits behind its branch with the stop's reason, and
+/// a held checkpoint waits for it no longer.
+#[nervix_primitives::test]
+async fn refusing_the_waiting_hand_over_releases_a_held_checkpoint() {
     let mut lanes = BranchDispatchLanes::default();
-    let first = lanes.admit(BranchHandOver::counted_apart(lane_batch(1)));
-    lanes.queue(None, first);
+    let (acks, completion) = AckSet::root();
+    let mut batch = lane_batch(1);
+    batch.acks = vec![acks];
+    let waiting = lanes.admit(BranchHandOver::counted_apart(batch));
+    lanes.active.insert(None);
+    lanes.wait_behind_its_branch(waiting);
     let (reply, _answer) = oneshot::channel();
     assert!(matches!(
         lanes.request_checkpoint(reply),
         BranchCheckpointRequest::Held
     ));
-    let later = lanes.admit(BranchHandOver::counted_apart(lane_batch(2)));
-    lanes.queue(None, later);
 
-    lanes.reject_queued(&None, "branch generation expired before queued dispatch");
+    lanes.refuse_waiting_for_stop();
     assert!(lanes.take_released_checkpoint().is_some());
+    assert_eq!(
+        completion.wait().await,
+        AckOutcome::NoAck(ENFORCED_ROUTE_STOP.to_string())
+    );
 }
 
-/// A hand-over queued behind its branch's dispatch in hand counts as waiting for room, and
+/// A hand-over that waits behind its branch's dispatch in hand counts as waiting for room, and
 /// leaves the line once the lanes hand it on.
 #[test]
-fn a_queued_hand_over_counts_as_waiting_until_the_lanes_hand_it_on() {
+fn a_hand_over_behind_its_branch_counts_as_waiting_until_the_lanes_hand_it_on() {
     let memory = nervix_execution::HeldMemory::new();
     let waiting = || {
         memory
@@ -1145,11 +1159,12 @@ fn a_queued_hand_over_counts_as_waiting_until_the_lanes_hand_it_on() {
         0,
         "a hand-over dispatched at once waits for nothing"
     );
-    lanes.queue(None, admitted);
+    lanes.active.insert(None);
+    lanes.wait_behind_its_branch(admitted);
     assert_eq!(waiting(), carried);
     let next = lanes
-        .take_next(&None)
-        .expect("the queued hand-over is next for its branch");
+        .end_dispatch(&None)
+        .expect("the hand-over that waited is next for its branch");
     drop(next);
     assert_eq!(waiting(), 0);
 }

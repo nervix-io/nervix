@@ -467,7 +467,7 @@ impl RelayBranchPathBenchmark {
         let producer = &mut self.producers[index];
         producer
             .relay
-            .dispatch_boundary(&producer.batch)
+            .dispatch_boundary(&producer.batch, None)
             .await
             .assured("the relay's reader took every batch before this one");
         self.reader

@@ -731,7 +731,7 @@ async fn a_producer_of_one_branch_reaches_every_reader_of_the_relay() {
     .expect("batch should build");
 
     producer
-        .dispatch_boundary(&batch)
+        .dispatch_boundary(&batch, None)
         .await
         .expect("the branch's part has room");
     acks.ack_success();
@@ -1803,7 +1803,7 @@ async fn an_ended_producer_sends_nothing_into_its_relay() {
     producer.retire();
     let (acks, completion) = AckSet::root();
     let Err(rejection) = producer
-        .dispatch_boundary(&valued_batch(None, 1, acks))
+        .dispatch_boundary(&valued_batch(None, 1, acks), None)
         .await
     else {
         panic!("an ended producer must refuse the batch");

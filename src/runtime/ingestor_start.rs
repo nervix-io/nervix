@@ -490,9 +490,9 @@ impl Runtime {
         if enforced {
             cut.cancel();
         }
-        // A route that waits for the owner of a branch's partition takes no input, and a source
-        // with input for it does not end. So each route learns how it ends before the sources are
-        // waited for.
+        // A route that waits for the owner of a branch's partition, or for its relay to take the
+        // batch in its hand, takes no input, and a source with input for it does not end. So each
+        // route learns how it ends before the sources are waited for.
         for route in &parametrized {
             route.begin_stop(route_stop);
         }

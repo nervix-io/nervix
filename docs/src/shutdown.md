@@ -1526,21 +1526,24 @@ write, and waits for those writes and for the last write of each of its deduplic
 stateful inferencer branches, which a branch ended at once left to its snapshot task, before
 teardown moves to the next domain.
 
-The routes of an ingestor or a reingestor that divide rows into branches have no limit of their
-own either. A domain's stop ends an ingestor's routes when it stops the ingestor, before the domain's
+The routes of an ingestor or a reingestor that divide rows into branches have no limit of their own
+either. A domain's stop ends an ingestor's routes when it stops the ingestor, before the domain's
 other tasks, and a reingestor's routes once the reingestor's own tasks have ended. A route that
-waits for the owner of a branch's partition takes no more input, which holds up the tasks that feed
-it, so the stop tells every route how it ends before it waits for those tasks. Each route takes
-the input it was handed, waits for every branch's delivery in hand and every one queued behind it,
-writes its final branch snapshot and removes its branches, however long those deliveries wait. A
-delivery that waits on a peer ends at that peer's request deadline, or when failure detection judges
-the peer gone. An enforced stop ends the routes at once instead: the delivery of every branch ends,
-every batch a route still holds is refused with a reason, and the route still writes its final
-branch snapshot and removes its branches. A delivery whose batch had already reached its receiver
-asks that receiver first whether it admitted the batch, and the receiver's answer is the batch's
-outcome. A receiver that has stopped never answers, so such a delivery ends once failure detection
-judges the receiver gone, as [Liveness And Deadlines](./interconnect.md#liveness-and-deadlines)
-describes, and reports the batch's outcome as indeterminate.
+waits for the owner of a branch's partition, or for the relay to take the batch in its hand, takes
+no more input, which holds up the tasks that feed it, so the stop tells every route how it ends
+before it waits for those tasks. Each route takes the input it was handed, one batch after the
+other, waits until every batch of it is delivered, writes its final branch snapshot and removes its
+branches, however long those deliveries wait. A delivery that waits on a peer ends at that peer's
+request deadline, or when failure detection judges the peer gone. An enforced stop ends the routes
+at once instead. From its announcement on a route holds nothing back and refuses every batch that
+would wait behind one of its branch, so the tasks that feed it end. Then the delivery of every
+branch ends, every batch the route still holds is refused with a reason, and the route still writes
+its final branch snapshot and removes its branches. A delivery whose batch had already reached its
+receiver asks that receiver first whether it admitted the batch, and the receiver's answer is the
+batch's outcome. A receiver that has stopped never answers, so such a delivery ends once failure
+detection judges the receiver gone, as [Liveness And
+Deadlines](./interconnect.md#liveness-and-deadlines) describes, and reports the batch's outcome as
+indeterminate.
 
 ### A Domain's Stop
 
