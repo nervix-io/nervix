@@ -1381,6 +1381,13 @@ schema exactly. A selected branch must already be active; the command does not c
 The selected branch loses its previous guest computation state and starts from the guest's initial
 state. Sibling branches keep their state and continue processing.
 
+Records that the processor's relays had accepted before the command wait for it. They run after it,
+once and in order, on the fresh state. `FOR ALL BRANCHES` also covers a branch that is just moving to
+another partition because the partition count changed. `FOR BRANCH KEY` is refused while its branch
+moves; repeat it once the branch has arrived. [WASM State And
+Recovery](wasm-state.md#input-during-a-reset) describes both, and what happens to records when a reset
+stops halfway.
+
 The normal client and CLI command path returns success only after the new generation is committed
 and every fresh guest has started, with its first state saved in its owner's memory. It waits for no
 disk and no replica: a failover before the first copy starts the new lifetime empty too. Repeating

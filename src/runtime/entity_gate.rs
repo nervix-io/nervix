@@ -236,6 +236,25 @@ pub(crate) struct HeldEntityDrain {
     step: EntityDrainStep,
 }
 
+/// The gate a WASM state reset keeps closed for one processor unit while the reset goes on.
+pub(super) struct WasmStateResetGate {
+    operation: Arc<EntityGateOperation>,
+    capacity: usize,
+}
+
+impl WasmStateResetGate {
+    /// The most batches the closed relays keep for the unit together, by their `CAPACITY`. What they
+    /// took in before the gate closed still reaches the unit.
+    pub(super) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Waits until the gate opened: the reset ended, or its time ran out.
+    pub(super) async fn until_open(&self) {
+        self.operation.wait_until_ended().await;
+    }
+}
+
 enum EntityGateOperationState {
     Engaging,
     Held(EntityAlterHold),
@@ -2039,10 +2058,56 @@ impl Runtime {
         self.operation_holding(unit).is_some()
     }
 
-    /// An operation that holds `unit` on this node, if one does. A node has one hold for each
-    /// change and each planned move in flight that it takes part in, and none of them reads this
-    /// on the path of a message.
+    /// The gate a WASM state reset of `reset_scope` keeps closed for `unit` on this node, if one is
+    /// closed.
+    ///
+    /// A unit asks once when the reset reaches it, and once more when the gate it knows opened: the
+    /// same reset, asked for again, closes a gate of its own.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a reset that reaches a unit, or whose gate opened, resolves its gate for \
+                      the unit once"
+        )
+    )]
+    pub(in crate::runtime) fn wasm_state_reset_gate(
+        &self,
+        unit: &DomainNodeUnitRef,
+        reset_scope: WasmStateResetScope,
+    ) -> Option<WasmStateResetGate> {
+        let purpose = EntityGatePurpose::WasmStateReset(reset_scope);
+        let operation = self.operation_over(unit, |scope| scope.purpose == purpose)?;
+        let mut capacity = 0_usize;
+        for relay in operation.scope.relays.iter() {
+            let relay =
+                DomainNodeRef::node_in(unit.entity.domain.clone(), ModelKind::Relay, relay.clone());
+            let Some(fanout) = self.inner.relay_boundary_fanouts.get(&relay) else {
+                continue;
+            };
+            capacity = capacity
+                .checked_add(fanout.owner_capacity())
+                .assured("the relays of one processor cannot keep usize::MAX batches");
+        }
+        Some(WasmStateResetGate {
+            operation,
+            capacity,
+        })
+    }
+
+    /// An operation that holds `unit` on this node, if one does.
     fn operation_holding(&self, unit: &DomainNodeUnitRef) -> Option<Arc<EntityGateOperation>> {
+        self.operation_over(unit, |_| true)
+    }
+
+    /// An operation that holds `unit` on this node and whose scope `applies` accepts, if one does.
+    /// A node has one hold for each change, each planned move and each WASM state reset in flight
+    /// that it takes part in, and none of them reads this on the path of a message.
+    fn operation_over(
+        &self,
+        unit: &DomainNodeUnitRef,
+        applies: impl Fn(&EntityGateScope) -> bool,
+    ) -> Option<Arc<EntityGateOperation>> {
         let member = NodeUnitRef::new(unit.entity.node.clone(), unit.unit);
         for entry in self.inner.entity_gate_holds.iter() {
             let operation = entry.value();
@@ -2050,6 +2115,7 @@ impl Runtime {
             // A hold whose lease ended is on its way out of the registry and holds nothing up.
             if scope.domain == unit.entity.domain
                 && scope.targets.contains(&member)
+                && applies(scope)
                 && !operation.has_ended()
             {
                 return Some(operation.clone());

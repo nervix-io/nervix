@@ -786,10 +786,14 @@ rebinding decisions cannot publish competing schedules.
 The coordinator engages a branch-selective gate on every live node for each input relay of the
 processor. A one-branch gate waits for dispatches already admitted to that branch and leaves sibling
 branches open; the unparametrized and all-branches forms select their complete declared scope. The owner
-then drains accepted input and stops each selected branch task at its serialized callback boundary.
-Completed callbacks and their buffered output are finalized once through the ordinary output,
-save, and acknowledgement paths. Work still suspended on a materialized dependency is
+then drains the input that has reached it and stops each selected branch task at its serialized
+callback boundary. Completed callbacks and their buffered output are finalized once through the
+ordinary output, save, and acknowledgement paths. Work still suspended on a materialized dependency is
 discarded with the old task and negatively acknowledged, and old timeout handles are cancelled.
+Input that a relay had accepted before the gate closed and that reaches the owner later [waits for the
+reset](./wasm-state.md#input-during-a-reset) and then runs once, in order. A reset of every branch
+covers a branch that is [moving to another partition](./wasm-state.md#branches-that-are-moving) as
+well.
 
 Before changing durable state, the owner creates a fresh guest for every selected live branch,
 runs initialization without restoring saved state, and captures its initial save in memory. A
@@ -813,7 +817,8 @@ execution reference:
    are copied afterwards, as those of any branch.
 
 A failure before `Publishing` preserves the previous lifetime. A failure after it reports that the
-reset is committed but not usable and leaves the scope fenced. Repeating the same execution
+reset is committed but not usable and leaves the scope fenced: once the gate has opened, the owner
+refuses the scope's input. Repeating the same execution
 reference resumes the same generation and starts the branches that have not started; it does not
 start another lifetime. Restart, leadership change, and owner recovery read the published phase and
 follow the same path. Offline replicas catch up under the new generation, and a stale former owner,

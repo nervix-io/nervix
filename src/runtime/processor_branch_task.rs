@@ -180,6 +180,17 @@ pub(super) struct ProcessorBranchInput {
     pub(super) work: NodeQuiesceWorkGuard,
 }
 
+impl ProcessorBranchInput {
+    /// Refuses the batch for `reason`, so that its source sends it again.
+    fn refuse(self, reason: &'static str) {
+        let Self { batch, work, .. } = self;
+        for ack in batch.acks.iter() {
+            ack.no_ack(reason);
+        }
+        drop(work);
+    }
+}
+
 pub(super) struct ProcessorBranchRunIdentity {
     pub(super) processor: ModelName,
     pub(super) incarnation: u64,
@@ -464,6 +475,7 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
 mod branch_question;
 mod lifecycle_offers;
 mod node_runtime;
+mod reset_backlog;
 use branch_question::BatchBranch;
 pub(super) use node_runtime::run_processor_node_runtime;
 
@@ -474,7 +486,7 @@ enum WaitingEvent {
         event: RelayInteractionEvent<ProcessorNodeCommand>,
         work: Option<NodeQuiesceWorkGuard>,
     },
-    /// A batch for one branch, offered again from the unit's reset fence on.
+    /// A batch for one branch, which the unit took from its relays already.
     Input(ProcessorBranchInput),
     /// Input a claim or a retired transition released, in the order it was parked.
     Inputs(VecDeque<ProcessorBranchInput>),
@@ -529,6 +541,13 @@ enum UnitEvent {
     /// The save of the unit's lifecycle that its installed claims wait for ended, or the runtime
     /// ended its task as it shut down.
     LifecycleSaved(Option<LifecycleSaveEnd>),
+    /// The unit has to look for the gate of the WASM state reset that reached it: it has not yet, or
+    /// the gate it found opened.
+    ResetGate,
+    /// A claim report that waited for a WASM state reset can go on.
+    DueClaim,
+    /// Input that waited for a WASM state reset can run.
+    DueInput,
 }
 
 async fn until_branch_table_change(receiver: &mut Option<watch::Receiver<u64>>) {
@@ -1191,10 +1210,10 @@ impl FirstBatch {
 
     /// Refuse the batch, so that its source sends it again.
     fn refuse(self, reason: &'static str) {
-        for ack in self.batch.acks.iter() {
-            ack.no_ack(reason);
-        }
-        drop(self.work);
+        let Self {
+            relay, batch, work, ..
+        } = self;
+        ProcessorBranchInput { relay, batch, work }.refuse(reason);
     }
 }
 
@@ -2184,7 +2203,8 @@ pub(super) async fn handoff_all_processor_branches(
                 continue;
             }
             // A unit hands its branches over once no step runs, so a changing slot remains only
-            // when the runtime ended its step's task as it shut down, and the branch with it.
+            // when the runtime ended its step's task as it shut down, and the branch with it, or
+            // while a WASM state reset is prepared, which hands over the branches it stopped.
             ProcessorBranchSlot::Changing => continue,
         };
         let handoff = hand_off_processor_branch(

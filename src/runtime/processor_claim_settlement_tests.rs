@@ -743,7 +743,13 @@ impl<'unit> DrivenClaims<'unit> {
     /// Parks a row of `key`, whose catalog names it, and installs the branch its claim brings.
     /// Nothing of the key runs with the install.
     async fn install(&mut self, key: &BranchKey, incarnation: u64) {
-        let outcome = self.progress(installed_claim(key, incarnation));
+        self.install_reported(key, installed_claim(key, incarnation))
+            .await;
+    }
+
+    /// Installs the branch of `key` that `report` brings, as [`Self::install`] does.
+    async fn install_reported(&mut self, key: &BranchKey, report: ClaimProgress) {
+        let outcome = self.progress(report);
         assert!(outcome.released.is_empty());
         let Some(install) = outcome.install else {
             panic!("a claim that brought its key's state asks for the key's branch");

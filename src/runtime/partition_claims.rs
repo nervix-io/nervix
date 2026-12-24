@@ -37,7 +37,7 @@ use nervix_execution::Executor;
 use nervix_interconnect::{
     BranchClaimRequest, PartitionCatalogKey, PartitionClaimOutcome, PartitionClaimSubject,
     PartitionReleaseTime, PartitionTransitionAnswer, PartitionTransitionRequest,
-    RemoteOperationFailure, RetryEnd, StateClaimRequest,
+    RemoteOperationFailure, RequestError, RetryEnd, StateClaimRequest,
 };
 use nervix_models::{
     BranchKeyFingerprint, ClusterNodeName, DomainName, DomainNodeUnitRef, ModelKind, NodeRef,
@@ -346,6 +346,45 @@ impl<I> PartitionClaimant<I> {
     /// holder. The key's first input claims it again.
     pub(super) fn abandon_offered(&mut self, key: &BranchKey) {
         self.claiming.shift_remove(key);
+    }
+
+    /// Takes the input parked for every key `selects` names, for a unit that answers it before the
+    /// keys settle. Each key keeps its place here without input and settles like one that a
+    /// statement asked for. `installed` says whether the claim of a key installed its state here.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the owner's predicates read only its own branch registry and the keys it is \
+                      given, which it holds exclusively"
+        )
+    )]
+    pub(super) fn take_parked(
+        &mut self,
+        selects: impl Fn(&BranchKey) -> bool,
+        installed: impl Fn(&BranchKey) -> bool,
+    ) -> Vec<I> {
+        let mut taken = Vec::new();
+        for (key, waiting) in &mut self.parked {
+            if !selects(key) {
+                continue;
+            }
+            let inputs = std::mem::take(waiting);
+            if installed(key) {
+                let counted = self.installed_inputs.min(inputs.len());
+                self.installed_inputs = self
+                    .installed_inputs
+                    .checked_sub(counted)
+                    .verified("the line above takes no more than the whole count");
+            }
+            taken.extend(inputs);
+        }
+        self.parked_inputs = self
+            .parked_inputs
+            .checked_sub(taken.len())
+            .verified("the parked count includes every input a key parked");
+        // Input of a key that the unit installed and lost again can still count as installed.
+        self.installed_inputs = self.installed_inputs.min(self.parked_inputs);
+        taken
     }
 
     /// Settles every claim whose key `installed` says has its state here while no input of the key
@@ -840,6 +879,10 @@ pub(super) enum PartitionClaimError {
     Fetch { unit: Unit, branch: BranchScope },
     #[error("the released state of {branch} could not be installed under this unit")]
     Install { branch: BranchScope },
+    #[error(
+        "unit {unit:?} released {branch} after a WASM state reset that this node has yet to apply"
+    )]
+    UnappliedReset { unit: Unit, branch: BranchScope },
     #[error("the branch of a released key could not be restored here ({branch})")]
     Restore { branch: BranchScope },
     #[error("the released row of {branch} is not a row of the relay's schema")]
@@ -1274,13 +1317,15 @@ impl Runtime {
     /// Before each attempt the step subscribes to every announcement that ends a cause it may fail
     /// on, so one that comes while the attempt runs takes the step again. A topology that changed
     /// or a unit with no owner waits for the domain's next installed revision; a state identity
-    /// not published yet for the next published state assignment; a holder that cannot answer yet,
-    /// or holders that hold indistinguishable copies, for what those holders publish to change. A
-    /// request or fetch that fails on the way was sent again by the transport already, so one that
-    /// reaches here ended with its owner's run, taken again at once, or with its membership.
-    /// Membership can drop an owner for a moment and list it again while it stays the owner, so
-    /// such a step waits for the owner's return or for a revision that names the unit's next owner.
-    /// Every other failure fails the same way however often it is tried, so the step returns it.
+    /// not published yet, or a WASM state reset that only the holder's node applied, for the next
+    /// published state assignment; a holder that cannot answer yet, one whose node gave up the
+    /// state it had released, or holders that hold indistinguishable copies, for what those holders
+    /// publish to change. A request or fetch that fails on the way was sent again by the transport
+    /// already, so one that reaches here ended with its owner's run, taken again at once, or with
+    /// its membership. Membership can drop an owner for a moment and list it again while it stays
+    /// the owner, so such a step waits for the owner's return or for a revision that names the
+    /// unit's next owner. Every other failure fails the same way however often it is tried, so the
+    /// step returns it.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1403,6 +1448,12 @@ impl Runtime {
             PartitionClaimError::Install { .. } if error.contains::<StateIdentityError>() => {
                 ClaimStepWait::Assignment
             }
+            PartitionClaimError::UnappliedReset { .. } => ClaimStepWait::Assignment,
+            // A WASM state reset replaced the state between its release and its fetch. The holder
+            // answers the release again, with what it holds now.
+            PartitionClaimError::Fetch { unit, .. } if released_state_is_gone(error) => {
+                ClaimStepWait::Holders(BTreeSet::from([*unit]))
+            }
             PartitionClaimError::Request { unit, .. } | PartitionClaimError::Fetch { unit, .. } => {
                 match RetryEnd::of(error) {
                     Some(RetryEnd::RunEnded) => ClaimStepWait::Now,
@@ -1496,6 +1547,18 @@ impl Runtime {
     }
 }
 
+/// Whether a released checkpoint could not be fetched because its holder's node no longer serves the
+/// placement it was released under.
+fn released_state_is_gone(error: &Report<PartitionClaimError>) -> bool {
+    if let Some(request) = error.downcast_ref::<RequestError>() {
+        return request.is_stream_precondition_change();
+    }
+    matches!(
+        error.downcast_ref::<RemoteOperationFailure>(),
+        Some(RemoteOperationFailure::Unavailable { .. })
+    )
+}
+
 /// Resolves once the domain installs a revision after the subscription was taken or last seen;
 /// never while this node holds no lifecycle of the domain.
 async fn revision_changed(revisions: &mut Option<watch::Receiver<u64>>) {
@@ -1518,9 +1581,10 @@ mod tests {
     use crate::{
         runtime::{
             parametrizer_partition::follower_tests::OwnerAndFollower,
+            state_replication::StateReplicationError,
             test_fixtures::{
                 attach_loopback_cluster, domain, install_test_domain_revision, named,
-                place_test_units, test_execution_revision,
+                place_test_units, publish_state_identity, test_execution_revision,
             },
         },
         runtime_schema::RuntimeValue,
@@ -1918,6 +1982,42 @@ mod tests {
         );
     }
 
+    /// A unit can take back the input of keys before their claims settle, to refuse it. The claims go
+    /// on: later input of the same keys waits for them as before, and no other key's input moves.
+    #[test]
+    fn input_taken_from_waiting_keys_frees_its_places_and_leaves_their_claims_in_flight() {
+        let mut claimant = PartitionClaimant::new(2);
+        let [beta, xi, zeta] = ["beta", "xi", "zeta"].map(tenant);
+        claimant.catalog_read(BTreeMap::from(
+            [&beta, &xi, &zeta].map(|key| (key.fingerprint(), Unit::partition(1))),
+        ));
+        claimant.admit(beta.clone(), 1);
+        claimant.claim_installed(&beta);
+        claimant.park_installed(beta.clone(), 2);
+        claimant.park_installed(beta.clone(), 3);
+        claimant.admit(zeta.clone(), 4);
+        claimant.admit(xi.clone(), 5);
+        assert!(claimant.is_full());
+
+        assert_eq!(
+            claimant.take_parked(|key| *key != zeta, |key| *key == beta),
+            vec![1, 2, 3, 5]
+        );
+        assert!(
+            !claimant.is_full(),
+            "the input that was taken holds no place"
+        );
+        assert_eq!(claimant.claiming(), 3, "a claim goes on without its input");
+        assert_eq!(claimant.waiting(), 3);
+
+        claimant.park_installed(beta.clone(), 6);
+        assert_eq!(claimant.installed_claim_settled(&beta), VecDeque::from([6]));
+        assert_eq!(claimant.claim_settled(&xi), VecDeque::new());
+        assert_eq!(claimant.claim_settled(&zeta), VecDeque::from([4]));
+        assert!(!claimant.is_full());
+        assert_eq!(claimant.waiting(), 0);
+    }
+
     #[test]
     fn a_read_catalog_names_a_keys_holder_until_the_key_is_claimed_or_its_holder_is_dropped() {
         let mut claimant = PartitionClaimant::new(4);
@@ -2283,6 +2383,307 @@ mod tests {
             attempts.load(Ordering::SeqCst) > refused,
             "what the holder's next owner publishes takes the step again"
         );
+    }
+
+    /// A WASM state reset can reach a key's holder before the claimant's own node. What the holder
+    /// then released can be installed here only once this node applied the reset too, which it tells
+    /// by publishing the processor's guest state anew. A revision by itself brings no guest state.
+    #[nervix_primitives::test]
+    async fn a_step_that_found_newer_guest_state_waits_until_this_node_applied_the_reset() {
+        use futures_util::FutureExt as _;
+        use nervix_primitives::sync::atomic::{AtomicU64, Ordering};
+
+        let runtime = Runtime::default();
+        let domain = domain("claims");
+        crate::runtime::install_unpaced_test_domain(&runtime, &domain);
+        let processor = named::<ModelName>("scorer");
+        let entity = NodeRef::new(ModelKind::WasmProcessor, processor.clone());
+        let attempts = AtomicU64::new(0);
+        let ended = CancellationToken::new();
+        let mut step = Box::pin(runtime.until_partition_step(&domain, &entity, &ended, || {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(if attempt == 0 {
+                Err(Report::new(PartitionClaimError::UnappliedReset {
+                    unit: Unit::partition(1),
+                    branch: BranchScope::from(&Some(tenant("beta"))),
+                }))
+            } else {
+                Ok(attempt)
+            })
+        }));
+        assert!(
+            step.as_mut().now_or_never().is_none(),
+            "the step waits until this node applied the reset"
+        );
+        runtime.announce_installed_revision(&domain);
+        assert!(step.as_mut().now_or_never().is_none());
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "a revision that brings no guest state does not take the step again"
+        );
+
+        publish_state_identity(&runtime, &domain, ModelKind::WasmProcessor, processor);
+        let taken = step.await;
+        assert!(
+            matches!(taken, Some(Ok(1))),
+            "the guest state this node publishes takes the step again, found {taken:?}"
+        );
+    }
+
+    /// A WASM state reset can replace the state a holder released before its claimant fetched it.
+    /// The holder answers the release again with what it holds now, so the step asks once more at
+    /// once, and after that whenever the holder publishes a change.
+    #[nervix_primitives::test]
+    async fn a_step_whose_released_state_was_replaced_asks_its_holder_again() {
+        use futures_util::FutureExt as _;
+        use nervix_interconnect::RemoteOperationSubject;
+        use nervix_primitives::sync::atomic::{AtomicU64, Ordering};
+
+        use crate::runtime::partition_holdings::HoldingsTracker;
+
+        const HOLDER: Unit = Unit::partition(1);
+        let runtime = Runtime::default();
+        let local = named::<ClusterNodeName>("node-1");
+        attach_loopback_cluster(&runtime, &local).await;
+        let transport = runtime
+            .inner
+            .remote_dispatcher
+            .load_full()
+            .assured("joining the loopback cluster attached the dispatcher")
+            .interconnect
+            .clone();
+        let domain = domain("claims");
+        crate::runtime::install_unpaced_test_domain(&runtime, &domain);
+        let processor = named::<ModelName>("scorer");
+        let entity = NodeRef::new(ModelKind::WasmProcessor, processor.clone());
+        let mut revision = test_execution_revision(&domain, Vec::new());
+        place_test_units(&mut revision, &entity, [HOLDER], &local);
+        install_test_domain_revision(&runtime, &domain, revision, Default::default());
+
+        let attempts = AtomicU64::new(0);
+        let ended = CancellationToken::new();
+        let mut step = Box::pin(runtime.until_partition_step(&domain, &entity, &ended, || {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            let gone = RemoteOperationFailure::unavailable(RemoteOperationSubject::entity(
+                &domain,
+                ModelKind::WasmProcessor,
+                processor.clone(),
+            ));
+            std::future::ready(Err::<(), _>(Report::new(gone).change_context(
+                PartitionClaimError::Fetch {
+                    unit: HOLDER,
+                    branch: BranchScope::from(&Some(tenant("beta"))),
+                },
+            )))
+        }));
+        assert!(
+            step.as_mut().now_or_never().is_none(),
+            "the step waits for its holder"
+        );
+        let asked = attempts.load(Ordering::SeqCst);
+        assert_eq!(
+            asked, 2,
+            "the holder may have changed before the step followed it, so it is asked again at once"
+        );
+
+        let _holdings = HoldingsTracker::begin(
+            &runtime,
+            DomainNodeUnitRef::new(entity.clone().in_domain(&domain), HOLDER),
+            &UnitPartitionTransition {
+                parametrizer: named("by_tenant"),
+                epoch: PartitionEpochNumber::FIRST.next(),
+                current: RelayPartitioning::Whole,
+                previous: RelayPartitioning::Whole,
+                unit: HOLDER,
+            },
+            [],
+        );
+        assert!(step.as_mut().now_or_never().is_none());
+        assert!(
+            attempts.load(Ordering::SeqCst) > asked,
+            "what the holder publishes takes the step again"
+        );
+        drop(step);
+        transport
+            .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+            .await;
+    }
+
+    /// How the fetch of a released checkpoint ended for its claim step.
+    #[derive(Debug, PartialEq, Eq)]
+    enum FetchEnd {
+        Received,
+        /// The holder's node does not serve the state any more, so the holder is asked again.
+        Gone,
+        Failed,
+    }
+
+    impl FetchEnd {
+        fn of<T>(fetched: error_stack::Result<T, StateReplicationError>) -> Self {
+            let Err(failure) = fetched else {
+                return Self::Received;
+            };
+            let failure = failure.change_context(PartitionClaimError::Fetch {
+                unit: Unit::partition(1),
+                branch: BranchScope::from(&Some(tenant("beta"))),
+            });
+            if released_state_is_gone(&failure) {
+                Self::Gone
+            } else {
+                Self::Failed
+            }
+        }
+    }
+
+    /// Once a WASM state reset replaced the guest state a holder released, the holder's node refuses
+    /// it, whether the claimant runs on that node too or asks for it over the interconnect. A claim
+    /// step tells this refusal from the lack of a revision, which no later answer brings.
+    #[nervix_primitives::test]
+    async fn a_fetch_of_replaced_guest_state_says_that_the_state_is_gone() {
+        use nervix_interconnect::{
+            FetchStateCheckpoint, StateCheckpointRead, StateSnapshotEnvelope,
+        };
+        use nervix_models::{
+            CheckpointLineage, DomainNodeRef, NodeEndpoint, SchemaFingerprint, WasmStateGenerations,
+        };
+
+        use crate::runtime::{
+            CheckpointOwners, RuntimeStateKind, ScheduledStateAssignment, ScheduledStateIdentity,
+            state_checkpoint_transfer::envelope_of,
+        };
+
+        const HOLDER: Unit = Unit::partition(1);
+        const CLAIMANT: Unit = Unit::partition(5);
+        let directory = tempfile::tempdir().expect("the state directory opens");
+        let db = fjall::Database::builder(directory.path())
+            .open()
+            .expect("the state database opens");
+        let runtime = Runtime::with_persistence(Some(db), std::time::Duration::from_secs(3_600))
+            .expect("the runtime opens its state store");
+        let node = named::<ClusterNodeName>("node-1");
+        attach_loopback_cluster(&runtime, &node).await;
+        let transport = runtime
+            .inner
+            .remote_dispatcher
+            .load_full()
+            .assured("joining the loopback cluster attached the dispatcher")
+            .interconnect
+            .clone();
+        transport
+            .register_outbound_target(node.clone(), NodeEndpoint::from(transport.local_addr()));
+        let holder = runtime.clone();
+        transport
+            .register_stream_handler::<FetchStateCheckpoint, _, _>(move |_context, request| {
+                let holder = holder.clone();
+                async move { holder.stream_state_checkpoint(request).await }
+            })
+            .assured("the fixture registers no handler for a checkpoint's stream");
+
+        let domain = domain("claims");
+        let processor = named::<ModelName>("scorer");
+        let publish = |generations: &WasmStateGenerations| {
+            let owners = CheckpointOwners {
+                primary: Some(node.clone()),
+                executors: BTreeSet::from([node.clone()]),
+                replicas: BTreeSet::new(),
+            };
+            for unit in [HOLDER, CLAIMANT] {
+                runtime.publish_unit_state_assignment(
+                    DomainNodeUnitRef::new(
+                        DomainNodeRef::node_in(
+                            domain.clone(),
+                            ModelKind::WasmProcessor,
+                            processor.clone(),
+                        ),
+                        unit,
+                    ),
+                    ScheduledStateAssignment {
+                        identity: ScheduledStateIdentity {
+                            schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
+                            inferencer_model: None,
+                            wasm_state_generations: Some(generations.clone()),
+                        },
+                        checkpoint_owners: Some(owners.clone()),
+                        checkpoint_lineage: CheckpointLineage::new(0),
+                    },
+                );
+            }
+        };
+        let placement_in = |unit: Unit| {
+            runtime
+                .owner_state_placement_for_unit(
+                    &domain,
+                    RuntimeStateKind::WasmProcessor,
+                    ModelKind::WasmProcessor,
+                    processor.clone(),
+                    unit,
+                    Some(tenant("beta")),
+                )
+                .expect("the unit has a published state identity")
+        };
+        let mut generations = WasmStateGenerations::first();
+        publish(&generations);
+        let released = placement_in(HOLDER);
+        let into = placement_in(CLAIMANT);
+        let store = runtime
+            .inner
+            .state_store
+            .clone()
+            .expect("the runtime has a state store");
+        store
+            .persist_latest_snapshot(&released, 1, &7_u64.to_le_bytes())
+            .expect("the released state is stored");
+        let stored = store
+            .selected_copy(&released)
+            .expect("the released state reads")
+            .expect("the released state was stored above");
+        let described = envelope_of(stored.metadata);
+        let never_held = StateSnapshotEnvelope {
+            lsm: 9,
+            ..described.clone()
+        };
+        let fetch_on_the_holders_node = async |descriptor: &StateSnapshotEnvelope| {
+            let fetched = runtime
+                .receive_released_checkpoint_into(&node, &released, &into, descriptor)
+                .await;
+            FetchEnd::of(fetched)
+        };
+        let fetch_over_the_interconnect = async |descriptor: &StateSnapshotEnvelope| {
+            let fetched = runtime
+                .receive_state_checkpoint_into(
+                    &node,
+                    &released,
+                    &into,
+                    descriptor,
+                    StateCheckpointRead::Published,
+                )
+                .await;
+            FetchEnd::of(fetched)
+        };
+
+        for (descriptor, expected) in [
+            (&described, FetchEnd::Received),
+            (&never_held, FetchEnd::Failed),
+        ] {
+            assert_eq!(fetch_on_the_holders_node(descriptor).await, expected);
+            assert_eq!(fetch_over_the_interconnect(descriptor).await, expected);
+        }
+        generations.begin_every_branch();
+        publish(&generations);
+        assert_eq!(
+            fetch_on_the_holders_node(&described).await,
+            FetchEnd::Gone,
+            "the claimant's own node gave up the state it released"
+        );
+        assert_eq!(
+            fetch_over_the_interconnect(&described).await,
+            FetchEnd::Gone,
+            "the other node gave up the state it released"
+        );
+        transport
+            .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+            .await;
     }
 
     #[test]

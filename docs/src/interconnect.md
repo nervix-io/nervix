@@ -816,7 +816,10 @@ that description names no replacement revision, the materialized dependency rema
 follows its declared wait, skip or default policy; a newly published revision is opened in turn,
 for as long as the owner keeps replacing it. Neither the description nor an opening has a deadline
 of its own: each waits for the owner for as long as the owner lives
-([Liveness And Deadlines](#liveness-and-deadlines)).
+([Liveness And Deadlines](#liveness-and-deadlines)). A state checkpoint whose placement its node no
+longer serves, as after a WASM state reset replaced its generation, is refused with the same `412`. The
+claimant of a moved key then asks for the key's release again ([Claims During A WASM
+Reset](data-plane-concurrency.md#claims-during-a-wasm-reset)).
 
 Relay metadata uses the same validated control encoding, while relay bodies remain Arrow IPC from
 the source relay to the destination runtime. Bulk operations transfer opaque byte chunks and let

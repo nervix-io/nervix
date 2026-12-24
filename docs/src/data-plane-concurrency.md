@@ -1203,23 +1203,23 @@ release that fails leaves the key's branch where it was. While a step runs, the 
 
 - It answers the unit's reads, which arrive on a channel of their own. An inspection's choice of
   branches omits a branch a step is changing, whose task is stopping for that step.
-- It hands input to every branch no step holds. A batch for a branch a step is changing, or for a
-  branch the scope of a running WASM reset reaches, waits for that step, and the loop takes nothing
-  further from its relays or its commands until it can deliver that batch. A new branch never begins
-  inside a reset's scope while the reset prepares, and the reset's fence refuses that scope's input
-  once it publishes.
+- It hands input to every branch no step holds. A batch for a branch a step is changing waits for
+  that step, and the loop takes nothing further from its relays or its commands until it can deliver
+  that batch. A batch for a branch a WASM reset covers waits [beside the
+  loop](#what-waits-for-a-wasm-reset) instead, so no branch begins inside a reset's scope while the
+  reset replaces its guests.
 - It starts a command's step whose branches no running step holds, so a claimant's release of a key
   runs beside a WASM reset of other branches. One step that changes single branches runs at a time,
   and so does one that needs the whole unit or a reset's scope. A command that needs what a running
   step holds waits for that step, and the loop takes no further command until that one has started.
-  A claim's report and a retired transition install branches and hand input to them, so they wait
-  for a running checkpoint or reset.
+  A claim's report and a retired transition install branches and hand input to them, so both wait for
+  a running checkpoint, and a retired transition waits for a running reset too. The report on a key a
+  reset covers waits [beside the loop](#what-waits-for-a-wasm-reset) as well.
 - It wakes only for maintenance it can do now. A due wake comes before the unit's input, so a
   deadline whose work waits for a step would keep the unit from taking any input until that step
-  ended. A WASM reset takes the branches it selects out of the unit, and a lifecycle taken meanwhile
-  would leave them out, so from its preparation until its fresh branches have started the unit's
-  lifecycle snapshot and offers set no wake, and the reset's end wakes the unit to take the snapshot
-  it skipped. The owner test
+  ended. So an expiry scan that a step holds back sets no wake, and the step's end wakes the unit. A
+  WASM reset keeps the branches it replaces in the unit's list, marked as changing, and the unit's
+  lifecycle snapshots and offers go on beside it and name them like every other branch. The owner test
   `a_reset_held_past_the_lifecycle_snapshot_interval_leaves_its_unit_taking_sibling_input` holds a
   reset's preparation for several snapshot intervals while a sibling branch's batch arrives.
 
@@ -1248,7 +1248,9 @@ Once it waits, the loop answers its commands beside it:
 - A claimed key's build that waits goes on on a task of its own and reports the built branch back
   through the unit's commands. Meanwhile the loop goes on with everything else, further claims build
   beside it, and the key's input stays parked until the report installs the branch ([Partition
-  transitions and key claims](#partition-transitions-and-key-claims)).
+  transitions and key claims](#partition-transitions-and-key-claims)). A WASM reset that covers the
+  key ends the build and gives up its place in line, because the reset may wait for the same
+  capacity. The build begins again once the reset let go of the key.
 - A new key's build that waits goes on on a task of its own too, and its first batch waits with it.
   Meanwhile the loop takes no new input. It answers the unit's reads and runs its lifecycle
   snapshots and claim retries beside the build. Every other event follows the build, in the order it
@@ -1393,6 +1395,42 @@ The supervisor holds one checkpoint request at a time. It marks the request's pl
 of admissions, counts the hand-overs admitted before it, and answers once each of them has left:
 its dispatch completed, or the branch it was queued for expired or was evicted. The count is the
 supervisor's own; no other task reads it.
+
+### What Waits For A WASM Reset
+
+A [coordinated WASM reset](./wasm-state.md#coordinated-reset) reaches a processor's unit in several
+commands, and its gate holds back only new input. What the relays accepted before can reach the
+unit between any two of those commands, and so can the report of a claim. The loop keeps both in its
+`ResetBacklog` (`src/runtime/processor_branch_task/reset_backlog.rs`), beside the one event it can
+let wait, so it goes on with sibling branches and answers its commands meanwhile. [Input During A
+Reset](./wasm-state.md#input-during-a-reset) says what a user sees of this.
+
+- **What a reset covers.** At the top of each turn the loop reads three scopes: the one a running
+  preparation replaces, the one that is prepared and not committed yet, and the one behind the
+  reset's fence. Whatever changes one of them ends the loop's turn, so a turn judges everything by
+  one reading.
+- **Input.** Input of a covered key waits from the start of the preparation until the reset is ready.
+  What a settled claim releases was accepted before anything of its key that waits here, so it goes
+  ahead of that. When the reset lets go, the loop runs what waited, one batch after another, before it
+  takes more from its relays. Input that a command drains from the relays meanwhile lines up behind
+  it, and what another reset covers by then waits again, in its old order. No command waits for this
+  input, as none waits for the batches the relays hold.
+- **Its bound.** Once the fence is up, the unit holds as many batches as the relays behind the reset's
+  gate may buffer for it, and leaves everything further in its relays. While the reset is still
+  preparing, one batch that waits is enough for that.
+- **The gate.** Only the reset's gate tells the unit whether anybody goes on with the reset. The loop
+  looks for that gate on its node when the fence goes up, keeps it, and waits for its end beside its
+  other events. When the gate opens, the loop looks once more, since the same request may have closed
+  another one. If there is none, the reset has stopped on the way. The loop then refuses the scope's
+  input: what waits here, what is parked for a claim, and what still arrives, until the same request
+  reaches the unit again. Kept here, that input would hold up the relays whose gate the request has to
+  close first.
+- **Claims.** The report of a claim on a covered key waits from the start of the preparation until the
+  unit commits or aborts the reset, and the loop takes it before any input. [Claims During A WASM
+  Reset](#claims-during-a-wasm-reset) describes what becomes of it.
+- **The unit's end.** A stop and a handoff first run the input a reset let go of. Input that still
+  waits then is refused, since the guest that would take it starts elsewhere. A drop releases both as
+  done.
 
 ## Mutable Execution State
 
@@ -3464,7 +3502,9 @@ timer. Each attempt subscribes, before it reads anything, to the domain's instal
 the node's published state assignments, so what arrives while the attempt runs takes the step again.
 A topology that changed under the step, or a unit the installed revision gives no owner, waits for
 the next installed revision. A state identity not published yet waits for the next published state
-assignment. A request that fails on the way is sent again by the transport once a connection to the
+assignment, and so does released guest state of a newer lifetime than this node knows, which a [WASM
+reset](#claims-during-a-wasm-reset) began at the holder's node first. A request that fails on the way
+is sent again by the transport once a connection to the
 owner can carry it ([Sending A Request Again](interconnect.md#sending-a-request-again)), as is the
 fetch of a released checkpoint. One whose owner's run ended is taken again at once for the owner's
 next run. One whose owner left waits for the owner's return, since membership can drop an owner for
@@ -3475,7 +3515,9 @@ holders that hold indistinguishable copies of the key, are waited for until what
 the transition changes: on this node's own holdings registry when this node owns the holder, and
 through the node's held question to the holder's owner otherwise ([Awaited Partition
 Holdings](interconnect.md#awaited-partition-holdings)). A holder that a planned move gave to another
-node is waited for there, once that node refused the step as well. Every other failure fails the same
+node is waited for there, once that node refused the step as well. A holder whose node no longer
+serves the state it released is waited for in the same way, and the step begins with the release
+again. Every other failure fails the same
 way however often it is taken: a request this node cannot send because it has no interconnect, which a
 node attaches as it joins, before any graph runs, a refusal the holder failed, an answer of another
 kind, a key or a placement this node cannot read, a fetched checkpoint or row that does not decode
@@ -3567,6 +3609,35 @@ current count, then the holder, then the current unit again. The holder's row is
 current before the claim, so the read is ordered before the claim's first write; `REQUIRED SKIP`
 and defaults apply only once all three reads miss.
 
+#### Claims During A WASM Reset
+
+A WASM state reset of every branch can meet a claim between any two of its steps. The reset does not
+wait for the claim, and the key still starts with a fresh guest once the reset succeeded:
+
+- **The claimant's unit takes no covered key in** while the reset replaces its guests. A claim's
+  report [waits beside the unit's loop](#what-waits-for-a-wasm-reset) until the unit has committed or
+  aborted the reset. A branch that was already built for the key is dropped, and one whose build waits
+  for capacity is not built any further: both opened the state the reset replaces, and hold or await
+  memory the reset itself may need. The branch is built again then, from what the node keeps for the
+  key by that time.
+- **The holder's unit gives no covered key away** in the same span. It refuses a release and a forget
+  as not ready, and publishes its holdings once the reset let go of its branches. That publication is
+  what the refused claimant waits for.
+- **Guest state moves only within one generation.** Each node installs the reset's schedule on its
+  own, so the holder's node and the claimant's can be in different generations for a while. Released
+  state of a generation the claimant's node has replaced stays behind, and the key's guest begins
+  afresh. State of a generation the claimant's node does not know yet fails the step until that node
+  has published it. State the holder's node has replaced since it released the key is no longer served
+  there, and the claimant asks for the release again.
+
+A branch the reset is replacing keeps its place in its unit, so a lifecycle, a checkpoint and a
+handoff go on naming it. What its partition decided about it meanwhile, its end for example, follows
+once the unit has committed or aborted the reset.
+
+`shuttle_a_claimed_branchs_build_gives_way_to_a_reset_and_is_asked_for_again`,
+`shuttle_a_release_refused_during_a_reset_is_answered_once_the_reset_let_go` and
+`shuttle_a_claim_step_waits_for_its_own_node_to_apply_a_reset` race the three waits with the reset.
+
 #### Keys whose records never arrive
 
 A record starts a processor's claim. A key whose records all stop before the processor, at a filter
@@ -3604,9 +3675,8 @@ unit the current count places it in:
    has it store its lifecycle once ([Confirming a forget](#confirming-a-forget)). A crash before that
    brings the keys back, and the holder offers them again.
 
-A WASM state reset gives up the offered claims in flight when it prepares or publishes: none of them
-installs state that the reset would miss. A released key whose guest state belongs to a replaced
-generation is handed over without that state, and its guest begins afresh.
+A WASM state reset gives up the offered claims in flight as it reaches their unit. The keys stay in
+their holders, where the reset covers them too, and are offered again.
 
 `shuttle_an_offered_keys_holder_forgets_it_only_after_a_stored_lifecycle_names_it` races a repeated
 offer with a record of the key and the save of the unit's lifecycle.
@@ -3790,8 +3860,7 @@ the same process goes on from the lifecycle in memory, so that one must never be
 stored one. The save announces nothing: the unit's periodic snapshot and its paced offers publish
 the lifecycle to the replicas on their own cadence. A replica that asks in between gets it, because
 the replicas take the claimed key's state only once a lifecycle names the key. A snapshot or an
-offer that stores a lifecycle naming the key settles its claim just as well. A running WASM reset
-holds the save back, as it does the snapshots.
+offer that stores a lifecycle naming the key settles its claim just as well.
 
 A later history of the same owner can begin while the save waits for its place. The lifecycle the
 node holds goes on into that history, and the one the save brings follows it there. Left in the
@@ -4301,7 +4370,9 @@ whole-relay publication fence, the relay atomically replaces an immutable list o
 gates. Dispatch loads that list once, compares the batch's branch fingerprint with each typed scope,
 and waits only on matching gates. Removing a lease atomically republishes the list and releases its
 gate. This gives publication and dispatch one total order while unrelated branches neither acquire
-shared locks nor wait for the reset.
+shared locks nor wait for the reset. A processor's unit that the reset reached looks its gate up once
+among its node's engaged gates, keeps the handle and waits for the gate's end through it, as
+[What Waits For A WASM Reset](#what-waits-for-a-wasm-reset) describes.
 
 ### Client batch admission fence
 
@@ -6133,6 +6204,7 @@ A family of names means each member runs independently through the recipe.
 | Rust client domain clock restoration (`crates/client-core/src/domain_clock.rs`) | `shuttle_a_detach_racing_a_restoration_leaves_no_attachment_of_its_clock` races a detach of an interrupted clock against the production restoration decision, with a modeled session that serves both in the order it receives them and applies each reply through the production owner: once the detach is answered the session holds no attachment of the clock and the client does not follow it, whether the restoration attached first, waited for the detach, or found the clock released. `shuttle_a_reader_racing_the_end_of_its_session_reads_the_interruption_before_restoring` races the end of the session holding an attachment against the production decision of a reader waiting for clock events, which registers for the next change and then decides under one lock between an unread event, a restoration and a wait: the reader reads the interruption, found unread or after the end woke it, and never decides to restore the clock while the interruption is unread. It fails under a decision that reads the unread events and the clocks awaiting restoration under two acquisitions, which lets the end land between them. |
 | Rust client subscription restoration (`crates/client-core/src/subscriptions.rs`) | `shuttle_a_restoration_ended_for_good_racing_a_deletion_releases_the_name` races the application's deletion of a subscription against the production owner ending its restoration for good, as the restoration follower does when the server refuses it because its relay is gone or was redefined: whichever lands first, the deletion never asks the server about a subscription nothing opened, the deleted subscription leaves no event for the application, and its name opens again once the deletion completes. |
 | Partition transitions of a parametrizer (`src/runtime/parametrizer_partition/transition_shuttle_tests.rs`) | `shuttle_a_partition_leaving_its_transition_never_refuses_a_late_claimant` races a partition owner that the retired count keeps, as it leaves the transition, against a claimant that locates a key, reads the catalog, releases and forgets. `shuttle_a_partition_set_aside_by_a_retirement_never_refuses_a_late_claimant` races the same claimant against a partition the retired count drops, whose service moves from the installed ones to those set aside. Every step finds the partition and hears that it holds nothing, wherever the end lands, and no step drains or removes a branch the partition keeps. `shuttle_a_claim_never_takes_the_branch_an_older_record_got` races an older record of an inherited key against a claimant that takes the key over from the record's partition and repeats its forget: the record is refused while the key waits to be forgotten, and the branch it gets otherwise is neither given away nor forgotten. `shuttle_a_key_taken_over_around_a_pause_is_in_one_of_the_two_copies` races the maintenance of a partition, which has one key to take over and still owes the forget of another since before it restarted, against a pause and the copies of both partitions. The former partition is copied beside the takeover and once more after it: each time its copy and the new partition's have both keys between them, and after the resume each key is in its new partition alone. `shuttle_a_key_demanded_around_a_pause_is_in_one_of_the_two_copies` does the same with a record that asks for the key. |
+| A key's claim beside a WASM reset (`src/runtime/processor_partition_moves_shuttle_tests.rs`, `src/runtime/partition_claims_shuttle_tests.rs`; `src/runtime/processor_partition_moves.rs`, `src/runtime/partition_claims.rs`) | `shuttle_a_claimed_branchs_build_gives_way_to_a_reset_and_is_asked_for_again` lets a reset that covers a claimed key begin and end at any moment while the key's branch is built on a task of its own: whether the build ends before the reset, gives way to it or starts after it, the claim is not lost and the key's input runs once. `shuttle_a_release_refused_during_a_reset_is_answered_once_the_reset_let_go` asks the key's holder for a release at any moment around the end of a reset that replaces the key's guest there: a refused claimant always hears of the publication that ends the refusal, and gets its answer. `shuttle_a_claim_step_waits_for_its_own_node_to_apply_a_reset` races a step that found guest state of a newer lifetime with the claimant's node publishing that lifetime: the step is taken again and succeeds, whenever the publication comes. The unit waits for the end of the reset's gate with the wait that `shuttle_a_wait_for_the_end_of_a_hold_registers_before_its_read` covers. |
 | Settled claims and confirmed forgets of moved keys (`src/runtime/processor_partition_moves_shuttle_tests.rs`, `src/runtime/relay_forget_shuttle_tests.rs`) | `shuttle_a_claimed_keys_input_and_forget_follow_a_stored_lifecycle_that_names_it` races two claims against the saves they wait for: a claimed key's input runs, and its holder is asked to forget the key, only once a stored lifecycle of the claimant names it. `shuttle_a_forget_is_confirmed_only_once_the_stored_lifecycle_no_longer_names_its_key` races two requests to forget two keys, one of which both requests name, against the saves they wait for and the holder's own snapshot: both requests are confirmed, neither while the stored lifecycle names one of its keys, and a key stays in the published holdings for as long as the stored lifecycle names it. `shuttle_a_materialized_holder_confirms_a_forget_only_once_the_stored_rows_lack_its_row` holds a relay's rows and its checkpoint writer, which saves when it is asked and on its interval, to the same. `shuttle_a_planned_move_captures_no_row_whose_forget_its_materialized_holder_confirms` races a forget of several rows with a planned move of the holding relay unit: the captured rows lack every row of a confirmed forget and hold every row of a refused one, nothing changes them while the move holds the unit, and a refused forget is taken once the move is given up. |
 | Rows that move between a materialized relay's units (`src/runtime/relay_state_task_tests.rs`, `src/runtime/materialized_partition_moves.rs`) | `shuttle_a_row_taken_over_around_a_pause_is_in_one_of_the_two_copies` runs the state tasks of two units, of which one takes two rows over from the other, one of them for a record, against a pause and the copies of both units. The former unit is copied beside the takeovers and once more after the demanded row moved: each time its copy and the new unit's have both rows between them, and after the resume the new unit alone holds both. `shuttle_a_claimed_row_is_forgotten_whenever_its_node_stores_it` races a node that stores revision after revision and offers each to the replicas, the claimed row in the last one, against the unit that installs the row and then waits: the unit goes on in every order and has the row's holder forget it. |
 | Relay branch following (`src/runtime/relay_branch_following_shuttle_tests.rs`, `src/runtime/relay_state_task_tests.rs`) | `shuttle_an_observer_reads_every_table_publication_whole_and_never_an_older_one` races a parametrizer partition's publications, which create a branch, remove one and create it again, against an observer that reads the node's table throughout: every read is a table the owner published whole and never older than one the observer read before. `shuttle_a_relay_owner_keeps_no_part_or_channel_of_a_branch_its_partition_removed` races the publication of a branch's removal against the relay owner's fan-out of a batch of that branch: once the owner has followed the removal it holds no part of the branch, and the branch's channels on the node have ended, whether the batch made a part the removal ended or came after the removal and ended its own channels. `shuttle_a_materialized_relay_keeps_no_row_of_a_branch_its_partition_removed` races the same removal against a materialized relay unit's write of the branch's row: once the unit has followed the removal it holds no row of the branch. |

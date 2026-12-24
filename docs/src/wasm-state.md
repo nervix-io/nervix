@@ -495,7 +495,7 @@ Exactly-Once](#replay-duplicates-and-exactly-once) describes what a redelivered 
 | Authority boundary | Failure before it | Failure after it |
 | --- | --- | --- |
 | A reset's `Publishing` schedule is applied | The previous lifetime stays authoritative; the owner restores the branch tasks it stopped | The new generation is authoritative and cannot be rolled back; the scope stays fenced until the same request reaches `Ready` |
-| A reset's `Ready` schedule is applied | The reset is committed but not usable, and input of the scope is refused | The new lifetime is usable and the scope reopens |
+| A reset's `Ready` schedule is applied | The reset is committed but not usable. Input of the scope waits while the reset goes on, and is refused [once it stopped](#input-during-a-reset) | The new lifetime is usable and the scope reopens |
 | A recovery attempt is recorded | Nothing is spent; the next refusal raises the lifetime again | The attempt is spent whatever the reset achieves |
 | A forced recovery schedule is published | Every checkpoint stays where it was, and the next recovery prepares again | The new owner continues in the new generation from the checkpoints it staged, or without state when its preparation failed |
 | A binding change is published | The previous binding and its checkpoints stay current | Every branch starts the new binding without guest state |
@@ -641,7 +641,9 @@ The leader admits a reset only when the domain exists and is running, the proces
 with an owner, and the scope matches the processor's declaration: `UNPARAMETRIZED` only for an
 unparametrized processor, and a branch or every branch only for a parametrized one. A branch is named with
 `FOR BRANCH KEY { field = literal, ... }`, using exactly the declared branch-key
-fields with exact typed values, and it must be a branch the owner is running. The reset takes the
+fields with exact typed values, and it must be a branch the owner is running. While a branch [moves to
+another partition](#branches-that-are-moving), that is the owner of the partition it moves to. The
+reset of that one branch is therefore refused until the branch has arrived there. The reset takes the
 domain's exclusive alteration lock, so a concurrent
 reset, lifecycle, model, placement, handoff, or rebinding operation is rejected rather than queued.
 While a reset of the processor is `Publishing`, only the same request can proceed, and reusing a
@@ -653,11 +655,13 @@ request reference with a different scope or reason is rejected.
    relay of the processor, bound to its coordination identity and scope, and waits for dispatches
    already admitted to that scope. It asks the nodes one after another, a node that sends batches
    into such a relay owned by another node before that owner
-   ([Data-Plane Concurrency](data-plane-concurrency.md#dispatch-gate-engagement)).
+   ([Data-Plane Concurrency](data-plane-concurrency.md#dispatch-gate-engagement)). The gate holds
+   back new input alone. What a relay accepted before still flows to the owner, and [waits
+   there](#input-during-a-reset).
 2. **Prepare.** The owner stops each selected branch at its callback boundary through the
-   processor's command lane. Accepted input drains first, and completed callbacks with their
-   buffered output are finalized once through the ordinary output, save, and acknowledgement
-   paths. Work suspended on a materialized dependency is discarded and negatively acknowledged, and
+   processor's command lane. The input that has reached the owner drains first, and completed
+   callbacks with their buffered output are finalized once through the ordinary output, save, and
+   acknowledgement paths. Work suspended on a materialized dependency is discarded and negatively acknowledged, and
    the old timeout handles are cancelled. The owner then creates a fresh instance for every selected
    branch, initializes it without `nervix_load_state`, and keeps its first save in memory. A failure
    here restores the stopped branch tasks and releases the gate; the previous lifetime goes on. The
@@ -686,12 +690,61 @@ request reference with a different scope or reason is rejected.
 5. **Ready.** The leader commits the same reset as `Ready`, every live node applies it while the
    scope is still gated, and the gate is released.
 
-From `Publishing` until `Ready`, the owner negatively acknowledges every input of the selected
-scope, so an ingestor with acknowledgements redelivers it into the new lifetime; sibling branches run.
-A restart, a leader change, or an owner recovery reads the published phase and keeps the scope
-fenced. A reset does not touch the domain clock: it changes no lifecycle generation, mapping,
-authority, or frontier, and no deadline armed by the replaced instance fires in the new lifetime.
-See [Execution-Time Snapshots](./domain-clock.md#execution-time-snapshots).
+Sibling branches run throughout. A restart, a leader change, or an owner recovery reads the
+published phase and keeps the scope fenced. A reset does not touch the domain clock: it changes no
+lifecycle generation, mapping, authority, or frontier, and no deadline armed by the replaced instance
+fires in the new lifetime. See [Execution-Time
+Snapshots](./domain-clock.md#execution-time-snapshots).
+
+### Input During A Reset
+
+The gate stops new input of the scope at the relays, but what they accepted before can still reach
+the owner while the reset runs. The owner keeps that input in its order, and what becomes of it
+depends on how the reset goes on:
+
+| The reset | The input of its scope that waits |
+| --- | --- |
+| Reaches `Ready` | Runs once, in the new lifetime |
+| Fails before `Publishing` and is given up | Runs once, in the previous lifetime |
+| Stops on the way, neither `Ready` nor given up | Is negatively acknowledged, and so is every further input of the scope until the same request goes on with the reset |
+
+A reset has stopped once its gate is open although the owner has yet to complete it or give it up.
+That takes a genuine failure after `Publishing`, a leader that is lost before it finished, or a reset
+that takes longer than `ENTITY_GATE_DEADLINE`. Nobody goes on with it until its request is asked for
+again. Input kept until then would fill the relays, and that request could not close their gate
+behind it. An ingestor with acknowledgements sends the refused input again.
+
+What waits is bounded by what the relays keep. Once as many batches wait as the processor's input
+relays may buffer for the unit (their `CAPACITY`), the owner leaves all further input in the relays
+until the reset has ended, the input of sibling branches included. While the owner is still
+preparing, one batch that waits is enough for that, until the preparation has ended.
+
+### Branches That Are Moving
+
+After a [change of the partition count](./partitioned-branches.md#repartitioning), a branch whose key
+belongs to another partition now moves there, with its guest state. A reset of every branch covers
+such a branch wherever it is at that moment, and does not wait until the move has ended:
+
+| Where the branch is when the reset reaches it | What happens |
+| --- | --- |
+| In its former partition | The reset replaces its guest there, as for any other branch. From the start of the preparation until the fresh guests have started, or the reset was given up, a partition hands over no branch of the scope. A move that asks meanwhile waits, and then takes the branch over in the lifetime it has by then |
+| On its way: handed over, and not started in its new partition yet | The state under way belongs to the lifetime that ends. The new partition starts no branch of the scope while the reset replaces the guests there. After that the branch starts with a fresh guest. When the reset was given up, it starts with the state it brought |
+| Started in its new partition | The reset replaces its guest there, as for any other branch |
+
+The records that wait for the branch to arrive wait for the reset as well. After both have ended,
+each of them runs once, and in their order.
+
+Each node installs the schedule of a reset on its own, so one of the two partitions can be in the new
+lifetime before the other. State of a newer lifetime than the new partition's node knows waits there
+until the node has installed the schedule. State whose lifetime the former partition's node has ended
+is not taken over, and the branch starts with a fresh guest.
+
+A reset does not wait for a branch whose start waits for memory either, since it may need that memory
+for its own fresh guests. The start is given up and begins again after the reset.
+
+The gate in phase 1 waits for the batches that a relay is handing over at that moment. When so many
+records wait for a moving branch that the processor takes no further batch, the gate waits for the
+move too. If that takes longer than `ENTITY_GATE_DEADLINE`, the reset fails and has changed nothing.
 
 ### Failure And Retry
 
@@ -992,6 +1045,12 @@ Nervix guarantees:
    latches or saves the instance that processes input.
 10. **Guest-state values are withheld.** No read carries a value a guest described: guest state is
     always sensitive.
+11. **A reset covers every branch of its scope.** Once it reported success, no branch runs with guest
+    state from before it, a branch that was moving to another partition included.
+12. **Accepted input waits for a reset.** What the processor's relays had accepted runs once and in
+    order after the reset. A reset refuses only messages that wait for a materialized dependency
+    ([Phases](#phases)), and input that reaches the owner while the reset [is
+    stopped](#input-during-a-reset).
 
 Nervix does not provide, and these limits apply:
 
@@ -1049,6 +1108,7 @@ every write back and a replica that declines every offer are harness-only faults
 | An evicted branch's save outlives it on its owner | `wasm_state_qualification.feature`: two branches are evicted at the branch limit, and each key that returns continues from the last save of its branch |
 | Saves, copies and answers in any order | The Shuttle checks of `ReplicatedWasmProcessorState`, `WasmCallbackHolds` and `PublishedGenerations`: writes reach the disk whole and in order, a replica fetches the save it was described, a branch holds at most two saves, a reset never shows an ended lifetime's save, and a held input is answered once |
 | No resurrection, no double reset | `wasm_state_reset.feature`: failover, retry, a lost reply across a leader change, an expired identity, rebinding, a reset that becomes ready while no copy can be made, an owner lost right after `READY`, and a reset branch that keeps running when another branch leaves its partition; the external chaos scenario [`wasm-reset-owner-loss`](./cluster-chaos.md): no count of the ended lifetime comes back |
+| A reset covers moving branches and keeps accepted input | `wasm_state_reset.feature`: a branch whose move ends while the reset is prepared, a branch that is still moving when the reset ends, and a record its relay accepted before the reset, each beside a sibling branch; the external chaos scenario [`reset-moving-keys`](./cluster-chaos.md#reset-moving-keys): resets of every branch while a partition count goes up and down under load, with a strict verdict; the Shuttle checks of `ProcessorPartitionMoves` and of a claim step: a branch's build gives way to a reset, a release refused during a reset is answered after it, and a step waits for its own node to apply a reset |
 | Recovery budget | `wasm_state_recovery.feature`: preserve, recover once, and a failed fresh initialization that spends the attempt across a restart |
 | Restart | `wasm_processor.feature`: guest state restored after a cluster restart and not resurrected by a returning former owner; `wasm_state_qualification.feature`: a reset committed but not usable across a cluster restart |
 | Large backup and restore | `backup_guest_saves.feature`: two 40 MiB branch saves on one and three nodes, bounded bulk capture, interrupted capture cleanup, exact restored bytes and the next guest callback |

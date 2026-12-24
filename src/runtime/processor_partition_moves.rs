@@ -8,7 +8,8 @@
 //!   parked input and claims, whether input or its key's holder asked for them; the tasks that read
 //!   catalogs, claim and forget keys; which stored lifecycle an installed claim and a holder's
 //!   forget each wait for, and what the claim does then; the forgets a restored unit still owes;
-//!   and the unit's published holdings.
+//!   which keys the unit neither gives away nor builds while a WASM state reset replaces their
+//!   guest state; and the unit's published holdings.
 //! - **Depends on.** The processor's branch tasks and registry, state placements, the runtime's
 //!   checkpoint transfer and store, which revision of the unit's lifecycle is stored, the branch
 //!   table the unit's partition publishes, the interconnect claim exchange and the unit's
@@ -41,17 +42,17 @@ use nervix_interconnect::{
 };
 use nervix_models::{
     DomainName, DomainNodeRef, DomainNodeUnitRef, HolderStart, ModelKind, ModelName, NodeRef,
-    PartitionEpochNumber, Timestamp, Unit,
+    PartitionEpochNumber, Timestamp, Unit, WasmStateResetScope,
 };
-use nervix_primitives::sync::{Arc, CancellationToken, DropGuard};
+use nervix_primitives::sync::{Arc, CancellationToken, DropGuard, watch};
 use nervix_recovery::NoReceiver as _;
 use tracing::{debug, error, warn};
 
 use super::{
     BranchKey, BranchRegistry, BranchScope, BranchTemplate, DomainClock,
     OwnershipHandoffFreezeWatch, ProcessorBranchLifetime, ProcessorBranchTask,
-    ProcessorNodeCommand, ProcessorRuntimeContext, RetainedStateOpening, Runtime, RuntimeStateKind,
-    RuntimeStatePlacement, WindowRecoveries,
+    ProcessorNodeCommand, ProcessorRuntimeContext, RetainedStateOpening, Runtime, RuntimeState,
+    RuntimeStateKind, RuntimeStatePlacement, WindowRecoveries,
     branch_lru_state::BranchLruSnapshotError,
     branch_runtime::branch_lru_placement,
     capacity_attempt::CapacityAttempt,
@@ -89,16 +90,16 @@ pub(super) enum ProcessorBranchSlot {
     /// installed it and asks this one to forget it. The forget is confirmed once a stored lifecycle
     /// no longer names the key.
     Released(ReleasedProcessorBranch),
-    /// A step of the unit that runs on a task of its own is changing the key's branch: stopping it
-    /// for a release, a forget, an expiry or an eviction, or replacing its lifetime for a WASM
-    /// reset. The step holds the branch's running slot, and the key keeps its lifetime and its
-    /// place here until the step ends and its supervisor applies what it did. Input for the key
-    /// waits for the step.
+    /// The key's branch is being changed. A step of the unit that runs on a task of its own stops it
+    /// for a release, a forget, an expiry or an eviction, and holds the branch's running slot until
+    /// it ends and its supervisor applies what it did. Or a WASM state reset replaces its guest,
+    /// from the start of the reset's preparation until the unit commits or aborts the reset. The key
+    /// keeps its lifetime and its place here meanwhile, and its input waits.
     Changing,
 }
 
 impl ProcessorBranchSlot {
-    /// The key's running branch, unless it was released or a step is changing it.
+    /// The key's running branch, unless it was released or is being changed.
     pub(super) fn live(&self) -> Option<&ProcessorBranchTask> {
         match self {
             Self::Live(task) => Some(task),
@@ -106,7 +107,7 @@ impl ProcessorBranchSlot {
         }
     }
 
-    /// Whether a step of the unit is changing the key's branch.
+    /// Whether a step of the unit, or a WASM state reset, is changing the key's branch.
     pub(super) fn is_changing(&self) -> bool {
         match self {
             Self::Changing => true,
@@ -154,23 +155,38 @@ impl ReleasedProcessorBranch {
         template: &BranchTemplate,
         key: &Option<BranchKey>,
     ) -> PartitionClaimOutcome {
-        if template.owner.node.kind == ModelKind::WasmProcessor
-            && let Ok(current) = context.runtime_handle.owner_state_placement_for_unit(
-                &context.domain,
-                RuntimeStateKind::WasmProcessor,
-                template.owner.node.kind,
-                ModelName::from(&template.owner.node.identifier),
-                template.owner.unit,
-                key.clone(),
-            )
-        {
-            let mut current_lifetime = self.clone();
-            current_lifetime
-                .checkpoints
-                .retain(|checkpoint| checkpoint.placement.state == current.state);
-            return current_lifetime.outcome();
-        }
-        self.outcome()
+        let Some(current) = current_guest_state(context, template, key) else {
+            return self.outcome();
+        };
+        let mut current_lifetime = self.clone();
+        current_lifetime
+            .checkpoints
+            .retain(|checkpoint| checkpoint.placement.state == current);
+        current_lifetime.outcome()
+    }
+}
+
+/// The guest state that this node keeps now for `key` in a WASM processor's unit, in the generation
+/// its schedule names. Absent for every other kind of processor, and while this node knows none.
+fn current_guest_state(
+    context: &ProcessorRuntimeContext,
+    template: &BranchTemplate,
+    key: &Option<BranchKey>,
+) -> Option<RuntimeState> {
+    if template.owner.node.kind != ModelKind::WasmProcessor {
+        return None;
+    }
+    let placement = context.runtime_handle.owner_state_placement_for_unit(
+        &context.domain,
+        RuntimeStateKind::WasmProcessor,
+        template.owner.node.kind,
+        ModelName::from(&template.owner.node.identifier),
+        template.owner.unit,
+        key.clone(),
+    );
+    match placement {
+        Ok(placement) => Some(placement.state),
+        Err(_) => None,
     }
 }
 
@@ -237,6 +253,18 @@ pub(super) enum ClaimProgress {
 }
 
 impl ClaimProgress {
+    /// The key whose claim this reports on. A catalog that was read, or keys a holder forgot, change
+    /// no branch of the unit and name none here.
+    pub(super) fn key(&self) -> Option<&BranchKey> {
+        match self {
+            Self::Located { key, .. } | Self::Claimed { key, .. } | Self::Recorded { key, .. } => {
+                Some(key)
+            }
+            Self::Built { install, .. } => Some(&install.key),
+            Self::CatalogRead(_) | Self::Forgotten { .. } => None,
+        }
+    }
+
     /// Whether this report brings a claimed key's branch into its unit, after which the key's holder
     /// is told to forget it.
     pub(super) fn installs_claimed_key(&self) -> bool {
@@ -291,6 +319,9 @@ pub(super) struct ProcessorPartitionMoves {
     may_owe_forgets: bool,
     /// The claims this unit began because a key's holder offered it.
     offers: OfferedClaims,
+    /// The scope whose guest state a WASM state reset is replacing in this unit, until the unit
+    /// commits or aborts the reset. The builds that go on beside the unit's commands follow it.
+    replaced: watch::Sender<Option<WasmStateResetScope>>,
     /// The parent of every install that waits beside the unit's commands, for capacity or for the
     /// end of the unit's ownership freeze, and of every claim step that waits for what can end its
     /// failure or for the end of a backup's copy of this node, so that the unit's stop, its handoff
@@ -357,6 +388,7 @@ impl ProcessorPartitionMoves {
             lifecycle: ClaimedLifecycle::new(),
             may_owe_forgets,
             offers: OfferedClaims::default(),
+            replaced: watch::channel(None).0,
             builds,
             _builds_end: builds_end,
         };
@@ -403,6 +435,65 @@ impl ProcessorPartitionMoves {
         if self.forgets.reopened(frozen) {
             self.publish();
         }
+    }
+
+    /// Follows a WASM state reset that replaces the guest state of `replaced` in this unit, from the
+    /// start of its preparation until the unit commits or aborts it.
+    ///
+    /// A key the reset covers stays where it is meanwhile: the unit gives it to no claimant, and
+    /// takes none in. The builds of such keys give way as the reset begins, and so does every
+    /// offered claim, so the reset waits for none of them. As the reset lets go, the unit publishes
+    /// its holdings again: that publication is what the claimants wait for that it refused.
+    pub(super) fn follow_reset(&mut self, replaced: Option<WasmStateResetScope>) {
+        self.replaced.send_replace(replaced);
+        if replaced.is_some() {
+            self.give_up_offered_claims();
+        } else {
+            self.publish();
+        }
+    }
+
+    /// Whether a WASM state reset is replacing the guest state of `key` in this unit.
+    fn is_replacing(&self, key: &Option<BranchKey>) -> bool {
+        let Some(scope) = *self.replaced.borrow() else {
+            return false;
+        };
+        scope.contains(key.as_ref().map(BranchKey::fingerprint).as_ref())
+    }
+
+    /// What is left to do for `claim`, a report on a key whose guest state a WASM state reset is
+    /// replacing here, once the unit commits or aborts the reset. A branch that was built is
+    /// dropped and built again then: it opened the state the reset replaces, and would keep the
+    /// memory it was built in while the reset waits for some. An offered claim ends here.
+    pub(super) fn set_aside(
+        &mut self,
+        context: &ProcessorRuntimeContext,
+        template: &BranchTemplate,
+        claim: ClaimProgress,
+    ) -> Option<ClaimProgress> {
+        let claim = self.end_unusable_offer(context, template, claim)?;
+        match claim {
+            ClaimProgress::Built { install, .. } => Some(install.asked_again()),
+            ClaimProgress::Located { .. }
+            | ClaimProgress::CatalogRead(_)
+            | ClaimProgress::Claimed { .. }
+            | ClaimProgress::Recorded { .. }
+            | ClaimProgress::Forgotten { .. } => Some(claim),
+        }
+    }
+
+    /// Takes the input that waits here for the claims of the keys in `scope`, for a unit that
+    /// refuses it. The claims go on, and settle like those that no input waits for.
+    pub(super) fn take_parked_in(
+        &mut self,
+        scope: WasmStateResetScope,
+        instances: &ProcessorBranches,
+    ) -> Vec<ProcessorBranchInput> {
+        let holdings = &self.holdings;
+        self.claimant.take_parked(
+            |key| scope.contains(Some(&key.fingerprint())),
+            |key| is_installed(holdings, instances, key),
+        )
     }
 
     /// Notes that this unit's lifecycle of `revision` is stored, whatever stored it, which settles
@@ -961,12 +1052,14 @@ impl ProcessorPartitionMoves {
                 offer,
             } => {
                 // The key's input stays parked until the task has built and installed its branch.
+                let opens = current_guest_state(context, template, &Some(key.clone()));
                 return ClaimProgressOutcome {
                     released,
                     install: Some(ClaimedBranchInstall {
                         key,
                         incarnation,
                         last_activity,
+                        opens,
                         settlement: InstallSettlement::Claimed { origin },
                         offer,
                     }),
@@ -985,7 +1078,17 @@ impl ProcessorPartitionMoves {
                     "partition claim failed for good; the key's input stays parked"
                 );
             }
-            ClaimProgress::Built { install, built } => {
+            ClaimProgress::Built { mut install, built } => {
+                let current = current_guest_state(context, template, &Some(install.key.clone()));
+                if install.opens != current {
+                    // A WASM state reset replaced the key's guest state since the build began, so
+                    // the branch is built again, from what this node keeps now.
+                    install.opens = current;
+                    return ClaimProgressOutcome {
+                        released,
+                        install: Some(install),
+                    };
+                }
                 released = self.finish_install(context, template, instances, install, *built);
             }
             ClaimProgress::Recorded { key, holder } => {
@@ -1031,12 +1134,14 @@ impl ProcessorPartitionMoves {
         if let Some(slot) = slot
             && let ProcessorBranchSlot::Released(retained) = slot.as_ref()
         {
+            let opens = current_guest_state(context, template, &Some(key.clone()));
             return ClaimProgressOutcome {
                 released,
                 install: Some(ClaimedBranchInstall {
                     key,
                     incarnation: retained.incarnation,
                     last_activity: retained.last_activity,
+                    opens,
                     settlement: InstallSettlement::Located { holder },
                     offer,
                 }),
@@ -1136,8 +1241,7 @@ impl ProcessorPartitionMoves {
     /// it is missing. A key that is still located or claimed is held elsewhere, or is held here
     /// from before its location was confirmed.
     fn has_installed(&self, instances: &ProcessorBranches, key: &BranchKey) -> bool {
-        let key = Some(key.clone());
-        instances.contains_key(&key) && !self.holdings.needs_confirmation(&key)
+        is_installed(&self.holdings, instances, key)
     }
 
     /// Whether a claim installed its key's branch and still waits for a stored lifecycle.
@@ -1273,6 +1377,7 @@ impl ProcessorPartitionMoves {
             key,
             incarnation,
             last_activity,
+            opens: _,
             settlement,
             offer,
         } = install;
@@ -1361,6 +1466,9 @@ impl ProcessorPartitionMoves {
     /// unit's commands, so the unit keeps answering them, and taking its other keys' input, while
     /// it waits. The key's input stays parked until that report installs the branch, and the end
     /// of these moves ends the wait.
+    ///
+    /// A WASM state reset that covers the key ends the build, and with it the build's place in line
+    /// for capacity, which the reset itself may wait for. The build is asked for again then.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1375,16 +1483,25 @@ impl ProcessorPartitionMoves {
         attempt: CapacityAttempt<ClaimedBranchBuild>,
     ) {
         let commands = self.commands.clone();
+        let mut replaced = self.replaced.subscribe();
         let build = self
             .builds
             .child_token()
             .run_until_cancelled_owned(async move {
-                let built = attempt.outcome().await;
-                commands
-                    .send(ProcessorNodeCommand::PartitionClaim(ClaimProgress::Built {
+                let built = nervix_primitives::select! {
+                    biased;
+                    () = until_replaced(&mut replaced, &install.key) => None,
+                    built = attempt.outcome() => Some(built),
+                };
+                let progress = match built {
+                    Some(built) => ClaimProgress::Built {
                         install,
                         built: Box::new(built),
-                    }))
+                    },
+                    None => install.asked_again(),
+                };
+                commands
+                    .send(ProcessorNodeCommand::PartitionClaim(progress))
                     .await
                     .means_shutdown("processor unit awaiting a claimed branch's build");
             });
@@ -1450,6 +1567,36 @@ impl ProcessorPartitionMoves {
             inputs.extend(parked);
         }
         inputs
+    }
+}
+
+/// Whether a unit whose branches are `instances` has the branch of `key`, and nothing about the key's
+/// location is left to confirm in `holdings`.
+fn is_installed(
+    holdings: &HoldingsTracker,
+    instances: &ProcessorBranches,
+    key: &BranchKey,
+) -> bool {
+    let key = Some(key.clone());
+    instances.contains_key(&key) && !holdings.needs_confirmation(&key)
+}
+
+/// Resolves once a WASM state reset replaces the guest state of `key` in the unit whose moves publish
+/// `replaced`; never once those moves have ended.
+async fn until_replaced(
+    replaced: &mut watch::Receiver<Option<WasmStateResetScope>>,
+    key: &BranchKey,
+) {
+    let key = key.fingerprint();
+    let ended = replaced
+        .wait_for(|scope| match scope {
+            Some(scope) => scope.contains(Some(&key)),
+            None => false,
+        })
+        .await
+        .is_err();
+    if ended {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -1520,6 +1667,9 @@ pub(super) struct ClaimedBranchInstall {
     key: BranchKey,
     incarnation: u64,
     last_activity: Timestamp,
+    /// The WASM guest state this node kept for the key as the build was asked for, if the processor
+    /// keeps any. What was built from it is not installed once a reset replaced it.
+    opens: Option<RuntimeState>,
     settlement: InstallSettlement,
     offer: Option<TakenOffer>,
 }
@@ -1539,6 +1689,34 @@ pub(super) type ClaimedBranchBuild =
     error_stack::Result<PreparedProcessorBranch, ProcessorBranchTaskError>;
 
 impl ClaimedBranchInstall {
+    /// The report that asked for this install, which asks for it again.
+    fn asked_again(self) -> ClaimProgress {
+        let Self {
+            key,
+            incarnation,
+            last_activity,
+            opens: _,
+            settlement,
+            offer,
+        } = self;
+        match settlement {
+            InstallSettlement::Located { holder } => ClaimProgress::Located {
+                key,
+                result: Ok(holder),
+                offer,
+            },
+            InstallSettlement::Claimed { origin } => ClaimProgress::Claimed {
+                key,
+                result: Ok(ClaimedKey::Installed {
+                    origin,
+                    incarnation,
+                    last_activity,
+                }),
+                offer,
+            },
+        }
+    }
+
     /// Whether the key's holder asked for the claim, so its build goes on beside the unit's other
     /// work from its start.
     pub(super) fn is_offered(&self) -> bool {
@@ -1601,6 +1779,10 @@ pub(super) enum HolderStepStart {
 /// the slot stays until no partition's table names the branch any more. Both are idempotent.
 /// Stopping a running branch is a step of its own beside the unit's loop: the key's slot changes
 /// meanwhile, and the step is answered once it has ended.
+///
+/// While a WASM state reset replaces the guest state of a key's branch, the unit is not ready for a
+/// step of that key, whose claimant asks again once the reset let go of the branch. A key that the
+/// unit released already, or does not hold, is answered all the same: its reset lies elsewhere.
 ///
 /// A unit that a planned move has frozen refuses a forget, because its next owner starts from the
 /// lifecycle the move captured, which still names the key. A release is answered all the same:
@@ -1668,6 +1850,12 @@ pub(super) fn begin_holder_step(
         return HolderStepStart::Answered;
     };
     match slot.as_ref() {
+        ProcessorBranchSlot::Live(_) | ProcessorBranchSlot::Changing
+            if moves.is_replacing(&request.key) =>
+        {
+            request.refuse(RemoteOperationFailure::not_ready(subject()));
+            HolderStepStart::Answered
+        }
         ProcessorBranchSlot::Changing => behind_running_step(request, subject()),
         ProcessorBranchSlot::Released(released) => {
             match request.step {
@@ -1703,10 +1891,6 @@ pub(super) fn begin_holder_step(
                 reply.answer(Ok(moves.await_forgotten(instances)));
                 return HolderStepStart::Answered;
             }
-            let in_reset = match (steps.reset_scope(), request.key.as_ref()) {
-                (Some(scope), key) => scope.contains(key.map(BranchKey::fingerprint).as_ref()),
-                (None, _) => false,
-            };
             let takes_step = match request.step {
                 HolderStep::Release {
                     time: PartitionReleaseTime::AtRest,
@@ -1718,7 +1902,7 @@ pub(super) fn begin_holder_step(
                 }
                 | HolderStep::Forget(_) => steps.takes_branch_step(),
             };
-            if !takes_step || in_reset {
+            if !takes_step {
                 return behind_running_step(request, subject());
             }
             instances.replace_state(&request.key, ProcessorBranchSlot::Changing);
@@ -1994,6 +2178,10 @@ impl Runtime {
     /// Claims `key` for the claimant `subject` names: asks its holder to release it at `time`, fetches each
     /// released checkpoint over the bulk pool and installs it under the claimant's placement as
     /// that placement's newest revision.
+    ///
+    /// WASM guest state moves only within one generation. What a reset that this node applied
+    /// replaced stays behind, so the key's guest begins afresh. State from a reset that only the
+    /// holder's node applied so far fails the claim until this node applied it too.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -2047,6 +2235,26 @@ impl Runtime {
                 .change_context_lazy(|| PartitionClaimError::Install {
                     branch: BranchScope::from(&branch),
                 })?;
+            if let RuntimeState::WasmProcessor {
+                generation: released,
+                ..
+            } = holder_placement.state
+                && let RuntimeState::WasmProcessor {
+                    generation: current,
+                    ..
+                } = target.state
+            {
+                match released.cmp(&current) {
+                    std::cmp::Ordering::Less => continue,
+                    std::cmp::Ordering::Equal => {}
+                    std::cmp::Ordering::Greater => {
+                        return Err(Report::new(PartitionClaimError::UnappliedReset {
+                            unit: subject.holder,
+                            branch: BranchScope::from(&branch),
+                        }));
+                    }
+                }
+            }
             let receive = || {
                 self.receive_released_checkpoint_into(
                     &holder_owner,
