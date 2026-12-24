@@ -947,6 +947,13 @@
           "run": ["crowded-relays"]
         },
         {
+          "id": "many-rows",
+          "shard": 9,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Node Memory 38",
+          "run": ["many-rows"]
+        },
+        {
           "id": "inferencer-errors",
           "shard": 18,
           "budget_minutes": 8,
