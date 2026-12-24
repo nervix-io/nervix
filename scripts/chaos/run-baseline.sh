@@ -3359,7 +3359,7 @@ elif [[ "${scenario}" == repartition ]]; then
         scenario_topic_partitions[chaos_profile_input]=12
     fi
 elif [[ "${scenario}" == endpoints ]]; then
-    scenario_topics=(chaos_edge_primary_http chaos_edge_peer_http chaos_edge_frames)
+    scenario_topics=(chaos_edge_primary_http chaos_edge_frames)
 elif [[ "${scenario}" == lifetimes ]]; then
     # chaos_life_late_output is missing on purpose until the scenario provisions it.
     scenario_topics=(chaos_life_input chaos_life_profile_input chaos_life_expiring_input
@@ -3677,21 +3677,14 @@ if [[ -n "${restore_guest_bytes}" ]]; then
 fi
 domain_cli_command 'START;' >"${artifact_dir}/public/start-domain.txt" 2>&1
 if [[ "${scenario}" == endpoints ]]; then
-    # Two domains declare the same VHOST host and HTTP endpoint path, each with its own output
-    # topic: the peer installs the primary's fixture with its own topic name. The primary also
-    # serves the WebSocket endpoint.
-    for endpoint_domain in chaos_edge_primary chaos_edge_peer; do
-        cli_command "CREATE UNPACED DOMAIN ${endpoint_domain};" \
-            >"${artifact_dir}/public/create-domain-${endpoint_domain}.txt" 2>&1
-        endpoint_fixture="$(<"${script_dir}/fixtures/endpoints.plexus")"
-        run_cli "${endpoint_domain}" "${endpoint_fixture//chaos_edge_primary_http/${endpoint_domain}_http}" \
-            >"${artifact_dir}/public/configure-endpoints-${endpoint_domain}.txt" 2>&1
-    done
+    # The endpoint domain serves the HTTP endpoint and the WebSocket endpoint of its VHOST.
+    cli_command 'CREATE UNPACED DOMAIN chaos_edge_primary;' \
+        >"${artifact_dir}/public/create-domain-chaos_edge_primary.txt" 2>&1
+    run_cli chaos_edge_primary "$(<"${script_dir}/fixtures/endpoints.plexus")" \
+        >"${artifact_dir}/public/configure-endpoints-chaos_edge_primary.txt" 2>&1
     run_cli chaos_edge_primary "$(<"${script_dir}/fixtures/endpoints-websocket.plexus")" \
         >"${artifact_dir}/public/configure-endpoints-websocket.txt" 2>&1
-    for endpoint_domain in chaos_edge_primary chaos_edge_peer; do
-        run_cli "${endpoint_domain}" 'START;' >"${artifact_dir}/public/start-domain-${endpoint_domain}.txt" 2>&1
-    done
+    run_cli chaos_edge_primary 'START;' >"${artifact_dir}/public/start-domain-chaos_edge_primary.txt" 2>&1
 fi
 if [[ "${scenario}" == binding-endpoints ]]; then
     cli_command 'CREATE UNPACED DOMAIN chaos_binding;' \

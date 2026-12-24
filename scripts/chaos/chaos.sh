@@ -199,9 +199,9 @@ repartition  The stateful graph's partition count changes while every moving key
              partitions); --state-replicas 0 with a declared holder-crash loses the holders' state
              --growth together (default) grows both Kafka sources at once; sequential grows them one
              after the other, and the fault and its restart land while their counts disagree
-endpoints  HTTP intake under MODE ACK through every node's listener into two domains that share one
-           host and path, one domain withdrawn and bound again, a WebSocket kept open across the
-           replacement of its source, then one fault while intake continues
+endpoints  HTTP intake under MODE ACK through every node's listener into one domain's endpoint, a
+           WebSocket kept open across the replacement of its source, then one fault while intake
+           continues
            faults: none (default), owner-crash, owner-partition, cluster-restart
            topologies: one-node (--nodes 1: none, cluster-restart), three-node (--nodes 3, default)
 binding-endpoints  Typed Python-package producer/consumer through node faults

@@ -902,9 +902,13 @@ The concurrent map inventory records their lifecycle registration, observation a
 ### Server endpoint intake
 
 `EndpointIntakeRoutes` owns one immutable table. It holds the published routes by host and path,
-each with the definition of every domain that declares it and the seats of the ingestors it reaches.
-Beside them it holds every seat whose ingestor goes on, whether a route shows it or not, with the
-definition its connections opened under. Definitions and seats change apart. A revision publishes
+each with the one domain that owns it, that domain's definition and the seats of the ingestors it
+reaches, all of them that domain's. A hostname belongs to one domain, so a revision declares each
+host and path for one domain; where state from before that rule holds two, the first in name order
+owns the route, and a route that stays as it was keeps its owner. Beside the routes the table holds
+every seat whose ingestor goes on, whether a route shows it or not, with the definition its
+connections opened under. A seat goes on a route only once the route's owner is the ingestor's
+domain. Definitions and seats change apart. A revision publishes
 what all domains of the node declare in one step, at the end of the pass over them, and an
 ingestor's bind, hand-over or end changes the ingestor's own seats. The table derives from both
 what a route reaches. No route keeps a seat its definition no longer names, and no teardown, retry
@@ -936,7 +940,7 @@ a pass succeeds. All other routes follow the revision at once.
 
 Endpoint definitions carry `EndpointKind` through activation and route publication. Its WebSockets
 variant carries the optional prepared signaling protocol, and request classification derives from
-that same kind. A retained route therefore retains its selected kind and signaling allocation
+that same kind. A retained route therefore retains its owner's kind and signaling allocation
 alongside the seats of the ingestors it reaches. The route-table and acknowledgement Shuttle checks
 construct these typed definitions and exercise their publication and intake owners.
 

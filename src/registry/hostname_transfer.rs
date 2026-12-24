@@ -64,7 +64,7 @@ pub(crate) struct ServedHostnames {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HeldHostname {
     /// The domains the hostname passes between. The routes they have stay until the node switches
-    /// the hostname, while a domain that shares it and stays on it follows the revision.
+    /// the hostname.
     pub(crate) parties: BTreeSet<DomainName>,
     /// The ingestors that answered the hostname when the revision was planned. The routes that stay
     /// reach no other ingestor of a party.

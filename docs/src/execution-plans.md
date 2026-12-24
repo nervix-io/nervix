@@ -471,9 +471,11 @@ owns a cut's refusal and resumption after its pause commits beyond that deadline
 ### Hostnames That Pass Between Domains
 
 A hostname can pass from one domain to another. Say `orders` drops the VHOST of `shop.example.com`
-with its endpoints and ingestors, and `billing` starts with a VHOST of the same name. These are two
-changes, but a node often installs both at once: it was away for a while, or the second one committed
-while it was still installing something else. The node goes through its domains one after another, and
+with its endpoints and ingestors, and `billing` starts with a VHOST of the same name. A hostname
+belongs to one domain, so `billing` can declare it only once `orders` released it
+([Ingestors](./ingestors.md)). These are two changes, but a node can install both at once, for
+example when it was cut off for a while and the cluster went on without it. The node goes through
+its domains one after another, and
 the ingestors of `billing` start only in the activation, after every node prepared the revision. In
 between, a request must find every path of `orders` or every path of `billing`, never some of each and
 never none. So the node hands the hostname over in four steps.
