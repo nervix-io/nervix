@@ -245,7 +245,7 @@ async fn snapshot_task(
             }
             SnapshotStep::Request => {
                 state
-                    .request_publication(&requests)
+                    .request_publication(Some(&requests))
                     .await
                     .discarded("a branch that ends answers no request, and stops this task next");
             }

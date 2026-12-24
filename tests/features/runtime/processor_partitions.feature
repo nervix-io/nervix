@@ -344,10 +344,7 @@ Feature: Partitioned processors and generators
       state reset reason: TRANSACTION
       state reset readiness: READY
       """
-    And within "10s" SHOW WASM PROCESSOR "counting_guest" STATE on the leader node contains
-      """
-      stage=REPLICA_CONFIRMED required_replicas=<replica_count> confirmed_replicas=<replica_count>
-      """
+    And within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have their newest revision on disk and on <replica_count> replicas
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"eta","sequence":2}
@@ -379,10 +376,7 @@ Feature: Partitioned processors and generators
       state reset reason: TRANSACTION
       state reset readiness: READY
       """
-    And within "10s" SHOW WASM PROCESSOR "counting_guest" STATE on the leader node contains
-      """
-      stage=REPLICA_CONFIRMED required_replicas=<replica_count> confirmed_replicas=<replica_count>
-      """
+    And within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have their newest revision on disk and on <replica_count> replicas
 
     Examples:
       | cluster_size | replica_count | owners |

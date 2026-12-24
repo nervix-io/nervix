@@ -39,7 +39,18 @@ use serde::{Deserialize, Serialize};
 /// Every form of the type is decoded through the bounds check: the serde form through its fields,
 /// the archived form through the same check.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Archive, RkyvSerialize,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
 )]
 #[serde(try_from = "DecimalTypeFields", into = "DecimalTypeFields")]
 pub struct DecimalType {

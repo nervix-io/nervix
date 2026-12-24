@@ -181,7 +181,7 @@ A backup captures each domain at one cut, in sequence, and records which kind it
 | --- | --- | --- |
 | Quiesced | A running or paused domain, by default | Every input acknowledged before the cut is reflected in the archive and no admitted work remained at the cut. Inputs that were not acknowledged are redelivered by acknowledged ingestors after a restore, or lost for ingestors without acknowledgements, exactly as after a restart. The cut records when it engaged and released and what intake buffered, dropped and rejected meanwhile. |
 | Stopped | A stopped domain | The domain's stored checkpoints, read from one database snapshot on each owner. The domain needs no pause. |
-| Live | `WITHOUT PAUSE`, whatever the domain's status | The latest published checkpoints, captured without pausing a running domain: what a `SIGKILL` restart would recover. State and configuration need not be from one quiesced moment. |
+| Live | `WITHOUT PAUSE`, whatever the domain's status | The latest published checkpoints, captured without pausing a running domain: at least what a `SIGKILL` restart would recover. A WASM guest's save is its newest one, taken after the Kafka offsets the same owner captured. State and configuration need not be from one quiesced moment, but all of it belongs to one schedule of the domain: a domain that changes while its owners read it [is captured again](#the-live-cut). |
 | Configuration only | `WITHOUT STATE` | Models, the domain record and resources, with no state sections. |
 
 A quiesced cut and a stopped cut hold the domain's replicated mutation lease, owned by the backup's
@@ -201,8 +201,9 @@ materialized generations a quiesced cut taken just before the stop held.
 A quiesced cut freezes a domain for one drain and one publication round, and the transfer happens
 after the freeze ends. The leader's backup coordinator runs it in this order:
 
-1. **Budget.** The cut's deadline is the statement's `TIMEOUT`, or the 60-second domain drain
-   timeout when none is given, counted from before the lease wait.
+1. **Budget.** The cut's deadline is the statement's `TIMEOUT`, or the cluster's
+   `DOMAIN_DRAIN_TIMEOUT`, 30 seconds by default, when none is given, counted from before the lease
+   wait.
 2. **Tenure and lease.** The coordinator records its leader tenure, then acquires the domain's
    mutation lease for the execution. While another command holds it, the coordinator waits for
    the committed change that lets it try and writes no requests into the log. The same execution
@@ -328,14 +329,64 @@ client's download rate lengthens a freeze.
 
 ### The Capture Fence
 
-Branch lifecycle publications, Kafka offset commits and WASM checkpoints register on a per-domain
+Branch lifecycle publications, Kafka offset commits and WASM guest saves register on a per-domain
 generation before they change what they have published. When a quiesced capture starts on an owner,
-it closes that generation and waits for every publisher registered before the close to leave; a
-publisher that arrives afterwards waits for the next generation. Every publication that registered
-before the cut therefore completes into the database view the cut opens, and none that registered
-after it can change that view. A live capture does not close the generation. [Data-Plane
-Concurrency](./data-plane-concurrency.md) defines the fence's orderings; its Loom models are listed
-under [Qualification Evidence](#qualification-evidence).
+it closes that generation in an instant in which no publisher is registered; a publisher that
+arrives afterwards waits for the next generation. Every publication that registered before the cut
+therefore completes into the database view the cut opens, and none that registered after it can
+change that view. A guest's save registers before the guest is asked for it, because the rows of the
+callback it follows are already on their way: the cut waits for a guest that is saving, and archives
+it from after those rows. A live capture does not close the generation.
+
+The generation stays open for as long as the capture waits. A publisher can have to wait itself
+before it leaves: a guest that is saving gives its worker thread up when it runs for long or needs
+memory, and the owner of a parametrizer partition waits for its followers on other nodes. If the
+capture kept every new publisher out meanwhile, they would hold the worker threads they wait on, and
+with every worker held the one publisher it waits for could never leave. The wait ends with the
+cut's budget. A capture whose cut has ended can go on reading for a moment, and the next capture
+waits until it has opened the generation again.
+
+Two publications would make the archive wrong if they entered while the capture waits. They wait
+until its cut has ended, and give their worker thread up for that:
+
+- **The save of a guest that had not begun it.** The owner's windows have published their rows for
+  the cut by then, and a window's timer can still hand a result on. A guest that counted this result
+  would lie in the archive beside the rows it was made of.
+- **A parametrizer partition that lets a [moved key](./partitioned-branches.md#repartitioning) go.**
+  The key's new partition may have been captured on its own node before the key arrived there.
+
+[Data-Plane Concurrency](./data-plane-concurrency.md) defines the fence's orderings; its Loom models
+are listed under [Qualification Evidence](#qualification-evidence).
+
+## The Live Cut
+
+A cut `WITHOUT PAUSE` holds nothing, so its domain can change while its owners read it: a branch is
+reset, a unit moves to another node, the domain stops. An owner that applied such a change stages
+what it finds then. That can be the state of a lifetime that ended, an older copy of a unit that
+moved away, or nothing of a materialized relay whose rows left the node's memory. Or the owner
+fails, because the task it asks has ended.
+
+The coordinator therefore compares the domain before and after its owners read it:
+
+1. It reads the domain's committed records: the domain's own state, the revision of its models, and
+   for every placed unit the revision of its record and of its ownership. After them it reads the
+   configuration the archive will hold.
+2. It asks every scheduled state owner to capture, and waits until all of them answered or failed.
+3. It confirms the records through the leader's strict read, the one a [restarted
+   node](./shutdown.md#recovered-ownership-is-fenced) waits for. An owner can apply a change before
+   the coordinator does, and this read covers everything any owner had applied.
+4. When the records are still the same, every owner read the domain as one schedule places it. The
+   cut is complete, or it fails because an owner failed. A key on its way to its new partition is
+   not in these records, so a live cut taken while a [partition count
+   changes](./partitioned-branches.md#repartitioning) can [miss one](#guarantees-and-limits).
+5. When a record differs, nothing the owners answered counts, a failure included. The coordinator
+   has every owner it asked release what it staged, and starts again at the first step.
+
+All attempts share one budget, the cluster's `DOMAIN_DRAIN_TIMEOUT`, since `TIMEOUT` belongs to a
+quiesced cut. A domain that changes during every attempt until the budget ends fails the backup,
+which names the last change beneath the timeout. A write that moves nothing, such as a new label or
+a replica assigned to another node, repeats the capture as well. A coordinator that loses its
+leadership during the read leaves the backup to the next leader, as in every other step.
 
 ### Keys That Move During The Cut
 
@@ -373,7 +424,8 @@ pause does not wait for the keys that still have to move.
 An archive can hold a key in both units for this reason. A restore keeps the copy in the key's own
 unit, as [State Installation](#state-installation) describes. [Data-Plane
 Concurrency](./data-plane-concurrency.md#partition-transitions-and-key-claims) owns the steps of a
-claim. A cut `WITHOUT PAUSE` has no such hold.
+claim. A cut `WITHOUT PAUSE` has no such hold, and [Guarantees And Limits](#guarantees-and-limits) says
+what it can miss.
 
 ## Capture On The Owners
 
@@ -392,17 +444,16 @@ a reingestor or a processor, a materialized relay, a deduplicator keyspace or a 
 reorderer holds are the one state of a branch task that is replicated and not captured: after a
 restore their source sends again every row it was not answered for, so an archived row would come
 out twice. [Graceful Lifecycle 05](https://app.clickup.com/t/86bd1jrzn) archives them together with
-their acknowledgements. A live cut
-holds no lease, so the schedule can move a placement while it runs; it sends the request to every
-other live node that runs graphs as well, and each owner stages what its own applied schedule
-assigns it. A node that [runs no graph](./control-plane.md#a-node-that-runs-no-graph) has applied no
-schedule and is asked only as a scheduled state owner, whose refusal then fails the cut. A cut
-whose scheduled state owner the cluster does not report live fails, naming the domain, the entity
-and the node, and so does a cut whose schedule places such an entity on no node, naming the domain
-and the entity; neither assembles an archive without that state. A remote request's deadline is
-what remains of the cut's budget, because staging a domain's state takes as long as that state is
-large. A live cut's owners receive the default 60-second budget. The coordinator's own share of a
-stopped or live capture runs without a deadline.
+their acknowledgements. Each owner stages what its own applied schedule assigns it, at the cut
+revision or, for a [live cut](#the-live-cut), at a later one. A cut whose scheduled state owner the
+cluster does not report live fails, naming the domain, the entity and the node, and so does a cut
+whose schedule places such an entity on no node, naming the domain and the entity; neither assembles
+an archive without that state. A node that [runs no
+graph](./control-plane.md#a-node-that-runs-no-graph) has applied no schedule, so a cut that needs
+state from it fails with its refusal. A remote request's deadline is what remains of the cut's
+budget, because staging a domain's state takes as long as that state is large. The coordinator's
+own share of a stopped or live capture is not cut off at the budget, but a cut whose share ends
+after it fails.
 
 An owner accepts a capture only from the current leader. It waits to apply the cut revision, with
 no bound of its own because the cut's budget bounds the whole capture, brings its runtime plan
@@ -418,33 +469,40 @@ Each deduplicator and window branch publishes on that request: a deduplicator it
 window its retained rows when they changed. The archive records a quiesced cut's window as a final
 copy, because the drained domain gave the window nothing to confirm after it; a live or stopped
 capture archives the copy kind the branch last published, final or running with the domain time it
-was published at. A WASM branch publishes nothing and its guest is not
-asked to save: the checkpoint that completed its last callback already holds its guest state on the
-owner and on every replica it named, so the cut archives that save as the state store holds it.
-Saving the guest again would hold the frozen domain while the new save reached those replicas.
-A live capture requests publication only from inferencer primaries, including their current branch
-lifecycles, so newly active branches do not depend on the periodic snapshot interval. Intake keeps
-running and those branch publications need not describe one quiesced moment.
-Capture then runs as one storage job:
+was published at. A WASM branch publishes nothing for the cut and its guest is not asked to save:
+the save that ended its last callback is already its newest one, and the cut takes it from the state
+store when that holds it and from the owner's memory otherwise. A live capture requests publication
+only from inferencer primaries, including their current branch lifecycles, so newly active branches
+do not depend on the periodic snapshot interval. Intake keeps running and those branch publications
+need not describe one quiesced moment. Capture then runs as one storage job:
 
 1. A quiesced capture closes the domain's capture fence.
 2. Every Kafka offset state and branch lifecycle checkpoint assigned to the node is sealed into the
    state store and synchronized to disk. A lifecycle that has not published its first checkpoint
    contributes none.
-3. One database snapshot lists the domain's checkpoints by placement and stored size without reading
-   their payloads; WASM guest saves are already durable in it. Everything the capture reads later
-   comes from this snapshot, however late it is read.
-4. A branch lifecycle is read only when a WASM, deduplicator, window or inferencer branch of its entity needs a
+3. One database snapshot lists the domain's checkpoints, except the WASM guests' own, by placement
+   and stored size without reading their payloads. Everything the capture later reads from the store
+   for them comes from this snapshot, however late it is read.
+4. Only then does the cut read the guests. It keeps the newest save of every WASM branch whose save
+   the store does not hold yet, by sharing it with the branch, and lists the stored saves in a second
+   database snapshot. An input's offset moves only after its guest has saved, so a save is never
+   older than an offset the same owner captured, also when a live cut lets both go on meanwhile. A
+   save that leaves memory between the two reads is stored by then, so the second snapshot holds it.
+5. A branch lifecycle is read only when a WASM, deduplicator, window or inferencer branch of its entity needs a
    typed key, one lifecycle at a time, and only the needed keys are kept. A branch its lifecycle no
    longer holds was evicted and contributes nothing, even when its checkpoint remains for local
    reappearance.
-5. A running or paused domain contributes the deduplicator keyspaces, windows and inference tensors its branch tasks
+   A guest in memory names its branch itself, so a live cut also takes the save of a branch that is
+   too new for the lifecycle it read.
+6. A running or paused domain contributes the deduplicator keyspaces, windows and inference tensors its branch tasks
    published, each superseding its stored checkpoint, and the fresh materialized relay generations
    it captures under each relay's assignment barrier. A stopped domain contributes stored
-   checkpoints only, materialized relays included. The copies a correlator's branches saved are
-   among the stored checkpoints, and no capture selects them: the declaration of that state leaves it
-   out of the archive until [Graceful Lifecycle 06](https://app.clickup.com/t/86bd1jt22).
-6. Each selected state becomes archive sections in node staging, one checkpoint at a time.
+   checkpoints only, materialized relays included.
+   A guest save the cut kept in step 4 supersedes its stored checkpoint. The copies a correlator's
+   branches saved are among the stored checkpoints, and no capture selects them: the declaration
+   of that state leaves it out of the archive until
+   [Graceful Lifecycle 06](https://app.clickup.com/t/86bd1jt22).
+7. Each selected state becomes archive sections in node staging, one checkpoint at a time.
 
 The cut keeps what it captured while it stages it, and staging takes more of the same memory
 classes, so the cut and its staging are one attempt within an owner's shares of `restore_metadata`
@@ -464,7 +522,7 @@ their own.
 | State | How it becomes sections |
 | --- | --- |
 | Inferencer tensors | Current inference routes provide immutable published generations. The cut freezes one generation per active lifecycle key, superseding its stored checkpoint. Quiesced and live captures request the scheduled primary's branch checkpoint, publishing its current session and lifecycle without running the model; live capture keeps intake running and retains crash-consistent semantics. Stopped cuts read the selected native checkpoint under bounded admission. Capture projects shapes and streams exact F32 bits into `state.bin`; its descriptor records the same publication revision and incarnation with the staged length/digest. The archive exposes no native snapshot frame. |
-| WASM guest save | The save stays in the cut's snapshot until its scheduled generation has been checked, so a superseded save is never opened. The storage job records a segmented header's bounded size, and staging admission uses that size without a database read on an async worker. Saves are opened one at a time: the inline checkpoint conversion is charged to `restore_metadata`, and the raw bytes stream into a quota-owned staged section under a bulk working charge of two persisted 64 KiB checkpoint segments beside the staged writer's output buffer, 192 KiB at the default bulk chunk, so neither another save nor an encoded guest section is held whole during the write. One read supplies the bytes and the descriptor's revision, and the staged writer seals the section's actual length and digest. |
+| WASM guest save | The save stays in the cut's snapshot until its scheduled generation has been checked, so a superseded save is never opened. The storage job records a segmented header's bounded size, and staging admission uses that size without a database read on an async worker. Saves are opened one at a time: the inline checkpoint conversion is charged to `restore_metadata`, and the raw bytes stream into a quota-owned staged section under a bulk working charge of two persisted 64 KiB checkpoint segments beside the staged writer's output buffer, 192 KiB at the default bulk chunk, so neither another save nor an encoded guest section is held whole during the write. One read supplies the bytes and the descriptor's revision, and the staged writer seals the section's actual length and digest. A save the cut kept from memory streams from there under the bulk working charge alone, and the cut lets go of it once its section is staged; a branch that saves again meanwhile holds one more save until then. |
 | Kafka offsets and branch lifecycle | The checkpoint is read once into an aligned allocation charged to `restore_metadata`, its entries convert one at a time, and the record streams through the staged writer's output buffer, one resolved bulk chunk charged to `bulk`, into a staged file that seals its exact length and digest. Serializer scratch of one resolver per entry is charged beside it. Each section reserves the 64 MiB record limit of node staging while it is written. |
 | Materialized relay | Shared Arrow row views, typed branch keys, per-row watermarks, revision, ownership fence and branch generation, taken under the relay's assignment barrier with at most 8 MiB of row metadata charged first. Capture reads the entries current at the cut, including updates since the periodic snapshot, and never waits for that interval; a live capture takes the same complete generation under the barrier. An empty relay contributes an explicit empty generation. A stopped relay is read from its stored checkpoint view, one bounded group at a time, retaining the original Arrow bytes. |
 | Deduplicator keyspace and window | Every key with its first-seen time and the branch incarnation the keys belong to, or every retained row with its aggregate arguments, admission sequence, watermarks and branch incarnation, every linear histogram's pending delayed removals and the window's copy kind, written as an rkyv descriptor beside bounded Arrow groups. A branch with no live publication on its owner, an inactive window with a sealed publication included, contributes its stored checkpoint. |
@@ -515,10 +573,10 @@ sending process:
 | Operation | Direction and form | Pool and subquota | Deadline | What the receiver checks |
 | --- | --- | --- | --- | --- |
 | Drain | The coordinator to every live node and every node the schedule assigns the domain's work to, all at once, one question per node and step, over the [drain exchange](interconnect.md#drain-exchange) that carries every question to a peer in one stream; the coordinator answers itself in-process | Management, Progress | The cut's deadline ends every question; a question waits for its node for as long as the node lives | The node takes the question once it sees the sender lead, and holds it until it does. Without installing runtime state, which the pause already applied, it announces its admitted work at the quiet step until the coordinator withdraws the question, starting force-flush generations to release what it holds, answers the confirm step once the confirming generation it starts finished, and the still-quiet step with what it holds then. |
-| Capture | The coordinator to every scheduled state owner, and for a live cut every other live node that [runs graphs](./control-plane.md#a-node-that-runs-no-graph) too, concurrently; the coordinator answers itself in-process | Management, Shared | What remains of the cut's budget | The sender is the current leader, the node has applied the cut revision, which it waits for with no bound of its own, its runtime plan is current and the sender is still the leader. |
+| Capture | The coordinator to every scheduled state owner, concurrently; the coordinator answers itself in-process | Management, Shared | What remains of the cut's budget | The sender is the current leader, the node has applied the cut revision, which it waits for with no bound of its own, its runtime plan is current and the sender is still the leader. |
 | Capture inventory | The coordinator to each node, unary | Management, Shared | What remains of the cut's budget | The sender is the current leader. The reply lists that capture's sections in path order within one management message of at most 68 KiB. |
 | Section fetch | The coordinator to the node that staged a section; a streamed response with its exact length | Bulk, Shared | None: the cut has ended, so the stream opens and is read for as long as the node and its connection live | The sender is the current leader and the capture's coordinator. The stage is removed as it is served, so a section is fetched once, in 1 MiB reads. |
-| Section release | The coordinator to each node whose inventory it read, unary, once its fetch of the domain's sections ends, whether or not the fetch completed; the coordinator releases its own stages in-process | Management, Shared | None: it waits for the node for as long as the node lives | The sender is the capture's coordinator. The node drops every section that coordination staged there for the domain; a failed release leaves them to the node's archive retention. |
+| Section release | The coordinator to each node whose inventory it read, unary, once its fetch of the domain's sections ends, whether or not the fetch completed, and to each node a live cut asked, once an attempt is taken again or fails; the coordinator releases its own stages in-process | Management, Shared | None: it waits for the node for as long as the node lives | The sender is the capture's coordinator. The node drops every section that coordination staged there for the domain; a failed release leaves them to the node's archive retention. |
 
 The coordinator fetches a domain's sections after it resumed the domain, before it cuts the next
 one. A fetch takes the bulk pool's shared stream and admission rather than the Snapshot subquota
@@ -1042,10 +1100,16 @@ runs on a timer, so a node where nothing changes scans nothing. A round runs:
   domain's restored namespaces;
 - as a targeted reclamation when the last hold on a checkpoint chunk set is released, as when a
   receive, a prepared handoff or forced recovery, or a copy offered to another node ends. A chunk
-  write that still runs at that end holds the set until it landed. The reclamation removes exactly
-  those chunk sets, each only where it lies in its domain's active namespace, nothing holds it again
-  and no header selects it, rather than sweeping the store. A released chunk set in any other
-  restored namespace stays for the whole sweep that reclaims that namespace once nothing retains it.
+  write that still runs at that end holds the set until it landed;
+- as a targeted reclamation when a purge removed the header that selected a chunk set: the state of
+  a node the schedule dropped, state of another schema or model, and the saves of a WASM guest's
+  ended lifetime, which a reset or another module version ends.
+
+A targeted reclamation removes exactly the chunk sets it was told of, each only where it lies in its
+domain's active namespace, nothing holds it again and no header selects it, rather than sweeping the
+store. It takes the installation barrier once for each of them, so a purge that left many holds a
+checkpoint writer up for the removal of one. A released chunk set in any other restored namespace
+stays for the whole sweep that reclaims that namespace once nothing retains it.
 
 Each round also reports as reclaimed the chunk sets a header switch removed when a newer checkpoint
 replaced them. A round that fails is reported, and the next of these inputs runs another; a whole
@@ -1081,11 +1145,11 @@ release unreachable restored chunks without another restore. Its cursors seek pa
 selected headers, indices and receipts and past retained generations, and in the selected chunk
 namespace one header check lets a cursor skip a whole referenced set. Deletion runs in bounded
 batches and synchronizes what it removed, and a cancelled or interrupted sweep resumes from the keys
-that remain. A targeted reclamation takes the installation barrier and reads one database snapshot,
-checks each released chunk set against the store's selected publication, its holds and its headers,
-and deletes and synchronizes the same way. Maintenance never releases a gate or changes a selected
-publication, and never removes a domain's initial namespace, which only a publication's cleanup
-removes.
+that remain. A targeted reclamation takes the installation barrier and a database snapshot for each
+released chunk set. It checks the set against the store's selected publication, its holds and its
+header, and deletes it in the same bounded batches. It synchronizes once, after the last set.
+Maintenance never releases a gate or changes a selected publication, and never removes a domain's
+initial namespace, which only a publication's cleanup removes.
 
 The restore staging quota, `--restore-staging-max-bytes`, by default the smaller of 128 GiB and the
 size of the volume that holds the node database, bounds the key and value bytes of every
@@ -1194,11 +1258,11 @@ A retained archive's read failure is reported before its download sends the fixe
 | Boundary | Failure | What remains | Recovery |
 | --- | --- | --- | --- |
 | Backup admission | The statement is batched, queued in a transaction, or sent to a follower | Nothing admitted | Send it alone, to the leader the redirect names. |
-| Cut budget | A lease, guard, counters read, application of the pause, drain, configuration capture or owner capture does not finish within the cut's budget | The refusal names its typed active phase, that phase's age, total elapsed cut time and completed phase durations. A pause is undone and the lease released; an application of the pause also retains the wait the deadline ended, and a failed drain what each node still held | Inspect the phase and owner logs, then send the backup again with an appropriate `TIMEOUT` or after the stalled operation recovers. |
+| Cut budget | A lease, guard, counters read, application of the pause, drain, configuration capture or owner capture does not finish within the cut's budget, or the domain of a live cut changes during every attempt until the budget ends | The refusal names its typed active phase, that phase's age, total elapsed cut time and completed phase durations. A pause is undone and the lease released; an application of the pause also retains the wait the deadline ended, and a failed drain what each node still held. A live cut names the last change of its domain, if one overtook it | Inspect the phase and owner logs, then send the backup again with an appropriate `TIMEOUT` or after the stalled operation recovers; for a live cut, once the domain stops changing, or without `WITHOUT PAUSE`. |
 | Cut reach | A node the schedule assigns the domain's work to is not reported live when a quiesced cut starts, a scheduled state owner is not reported live when any cut captures, or the schedule places an entity whose state the archive captures on no node | Nothing paused when a quiesced cut refused before its pause, otherwise the pause is undone; the lease is released and no archive is assembled | Send the backup again once the node is back, or once failover has moved its placements or a node can host the entity again. |
 | Leader change during a cut | The tenure check fails | The domain is resumed, by the coordinator or by the next leader's reconciliation, and the command stays applying | The next leader re-executes the backup under the same reference; the client retries the reference to receive its archive. |
 | Outcome recording | Leadership moves, or the leader cannot confirm that it still leads, before the backup's outcome is recorded | The command stays applying, and the client receives `OutcomeUnknown` | The leader that resumes the command, or the client's retry of the reference, runs the backup again with new cuts; the client receives that run's outcome and archive. |
-| Owner capture | An owner cannot apply the revision, convert a checkpoint, or stage a section | No archive is assembled. The coordinator's copies and the failing owner's partial files are dropped; other owners' staged sections are released when the coordinator's run ends or `COMMAND_RETRY_VALIDITY` passes, unless the coordinator already read their inventories and released them | Send the backup again; it takes a new cut. |
+| Owner capture | An owner cannot apply the revision, convert a checkpoint, or stage a section, and the domain of a live cut did not change meanwhile | No archive is assembled. The coordinator's copies and the failing owner's partial files are dropped; other owners' staged sections are released when the coordinator's run ends or `COMMAND_RETRY_VALIDITY` passes, unless the coordinator already read their inventories and released them | Send the backup again; it takes a new cut. |
 | Section transfer or assembly | A fetch fails, or the archive cannot be staged or encoded | No archive is retained | Send the backup again. |
 | Retained archive | The node restarts, the retry validity ends, or a download collects it | The recorded outcome remains; its download is refused | Take a new backup. |
 | Archive download from another node | Leadership moved after the outcome was recorded, or another run lost the race to record it, and the client asks a node that does not hold the archive | The archive stays retained on the node the outcome names. A losing run's archive is never streamed; it is released when a download asks for it, or at once when the cluster refuses its outcome | The download is sent on to the named node while its process is live; once that process restarted or left the cluster, the download is refused: take a new backup. |
@@ -1248,11 +1312,16 @@ They hold within these limits:
   view, gossip bridged by application health: a node it still reports live is asked, and fails the
   backup if it does not answer, and a stopped node leaves it once its health probes have failed for
   the node-unavailability timeout, 10 seconds by default.
-- **Live cuts and moving placements.** A live cut takes no lease, so failover or relocation can move
-  a placement while its owners capture. Each owner stages what its own applied schedule assigns it,
-  so a placement that moves during the cut can be staged by neither node, or by both, and a section
-  staged twice fails the archive's layout. A quiesced or stopped cut holds the lease, so its
-  schedule cannot move.
+- **Live cuts over several owners.** The owners of a live cut capture at the same time and share no
+  common moment. When a source and the graph node that keeps its rows run on different nodes, the
+  archived offsets can be ahead of the archived state, and a restore does not read those rows again.
+- **Live cuts while a partition count changes.** Keys then move one by one between the units a
+  parametrizer divides its entities into, and no committed record says which key has moved. When two
+  units run on different nodes, the new owner can read its state before a key arrives and the old
+  owner after it let the key go. The archive then lacks the key, and a restore begins its branch
+  anew. A live cut is open to this for as long as its owners read. Only a quiesced cut [keeps a
+  moving key where it came from](#keys-that-move-during-the-cut). The change is over once
+  `DESCRIBE PARAMETRIZER` reports no previous partitions.
 - **Memory.** One record section is at most 64 MiB, and a node stages at most 128 GiB of
   artifacts, one archive included. Restore preparation is bounded by the `restore_metadata` class, 2 GiB per node
   by default; capture conversion charges to it as well. Individual materialized relays, keyspaces,
@@ -1262,8 +1331,8 @@ They hold within these limits:
   applied-state read guard for their whole duration, so the node's next applied revision is
   published only after the job finishes. A large checkpoint's staging, or a sweep that measures much
   unpublished data, therefore delays that node's application of consensus state while it runs.
-- **Owner-local cut shares.** In a stopped or live capture, the coordinator's own share has no
-  deadline, while remote owners share the cut's budget.
+- **Owner-local cut shares.** In a stopped or live capture, the coordinator's own share is not cut
+  off at the budget, while a remote owner's request ends there. The cut fails either way.
 - **Archive collection.** A download collects the archive once it has queued the last frame, before
   the client confirms it, and a node restart loses every archive it retained.
 - **Windows restored from a running copy.** A live capture, or a stopped one after an enforced stop,
@@ -1308,7 +1377,9 @@ phase and ordered completed durations, including lease admission, alteration gua
 counters and drain. The drain phase includes the pause's application, and a refusal that ended
 that application names, beneath the phase, the wait it ended and the revision it waited for. The
 controlled boundary after drain is `capture`; configuration capture, owner
-capture and closing counters have distinct phases. Resume and lease release remain cleanup outside
+capture and closing counters have distinct phases. A live cut's `domain_recheck` phase reads whether
+its domain is as it was, and an attempt that a change overtook logs that change at `info` before the
+next one starts from the configuration. Resume and lease release remain cleanup outside
 the cut's deadline and do not receive a new capture budget. Every failed backup attempt logs its
 execution reference and complete typed cause chain before command finalization can pause or record
 its result, including an authority refusal whose execution remains recoverable. This distinguishes
@@ -1329,17 +1400,18 @@ the `bulk` and `restore_metadata` memory classes of `nervix_execution_memory_*`.
 maintenance sweep publishes the `nervix_restore_staging_*` gauges, its count of sweeps and the
 shared checkpoint keyspaces' disk allocation; until the first sweep completes they read zero.
 `nervix_restore_staging_reclaimed_bytes_total` counts every byte maintenance reclaims: what
-completed sweeps removed, the released chunk sets a targeted reclamation removed and the chunk sets
-header switches removed. Every archive retention pass publishes `nervix_restore_archive_bytes`.
+completed sweeps removed, the released and purged chunk sets targeted reclamations removed and the
+chunk sets header switches removed. Every archive retention pass publishes
+`nervix_restore_archive_bytes`.
 
 ## Qualification Evidence
 
 | Guarantee | Evidence |
 | --- | --- |
 | Archive fidelity | Registered Bolero properties over complete archives, records and descriptors, streamed records against rkyv's encoding, Arrow groups, native lifecycle and Kafka conversion, the capture section mapping, and the restore installation and staging records, each with a malformed-input target; [Property Testing And Fuzzing](./property-testing-and-fuzzing.md) lists them. |
-| Cut and capture | `backup.feature` and `backup_wait.feature` on one and three nodes: configuration-only, stopped, live and quiesced cuts, a quiesced cut of an idle domain taken as soon as every node confirms it is quiet and one taken as soon as the publish its drain waited for completes, parked `REQUIRED WAIT` work, including work whose every re-evaluation reads its state slowly, a drain whose every node holds its runtime installation, an unavailable emitter, alone and after a pause application held for most of the cut's budget, whose drain is refused at the cut's own deadline, a committing transaction's lease, also after a lapsed leader lease refused that commit's first publication, a leader change during a cut and between cuts, and a leader change while the leader holds a backup's outcome before recording it, after which the backup runs again under its reference, holds its delayed cuts again and returns the second domain's expiry again; `backup_owners.feature` on three nodes, where a quiesced and a stopped cut, with no replica and with one, refuse once their deduplicator's scheduled owner has stopped and the leader no longer reports it live, a quiesced cut refuses before it pauses once the deduplicator's owner, or a node that only runs the domain's work, has stopped, and a quiesced and a live cut refuse while no node can host the deduplicator; `backup_stored_branch_capture.feature`, `backup_metadata.feature` and `backup_guest_saves.feature` for stored and large state within the bulk budget. |
+| Cut and capture | `backup.feature` and `backup_wait.feature` on one and three nodes: configuration-only, stopped, live and quiesced cuts, a quiesced cut of an idle domain taken as soon as every node confirms it is quiet and one taken as soon as the publish its drain waited for completes, parked `REQUIRED WAIT` work, including work whose every re-evaluation reads its state slowly, a drain whose every node holds its runtime installation, an unavailable emitter, alone and after a pause application held for most of the cut's budget, whose drain is refused at the cut's own deadline, a committing transaction's lease, also after a lapsed leader lease refused that commit's first publication, a leader change during a cut and between cuts, and a leader change while the leader holds a backup's outcome before recording it, after which the backup runs again under its reference, holds its delayed cuts again and returns the second domain's expiry again; `backup_owners.feature` on three nodes, where a quiesced and a stopped cut, with no replica and with one, refuse once their deduplicator's scheduled owner has stopped and the leader no longer reports it live, a quiesced cut refuses before it pauses once the deduplicator's owner, or a node that only runs the domain's work, has stopped, and a quiesced and a live cut refuse while no node can host the deduplicator; `live_backup.feature`, where a branch is reset, a domain stops and a processor moves while the owner of its state is held before its copy, on one and three nodes, and the live archive then holds what a paused backup holds, and where a domain that changed until the budget ended fails the backup with that change; the coordinator's tests of an attempt that is taken again after a change or an owner's failure, and of one that is not; `backup_stored_branch_capture.feature`, `backup_metadata.feature` and `backup_guest_saves.feature` for stored and large state within the bulk budget. |
 | Keys that move during a cut | `backup_moving_keys.feature` on three nodes: during a partition count change one node captures, then its units take keys over, and only then does the node they came from capture, once for the parametrizer's partitions and once for a materialized relay; the restored domain drops the repeated record of every key and has every row; the owner tests of partitions, processors and materialized relays that take a key over during a capture; the Shuttle checks that one of two partitions' copies holds a key taken over, or demanded by a record, around a pause, and that the hold of a capture ends with its pause; the external chaos entry [`backup-moving-keys`](./cluster-chaos.md#backup-moving-keys). |
-| Capture fence | The Loom models `server.backup.cut-includes-publication` and `server.backup.cut-generation`, each qualified by weakenings that must fail, and the Shuttle checks of the fence, of forced deduplicator and window publication at the cut, and of materialized capture against eviction. |
+| Capture fence | The Loom models `server.backup.cut-includes-publication` and `server.backup.cut-generation`, each qualified by weakenings that must fail, and the Shuttle checks of the fence, which also hold that a waiting cut lets other publishers in and keeps a guest's save out that begins after it asked, of forced deduplicator and window publication at the cut, and of materialized capture against eviction. |
 | Downloads and retention | `backup.feature` and `backup_delivery.feature`, and the Shuttle checks that a download stays bounded, a lost client releases its hold once, and concurrent downloads collect an archive once. |
 | Restore progress | `restore.feature` on one and three nodes: verification refusals, a failed step, an interrupted upload, joined retries and a leader change while applying; the Shuttle checks that a resumed restore never repeats a recorded effect, an abandoned upload releases its quota once, concurrent retries join one execution, and a restore that ended releases its archive's quota once, after any read still in progress. |
 | Conversion memory | `backup_branch_state_room.feature` on one and three nodes: a keyspace that converts beside an operation waiting for the whole `restore_metadata` class, a keyspace and a window that convert within the bulk share each holds while the class has room for nothing else, and a keyspace the class could never hold beside its archive's description; the owner tests of `application::restore::memory_tests`, which also plan two restores that fill the class and read a section within its conversion's share; the registered keyspace property, which checks the room counted from an archive against what its conversion takes. |
@@ -1438,16 +1510,16 @@ restored schedule remains the restore planner's contract, exercised by the publi
   qualifies its three-node example ten consecutive times with no retries; each
   attempt keeps its source revision, source patch, scenario output and node logs under
   `target/native-metadata-restore`, and only ten passing examples produce a completion record.
-- The guest-save scenario uses two 40 MiB branch saves on one and three nodes. It measures every
+- The guest-save scenario uses two 40 MiB branch saves on one and three nodes, made while no disk
+  takes a write, so the archive can hold them only from the owners' memory. It measures every
   owner's bulk reservations during a public backup, interrupts a guest section after two chunks and
   verifies that no archive appears, then retries, restores with `--resume`, compares the guest bytes
   exactly and checks each branch's next output. A mismatch names each differing save with its
   lengths, digests, first differing offset and the bytes there, never the whole saves. A resumed
   restore replays the inputs whose acknowledgements its archive does not hold, so the exact
-  comparison relies on every input of the source cut being acknowledged; a checkpoint of a save this
+  comparison relies on every input of the source cut being acknowledged; a guest's save this
   large can outlast the ingestor's `ACK TIMEOUT` under load, which the branch's keepalive of the inputs
-  that checkpoint holds keeps from becoming a replay. See [WASM State And
-  Recovery](./wasm-state.md#stages).
+  it holds back keeps from becoming a replay. See [WASM State And Recovery](./wasm-state.md#stages).
 - The deduplicator and window scenarios on one and three nodes re-export a stopped restore with
   identical descriptors and Arrow groups, stop an installation before its first deduplicator or
   window checkpoint, which leaves `START` gated, and release a delayed coordinator's publication after

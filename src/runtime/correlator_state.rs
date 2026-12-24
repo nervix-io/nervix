@@ -238,7 +238,7 @@ impl PublishedCorrelatorRecords {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct CorrelatorSnapshotCodec;
 pub(super) type ReplicatedCorrelatorState = ReplicatedBranchState<CorrelatorSnapshotCodec>;
 

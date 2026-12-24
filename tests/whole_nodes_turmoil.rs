@@ -7,6 +7,8 @@
 
 #[path = "whole_nodes_turmoil/credential_reload.rs"]
 mod credential_reload;
+#[path = "whole_nodes_turmoil/guest_replica.rs"]
+mod guest_replica;
 #[path = "whole_nodes_turmoil/hostname_handover.rs"]
 mod hostname_handover;
 #[path = "common/node_detection.rs"]
@@ -540,6 +542,23 @@ fn whole_nodes_ignore_a_partitioned_former_owners_higher_checkpoint() {
 }
 
 #[test]
+fn whole_nodes_count_on_through_a_partition_of_a_guests_replica() {
+    Scenario {
+        name: "a WASM processor answers every row while its replica is partitioned",
+        fault_plan: "count rows of two branches in turn on a guest with one replica, partition \
+                     the replica until the schedule names none, repair it and keep counting until \
+                     it is a replica again and holds the newest saves, then crash the owner and \
+                     count on from the promoted replica",
+        seeds: &[41, 47],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::GuestReplica)
+    });
+}
+
+#[test]
 fn whole_nodes_forward_consumers_both_ways_between_two_full_nodes() {
     Scenario {
         name: "consumers forwarded both ways between two full nodes",
@@ -887,6 +906,7 @@ enum Check {
     ReturnedOwner,
     RestartedOwnerHistory,
     FormerOwnerHistory,
+    GuestReplica,
     BranchFollowing,
     CredentialReload,
     FilteredStateTable,
@@ -1117,6 +1137,10 @@ impl Fixture {
             fs::write(resource_dir.join("content.bin"), vec![b'r'; 1024 * 1024])
                 .assured("the resource fixture content is written");
         }
+        if check == Check::GuestReplica {
+            guest_replica::stage_guest(&resource_dir)
+                .assured("the guest is written into its resource directory");
+        }
         if check == Check::Placement {
             self.fault.hold_node_record_announcement(
                 NODES[2].parse().assured("the simulated joiner is named"),
@@ -1195,6 +1219,7 @@ impl Fixture {
             | Check::ReturnedOwner
             | Check::RestartedOwnerHistory
             | Check::FormerOwnerHistory
+            | Check::GuestReplica
             | Check::OneWayLoss(_)
             | Check::Barrier(_)
             | Check::BranchFollowing
@@ -1300,6 +1325,17 @@ impl Fixture {
             settings.runtime = nervix_server::runtime::RuntimeSettings::resolve(
                 Some(Duration::from_secs(1)),
                 None,
+            )
+            .map_err(|report| io::Error::other(report.into_error()))?;
+        }
+        if check == Check::GuestReplica {
+            // The engine's preemption quantum passes in real time. Within the scenario it never
+            // does, so a guest call yields at the same points in both runs of a seed.
+            settings.runtime.data_plane = nervix_models::DataPlaneSettings::resolve(
+                nervix_models::DataPlaneSettingOverrides {
+                    wasm_epoch_tick_interval: Some(Duration::from_secs(3600)),
+                    ..Default::default()
+                },
             )
             .map_err(|report| io::Error::other(report.into_error()))?;
         }
@@ -1472,6 +1508,16 @@ async fn exercise(
         Check::FormerOwnerHistory => {
             return former_owner_history_plan(trace, [&first, &second, &third], &faults, &leader)
                 .await;
+        }
+        Check::GuestReplica => {
+            return guest_replica::guest_replica_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &leader,
+                &resource_dir,
+            )
+            .await;
         }
         Check::OneWayLoss(target) => {
             return one_way_loss_plan(
@@ -3278,16 +3324,9 @@ async fn resource_join_plan(
     command(observer, "CREATE DOMAIN replay_domain;").await?;
     observer.set_domain(Some(domain())).await;
     command(observer, "CREATE RESOURCE event_archive;").await?;
-    let uploaded = timeout(
-        READY,
-        observer.upload_resource_from_directory("event_archive", resource_dir, |_| {}),
-    )
-    .await
-    .map_err(|_| io::Error::other("the upload did not complete on the two live nodes"))?
-    .map_err(|report| io::Error::other(report.into_error()))?;
-    if !uploaded.succeeded() {
-        return Err(io::Error::other(uploaded.message));
-    }
+    timeout(READY, upload(observer, "event_archive", &resource_dir))
+        .await
+        .map_err(|_| io::Error::other("the upload did not complete on the two live nodes"))??;
     trace.record("observer", format!("uploaded while {joiner} was stopped"));
 
     request(&faults, Fault::Restart(joiner)).await?;
@@ -3350,6 +3389,7 @@ async fn resource_fault_plan(
     )
     .await
     .map_err(|_| io::Error::other("the destination never fetched its first archive chunk"))?;
+    refuse_real_threads("the upload")?;
 
     request(&faults, Fault::Partition(destination)).await?;
     wait_for_node_lost(first, destination).await?;
@@ -6217,6 +6257,51 @@ async fn observe_leader(
     })
     .await
     .map_err(|_| io::Error::other("the session never observed an elected leader"))
+}
+
+/// Uploads `directory` from the observer as the next version of `resource`.
+async fn upload(client: &Client, resource: &str, directory: &Path) -> io::Result<()> {
+    let uploaded = client
+        .upload_resource_from_directory(resource, directory, |_| {})
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    if !uploaded.succeeded() {
+        return Err(io::Error::other(format!(
+            "{resource} was not uploaded: {}",
+            uploaded.message
+        )));
+    }
+    refuse_real_threads("the upload")
+}
+
+/// Fails when `work` left the observer for a real thread.
+///
+/// The observer is a simulated host too, so its client's file work has to stay on it. A blocking
+/// thread of Tokio's wakes the host at a moment no seed chooses, which can change the order of its
+/// packets long after that work. Two runs only sometimes differ by it, so this looks for the thread
+/// itself, which Tokio keeps for some seconds after its last job.
+fn refuse_real_threads(work: &str) -> io::Result<()> {
+    let threads = real_threads();
+    if threads > 0 {
+        return Err(io::Error::other(format!(
+            "{work} left the simulated host for {threads} real threads"
+        )));
+    }
+    Ok(())
+}
+
+/// The blocking threads that Tokio has started for the running host.
+#[cfg(tokio_unstable)]
+fn real_threads() -> usize {
+    nervix_primitives::runtime::Handle::current()
+        .metrics()
+        .num_blocking_threads()
+}
+
+/// Only a build with Tokio's unstable features can count them, and the runner runs no other.
+#[cfg(not(tokio_unstable))]
+fn real_threads() -> usize {
+    0
 }
 
 async fn command(client: &Client, query: &str) -> io::Result<CommandOutcome> {

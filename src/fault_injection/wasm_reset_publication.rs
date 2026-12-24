@@ -1,4 +1,4 @@
-//! Fault controls at the WASM reset generation publication boundary.
+//! Fault controls at the WASM reset generation and readiness publication boundaries.
 //!
 //! Layer: test harness, outside the product layer order.
 //! - **Owns.** Domain-scoped publication refusals, pending genuine failures and their delivery
@@ -101,6 +101,26 @@ impl FaultInjection {
         self.inner
             .failed_wasm_reset_publications
             .contains_key(domain)
+    }
+
+    /// Fails the next readiness publication of a reset in `domain`, after its generation was
+    /// published and activated, so the committed lifetime stays unusable until the reset is asked
+    /// for again.
+    pub fn fail_next_wasm_reset_readiness_publication(&self, domain: DomainName) {
+        self.inner
+            .failed_wasm_reset_readiness_publications
+            .insert(domain, ());
+    }
+
+    /// Consumes an armed failure, so the reset that is asked for again can become ready.
+    pub(crate) fn take_wasm_reset_readiness_publication_failure(
+        &self,
+        domain: &DomainName,
+    ) -> bool {
+        self.inner
+            .failed_wasm_reset_readiness_publications
+            .remove(domain)
+            .is_some()
     }
 
     pub(crate) fn deliver_wasm_reset_publication_failure(&self, domain: &DomainName) {

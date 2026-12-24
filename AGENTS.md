@@ -193,9 +193,9 @@ ownership. State the target contract and name any contradiction and the layer it
   [A branch owns its runtime](#a-branch-owns-its-runtime).
 - Server endpoint definitions and their ingestors' seats form one immutable host-and-path
   publication. A request resolves it once, and a WebSocket connection keeps its route, the seats on
-  it and its signaling protocol. An ingestor's seats and its quiesce, with what its `ON QUIESCE`
-  mode kept, last as long as the ingestor is installed on the node, never only as long as one copy
-  of it. The copies take the seat in turn, so a connection goes on with the next copy. Between two
+  it and its signaling protocol. An ingestor's seats last as long as the ingestor is installed on the
+  node, as its quiesce does, never only as long as one copy of it. The copies take the seat in turn,
+  so a connection goes on with the next copy. Between two
   copies a stand-in has the seat and admits only into the quiesce, whether a pause holds it or not:
   a request or frame reaching the stand-in, or still holding the ended intake, follows the mode, and
   what the mode keeps reaches the next copy only through the quiesce, oldest first. An ingestor that
@@ -212,6 +212,11 @@ ownership. State the target contract and name any contradiction and the layer it
   there. A frame that no ingestor takes and no answer reports closes its connection, during
   signaling too. A pause holds new intake through the quiesce alone, never through the domain's
   clock.
+- An ingestor unit's quiesce, with what its `ON QUIESCE` mode kept, lasts as long as the node runs
+  the unit, never only as long as one copy of it, for every connector. The end of a hold ends the
+  pause alone. What was kept is delivered before anything read after it, oldest first, by the next
+  copy too. A drop, a stop, a shutdown or a unit that leaves the node ends the quiesce and reports
+  how many payloads it still kept.
 - Every server-side runtime entity that binds a configured listening port runs on every live node,
   with a listener independent of leadership and placement that stays present across every cluster
   event: leader changes, node joins, node restarts and recovery.
@@ -649,10 +654,10 @@ own contract.
 - Resource catalog, upload installation and replication, version resolution, binding validation,
   classification, pinning and loading, `REBIND RESOURCE` and HTTPS certificate installation.
   [Resource Versions And Bindings](docs/src/resource-versions.md)
-- Guest save contents, callback-completing checkpoints and held acknowledgements, local and replica
-  durability, generations and what advances them, ownership fencing and forced recovery,
-  coordinated, guest-requested and rejected-state resets, save/restore/reset ABI and rebinding.
-  [WASM State And Recovery](docs/src/wasm-state.md)
+- Guest save contents, the save that completes a callback and the acknowledgements it holds, the
+  save's copies on disk and replicas, generations and what advances them, ownership fencing and
+  forced recovery, coordinated, guest-requested and rejected-state resets, save/restore/reset ABI
+  and rebinding. [WASM State And Recovery](docs/src/wasm-state.md)
 - Per-branch inferencer `STATE` tensors, schema and model identity, publication after admitted
   batches, snapshot frame, cadence and bound, branch-incarnation restore, eviction, replicas,
   planned handoff, forced recovery, archive sections, rebinding and redeclaration, and recovery
@@ -808,10 +813,11 @@ own contract.
   list/scalar arithmetic. New list functions start with `list_` and have names distinct from
   window aggregates.
 - `CAST` converts a typed value and `PARSE` reads one from text, for scalars, list elements and list
-  containers alike. A `TRY_` form gives a typed null for the failure of its own conversion only. A
-  conversion succeeds only when nothing is lost. Only a conversion into a float gives the closest
-  value the type holds, and it fails for a number beyond the type's range and for a nonzero number
-  that would become zero.
+  containers alike. A `TRY_` form gives a typed null for the failure of its own conversion only.
+  Conversions are exact except when converting to a float or casting a float to a decimal. A
+  conversion into a float gives the closest value the type holds and fails beyond its range or
+  when a nonzero value would become zero. A cast from a float to a decimal rounds its shortest
+  round-tripping text to the target scale, with halves away from zero.
 - The expression VM's conversion module owns every conversion rule, and no conversion uses Arrow's
   cast. Never give a rule a second copy in a function, a compile-time path, a host or a connector. A
   new internal type decides its `CAST` and `PARSE` in the change that adds it. [Conversions And
@@ -1221,8 +1227,8 @@ apply throughout the transition.
   acknowledgements, because a source sends a row it was never answered for again after a restore,
   and an archived copy would come out beside it. [Data-Plane
   Concurrency](docs/src/data-plane-concurrency.md#periodically-snapshotted-branch-state) owns the
-  carrier; WASM guest state keeps the per-callback checkpoint [WASM State And
-  Recovery](docs/src/wasm-state.md) owns.
+  carrier. A WASM guest saves after every callback, and its newest save is such a generation, so no
+  message waits for a copy of it. [WASM State And Recovery](docs/src/wasm-state.md) owns the save.
 
 ### State inspection
 

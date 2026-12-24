@@ -1,6 +1,6 @@
 //! Layer: data plane.
-//! Owns: selecting the typed published state of a deduplicator, inferencer, reorderer, correlator
-//! or window branch.
+//! Owns: selecting the typed published state of a deduplicator, inferencer, reorderer, correlator,
+//! window or WASM processor branch.
 //! May depend on: the shared replicated branch-state owner, the state store, and snapshot requests.
 //! Must not know: how a branch task changes its live state, control-plane transactions, or edge
 //! protocols.
@@ -21,6 +21,7 @@ pub(in crate::runtime) enum PublishedBranchState {
     Correlator(Arc<ReplicatedCorrelatorState>),
     Reorderer(Arc<ReplicatedReordererState>),
     WindowProcessor(Arc<ReplicatedWindowProcessorState>),
+    WasmProcessor(Arc<ReplicatedWasmProcessorState>),
 }
 
 impl PublishedBranchState {
@@ -31,6 +32,7 @@ impl PublishedBranchState {
             Self::Correlator(state) => &state.placement,
             Self::Reorderer(state) => &state.placement,
             Self::WindowProcessor(state) => &state.placement,
+            Self::WasmProcessor(state) => state.placement(),
         }
     }
 
@@ -41,11 +43,12 @@ impl PublishedBranchState {
             Self::Correlator(state) => state.replication(),
             Self::Reorderer(state) => state.replication(),
             Self::WindowProcessor(state) => state.replication(),
+            Self::WasmProcessor(state) => state.replication(),
         }
     }
 
-    /// Signals the first change of the branch's live state after each publication, and every
-    /// publication.
+    /// Signals the first change of the branch's state after each offer to its replicas and the
+    /// disk, and every offer.
     pub(super) fn changed(&self) -> &Notify {
         match self {
             Self::Deduplicator(state) => state.generations.changed(),
@@ -53,10 +56,12 @@ impl PublishedBranchState {
             Self::Correlator(state) => state.generations.changed(),
             Self::Reorderer(state) => state.generations.changed(),
             Self::WindowProcessor(state) => state.generations.changed(),
+            Self::WasmProcessor(state) => state.saves.generations.changed(),
         }
     }
 
-    /// Whether the branch task changed its live state after its last publication.
+    /// Whether the branch's state is ahead of what was offered last: its task changed its live
+    /// state after its last publication, or its guest saved again after the last offer.
     pub(super) fn is_live_dirty(&self) -> bool {
         match self {
             Self::Deduplicator(state) => state.generations.is_live_dirty(),
@@ -64,10 +69,11 @@ impl PublishedBranchState {
             Self::Correlator(state) => state.generations.is_live_dirty(),
             Self::Reorderer(state) => state.generations.is_live_dirty(),
             Self::WindowProcessor(state) => state.generations.is_live_dirty(),
+            Self::WasmProcessor(state) => state.saves.generations.is_live_dirty(),
         }
     }
 
-    /// Whether the branch published a generation it has not saved yet.
+    /// Whether the generation offered last is not on this node's disk yet.
     pub(super) fn holds_unsaved_publication(&self) -> bool {
         match self {
             Self::Deduplicator(state) => state.generations.holds_unsaved_publication(),
@@ -75,6 +81,7 @@ impl PublishedBranchState {
             Self::Correlator(state) => state.generations.holds_unsaved_publication(),
             Self::Reorderer(state) => state.generations.holds_unsaved_publication(),
             Self::WindowProcessor(state) => state.generations.holds_unsaved_publication(),
+            Self::WasmProcessor(state) => state.saves.generations.holds_unsaved_publication(),
         }
     }
 
@@ -86,11 +93,13 @@ impl PublishedBranchState {
             Self::Correlator(state) => state.generations.load().revision,
             Self::Reorderer(state) => state.generations.load().revision,
             Self::WindowProcessor(state) => state.generations.load().revision,
+            Self::WasmProcessor(state) => state.saves.generations.load().revision,
         }
     }
 
     /// Publish that nothing of the branch is left, unless the last publication already says so, and
-    /// return whether it had to.
+    /// return whether it had to. A guest's state outlives its branch, so nothing of it is
+    /// withdrawn.
     pub(super) fn withdraw(&self) -> bool {
         match self {
             Self::Deduplicator(state) => state.withdraw_keys(),
@@ -98,10 +107,10 @@ impl PublishedBranchState {
             Self::Correlator(state) => state.withdraw_records(),
             Self::Reorderer(state) => state.withdraw_rows(),
             Self::WindowProcessor(state) => state.withdraw_window(),
+            Self::WasmProcessor(_) => false,
         }
     }
 
-    /// Ask the selected state owner to publish its branch task's changed live state.
     /// Whether the state published last asks to be persisted at the snapshot task's next poll
     /// rather than on its interval: a window's first running copy after a final one.
     pub(super) fn persists_promptly(&self) -> bool {
@@ -109,14 +118,20 @@ impl PublishedBranchState {
             Self::Correlator(_)
             | Self::Deduplicator(_)
             | Self::Inferencer(_)
-            | Self::Reorderer(_) => false,
+            | Self::Reorderer(_)
+            | Self::WasmProcessor(_) => false,
             Self::WindowProcessor(state) => state.persists_promptly(),
         }
     }
 
+    /// Get the branch's newest state offered to its replicas and the disk.
+    ///
+    /// A branch task that publishes its live state when it is asked to is asked through
+    /// `snapshot_requests`. A guest's branch has none: its task publishes every save by itself, so
+    /// the newest one is offered here without it.
     pub(super) async fn request_publication(
         &self,
-        snapshot_requests: &mpsc::Sender<ProcessorSnapshotRequest>,
+        snapshot_requests: Option<&mpsc::Sender<ProcessorSnapshotRequest>>,
     ) -> RuntimeStateResult<()> {
         match self {
             Self::Deduplicator(state) => state.request_publication(snapshot_requests).await,
@@ -124,6 +139,10 @@ impl PublishedBranchState {
             Self::Correlator(state) => state.request_publication(snapshot_requests).await,
             Self::Reorderer(state) => state.request_publication(snapshot_requests).await,
             Self::WindowProcessor(state) => state.request_publication(snapshot_requests).await,
+            Self::WasmProcessor(state) => {
+                state.offer_newest();
+                Ok(())
+            }
         }
     }
 
@@ -140,6 +159,12 @@ impl PublishedBranchState {
             Self::Correlator(state) => state.persist_published(store, executor, staging).await,
             Self::Reorderer(state) => state.persist_published(store, executor, staging).await,
             Self::WindowProcessor(state) => state.persist_published(store, executor, staging).await,
+            Self::WasmProcessor(state) => {
+                state
+                    .saves
+                    .persist_published(store, executor, staging)
+                    .await
+            }
         }
     }
 }

@@ -223,25 +223,6 @@ fn a_declared_type_no_json_value_holds_is_refused_as_the_written_type_is() {
             "DURATION",
             JsonTargetDefect::NoJsonDuration,
         ),
-        (
-            DataType::Decimal128(10, 2),
-            "DECIMAL<10, 2>",
-            JsonTargetDefect::NoJsonDecimal(decimal(10, 2)),
-        ),
-        (
-            DataType::Decimal256(40, 4),
-            "DECIMAL<40, 4>",
-            JsonTargetDefect::NoJsonDecimal(decimal(40, 4)),
-        ),
-        (
-            DataType::List(StdArc::new(Field::new(
-                "item",
-                DataType::Decimal128(10, 2),
-                false,
-            ))),
-            "VEC<DECIMAL<10, 2>>",
-            JsonTargetDefect::NoJsonDecimal(decimal(10, 2)),
-        ),
     ] {
         let expected = FrontendErrorKind::UnreadableJsonTarget {
             operation: JsonOperation::JsonValue,
@@ -263,6 +244,33 @@ fn a_declared_type_no_json_value_holds_is_refused_as_the_written_type_is() {
             expected,
         );
     }
+}
+
+#[test]
+fn a_decimal_result_can_be_inferred_or_written() {
+    let scope = SemanticScopePolicy::read_only("input");
+    let assigned = lower_assignment_value(
+        &expression("JSON_VALUE(input.doc, '$.price')"),
+        scope,
+        DeclaredResult::Type(&DataType::Decimal128(10, 2)),
+    )
+    .assured("JSON_VALUE takes an assigned decimal type");
+    assert_eq!(
+        read_target(&assigned).data_type(),
+        decimal(10, 2).arrow_data_type()
+    );
+
+    let written = lower_expression(
+        &expression("TRY_JSON_VALUE::<VEC<DECIMAL<40, 4>>>(input.doc, '$.amounts')"),
+        scope,
+    )
+    .assured("TRY_JSON_VALUE takes a written decimal list type");
+    let expected = DataType::List(StdArc::new(Field::new(
+        "item",
+        decimal(40, 4).arrow_data_type(),
+        false,
+    )));
+    assert_eq!(read_target(&written).data_type(), expected);
 }
 
 #[test]

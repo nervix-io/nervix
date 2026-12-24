@@ -427,6 +427,7 @@ fn ingestor_rowless_classes(input: &nervix_models::IngestorInput) -> Vec<Message
         classes.extend(refused_poll_classes(&polled.responses));
     }
     let clauses = input.rate_limits().clauses();
+    let measured = clauses.iter().any(|clause| clause.measure.is_some());
     // A payload costing more than a clause's burst is refused before it becomes rows.
     if !clauses.is_empty() {
         classes.push(MessageErrorClass::LIMIT);
@@ -435,12 +436,12 @@ fn ingestor_rowless_classes(input: &nervix_models::IngestorInput) -> Vec<Message
             .capabilities()
             .rate_limit
             .handling(input.delivery_kind());
-        if handling == Some(RateLimitHandling::Throttle) {
+        // A source read budget cannot know the exact charge of a measured payload.
+        if measured || handling == Some(RateLimitHandling::Throttle) {
             classes.push(MessageErrorClass::THROTTLED);
         }
     }
     // So is a payload whose measure fails.
-    let measured = clauses.iter().any(|clause| clause.measure.is_some());
     if measured {
         classes.push(MessageErrorClass::EVALUATION);
     }

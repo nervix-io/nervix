@@ -187,7 +187,7 @@ fn reset_completion_rejects_a_different_fence_or_preparation() {
         request: other,
         scope: WasmStateResetScope::Unparametrized,
         published: true,
-        branches: Vec::new(),
+        unstarted: VecDeque::new(),
     });
     let error = complete_processor_wasm_state_reset(&processor, &ready, &mut fence, &mut prepared)
         .expect_err("a ready revision cannot clear another request's preparation");
@@ -1369,7 +1369,7 @@ async fn a_frozen_correlator_branch_publishes_a_waiting_order_only_once_it_thaws
         .assured("the running branch answers a checkpoint")
         .expect("a correlator hands its records over");
     publication
-        .request_publication(&requests)
+        .request_publication(Some(&requests))
         .await
         .expect("a frozen branch answers its snapshot task");
     assert_eq!(
@@ -1385,7 +1385,7 @@ async fn a_frozen_correlator_branch_publishes_a_waiting_order_only_once_it_thaws
     freeze.remove(&gate);
     inspect(&commands).await;
     publication
-        .request_publication(&requests)
+        .request_publication(Some(&requests))
         .await
         .expect("a thawed branch answers its snapshot task");
     assert!(publication.published_revision() > without_orders);
