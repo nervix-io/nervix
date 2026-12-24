@@ -21,11 +21,7 @@ use std::{
 use arrow_array::{Int64Array, RecordBatch, StringArray};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_core::{Client, ProducerOutcome};
-use nervix_client_wire::StateInspectionResult;
-use nervix_models::{
-    ClientProducerLimits, ClusterNodeName, ParseAsType, SchemaField, WasmCheckpointStage,
-    WasmCheckpointState,
-};
+use nervix_models::{ClientProducerLimits, ClusterNodeName, ParseAsType, SchemaField};
 use nervix_primitives::{
     sync::StdArc,
     task::{AbortOnDropHandle, consume_budget, spawn},
@@ -84,8 +80,20 @@ const GOSSIP_DELAY: Duration = Duration::from_secs(5);
 /// lists the owner again with its next health round, and the acknowledgement then sets out at once.
 const RETURN_BOUND: Duration = Duration::from_secs(30);
 
-/// The revision of the guest checkpoint whose acknowledgement the plan loses: the second record's.
-const LOST_REVISION: u64 = 2;
+/// The newest checkpoint of the counter's one branch is stored, and its one replica reported it.
+const CONFIRMED: CheckpointCounts = CheckpointCounts {
+    branches: 1,
+    awaiting_storage: 0,
+    awaiting_replicas: 0,
+    failed: 0,
+};
+
+/// The newest checkpoint of the counter's one branch is stored, and its one replica has not
+/// reported it.
+const UNCONFIRMED: CheckpointCounts = CheckpointCounts {
+    awaiting_replicas: 1,
+    ..CONFIRMED
+};
 
 pub(super) async fn returned_owner_plan(
     trace: SemanticTrace,
@@ -109,7 +117,7 @@ pub(super) async fn returned_owner_plan(
         .assured("the leader is one of the simulated nodes")];
     start_counting_graph(session, coordinator, owner, replica).await?;
     publish(session, 1).await?;
-    wait_until_confirmed(session, replica, 1, READY).await?;
+    wait_until_confirmed(session, replica, "first", READY).await?;
     trace.record(
         "observer",
         format!("the counter runs on {owner} and {replica} confirmed its first checkpoint"),
@@ -144,37 +152,37 @@ pub(super) async fn returned_owner_plan(
     .await
     .map_err(|_| io::Error::other(format!("{replica}'s acknowledgement never ended")))?;
     sleep(SETTLE).await;
-    let lost = checkpoint(session).await?;
-    if lost.latest_revision.map(NonZeroU64::get) != Some(LOST_REVISION)
-        || lost.confirmed_replicas != Some(0)
-    {
+    let lost = CheckpointCounts::read(session).await?;
+    if lost != UNCONFIRMED {
         return Err(io::Error::other(format!(
-            "{owner} should wait for the acknowledgement of revision {LOST_REVISION}, which ended \
-             undelivered: {lost:?}"
+            "{owner} should still miss the acknowledgement of the second record's checkpoint, \
+             which ended undelivered: {lost:?}"
         )));
     }
     trace.record(
         "observer",
         format!(
-            "{replica} holds revision {LOST_REVISION}, but its acknowledgement ended with \
+            "{replica} holds the second record's checkpoint, but its acknowledgement ended with \
              {owner}'s membership"
         ),
     );
 
     request(faults, Fault::Mend(owner, replica)).await?;
     pauses.restore_gossip_for_node(&owner_node);
-    wait_until_confirmed(session, replica, LOST_REVISION, RETURN_BOUND).await?;
+    wait_until_confirmed(session, replica, "second", RETURN_BOUND).await?;
     timeout(RETURN_BOUND, waiting)
         .await
         .map_err(|_| io::Error::other("the confirmed second record was never answered"))?
         .map_err(io::Error::other)??;
     trace.record(
         "observer",
-        format!("{replica} acknowledged revision {LOST_REVISION} again once {owner} was back"),
+        format!(
+            "{replica} acknowledged the second record's checkpoint again once {owner} was back"
+        ),
     );
     // The branch goes on, and the next checkpoint is acknowledged over the mended link.
     publish(session, 3).await?;
-    wait_until_confirmed(session, replica, 3, READY).await?;
+    wait_until_confirmed(session, replica, "third", READY).await?;
     trace.record(
         "observer",
         format!("{replica} acknowledged the third record's checkpoint"),
@@ -237,57 +245,70 @@ async fn start_counting_graph(
     Ok(())
 }
 
-/// What the counter's owner reports of its one branch's latest checkpoint.
-async fn checkpoint(session: &Client) -> io::Result<WasmCheckpointState> {
-    let outcome = command(session, "SHOW WASM PROCESSOR counter STATE;").await?;
-    let Some(inspection) = outcome.state else {
-        return Err(io::Error::other("the state read answered no typed state"));
-    };
-    let StateInspectionResult::Page(page) = inspection.result else {
-        return Err(io::Error::other(format!(
-            "the state read answered no page: {:?}",
-            inspection.result
-        )));
-    };
-    let mut checkpoints = page
-        .units
-        .iter()
-        .filter_map(|unit| unit.wasm.as_ref())
-        .flat_map(|unit| &unit.branches)
-        .filter_map(|branch| branch.checkpoint);
-    let (Some(checkpoint), None) = (checkpoints.next(), checkpoints.next()) else {
-        return Err(io::Error::other(format!(
-            "the counter has not exactly one branch with a checkpoint: {:?}",
-            page.units
-        )));
-    };
-    Ok(checkpoint)
+/// What the counter's owner reports of the newest checkpoints of its branches: how many branches
+/// have one, and how many of those still miss something.
+///
+/// `DESCRIBE` counts them from the owner's own records. `SHOW WASM PROCESSOR counter STATE` names
+/// their revisions too, but it has the guest describe its state on a scheduler of its own, which
+/// cannot start inside the simulation's.
+#[derive(Debug, PartialEq, Eq)]
+struct CheckpointCounts {
+    branches: u64,
+    awaiting_storage: u64,
+    awaiting_replicas: u64,
+    failed: u64,
 }
 
-/// Waits for at most `bound` until the owner counts `replica`'s copy of checkpoint `revision`.
+impl CheckpointCounts {
+    async fn read(session: &Client) -> io::Result<Self> {
+        let described = command(session, "DESCRIBE WASM PROCESSOR counter;").await?;
+        let count = |name: &str| {
+            let reported = described
+                .message
+                .lines()
+                .find_map(|line| line.trim().strip_prefix(name)?.strip_prefix(": "));
+            let Some(reported) = reported else {
+                return Err(io::Error::other(format!(
+                    "the counter's description counts no '{name}': {}",
+                    described.message
+                )));
+            };
+            reported.parse().map_err(io::Error::other)
+        };
+        Ok(Self {
+            branches: count("state structures")?,
+            awaiting_storage: count("checkpoints awaiting local storage")?,
+            awaiting_replicas: count("checkpoints awaiting replicas")?,
+            failed: count("failed checkpoints")?,
+        })
+    }
+}
+
+/// Waits for at most `bound` until the owner counts `replica`'s copy of the newest checkpoint, the
+/// one of the `ordinal` record.
 async fn wait_until_confirmed(
     session: &Client,
     replica: &str,
-    revision: u64,
+    ordinal: &str,
     bound: Duration,
 ) -> io::Result<()> {
-    timeout(bound, async {
+    let mut latest = None;
+    let confirmed = timeout(bound, async {
         loop {
             consume_budget().await;
-            if let Ok(checkpoint) = checkpoint(session).await
-                && checkpoint.stage == WasmCheckpointStage::ReplicaConfirmed
-                && checkpoint.committed_revision.map(NonZeroU64::get) == Some(revision)
-                && checkpoint.confirmed_replicas == Some(1)
-            {
+            let read = CheckpointCounts::read(session).await;
+            if let Ok(CONFIRMED) = read {
                 return;
             }
+            latest = Some(read);
             sleep(POLL).await;
         }
     })
-    .await
-    .map_err(|_| {
+    .await;
+    confirmed.map_err(|_| {
         io::Error::other(format!(
-            "the owner did not learn within {bound:?} that {replica} holds revision {revision}"
+            "the owner did not learn within {bound:?} that {replica} holds the checkpoint of the \
+             {ordinal} record: {latest:?}"
         ))
     })
 }
