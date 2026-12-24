@@ -574,22 +574,36 @@ impl Read {
                     });
                 }
                 room = left;
-                self.position = Some(StateTablePosition {
+                self.move_on_to(StateTablePosition {
                     lane: lane.id,
                     reached: reached.clone(),
                 });
-                let StateTableReach::Branch(next) = reached else {
-                    after = None;
-                    break;
+                after = match reached {
+                    StateTableReach::End => None,
+                    StateTableReach::Branch(next) => Some(next),
                 };
-                assert!(
-                    after.is_none_or(|after| next.follows(&after)),
-                    "every round comes further than the one before it"
-                );
-                after = Some(next);
+                if after.is_none() {
+                    break;
+                }
             }
         }
         true
+    }
+
+    /// Goes on from `next`. A read that did not come further with every round might never end.
+    fn move_on_to(&mut self, next: StateTablePosition) {
+        if let Some(last) = &self.position {
+            let further = match (&last.reached, &next.reached) {
+                _ if next.lane != last.lane => next.lane > last.lane,
+                (StateTableReach::End, _) => false,
+                (StateTableReach::Branch(_), StateTableReach::End) => true,
+                (StateTableReach::Branch(last), StateTableReach::Branch(next)) => {
+                    next.follows(last)
+                }
+            };
+            assert!(further, "a round came from {last:?} to {next:?}");
+        }
+        self.position = Some(next);
     }
 }
 

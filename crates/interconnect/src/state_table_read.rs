@@ -78,12 +78,14 @@ pub struct ReadStateTablePage {
 /// How long the owner of a unit may take for one page, from when the request arrives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, Serialize, Deserialize)]
 pub struct StatePageTime {
-    /// How long the owner may go on examining rows. It then answers with what it found, so the
-    /// reader waits for that answer for as long as the owner lives.
+    /// How long the owner may go on examining rows once it has something to answer with. It then
+    /// answers with what it found, so the reader waits for that answer for as long as the owner
+    /// lives.
     pub examines_for: Duration,
-    /// How long a page that has examined nothing yet may wait for what it needs to begin, such as
-    /// memory. It is no shorter than `examines_for`: a reader that shares its time among several
-    /// units still waits for each of them as long as it waits at all.
+    /// How long a page that has examined nothing yet may wait for others in all, such as for memory
+    /// or for another task. The owner's own work counts for none of it. It is no shorter than
+    /// `examines_for`: a reader that shares its time among several units still waits for each of
+    /// them as long as it waits at all.
     pub begins_within: Duration,
 }
 

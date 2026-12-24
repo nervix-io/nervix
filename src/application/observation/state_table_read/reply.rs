@@ -4,7 +4,7 @@
 //! - **Owns.** Which unit is asked for the next page and for how much of the reply, how far the
 //!   reply has come, when it ends, and whether a refused page ends it or has it planned again.
 //! - **Depends on.** The planned units of the table and who answers for each, the pages of those
-//!   units, their Row frames and their merge.
+//!   units, their Row frames and their merge, and the time of a reply and its rounds.
 //! - **Must not know.** How a statement is planned, how a unit finds its rows, how a page travels,
 //!   or how a continuation is sealed.
 
@@ -27,14 +27,15 @@ use nervix_models::{
     ClusterNodeIdentity, StateInspectionRejection, StateTableBranchPosition, StateTablePosition,
     StateTableReach,
 };
-use nervix_primitives::{sync::Arc, time::Instant};
+use nervix_primitives::sync::Arc;
 
 use super::{
     frames::{FrameLayout, PageBounds, PageWriteError, WrittenPage},
     lanes::{Lane, UnreadLanes},
     merge::{FramedPage, MergedRound, ReplyRoom, merged},
-    owner::{PageAsk, PageTime, TableSearch},
+    owner::{PageAsk, TableSearch},
     plan::{ReplyStart, TableUnits, UnitOwner},
+    time::ReplyTime,
 };
 use crate::{
     application::{
@@ -55,8 +56,7 @@ pub(super) struct TableReply<'a> {
     frame: Arc<FrameLayout>,
     /// How this node looks for rows in the units it keeps itself, once the read comes to one.
     search: Option<TableSearch>,
-    /// The instant the reply stops looking for rows.
-    deadline: Instant,
+    time: ReplyTime,
     /// Where the read goes on.
     cursor: StateInspectionCursor,
     /// Whether the read has come any further than to where its statement begins.
@@ -90,14 +90,14 @@ enum PageAnswer {
 }
 
 impl<'a> TableReply<'a> {
-    /// A reply that holds nothing yet. It reads from `cursor` on, holds at most `room` and stops
-    /// looking for rows at `deadline`.
+    /// A reply that holds nothing yet. It reads from `cursor` on, holds at most `room` and looks for
+    /// rows within `time`.
     pub(super) fn new(
         service: &'a SessionServiceImpl,
         units: TableUnits,
         cursor: StateInspectionCursor,
         room: ReplyRoom,
-        deadline: Instant,
+        time: ReplyTime,
     ) -> Self {
         let limits = service.inner.session_limits;
         Self {
@@ -105,7 +105,7 @@ impl<'a> TableReply<'a> {
             frame: Arc::new(FrameLayout::of(&units.query, limits)),
             units,
             search: None,
-            deadline,
+            time,
             cursor,
             moved: false,
             frames: Vec::new(),
@@ -140,23 +140,21 @@ impl<'a> TableReply<'a> {
         self.frames
     }
 
-    /// Reads the lanes of `unread` until the reply is full, its time is up or no lane is left. A
-    /// refusal that a later committed state can explain has the reply planned again.
+    /// Reads the lanes of `unread` until the reply is full, no lane is left, or the time is up and
+    /// the read has come further. A refusal that a later committed state can explain has the reply
+    /// planned again.
     pub(super) async fn read(
         &mut self,
         unread: UnreadLanes,
     ) -> Result<ReplyEnd, StateTablePageRefusal> {
         let UnreadLanes { lanes, mut after } = unread;
-        // Every plan asks for a page, however little time it has left the reply.
-        let mut asked = false;
         for lane in &lanes {
             loop {
                 nervix_primitives::task::consume_budget().await;
                 let full = self.room.rows == 0 || self.room.bytes == 0;
-                if full || asked && Instant::now() >= self.deadline {
+                if full || self.moved && self.time.is_over() {
                     return Ok(ReplyEnd::GoesOn);
                 }
-                asked = true;
                 let round = match self.round(lane, after.as_ref()).await {
                     Ok(Round::Read(round)) => round,
                     Ok(Round::Unexamined) => return Ok(ReplyEnd::GoesOn),
@@ -211,6 +209,11 @@ impl<'a> TableReply<'a> {
         // What the units not asked yet may take of the reply, in equal parts.
         let mut bytes = self.room.bytes;
         let mut left = lane.sources.len();
+        let time = if self.moved {
+            self.time.later_round()
+        } else {
+            self.time.first_round(left)
+        };
         for &source in &lane.sources {
             nervix_primitives::task::consume_budget().await;
             let ask = PageAsk {
@@ -220,7 +223,7 @@ impl<'a> TableReply<'a> {
                 until: until.clone(),
                 rows: self.room.rows,
                 bytes: reply_bytes(bytes / left),
-                time: self.part_of_time(left),
+                time: time.page(left),
             };
             let mut answer = self.written_page(&ask).await?;
             if lane.names_every_branch() && matches!(answer, PageAnswer::TooLarge) {
@@ -229,7 +232,7 @@ impl<'a> TableReply<'a> {
                 let whole = PageAsk {
                     rows: 1,
                     bytes: reply_bytes(self.room.bytes),
-                    time: self.part_of_time(left),
+                    time: time.page(left),
                     ..ask
                 };
                 answer = self.written_page(&whole).await?;
@@ -285,21 +288,6 @@ impl<'a> TableReply<'a> {
                 error,
                 StateInspectionRejection::NotReady,
             )),
-        }
-    }
-
-    /// The time of the next of `left` units. Each looks for rows for an equal part of the time that
-    /// is left, so that the first ones cannot use up the time of every reply. One that has to wait
-    /// to begin does so for as long as the reply has time.
-    fn part_of_time(&self, left: usize) -> PageTime {
-        let now = Instant::now();
-        let left = u32::try_from(left).assured("a table has fewer units than u32 counts");
-        let part = self.deadline.saturating_duration_since(now) / left;
-        PageTime {
-            deadline: now
-                .checked_add(part)
-                .verified("a part of the time until the deadline ends before the deadline"),
-            begins_by: self.deadline,
         }
     }
 
@@ -417,9 +405,9 @@ impl<'a> TableReply<'a> {
             time: ask.time.left(),
             target: owner.clone(),
         };
-        // Nothing has been examined until the request is sent, so the wait for a stream ends with
-        // the reply's time. From then on the owner answers with what it has once its time is up,
-        // and only its end leaves the request unanswered.
+        // Nothing has been examined until the request is sent, so the wait for a stream is one of
+        // the page's waits for others. From then on the owner answers with what it has once its
+        // time is up, and only its end leaves the request unanswered.
         let leased_by = ExchangeDeadline::Caller(ask.time.begins_by);
         let opened = interconnect
             .request_stream_leased_by(owner.node_id(), leased_by, || ReadStateTablePage {
@@ -431,12 +419,15 @@ impl<'a> TableReply<'a> {
             Ok(stream) => stream,
             Err(error) => return self.unopened_page(owner, error),
         };
-        let received =
-            receive_state_table_page(executor, stream, &request, &query.layout, self.deadline)
-                .await
-                .map_err(|error| {
-                    inspection_refusal(error, StateInspectionRejection::OwnerUnavailable)
-                })?;
+        let received = receive_state_table_page(
+            executor,
+            stream,
+            &request,
+            &query.layout,
+            self.time.waits_for_memory(),
+        )
+        .await
+        .map_err(|error| inspection_refusal(error, StateInspectionRejection::OwnerUnavailable))?;
         match received {
             // The page found no memory on this node in time, so nothing of it has been read.
             Err(StateTablePageRefusal::Rejected(StateInspectionRejection::Deadline)) => {
@@ -448,8 +439,8 @@ impl<'a> TableReply<'a> {
 
     /// What it means to the reply that `error` kept a page from being asked of `owner`.
     ///
-    /// The streams to a node this one is connected to can all be taken for as long as the reply has
-    /// time. The unit has examined nothing then, and the next reply asks it again. A node without a
+    /// The streams to a node this one is connected to can all be taken for as long as the page may
+    /// wait. The unit has examined nothing then, and the next reply asks it again. A node without a
     /// connection is one the read cannot reach.
     fn unopened_page(
         &self,

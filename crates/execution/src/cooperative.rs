@@ -67,16 +67,20 @@ impl CooperativeUnits {
     }
 
     /// Count one item and the `bytes` of it that the loop went through, and yield once the unit
-    /// holds [`COOPERATIVE_UNIT_ITEMS`] items or [`COOPERATIVE_UNIT_BYTES`].
-    pub async fn item_of_bytes(&mut self, bytes: u64) {
+    /// holds [`COOPERATIVE_UNIT_ITEMS`] items or [`COOPERATIVE_UNIT_BYTES`]. Tells whether the unit
+    /// ended with the item, for a loop that looks at something once in every unit, such as the
+    /// clock.
+    pub async fn item_of_bytes(&mut self, bytes: u64) -> bool {
         self.items = self.items.checked_add(1).unwrap_or(COOPERATIVE_UNIT_ITEMS);
         self.bytes = self
             .bytes
             .checked_add(bytes)
             .unwrap_or(COOPERATIVE_UNIT_BYTES);
-        if self.items >= COOPERATIVE_UNIT_ITEMS || self.bytes >= COOPERATIVE_UNIT_BYTES {
+        let ended = self.items >= COOPERATIVE_UNIT_ITEMS || self.bytes >= COOPERATIVE_UNIT_BYTES;
+        if ended {
             *self = Self::default();
             yield_unit().await;
         }
+        ended
     }
 }

@@ -168,10 +168,12 @@ async fn encoded_page(
 ///
 /// The reader takes its memory one step ahead of what spends it: first the descriptor's, as
 /// [`read_descriptor`] does, then everything the bodies take on this node, from the exact length of
-/// each. It holds nothing charged while it waits for either, until `deadline`. A page the whole
-/// class could never hold is refused at once as `reply_too_large`, and one that finds no room in
-/// time as `deadline`. Receiving, checking and decoding then draw only on what was admitted, and
-/// the decoded rows keep their charge until they are presented.
+/// each. It holds nothing charged while it waits for either, each time as long as `waits_for` and
+/// no longer. That time begins with the wait, since the owner may have looked for rows until the
+/// reader's own time was over. A page the whole class could never hold is refused at once as
+/// `reply_too_large`, and one that finds no room in time as `deadline`. Receiving, checking and
+/// decoding then draw only on what was admitted, and the decoded rows keep their charge until they
+/// are presented.
 ///
 /// `schema` holds the fields the reader's own committed schedule gives the table. Every body is
 /// verified against its digest and decoded with exactly those fields.
@@ -180,14 +182,14 @@ pub(crate) async fn receive_state_table_page(
     mut stream: impl PageStream,
     request: &ReadStateTablePage,
     schema: &StdArc<Schema>,
-    deadline: Instant,
+    waits_for: Duration,
 ) -> Result<Result<StateTablePage, StateTablePageRefusal>, Report<StatePageExchangeError>> {
     let framing = || Report::new(StatePageExchangeError::Framing);
     let read = read_descriptor::<StateTablePageReply>(
         executor,
         &mut stream,
         u64::from(request.max_bytes),
-        deadline,
+        waits_for,
     )
     .await?;
     let PageDescriptor {
@@ -240,7 +242,7 @@ pub(crate) async fn receive_state_table_page(
             memory: None,
         }));
     }
-    let charge = match admit_read(executor, need.total, deadline).await? {
+    let charge = match admit_read(executor, need.total, waits_for).await? {
         ReadAdmission::Admitted(charge) => charge,
         ReadAdmission::Refused(reason) => return Ok(Err(reason.into())),
     };

@@ -22,9 +22,9 @@ use nervix_primitives::sync::Arc;
 use nervix_vm::TypedArray;
 
 use super::{
-    OnlyRow, OpenLimits, Opened, PageColumns, PageKey, ReadProgress, ReadResult, RowCharge,
-    RowStep, StateTablePage, StateTableRead, StateTableSource, TableBranches, keys::StoredBranches,
-    read_page,
+    OnlyRow, Opened, PageColumns, PageKey, ReadProgress, ReadResult, RowCharge, RowStep,
+    StateTablePage, StateTableRead, StateTableSource, StepLimits, TableBranches,
+    keys::StoredBranches, read_page,
 };
 use crate::{
     runtime::{
@@ -187,7 +187,7 @@ impl StateTableSource for RelayRecords {
         &mut self,
         _executor: &Executor,
         key: &PageKey,
-        _limits: OpenLimits,
+        _limits: StepLimits<'_>,
     ) -> ReadResult<Opened<RuntimeRow>> {
         let record = match &self.records {
             UnitRecords::Unit(state) => state.record(&key.state_key()).map(|record| record.row),

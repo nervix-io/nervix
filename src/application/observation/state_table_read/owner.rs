@@ -2,10 +2,11 @@
 //!
 //! Layer: control plane.
 //! - **Owns.** How this node looks for the rows a read selects, when it runs a unit as the
-//!   committed state has it, the memory and the time a page may take, answering the pages other
-//!   nodes ask for, and telling a read whose plan a later committed state has outdated.
-//! - **Depends on.** The table's committed layout and the state this node has applied, the data
-//!   plane's page read, the condition compiler, the key seek and the page exchange.
+//!   committed state has it, the memory a page may take, answering the pages other nodes ask for,
+//!   and telling a read whose plan a later committed state has outdated.
+//! - **Depends on.** The table's committed layout and the state this node has applied, the time a
+//!   page has, the data plane's page read, the condition compiler, the key seek and the page
+//!   exchange.
 //! - **Must not know.** What other units answer, how pages become a reply, Row frames or
 //!   continuations.
 
@@ -14,22 +15,19 @@
     nervix::layer(control_plane, reason = "owns the boundary declared above")
 )]
 
-use std::pin::pin;
-
 use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
 use nervix_consensus::{AppliedUnit, CommittedUnit};
 use nervix_execution::{Executor, MemoryClass};
 use nervix_interconnect::{
-    ReadStateTablePage, StatePageTime, StateTablePageRefusal, StreamHandlerError, StreamingResponse,
+    ReadStateTablePage, StateTablePageRefusal, StreamHandlerError, StreamingResponse,
 };
 use nervix_models::{
     BranchKeyPosition, DomainName, NodeUnitRef, ScheduledUnit, StateInspectionRejection,
     StateTableBranchPosition, StateTableRef, Unit,
 };
-use nervix_primitives::time::{Instant, timeout_at};
 
-use super::{lanes::LaneSource, plan::TableQuery, refusal::judged_refusal};
+use super::{lanes::LaneSource, plan::TableQuery, refusal::judged_refusal, time::PageTime};
 use crate::{
     application::{
         AppError,
@@ -69,15 +67,6 @@ pub(super) struct PageAsk {
     pub(super) rows: usize,
     pub(super) bytes: u32,
     pub(super) time: PageTime,
-}
-
-/// How long a unit may take for one page.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct PageTime {
-    /// The instant the unit stops examining rows and answers with what it has.
-    pub(super) deadline: Instant,
-    /// The instant a page that has examined nothing stops waiting for what it needs to begin.
-    pub(super) begins_by: Instant,
 }
 
 /// A page of a unit this node keeps, and how the node looks for its rows.
@@ -148,12 +137,13 @@ impl SessionServiceImpl {
                 placed: &placed,
             };
             within_owner_page_shares(executor, share, |page_executor| async move {
-                progress.begin();
-                self.unit_page(&page_executor, page, reply, progress).await
+                let attempt = progress.begin(&page_executor);
+                self.unit_page(attempt.executor(), page, reply, progress)
+                    .await
             })
             .await
         };
-        let page = begun_in_time(ask.time, progress, page).await;
+        let page = progress.answer_of(page, ask.time.begins_by).await;
         self.note_examined(
             &query.domain,
             &query.columns.table,
@@ -305,7 +295,6 @@ impl SessionServiceImpl {
                 reply,
             },
             deadline: ask.time.deadline,
-            begins_by: ask.time.begins_by,
         };
         match runtime
             .read_state_table_page(executor, &read, progress)
@@ -388,19 +377,19 @@ impl SessionServiceImpl {
             };
             let placed = &placed;
             within_owner_page_shares(executor, share, |page_executor| async move {
-                progress.begin();
+                let attempt = progress.begin(&page_executor);
                 let answer = self
-                    .requested_page(&page_executor, request, placed, time, reply, progress)
+                    .requested_page(attempt.executor(), request, placed, time, reply, progress)
                     .await;
                 let answer = match answer {
                     Ok(page) => Ok(page),
                     Err(reason) => Err(self.page_refusal(reason, request.control_revision).await),
                 };
-                stream_state_table_page(&page_executor, answer, max_bytes).await
+                stream_state_table_page(attempt.executor(), answer, max_bytes).await
             })
             .await
         };
-        let page = begun_in_time(time, progress, page).await;
+        let page = progress.answer_of(page, time.begins_by).await;
         self.note_examined(&request.domain, &request.table, request.unit, progress);
         let answer = match page {
             Some(Ok(streamed)) => return streamed,
@@ -464,49 +453,5 @@ impl SessionServiceImpl {
             placed,
         };
         self.unit_page(executor, &page, reply, progress).await
-    }
-}
-
-impl PageTime {
-    /// The time of a page another node asks for as of now, or nothing when it is longer than this
-    /// node's clock can tell.
-    fn of(time: StatePageTime) -> Option<Self> {
-        let now = Instant::now();
-        Some(Self {
-            deadline: now.checked_add(time.examines_for)?,
-            begins_by: now.checked_add(time.begins_within)?,
-        })
-    }
-
-    /// What is left of the time as of now, for the owner of the unit on another node.
-    pub(super) fn left(self) -> StatePageTime {
-        let now = Instant::now();
-        StatePageTime {
-            examines_for: self.deadline.saturating_duration_since(now),
-            begins_within: self.begins_by.saturating_duration_since(now),
-        }
-    }
-}
-
-/// Waits for `page`, or answers nothing when it has examined nothing by the time it had to begin:
-/// it still waits for the committed state of its plan, for this node to run its unit so, for a
-/// branch table or for memory, and holds nothing. A page that has examined something stops looking
-/// for rows by itself, and is waited for while it puts together what it found.
-async fn begun_in_time<T>(
-    time: PageTime,
-    progress: &ReadProgress,
-    page: impl Future<Output = T>,
-) -> Option<T> {
-    let mut page = pin!(page);
-    let answered = nervix_primitives::declare_timer!(
-        deadline,
-        "Bounds how long a page that has examined nothing waits to begin",
-        timeout_at(time.begins_by, page.as_mut())
-    )
-    .await;
-    match answered {
-        Ok(answer) => Some(answer),
-        Err(_) if progress.has_examined() => Some(page.await),
-        Err(_) => None,
     }
 }

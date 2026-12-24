@@ -4079,12 +4079,13 @@ the table. The request names
 - the optional `WHERE` condition, as a structured `Expression`;
 - the position to go on from, and the last branch the page may read;
 - the most rows and encoded bytes, and the encoded bytes the reader has free memory for;
-- how long the owner may look for rows, and how long it may wait to begin.
+- how long the owner may look for rows once it has something to answer with, and how long it may
+  wait for others before that.
 
 The owner checks that it is the process the request names, and waits until it has applied the
 revision the read was planned by. If the state it has applied gives it the unit, with the schema and
 the epoch of the request, it also waits until it has installed the unit as that state places it. It
-waits before it takes any memory, and within the time its page has to begin. Then it checks the
+waits before it takes any memory, and within the time its page has to wait. Then it checks the
 table, the schema, the epoch and that it runs the unit. A later revision alone refuses nothing,
 since a read asks for the same state under any committed schedule that leaves these as they were.
 When one of them changed and the owner has applied a later revision than the read's, it answers
@@ -4129,23 +4130,25 @@ a branch of a kind that keeps one, a branch without rows only when it asked for 
 position the read has not come to before, since a read that asked again from the same position would
 never end. Then it admits everything the sections take on its node, each section's exact length and
 its decoder's charge, before it reads any of them. Each admission holds nothing charged while it
-waits for room, until the read's deadline. A page the reader's whole bulk class could never hold is
-refused at once as `reply_too_large`. One that finds no room before the deadline counts as a page
+waits for room. It may wait as long as the read's time limit, counted from when it begins to wait:
+the owner may have looked for rows until the reply's time was over, and what it found is not given
+up for memory that others hold only for a moment. A page the reader's whole bulk class could never
+hold is refused at once as `reply_too_large`. One that finds no room in that time counts as a page
 that has looked at nothing, so the reply ends with what it has. Receiving and decoding then draw
 only on that memory: the stream copies its bytes straight into it in exact lengths, every digest is
 verified before its section is decoded, each section is decoded with exactly the fields the reader's
 own committed schedule gives the table, and the decoded rows keep the memory until they are
 presented.
 
-The reader waits for a free stream to the owner until its reply's time is up. It builds the request
-only once it has the stream, so the request carries the time that is left by then. After that
-neither side has a timer: the stream opens without a deadline, and the page is received without one.
-The owner ends its page by the time the request gives it, so only the owner's end, which liveness
-and membership report, leaves a request unanswered. The read is then refused as `owner_unavailable`.
-A reader that got no stream in time asks its [link](#the-link-to-each-member) to the owner. With a
-connection, other exchanges held every stream, and the page counts as one that has looked at
-nothing. Without one, the read is refused as `owner_unavailable`. A read that fails or is cancelled
-leaves nothing behind: neither side keeps a cursor or a page between two requests.
+The reader waits for a free stream to the owner as long as the page may wait for others. It builds
+the request only once it has the stream, so the request carries the time that is left by then. After
+that neither side has a timer: the stream opens without a deadline, and the page is received without
+one. The owner ends its page by the time the request gives it, so only the owner's end, which
+liveness and membership report, leaves a request unanswered. The read is then refused as
+`owner_unavailable`. A reader that got no stream in time asks its [link](#the-link-to-each-member)
+to the owner. With a connection, other exchanges held every stream, and the page counts as one that
+has looked at nothing. Without one, the read is refused as `owner_unavailable`. A read that fails or
+is cancelled leaves nothing behind: neither side keeps a cursor or a page between two requests.
 
 ## State Count Operations
 

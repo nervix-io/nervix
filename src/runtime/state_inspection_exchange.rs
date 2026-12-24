@@ -13,6 +13,8 @@
 
 mod table;
 
+use std::time::Duration;
+
 use arch_into::ArchInto as _;
 use arrow_array::RecordBatch;
 use error_stack::{Report, ResultExt as _};
@@ -25,7 +27,7 @@ use nervix_interconnect::{
     PoolClass, RkyvMessage, StatePageBody, StreamHandlerError, StreamingResponse,
 };
 use nervix_models::StateInspectionRejection;
-use nervix_primitives::{sync::StdArc, time::Instant};
+use nervix_primitives::sync::StdArc;
 pub(crate) use table::{receive_state_table_page, stream_state_table_page};
 
 use super::state_table_read::RemoteStateTableReply;
@@ -393,17 +395,17 @@ enum ReadAdmission {
 }
 
 /// Takes `bytes` of the bulk class for a read that holds nothing yet, so it may wait for room: the
-/// room it waits for can free whatever the read does. It waits until `deadline`, and a size even
-/// the whole class could never hold is refused at once rather than waited for.
+/// room it waits for can free whatever the read does. It waits as long as `waits_for`, and a size
+/// even the whole class could never hold is refused at once rather than waited for.
 async fn admit_read(
     executor: &Executor,
     bytes: u64,
-    deadline: Instant,
+    waits_for: Duration,
 ) -> Result<ReadAdmission, Report<StatePageExchangeError>> {
     let admitted = nervix_primitives::declare_timer!(
         deadline,
-        "Bounds the wait by the operation's deadline",
-        nervix_primitives::time::timeout_at(deadline, executor.reserve(MemoryClass::Bulk, bytes))
+        "Bounds how long a read waits for the memory of a page that has arrived",
+        nervix_primitives::time::timeout(waits_for, executor.reserve(MemoryClass::Bulk, bytes))
     )
     .await;
     let Ok(admitted) = admitted else {
@@ -432,15 +434,15 @@ struct PageDescriptor<R> {
 /// its memory one step ahead of what spends it. It reads the descriptor's length under an
 /// admission of its own eight bytes, then admits what the descriptor's bytes and its decoded value
 /// take, as many bytes again by the decoder's rule. Each admission holds nothing charged while it
-/// waits for room until `deadline`; a descriptor the whole class could never hold is refused at
-/// once as `reply_too_large`, and one that finds no room before the deadline as `deadline`. As
-/// every decoded reply, the descriptor goes on without its charge: its own contract bounds it, and
-/// the read holds nothing charged while it admits the bodies.
+/// waits for room as long as `waits_for`; a descriptor the whole class could never hold is refused
+/// at once as `reply_too_large`, and one that finds no room in that time as `deadline`. As every
+/// decoded reply, the descriptor goes on without its charge: its own contract bounds it, and the
+/// read holds nothing charged while it admits the bodies.
 async fn read_descriptor<R: RkyvMessage>(
     executor: &Executor,
     stream: &mut impl PageStream,
     max_bytes: u64,
-    deadline: Instant,
+    waits_for: Duration,
 ) -> Result<Result<PageDescriptor<R>, StateInspectionRejection>, Report<StatePageExchangeError>> {
     let framing = || Report::new(StatePageExchangeError::Framing);
     let header_bound = PoolClass::Bulk.payload_limit(executor);
@@ -451,7 +453,7 @@ async fn read_descriptor<R: RkyvMessage>(
         return Err(framing());
     }
     // The descriptor's length, under an admission of its own eight bytes.
-    let prefix_charge = match admit_read(executor, 8, deadline).await? {
+    let prefix_charge = match admit_read(executor, 8, waits_for).await? {
         ReadAdmission::Admitted(charge) => charge,
         ReadAdmission::Refused(reason) => return Ok(Err(reason)),
     };
@@ -468,7 +470,7 @@ async fn read_descriptor<R: RkyvMessage>(
     let descriptor_need = header_length
         .checked_add(header_length)
         .ok_or_else(framing)?;
-    let descriptor_charge = match admit_read(executor, descriptor_need, deadline).await? {
+    let descriptor_charge = match admit_read(executor, descriptor_need, waits_for).await? {
         ReadAdmission::Admitted(charge) => charge,
         ReadAdmission::Refused(reason) => return Ok(Err(reason)),
     };
@@ -477,7 +479,7 @@ async fn read_descriptor<R: RkyvMessage>(
         .change_context(StatePageExchangeError::Admission)?;
     let header = read_admitted(stream, bytes_charge, header_length).await?;
     // The reply is the owner's answer to a read it already served, so a busy semaphore holds its
-    // decoding back rather than discarding that answer, also past `deadline`.
+    // decoding back, however long it does, rather than discarding that answer.
     let (reply, decoded_charge) = R::decode_rkyv_charged_within(
         executor.clone(),
         INSPECTION_SEMAPHORE,
@@ -535,7 +537,7 @@ impl ReceivedBodies<'_> {
             let charge = self.decoding_charge(schema, identity.bytes)?;
             let (body, charge) = verified_body_within(body, identity.clone(), charge).await?;
             // The body holds rows the owner already read, so a busy semaphore holds its decoding
-            // back, also past the reader's deadline.
+            // back, however long it does.
             let (decoded, charge) = RuntimeRecordBatch::decode_arrow_snapshot_section_within(
                 executor,
                 INSPECTION_SEMAPHORE,

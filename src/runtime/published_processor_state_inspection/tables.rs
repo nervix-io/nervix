@@ -14,7 +14,6 @@
 use arrow_array::{ArrayRef, UInt64Array};
 use nervix_execution::ADMISSION_TOKEN_BYTES;
 use nervix_models::{NodeRef, SeenKeyPosition};
-use nervix_primitives::time::timeout_at;
 use nervix_vm::TypedArray;
 
 use super::{
@@ -24,8 +23,8 @@ use super::{
 use crate::{
     runtime::{
         state_table_read::{
-            AccumulatorIndex, OnlyRow, OpenLimits, Opened, PageColumns, PageKey, ReadProgress,
-            RestoredUnit, RowCharge, RowStep, StateTablePage, StateTableRead, StateTableSource,
+            AccumulatorIndex, OnlyRow, Opened, PageColumns, PageKey, ReadProgress, RestoredUnit,
+            RowCharge, RowStep, StateTablePage, StateTableRead, StateTableSource, StepLimits,
             TableBranches, WindowSequence, read_page,
         },
         window_state::WindowEntrySnapshot,
@@ -230,7 +229,7 @@ impl StateTableSource for KeyTable {
         &mut self,
         _executor: &Executor,
         key: &PageKey,
-        limits: OpenLimits,
+        limits: StepLimits<'_>,
     ) -> ReadResult<Opened<Self::Branch>> {
         let states = &self.unit.runtime.inner.replicated_deduplicator_states;
         let published = states
@@ -239,7 +238,9 @@ impl StateTableSource for KeyTable {
         let Some(generation) = published else {
             return Ok(Opened::Absent);
         };
-        let branch = OpenKeys::of(generation).await;
+        let Some(branch) = limits.work(OpenKeys::of(generation)).await else {
+            return Ok(Opened::Full);
+        };
         if !self.admit_walk(&branch, limits.charging)? {
             return Ok(Opened::Full);
         }
@@ -399,7 +400,7 @@ impl PublishedWindows {
         &self,
         executor: &Executor,
         key: &PageKey,
-        limits: OpenLimits,
+        limits: StepLimits<'_>,
     ) -> ReadResult<Opened<StdArc<OpenWindow>>> {
         let states = &self.unit.runtime.inner.replicated_window_processor_states;
         let published = states
@@ -415,21 +416,15 @@ impl PublishedWindows {
         let rows = if window.rows().is_some() {
             WindowRows::Published(generation)
         } else {
-            let opened = nervix_primitives::declare_timer!(
-                deadline,
-                "Bounds the opening of a sealed window by the read's time limit",
-                timeout_at(
-                    limits.deadline,
-                    self.open_sealed(executor, generation, limits.charging)
-                ),
-            )
-            .await;
-            match opened {
-                Ok(window) => match window? {
-                    Some(window) => WindowRows::Opened(Box::new(window)),
-                    None => return Ok(Opened::Full),
-                },
-                Err(_) => return Ok(Opened::Full),
+            let opened = limits
+                .work(self.open_sealed(executor, generation, limits.charging))
+                .await;
+            let Some(opened) = opened else {
+                return Ok(Opened::Full);
+            };
+            match opened? {
+                Some(window) => WindowRows::Opened(Box::new(window)),
+                None => return Ok(Opened::Full),
             }
         };
         Ok(Opened::Held(StdArc::new(OpenWindow {
@@ -471,14 +466,14 @@ impl PublishedWindows {
         &self,
         executor: &Executor,
         key: &PageKey,
-        limits: OpenLimits,
+        limits: StepLimits<'_>,
     ) -> ReadResult<Opened<WindowFacts>> {
         let window = match self.open(executor, key, limits).await? {
             Opened::Held(window) => window,
             Opened::Absent => return Ok(Opened::Absent),
             Opened::Full => return Ok(Opened::Full),
         };
-        let OpenLimits { charging, deadline } = limits;
+        let charging = limits.charging;
         let memory = charging
             .reserve(executor, MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
             .await?;
@@ -487,22 +482,16 @@ impl PublishedWindows {
         };
         let plan = self.plan.clone();
         let width = self.width;
-        let measured = nervix_primitives::declare_timer!(
-            deadline,
-            "Bounds the wait to measure a window by the read's time limit",
-            timeout_at(
-                deadline,
-                executor.run(
-                    CpuForm::Behind(CpuSemaphore::Control),
-                    memory,
-                    move |mut memory, cancellation| {
-                        window.measure(&plan, width, charging, &mut memory, cancellation)
-                    },
-                )
-            ),
-        )
-        .await;
-        let Ok(measured) = measured else {
+        let measured = limits
+            .work(executor.run(
+                CpuForm::Behind(CpuSemaphore::Control),
+                memory,
+                move |mut memory, cancellation| {
+                    window.measure(&plan, width, charging, &mut memory, cancellation)
+                },
+            ))
+            .await;
+        let Some(measured) = measured else {
             return Ok(Opened::Full);
         };
         let facts = measured.change_context(ProcessorStatePageError::Admission)??;
@@ -553,7 +542,7 @@ impl StateTableSource for RetainedRowTable {
         &mut self,
         executor: &Executor,
         key: &PageKey,
-        limits: OpenLimits,
+        limits: StepLimits<'_>,
     ) -> ReadResult<Opened<Self::Branch>> {
         self.windows.open(executor, key, limits).await
     }
@@ -689,7 +678,7 @@ impl StateTableSource for WindowHeaderTable {
         &mut self,
         executor: &Executor,
         key: &PageKey,
-        limits: OpenLimits,
+        limits: StepLimits<'_>,
     ) -> ReadResult<Opened<HeaderRow>> {
         let facts = self.windows.facts(executor, key, limits).await?;
         Ok(facts.map(|facts| facts.header))
@@ -780,7 +769,7 @@ impl StateTableSource for AccumulatorTable {
         &mut self,
         executor: &Executor,
         key: &PageKey,
-        limits: OpenLimits,
+        limits: StepLimits<'_>,
     ) -> ReadResult<Opened<Vec<StructureRow>>> {
         let facts = self.windows.facts(executor, key, limits).await?;
         Ok(facts.map(|facts| facts.structures))

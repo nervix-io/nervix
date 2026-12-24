@@ -25,16 +25,14 @@ use nervix_models::{
     BranchKeyPosition, HeldRowPosition, SeenKeyPosition, StateTableBranchPosition,
     StateTableBranchRows, StateTableReach, StateTableRowPosition, StateTableRowPositions,
 };
-use nervix_primitives::{
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    time::{Instant, timeout_at},
-};
+use nervix_primitives::time::{Instant, timeout_at};
 use nervix_vm::{RowSelection, TypedArray};
 
 use super::{
     ReadResult, StateTableRead,
     keys::{BranchRow, NextBranch, PageBranches, PageKey, UnitBranches},
     page::{Charging, PageColumns, PageRows, RowCharge, StateTablePage},
+    progress::ReadProgress,
 };
 use crate::runtime::{
     processor_state_inspection::{
@@ -62,7 +60,7 @@ pub(in crate::runtime) trait StateTableSource:
         &mut self,
         executor: &Executor,
         key: &PageKey,
-        limits: OpenLimits,
+        limits: StepLimits<'_>,
     ) -> impl Future<Output = ReadResult<Opened<Self::Branch>>> + Send;
 
     /// The branch's rows after `after`, in the order this kind gives them.
@@ -106,12 +104,45 @@ pub(in crate::runtime) trait StateTableSource:
     }
 }
 
-/// What a source may take to find one branch.
+/// What a page may take for its next step. It goes without a step once it has something to answer
+/// with, and until then it takes as long over one as that needs.
 #[derive(Debug, Clone, Copy)]
-pub(in crate::runtime) struct OpenLimits {
+pub(in crate::runtime) struct StepLimits<'a> {
     pub(in crate::runtime) charging: Charging,
-    /// The instant the page stops waiting for the branch.
-    pub(in crate::runtime) deadline: Instant,
+    /// The instant the page ends a step it can go without.
+    deadline: Instant,
+    progress: &'a ReadProgress,
+}
+
+impl StepLimits<'_> {
+    /// Awaits `work` that the page does itself, or answers nothing when it ends without that.
+    pub(in crate::runtime) async fn work<T>(self, work: impl Future<Output = T>) -> Option<T> {
+        match self.charging {
+            Charging::Required => Some(work.await),
+            Charging::Optional => self.by_deadline(work).await,
+        }
+    }
+
+    /// Awaits what `others` do for the page, or answers nothing when it ends without that.
+    pub(in crate::runtime) async fn wait_for<T>(
+        self,
+        others: impl Future<Output = T>,
+    ) -> Option<T> {
+        match self.charging {
+            Charging::Required => Some(self.progress.wait_for(others).await),
+            Charging::Optional => self.by_deadline(others).await,
+        }
+    }
+
+    async fn by_deadline<T>(self, step: impl Future<Output = T>) -> Option<T> {
+        nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds a step that a page can go without by the read's time limit",
+            timeout_at(self.deadline, step),
+        )
+        .await
+        .ok()
+    }
 }
 
 /// What a source found of one branch.
@@ -275,47 +306,6 @@ impl RowPosition for SeenKeyPosition {
     }
 }
 
-/// How far a page has come, which whoever waits for the page can follow.
-#[derive(Debug, Default)]
-pub(crate) struct ReadProgress {
-    /// Whether the page has examined anything yet. Until then its read has nothing to answer with,
-    /// and may be given up while it waits for memory.
-    examined: AtomicBool,
-    /// How many branches the page has come to.
-    branches: AtomicU64,
-}
-
-impl ReadProgress {
-    /// The read begins, or begins again within a larger share.
-    pub(crate) fn begin(&self) {
-        self.examined.store(false, Ordering::Relaxed);
-        self.branches.store(0, Ordering::Relaxed);
-    }
-
-    pub(crate) fn has_examined(&self) -> bool {
-        self.examined.load(Ordering::Relaxed)
-    }
-
-    /// How many branches of its unit the page has come to, also those it found no row in. State
-    /// without branches counts as one.
-    pub(crate) fn branches(&self) -> u64 {
-        self.branches.load(Ordering::Relaxed)
-    }
-
-    fn examine(&self) {
-        self.examined.store(true, Ordering::Relaxed);
-    }
-
-    /// The page comes to one more branch. Only the page itself counts them.
-    fn come_to_branch(&self) {
-        let branches = self
-            .branches()
-            .checked_add(1)
-            .assured("a unit has fewer branches than a u64 counts");
-        self.branches.store(branches, Ordering::Relaxed);
-    }
-}
-
 /// Examines the branches of `page` in order and returns the rows `read` selects among theirs.
 pub(in crate::runtime) async fn read_page<S: StateTableSource>(
     executor: &Executor,
@@ -340,7 +330,6 @@ pub(in crate::runtime) async fn read_page<S: StateTableSource>(
         condition: Condition::of::<S>(read),
         names_every_branch: read.names_every_branch,
         deadline: read.deadline,
-        begins_by: read.begins_by,
         page: PageRows::begin(executor, read.bounds)?,
         chunk: Chunk::empty(executor),
         judged_together: 1,
@@ -481,6 +470,12 @@ impl<S: StateTableSource> Chunk<S> {
         }
     }
 
+    /// Whether judging the chunk brings the page further. The branch the examination is still in
+    /// does not count before it has given the chunk a row.
+    fn brings_further(&self) -> bool {
+        !self.rows.is_empty() || self.finished.is_some() || self.branches.len() > 1
+    }
+
     /// Whether another row of `bytes` is judged together with the chunk's, of which there are at
     /// most `limit`. Any row is judged alone.
     fn joins(&self, bytes: u64, limit: usize) -> bool {
@@ -551,10 +546,8 @@ struct Examination<'a, S: StateTableSource> {
     executor: &'a Executor,
     condition: Condition<'a>,
     names_every_branch: bool,
-    /// The instant the page stops looking for rows.
+    /// The instant the page stops looking for rows, once it has something to answer with.
     deadline: Instant,
-    /// The instant it stops waiting for what it needs to examine anything.
-    begins_by: Instant,
     page: PageRows<S>,
     chunk: Chunk<S>,
     /// How many rows the condition is asked about at once. The number doubles with each answer, so
@@ -634,11 +627,7 @@ impl<S: StateTableSource> Examination<'_, S> {
                 }
             }
         }
-        let charging = self.charging();
-        let limits = OpenLimits {
-            charging,
-            deadline: self.waits_until(charging),
-        };
+        let limits = self.limits(self.charging());
         let branch = match source.open(self.executor, &key, limits).await? {
             Opened::Held(branch) => branch,
             Opened::Absent => {
@@ -679,7 +668,13 @@ impl<S: StateTableSource> Examination<'_, S> {
             let (position, row) = match step? {
                 RowStep::Row { position, row } => (position, row),
                 RowStep::Passed { bytes } => {
-                    passed.item_of_bytes(bytes).await;
+                    // One row may stand behind millions the page only passes, so the page looks at
+                    // the clock while it does.
+                    let unit_ended = passed.item_of_bytes(bytes).await;
+                    if unit_ended && self.is_out_of_time() {
+                        self.judge_chunk(source).await?;
+                        return Ok(Flow::Stop);
+                    }
                     continue;
                 }
             };
@@ -721,22 +716,28 @@ impl<S: StateTableSource> Examination<'_, S> {
         Ok(Flow::GoOn)
     }
 
-    /// How the page charges what it comes to next. Rows that wait to be judged are something to
-    /// answer with, so the page then ends rather than run again within a larger share.
+    /// Whether the page can end here and have come further than the one before it. Rows that wait
+    /// to be judged are something to answer with.
+    fn has_answer(&self) -> bool {
+        self.examined.reached.is_some() || self.chunk.brings_further()
+    }
+
+    /// How the page charges what it comes to next. One that has something to answer with ends
+    /// rather than run again within a larger share.
     fn charging(&self) -> Charging {
-        if self.chunk.branches.is_empty() {
-            self.examined.charging()
-        } else {
+        if self.has_answer() {
             Charging::Optional
+        } else {
+            Charging::Required
         }
     }
 
-    /// The instant a wait ends at that comes with a charge of this kind. A page with nothing to
-    /// answer with yet waits longer than one that can end with what it has.
-    fn waits_until(&self, charging: Charging) -> Instant {
-        match charging {
-            Charging::Required => self.begins_by,
-            Charging::Optional => self.deadline,
+    /// The limits of a step whose charge is of this kind.
+    fn limits(&self, charging: Charging) -> StepLimits<'_> {
+        StepLimits {
+            charging,
+            deadline: self.deadline,
+            progress: self.examined.progress,
         }
     }
 
@@ -752,8 +753,7 @@ impl<S: StateTableSource> Examination<'_, S> {
 
     /// Whether the page has something to answer with and no time to go on.
     fn is_out_of_time(&self) -> bool {
-        let began = self.examined.reached.is_some() || !self.chunk.branches.is_empty();
-        began && Instant::now() >= self.deadline
+        self.has_answer() && Instant::now() >= self.deadline
     }
 
     /// The examination has come past the last row of `key`.
@@ -920,21 +920,18 @@ impl<S: StateTableSource> Examination<'_, S> {
         {
             return Ok(None);
         }
-        let evaluated = nervix_primitives::declare_timer!(
-            deadline,
-            "Bounds the wait of a condition for the data path by the read's time limit",
-            timeout_at(
-                self.waits_until(charging),
-                chunk.judge(self.executor, memory, condition.now)
-            ),
-        )
-        .await;
-        match evaluated {
-            Ok(judged) => {
+        // A condition can wait for the data path, and a function an operator wrote can take as long
+        // as it likes. Neither is work of the page.
+        let judged = self
+            .limits(charging)
+            .wait_for(chunk.judge(self.executor, memory, condition.now))
+            .await;
+        match judged {
+            Some(judged) => {
                 let judged = judged.map_err(map_processor_filter_error)?;
                 Ok(Some(judged.into_matched()))
             }
-            Err(_) => Ok(None),
+            None => Ok(None),
         }
     }
 }

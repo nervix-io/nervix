@@ -29,6 +29,7 @@ mod driver;
 mod keys;
 mod materialized;
 mod page;
+mod progress;
 mod restored;
 
 #[cfg(test)]
@@ -48,21 +49,21 @@ use nervix_models::{
 };
 use nervix_primitives::{sync::StdArc, time::Instant};
 
-pub(crate) use self::{
-    driver::ReadProgress,
-    keys::StateTableSeek,
-    page::{
-        RemoteStateTableReply, StateTablePage, StateTablePageBounds, StateTableReply, StateTableRun,
-    },
-};
 pub(super) use self::{
     driver::{
-        AccumulatorIndex, HeldRecordNumber, OnlyRow, OpenLimits, Opened, RowStep, StateTableSource,
+        AccumulatorIndex, HeldRecordNumber, OnlyRow, Opened, RowStep, StateTableSource, StepLimits,
         WindowSequence, read_page,
     },
     keys::{PageKey, TableBranches},
     page::{Charging, PageColumns, ReplyMemory, RowCharge, StateTablePageMemory},
     restored::RestoredUnit,
+};
+pub(crate) use self::{
+    keys::StateTableSeek,
+    page::{
+        RemoteStateTableReply, StateTablePage, StateTablePageBounds, StateTableReply, StateTableRun,
+    },
+    progress::ReadProgress,
 };
 use super::{
     Runtime,
@@ -94,10 +95,8 @@ pub(crate) struct StateTableRead<'a> {
     pub(crate) until: Option<BranchKeyPosition>,
     pub(crate) condition: Option<ProcessorStateTableFilter>,
     pub(crate) bounds: StateTablePageBounds,
-    /// The instant the page stops examining rows. It then answers with what it has.
+    /// The instant the page stops examining rows, once it has something to answer with.
     pub(crate) deadline: Instant,
-    /// The instant a page that has examined nothing stops waiting for what it needs to begin.
-    pub(crate) begins_by: Instant,
 }
 
 /// The unit a page is read from, and the committed state it was chosen under.
@@ -131,6 +130,9 @@ impl Runtime {
     /// ([`Executor::within_allowance`]). A page takes what it needs for its first row or branch as
     /// a charge it requires, which runs the read again within a larger share when it does not fit.
     /// After that it takes only what the share has room for, and ends where the room does.
+    ///
+    /// Nothing here ends a page that has examined nothing. Whoever asked for it follows `progress`,
+    /// and gives the page up once it has waited for others too long ([`ReadProgress::answer_of`]).
     pub(crate) async fn read_state_table_page(
         &self,
         executor: &Executor,

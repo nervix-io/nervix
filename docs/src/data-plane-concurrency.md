@@ -6275,7 +6275,7 @@ ran the unit. So a page compares the placement its node's committed state record
 the one the node has installed, the move that brought the unit there included. Every move has an
 identity of its own, so a unit that left and came back is not taken for the one that was there
 before. The page waits until the two agree (`Runtime::follow_read_unit`), before it takes any memory
-and within the time it has to begin.
+and within the time it has to wait.
 
 The same wait covers the branch tables. A node that has just installed a partition, or follows a new
 owner of it, shows no table until the owner's has reached it. The page subscribes to the domain's
@@ -6326,13 +6326,23 @@ from its checkpoint yet has only its sealed bytes to show, and opening those fol
 the first one a page opens takes what it needs of the page's shares, and every later one opens only
 within what the node has free at that moment.
 
-A page looks for rows until its deadline. While it has examined nothing it may wait for memory
-longer, until the last instant at which its reader still has use for it. An owner that has not yet
-applied the committed state a page was planned by, or not yet installed the unit as that state
-places it, waits for that first, before the page takes any memory ([When the schedule changes during
-a reply](./state-inspection.md#when-the-schedule-changes-during-a-reply)). Gathering the rows it
-found runs after the search, so a page that reached its deadline still answers with them. The search
-yields at every cooperative unit.
+Once a page has something to answer with, it looks for rows until its deadline. It looks at the
+clock before each branch, after each answer of its condition, and once in every cooperative unit of
+the rows it only goes past. What it can go without then, such as opening one more window, ends at
+the deadline as well. Gathering the rows it found runs after the search, so a page that reached its
+deadline still answers with them. The search yields at every cooperative unit.
+
+A page that has nothing to answer with yet is given up only for waiting, never for working. Its
+progress (`ReadProgress`) tells the one from the other: a page waits for others while it has no
+memory to run in, while work it submitted waits for a permit or for room, and while it awaits the
+task of a unit or of a branch. An owner that has not yet applied the committed state a page was
+planned by, or not yet installed the unit as that state places it, waits for that first, before the
+page takes any memory ([When the schedule changes during a
+reply](./state-inspection.md#when-the-schedule-changes-during-a-reply)). Whoever runs the page
+follows its progress (`ReadProgress::answer_of`). All of its waits together may take the time the
+page has to wait, and its own work uses up none of that. So a page that goes past a million keys
+before the first one it may return comes to that one, and its work is never thrown away for the next
+page to begin with again.
 
 ### Rows a branch task holds
 

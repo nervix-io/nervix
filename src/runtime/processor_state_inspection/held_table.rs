@@ -30,8 +30,8 @@ use super::{memory as page_memory, *};
 use crate::runtime::{
     processor_key_columns::named_key_column,
     state_table_read::{
-        HeldRecordNumber, OpenLimits, Opened, PageColumns, PageKey, ReadProgress, RowCharge,
-        RowStep, StateTablePage, StateTableRead, StateTableSource, TableBranches, read_page,
+        HeldRecordNumber, Opened, PageColumns, PageKey, ReadProgress, RowCharge, RowStep,
+        StateTablePage, StateTableRead, StateTableSource, StepLimits, TableBranches, read_page,
     },
 };
 
@@ -153,14 +153,14 @@ pub(super) struct HeldUnit {
 
 impl HeldUnit {
     /// What the branch of `key` held at the end of its last event.
-    async fn open(&self, key: &PageKey, limits: OpenLimits) -> ReadResult<Opened<HeldRowsView>> {
-        let held = nervix_primitives::declare_timer!(
-            deadline,
-            "Bounds the wait for what a branch holds by the read's time limit",
-            timeout_at(limits.deadline, self.held_rows(key.state_key())),
-        )
-        .await;
-        let Ok(held) = held else {
+    async fn open(
+        &self,
+        key: &PageKey,
+        limits: StepLimits<'_>,
+    ) -> ReadResult<Opened<HeldRowsView>> {
+        // The tasks of the unit and of the branch answer once their work lets them.
+        let held = limits.wait_for(self.held_rows(key.state_key())).await;
+        let Some(held) = held else {
             return Ok(Opened::Full);
         };
         match held? {
@@ -440,7 +440,7 @@ impl StateTableSource for PendingTable {
         &mut self,
         executor: &Executor,
         key: &PageKey,
-        limits: OpenLimits,
+        limits: StepLimits<'_>,
     ) -> ReadResult<Opened<PendingBranch>> {
         let held = match self.unit.open(key, limits).await? {
             Opened::Held(HeldRowsView::Reorderer(held)) => held,
@@ -609,7 +609,7 @@ impl StateTableSource for WaitingTable {
         &mut self,
         executor: &Executor,
         key: &PageKey,
-        limits: OpenLimits,
+        limits: StepLimits<'_>,
     ) -> ReadResult<Opened<WaitingBranch>> {
         let held = match self.unit.open(key, limits).await? {
             Opened::Held(HeldRowsView::Correlator(held)) => held,

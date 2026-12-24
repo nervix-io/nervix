@@ -37,7 +37,7 @@ use nervix_models::{
 };
 use nervix_primitives::{
     sync::{Arc, blocking::Mutex},
-    time::timeout,
+    time::{Instant, timeout},
 };
 use ubyte::ByteUnit;
 
@@ -75,13 +75,6 @@ fn narrow_sections() -> Executor {
 
 /// The committed state the reads of these tests are planned by.
 const PLANNED_REVISION: u64 = 7;
-
-/// An instant no test waits for.
-fn far() -> Instant {
-    Instant::now()
-        .checked_add(PATIENCE)
-        .assured("half a minute from now is a representable instant")
-}
 
 /// The read the pages of these tests answer: the first ten rows of a relay, from its first branch.
 fn first_rows() -> ReadStateTablePage {
@@ -168,7 +161,7 @@ impl Connection {
                 .request_stream(&self.node, request.clone())
                 .await
                 .assured("a node reaches itself");
-            receive_state_table_page(reader, stream, request, layout, far()).await
+            receive_state_table_page(reader, stream, request, layout, PATIENCE).await
         };
         timeout(PATIENCE, carried)
             .await
@@ -653,19 +646,19 @@ async fn framed(executor: &Executor, reply: StateTablePageReply, bodies: &[Vec<u
 }
 
 /// What a node whose memory is `reader` makes of `stream` as the answer to `request`, when it waits
-/// for memory until `deadline`.
+/// for memory as long as `waits_for`.
 async fn received_by(
     reader: &Executor,
     stream: SentBytes,
     request: &ReadStateTablePage,
-    deadline: Instant,
+    waits_for: Duration,
 ) -> Received {
     receive_state_table_page(
         reader,
         stream,
         request,
         &layout(&numbered_columns()),
-        deadline,
+        waits_for,
     )
     .await
 }
@@ -701,7 +694,7 @@ async fn every_kind_of_row_arrives_with_its_position() {
         let mut page = page.clone();
         page.descriptor.positions = positions.clone();
         let stream = page.stream(&executor).await;
-        let arrived = received_by(&executor, stream, &first_rows(), far())
+        let arrived = received_by(&executor, stream, &first_rows(), PATIENCE)
             .await
             .assured("the page agrees with itself and with the read")
             .assured("the page is no refusal");
@@ -735,7 +728,7 @@ impl Breach {
         let reader = Executor::default();
         let stream = self.page.stream(&reader).await;
         let name = self.name;
-        let error = match received_by(&reader, stream, &self.request, far()).await {
+        let error = match received_by(&reader, stream, &self.request, PATIENCE).await {
             Err(error) => error,
             Ok(Ok(_)) => panic!("{name}: presented as a page"),
             Ok(Err(reason)) => panic!("{name}: read as the refusal {reason:?} of the owner"),
@@ -967,7 +960,7 @@ async fn a_stream_that_is_no_page_is_refused() {
             superseded_by_its_own_state,
         ),
     ] {
-        let error = received_by(executor, SentBytes::of(bytes), &request, far())
+        let error = received_by(executor, SentBytes::of(bytes), &request, PATIENCE)
             .await
             .err()
             .assured("the stream holds no page");
@@ -979,7 +972,7 @@ async fn a_stream_that_is_no_page_is_refused() {
 
     let mut noise = 16_u64.to_le_bytes().to_vec();
     noise.extend_from_slice(&[0xff; 16]);
-    let error = received_by(executor, SentBytes::of(noise), &request, far())
+    let error = received_by(executor, SentBytes::of(noise), &request, PATIENCE)
         .await
         .err()
         .assured("the stream holds no page");
@@ -1041,8 +1034,8 @@ async fn a_reader_waits_for_the_control_permit_to_decode_a_page() {
     let stream = page.stream(&reader).await;
     let request = first_rows();
     let full = FilledCpuPlace::fill(&reader, CpuSemaphore::Control).await;
-    // The answer is there, so the reader waits for the permit past its own deadline too.
-    let mut receiving = pin!(received_by(&reader, stream, &request, Instant::now()));
+    // The answer is there, so the reader waits for the permit even when it waits for no memory.
+    let mut receiving = pin!(received_by(&reader, stream, &request, Duration::ZERO));
     until_it_waits_for_the_permit(&reader, receiving.as_mut()).await;
     full.release().await;
     let arrived = timeout(PATIENCE, receiving)
@@ -1085,7 +1078,7 @@ async fn a_reader_without_room_waits_and_then_presents_the_page() {
     let stream = page.stream(&reader).await;
     let request = first_rows();
     let held = hold_all_but(&reader, MemoryClass::Bulk, DESCRIPTOR_ROOM);
-    let mut receiving = pin!(received_by(&reader, stream, &request, far()));
+    let mut receiving = pin!(received_by(&reader, stream, &request, PATIENCE));
     until_it_waits_for_memory(&reader, receiving.as_mut()).await;
     drop(held);
     let arrived = timeout(PATIENCE, receiving)
@@ -1100,24 +1093,28 @@ async fn a_reader_without_room_waits_and_then_presents_the_page() {
     );
 }
 
-/// A reader waits for memory until its deadline and no longer: for the descriptor, and for the
-/// bodies. A page that finds its room at once is presented however late it comes, since its owner
-/// may use all the time of the read.
-#[nervix_primitives::test]
-async fn a_deadline_ends_only_the_wait_for_memory() {
+/// A reader waits for memory as long as its read allows and no longer, for the descriptor and again
+/// for the bodies. The time begins with the wait: the owner may have looked for rows until the
+/// reader's own time was over, and what it found would be lost for memory that others hold only for
+/// a moment.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_reader_waits_for_memory_as_long_as_its_read_allows() {
+    const ALLOWED: Duration = Duration::from_secs(10);
     let page = SentPage::of(&Executor::default(), LONG_TEXT).await;
     let reader = Executor::default();
     let stream = page.stream(&reader).await;
     let request = first_rows();
     for room in [0, DESCRIPTOR_ROOM] {
         let held = hold_all_but(&reader, MemoryClass::Bulk, room);
-        let refused = received_by(&reader, stream.clone(), &request, Instant::now())
+        let asked_at = Instant::now();
+        let refused = received_by(&reader, stream.clone(), &request, ALLOWED)
             .await
             .assured("the page agrees with the read");
         assert_eq!(
             refused.err(),
             Some(StateInspectionRejection::Deadline.into())
         );
+        assert_eq!(asked_at.elapsed(), ALLOWED);
         let free = reader.memory(MemoryClass::Bulk).available_bytes();
         assert_eq!(
             free, room,
@@ -1125,10 +1122,10 @@ async fn a_deadline_ends_only_the_wait_for_memory() {
         );
         drop(held);
     }
-    let arrived = received_by(&reader, stream, &request, Instant::now())
+    let arrived = received_by(&reader, stream, &request, Duration::ZERO)
         .await
         .assured("the page agrees with the read")
-        .assured("the page finds its room at once");
+        .assured("a page that finds its room at once needs no time to wait");
     assert_eq!(row_tenants(&arrived), ["acme", "acme", "beta"]);
 }
 
@@ -1141,7 +1138,7 @@ async fn a_page_the_reader_could_never_hold_is_refused_at_once() {
     let stream = page.stream(&reader).await;
     let _held = hold_all_but(&reader, MemoryClass::Bulk, DESCRIPTOR_ROOM);
     let request = first_rows();
-    let refused = timeout(PATIENCE, received_by(&reader, stream, &request, far()))
+    let refused = timeout(PATIENCE, received_by(&reader, stream, &request, PATIENCE))
         .await
         .assured("the reader does not wait for room it never has")
         .assured("the page agrees with the read");

@@ -9,10 +9,11 @@
 //! - **Must not know.** Which unit is asked for a page, how a unit finds its rows, how a page
 //!   travels, how a continuation is sealed, or how the keys of a parametrizer move between units.
 //!
-//! A reply takes one lane after another and one page at a time, and ends when it is full or when
-//! its time is up. It then says how far the read has come, by the values the last examined branch
-//! and row stand at. Nothing of the read is kept between two replies: the next one looks up each
-//! branch when its turn comes, and finds what the branch holds then.
+//! A reply takes one lane after another and one page at a time, and ends when it is full, or when
+//! its time is up and it has brought the read further. It then says how far the read has come, by
+//! the values the last examined branch and row stand at. Nothing of the read is kept between two
+//! replies: the next one looks up each branch when its turn comes, and finds what the branch holds
+//! then.
 //!
 //! The units of a table can move while a reply is on its way through them. The reply then learns
 //! that its plan is outdated, and goes on by a new one from where it has come to.
@@ -31,6 +32,7 @@ mod owner;
 mod plan;
 mod refusal;
 mod reply;
+mod time;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{
@@ -47,6 +49,7 @@ use self::{
     merge::ReplyRoom,
     plan::{ContinuationPlan, ReplyStart, TablePlan, TableStatement},
     reply::{ReplyEnd, TableReply},
+    time::ReplyTime,
 };
 use super::inspection_pages::rendered_inspection;
 use crate::application::{command_result::CommandResult, session_service::SessionServiceImpl};
@@ -90,10 +93,8 @@ impl SessionServiceImpl {
         format: InspectionFormat,
     ) -> CommandResult {
         let settings = self.inner.runtime.state_inspection_settings();
-        let deadline = Instant::now()
-            .checked_add(*settings.read_timeout.value())
-            .assured("the inspection read deadline is a bounded setting");
-        let result = match self.state_table_reply(statement, deadline).await {
+        let time = ReplyTime::beginning(*settings.read_timeout.value());
+        let result = match self.state_table_reply(statement, time).await {
             Ok(table) => StateInspectionResult::Table(table),
             Err(refusal) => StateInspectionResult::Rejected(refusal),
         };
@@ -109,14 +110,15 @@ impl SessionServiceImpl {
         )
     }
 
-    /// One reply of `statement`: the rows found until `deadline`, or as many as a reply holds.
+    /// One reply of `statement`: the rows found within `time`, or as many as a reply holds.
     async fn state_table_reply(
         &self,
         statement: TableStatement<'_>,
-        deadline: Instant,
+        time: ReplyTime,
     ) -> Result<StateTablePage, StateInspectionRefusal> {
+        let deadline = time.deadline();
         // Only a read that could not even be planned in time has nothing to answer with. Every
-        // step after it ends in time with what it has.
+        // step after it ends with what it has.
         let first = self.table_plan(statement, ReplyStart::Statement);
         let Some(plan) = planned_by(deadline, first).await else {
             return Err(StateInspectionRejection::Deadline.into());
@@ -138,13 +140,13 @@ impl SessionServiceImpl {
             rows,
             bytes: limits.transfer_bytes(),
         };
-        let mut reply = TableReply::new(self, units, cursor, room, deadline);
+        let mut reply = TableReply::new(self, units, cursor, room, time);
         let end = loop {
             nervix_primitives::task::consume_budget().await;
             let revision = match reply.read(unread).await {
                 Ok(end) => break end,
                 Err(StateTablePageRefusal::Rejected(reason)) => return Err(reason.into()),
-                Err(StateTablePageRefusal::Superseded { .. }) if Instant::now() >= deadline => {
+                Err(StateTablePageRefusal::Superseded { .. }) if time.is_over() => {
                     break ReplyEnd::GoesOn;
                 }
                 Err(StateTablePageRefusal::Superseded { revision }) => revision,

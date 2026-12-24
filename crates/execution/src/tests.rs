@@ -1488,13 +1488,13 @@ async fn a_cooperative_loop_yields_after_a_unit_of_items_or_of_bytes() {
         let mut units = crate::CooperativeUnits::new();
         for round in 0..3 {
             for item in 1..=items {
-                let step = std::pin::pin!(units.item_of_bytes(bytes));
-                let yielded = futures_util::poll!(step).is_pending();
-                assert_eq!(
-                    yielded,
-                    item == items,
-                    "item {item} of round {round} with {bytes} bytes"
-                );
+                let mut step = std::pin::pin!(units.item_of_bytes(bytes));
+                let yielded = futures_util::poll!(step.as_mut()).is_pending();
+                let what = format!("item {item} of round {round} with {bytes} bytes");
+                assert_eq!(yielded, item == items, "{what}");
+                if yielded {
+                    assert!(step.await, "{what} ends a unit and says so");
+                }
             }
         }
     }

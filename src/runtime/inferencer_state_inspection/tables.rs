@@ -18,9 +18,8 @@ use super::{
     super::{
         processor_state_inspection::memory as page_memory,
         state_table_read::{
-            OnlyRow, OpenLimits, Opened, PageColumns, PageKey, ReadProgress, RestoredUnit,
-            RowCharge, RowStep, StateTablePage, StateTableRead, StateTableSource, TableBranches,
-            read_page,
+            OnlyRow, Opened, PageColumns, PageKey, ReadProgress, RestoredUnit, RowCharge, RowStep,
+            StateTablePage, StateTableRead, StateTableSource, StepLimits, TableBranches, read_page,
         },
     },
     *,
@@ -295,7 +294,7 @@ impl StateTableSource for CarriedHeaderTable {
         &mut self,
         _executor: &Executor,
         key: &PageKey,
-        _limits: OpenLimits,
+        _limits: StepLimits<'_>,
     ) -> ReadResult<Opened<CarriedHeader>> {
         Ok(match self.state.find(key) {
             Some(published) => Opened::Held(published.header(key, &self.state.replicas)),
@@ -434,7 +433,7 @@ impl StateTableSource for CarriedRecordTable {
         &mut self,
         executor: &Executor,
         key: &PageKey,
-        limits: OpenLimits,
+        limits: StepLimits<'_>,
     ) -> ReadResult<Opened<Self::Branch>> {
         let Some(published) = self.state.find(key) else {
             return Ok(Opened::Absent);

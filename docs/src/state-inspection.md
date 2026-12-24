@@ -214,7 +214,8 @@ A read of a state table passes through the same stages for every kind.
 The serving node's `state-inspection-read-timeout`, counted from when the read began, is the time
 one reply may look for rows. A reply whose time is up carries the rows it found, or none, and a
 continuation. So a condition that selects few rows of a large state is answered over several replies
-when one time limit is too short to look at all of it.
+when one time limit is too short to look at all of it. A reply that has not brought the read any
+further by then [goes on until it has](#deadlines-and-liveness).
 
 A WASM read returns branch entries instead of rows and has [a page operation of its
 own](./interconnect.md#wasm-state-page-operation), which names the committed control revision and
@@ -352,7 +353,7 @@ The nodes of a cluster learn of a committed state one after another, and put it 
 another, so the owner can also be the one that is behind. Say `node-2` is asked for partition 1
 before it has taken the partition over. It then has nothing of the partition, or a copy from the
 last time it ran it, and answers from neither. It waits until it has applied the state the read was
-planned by and runs the partition as that state places it, within the time its page has to begin,
+planned by and runs the partition as that state places it, within the time its page has to wait,
 and holds no memory meanwhile. It waits in the same way for the branch table of a partition it has
 only just begun to follow, as right after a domain starts. When a node could not put the new state
 in place, it runs nothing of the domain, and nothing says when it will. A page does not wait for
@@ -497,7 +498,7 @@ complete chain where the refusal is constructed, and no refusal names a branch f
 | `invalid_selection` | The selector does not fit the entity's parametrization, or a branch key is incomplete or mistyped | Write a selector its key schema admits |
 | `invalid_limit` | `LIMIT` exceeds the serving node's row bound or the session's collection bound | Ask for fewer rows |
 | `stale_continuation` | The continuation does not open for this read (it was changed, shortened, sealed for another read or under a secret replaced since), or it belongs to [another state](#continuations). A change of the state it reads never refuses it | Start a new read |
-| `owner_unavailable` | A unit has no running owner, as a stopped domain's processor has none, its node could not put the domain's new state in place, the unit is stopping, liveness ended its owner before it answered, or the serving node still had no connection to it when the reply's time was up | Read again once the unit runs |
+| `owner_unavailable` | A unit has no running owner, as a stopped domain's processor has none, its node could not put the domain's new state in place, the unit is stopping, liveness ended its owner before it answered, or the serving node still had no connection to it when the page's time to wait was up | Read again once the unit runs |
 | `not_ready` | The owner cannot answer yet: the unit still restores its branches, [two copies of a moving branch](#partition-transitions) count the same, the table changed its schema or partition count after the reply had read rows, a count or a WASM read met an owner that has applied another committed state than its own, a count met one that has yet to put that state in place, a count's census of moving keys raced a branch's installation or removal, the entity's schema or parametrization is not resolved, or the owner admits no more work; or the reply needs a continuation before the new cluster's leader committed its continuation secret | Read again. A unit whose restore failed for good answers this until it moves to another node or its node restarts |
 | `deadline` | The read could not be planned within `state-inspection-read-timeout`, or a WASM read reached that time. A table read whose time ends later replies with what it found, and a summary in `DESCRIBE`, which has no time limit, never reports it | Read again |
 | `reply_too_large` | A single row could never fit the memory class of its owner or of the reading node, the snapshot section bound or the reply; the continuation, or the message projecting the reply, exceeds the session's string bound; or the complete reply exceeds the session's reply bound | Ask for fewer rows; a single oversized row cannot be read |
@@ -508,8 +509,8 @@ complete chain where the refusal is constructed, and no refusal names a branch f
 ## Bounds And Memory
 
 Three node capabilities bound a read: `state-inspection-max-rows`, the rows of one reply;
-`state-inspection-max-sections`, its sections; and `state-inspection-read-timeout`, the time one
-reply may take. [Node Settings](./node-settings.md#state-inspection-capabilities) owns their
+`state-inspection-max-sections`, its sections; and `state-inspection-read-timeout`, how long one
+reply looks for rows. [Node Settings](./node-settings.md#state-inspection-capabilities) owns their
 defaults and validation. Each serving node enforces its own bounds, and the coordinator also holds
 the reply to the session's limits: its collection bound for rows and sections, its string bound for
 the continuation and for the message, and its transfer bound for the whole reply. An owner also
@@ -521,9 +522,8 @@ back; a full class never refuses it. An owner reads and encodes a page within al
 state-read, restore metadata and bulk classes, taken in that order while it holds nothing of them.
 Every step of a page that cannot yield and is larger than an inline job waits for the control
 permit, on the owner and on the reader, so a read never waits behind the data work whose state it
-reads, even while every data-path permit is held. Only a condition can wait for a data-path permit,
-as every program of the VM can: when it calls a user-defined function, or when the owner's
-`--vm-inline-row-limit` is smaller than the rows judged together.
+reads, even while every data-path permit is held. Only a condition that calls a user-defined
+function waits for a data-path permit, as every program that calls one does.
 
 Until a page has examined anything, it waits for the room it needs: it gives back what it holds and
 begins again within a larger share. From then on it takes only what is free. A row, a branch's name
@@ -548,9 +548,9 @@ first, then everything the bodies take, from their exact lengths, before it read
 in its request how many encoded bytes it has free memory for, and the owner ends the page before a
 further row would exceed them. The first row may, and the reading node then waits for the room. Only
 a size the whole class could never hold is refused, at once, as `reply_too_large`; a reading node
-that finds no room before its reply's time is up leaves the page out, and the reply ends with what
-it has. Each step's charge comes from the charge rule of the owner that spends it. [Cluster
-Interconnect](./interconnect.md#state-table-page-operation) and [Data-Plane
+that waits for `state-inspection-read-timeout` and finds no room leaves the page out, and the reply
+ends with what it has. Each step's charge comes from the charge rule of the owner that spends it.
+[Cluster Interconnect](./interconnect.md#state-table-page-operation) and [Data-Plane
 Concurrency](./data-plane-concurrency.md#state-table-reads) own those steps.
 
 The message is a control-plane buffer bounded by the session's string bound, the bound the reply's
@@ -562,24 +562,42 @@ one written without a bound.
 
 ## Deadlines And Liveness
 
-One reply has one deadline: its coordinator's `state-inspection-read-timeout`, counted from when the
-read began. A table read never fails by it. It ends with the rows it has, and every reply asks for
-at least one page, however little time planning has left it.
+One reply looks for rows until its coordinator's `state-inspection-read-timeout` has passed, counted
+from when the read began. A table read never fails by it. It ends with the rows it has, and every
+reply asks for at least one page, however little time planning has left it.
 
-A page request carries two parts of the time that remains. One is how long the owner may look for
-rows, the other how long it may take to begin, while it waits for memory or for what it reads by
-and has examined nothing.
-They are the same for a partition that is read alone. Where several units are asked about one
-stretch of keys, each has an equal part of the time to look for rows, so the first ones cannot use
-up the time of every reply, and all of the time to begin. The owner ends its page by itself and
-answers with what it found and how far it came. It never bounds a page by its own
+A page request carries two times. One is how long the owner may look for rows once it has something
+to answer with. The other is how long it may wait for others while it has nothing yet: for the
+committed state the read was planned by, for its unit or a branch table to arrive, for memory, for a
+permit, or for the task of a branch. All of these waits together stay within it. The owner ends its
+page by itself and answers with what it found and how far it came. It never bounds a page by its own
 `state-inspection-read-timeout`. No exchange has a timer: a page that is on its way is received to
 its end, and a summary's count request carries no time at all and waits as long as its owner lives.
 
-Only the wait before a page request is sent ends with the reply's time, because nothing has been
-looked at by then and giving up loses nothing. The serving node waits for a stream to the owner.
-When others keep every stream busy, the reply ends with what it has and a continuation. When there
-is no connection to the owner at all, the read is refused as `owner_unavailable`.
+A reply that gave up before it had brought the read any further would be useless. The next one would
+begin at the same place, give up there too, and the read would never go on. So these take the time
+they need, also when the reply's own time is over:
+
+- **What an owner does itself before it has something to answer with.** A deduplicator can keep
+  millions of keys past their time in front of the first one the reader has not seen, and a large
+  window may have to be opened from its checkpoint first.
+- **The first stretch of keys that several units are asked about**, as [while a table's keys
+  move](#partition-transitions). Say a hundred units can hold a branch, and asking all of them takes
+  longer than a reply has. The read goes on only once each of them has answered, so the reply asks
+  them all. Each unit looks for rows for at least an equal part of the time there was at the start,
+  and what one of them does not use goes to those after it.
+- **What a page of that first stretch waits for others**, and what the reading node waits for memory
+  of its own once an owner has answered. Each such wait may take `state-inspection-read-timeout`
+  itself, counted from when it begins. A page that waits longer than that has looked at nothing, and
+  the reply ends with what it has.
+
+A reply that has brought the read further asks for nothing more once its time is over. It also gives
+up a further stretch that not every unit has answered by then, and the next reply reads it.
+
+The wait for a stream to the owner is one of the waits of a page, because nothing has been looked at
+before the request is sent. When others keep every stream busy that long, the reply ends with what
+it has and a continuation. When there is no connection to the owner at all, the read is refused as
+`owner_unavailable`.
 
 Whether an owner or its connection is gone is decided once, by the interconnect's liveness and by
 membership, beneath every exchange; a page whose owner liveness ends is refused as
@@ -969,8 +987,8 @@ A read of a state table guarantees:
 - each branch once during a partition transition, from the copy that counts;
 - a continuation that outlives every change of the state, opens only for the read it was sealed for,
   and that a client can neither read nor change;
-- a reply that looks for rows no longer than `state-inspection-read-timeout`, and holds what it
-  found by then;
+- a reply that looks for no more rows once `state-inspection-read-timeout` has passed and it has
+  brought the read further, and that holds what it found by then;
 - sensitive values redacted on every path, and guest-state values never carried;
 - a reply within the serving node's and the session's bounds, or a typed refusal;
 - no change to the state, its publication cadence or the work that reads and writes it.

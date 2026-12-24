@@ -364,8 +364,6 @@ impl<'a> PageRows<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU16;
-
     use arrow_array::{ArrayRef, Int64Array};
     use arrow_schema::Schema;
     use meticulous::ResultExt as _;

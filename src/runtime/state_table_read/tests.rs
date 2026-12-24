@@ -5,7 +5,7 @@
 //!   their branches' keys and of their positions, a page goes on in the middle of a branch, a row
 //!   that lasts through a read arrives exactly once however the state changes meanwhile, and a page
 //!   ends at its bounds, at its deadline and where its memory runs out, but never before it has
-//!   come further than the one before it.
+//!   come further than the one before it. Only what others do for it can end it before that.
 //! - **Depends on.** The page driver, a branch table a test controls, the state-table filter and
 //!   bounded execution admission.
 //! - **Must not know.** What a kind of state keeps, or how a page travels.
@@ -17,7 +17,9 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    future::pending,
     ops::Bound,
+    time::Duration,
 };
 
 use arrow_array::{
@@ -28,16 +30,19 @@ use arrow_array::{
 };
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::{Arbitrary, Domain, Entropy};
-use nervix_execution::{Cancellation, ExecutionConfig, MemoryClass};
+use nervix_execution::{COOPERATIVE_UNIT_BYTES, Cancellation, ExecutionConfig, MemoryClass};
 use nervix_models::{
     ParseAsType, SchemaField, StateTableBranchRows, StateTableReach, StateTableRowPosition,
     StateTableRowPositions,
 };
-use nervix_primitives::sync::{Arc, blocking};
+use nervix_primitives::{
+    sync::{Arc, blocking},
+    time::timeout,
+};
 use nervix_vm::TypedArray;
 
 use super::{
-    fixtures::{TableNode, column, layout, read_to_end, tenant, tenant_of},
+    fixtures::{PATIENCE, TableNode, column, layout, read_to_end, tenant, tenant_of},
     *,
 };
 use crate::{
@@ -97,12 +102,23 @@ enum Change {
 struct ListedBranch {
     admitted: u64,
     rows: VecDeque<ListedRow>,
+    /// How many times a page goes through a cooperative unit of what it does not return before it
+    /// comes to the first row, as it does with the keys a deduplicator keeps past their time.
+    passed: usize,
+}
+
+/// A branch as a page opened it.
+struct OpenedRows {
+    passed: usize,
+    rows: Vec<ListedRow>,
 }
 
 /// What the branches of a test's node keep, and what pages asked of it.
 #[derive(Default)]
 struct ListedState {
     branches: BTreeMap<String, ListedBranch>,
+    /// The branch whose task answers no page.
+    silent: Option<&'static str>,
     /// Every row there ever was, at the index its reading names.
     admitted: Vec<PlacedRow>,
     /// What the branches do while pages are read, one change before each branch a page opens.
@@ -115,7 +131,7 @@ struct ListedState {
 
 struct OpenedBranch {
     tenant: String,
-    limits: OpenLimits,
+    charging: Charging,
 }
 
 impl ListedState {
@@ -177,6 +193,13 @@ impl ListedRows {
         }
     }
 
+    /// Has a page go through `units` cooperative units of the branch before its first row.
+    fn pass_before(&self, tenant: &str, units: usize) {
+        let mut state = self.state.lock();
+        let branch = state.branches.get_mut(tenant);
+        branch.assured("the test began the branch").passed = units;
+    }
+
     /// The rows the state has now, in the order the table lists them.
     fn rows(&self) -> Vec<PlacedRow> {
         let state = self.state.lock();
@@ -208,9 +231,32 @@ impl ListedRows {
         read: &StateTableRead<'_>,
     ) -> ReadResult<StateTablePage> {
         let progress = ReadProgress::default();
-        let page = read_page(executor, self.clone(), node.branches(read), read, &progress).await;
+        let attempt = progress.begin(executor);
+        let branches = node.branches(read);
+        let page = read_page(attempt.executor(), self.clone(), branches, read, &progress).await;
         self.state.lock().examined = progress.branches();
         page
+    }
+
+    /// Asks for a page as its owner does, which gives it up once it has waited for others for
+    /// `limit` and has nothing to answer with.
+    async fn owned_page(
+        &self,
+        node: &TableNode,
+        read: &StateTableRead<'_>,
+        limit: Duration,
+    ) -> Option<StateTablePage> {
+        let executor = executor();
+        let progress = ReadProgress::default();
+        let page = async {
+            let attempt = progress.begin(&executor);
+            let branches = node.branches(read);
+            read_page(attempt.executor(), self.clone(), branches, read, &progress).await
+        };
+        let page = timeout(PATIENCE, progress.answer_of(page, soon(limit)))
+            .await
+            .assured("a page ends or is given up");
+        page.map(|page| page.assured("a page with room for its first row is read"))
     }
 
     /// How many branches the last page came to.
@@ -240,7 +286,7 @@ fn notes<'a>(rows: impl ExactSizeIterator<Item = &'a ListedRow> + Clone) -> Arra
 }
 
 impl StateTableSource for ListedRows {
-    type Branch = Vec<ListedRow>;
+    type Branch = OpenedRows;
     type Row = ListedRow;
     type Position = WindowSequence;
 
@@ -248,27 +294,42 @@ impl StateTableSource for ListedRows {
         &mut self,
         _executor: &Executor,
         key: &PageKey,
-        limits: OpenLimits,
-    ) -> ReadResult<Opened<Vec<ListedRow>>> {
+        limits: StepLimits<'_>,
+    ) -> ReadResult<Opened<OpenedRows>> {
         let tenant = tenant_of(key.key());
+        let silent = self.state.lock().silent == Some(tenant.as_str());
+        if silent && limits.wait_for(pending::<()>()).await.is_none() {
+            return Ok(Opened::Full);
+        }
         let mut state = self.state.lock();
         if let Some(change) = state.changes.pop_front() {
             state.apply(change);
         }
         let opened = match state.branches.get(&tenant) {
-            Some(branch) => Opened::Held(branch.rows.iter().copied().collect()),
+            Some(branch) => Opened::Held(OpenedRows {
+                passed: branch.passed,
+                rows: branch.rows.iter().copied().collect(),
+            }),
             None => Opened::Absent,
         };
-        state.opened.push(OpenedBranch { tenant, limits });
+        state.opened.push(OpenedBranch {
+            tenant,
+            charging: limits.charging,
+        });
         Ok(opened)
     }
 
     fn rows<'a>(
         &'a self,
-        branch: &'a Vec<ListedRow>,
+        branch: &'a OpenedRows,
         after: Option<WindowSequence>,
     ) -> impl Iterator<Item = ReadResult<RowStep<WindowSequence, ListedRow>>> + Send + 'a {
-        branch.iter().map(move |row| {
+        let passed = std::iter::repeat_with(|| {
+            Ok(RowStep::Passed {
+                bytes: COOPERATIVE_UNIT_BYTES,
+            })
+        });
+        let rows = branch.rows.iter().map(move |row| {
             let examined = after.is_some_and(|WindowSequence(after)| row.sequence <= after);
             if examined {
                 return Ok(RowStep::Passed { bytes: 0 });
@@ -277,7 +338,8 @@ impl StateTableSource for ListedRows {
                 position: WindowSequence(row.sequence),
                 row: *row,
             })
-        })
+        });
+        passed.take(branch.passed).chain(rows)
     }
 
     fn bytes(&self, row: &ListedRow) -> ReadResult<u64> {
@@ -326,6 +388,12 @@ impl StateTableSource for ListedRows {
 
 fn executor() -> Executor {
     Executor::new(ExecutionConfig::default()).assured("the default bounds are valid")
+}
+
+fn soon(time: Duration) -> Instant {
+    Instant::now()
+        .checked_add(time)
+        .assured("a moment from now is a representable instant")
 }
 
 /// The rows of `page`, each with the branch whose run it stands in.
@@ -598,10 +666,10 @@ async fn a_page_out_of_time_still_comes_further_than_the_one_before_it() {
     }
 }
 
-/// What a page needs for its first branch it waits for until it has to begin. Once it has
-/// something to answer with, it goes without what does not fit and waits no longer than its time.
+/// A page takes what it needs for its first branch. Once it has something to answer with, it goes
+/// without what does not fit.
 #[nervix_primitives::test]
-async fn only_the_first_branch_of_a_page_waits_for_what_it_needs() {
+async fn only_the_first_branch_of_a_page_gets_all_it_needs() {
     let node = TableNode::of_tenants(
         Runtime::default(),
         ModelKind::WindowProcessor,
@@ -610,28 +678,84 @@ async fn only_the_first_branch_of_a_page_waits_for_what_it_needs() {
     );
     let state = ListedRows::of(1, ["beta", "gamma"].map(|tenant| Begun { tenant, rows: 1 }));
     let table = node.section(ProcessorStateSection::Rows);
-    let mut read = node.read(&table, &layout(&columns()));
-    read.begins_by = read
-        .deadline
-        .checked_add(std::time::Duration::from_secs(60))
-        .assured("a minute later is a representable instant");
-    let (deadline, begins_by) = (read.deadline, read.begins_by);
-    state.pages(&node, read).await;
+    state
+        .pages(&node, node.read(&table, &layout(&columns())))
+        .await;
 
     let opened = state.take_opened();
-    let limits = opened.iter().map(|branch| {
-        let OpenLimits { charging, deadline } = branch.limits;
-        (charging, deadline)
-    });
     // That the unit keeps nothing of `acme` is already something to answer with.
     assert_eq!(
-        limits.collect::<Vec<_>>(),
-        [
-            (Charging::Required, begins_by),
-            (Charging::Optional, deadline),
-            (Charging::Optional, deadline),
-        ]
+        opened
+            .iter()
+            .map(|branch| branch.charging)
+            .collect::<Vec<_>>(),
+        [Charging::Required, Charging::Optional, Charging::Optional]
     );
+}
+
+/// A page can come to a branch that keeps millions of rows it only goes past. With a row to answer
+/// with it ends among them when its time is over. The next page has nothing to answer with, so it
+/// goes past all of them, though its time is over before it begins.
+#[nervix_primitives::test]
+async fn a_page_out_of_time_ends_among_the_rows_it_goes_past() {
+    let node = TableNode::of_tenants(
+        Runtime::default(),
+        ModelKind::WindowProcessor,
+        "totals",
+        ["acme", "beta"],
+    );
+    let state = ListedRows::of(1, ["acme", "beta"].map(|tenant| Begun { tenant, rows: 1 }));
+    let table = node.section(ProcessorStateSection::Rows);
+    for names_every_branch in [false, true] {
+        state.pass_before("beta", usize::MAX);
+        let mut read = node.read(&table, &layout(&columns()));
+        read.names_every_branch = names_every_branch;
+        read.deadline = soon(Duration::from_millis(50));
+        let page = timeout(PATIENCE, state.page(&node, &executor(), &read))
+            .await
+            .assured("a page with something to answer with looks at the clock")
+            .assured("a page with room for its first row is read");
+        assert_eq!(rows_of(&page), state.rows()[..1]);
+        assert_eq!(named_branches(&page), ["acme"]);
+
+        let Some(StateTableReach::Branch(reached)) = page.reached else {
+            panic!("the page leaves a branch behind it");
+        };
+        state.pass_before("beta", 3);
+        read.after = Some(reached);
+        read.deadline = Instant::now();
+        let page = state
+            .page(&node, &executor(), &read)
+            .await
+            .assured("a page with room for its first row is read");
+        assert_eq!(rows_of(&page), state.rows()[1..]);
+    }
+}
+
+/// The task of a branch may not answer for long. A page that has nothing else yet waits for it,
+/// and its owner gives it up. A page that has something to answer with ends with that.
+#[nervix_primitives::test]
+async fn a_branch_that_does_not_answer_costs_a_page_only_its_time() {
+    const LIMIT: Duration = Duration::from_millis(50);
+    let node = TableNode::of_tenants(
+        Runtime::default(),
+        ModelKind::WindowProcessor,
+        "totals",
+        ["acme", "beta"],
+    );
+    let state = ListedRows::of(1, ["acme", "beta"].map(|tenant| Begun { tenant, rows: 1 }));
+    let table = node.section(ProcessorStateSection::Rows);
+
+    state.state.lock().silent = Some("acme");
+    let mut read = node.read(&table, &layout(&columns()));
+    read.deadline = soon(LIMIT);
+    assert!(state.owned_page(&node, &read, LIMIT).await.is_none());
+
+    state.state.lock().silent = Some("beta");
+    read.deadline = soon(LIMIT);
+    let page = state.owned_page(&node, &read, LIMIT).await;
+    let page = page.assured("the page has a row of the first branch");
+    assert_eq!(rows_of(&page), state.rows()[..1]);
 }
 
 /// A condition on the key alone is asked before a branch is opened, and a seek comes to no branch

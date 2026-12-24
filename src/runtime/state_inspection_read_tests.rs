@@ -16,7 +16,8 @@
 
 use meticulous::ResultExt as _;
 use nervix_models::{
-    ExternalPartition, InheritedPartitionOrigin, PartitionEpochNumber, ResidentStateMemory,
+    ExternalPartition, InheritedPartitionOrigin, NodeUnitRef, PartitionEpochNumber,
+    ResidentStateMemory, ScheduledUnit,
 };
 
 use super::*;
