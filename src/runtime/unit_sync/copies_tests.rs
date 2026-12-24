@@ -46,6 +46,10 @@ const UNREAD_READINGS: usize = 16;
 /// How many turns a test gives the tasks beside it before it concludes that they announce nothing.
 const TURNS: usize = 100;
 
+/// More rounds than a replica finishes for a sync without repeating one: that of its first
+/// synchronization, and the one the sync asked for.
+const REPEATED_ROUNDS: usize = 4;
+
 /// A state whose copy a replica takes into memory first.
 #[derive(Debug, Clone, Copy)]
 enum CopiedInMemory {
@@ -334,6 +338,29 @@ async fn a_copy_is_followed_through_every_schedule_the_server_installs() {
         UnitCopyStatus::Held,
         "the server goes on from the copy it stored"
     );
+}
+
+/// Nothing announces when a round that failed would succeed, so a replica repeats it for as long as
+/// a sync waits for the copy. The next offer of the owner can be an hour away, and the sync does not
+/// wait for it. Here every round fails, because the replica knows of no server but itself.
+#[nervix_primitives::test]
+async fn a_round_that_failed_is_repeated_however_rarely_owners_offer_their_states() {
+    let server = SyncedServer::start_with_hourly_offers(REPLICA).await;
+    server.install(&[REPLICA]).await;
+    let copied = CopiedInMemory::Rows;
+    let mut readings = server.follow(copied.unit(), server.marks(copied, 5), false);
+    assert_eq!(readings.next().await, UnitCopyStatus::Behind);
+
+    let copies = server.unit_copies(&copied.unit());
+    let mut rounds = copies.rounds.subscribe();
+    for _ in 0..REPEATED_ROUNDS {
+        nervix_primitives::task::consume_budget().await;
+        timeout(WAIT, rounds.changed())
+            .await
+            .assured("the replica repeats the round in time")
+            .assured("the test holds what reports the rounds");
+    }
+    assert!(readings.stays().await, "no round brought the copy");
 }
 
 /// The states of a unit's branches count together, after a round of the task that copies them that

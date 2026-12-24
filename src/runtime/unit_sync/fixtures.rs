@@ -22,9 +22,11 @@ use std::{
 use fjall::Database;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::DomainOffsetPosition;
+use nervix_execution::Executor;
 use nervix_models::{
-    CheckpointLineage, CheckpointRevision, ClusterNodeName, DomainName, Model, ModelKind,
-    ModelName, NodeRef, NodeUnitRef, ParseAsType, RelayName, ScheduledDomain, Statement,
+    CheckpointLineage, CheckpointRevision, ClusterNodeName, DataPlaneSettingOverrides,
+    DataPlaneSettings, DomainName, Model, ModelKind, ModelName, NodeRef, NodeUnitRef, ParseAsType,
+    RelayName, ScheduledDomain, Statement,
 };
 use nervix_primitives::{
     sync::StdArc,
@@ -36,15 +38,19 @@ use crate::{
     application::test_fixtures::test_interconnect,
     runtime::{
         AckOutcome, AckSet, OwnerEntry, RelayRecordBatch, ReplicatedKafkaOffsetState,
-        ReplicatedMaterializedRelayState, Runtime, RuntimeStateKind, RuntimeStatePlacement,
-        RuntimeStateStore, named, scheduled_model, state_replication::routing::ReplicatedState,
-        test_fixtures::attach_loopback_cluster_over, test_schema, unpaced_domain_state,
+        ReplicatedMaterializedRelayState, Runtime, RuntimeEnvironment, RuntimeSettings,
+        RuntimeStateKind, RuntimeStatePlacement, RuntimeStateStore, named, scheduled_model,
+        state_replication::routing::ReplicatedState, test_fixtures::attach_loopback_cluster_over,
+        test_schema, unpaced_domain_state,
     },
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
 
 /// How long a test waits for something that has to happen.
 pub(super) const WAIT: Duration = Duration::from_secs(30);
+
+/// Longer than any test waits.
+const HOUR: Duration = Duration::from_secs(3_600);
 
 /// The server that owns every unit of the graph.
 pub(super) const OWNER: &str = "node-1";
@@ -198,12 +204,38 @@ impl SyncedServer {
         Self::start_over(name, directory).await
     }
 
+    /// The server `name`, whose branches publish what they change once an hour at most.
+    pub(super) async fn start_with_hourly_offers(name: &str) -> Self {
+        let directory = tempfile::tempdir().assured("the test can create a state directory");
+        let hourly = DataPlaneSettingOverrides {
+            state_publication_interval: Some(HOUR),
+            ..DataPlaneSettingOverrides::default()
+        };
+        Self::start_with(name, directory, hourly).await
+    }
+
     /// The server `name` over the state store in `directory`.
     pub(super) async fn start_over(name: &str, directory: TempDir) -> Self {
+        Self::start_with(name, directory, DataPlaneSettingOverrides::default()).await
+    }
+
+    async fn start_with(
+        name: &str,
+        directory: TempDir,
+        data_plane: DataPlaneSettingOverrides,
+    ) -> Self {
         let database = Database::builder(directory.path())
             .open()
             .assured("the state directory opens as a database");
-        let runtime = Runtime::with_persistence(Some(database), Duration::from_secs(3_600))
+        let environment = RuntimeEnvironment {
+            db: Some(database),
+            ..RuntimeEnvironment::transient(Executor::default())
+        };
+        let mut settings = RuntimeSettings::resolve(Some(HOUR), None)
+            .assured("the runtime settings declare no validation");
+        settings.data_plane = DataPlaneSettings::resolve(data_plane)
+            .assured("an hour is a valid publication interval");
+        let runtime = Runtime::with_environment(environment, settings)
             .assured("the runtime opens its state store");
         let local = named::<ClusterNodeName>(name);
         // Membership lists this server alone, so a round that asks a unit's owner for its state

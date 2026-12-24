@@ -2617,10 +2617,11 @@ While the copy is behind, the follower wakes the unit's replica tasks, as an off
 does, and has the task of the branches ask for the owner's newest list and catalog whatever the
 owner offered last. It looks again after each round one of them finishes. While rounds bring
 something, the next follows at once. A round that brought nothing failed, and nothing announces when
-it would succeed, so it is repeated after `--runtime-state-publication-interval`, the pace at which
-an owner offers new states. The follower holds that timer only while it owes such a retry. It wakes
-no task whose offers the replica [declines](#checkpoint-replication), because the owner offers its
-newest state again once the replica takes offers.
+it would succeed, so it is repeated after `OWNERSHIP_HANDOFF_POLL_INTERVAL`, the pause after which a
+node asks another one again. How seldom owners offer new states has no part in it. The follower
+holds that timer only while it owes such a retry. It wakes no task whose offers the replica
+[declines](#checkpoint-replication), because the owner offers its newest state again once the
+replica takes offers.
 
 Once the copy is complete, the follower ends its subscription to the rounds and, for a durable
 level, forces the store to disk once. The copy stays complete for as long as the node keeps it,

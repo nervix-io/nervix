@@ -252,8 +252,8 @@ impl FollowedCopy<'_> {
     ///
     /// A woken task asks the owner for its newest state, so one full round after the wake is enough
     /// unless the round failed. As long as rounds bring something the next one follows at once, and
-    /// a round that brought nothing is repeated at the pace at which an owner offers new states:
-    /// nothing announces that whatever failed it is over.
+    /// a round that brought nothing is repeated after the pause this server leaves before it asks
+    /// another one again: nothing announces that whatever failed it is over.
     async fn catch_up(&mut self) -> error_stack::Result<(), UnitCopyError> {
         // What this server held when the tasks were last woken.
         let mut woken_at = None;
@@ -282,7 +282,6 @@ impl FollowedCopy<'_> {
             }
             let repeats = brought_nothing && !wanted.is_empty();
             drop(wanted);
-            let pace = *self.runtime.inner.state_publication_interval.value();
             nervix_primitives::select! {
                 finished = self.rounds.changed() => {
                     if finished.is_err() {
@@ -294,7 +293,9 @@ impl FollowedCopy<'_> {
                 () = nervix_primitives::declare_timer!(
                     retry,
                     "a round that copied nothing for a sync failed, and nothing announces when it would succeed",
-                    setting = "runtime-state-publication-interval" => nervix_primitives::time::sleep(pace)
+                    setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(
+                        self.runtime.branch_follow_retry_interval()
+                    )
                 ), if repeats => {
                     woken_at = None;
                 }
