@@ -365,6 +365,10 @@ impl Runtime {
 }
 
 #[cfg(test)]
+#[path = "handoff_releases_fixtures.rs"]
+pub(in crate::runtime) mod test_fixtures;
+
+#[cfg(test)]
 #[path = "handoff_releases_tests.rs"]
 mod tests;
 

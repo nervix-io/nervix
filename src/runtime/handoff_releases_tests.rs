@@ -24,8 +24,9 @@ use nervix_primitives::time::timeout;
 use super::*;
 use crate::{
     application::test_fixtures::TestCertificateAuthority,
-    runtime::test_fixtures::{
-        FollowedRun, attach_loopback_cluster_over, connect_transports, named,
+    runtime::{
+        handoff_releases::test_fixtures::FollowedRun,
+        test_fixtures::{attach_loopback_cluster_over, connect_transports, named},
     },
 };
 
