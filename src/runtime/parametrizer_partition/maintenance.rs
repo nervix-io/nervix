@@ -103,25 +103,18 @@ impl Runtime {
              copies or replaces the owner finds it complete",
             service.claims.lock().await,
         );
-        let table = {
-            let owner = nervix_primitives::expect_lint!(
-                nervix::sync_acquisition,
-                "one short owner lock per maintenance tick of a transition reads what this owner \
-                 took over and whether that is stored and every follower has seen it",
-                service.owner.lock().await,
-            );
-            match owner.as_ref() {
-                // No key is taken over before the ones this owner has are stored and every follower
-                // within reach has its table. No key is taken over beside this turn, so that stays
-                // so for the whole pass.
-                Some(owner)
-                    if owner.transition.is_some()
-                        && service.claim_steps_are_settled(owner, self) =>
-                {
-                    owner.table.clone()
-                }
-                _ => return,
+        let table = match self.partition_owner_readiness(service).await {
+            // No key is taken over before the ones this owner has are stored and every follower
+            // within reach has its table. No key is taken over beside this turn, and no move
+            // copies the owner before the pass ends, so that stays so for the whole pass. A
+            // schedule can add a follower meanwhile, which asks this owner about a key that its
+            // own view does not name yet.
+            OwnerReadiness::Decides(owner)
+                if owner.transition.is_some() && service.claim_steps_are_settled(&owner, self) =>
+            {
+                owner.table.clone()
             }
+            OwnerReadiness::Decides(_) | OwnerReadiness::Rests | OwnerReadiness::NotOwner => return,
         };
         self.retry_claimed_key_forgets(service, &turn, &table).await;
         if clock.is_held_for_capture() {
@@ -400,15 +393,18 @@ impl Runtime {
                 } else {
                     None
                 };
-                let mut guard = nervix_primitives::expect_lint!(
-                    nervix::sync_acquisition,
-                    "one partition owner lock per declared scan or snapshot tick serializes \
-                     expiry and checkpoints with placement and reports",
-                    service.owner.lock().await,
-                );
-                let Some(owner) = guard.as_mut() else {
-                    break;
+                let mut installed = match runtime.partition_owner_readiness(&service).await {
+                    OwnerReadiness::Decides(owner) => owner,
+                    OwnerReadiness::Rests => {
+                        // Activity waits with everything else while the owner rests. It is reported
+                        // as soon as the move ends, so no branch may expire before that is recorded.
+                        next_expiration_scan = Instant::now() + scan_interval;
+                        continue;
+                    }
+                    // The next tick finds out whether this maintenance is still wanted.
+                    OwnerReadiness::NotOwner => continue,
                 };
+                let owner = &mut *installed;
                 let backup_publication = runtime.backup_publication(&owner.subject.domain);
                 if let Some(publication) =
                     snapshot.and_then(|snapshot| owner.expire(snapshot.now()))
@@ -471,7 +467,7 @@ impl Runtime {
                 }
                 let in_transition = owner.transition.is_some();
                 drop(backup_publication);
-                drop(guard);
+                drop(installed);
                 if in_transition {
                     runtime.claim_moved_keys(&service, &lifecycle).await;
                 }
