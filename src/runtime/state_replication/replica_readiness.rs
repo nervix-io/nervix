@@ -288,13 +288,17 @@ impl ReplicaReadinessLedger {
         })
     }
 
-    /// The offers this replica is not ready for, and may take again once something changed.
-    fn not_ready(&self) -> Vec<OwnerOffers> {
-        self.notes
-            .iter()
-            .filter(|noted| noted.value().said.answer == Answer::NotReady)
-            .map(|noted| noted.key().clone())
-            .collect()
+    /// The offers this replica is not ready for, and may take again once something changed, in the
+    /// order in which it refused them. The map keeps them in an order every process draws anew.
+    fn not_ready(&self) -> impl Iterator<Item = OwnerOffers> {
+        let mut refused = BTreeMap::new();
+        for noted in &self.notes {
+            let said = noted.value().said;
+            if said.answer == Answer::NotReady {
+                refused.insert(said.number, noted.key().clone());
+            }
+        }
+        refused.into_values()
     }
 
     /// The newest answer to the owner of `offers`, while there is one.
@@ -725,11 +729,29 @@ mod tests {
             ledger.offer_let_go(&former, HISTORY, || false),
             Telling::Start
         );
-        assert_eq!(ledger.not_ready().len(), 2);
+        assert_eq!(ledger.not_ready().count(), 2);
         assert_eq!(ledger.take_back(&current, || true), Telling::Settled);
         let ready = ledger.newest(&current).assured("the answer is noted");
         assert_eq!(ready.answer, Answer::Ready);
-        assert!(ledger.not_ready() == vec![former]);
+        assert!(ledger.not_ready().eq([former]));
+    }
+
+    /// A replica that can take the offers of several owners again tells them in the order in which
+    /// it refused them, not in the order of the map that keeps its notes. A hash order of eight
+    /// owners matches theirs only by a one-in-40,320 accident.
+    #[test]
+    fn refused_owners_are_told_in_the_order_they_were_refused() {
+        let ledger = ReplicaReadinessLedger::default();
+        let refused = ["node-6", "node-2", "node-8", "node-1", "node-5", "node-3", "node-7", "node-4"]
+            .map(offers_of);
+        for offers in &refused {
+            assert_eq!(
+                ledger.offer_let_go(offers, HISTORY, || false),
+                Telling::Start
+            );
+        }
+
+        assert!(ledger.not_ready().eq(refused));
     }
 
     /// A replica that refused an owner's offers for the rest of its run never takes that back, and
@@ -753,7 +775,7 @@ mod tests {
             Telling::Settled
         );
         assert_eq!(ledger.take_back(&offers, || true), Telling::Settled);
-        assert!(ledger.not_ready().is_empty());
+        assert_eq!(ledger.not_ready().count(), 0);
         assert_eq!(ledger.newest(&offers), Some(refused));
 
         assert_eq!(

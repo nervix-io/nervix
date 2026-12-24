@@ -471,46 +471,50 @@ impl Runtime {
             else {
                 return;
             };
+            let mut renewed = RenewedOffers::default();
             published.visit_routes(|route| {
-                if route.placement().state == placement.state {
-                    self.apply_replica_readiness(&dispatcher, source, readiness, switch, route);
+                if route.placement().state == placement.state
+                    && Self::apply_replica_readiness(&dispatcher, source, readiness, switch, route)
+                {
+                    renewed.note(route, source);
                 }
             });
+            self.spawn_renewed_offers(renewed);
             return;
         }
         let Some(route) = self.inner.state_replication_routing.resolve(placement) else {
             return;
         };
-        self.apply_replica_readiness(&dispatcher, source, readiness, switch, &route);
+        if Self::apply_replica_readiness(&dispatcher, source, readiness, switch, &route) {
+            self.offer_newest_to(source, &route);
+        }
     }
 
-    /// Apply one replica's readiness switch to the replication of the state `route` installs, and
-    /// offer the replica the newest revision when it is ready again.
+    /// Apply one replica's readiness switch to the replication of the state `route` installs.
+    /// Whether the replica is ready again, so that it has to be offered the newest revision.
     ///
     /// The run that said it is not ready counts only while the member list `dispatcher` reads names
     /// it. A run that ended takes nothing back, and [`Self::follow_replica_runs`] has made or will
     /// make this owner forget what it said.
     fn apply_replica_readiness(
-        &self,
         dispatcher: &RemoteDispatcher,
         source: &ClusterNodeName,
         readiness: nervix_interconnect::ReplicaReadiness,
         switch: ReadinessSwitch,
-        route: &Arc<routing::StateReplicationRoute>,
-    ) {
+        route: &routing::StateReplicationRoute,
+    ) -> bool {
         let Some(state) = route.state() else {
-            return;
+            return false;
         };
         match readiness {
             nervix_interconnect::ReplicaReadiness::NotReady => {
                 state.replication().replica_not_ready(source, switch, || {
                     dispatcher.live_node_incarnation(source)
                 });
+                false
             }
             nervix_interconnect::ReplicaReadiness::Ready => {
-                if state.replication().replica_ready(source, switch) {
-                    self.offer_newest_to(source, route);
-                }
+                state.replication().replica_ready(source, switch)
             }
         }
     }

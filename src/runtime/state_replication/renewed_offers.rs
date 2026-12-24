@@ -28,6 +28,55 @@ impl NamedReplicas {
     }
 }
 
+/// The offers that a pass over this node's states found to renew, by the unit they belong to.
+///
+/// A pass meets the states in the order of a hash map, which every process draws anew. The offers
+/// go out in the order of what they name instead, so a simulated run repeats in every process.
+#[derive(Default)]
+pub(super) struct RenewedOffers(BTreeMap<DomainNodeUnitRef, Vec<RenewedOffer>>);
+
+/// The offer of the newest copy of the state `route` installs to `replica`.
+struct RenewedOffer {
+    route: Arc<routing::StateReplicationRoute>,
+    replica: ClusterNodeName,
+}
+
+impl RenewedOffers {
+    /// Note that `replica` has to be offered the newest copy of the state `route` installs.
+    pub(super) fn note(
+        &mut self,
+        route: &Arc<routing::StateReplicationRoute>,
+        replica: &ClusterNodeName,
+    ) {
+        let offers = self.0.entry(route.placement().unit_ref()).or_default();
+        offers.push(RenewedOffer {
+            route: route.clone(),
+            replica: replica.clone(),
+        });
+    }
+
+    /// The offers in the order in which they go out: by unit, kind of state, branch and replica.
+    fn in_order(self) -> impl Iterator<Item = RenewedOffer> {
+        self.0.into_values().flat_map(|mut offers| {
+            offers.sort_unstable_by(RenewedOffer::order);
+            offers
+        })
+    }
+}
+
+impl RenewedOffer {
+    /// The order of two offers of one unit's states.
+    fn order(left: &Self, right: &Self) -> std::cmp::Ordering {
+        let (left_state, right_state) = (left.route.placement(), right.route.placement());
+        u8::from(left_state.state.kind())
+            .cmp(&u8::from(right_state.state.kind()))
+            .then_with(|| {
+                BranchKey::canonical_order(&left_state.branch_key, &right_state.branch_key)
+            })
+            .then_with(|| left.replica.cmp(&right.replica))
+    }
+}
+
 impl Runtime {
     /// Offer `replica` the newest copy of the state `route` installs once more, while this node
     /// owns the state and its schedule names `replica` one of the state's replicas.
@@ -89,6 +138,26 @@ impl Runtime {
         }));
     }
 
+    /// Make the offers `renewed` holds, in cooperative units of offers.
+    async fn renew_offers(&self, renewed: RenewedOffers) {
+        let mut cooperative = nervix_execution::CooperativeUnits::new();
+        for offer in renewed.in_order() {
+            cooperative.item().await;
+            self.offer_newest_to(&offer.replica, &offer.route);
+        }
+    }
+
+    /// Make the offers `renewed` holds on a task of their own, so that the caller goes on.
+    pub(super) fn spawn_renewed_offers(&self, renewed: RenewedOffers) {
+        if renewed.0.is_empty() {
+            return;
+        }
+        let runtime = self.clone();
+        drop(self.inner.state_replication_tasks.spawn(async move {
+            runtime.renew_offers(renewed).await;
+        }));
+    }
+
     /// Offer the newest copies of this node's states to the replicas `named` holds, which a
     /// schedule this node just installed names anew.
     ///
@@ -101,18 +170,25 @@ impl Runtime {
         }
         let runtime = self.clone();
         drop(self.inner.state_replication_tasks.spawn(async move {
+            let mut renewed = RenewedOffers::default();
             runtime
                 .inner
                 .state_replication_routing
                 .visit_every_route(|route| {
-                    let Some(replicas) = named.0.get(&route.placement().unit_ref()) else {
+                    let placement = route.placement();
+                    let Some(replicas) = named.0.get(&placement.unit_ref()) else {
                         return;
                     };
+                    // The offer of the entity's branch lifecycle covers the state of this branch.
+                    if placement.state.kind().is_branch_local() {
+                        return;
+                    }
                     for replica in replicas {
-                        runtime.offer_newest_to(replica, route);
+                        renewed.note(route, replica);
                     }
                 })
                 .await;
+            runtime.renew_offers(renewed).await;
         }));
     }
 
@@ -144,6 +220,7 @@ impl Runtime {
     /// Forget what every earlier run of the nodes in `started` refused of this node's states, and
     /// offer the present run the newest copy of each.
     async fn forget_refusals_of_earlier_runs(&self, started: &[ClusterNodeIdentity]) {
+        let mut renewed = RenewedOffers::default();
         self.inner
             .state_replication_routing
             .visit_every_route(|route| {
@@ -155,10 +232,15 @@ impl Runtime {
                         .replication()
                         .replica_runs(run.node_id(), run.incarnation())
                     {
-                        self.offer_newest_to(run.node_id(), route);
+                        renewed.note(route, run.node_id());
                     }
                 }
             })
             .await;
+        self.renew_offers(renewed).await;
     }
 }
+
+#[cfg(test)]
+#[path = "renewed_offers_tests.rs"]
+mod tests;

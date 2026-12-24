@@ -138,11 +138,11 @@ pub(in crate::runtime) use preparation::{
     PreparedForcedRuntimeStateRecovery, PreparedRuntimeStateSnapshot,
 };
 pub(in crate::runtime) use published_branch_state::PublishedBranchState;
+use renewed_offers::{NamedReplicas, RenewedOffers};
 use replica_acknowledgement::replica_told_to_stop;
 use replica_branch_checkpoints::{BranchStep, Held, ReplicaBranchCheckpoints, StepOutcome};
 use replica_catch_up::{CatchUpRound, RemoteStateOwner, StateOwner};
 pub(in crate::runtime) use replica_readiness::ReplicaReadinessLedger;
-use renewed_offers::NamedReplicas;
 use routing::ReplicatedState;
 pub(crate) use routing::StateReplicationRequest;
 pub(in crate::runtime) use tasks::{CheckpointWriter, StateSnapshotTasks};

@@ -262,7 +262,9 @@ AWS-LC.
 The transport's concurrent maps use per-process hash seeds. Every walk over one of them that causes
 effects runs in semantic key order, as [Cluster Interconnect](./interconnect.md#simulation-boundary)
 lists, so map order cannot reach a decision. A replica's catch-up round likewise asks its owner for
-the branches it has to look at in the order of their keys.
+the branches it has to look at in the order of their keys. An owner that offers the newest copies of
+several states once more does so by unit, kind of state and branch, and a replica that takes the
+offers of several owners again tells them in the order in which it had refused them.
 
 Whole-node fixtures give each incarnation its own transport, gossip and Raft streams derived from
 the scenario seed and host identity. Chitchat uses its stream for contact and update ordering.
