@@ -194,8 +194,8 @@ wake-up from a real thread is one more look of the host's scheduler for work, an
 depends on how fast that thread is. Once in 31 looks, Tokio's scheduler takes a wake-up from outside
 its runtime, such as an arriving packet, before the tasks that are ready on the host. So one look
 more or fewer during the build can decide, many simulated seconds later, whether the host sends a
-packet before or after it reads another one in the same step. A plan uploads through the suite's
-`upload`, which fails the run when the observer's runtime has started a blocking thread.
+packet before or after it reads another one in the same step. A plan that uploads looks for that
+thread itself, with `refuse_real_threads`, and fails the run when there is one.
 
 A node reads the module a WASM processor pins through its executor's ordinary blocking call, which
 runs as a task of the host in this build, for the same reason. On a real thread the machine would

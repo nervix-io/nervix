@@ -3334,6 +3334,7 @@ async fn resource_fault_plan(
     )
     .await
     .map_err(|_| io::Error::other("the destination never fetched its first archive chunk"))?;
+    refuse_real_threads("the upload")?;
 
     request(&faults, Fault::Partition(destination)).await?;
     wait_for_node_lost(first, destination).await?;
@@ -6034,11 +6035,6 @@ async fn observe_leader(
 }
 
 /// Uploads `directory` from the observer as the next version of `resource`.
-///
-/// The observer is a simulated host too, so its client's file work has to stay on it. A blocking
-/// thread of Tokio's wakes the host at a moment no seed chooses, which can change the order of its
-/// packets long after the upload. Two runs only sometimes differ by that, so this looks for the
-/// thread itself.
 async fn upload(client: &Client, resource: &str, directory: &Path) -> io::Result<()> {
     let uploaded = client
         .upload_resource_from_directory(resource, directory, |_| {})
@@ -6050,18 +6046,37 @@ async fn upload(client: &Client, resource: &str, directory: &Path) -> io::Result
             uploaded.message
         )));
     }
-    // The runner refuses to run a build without this flag, so no run goes without this look.
-    #[cfg(tokio_unstable)]
-    {
-        let runtime = nervix_primitives::runtime::Handle::current();
-        let threads = runtime.metrics().num_blocking_threads();
-        if threads > 0 {
-            return Err(io::Error::other(format!(
-                "the upload of {resource} left the simulated host for {threads} real threads"
-            )));
-        }
+    refuse_real_threads("the upload")
+}
+
+/// Fails when `work` left the observer for a real thread.
+///
+/// The observer is a simulated host too, so its client's file work has to stay on it. A blocking
+/// thread of Tokio's wakes the host at a moment no seed chooses, which can change the order of its
+/// packets long after that work. Two runs only sometimes differ by it, so this looks for the thread
+/// itself, which Tokio keeps for some seconds after its last job.
+fn refuse_real_threads(work: &str) -> io::Result<()> {
+    let threads = real_threads();
+    if threads > 0 {
+        return Err(io::Error::other(format!(
+            "{work} left the simulated host for {threads} real threads"
+        )));
     }
     Ok(())
+}
+
+/// The blocking threads that Tokio has started for the running host.
+#[cfg(tokio_unstable)]
+fn real_threads() -> usize {
+    nervix_primitives::runtime::Handle::current()
+        .metrics()
+        .num_blocking_threads()
+}
+
+/// Only a build with Tokio's unstable features can count them, and the runner runs no other.
+#[cfg(not(tokio_unstable))]
+fn real_threads() -> usize {
+    0
 }
 
 async fn command(client: &Client, query: &str) -> io::Result<CommandOutcome> {
