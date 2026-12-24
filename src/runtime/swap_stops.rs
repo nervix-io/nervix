@@ -189,10 +189,10 @@ impl Runtime {
     /// before the swap stops or holds anything.
     ///
     /// Such an owner still hands on the last rows of the parts the swap stops, along the routes the
-    /// relay has, and no owner here delivers to the relay's readers after it. So its deliveries have
-    /// to know it from the first of those rows on. One that finds its reader's node gone then waits
-    /// for that node for as long as it may come back, and one whose reader's node stays silent is
-    /// given up. A planned move takes no relay by force, and its owners are told nothing.
+    /// relay has, and no owner here delivers to the relay's readers after it. So its deliveries
+    /// have to know it from the first of those rows on. One that finds its reader's node gone then
+    /// waits for that node for as long as it may come back, and one whose reader's node stays
+    /// silent is given up. A planned move takes no relay by force, and its owners are told nothing.
     pub(super) fn withdraw_receivers_of_leaving_owners(
         &self,
         domain: &DomainName,

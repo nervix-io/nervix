@@ -1165,9 +1165,9 @@ async fn a_swap_that_fails_behind_a_lost_relay_owner_leaves_the_next_try_nothing
 }
 
 /// The owner of the last relay is gone, and the swap that gives the relay its next owner replaces
-/// the junction that writes into it. Before the swap ends that junction it has the junction send its
-/// row, which finds nobody. The swap fails and gives up the route to the lost owner. The row goes
-/// back to its source, and the next try goes through.
+/// the junction that writes into it. Before the swap ends that junction it has the junction send
+/// its row, which finds nobody. The swap fails and gives up the route to the lost owner. The row
+/// goes back to its source, and the next try goes through.
 #[nervix_primitives::test(start_paused = true)]
 async fn a_junction_a_swap_replaces_gives_back_the_row_that_finds_no_relay_owner() {
     let mut junctions = RunningJunctions::start_as(Layout {

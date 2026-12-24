@@ -929,7 +929,10 @@ async fn a_leaving_owner_gives_up_a_receiver_that_does_not_come_back(
 /// relay's other readers. A subscription takes what its node can be sent now, so the owner that
 /// leaves doesn't hold a batch back for one either.
 #[rstest::rstest]
-#[case::an_owner_that_stays(false, RelayPayloadRoute::Routed(RelayMessagePosition::new([1; 16], 0)))]
+#[case::an_owner_that_stays(
+    false,
+    RelayPayloadRoute::Routed(RelayMessagePosition::new([1; 16], 0))
+)]
 #[case::a_subscription(true, RelayPayloadRoute::SubscriptionFanout)]
 #[nervix_primitives::test]
 async fn any_other_delivery_ends_with_a_receiver_that_seems_gone(

@@ -36,8 +36,8 @@ pub(in crate::runtime) async fn node_running_on(
     node_running_over(runtime, interconnect, domain, scheduled).await
 }
 
-/// [`node_running_on`] over `interconnect`, a transport bound under the node's name whose test keeps
-/// what it receives.
+/// [`node_running_on`] over `interconnect`, a transport bound under the node's name whose test
+/// keeps what it receives.
 pub(in crate::runtime) async fn node_running_over(
     runtime: Runtime,
     interconnect: Transport,

@@ -1278,8 +1278,8 @@ impl RemoteDispatcher {
     ///
     /// The swap ends the route to a receiver it replaces right after it withdraws it, and waits for
     /// the deliveries along it. There one failed probe of the run that `node_id`'s record names is
-    /// enough. The routes of a relay owner that leaves this node stay open instead, and its receiver
-    /// is given up only as [`Self::leaving_owner_gives_up`] has it.
+    /// enough. The routes of a relay owner that leaves this node stay open instead, and its
+    /// receiver is given up only as [`Self::leaving_owner_gives_up`] has it.
     ///
     /// Only a delivery that failed along a withdrawn route waits here, so the wait is on the heap.
     /// Held in place it would take its room in the future of every delivery.
@@ -1350,8 +1350,8 @@ impl RemoteDispatcher {
     /// Resolves once `node_id` has failed this node's probes for the whole node-unavailability
     /// interval.
     ///
-    /// Only a delivery along a withdrawn route waits here, so the wait is on the heap. Held in place
-    /// it would take its room in the future of every delivery.
+    /// Only a delivery along a withdrawn route waits here, so the wait is on the heap. Held in
+    /// place it would take its room in the future of every delivery.
     fn until_receiver_silent<'a>(&'a self, node_id: &'a ClusterNodeName) -> BoxFuture<'a, ()> {
         Box::pin(self.run_probes.until_silent(node_id))
     }
