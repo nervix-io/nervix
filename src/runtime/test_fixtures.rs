@@ -64,10 +64,12 @@ pub(super) fn scheduled_unit_without_reads(
     let (reads, _unread) =
         mpsc::channel(crate::runtime::processor_branch_task::PROCESSOR_UNIT_READ_CAPACITY);
     let (held_rows, _unit) = watch::channel(HeldRowOrdering::Continues);
+    let (tenure, _unit) = watch::channel(UnitTenure::Stays);
     ScheduledNodeTask {
         commands,
         reads,
         held_rows,
+        tenure,
         task,
     }
 }
@@ -78,6 +80,13 @@ pub(super) fn scheduled_unit_without_reads(
 pub(super) fn continuing_held_rows() -> watch::Receiver<HeldRowOrdering> {
     let (_unit, held_rows) = watch::channel(HeldRowOrdering::Continues);
     held_rows
+}
+
+/// The tenure of a unit that nobody asks to hand over, for a test that dispatches a unit's input
+/// without the unit's handle.
+pub(super) fn staying_unit() -> watch::Receiver<UnitTenure> {
+    let (_unit, tenure) = watch::channel(UnitTenure::Stays);
+    tenure
 }
 
 /// Duration text `humantime` panicked on instead of refusing: spans that add up to the last second
@@ -1520,6 +1529,27 @@ pub(super) fn scheduled_model(model: nervix_models::Model) -> NodeSchedule {
             Some(ClusterNodeName::parse("node-1").expect("valid name")),
             vec![ClusterNodeName::parse("node-1").expect("valid name")],
         )
+}
+
+/// The nodes the `CREATE` statements `statements` describe, in written order, each placed on
+/// node-1. The statements bind no resources.
+pub(super) fn scheduled_statements(statements: &[&str]) -> Vec<NodeSchedule> {
+    let mut nodes = Vec::with_capacity(statements.len());
+    for source in statements {
+        let nervix_models::Statement::Create(statement) =
+            nervix_plexus::statement::parse_statement(source)
+                .assured("the fixture uses complete current statements")
+        else {
+            panic!("the fixture only creates graph Models");
+        };
+        let model: nervix_models::Model = (*statement.body)
+            .try_map_resource_versions(|_, _| -> Result<u64, std::convert::Infallible> {
+                unreachable!("these literal statements bind no resources")
+            })
+            .assured("models without resource references need no resolution");
+        nodes.push(scheduled_model(model));
+    }
+    nodes
 }
 
 /// `domain` with `by_tenant`, a parametrizer of one partition which `owner` owns.

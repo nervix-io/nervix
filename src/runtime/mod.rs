@@ -187,7 +187,7 @@ use crate::{
         PulsarIngestorStartPlan, PulsarTopicIngestorStartPlan, RabbitMqIngestorStartPlan,
         RabbitMqQueueIngestorStartPlan, RedisIngestorStartPlan, RedisPubSubIngestorStartPlan,
         ReingestorInputPlan, ReingestorPlan, SqsIngestorStartPlan, SqsQueueIngestorStartPlan,
-        SwapStopOrder, SwapStopStep, SyslogIngestorStartPlan, SyslogListenerIngestorStartPlan,
+        SwapStopStage, SyslogIngestorStartPlan, SyslogListenerIngestorStartPlan,
         TransportInputPlan, WasmModulePlan, WebsocketsConnectionIngestorStartPlan,
         WebsocketsEndpointIngestorStartPlan, WebsocketsIngestorStartPlan, ZeroMqIngestorStartPlan,
         ZeroMqPullIngestorStartPlan,
@@ -380,6 +380,7 @@ mod relay_interaction;
 #[doc(hidden)]
 pub mod relay_interaction_benchmark;
 mod relay_memory_hold;
+mod relay_owner_order;
 mod relay_processor_node;
 mod relay_refusal;
 mod relay_repartition;
@@ -659,7 +660,7 @@ use processor_branch_restore::{
     PendingProcessorBranchRestore, ProcessorBranchRestoreAttempt, report_lost_copies,
 };
 pub(in crate::runtime) use processor_branch_task::{
-    HeldRowOrdering, ProcessorRuntimeContext, spawn_processor_node_runtime,
+    HeldRowOrdering, ProcessorRuntimeContext, UnitTenure, spawn_processor_node_runtime,
     spawn_processor_node_runtime_with_handoffs,
 };
 use processor_branch_task::{
@@ -721,6 +722,7 @@ pub(in crate::runtime) use relay_channel::{
 use relay_interaction::{
     RelayInteraction, RelayInteractionCommand, RelayInteractionEvent, RelayInteractionInput,
 };
+use relay_owner_order::{RelayOwnerHandOn, RelayOwnerOrder};
 use relay_processor_node::RelayProcessorError;
 pub(in crate::runtime) use relay_refusal::{RelayDispatchResult, RelayRefusal, RelayRejection};
 use relay_state_task::{RelayStateTask, RelayStateTaskSpec};
@@ -772,8 +774,9 @@ use test_fixtures::{
     offloaded_route_program, offloaded_vm_settings, paced_domain_state, parametrized_by,
     parametrizer_model, planned_entrypoints_for_test, processor_parametrized_by,
     publish_state_identity, publish_test_relay_routing, quiesce_test_batch, receiving_relay,
-    row_value, runtime_with_dns, scheduled_model, scheduled_unit_without_reads, single_unit_base,
-    single_unit_target, string_branch_key, tenant_parametrizer_schedule, test_domain_clock,
+    row_value, runtime_with_dns, scheduled_model, scheduled_statements,
+    scheduled_unit_without_reads, single_unit_base, single_unit_target, staying_unit,
+    string_branch_key, tenant_parametrizer_schedule, test_domain_clock,
     test_domain_clock_authority, test_event_relays, test_execution_revision,
     test_ingestor_quiesce_control, test_inherited_key_plan, test_junction, test_key_declaration,
     test_key_plan, test_named_parametrization, test_optional_schema, test_parametrization,

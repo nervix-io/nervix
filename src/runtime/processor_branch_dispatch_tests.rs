@@ -57,6 +57,7 @@ async fn report_of_dispatched_input(
             domain_clock,
             held_rows: &continuing_held_rows(),
             stop: &stop,
+            tenure: &staying_unit(),
         },
         instances,
         input_relay,

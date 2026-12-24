@@ -1141,6 +1141,12 @@ impl Runtime {
         let mut relays = BTreeSet::from_iter(self.entity_pause_relays(domain, &targets));
         relays.extend(change.gate_relays.iter().cloned());
         let forced_recovery = ForcedRecoveryRoutes::of(change, &revision, local_node_id);
+        let batching_errors = self.parts_batching_errors_for_leaving_owners(
+            domain,
+            &revision,
+            &relays,
+            local_node_id,
+        );
 
         let installed = self
             .inner
@@ -1148,6 +1154,10 @@ impl Runtime {
             .get(domain)
             .map(|execution| execution.revision.clone());
         let mut journal = EntitySwapJournal::new(installed.clone());
+        // A part the swap stops asks the owner of its partition about each batch it still takes in,
+        // and that owner may be the one this change replaces. Until the swap ends, the parts here
+        // can learn who comes after it.
+        let _successions = self.name_partition_successions(domain, &revision);
         // Every part the swap stops delivers what it holds before it ends, so the swap follows the
         // rows: it stops the sources before any hold, and then holds each relay and stops each
         // other part in the order rows reach them, so no stopping part delivers into a relay the
@@ -1159,6 +1169,7 @@ impl Runtime {
             reassignments: &reassignments,
             relays: &relays,
             forced_recovery: &forced_recovery,
+            batching_errors: &batching_errors,
             targets: &targets,
             local_node_id,
         };
@@ -1179,6 +1190,8 @@ impl Runtime {
             return Err(Box::pin(self.fail_swap(domain, journal, holds, error)).await);
         }
         self.force_flush_domain(domain);
+        // The state the held relays keep changes hands from here on.
+        holds.push(self.hold_state_reads(domain, stops));
 
         let replaced = Box::pin(self.replace_swapped_entities(
             domain,

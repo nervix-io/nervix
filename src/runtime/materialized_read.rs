@@ -787,13 +787,13 @@ impl Runtime {
             return Ok(None);
         };
         // The schedule can publish a materialized relay's destination before that destination
-        // activates its prepared state. The ownership gate already fences records headed to the
-        // relay across that interval; dependency reads observe the same fence so a REQUIRED WAIT
-        // batch remains parked instead of racing a snapshot transfer against activation.
+        // activates its prepared state. The relay's gate holds dependency reads back across that
+        // interval, as it holds records headed to the relay, so a REQUIRED WAIT batch remains
+        // parked instead of racing a snapshot transfer against activation.
         if routing
             .relay_services
             .get(relay)
-            .is_some_and(|services| services.dispatch_is_fenced(unit))
+            .is_some_and(|services| services.holds_state_reads(unit))
         {
             return Ok(None);
         }
@@ -861,7 +861,7 @@ impl Runtime {
             if routing
                 .relay_services
                 .get(relay)
-                .is_some_and(|services| services.dispatch_is_fenced(unit))
+                .is_some_and(|services| services.holds_state_reads(unit))
             {
                 return Ok(None);
             }

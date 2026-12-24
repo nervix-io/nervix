@@ -270,6 +270,23 @@ impl DomainForceFlush {
         state.publish(generation);
     }
 
+    /// Has every participant of the unit `counters` counts flush what it holds now, and waits until
+    /// each of them has, or has ended. The wait has no limit of its own, and giving it up leaves
+    /// every flush it asked for under way.
+    pub(super) async fn flush_unit(&self, counters: &Arc<NodeQuiesceCounters>) {
+        let completions = self.observe_completions();
+        self.request_for_units(std::slice::from_ref(counters));
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            // Registered before the read, so a flush that finishes in between ends the wait.
+            let finished = completions.signal().notified();
+            if counters.force_flush_obligations() == 0 {
+                return;
+            }
+            finished.await;
+        }
+    }
+
     /// Registers a drain for every participant's completion until the observer drops.
     pub(super) fn observe_completions(&self) -> ForceFlushCompletionObserver<'_> {
         self.state.lock().completion_observers += 1;
@@ -372,17 +389,20 @@ impl DomainForceFlush {
         if participant.claimed_generation != Some(generation) {
             return false;
         }
-        let flushes_again = participant.flushes_again;
-        Self::clear_participant_pending(participant);
-        Self::settle_if_finished(&mut state);
-        if flushes_again {
+        if participant.flushes_again {
+            // It goes from the flush it finished straight to the next one, so its unit never counts
+            // as flushed in between.
             let generation = state.next_generation();
             state
                 .participants
                 .get_mut(&identity)
-                .verified("the same locked state completed this participant's flush above")
+                .verified("the same locked state named this participant above")
                 .owe(generation);
+            Self::settle_if_finished(&mut state);
             state.publish(generation);
+        } else {
+            Self::clear_participant_pending(participant);
+            Self::settle_if_finished(&mut state);
         }
         self.publish_completion(&state);
         true
@@ -864,6 +884,53 @@ mod tests {
 
     /// An emitter whose destination is down, or a unit a move froze, keeps its flush open for as long
     /// as that lasts, and with it the domain's generation.
+    /// Whoever waits for a unit asks for the flush first and then reads what the unit still owes.
+    #[nervix_primitives::test]
+    async fn a_wait_for_a_units_flush_ends_once_every_participant_of_it_flushed_or_ended() {
+        let coordinator = DomainForceFlush::new();
+        let asked = counters();
+        let other = counters();
+        let mut flushing = DomainForceFlush::subscribe(&coordinator, Some(asked.clone()));
+        let ending = DomainForceFlush::subscribe(&coordinator, Some(asked.clone()));
+        let mut unasked = DomainForceFlush::subscribe(&coordinator, Some(other.clone()));
+
+        let wait = coordinator.flush_unit(&asked);
+        let mut wait = std::pin::pin!(wait);
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        assert!(owed(&mut unasked).is_none(), "another unit is not asked");
+
+        let flush = owed(&mut flushing).assured("a participant of the unit is asked");
+        assert!(flush.complete());
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        drop(ending);
+        assert!(futures_util::poll!(&mut wait).is_ready());
+
+        coordinator.flush_unit(&counters()).await;
+    }
+
+    /// A participant that flushes takes in more meanwhile, so what a wait asks for then is covered
+    /// only by the flush after the one under way.
+    #[nervix_primitives::test]
+    async fn a_wait_for_a_units_flush_outlasts_the_flush_that_was_under_way() {
+        let coordinator = DomainForceFlush::new();
+        let counters = counters();
+        let mut participant = DomainForceFlush::subscribe(&coordinator, Some(counters.clone()));
+        coordinator.request();
+        let under_way = owed(&mut participant).assured("the domain asked for a flush");
+
+        let wait = coordinator.flush_unit(&counters);
+        let mut wait = std::pin::pin!(wait);
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        assert!(under_way.complete());
+        assert_eq!(counters.force_flush_obligations(), 1);
+        assert!(futures_util::poll!(&mut wait).is_pending());
+
+        let next = owed(&mut participant).assured("it flushes once more when it has finished");
+        assert!(next.complete());
+        assert!(futures_util::poll!(&mut wait).is_ready());
+        assert_eq!(counters.force_flush_obligations(), 0);
+    }
+
     #[test]
     fn a_flush_of_named_units_waits_for_no_participant_that_cannot_finish_its_own() {
         let coordinator = DomainForceFlush::new();
@@ -1394,6 +1461,68 @@ mod shuttle_tests {
     fn shuttle_a_request_for_a_unit_is_covered_by_a_flush_that_begins_after_it() {
         check_random(unit_requests_invariant, RANDOM_ITERATIONS);
         check_pct(unit_requests_invariant, PCT_ITERATIONS, PCT_DEPTH);
+    }
+
+    /// A participant flushes for its domain while its unit's stop hands it one more entry and waits
+    /// for the unit's flush. The flush under way may have begun before the entry came, so the wait
+    /// lasts until the participant has begun another one. Whatever the interleaving, nothing the
+    /// participant held as the wait began is left when it ends.
+    fn unit_wait_invariant() {
+        shuttle::future::block_on(async {
+            let coordinator = DomainForceFlush::new();
+            let counters = counters();
+            let mut participant = DomainForceFlush::subscribe(&coordinator, Some(counters.clone()));
+            let (entries, mut accepted) = nervix_primitives::sync::mpsc::channel::<()>(1);
+            let left = Arc::new(nervix_primitives::sync::atomic::AtomicUsize::new(0));
+            let leaving = left.clone();
+            let (stop, mut stopped) = nervix_primitives::sync::oneshot::channel::<()>();
+            coordinator.request();
+            let flushing = nervix_primitives::task::spawn(async move {
+                loop {
+                    nervix_primitives::task::consume_budget().await;
+                    let completion = nervix_primitives::select! {
+                        biased;
+                        completion = participant.changed() => {
+                            completion.assured("the coordinator outlives its participant")
+                        }
+                        stopped = &mut stopped => {
+                            stopped.assured("the check stops the participant");
+                            return;
+                        }
+                    };
+                    // What the participant holds as the flush begins leaves with it.
+                    let held = accepted.try_recv().is_ok();
+                    nervix_primitives::task::yield_now().await;
+                    if held {
+                        leaving.fetch_add(1, Ordering::AcqRel);
+                    }
+                    assert!(completion.complete());
+                }
+            });
+
+            entries
+                .send(())
+                .await
+                .assured("the participant takes its entries until it stops");
+            coordinator.flush_unit(&counters).await;
+            assert_eq!(
+                left.load(Ordering::Acquire),
+                1,
+                "the entry has left once the wait for the unit's flush ends"
+            );
+            stop.send(())
+                .assured("the participant runs until it is told");
+            flushing
+                .await
+                .assured("the participant finishes without panicking");
+            assert_eq!(counters.force_flush_obligations(), 0);
+        });
+    }
+
+    #[test]
+    fn shuttle_a_wait_for_a_units_flush_covers_what_it_held_as_the_wait_began() {
+        check_dfs(unit_wait_invariant, Some(DFS_ITERATIONS));
+        check_random(unit_wait_invariant, RANDOM_ITERATIONS);
     }
 
     fn participant_lifecycle_invariant() {

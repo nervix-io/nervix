@@ -26,7 +26,7 @@ async fn relay_drop_counts_the_copy_a_consumer_leaves_in_the_queue() {
         .expect("the batch range fits");
     batch.relay_hold = Some(hold);
     services
-        .dispatch_local_runtime_consumers(RuntimeConsumerDispatch::Owner, Unit::SINGLE, &batch)
+        .dispatch_local_runtime_consumers(Unit::SINGLE, &batch)
         .await
         .expect("both runtime consumers have room");
     batch.ack_success();
@@ -147,9 +147,10 @@ fn a_forced_fence_withdraws_only_the_consumer_route_it_removes() {
     assert!(successor.route_withdrawn().now_or_never().is_none());
 }
 
-/// A unit whose owner leaves this node keeps its routes through the fence, although the change moves
-/// the unit and takes one of its consumers away: that owner hands on what it holds along them before
-/// the swap ends it. Its consumers are withdrawn from it, also one the next owner goes on serving.
+/// A unit whose owner leaves this node keeps its routes through the fence, although the change
+/// moves the unit and takes one of its consumers away: that owner hands on what it holds along them
+/// before the swap ends it. Its consumers are withdrawn from it, also one the next owner goes on
+/// serving.
 #[test]
 fn a_forced_fence_keeps_the_routes_of_an_owner_that_leaves_this_node() {
     use futures_util::FutureExt as _;
@@ -470,11 +471,7 @@ async fn partition_drains_count_their_own_transit_and_queues_while_the_domain_ke
     let _common = services.add_local_runtime_consumer(AckMode::Detached);
     let mut scoped = services.add_local_unit_runtime_consumer(AckMode::Detached, second);
     services
-        .dispatch_local_runtime_consumers(
-            RuntimeConsumerDispatch::Owner,
-            second,
-            &quiesce_test_batch(),
-        )
+        .dispatch_local_runtime_consumers(second, &quiesce_test_batch())
         .await
         .assured("the second partition reaches its own and common consumers");
     assert!(status(first).is_drained());

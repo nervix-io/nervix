@@ -1129,14 +1129,14 @@ impl RemoteDispatcher {
         self.run_probes.until_unreachable(node_id).await;
     }
 
-    /// Resolves once a delivery of `kind` to `node_id` along `route` comes from a relay owner that a
-    /// forced swap ends, and this node cannot reach `node_id`. The routes of such an owner stay open
-    /// while it hands on what it holds, so nothing else ends the delivery while membership still
-    /// lists the node.
+    /// Resolves once a delivery of `kind` to `node_id` along `route` comes from a relay owner that
+    /// a forced swap ends, and this node cannot reach `node_id`. The routes of such an owner stay
+    /// open while it hands on what it holds, so nothing else ends the delivery while membership
+    /// still lists the node.
     ///
-    /// A producer's delivery to an owner never resolves this. The swap ends the route to an owner it
-    /// replaces right after it withdraws it, and the delivery then follows its unit to the owner on
-    /// the route that comes next.
+    /// A producer's delivery to an owner never resolves this. The swap ends the route to an owner
+    /// it replaces right after it withdraws it, and the delivery then follows its unit to the owner
+    /// on the route that comes next.
     async fn leaving_owner_gives_up(
         &self,
         node_id: &ClusterNodeName,

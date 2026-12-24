@@ -1336,6 +1336,39 @@ impl Runtime {
         }
     }
 
+    /// Engages, for every relay in `relays`, the gate that a batch another node's owner routed here
+    /// passes on its way to this node's runtime consumers. It holds back nothing else: neither
+    /// producers nor what an owner here hands on.
+    pub(in crate::runtime) fn engage_routed_gates(
+        &self,
+        domain: &DomainName,
+        relays: &[RelayName],
+        lease: EntityGateLease<'_>,
+    ) -> EntityGateHold {
+        let EntityGateLease { deadline, reason } = lease;
+        let mut gates = Vec::with_capacity(relays.len());
+        for relay in relays {
+            let key = DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay.clone());
+            let Some(fanout) = self
+                .inner
+                .relay_boundary_fanouts
+                .get(&key)
+                .map(|fanout| fanout.clone())
+            else {
+                continue;
+            };
+            gates.push(RelayDispatchGateLease::engage_producers(
+                fanout.routed_gate().clone(),
+                deadline,
+                reason,
+            ));
+        }
+        EntityGateHold {
+            gates,
+            branch_gates: Vec::new(),
+        }
+    }
+
     /// Ownership moves of partition units fence only those input partitions. A logical selection
     /// and an instance whose intake can produce every branch keep the whole-relay boundary.
     pub(in crate::runtime) fn engage_entity_unit_gates(
@@ -1401,6 +1434,10 @@ impl Runtime {
             }
             RelayDispatchGateHold::ProducersAndHandOn => {
                 RelayDispatchGateLease::engage(gate, deadline, reason)
+            }
+            // Nothing is on its way through a hold of reads, so it has no fence to bound.
+            RelayDispatchGateHold::StateReads => {
+                RelayDispatchGateLease::engage_state_reads(gate, reason)
             }
         }
     }

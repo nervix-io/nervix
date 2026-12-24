@@ -485,10 +485,12 @@ fn selecting_unit(branch: ProcessorBranchTask, restore_pending: bool) -> Schedul
         }
     });
     let (held_rows, _unit) = watch::channel(HeldRowOrdering::Continues);
+    let (tenure, _unit) = watch::channel(UnitTenure::Stays);
     ScheduledNodeTask {
         commands,
         reads,
         held_rows,
+        tenure,
         task,
     }
 }

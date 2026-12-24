@@ -165,7 +165,7 @@ pub(crate) use restore_plan::{ArchiveToRestore, ExistingState, PlannedDomain, Re
 pub(crate) use schedule_delta::ScheduleDelta;
 #[cfg(feature = "testing")]
 pub use scheduler::SchedulerMode;
-pub(crate) use swap_stop_order::{SwapStopOrder, SwapStopStep};
+pub(crate) use swap_stop_order::{SwapStopOrder, SwapStopStage};
 pub(crate) use transaction::{
     PlannedTransaction, PlannedTransactionStep, PlannedTransactionStepKind,
     TransactionPlanningError, TransactionPlanningSnapshot, TransactionScheduleDecision,

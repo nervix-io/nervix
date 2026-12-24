@@ -170,6 +170,7 @@ impl DeduplicatorUnit {
             domain_clock: &self.domain_clock,
             held_rows: &self.context.held_rows,
             stop: &stop,
+            tenure: &staying_unit(),
         };
         dispatch_processor_node_input(
             context,

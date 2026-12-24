@@ -221,7 +221,7 @@ impl Runtime {
         // come from the view it published, without that lock.
         service
             .take_news(peer, request, |version| {
-                Box::pin(self.fetch_branch_partition_view(&subject, peer.clone(), Some(version)))
+                Box::pin(self.fetch_followed_view(&subject, peer, Some(version)))
             })
             .await
     }

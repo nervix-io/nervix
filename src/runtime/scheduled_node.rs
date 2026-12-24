@@ -132,6 +132,8 @@ pub(super) struct ScheduledNodeTask {
     /// Whether the key the unit's held rows were admitted under ends with the unit, which its
     /// branches read as they stop.
     pub(super) held_rows: watch::Sender<HeldRowOrdering>,
+    /// Whether the unit goes on running, which it reads while it cannot take a command.
+    pub(super) tenure: watch::Sender<UnitTenure>,
     pub(super) task: JoinHandle<()>,
 }
 
@@ -188,9 +190,13 @@ impl ScheduledNodeTask {
     /// ends. A handover is waited for however many branches it takes, because a limit belongs to
     /// one operation, never to a batch of them. Only a task that can no longer answer fails it,
     /// and it is aborted then.
+    ///
+    /// The unit takes the command only after the batch in its hands, whose partition may be
+    /// changing hands together with the unit. So the unit first learns that it leaves.
     pub(super) async fn handoff(
         mut self,
     ) -> error_stack::Result<Vec<ProcessorBranchHandoff>, ScheduledNodeHandoffError> {
+        self.tenure.send_replace(UnitTenure::Leaves);
         let (response, receiver) = oneshot::channel();
         if self
             .commands

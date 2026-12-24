@@ -25,6 +25,9 @@ mod maintenance;
 mod named_branch_tests;
 mod publication;
 mod requests;
+mod succession;
+#[cfg(test)]
+mod succession_tests;
 mod transition;
 #[cfg(all(test, feature = "shuttle"))]
 mod transition_shuttle_tests;
@@ -47,16 +50,19 @@ use nervix_models::{
     ParametrizerName, PartitionEpochNumber, Timestamp, Unit, parse_duration_text,
 };
 use nervix_primitives::{
-    publication::ArcSwap,
+    publication::{ArcSwap, ArcSwapOption},
     sync::{Arc, Mutex, MutexGuard, StdArc, blocking, watch},
     task::AbortOnDropHandle,
     time::Instant,
 };
 use nervix_recovery::Reported as _;
 
-use self::{followers::PartitionFollowers, transition::OwnerTransition};
+pub(super) use self::succession::BranchBetweenOwners;
+use self::{
+    followers::PartitionFollowers, succession::PartitionSuccession, transition::OwnerTransition,
+};
 use super::{
-    BranchKey, BranchRegistry, BranchSnapshotEntry, CheckpointLineageHandle, NodeSave,
+    BranchKey, BranchRegistry, BranchScope, BranchSnapshotEntry, CheckpointLineageHandle, NodeSave,
     PersistedRuntimeStateEntry, RelayPartitioning, Runtime,
     branch_lru_state::{BranchLruSnapshotError, encode_branch_lru_snapshot},
     partition_claims::{PartitionClaimError, UnitPartitionTransition},
@@ -115,6 +121,15 @@ pub(super) struct BranchTableView {
 impl BranchTableView {
     pub(super) fn entry(&self, key: &BranchKey) -> Option<BranchTableEntry> {
         self.branches.get(key).copied()
+    }
+
+    /// The incarnation of `key`'s branch, unless the branch drains: a claimant partition holds it
+    /// then.
+    fn living_incarnation(&self, key: &BranchKey) -> Option<u64> {
+        match self.entry(key) {
+            Some(entry) if !entry.draining => Some(entry.incarnation),
+            _ => None,
+        }
     }
 
     /// This view after `publication`, or nothing when the change does not lead on from this view.
@@ -837,6 +852,9 @@ pub(super) struct ParametrizerPartitionService {
     claims: Mutex<()>,
     pub(super) owner: Mutex<Option<ParametrizerPartition>>,
     pub(super) view: ArcSwap<BranchTableView>,
+    /// What this node's running swap makes of the partition, until the swap ends. Nothing while the
+    /// owner stays.
+    succession: ArcSwapOption<PartitionSuccession>,
     changed: watch::Sender<u64>,
     /// How many branches the published table has created, a claimed key's included. The owner's
     /// offers of its registry follow it.
@@ -872,6 +890,7 @@ impl ParametrizerPartitionService {
             claims: Mutex::new(()),
             owner: Mutex::new(owner),
             view: ArcSwap::from(StdArc::new(view)),
+            succession: ArcSwapOption::empty(),
             changed: watch::channel(version).0,
             created: watch::channel(0).0,
             maintenance: blocking::Mutex::new(None),
@@ -1283,16 +1302,8 @@ impl Runtime {
         subject: &BranchPartitionSubject,
         key: &BranchKey,
     ) -> error_stack::Result<Option<u64>, BranchOwnershipError> {
-        let service = self.branch_partition_service(subject)?;
-        let owner = self.branch_partition_owner(subject)?;
-        let view = service.view.load();
-        if view.owner.as_ref() != Some(&owner) {
-            return Err(Report::new(BranchOwnershipError::Unavailable));
-        }
-        Ok(match view.entry(key) {
-            Some(entry) if !entry.draining => Some(entry.incarnation),
-            _ => None,
-        })
+        self.branch_partition_service(subject)?
+            .viewed_incarnation(key)
     }
 
     /// The incarnation this node's one table view holds for `key`, draining or not: a follower
@@ -1510,19 +1521,35 @@ impl Runtime {
         let subject = self.branch_partition_subject(domain, parametrizer, key)?;
         let service = self.branch_partition_service(&subject)?;
         let owner = self.branch_partition_owner(&subject)?;
-        let view = self
-            .fetch_branch_partition_view(&subject, owner, None)
-            .await?;
+        let view = self.fetch_followed_view(&subject, &owner, None).await?;
         service.replace_view(view);
         Ok(())
     }
 
-    /// Read one immutable owner revision in bounded command replies. If the owner changes its
-    /// table between pages, discard the partial result instead of installing a mixed revision.
+    /// Read the table of `owner`, the one this node's service follows, and discard it when the
+    /// service follows another one by the time it arrived.
+    async fn fetch_followed_view(
+        &self,
+        subject: &BranchPartitionSubject,
+        owner: &ClusterNodeName,
+        expected_version: Option<u64>,
+    ) -> error_stack::Result<BranchTableView, BranchOwnershipError> {
+        let view = self
+            .fetch_branch_partition_view(subject, owner, expected_version)
+            .await?;
+        if self.branch_partition_owner(subject)? != *owner {
+            return Err(Report::new(BranchOwnershipError::Unavailable));
+        }
+        Ok(view)
+    }
+
+    /// Read one immutable revision of `owner`'s table in bounded command replies. If the owner
+    /// changes its table between pages, discard the partial result instead of installing a mixed
+    /// revision.
     async fn fetch_branch_partition_view(
         &self,
         subject: &BranchPartitionSubject,
-        owner: ClusterNodeName,
+        owner: &ClusterNodeName,
         expected_version: Option<u64>,
     ) -> error_stack::Result<BranchTableView, BranchOwnershipError> {
         let mut entries = Vec::new();
@@ -1541,20 +1568,17 @@ impl Runtime {
                 .remote_dispatcher
                 .load_full()
                 .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))?;
-            let result = if dispatcher.local_node_id() == &owner {
+            let result = if dispatcher.local_node_id() == owner {
                 self.answer_branch_table_page(request).result
             } else {
                 dispatcher
-                    .request(&owner, request)
+                    .request(owner, request)
                     .await
                     .change_context(BranchOwnershipError::Request)?
                     .result
             };
             let answer =
                 result.map_err(|failure| Report::new(BranchOwnershipError::Refused(failure)))?;
-            if self.branch_partition_owner(subject)? != owner {
-                return Err(Report::new(BranchOwnershipError::Unavailable));
-            }
             let BranchOwnershipAnswer::Table {
                 version: page_version,
                 total: page_total,
@@ -1576,7 +1600,7 @@ impl Runtime {
                 return Err(Report::new(BranchOwnershipError::UnexpectedAnswer));
             }
             if received == page_total {
-                return BranchTableView::replace_from_wire(owner, page_version, entries)
+                return BranchTableView::replace_from_wire(owner.clone(), page_version, entries)
                     .ok_or_else(|| Report::new(BranchOwnershipError::UnexpectedAnswer));
             }
             version = Some(page_version);
@@ -1588,9 +1612,10 @@ impl Runtime {
         &self,
         subject: &BranchPartitionSubject,
     ) -> error_stack::Result<ClusterNodeName, BranchOwnershipError> {
-        // The service is installed from the committed placement before the rest of the
-        // execution swaps. A source may ask for a branch during that handoff window; its
-        // owner must be the one this service is already prepared to answer for.
+        // A swap installs the partition services of the committed placement before it publishes
+        // the rest of the revision. A source may ask for a branch in between; its owner must be
+        // the one this service is already prepared to answer for. Until the swap installs them,
+        // the owner of the previous placement decides, and the succession names the next one.
         Ok(self
             .branch_partition_service(subject)?
             .scheduled_owner
@@ -1606,24 +1631,23 @@ impl Runtime {
 
     async fn send_branch_ownership_request(
         &self,
-        subject: &BranchPartitionSubject,
+        owner: &ClusterNodeName,
         request: BranchOwnershipRequest,
     ) -> error_stack::Result<BranchOwnershipAnswer, BranchOwnershipError> {
         let place_started =
             matches!(&request, BranchOwnershipRequest::Place { .. }).then(Instant::now);
-        let owner = self.branch_partition_owner(subject)?;
         let dispatcher = self
             .inner
             .remote_dispatcher
             .load_full()
             .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))?;
-        let owner_local = dispatcher.local_node_id() == &owner;
+        let owner_local = dispatcher.local_node_id() == owner;
         let result = if owner_local {
             self.answer_branch_ownership(dispatcher.local_node_id(), request)
                 .await
         } else {
             dispatcher
-                .request(&owner, request)
+                .request(owner, request)
                 .await
                 .change_context(BranchOwnershipError::Request)?
                 .result
@@ -1655,9 +1679,10 @@ impl Runtime {
             .load_full()
             .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))?;
         let source = dispatcher.local_node_id().clone();
+        let owner = self.branch_partition_owner(&subject)?;
         let answer = self
             .send_branch_ownership_request(
-                &subject,
+                &owner,
                 BranchOwnershipRequest::Place {
                     subject: subject.clone(),
                     key: BranchKey::to_remote_key(&Some(key.clone())),
@@ -1700,9 +1725,23 @@ impl Runtime {
         accepted_at: Timestamp,
     ) -> error_stack::Result<(), BranchOwnershipError> {
         let subject = self.branch_partition_subject(domain, parametrizer, key)?;
+        let owner = self.branch_partition_owner(&subject)?;
+        self.report_activity_to(&owner, &subject, key, incarnation, source, accepted_at)
+            .await
+    }
+
+    async fn report_activity_to(
+        &self,
+        owner: &ClusterNodeName,
+        subject: &BranchPartitionSubject,
+        key: &BranchKey,
+        incarnation: u64,
+        source: BranchActivitySource,
+        accepted_at: Timestamp,
+    ) -> error_stack::Result<(), BranchOwnershipError> {
         let answer = self
             .send_branch_ownership_request(
-                &subject,
+                owner,
                 BranchOwnershipRequest::Report {
                     subject: subject.clone(),
                     key: BranchKey::to_remote_key(&Some(key.clone())),

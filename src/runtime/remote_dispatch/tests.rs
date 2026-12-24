@@ -979,7 +979,7 @@ async fn an_owner_batch_waits_for_a_swap_and_reaches_the_consumer_it_installed()
         "attached consumer is moving",
     );
     assert!(lease.wait_quiescent().await);
-    let (_owner_runs, owner_stop) = watch::channel(false);
+    let (_owner_runs, orders) = watch::channel(RelayOwnerOrder::Serve);
     let owner_services = services.clone();
     let owner = nervix_primitives::task::spawn(async move {
         owner_services
@@ -989,7 +989,7 @@ async fn an_owner_batch_waits_for_a_swap_and_reaches_the_consumer_it_installed()
                 Unit::SINGLE,
                 &batch,
                 &ConfiguredFaultInjection::default(),
-                &owner_stop,
+                &orders,
             )
             .await
     });
@@ -1044,7 +1044,7 @@ async fn a_producers_hold_lets_an_owner_batch_reach_its_consumer() {
             Unit::SINGLE,
             &batch,
             &ConfiguredFaultInjection::default(),
-            &watch::channel(false).1,
+            &watch::channel(RelayOwnerOrder::Serve).1,
         ),
     )
     .await
@@ -1075,7 +1075,7 @@ async fn a_stopping_owner_hands_on_a_batch_a_swap_holds_back() {
         "the relay owner is replaced",
     );
     assert!(lease.wait_quiescent().await);
-    let (stop, owner_stop) = watch::channel(false);
+    let (ordering, orders) = watch::channel(RelayOwnerOrder::Serve);
     let owner_services = services.clone();
     let owner = nervix_primitives::task::spawn(async move {
         owner_services
@@ -1085,7 +1085,7 @@ async fn a_stopping_owner_hands_on_a_batch_a_swap_holds_back() {
                 Unit::SINGLE,
                 &batch,
                 &ConfiguredFaultInjection::default(),
-                &owner_stop,
+                &orders,
             )
             .await
     });
@@ -1095,7 +1095,7 @@ async fn a_stopping_owner_hands_on_a_batch_a_swap_holds_back() {
         "the owner's batch waits while the swap holds hand-on back"
     );
 
-    stop.send_replace(true);
+    ordering.send_replace(RelayOwnerOrder::End);
 
     timeout(Duration::from_secs(1), owner)
         .await

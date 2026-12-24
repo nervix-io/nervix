@@ -600,7 +600,8 @@ impl Runtime {
                 journal.step(step).record_previous_stopped();
             }
             // The swap repartitions a relay only once it holds every one of its relays, so the
-            // consumer each task registered still counts in the current services of its input relay.
+            // consumer each task registered still counts in the current services of its input
+            // relay.
             if !old_tasks.is_empty() {
                 for input in &old_plan.inputs {
                     if let Some(services) = execution.relay_services.get(&input.relay) {
@@ -877,8 +878,9 @@ impl Runtime {
     ///
     /// Every branch flushes what it holds into the processor's outputs as it hands over, with no
     /// limit of its own. The swap has already held the processor's input relays, so nothing new
-    /// reaches it, and holds none of the relays it writes into: it goes through its stops and holds
-    /// upstream first.
+    /// reaches it, and holds no relay its rows can reach. A processor whose rows reach one the swap
+    /// is going to hold stops before that hold, and every other one where the swap replaces it. A
+    /// unit that has already stopped stays as `journal` has it.
     pub(super) async fn stop_swapped_processor(
         &self,
         domain: &DomainName,
@@ -972,9 +974,10 @@ impl Runtime {
         Ok(SwappedProcessorPlans { desired, installed })
     }
 
-    /// Plans the replacement of each unit of the processor `entity` to swap where `revision` runs it
-    /// on this node. The swap has stopped every previous task here, and `journal` keeps the branches
-    /// each handed over.
+    /// Plans the replacement of each unit of the processor `entity` to swap where `revision` runs
+    /// it on this node, once every previous task of it here has stopped: before the swap held the
+    /// relays its rows reach, or now where they reach none of those. `journal` keeps the branches
+    /// each task handed over.
     ///
     /// The replacements start with the swap's last step. A replacement that runs can write into a
     /// relay the swap holds, for example once a timer of a branch it took over fires, and a swap
@@ -996,6 +999,8 @@ impl Runtime {
             local_node_id,
         } = context;
         let build = || RuntimeError::build_domain_execution(domain);
+        self.stop_swapped_processor(domain, entity, revision, change, local_node_id, journal)
+            .await?;
         let processor_swap_unavailable = || {
             Report::new(ExecutionBuildError::ExecutionUnavailable {
                 step: ExecutionStep::ProcessorSwap,

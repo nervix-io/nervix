@@ -100,6 +100,20 @@ impl RelayRejection {
         Self::new(batch.clone(), Report::new(refusal))
     }
 
+    /// Refuses every row of `batch` for `refusal` when no consumer was left to take `prepared`, the
+    /// copy made for them, answering each share that copy holds as [`Self::refused`] does.
+    pub(in crate::runtime) fn returned(
+        batch: &RelayRecordBatch,
+        prepared: &RelayRecordBatch,
+        refusal: RelayRefusal,
+    ) -> Box<Self> {
+        let reason = refusal.to_string();
+        for ack in &prepared.acks {
+            ack.no_ack(reason.clone());
+        }
+        Self::new(batch.clone(), Report::new(refusal))
+    }
+
     /// The dispatch outcome that refuses every row of `batch` for `refusal`, answering its shares
     /// as [`Self::refused`] does.
     pub(in crate::runtime) fn refuse(

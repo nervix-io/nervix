@@ -133,7 +133,7 @@ fn mixed_swap(
     let entities = mixed_entities();
     let held = crate::registry::entity_pause_relays_for_schedule(&schedule, &entities);
     EntitySwapExecution {
-        stop_order: SwapStopOrder::plan(&schedule, &entities, &held),
+        stop_order: crate::registry::SwapStopOrder::plan(&schedule, &entities, &held),
         entities,
         reassignments: Vec::new(),
         dynamic_updates: Vec::new(),

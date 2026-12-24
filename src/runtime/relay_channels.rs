@@ -397,8 +397,8 @@ impl RelayChannels {
         self.routing.fence(units);
     }
 
-    /// Withdraws every consumer and subscriber node of `units` from their owners on this node, which
-    /// a forced schedule swap ends once each has handed on what it holds. The units' routing
+    /// Withdraws every consumer and subscriber node of `units` from their owners on this node,
+    /// which a forced schedule swap ends once each has handed on what it holds. The units' routing
     /// generations stay open for that, and a delivery to a receiver this node cannot reach ends.
     #[cfg_attr(
         nervix_lint,

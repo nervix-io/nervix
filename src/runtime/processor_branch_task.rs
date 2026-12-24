@@ -286,6 +286,9 @@ pub(super) struct ProcessorNodeChannels {
     /// A sender into `commands` the supervisor hands its claim tasks, present while its
     /// parametrizer's keys move between units.
     pub(super) claim_reports: Option<mpsc::Sender<ProcessorNodeCommand>>,
+    /// Whether the unit's handle asked it to hand over. The unit reads it where it cannot take a
+    /// command, while a batch in its hands waits for the owner of its partition.
+    pub(super) tenure: watch::Receiver<UnitTenure>,
 }
 
 /// Whether the key that admitted the rows a reorderer holds outlives the unit that holds them.
@@ -387,6 +390,7 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
     let shutdown_rx = shutdown_tx.subscribe();
     let (commands, command_rx) = mpsc::channel(RELAY_INTERACTION_COMMAND_CAPACITY);
     let (reads, read_rx) = mpsc::channel(PROCESSOR_UNIT_READ_CAPACITY);
+    let (tenure, tenure_rx) = watch::channel(UnitTenure::Stays);
     // While its parametrizer's keys move between units, the supervisor's claim tasks report through
     // its own command channel. It stops on shutdown or handoff, never on its commands closing.
     let claim_reports = if template.partition_transition.is_some() {
@@ -398,6 +402,7 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
         commands: command_rx,
         reads: read_rx,
         claim_reports,
+        tenure: tenure_rx,
     };
     let task = if template.owner.node.kind == ModelKind::Inferencer {
         let metrics = context.runtime_handle.inferencer_state_metrics(
@@ -433,6 +438,7 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
         commands,
         reads,
         held_rows,
+        tenure,
         task,
     }
 }
@@ -441,6 +447,7 @@ mod branch_question;
 mod lifecycle_offers;
 mod node_runtime;
 use branch_question::BatchBranch;
+pub(in crate::runtime) use branch_question::UnitTenure;
 pub(super) use node_runtime::run_processor_node_runtime;
 
 /// An event the unit took that waits for what came before it.
@@ -651,6 +658,8 @@ pub(super) struct ProcessorNodeDispatchContext<'a> {
     pub(super) held_rows: &'a watch::Receiver<HeldRowOrdering>,
     /// The domain's shutdown, which is what tells the unit to stop.
     pub(super) stop: &'a watch::Receiver<bool>,
+    /// Whether the unit goes on running here once its handle has all it asked for.
+    pub(super) tenure: &'a watch::Receiver<UnitTenure>,
 }
 
 impl ProcessorNodeDispatchContext<'_> {
@@ -826,7 +835,7 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
                 .await
             {
                 BatchBranch::Held(incarnation) => Some(incarnation),
-                BatchBranch::Ended(error) => {
+                BatchBranch::Ended(error) | BatchBranch::UnknownAtHandover(error) => {
                     runtime_handle.handle_internal_processor_error_for_acks(
                         domain,
                         template.owner.node.kind,

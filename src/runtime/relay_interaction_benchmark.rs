@@ -406,7 +406,7 @@ pub struct RelayOwnerBranchStep {
     domain: DomainName,
     relay: RelayName,
     branches: RelayOwnerBranchState,
-    _stop: watch::Sender<bool>,
+    _ordering: watch::Sender<RelayOwnerOrder>,
 }
 
 impl RelayOwnerBranchStep {
@@ -415,7 +415,7 @@ impl RelayOwnerBranchStep {
         let runtime = Runtime::new();
         let domain = DomainName::parse("relay_owner").assured("the fixture domain is valid");
         let relay = RelayName::parse("orders").assured("the fixture relay is valid");
-        let (stop, owner_stop) = watch::channel(false);
+        let (ordering, orders) = watch::channel(RelayOwnerOrder::Serve);
         let global_metrics = runtime.inner.metrics.resolve_relay_metrics(
             &domain,
             &relay,
@@ -432,14 +432,14 @@ impl RelayOwnerBranchStep {
                 nervix_models::ParametrizerName::parse("by_tenant")
                     .assured("the fixture parametrizer is valid"),
             ),
-            owner_stop,
+            orders,
         };
         let mut step = Self {
             runtime,
             domain,
             relay,
             branches,
-            _stop: stop,
+            _ordering: ordering,
         };
         for index in 0..held {
             assert!(

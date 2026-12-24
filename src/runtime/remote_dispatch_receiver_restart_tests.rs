@@ -791,8 +791,8 @@ async fn a_leaving_owners_delivery_ends_once_this_node_cannot_reach_its_receiver
     assert_eq!(sender.slot.next_delivery().sequence, 0);
 }
 
-/// The swap withdraws the receivers of an owner that leaves this node before that owner hands on what
-/// it holds, and a receiver this node reaches takes its batch all the same.
+/// The swap withdraws the receivers of an owner that leaves this node before that owner hands on
+/// what it holds, and a receiver this node reaches takes its batch all the same.
 #[nervix_primitives::test]
 async fn a_leaving_owners_delivery_reaches_a_receiver_this_node_can_reach() {
     let (fixture, mut run) = RestartingReceiver::start(8).await;
@@ -813,8 +813,8 @@ async fn a_leaving_owners_delivery_reaches_a_receiver_this_node_can_reach() {
 }
 
 /// Only what a relay owner sends is given up for a withdrawn receiver. The route of a producer's
-/// delivery ends right after the swap withdraws the owner it names, and the delivery then goes to its
-/// unit's next owner, so it must not end a moment before its route does.
+/// delivery ends right after the swap withdraws the owner it names, and the delivery then goes to
+/// its unit's next owner, so it must not end a moment before its route does.
 #[nervix_primitives::test]
 async fn a_withdrawn_owner_does_not_end_a_producers_delivery_before_its_route_ends() {
     use futures_util::FutureExt as _;

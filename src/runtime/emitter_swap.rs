@@ -46,9 +46,10 @@ impl Runtime {
     ///
     /// Each task writes what it holds to its sink, and sends what its error arms send, within the
     /// time a domain's drain has. The swap has already held the emitter's input relays, so nothing
-    /// new reaches it, and holds none of the relays its error arms write into: it goes through its
-    /// stops and holds upstream first. A task that does not finish in time runs on with the records
-    /// it holds, and fails the swap.
+    /// new reaches it, and holds no relay its error arms' rows can reach. An emitter whose rows
+    /// reach one the swap is going to hold stops before that hold, and every other one where the
+    /// swap replaces it. A unit that has already stopped stays as `journal` has it. A task that
+    /// does not finish in time runs on with the records it holds, and fails the swap.
     pub(super) async fn stop_swapped_emitter(
         &self,
         domain: &DomainName,
@@ -134,10 +135,11 @@ impl Runtime {
         Ok(SwappedEmitterPlans { desired, installed })
     }
 
-    /// Starts the tasks of the emitter `revision` plans for `entity`'s units in `domain`, whose
-    /// previous tasks the swap has stopped where they ran here. A changed emitter (`replace_all`)
-    /// replaces every unit; a reassignment only the units whose local placement changed, so the
-    /// other instances keep their tasks and connectors.
+    /// Replaces the tasks of `entity`'s units in `domain` with tasks of the emitter `revision`
+    /// plans, once every previous task to replace here has stopped: before the swap held the relays
+    /// its error arms' rows reach, or now where they reach none of those. A changed emitter
+    /// (`replace_all`) replaces every unit; a reassignment only the units whose local placement
+    /// changed, so the other instances keep their tasks and connectors.
     pub(super) async fn swap_emitter_entity(
         &self,
         context: EntitySwapContext<'_, '_>,
@@ -152,6 +154,15 @@ impl Runtime {
             local_node_id,
         } = context;
         let build = || RuntimeError::build_domain_execution(domain);
+        self.stop_swapped_emitter(
+            domain,
+            entity,
+            revision,
+            replace_all,
+            local_node_id,
+            journal,
+        )
+        .await?;
         let SwappedEmitterPlans {
             desired: desired_emitter,
             installed: old_emitter,

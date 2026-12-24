@@ -3,8 +3,8 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** Deciding which installed relays a revision repartitions, building their services for
-//!   the new unit set on the same fan-out with the same subscribers, installing them in the domain's
-//!   routing and starting the owner task of each unit of the new count this node owns.
+//!   the new unit set on the same fan-out with the same subscribers, installing them in the
+//!   domain's routing and starting the owner task of each unit of the new count this node owns.
 //! - **Depends on.** The installed execution and its relay services, the revision's activation
 //!   plan, branch presences and the relay owner task.
 //! - **Must not know.** Plexus text, transaction planning, consensus, or how keys move between
@@ -31,8 +31,9 @@ use nervix_models::{ClusterNodeName, DomainName, ModelKind, ModelName, NodeRef, 
 use nervix_primitives::sync::Arc;
 
 use super::{
-    ExecutionBuildError, ExecutionRevision, ExecutionStep, RelayPartitioning,
-    RelaySubscriptionDefinition, RelayUnitRef, Runtime, RuntimeError,
+    ExecutionBuildError, ExecutionRevision, ExecutionStep, RelayBoundaryServices,
+    RelayPartitioning, RelaySubscriptionDefinition, RelayUnitRef, ResolvedParametrization, Runtime,
+    RuntimeError,
     entity_swap_restore::{EntitySwapJournal, RelayRepartitionSwap},
 };
 
@@ -95,6 +96,14 @@ impl<'a> InstalledRegistrations<'a> {
     }
 }
 
+impl RelayBoundaryServices {
+    /// Whether `parametrization` divides this relay into other units than the ones these services
+    /// serve.
+    pub(super) fn is_repartitioned_by(&self, parametrization: &ResolvedParametrization) -> bool {
+        self.partitioning != RelayPartitioning::of(Some(parametrization))
+    }
+}
+
 impl Runtime {
     /// Gives every relay whose parametrizer's partition count `revision` changes new boundary
     /// services for the new count, and returns those relays. The swap's gate holds every producer
@@ -122,11 +131,10 @@ impl Runtime {
                 return Ok(BTreeSet::new());
             };
             for relay in revision.activation.relays.values() {
-                let desired = RelayPartitioning::of(Some(&relay.parametrization));
                 let Some(services) = execution.relay_services.get(&relay.name) else {
                     continue;
                 };
-                if services.partitioning != desired {
+                if services.is_repartitioned_by(&relay.parametrization) {
                     repartitioned.push((relay.clone(), services.clone()));
                 }
             }

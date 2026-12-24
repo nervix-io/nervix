@@ -73,6 +73,7 @@ struct OpenWindowFixture {
 struct RunningProcessor {
     commands: mpsc::Sender<ProcessorNodeCommand>,
     reads: mpsc::Sender<ProcessorUnitRead>,
+    tenure: watch::Sender<UnitTenure>,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
@@ -503,6 +504,7 @@ impl OpenWindowFixture {
         let (shutdown, shutdown_rx) = watch::channel(false);
         let (commands, command_rx) = mpsc::channel(1);
         let (reads, read_rx) = mpsc::channel(1);
+        let (tenure, tenure_rx) = watch::channel(UnitTenure::Stays);
         let claim_reports = if in_transition {
             Some(commands.clone())
         } else {
@@ -520,6 +522,7 @@ impl OpenWindowFixture {
                 commands: command_rx,
                 reads: read_rx,
                 claim_reports,
+                tenure: tenure_rx,
             },
             handoffs,
             expiration_scan_interval,
@@ -527,6 +530,7 @@ impl OpenWindowFixture {
         RunningProcessor {
             commands,
             reads,
+            tenure,
             shutdown,
             task,
         }
@@ -634,20 +638,20 @@ impl RunningProcessor {
         Ok(keys)
     }
 
+    /// Has the processor hand its branches over through the handle a swap does it by.
     async fn handoff(self) -> Vec<ProcessorBranchHandoff> {
-        let (response, handoffs) = oneshot::channel();
-        self.commands
-            .send(ProcessorNodeCommand::Handoff { response })
+        let (held_rows, _unit) = watch::channel(HeldRowOrdering::Continues);
+        let unit = ScheduledNodeTask {
+            commands: self.commands,
+            reads: self.reads,
+            held_rows,
+            tenure: self.tenure,
+            task: self.task,
+        };
+        let handoffs = timeout(WAIT, unit.handoff())
             .await
-            .expect("the processor takes its handoff");
-        let handoffs = timeout(WAIT, handoffs)
-            .await
-            .expect("the processor hands its branches over")
-            .expect("the processor keeps its response");
-        timeout(WAIT, self.task)
-            .await
-            .expect("the processor task stops")
-            .expect("the processor task joins");
+            .expect("the processor hands its branches over and stops")
+            .expect("the processor answers its handoff and joins");
         drop(self.shutdown);
         handoffs
     }

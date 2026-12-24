@@ -313,10 +313,11 @@ fn relay_channel_cost() {
     assert!(channels.branches.load().is_empty());
 }
 
-/// A forced swap that moves a unit away from this node ends the unit's owner here once that owner has
-/// handed on what it holds. The channels it does that along stay open, and each receiver learns that
-/// it is withdrawn from this owner, whether a branch reaches it before the swap says so or after. The
-/// ingress learns nothing: it names the owner. Neither does another unit, whose owner stays.
+/// A forced swap that moves a unit away from this node ends the unit's owner here once that owner
+/// has handed on what it holds. The channels it does that along stay open, and each receiver learns
+/// that it is withdrawn from this owner, whether a branch reaches it before the swap says so or
+/// after. The ingress learns nothing: it names the owner. Neither does another unit, whose owner
+/// stays.
 #[nervix_primitives::test]
 async fn withdrawing_a_leaving_owners_receivers_keeps_its_channels_open() {
     use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation};

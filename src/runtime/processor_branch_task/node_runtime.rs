@@ -96,6 +96,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         commands: command_rx,
         mut reads,
         mut claim_reports,
+        tenure,
     } = channels;
     let ProcessorRuntimeContext {
         runtime_handle,
@@ -801,6 +802,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     domain_clock: &domain_clock,
                     held_rows: &restore_context.held_rows,
                     stop: &stop,
+                    tenure: &tenure,
                 };
                 let branches = instances.len();
                 nervix_primitives::expect_lint!(
@@ -941,6 +943,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         domain_clock: &domain_clock,
                         held_rows: &restore_context.held_rows,
                         stop: &stop,
+                        tenure: &tenure,
                     },
                     &mut instances,
                     input.relay,
@@ -1325,6 +1328,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     domain_clock: &domain_clock,
                     held_rows: &restore_context.held_rows,
                     stop: &stop,
+                    tenure: &tenure,
                 },
                 &mut instances,
                 input.relay,
@@ -1411,6 +1415,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             domain_clock: &domain_clock,
             held_rows: &restore_context.held_rows,
             stop: &stop,
+            tenure: &tenure,
         };
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
@@ -1451,6 +1456,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                                 domain_clock: &domain_clock,
                                 held_rows: &restore_context.held_rows,
                                 stop: &stop,
+                                tenure: &tenure,
                             },
                             &mut instances,
                             input,
