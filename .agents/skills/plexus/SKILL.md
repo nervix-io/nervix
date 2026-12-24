@@ -347,7 +347,8 @@ delivery modes, their quiesce sets, request/frame metadata and upgrade-header re
 explicit response window and reject-only quiesce with `MODE ACK`; its absolute response deadline
 does not restart on progress. The configuring reference routes the status, signaling and retry
 contracts. A hostname belongs to one domain: a VHOST that names a hostname another domain's
-VHOST serves is refused, so give each domain its own hostnames.
+VHOST serves is refused, so give each domain its own hostnames. A dropped VHOST's hostname is free
+for another domain once the statement or transaction that dropped it has finished.
 For Kafka domain offsets, retain the documented native checkpoint quorum budget and at-least-once
 retry boundary when explaining ingestor recovery.
 For intake parallelism, read [Ingestors → Instancing](../../../docs/src/ingestors.md#instancing).

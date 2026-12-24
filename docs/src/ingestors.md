@@ -4545,11 +4545,15 @@ nothing:
 vhost 'edge' in domain 'billing' claims hostname 'shop.example.com', which vhost 'web' in domain 'orders' already serves
 ```
 
-Dropping the VHOST that serves a hostname releases it, and another domain can claim it from then
-on. A transaction step that dropped the VHOST keeps the hostname for its domain until the step
-finishes, because undoing the step gives the VHOST back. When two domains claim one hostname at the
-same moment, only the claim that commits first takes effect. The other is refused as it commits,
-naming the domain that now serves the hostname, and running it again reports the refusal above.
+Dropping the VHOST that serves a hostname releases it once the transaction step that dropped it has
+finished, and another domain can claim it from then on. A statement sent outside `BEGIN`/`COMMIT`
+applies through [a transaction of its own](./control-plane.md#replicated-plexus-transactions), so
+the same holds for it. Until the step finishes, the hostname stays with its domain and a claim is
+refused as above, because undoing the step gives the VHOST back. In a running domain the step
+finishes once every live node has installed the change, or once its wait for them failed. When two
+domains claim one hostname at the same moment, only the claim that commits first takes effect. The
+other is refused as it commits, naming the domain that now serves the hostname, and running it
+again reports the refusal above.
 
 TLS is configured on the VHOST itself:
 
