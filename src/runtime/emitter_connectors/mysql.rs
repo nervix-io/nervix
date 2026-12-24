@@ -11,7 +11,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use nervix_connector::{EmitterHost, EmitterStartResult};
+use nervix_connector::{EmitterHost, EmitterStartResult, MappedSqlDecimal};
 use nervix_connector_mysql::{
     MySqlConflictAction, MySqlPool, MySqlTableEmitter, MySqlTableEmitterConfig,
 };
@@ -44,14 +44,19 @@ impl EmitterComposition for MySqlTableEmitterPlan {
     fn connector_plan(
         &self,
         _unit: &EmitterUnit<'_>,
-        _input: &MappedRows,
+        input: &MappedRows,
     ) -> EmitterStartResult<MySqlTableEmitterConfig> {
-        Ok(self.connector_config())
+        Ok(self.connector_config(MappedSqlDecimal::in_schema(
+            input.projection.mapped_schema(),
+        )))
     }
 }
 
 impl MySqlTableEmitterPlan {
-    pub(super) fn connector_config(&self) -> MySqlTableEmitterConfig {
+    pub(super) fn connector_config(
+        &self,
+        decimals: Vec<MappedSqlDecimal>,
+    ) -> MySqlTableEmitterConfig {
         let conflict_action = match self.conflict_action {
             nervix_models::MySqlConflictAction::None => MySqlConflictAction::None,
             nervix_models::MySqlConflictAction::DoNothing => MySqlConflictAction::DoNothing,
@@ -60,6 +65,7 @@ impl MySqlTableEmitterPlan {
         MySqlTableEmitterConfig {
             table: self.table.clone(),
             columns: self.mapping.columns.clone(),
+            decimals,
             conflict_action,
             batch: self.batch,
         }
