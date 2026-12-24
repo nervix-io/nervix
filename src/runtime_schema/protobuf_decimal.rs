@@ -79,10 +79,12 @@ fn check_message(
         "google.protobuf.Any" => return check_any(message, raw, location),
         _ => {}
     }
-    let Ok(fields) = serde_json::from_str::<HashMap<String, &RawValue>>(raw.get()) else {
+    if !raw.get().starts_with('{') {
         // Well-known text or scalar forms have no approximate number in their wire view.
         return Ok(());
-    };
+    }
+    let fields = serde_json::from_str::<HashMap<String, &RawValue>>(raw.get())
+        .change_context_lazy(|| inexact(location))?;
     for (name, value) in fields {
         if let Some(field) = descriptor
             .get_field_by_name(&name)
@@ -101,14 +103,14 @@ fn check_any(
     location: &str,
 ) -> error_stack::Result<(), RuntimeSchemaError> {
     let Some(type_url) = message.get_field_by_name("type_url") else {
-        return Err(inexact(location));
+        return Err(Report::new(inexact(location)));
     };
     let Some(payload) = message.get_field_by_name("value") else {
-        return Err(inexact(location));
+        return Err(Report::new(inexact(location)));
     };
     let (Value::String(type_url), Value::Bytes(payload)) = (type_url.as_ref(), payload.as_ref())
     else {
-        return Err(inexact(location));
+        return Err(Report::new(inexact(location)));
     };
     let name = type_url
         .rsplit('/')
@@ -121,7 +123,7 @@ fn check_any(
         .ok_or_else(|| inexact(location))?;
     let embedded = decode_protobuf_message(&embedded, payload)?;
     let fields = serde_json::from_str::<HashMap<String, &RawValue>>(raw.get())
-        .map_err(|_| inexact(location))?;
+        .change_context_lazy(|| inexact(location))?;
     let inner = match name {
         // Only these well-known types have a custom JSON form with numeric content.
         "google.protobuf.Any"
@@ -168,8 +170,8 @@ fn check_value(
         Value::U64(value) => Some(BigDecimal::from(*value)),
         Value::Message(message) => return check_message(message, raw, location),
         Value::List(values) => {
-            let inputs =
-                serde_json::from_str::<Vec<&RawValue>>(raw.get()).map_err(|_| inexact(location))?;
+            let inputs = serde_json::from_str::<Vec<&RawValue>>(raw.get())
+                .change_context_lazy(|| inexact(location))?;
             for (value, raw) in values.iter().zip(inputs) {
                 check_value(value, raw, location)?;
             }
@@ -177,7 +179,7 @@ fn check_value(
         }
         Value::Map(values) => {
             let inputs = serde_json::from_str::<HashMap<String, &RawValue>>(raw.get())
-                .map_err(|_| inexact(location))?;
+                .change_context_lazy(|| inexact(location))?;
             for (key, value) in values {
                 let key = json_key(key);
                 let raw = inputs.get(&key).ok_or_else(|| inexact(location))?;
@@ -189,14 +191,15 @@ fn check_value(
     };
     let expected = match raw.get().as_bytes().first() {
         Some(b'-' | b'0'..=b'9') => {
-            BigDecimal::from_str(raw.get()).map_err(|_| inexact(location))?
+            BigDecimal::from_str(raw.get()).change_context_lazy(|| inexact(location))?
         }
         Some(b'"') if !matches!(value, Value::EnumNumber(_)) => {
             // ProtoJSON also accepts numeric strings and spells non-finite floats as strings.
-            let text = serde_json::from_str::<String>(raw.get()).map_err(|_| inexact(location))?;
+            let text = serde_json::from_str::<String>(raw.get())
+                .change_context_lazy(|| inexact(location))?;
             match text.as_str() {
                 "NaN" | "Infinity" | "-Infinity" => return Ok(()),
-                _ => BigDecimal::from_str(&text).map_err(|_| inexact(location))?,
+                _ => BigDecimal::from_str(&text).change_context_lazy(|| inexact(location))?,
             }
         }
         _ => return Ok(()),
@@ -204,7 +207,7 @@ fn check_value(
     if stored.as_ref() == Some(&expected) {
         return Ok(());
     }
-    Err(inexact(location))
+    Err(Report::new(inexact(location)))
 }
 
 fn json_key(key: &MapKey) -> String {
@@ -218,10 +221,10 @@ fn json_key(key: &MapKey) -> String {
     }
 }
 
-fn inexact(location: &str) -> Report<RuntimeSchemaError> {
-    Report::new(RuntimeSchemaError::ProtobufInexactNumber {
+fn inexact(location: &str) -> RuntimeSchemaError {
+    RuntimeSchemaError::ProtobufInexactNumber {
         field: location.to_string(),
-    })
+    }
 }
 
 #[cfg(test)]

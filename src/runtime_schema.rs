@@ -545,12 +545,8 @@ pub enum CodecError {
         #[source]
         source: simd_json::Error,
     },
-    #[error("failed to parse json payload for codec '{codec}' at line {line}, column {column}")]
-    JsonSyntax {
-        codec: String,
-        line: usize,
-        column: usize,
-    },
+    #[error("failed to parse json payload for codec '{codec}'")]
+    JsonSyntax { codec: String },
     #[error("failed to encode json payload for codec '{codec}'")]
     JsonEncode {
         codec: String,

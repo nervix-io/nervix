@@ -10,7 +10,7 @@ Feature: Exact decimal numbers in JSON
       """
     When these Plexus commands are executed on the leader node
       """
-      CREATE SCHEMA payment (price DECIMAL<20, 2>, amounts VEC<ARRAY<DECIMAL<40, 4>, 2>>, tip DECIMAL<10, 2> OPTIONAL);
+      CREATE SCHEMA payment (price DECIMAL< 20, 2 >, amounts VEC< ARRAY< DECIMAL< 40, 4 >, 2 > >, tip DECIMAL< 10, 2 > OPTIONAL);
       CREATE WIRE JSON SCHEMA payment_wire MODE STRICT (price number, amounts array, tip number OPTIONAL);
       CREATE WIRE JSON CODEC payment_codec FROM WIRE SCHEMA payment_wire TO SCHEMA payment;
       CREATE RELAY payments SCHEMA payment UNPARAMETRIZED;
@@ -103,7 +103,7 @@ Feature: Exact decimal numbers in JSON
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA document (id STRING, body STRING);
-      CREATE SCHEMA result (id STRING, price DECIMAL<20, 2> OPTIONAL, list VEC<DECIMAL<40, 4>> OPTIONAL, matched BOOL);
+      CREATE SCHEMA result (id STRING, price DECIMAL< 20, 2 > OPTIONAL, list VEC< DECIMAL< 40, 4 > > OPTIONAL, matched BOOL);
       CREATE JAQ JSON CODEC document_codec TO SCHEMA document WITH JAQ TRANSFORMATIONS ON INGESTION '.';
       CREATE RELAY documents SCHEMA document UNPARAMETRIZED;
       CREATE RELAY results SCHEMA result UNPARAMETRIZED;
@@ -116,7 +116,7 @@ Feature: Exact decimal numbers in JSON
       CREATE JUNCTION read_document FROM documents
         FILTER WHERE JSON_EXISTS(input.body, '$.price') AND
           CASE WHEN input.id = 'exact'
-            THEN NOT is_null(JSON_VALUE::<DECIMAL<20, 2>>(input.body, '$.price'))
+            THEN NOT is_null(JSON_VALUE::< DECIMAL< 20, 2 > >(input.body, '$.price'))
             ELSE TRUE
           END
         UNPARAMETRIZED
@@ -124,7 +124,7 @@ Feature: Exact decimal numbers in JSON
         SET id = input.id,
             price = TRY_JSON_VALUE(input.body, '$.price'),
             list = JSON_VALUE(input.body, '$.amounts'),
-            matched = NOT is_null(TRY_JSON_VALUE::<DECIMAL<20, 2>>(input.body, '$.price'))
+            matched = NOT is_null(TRY_JSON_VALUE::< DECIMAL< 20, 2 > >(input.body, '$.price'))
         FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION result_subscription TO results;
       START;
@@ -153,23 +153,23 @@ Feature: Exact decimal numbers in JSON
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
-      CREATE SCHEMA payment (price DECIMAL<10, 2>);
-      CREATE SCHEMA payments (price VEC<DECIMAL<10, 2>>);
+      CREATE SCHEMA payment (price <price_type>);
+      CREATE SCHEMA payments (price VEC< <price_type> >);
       CREATE WIRE JSON SCHEMA text_price MODE STRICT (price string);
       CREATE WIRE JSON SCHEMA integer_price MODE STRICT (price integer);
       CREATE WIRE JSON SCHEMA number_price MODE STRICT (price number);
       """
     When each of these Plexus statements is refused with its diagnostic
-      | statement                                                                                                 | diagnostic                                                  |
-      | CREATE WIRE JSON CODEC price_codec FROM WIRE SCHEMA text_price TO SCHEMA payment;                         | json field 'price' needs wire number for its DECIMAL<10, 2> |
-      | CREATE WIRE JSON CODEC price_codec FROM WIRE SCHEMA integer_price TO SCHEMA payment;                      | json field 'price' needs wire number for its DECIMAL<10, 2> |
-      | CREATE WIRE JSON CODEC price_codec FROM WIRE SCHEMA number_price TO SCHEMA payments;                      | json field 'price' needs wire array                         |
-      | CREATE WIRE JSON CODEC price_codec FROM WIRE SCHEMA number_price TO SCHEMA payment ENCODE price AS NANOS; | codec encoding rule field 'price' must be DURATION          |
+      | statement                                                                                                 | diagnostic                                                |
+      | CREATE WIRE JSON CODEC price_codec FROM WIRE SCHEMA text_price TO SCHEMA payment;                         | json field 'price' needs wire number for its <price_type> |
+      | CREATE WIRE JSON CODEC price_codec FROM WIRE SCHEMA integer_price TO SCHEMA payment;                      | json field 'price' needs wire number for its <price_type> |
+      | CREATE WIRE JSON CODEC price_codec FROM WIRE SCHEMA number_price TO SCHEMA payments;                      | json field 'price' needs wire array                       |
+      | CREATE WIRE JSON CODEC price_codec FROM WIRE SCHEMA number_price TO SCHEMA payment ENCODE price AS NANOS; | codec encoding rule field 'price' must be DURATION        |
 
     Examples:
-      | cluster_size |
-      | 1            |
-      | 3            |
+      | cluster_size | price_type     |
+      | 1            | DECIMAL<10, 2> |
+      | 3            | DECIMAL<10, 2> |
 
   Scenario Outline: JAQ preserves a written number and protobuf admits an exact binary value
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -182,11 +182,14 @@ Feature: Exact decimal numbers in JSON
       """
       CREATE UNPACED DOMAIN {{domain}};
       """
-    When these Plexus commands are executed on the leader node
+    When these Plexus commands are executed through the client on the leader node
       """
       CREATE RESOURCE quote_definition;
       UPLOAD RESOURCE quote_definition VERSION '{{prices_proto}}';
-      CREATE SCHEMA quote (source STRING, price DECIMAL<20, 2>);
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA quote (source STRING, price DECIMAL< 20, 2 >);
       CREATE JAQ JSON CODEC json_quote TO SCHEMA quote
         WITH JAQ TRANSFORMATIONS ON INGESTION '{source: "jaq", price: .price}';
       CREATE PROTOBUF CODEC proto_quote USING RESOURCE quote_definition VERSION 1
@@ -245,13 +248,16 @@ Feature: Exact decimal numbers in JSON
       """
       CREATE UNPACED DOMAIN {{domain}};
       """
-    When these Plexus commands are executed on the leader node
+    When these Plexus commands are executed through the client on the leader node
       """
       CREATE RESOURCE rates_file;
       UPLOAD RESOURCE rates_file VERSION '{{rate_data}}';
-      CREATE SCHEMA rate (price DECIMAL<10, 2>, rate DECIMAL<30, 4>);
-      CREATE SCHEMA search (price DECIMAL<12, 1>);
-      CREATE SCHEMA match_result (rate DECIMAL<30, 4> OPTIONAL);
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA rate (price DECIMAL< 10, 2 >, rate DECIMAL< 30, 4 >);
+      CREATE SCHEMA search (price DECIMAL< 12, 1 >);
+      CREATE SCHEMA match_result (rate DECIMAL< 30, 4 > OPTIONAL);
       CREATE WIRE JSON SCHEMA rates_wire MODE STRICT (price number, rate number);
       CREATE WIRE JSON SCHEMA search_wire MODE STRICT (price number);
       CREATE WIRE JSON CODEC rates_codec FROM WIRE SCHEMA rates_wire TO SCHEMA rate;

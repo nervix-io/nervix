@@ -26,12 +26,10 @@ fn value_kind(value: &RawValue) -> JsonValueKind {
     }
 }
 
-fn syntax_error(codec: &CompiledCodec, error: &serde_json::Error) -> Report<CodecError> {
-    Report::new(CodecError::JsonSyntax {
+fn syntax_error(codec: &CompiledCodec) -> CodecError {
+    CodecError::JsonSyntax {
         codec: codec.name.as_str().to_string(),
-        line: error.line(),
-        column: error.column(),
-    })
+    }
 }
 
 fn object<'a>(
@@ -43,7 +41,7 @@ fn object<'a>(
             codec: codec.name.as_str().to_string(),
         }));
     }
-    serde_json::from_str(value.get()).map_err(|error| syntax_error(codec, &error))
+    serde_json::from_str(value.get()).change_context_lazy(|| syntax_error(codec))
 }
 
 pub(super) fn decode_wire(
@@ -54,7 +52,7 @@ pub(super) fn decode_wire(
     builder: &mut RuntimeRecordBatchBuilder,
 ) -> error_stack::Result<(), CodecError> {
     let value: &RawValue =
-        serde_json::from_slice(payload).map_err(|error| syntax_error(codec, &error))?;
+        serde_json::from_slice(payload).change_context_lazy(|| syntax_error(codec))?;
     let object = object(codec, value)?;
     if !wire.strictness.allows_unknown_fields() {
         for field in object.keys() {
@@ -189,7 +187,7 @@ pub(super) fn decode_transformed(
                 .change_context_lazy(|| codec.parse_field(&field.name))?;
         } else {
             let value =
-                serde_json::from_str(value.get()).map_err(|error| syntax_error(codec, &error))?;
+                serde_json::from_str(value.get()).change_context_lazy(|| syntax_error(codec))?;
             builder
                 .append_json_value(&value)
                 .change_context_lazy(|| codec.parse_field(&field.name))?;
@@ -251,7 +249,7 @@ fn read_decimal(
             let values = list_values(raw, ty, location)?;
             Ok(RuntimeValue::Vec(read_elements(values, element, location)?))
         }
-        _ => Err(mismatch(raw, ty, location)),
+        _ => Err(Report::new(mismatch(raw, ty, location))),
     }
 }
 
@@ -259,12 +257,12 @@ fn mismatch(
     raw: &RawValue,
     ty: &ParseAsType,
     location: &RuntimeValueLocationRef<'_>,
-) -> Report<RuntimeSchemaError> {
-    Report::new(RuntimeSchemaError::JsonValueTypeMismatch {
+) -> RuntimeSchemaError {
+    RuntimeSchemaError::JsonValueTypeMismatch {
         location: location.to_runtime_location(),
         expected: ty.clone(),
         found: value_kind(raw),
-    })
+    }
 }
 
 fn list_values<'a>(
@@ -272,7 +270,10 @@ fn list_values<'a>(
     ty: &ParseAsType,
     location: &RuntimeValueLocationRef<'_>,
 ) -> error_stack::Result<Vec<&'a RawValue>, RuntimeSchemaError> {
-    serde_json::from_str(raw.get()).map_err(|_| mismatch(raw, ty, location))
+    if value_kind(raw) != JsonValueKind::Array {
+        return Err(Report::new(mismatch(raw, ty, location)));
+    }
+    serde_json::from_str(raw.get()).change_context_lazy(|| mismatch(raw, ty, location))
 }
 
 fn read_elements(

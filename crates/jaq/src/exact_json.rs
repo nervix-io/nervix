@@ -31,13 +31,11 @@ impl Serialize for Exact<'_> {
             Val::Num(value) => {
                 let text = number_text(value)
                     .ok_or_else(|| S::Error::custom("a non-finite number has no JSON form"))?;
-                let number = RawValue::from_string(text)
-                    .map_err(|_| S::Error::custom("invalid JSON number"))?;
+                let number = RawValue::from_string(text).map_err(S::Error::custom)?;
                 number.serialize(serializer)
             }
             Val::TStr(bytes) => {
-                let text = std::str::from_utf8(bytes)
-                    .map_err(|_| S::Error::custom("invalid JSON text"))?;
+                let text = std::str::from_utf8(bytes).map_err(S::Error::custom)?;
                 serializer.serialize_str(text)
             }
             Val::BStr(_) => Err(S::Error::custom("a binary string has no JSON form")),
@@ -54,8 +52,7 @@ impl Serialize for Exact<'_> {
                     let Val::TStr(key) = key else {
                         return Err(S::Error::custom("a JSON object key must be text"));
                     };
-                    let key = std::str::from_utf8(key)
-                        .map_err(|_| S::Error::custom("invalid JSON object key"))?;
+                    let key = std::str::from_utf8(key).map_err(S::Error::custom)?;
                     map.serialize_entry(key, &Self(value))?;
                 }
                 map.end()
