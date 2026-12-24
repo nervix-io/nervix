@@ -1414,6 +1414,8 @@ pub(super) struct WindowFlushContext<'a> {
     pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
     pub(super) materialized_state: &'a [nervix_models::MaterializedStateDependency],
     pub(super) result_roots: &'a NewRowRoots,
+    /// Where the window says that it changed.
+    pub(super) replicated_state: &'a ReplicatedWindowProcessorState,
     pub(super) execution_now: Timestamp,
 }
 

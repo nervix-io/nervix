@@ -202,7 +202,6 @@ impl<C: BranchSnapshotCodec> ReplicatedBranchState<C> {
     }
 
     /// Ask the branch task to publish only when its live state changed since its last publication.
-    /// `snapshot_requests` is absent once nothing of the branch task is left to ask.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -213,27 +212,37 @@ impl<C: BranchSnapshotCodec> ReplicatedBranchState<C> {
     )]
     pub(super) async fn request_publication(
         &self,
-        snapshot_requests: Option<&mpsc::Sender<ProcessorSnapshotRequest>>,
+        snapshot_requests: &mpsc::Sender<ProcessorSnapshotRequest>,
     ) -> RuntimeStateResult<()> {
         if !self.generations.is_live_dirty() {
             return Ok(());
         }
+        self.ask_branch(snapshot_requests).await
+    }
+
+    /// Ask the branch task to publish, and wait for its answer. It answers between two of its
+    /// events, so what it has published by then holds the whole of the event it runs now.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "periodic and stopping checkpoint tasks request publication outside record \
+                      execution"
+        )
+    )]
+    pub(super) async fn ask_branch(
+        &self,
+        snapshot_requests: &mpsc::Sender<ProcessorSnapshotRequest>,
+    ) -> RuntimeStateResult<()> {
         let placement = &self.placement;
-        let unavailable = || {
+        let (response_tx, response_rx) = oneshot::channel();
+        snapshot_requests.send(response_tx).await.map_err(|_| {
             RuntimeStateOperationError::checkpoint(format!(
                 "{} '{}' snapshot owner is unavailable",
                 placement.kind.as_str(),
                 placement.identifier.as_str()
             ))
-        };
-        let Some(snapshot_requests) = snapshot_requests else {
-            return Err(unavailable());
-        };
-        let (response_tx, response_rx) = oneshot::channel();
-        snapshot_requests
-            .send(response_tx)
-            .await
-            .map_err(|_| unavailable())?;
+        })?;
         let response = response_rx.await.map_err(|_| {
             RuntimeStateOperationError::checkpoint(format!(
                 "{} '{}' snapshot owner dropped its response",

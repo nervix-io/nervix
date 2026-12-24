@@ -54,7 +54,7 @@ async fn window_processor_snapshot_task_persists_published_state_on_interval() {
         .spawn_published_branch_state_snapshot_task(
             &shutdown_tx,
             PublishedBranchState::WindowProcessor(state.clone()),
-            Some(snapshot_request_tx),
+            snapshot_request_tx,
             (),
             &UnitSaves::default(),
         )

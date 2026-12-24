@@ -188,9 +188,8 @@ pub(super) struct ProcessorSnapshotTask {
     pub(super) requests: Option<mpsc::Receiver<ProcessorSnapshotRequest>>,
 }
 
-/// What spawning a processor's snapshot task produced. Stateful inferencers, deduplicators, window
-/// processors and reorderers answer snapshot requests; other processors still report their spawned
-/// task.
+/// What spawning a processor's snapshot task produced: the task and the requests its branch answers,
+/// or neither where the branch keeps no state or the node no store.
 pub(super) struct SpawnedSnapshotTask {
     pub(super) task: Option<JoinHandle<()>>,
     pub(super) requests: Option<mpsc::Receiver<ProcessorSnapshotRequest>>,

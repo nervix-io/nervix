@@ -627,6 +627,7 @@ checks = [
   "runtime::wasm_checkpoint::shuttle_tests::shuttle_a_held_input_whose_save_and_delivery_failed_resolves_once",
   "runtime::wasm_state::shuttle_tests::shuttle_a_branch_holds_its_newest_save_and_at_most_the_one_being_written",
   "runtime::wasm_state::shuttle_tests::shuttle_a_reset_never_shows_an_ended_lifetimes_save",
+  "runtime::wasm_state::shuttle_tests::shuttle_a_sync_behind_a_guests_rows_leaves_their_save_on_the_disk",
   "runtime::wasm_state::shuttle_tests::shuttle_an_evicted_branch_answers_its_replica_and_returns_from_its_last_save",
   "runtime::wasm_state::shuttle_tests::shuttle_an_ownership_move_takes_the_last_save_beside_the_snapshot_task",
   "runtime::wasm_state::shuttle_tests::shuttle_guest_saves_reach_the_disk_whole_and_in_order",

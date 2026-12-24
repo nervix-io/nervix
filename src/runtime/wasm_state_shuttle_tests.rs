@@ -7,10 +7,11 @@
 //!   described while the guest goes on. An ownership move takes the last save the guest made. A
 //!   branch keeps its newest save and at most the one being written. A stop leaves the last save on
 //!   the disk, a key that returns continues from it, and a reset's new lifetime shows nothing of
-//!   the one it ended.
+//!   the one it ended. A sync that saw the rows of a callback leaves that callback's save on the
+//!   disk.
 //! - **Depends on.** The production guest state, its snapshot task, the replica's answer and fetch,
-//!   the capture of an ownership move, the reset's first save, the state store, and the Shuttle
-//!   runner of the model harness.
+//!   the capture of an ownership move, the reset's first save, a sync's request for a save, the
+//!   state store, and the Shuttle runner of the model harness.
 //! - **Must not know.** Guest execution, the interconnect, or how a stored checkpoint is laid out.
 
 #![cfg_attr(
@@ -22,6 +23,7 @@ use std::{collections::BTreeSet, time::Duration};
 
 use fjall::Database;
 use meticulous::ResultExt as _;
+use nervix_checkpoint_replication::SaveAnswer;
 use nervix_interconnect::{StateCheckpointRead, StateSnapshotEnvelope};
 use nervix_model_harness::shuttle::{check_interleavings, check_random_and_pct};
 use nervix_models::{
@@ -29,13 +31,14 @@ use nervix_models::{
     ModelName, SchemaFingerprint, Unit, WasmStateGenerations, WasmStateResetScope,
 };
 use nervix_primitives::{
-    sync::watch,
+    sync::{mpsc, watch},
     task::{JoinHandle, spawn, yield_now},
 };
 
 use super::{super::test_fixtures::*, *};
 use crate::runtime::{
-    BranchKey, PreparedWasmStateResetBranch, RuntimeStateKind, ScheduledStateIdentity, UnitSaves,
+    BranchKey, PreparedWasmStateResetBranch, ProcessorSnapshotRequest, RuntimeStateKind,
+    ScheduledStateIdentity, UnitSaves,
     state_assignment::{CheckpointOwners, ScheduledStateAssignment},
     state_replication::{PublishedBranchState, ResumedCopy, routing::StateReplicationRequest},
 };
@@ -192,18 +195,28 @@ impl OwnedBranch {
 
     /// Start the task that offers and writes the branch's saves, as the start of a branch does.
     fn start_snapshot_task(&self) -> SnapshotTask {
+        self.start_snapshot_task_of(&UnitSaves::default())
+    }
+
+    /// Start that task as one of the unit whose saves a sync asks through `saves`.
+    fn start_snapshot_task_of(&self, saves: &UnitSaves) -> SnapshotTask {
         let (stop, _) = watch::channel(false);
+        let (request, requests) = mpsc::channel(1);
         let task = self
             .runtime
             .spawn_published_branch_state_snapshot_task(
                 &stop,
                 PublishedBranchState::WasmProcessor(self.state.clone()),
-                None,
+                request,
                 (),
-                &UnitSaves::default(),
+                saves,
             )
             .assured("a runtime over a state store starts the task");
-        SnapshotTask { stop, task }
+        SnapshotTask {
+            stop,
+            requests,
+            task,
+        }
     }
 
     /// What this node admits a replica's request for the branch's state as.
@@ -258,16 +271,46 @@ impl OwnedBranch {
     }
 }
 
-/// The running snapshot task of one branch and the signal that stops it.
+/// The running snapshot task of one branch, what it asks the branch, and the signal that stops it.
 struct SnapshotTask {
     stop: watch::Sender<bool>,
+    requests: mpsc::Receiver<ProcessorSnapshotRequest>,
     task: JoinHandle<()>,
 }
 
 impl SnapshotTask {
+    /// Run the guest's callbacks as its branch task does. The rows of each one leave, which `left`
+    /// counts, before the guest saves what the callback changed, and the branch answers its
+    /// snapshot task between two callbacks. It ends as a branch does.
+    async fn run_callbacks(mut self, branch: OwnedBranch, left: watch::Sender<u8>) {
+        for callback in 1..=SAVES {
+            left.send_replace(callback);
+            yield_now().await;
+            branch.save(callback);
+            while let Ok(request) = self.requests.try_recv() {
+                request
+                    .send(Ok(()))
+                    .assured("the snapshot task waits for the branch it asked");
+            }
+            yield_now().await;
+        }
+        drop(left);
+        self.finish().await;
+    }
+
     /// Stop the task as the end of its branch does, and wait for its last write.
     async fn finish(self) {
-        let Self { stop, task } = self;
+        let Self {
+            stop,
+            mut requests,
+            task,
+        } = self;
+        requests.close();
+        while let Some(request) = requests.recv().await {
+            request
+                .send(Ok(()))
+                .assured("the snapshot task waits for the branch it asked");
+        }
         stop.send_replace(true);
         task.await.assured(MODEL_TASK_JOINS);
     }
@@ -370,6 +413,32 @@ async fn saves_beside_the_snapshot_task(branch: OwnedBranch) {
 #[test]
 fn shuttle_guest_saves_reach_the_disk_whole_and_in_order() {
     check_a_branch(check_random_and_pct, saves_beside_the_snapshot_task);
+}
+
+/// Somebody follows the rows a guest passes on and has a sync save the branch whenever more of them
+/// arrived. A callback's rows leave before its save, so a sync can come between the two. Each one is
+/// told that the branch is saved only once the disk holds the save of every callback whose rows it
+/// was asked behind, whether the branch goes on or ends with it.
+async fn syncs_behind_the_rows_of_a_guest(branch: OwnedBranch) {
+    let saves = UnitSaves::default();
+    let snapshots = branch.start_snapshot_task_of(&saves);
+    let (left, mut arrived) = watch::channel(0);
+    let guest = spawn(snapshots.run_callbacks(branch.clone(), left));
+    while arrived.changed().await.is_ok() {
+        let seen = *arrived.borrow_and_update();
+        assert_eq!(saves.ask().answer().await, SaveAnswer::Saved);
+        let stored = branch.stored_save();
+        assert!(
+            stored >= Some(seen),
+            "a sync behind the rows of callback {seen} left save {stored:?} on the disk"
+        );
+    }
+    guest.await.assured(MODEL_TASK_JOINS);
+}
+
+#[test]
+fn shuttle_a_sync_behind_a_guests_rows_leaves_their_save_on_the_disk() {
+    check_a_branch(check_random_and_pct, syncs_behind_the_rows_of_a_guest);
 }
 
 /// Two replicas are told of one save, and each asks for it and then fetches the revision it was

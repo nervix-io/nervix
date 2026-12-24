@@ -1243,7 +1243,7 @@ impl RelayProcessorNode {
                         let Some(now) = last_timestamp else {
                             continue;
                         };
-                        let changed = flush_ready_window_processor(
+                        flush_ready_window_processor(
                             WindowFlushContext {
                                 node_kind: self.kind,
                                 processor: &self.processor,
@@ -1251,6 +1251,7 @@ impl RelayProcessorNode {
                                 output_routes,
                                 materialized_state: &self.materialized_state,
                                 result_roots,
+                                replicated_state,
                                 execution_now,
                             },
                             state,
@@ -1265,9 +1266,6 @@ impl RelayProcessorNode {
                             now,
                         )
                         .await;
-                        if changed {
-                            replicated_state.generations.mark_live_dirty();
-                        }
                     }
                 }
                 RelayProcessorOperationNode::Reorderer {
@@ -1888,7 +1886,7 @@ impl RelayProcessorNode {
                     result_roots,
                     ..
                 } => {
-                    let changed = flush_ready_window_processor(
+                    flush_ready_window_processor(
                         WindowFlushContext {
                             node_kind: self.kind,
                             processor: &self.processor,
@@ -1896,6 +1894,7 @@ impl RelayProcessorNode {
                             output_routes,
                             materialized_state: &self.materialized_state,
                             result_roots,
+                            replicated_state,
                             execution_now: now,
                         },
                         state,
@@ -1910,9 +1909,6 @@ impl RelayProcessorNode {
                         now,
                     )
                     .await;
-                    if changed {
-                        replicated_state.generations.mark_live_dirty();
-                    }
                 }
                 // A route of these processors holds already-computed output, which the routes'
                 // own due flush above releases.
@@ -2511,21 +2507,7 @@ impl RelayProcessorNode {
             }
             RelayProcessorOperationNode::WasmProcessor {
                 replicated_state, ..
-            } => {
-                // The branch publishes its guest's state after every callback by itself, so the
-                // task has nothing to ask it for.
-                let task = runtime.spawn_published_branch_state_snapshot_task(
-                    shutdown_tx,
-                    PublishedBranchState::WasmProcessor(replicated_state.clone()),
-                    None,
-                    (),
-                    saves,
-                );
-                return SpawnedSnapshotTask {
-                    task,
-                    requests: None,
-                };
-            }
+            } => PublishedBranchState::WasmProcessor(replicated_state.clone()),
             RelayProcessorOperationNode::Reorderer { held_copy, .. } => {
                 PublishedBranchState::Reorderer(held_copy.publication().clone())
             }
@@ -2544,7 +2526,7 @@ impl RelayProcessorNode {
             runtime.spawn_published_branch_state_snapshot_task(
                 shutdown_tx,
                 published,
-                Some(request_tx),
+                request_tx,
                 carried.metrics(),
                 saves,
             )
@@ -2552,7 +2534,7 @@ impl RelayProcessorNode {
             runtime.spawn_published_branch_state_snapshot_task(
                 shutdown_tx,
                 published,
-                Some(request_tx),
+                request_tx,
                 (),
                 saves,
             )

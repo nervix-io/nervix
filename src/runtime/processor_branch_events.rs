@@ -73,9 +73,9 @@ impl CheckpointsWithoutLiveState {
                 backup_cut: true,
                 ownership_handoff: false,
             },
-            // An inferencer can emit a result before publishing the updated carried state.
-            // A backup cut must wait for that event to finish so it saves the state that
-            // produced the result. A handoff likewise waits for live state.
+            // An inferencer publishes the state a batch carried on before the batch's results
+            // leave. A backup cut waits for that event to finish, so the results are on their way
+            // once it saves the state that produced them. A handoff likewise waits for live state.
             ModelKind::Inferencer => Self {
                 backup_cut: false,
                 ownership_handoff: false,

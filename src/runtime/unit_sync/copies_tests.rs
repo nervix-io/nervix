@@ -19,8 +19,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::DomainOffsetPosition;
 use nervix_execution::Cancellation;
 use nervix_interconnect::{
-    RemoteOperationFailure, RemoteOperationSubject, StateSyncRequest, StateSyncResponse, Transport,
-    domain_sync::UnitCopyMarks,
+    RemoteOperationFailure, RemoteOperationSubject, Transport, domain_sync::UnitCopyMarks,
 };
 use nervix_models::{
     CheckpointLineage, CoordinationIdentity, ModelKind, NodeEndpoint, SchemaFingerprint, Unit,
@@ -41,9 +40,9 @@ use super::{
 use crate::{
     application::test_fixtures::test_teardown_ceiling,
     runtime::{
-        MaterializedGeneration, MaterializedGenerationRecord, ReplicatedKafkaOffsetState,
-        ReplicatedMaterializedRelayState, RestoredMaterializedSnapshot, RuntimeState,
-        StateReplicationRoles, named, state_replication::routing::ReplicatedState,
+        DescribeStateSnapshot, MaterializedGeneration, MaterializedGenerationRecord,
+        ReplicatedKafkaOffsetState, ReplicatedMaterializedRelayState, RestoredMaterializedSnapshot,
+        RuntimeState, StateReplicationRoles, named, state_replication::routing::ReplicatedState,
     },
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
@@ -112,17 +111,15 @@ impl Drop for FollowedReadings {
 }
 
 impl SyncedServer {
-    /// Have the units' owner join the cluster, where it refuses every request for a state. No later
-    /// send of a request avoids a refusal, so the round that asked ends with it.
+    /// Have the units' owner join the cluster, where it refuses every replica that asks for the rows
+    /// of a relay. No later send of a request avoids a refusal, so the round that asked ends with it.
     async fn joined_by_refusing_owner(&self) -> Transport {
         let name = named::<ClusterNodeName>(OWNER);
         let owner = self.authority.interconnect(CLUSTER, &name).await;
         owner
-            .register_handler::<StateSyncRequest, _, _>(|_context, request| async move {
+            .register_handler::<DescribeStateSnapshot, _, _>(|_context, request| async move {
                 let subject = RemoteOperationSubject::state(&request.placement);
-                StateSyncResponse {
-                    result: Err(RemoteOperationFailure::not_ready(subject)),
-                }
+                Err(RemoteOperationFailure::not_ready(subject))
             })
             .assured("the owner answers such a request in one way");
         self.transport

@@ -70,6 +70,16 @@ enum RelaySaveCause {
     Request,
 }
 
+/// How the save a sync asked a branch's writer for ended.
+enum AskedBranchSave {
+    /// This node's disk holds everything the branch changed before the sync asked.
+    Saved,
+    /// The branch could not publish, or its state could not be written.
+    Failed,
+    /// The branch ends, so its last write answers the sync instead.
+    BranchEnds,
+}
+
 /// When a checkpoint writer saves next: one snapshot interval after its previous save, or after it
 /// started. A changed interval starts a fresh period, and unrelated policy changes never postpone a
 /// save.
@@ -400,14 +410,14 @@ impl Runtime {
     /// has a changed state offered at most once every publication interval, so replicas follow the
     /// branch without anything reading its live state: it asks the branch task to publish through
     /// `snapshot_requests`, or offers the newest generation of a task that publishes after every
-    /// step by itself, which has none. A generation offered and not saved yet is saved once per
-    /// snapshot interval, and a window's first running copy after a final one at once. A clean
-    /// branch whose publication is saved holds no timer. When the branch stops, the task saves what
-    /// was published last, including when the branch task is gone and can no longer publish.
+    /// step by itself. A generation offered and not saved yet is saved once per snapshot interval,
+    /// and a window's first running copy after a final one at once. A clean branch whose
+    /// publication is saved holds no timer. When the branch stops, the task saves what was
+    /// published last, including when the branch task is gone and can no longer publish.
     ///
-    /// When a sync asks `saves` for a save, the task has the branch publish what it changed, or
-    /// takes the newest generation of a task that publishes after every step, and saves that at
-    /// once, whatever its interval. A branch that ends meanwhile answers with its last write.
+    /// When a sync asks `saves` for a save, the task has the branch publish what it changed and
+    /// saves that at once, whatever its interval. A branch that ends meanwhile answers with its last
+    /// write.
     ///
     /// The task runs under the runtime's [`StateSnapshotTasks`], not under its branch task, so a
     /// runtime that stops waits for that last write. The handle this returns only lets a branch
@@ -418,7 +428,7 @@ impl Runtime {
         &self,
         shutdown_tx: &watch::Sender<bool>,
         state: PublishedBranchState,
-        snapshot_requests: Option<mpsc::Sender<ProcessorSnapshotRequest>>,
+        snapshot_requests: mpsc::Sender<ProcessorSnapshotRequest>,
         reporter: R,
         saves: &UnitSaves,
     ) -> Option<JoinHandle<()>> {
@@ -436,9 +446,8 @@ impl Runtime {
         let mut asked = saves.join();
         let saves = saves.clone();
         Some(self.inner.state_snapshot_tasks.spawn(&domain, async move {
-            // A branch that takes no more requests is ending. A guest's branch takes none at all:
-            // the newest save it made is offered without it.
-            let is_ending = || snapshot_requests.as_ref().is_some_and(mpsc::Sender::is_closed);
+            // A branch that takes no more requests is ending.
+            let is_ending = || snapshot_requests.is_closed();
             // The earliest moment the task asks for the next publication.
             let mut publication_spacing: Option<Instant> = None;
             // A publication whose prompt save failed waits for the snapshot interval instead.
@@ -468,12 +477,14 @@ impl Runtime {
                 let save_at = if unsaved { Some(cadence.due()) } else { None };
                 nervix_primitives::select! {
                     changed = shutdown_rx.changed() => {
-                        if changed.is_err() || *shutdown_rx.borrow() {
+                        // A branch task that ends between two of its events says so. One that is
+                        // cut off drops the signal without a word.
+                        let ended_between_events = *shutdown_rx.borrow();
+                        if changed.is_err() || ended_between_events {
                             if runtime.inner.state_snapshot_tasks.abandons_last_write(&task_domain) {
                                 break;
                             }
-                            let publication =
-                                state.request_publication(snapshot_requests.as_ref()).await;
+                            let publication = state.request_publication(&snapshot_requests).await;
                             if let Err(error) = &publication
                                 && (!R::REPORTS_FAILURES || reporter.failed(&runtime))
                             {
@@ -486,8 +497,13 @@ impl Runtime {
                             let saved =
                                 runtime.persist_stopped_branch_state(&state, &store, &reporter).await;
                             // Only a last write that holds everything the branch changed answers
-                            // a sync. After any other the sync looks the unit up again.
-                            if saved && publication.is_ok() && !state.is_live_dirty() {
+                            // a sync. After any other the sync looks the unit up again. The rows of
+                            // an event that was cut off can have left without what it changed.
+                            if ended_between_events
+                                && saved
+                                && publication.is_ok()
+                                && !state.is_live_dirty()
+                            {
                                 asked.leave_saved();
                             }
                             break;
@@ -506,7 +522,7 @@ impl Runtime {
                         sleep_until(publish_at.unwrap_or(now))
                     ), if publish_at.is_some() => {
                         publication_spacing = Some(Instant::now() + *runtime.inner.state_publication_interval.value());
-                        if let Err(error) = state.request_publication(snapshot_requests.as_ref()).await
+                        if let Err(error) = state.request_publication(&snapshot_requests).await
                             && (!R::REPORTS_FAILURES || reporter.failed(&runtime))
                         {
                             warn!(
@@ -526,36 +542,69 @@ impl Runtime {
                         let _saved =
                             runtime.persist_branch_state(&state, &store, executor, &reporter).await;
                     }
-                    // The last write of an ending branch answers instead.
                     due = asked.asked(), if !is_ending() => {
-                        let publication =
-                            state.request_publication(snapshot_requests.as_ref()).await;
-                        let saved = match publication {
-                            Ok(()) => {
-                                let executor = saves.executor(&runtime.inner.executor);
-                                runtime.persist_branch_state(&state, &store, &executor, &reporter).await
-                            }
-                            Err(_) if is_ending() => continue,
-                            Err(error) => {
-                                if !R::REPORTS_FAILURES || reporter.failed(&runtime) {
-                                    warn!(
-                                        kind = state.placement().kind.as_str(),
-                                        error = %format_args!("{error:#}"),
-                                        "failed to publish branch state for a sync"
-                                    );
-                                }
-                                false
-                            }
-                        };
-                        if saved {
-                            asked.saved(due);
-                        } else {
-                            asked.failed(due);
+                        let executor = saves.executor(&runtime.inner.executor);
+                        let ended = runtime
+                            .save_branch_for_sync(
+                                &state,
+                                &snapshot_requests,
+                                &store,
+                                &executor,
+                                &reporter,
+                            )
+                            .await;
+                        match ended {
+                            AskedBranchSave::Saved => asked.saved(due),
+                            AskedBranchSave::Failed => asked.failed(due),
+                            AskedBranchSave::BranchEnds => {}
                         }
                     }
                 }
             }
         }))
+    }
+
+    /// Save, for a sync, everything the branch changed before this call.
+    ///
+    /// A branch that publishes every save by itself has the newest one saved before its task is
+    /// asked for the step that runs now. That step can take long, and until it ends the branch has
+    /// nothing else to save, so this wait holds none of its regular saves back.
+    async fn save_branch_for_sync<R: SnapshotFailureReporter>(
+        &self,
+        state: &PublishedBranchState,
+        snapshot_requests: &mpsc::Sender<ProcessorSnapshotRequest>,
+        store: &RuntimeStateStore,
+        executor: &nervix_execution::Executor,
+        reporter: &R,
+    ) -> AskedBranchSave {
+        if state.offer_own_save()
+            && !self
+                .persist_branch_state(state, store, executor, reporter)
+                .await
+        {
+            return AskedBranchSave::Failed;
+        }
+        if let Err(error) = state.request_complete_publication(snapshot_requests).await {
+            if snapshot_requests.is_closed() {
+                return AskedBranchSave::BranchEnds;
+            }
+            if !R::REPORTS_FAILURES || reporter.failed(self) {
+                warn!(
+                    kind = state.placement().kind.as_str(),
+                    error = %format_args!("{error:#}"),
+                    "failed to publish branch state for a sync"
+                );
+            }
+            return AskedBranchSave::Failed;
+        }
+        if self
+            .persist_branch_state(state, store, executor, reporter)
+            .await
+        {
+            AskedBranchSave::Saved
+        } else {
+            AskedBranchSave::Failed
+        }
     }
 
     /// Waits out the delay a scenario gave the last write of `placement`'s state as its domain

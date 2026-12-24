@@ -2050,17 +2050,19 @@ processor owners.
 
 `PublishedBranchState` selects the concrete state at composition and forwards publication and
 persistence to that owner. The shared writer in `state_replication/tasks.rs` is woken by the
-branch's own signal: once when the branch's live state turns dirty after a publication, and at
-every publication. The branch task sets the dirty mark and clears it as it publishes; only that
-task writes the mark, so a change while the state is already dirty costs one load and no wake, and
-the wake's own synchronization orders the mark before the writer reads it. The writer requests a
+branch's own signal: once when the branch's live state turns dirty after a publication, and at every
+publication. The branch task sets the dirty mark and clears it as it publishes; only that task
+writes the mark, so a change while the state is already dirty costs one load and no wake, and the
+wake's own synchronization orders the mark before the writer reads it. Every branch but a guest's
+sets it before anything the change produces leaves the branch, an acknowledgement or a result, so
+whoever has seen one of these finds the change marked or already published. The writer requests a
 dirty branch's publication no sooner than `--runtime-state-publication-interval` (1 second by
 default) after the previous request, persists a publication it has not saved at the snapshot
 cadence, and persists its last publication when the branch stops, even when its task is already
 gone. A [save on request](#saves-on-request) publishes and persists at once. A clean branch whose
 publication is saved holds no timer. A window codec and a reorderer codec keep their resident or
-quota-owned segmented write; the deduplicator keeps its resident key checkpoint.
-Neither a snapshot nor a replica takes the live branch state from its task.
+quota-owned segmented write; the deduplicator keeps its resident key checkpoint. Neither a snapshot
+nor a replica takes the live branch state from its task.
 
 A stateful inferencer publishes the native tensor generation of each admitted batch that
 advanced its state, before the batch's outputs leave the branch. The publication retains the
@@ -2072,15 +2074,16 @@ route retires. Restoration validates the snapshot frame, model identity and bran
 before installing native tensors into a new session. See [Inferencer State And
 Recovery](./inferencer-state.md) for the carried state's contract.
 
-A WASM branch publishes the bytes its guest saved after every callback, without copying them. These
-publications run ahead of the offers: publishing marks the branch changed, and only the first
-publication after an offer wakes the snapshot task, so the saves in between cost neither a catalog
-change nor a wake. When the branch's publication is due, the task has nothing to ask of the branch
-task. It clears the mark with a swap, then reads the newest save, and records that revision in the
-catalog, which offers it. A save made before the read is covered by this offer, and one made after
-the swap sets the mark again and wakes the task for the next. Written counts as offered, so a stored
-checkpoint is replaced at most once per offer, and the one a replica was described stays in the
-store while the replica fetches it.
+A WASM branch publishes the bytes its guest saved after every callback, without copying them. It
+does so once the callback's rows have left, which a [save on request](#saves-on-request) takes into
+account. These publications run ahead of the offers: publishing marks the branch changed, and only
+the first publication after an offer wakes the snapshot task, so the saves in between cost neither a
+catalog change nor a wake. When the branch's publication is due, the task has nothing to ask of the
+branch task. It clears the mark with a swap, then reads the newest save, and records that revision
+in the catalog, which offers it. A save made before the read is covered by this offer, and one made
+after the swap sets the mark again and wakes the task for the next. Written counts as offered, so a
+stored checkpoint is replaced at most once per offer, and the one a replica was described stays in
+the store while the replica fetches it.
 
 Three owners ask for a write of a guest's newest save: the snapshot task, a replica's request for
 the branch's checkpoint, and a handoff's capture. Each first takes the one write permit the branch's
@@ -2610,9 +2613,13 @@ of the unit's state on a schedule saves it on request too, as the next snapshot 
 - the keeper of the unit's branch list, which is the loop of a processor's unit, the supervisor of
   an unparametrized entry point or the task that offers a partition's registry.
 
-A WASM branch keeps its guest's newest save in memory, so its snapshot task saves that one without
-asking the branch. A suspended ingestor runs no supervisor, so the sync itself saves its branch list
-as it was left.
+A WASM branch publishes every save of its guest by itself, but the rows of a callback leave before
+the guest saves what the callback changed. Someone who has seen such rows can therefore ask while no
+save holds that change yet. The snapshot task first saves the newest save there is, and then asks
+the branch, which answers between two callbacks. If a callback ran meanwhile, the task saves once
+more. A long callback thus holds up the sync, and none of the saves the guest made before it.
+
+A suspended ingestor runs no supervisor, so the sync itself saves its branch list as it was left.
 
 A save on request is a regular save that comes early, so it offers the replicas what it stored. They
 hear with it of the keys the unit [forgot](#confirming-a-forget) as well, which a save made only to
@@ -2630,8 +2637,9 @@ branch that a processor's unit runs.
 - The writers wake once somebody waits for the answer. Each saves once and answers every save asked
   for before it began, so statements that ask at the same time share one write.
 - A writer that ends after a last write which holds all it had changed answers with that write. One
-  that ends otherwise leaves the save interrupted, and whoever asked looks the unit up again,
-  because the writer's successor holds what was not saved. So does an entry point that ends with the
+  that ends otherwise, as the writer of a branch that was cut off in the middle of an event does,
+  leaves the save interrupted, and whoever asked looks the unit up again, because the writer's
+  successor holds what was not saved. So does an entry point that ends with the
   branch list it restored and never changed: the store holds that list, but no replica was offered
   it in this run, and the successor offers it.
 - Dropping an asked save withdraws it, and a writer that has not begun to save for it does not.
@@ -2694,9 +2702,10 @@ owner offered last. It looks again after each round one of them finishes. While 
 something, the next follows at once. A round that brought nothing failed, and nothing announces when
 it would succeed, so it is repeated after `OWNERSHIP_HANDOFF_POLL_INTERVAL`, the pause after which a
 node asks another one again. How seldom owners offer new states has no part in it. The follower
-holds that timer only while it owes such a retry. It wakes no task whose offers the replica
-[declines](#checkpoint-replication), because the owner offers its newest state again once the
-replica takes offers.
+holds that timer only while it owes such a retry. A round whose owner has left the live set has not
+failed: it [waits for the owner's return](#replica-catch-up). The follower wakes no task whose
+offers the replica [declines](#checkpoint-replication), because the owner offers its newest state
+again once the replica takes offers.
 
 Once the copy is complete, the follower ends its subscription to the rounds and, for a durable
 level, forces the store to disk once. The copy stays complete for as long as the node keeps it,
@@ -6237,7 +6246,7 @@ A family of names means each member runs independently through the recipe.
 | Snapshot task and checkpoint writer ownership (`src/runtime/state_replication/tasks_shuttle_tests.rs`) | `shuttle_a_closed_snapshot_task_owner_is_waited_for_until_every_task_has_written` races a runtime closing the production task owner against three branches: one that stops in time, one ended at its stop grace that drops what it held, and one that never tells its snapshot task anything. The wait returns only once every task has made its last write, and a task that waited for its branch alone would hang it, which Shuttle reports as a deadlock. `shuttle_a_stopping_domain_waits_for_its_own_snapshot_tasks_and_keeps_late_ones` races a domain's stop against one branch of it that stops in time, one ended at its grace, a branch of another domain that keeps running until the stop returns, and a branch of the stopping domain that appears and stops while the stop waits and removes the domain's tracker. The stop returns only once both ended branches have written and never waits for the other domain's task, which would hang it; the late task is waited for by that stop or by the next one, which fails if a stop removes a tracker a starting task joined. `shuttle_a_stopping_domain_waits_for_the_checkpoint_writers_it_tells_and_the_ones_dropped` races a domain's stop, which tells one of its placements' checkpoint writers to write, against a placement dropped without its stop, a placement a reassignment aborts, and another domain's writer that keeps running until the runtime closes. The stop returns only once the told and the dropped writers have made their last write, never waits for the other domain's writer, which would hang it, and the aborted writer never writes although its guard goes away after the abort; the closing runtime then has the other domain's writer write. The task body stands in for the write; the trackers, the token and the map's shard locks are all Shuttle's, so registration, removal and cancellation interleave under the exploration. |
 | Resolved state replication (`src/runtime/state_replication/routing_shuttle_tests.rs`) | `shuttle_state_replacement_and_retirement_fence_frames_in_flight` exercises the production routing owner: a frame can complete only on its selected lifetime, never change a successor, and cannot enter a route after retirement. `shuttle_a_route_published_as_later_owner_histories_begin_replicates_in_the_last_one` races the publication of a state's route against two later histories of its owner: whichever comes first, the state offers its checkpoints in the last one. ArcSwap internals remain opaque; these checks cover owner use and scheduling, with no new Nervix-owned memory-ordering claim. |
 | Branch publication wake (`src/runtime/published_generation_shuttle_tests.rs`) | `shuttle_a_generation_published_ahead_of_its_offer_is_always_offered` races a branch that publishes three generations ahead of their offers against the snapshot task that registers for the wake, takes the mark away and offers the newest generation: the task ends having offered the last one and never offers an older one after a newer one. A publication whose wake or mark was lost would leave the task waiting, which Shuttle reports as a deadlock. `shuttle_a_branch_change_racing_the_snapshot_task_wait_is_never_missed` races a branch task that changes its live state twice, marking it dirty, and publishes when asked, against the snapshot task that registers for the wake, reads the mark and asks for a publication while it is dirty: the snapshot task ends having had the last change published, and the last publication leaves the state clean. A missed wake would leave it waiting while the state is dirty, which Shuttle reports as a deadlock. |
-| Guest saves (`src/runtime/wasm_state_shuttle_tests.rs`; `src/runtime/wasm_state.rs`, `src/runtime/state_replication/state_sync_answer.rs`) | The checks run the production state of one WASM branch over a real store. `shuttle_guest_saves_reach_the_disk_whole_and_in_order` races three saves against the production snapshot task, a replica that asks twice and a reader of the disk: every copy is one whole save, none is older than the copy read before it, and the stop leaves the last save on the disk. `shuttle_replicas_fetch_the_save_they_were_described_while_the_guest_goes_on` has two replicas each ask for the state and fetch the revision they were described while the guest saves twice more, and neither answer replaces the copy the other is about to fetch. `shuttle_a_branch_holds_its_newest_save_and_at_most_the_one_being_written` counts the saves in the node's state memory while two replicas ask and a third leaves in the middle of its answer: never more than two, and one once every answer ended. `shuttle_an_evicted_branch_answers_its_replica_and_returns_from_its_last_save` races a branch leaving its unit against a replica's request and the key's return: the replica gets the last save, nothing of the branch stays in memory while it is away, and the returned key goes on from that save. `shuttle_a_reset_never_shows_an_ended_lifetimes_save` races a reset against a task of the lifetime it ends: the new lifetime's memory and disk only ever hold the fresh guest's first save. |
+| Guest saves (`src/runtime/wasm_state_shuttle_tests.rs`; `src/runtime/wasm_state.rs`, `src/runtime/state_replication/state_sync_answer.rs`) | The checks run the production state of one WASM branch over a real store. `shuttle_guest_saves_reach_the_disk_whole_and_in_order` races three saves against the production snapshot task, a replica that asks twice and a reader of the disk: every copy is one whole save, none is older than the copy read before it, and the stop leaves the last save on the disk. `shuttle_replicas_fetch_the_save_they_were_described_while_the_guest_goes_on` has two replicas each ask for the state and fetch the revision they were described while the guest saves twice more, and neither answer replaces the copy the other is about to fetch. `shuttle_a_branch_holds_its_newest_save_and_at_most_the_one_being_written` counts the saves in the node's state memory while two replicas ask and a third leaves in the middle of its answer: never more than two, and one once every answer ended. `shuttle_an_evicted_branch_answers_its_replica_and_returns_from_its_last_save` races a branch leaving its unit against a replica's request and the key's return: the replica gets the last save, nothing of the branch stays in memory while it is away, and the returned key goes on from that save. `shuttle_a_reset_never_shows_an_ended_lifetimes_save` races a reset against a task of the lifetime it ends: the new lifetime's memory and disk only ever hold the fresh guest's first save. `shuttle_a_sync_behind_a_guests_rows_leaves_their_save_on_the_disk` asks for a save on request each time rows of the guest arrive, which leave before the save of their callback: whether the branch goes on or ends, the answer comes only once the disk holds the save of every callback whose rows had arrived. |
 | Stops that find an open branch question (`src/runtime/processor_unit_steps_tests.rs`, `src/runtime/route_teardown_tests.rs`, `src/runtime/branch_runtime/owner_question/shuttle_tests.rs`) | `shuttle_a_stop_ends_a_units_question_about_a_branch_wherever_it_waits` and `shuttle_a_stop_ends_a_routes_question_about_a_branch_wherever_it_waits` race a domain's teardown, which takes the domain's plan from the node and then tells the unit or the route to stop, with a batch whose branch the unit or the route still asks the partition's owner about. The model has no owner to ask, so every question fails and is asked again at once, and one that missed the stop would run into the check's step limit. Wherever the stop finds the question, it ends: a batch whose branch the node's table names runs, any other goes back to its source, and a route that ends no longer holds up the task that feeds it. `shuttle_a_stop_ends_a_question_the_owner_never_answers` races the same teardown, and an enforced stop, with a route's question that stays open: only the stop can end that one, so a missed stop is a deadlock. |
 | Removed deduplicator branch (`src/runtime/deduplicator_branch_removal_tests.rs`) | `shuttle_a_branch_keys_next_lifetime_never_sees_the_removed_branchs_keys` drives the production unit steps, dispatch and deduplicator branch task: the partition removes a branch while its key's next record arrives and a reader keeps resolving the state the node holds for the key. Whenever the removed branch ends, the next record waits for that end, the node holds neither an entry nor a route of the removed branch once the unit applied the removal, the next branch remembers its own record alone, and no publication shows one lifetime's keys as another's. |
 | Copies of held rows (`src/runtime/reorderer/held_copy.rs`, `src/runtime/reorderer/held_copy_shuttle_tests.rs`) | `shuttle_a_stored_copy_of_held_rows_shows_the_end_of_one_event` lets a reorderer branch of two routes take and release batches while the checkpoint writer asks for its copies and reads each one batch at a time: every stored copy holds exactly what both routes held at the end of one event, no copy shows an earlier event than the copy before it, and the writer ends having stored the last event. A missed wake would leave it waiting for a changed branch, which Shuttle reports as a deadlock. `shuttle_no_copy_holds_a_row_a_graceful_end_refused` ends a branch gracefully, through the production end of its snapshot task, while the writer asks for, reads or stores a copy: the source hears that its row was refused only once the last stored copy holds no row, and nothing is stored after that. |

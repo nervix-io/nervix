@@ -787,7 +787,7 @@ async fn end_branch_at_once(window: &PublishedWindow) {
         .spawn_published_branch_state_snapshot_task(
             &branch_stop,
             PublishedBranchState::WindowProcessor(window.state.clone()),
-            Some(snapshot_requests),
+            snapshot_requests,
             (),
             &UnitSaves::default(),
         )
@@ -929,7 +929,7 @@ async fn a_stopping_runtime_has_the_snapshot_task_of_a_silent_branch_write_and_e
         .spawn_published_branch_state_snapshot_task(
             &branch_stop,
             PublishedBranchState::WindowProcessor(window.state.clone()),
-            Some(snapshot_requests),
+            snapshot_requests,
             (),
             &UnitSaves::default(),
         )
@@ -1012,7 +1012,7 @@ async fn a_stopping_domain_does_not_wait_for_another_domains_snapshot_task() {
         .spawn_published_branch_state_snapshot_task(
             &branch_stop,
             PublishedBranchState::WindowProcessor(window.state.clone()),
-            Some(snapshot_requests),
+            snapshot_requests,
             (),
             &UnitSaves::default(),
         )

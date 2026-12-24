@@ -4,7 +4,8 @@
 //!
 //! - **Owns.** Tests that a unit answers a sync once the store holds the list of its branches and
 //!   what each of them holds now, that a sync waits while the unit still brings its branches back,
-//!   and how a save ends that the store refuses, or whose branches or whose unit end first.
+//!   that a window which closes because its time is over says so before its result leaves, and how
+//!   a save ends that the store refuses, or whose branches or whose unit end first.
 //! - **Depends on.** The window fixture of the processor restore tests, the production supervisor
 //!   loop with its branch tasks and their writers, and a state store whose writes a test can fail.
 //! - **Must not know.** Which sync asks, how a replica copies a state, or why a unit ends.
@@ -58,9 +59,41 @@ struct TwoWindows {
     _directory: tempfile::TempDir,
 }
 
+/// The fixture's window, except that it closes by time, one second after its first row. The row
+/// [`TwoBranches::store`] leaves in each window is far older than that, so a window is due as soon
+/// as its branch is back. Its result takes a place on the executor's data path.
+fn closing_by_time() -> OpenWindowFixture {
+    let mut fixture = OpenWindowFixture::offloaded();
+    let processor = fixture
+        .template
+        .processors
+        .get_mut(&fixture.processor)
+        .expect("the fixture's template runs its processor");
+    let RelayProcessorOperationTemplate::WindowProcessor {
+        width_messages,
+        step_messages,
+        width_duration,
+        step_duration,
+        ..
+    } = &mut processor.operation
+    else {
+        panic!("the fixture's processor is a window");
+    };
+    *width_messages = None;
+    *step_messages = None;
+    *width_duration = Some(Duration::from_secs(1));
+    *step_duration = Some(Duration::from_secs(1));
+    fixture
+}
+
 impl TwoWindows {
     /// The processor on a server whose admitted work goes through `executor`.
     fn new(executor: Executor) -> Self {
+        Self::of(OpenWindowFixture::new(), executor)
+    }
+
+    /// The processor of `fixture` on a server whose admitted work goes through `executor`.
+    fn of(fixture: OpenWindowFixture, executor: Executor) -> Self {
         let directory = tempfile::tempdir().expect("the state directory opens");
         let database = fjall::Database::builder(directory.path())
             .open()
@@ -82,7 +115,6 @@ impl TwoWindows {
             .expect("the runtime opens its state store");
         let domain = domain("restarted");
         install_unpaced_test_domain(&runtime, &domain);
-        let fixture = OpenWindowFixture::new();
         publish_state_identity(
             &runtime,
             &domain,
@@ -194,6 +226,18 @@ impl TwoWindows {
         })
         .await
         .expect("each branch publishes its first row");
+    }
+
+    /// Whether the window of `branch` says that it changed since it was last published.
+    fn says_it_changed(&self, branch: &Option<BranchKey>) -> bool {
+        let placement = self
+            .fixture
+            .window_placement(&self.runtime, &self.domain, branch);
+        self.runtime
+            .replicated_window_processor_state(placement)
+            .expect("the window is placed")
+            .generations
+            .is_live_dirty()
     }
 
     /// The latencies of the rows in the window the store holds for `branch`.
@@ -407,6 +451,49 @@ async fn a_sync_waits_until_the_unit_has_brought_its_branches_back() {
         "the replicas are offered the list that is stored"
     );
     processor.stop().await;
+}
+
+/// A window whose time is over builds its result, sends it, and lets go of the rows it covers. It
+/// says that it changed before the result leaves, so a sync that asks once somebody has seen the
+/// result waits until the window has closed, and the store holds what is left of it. A window that
+/// said so only after it had closed would let the sync end with the rows still stored, and a server
+/// that restarts from them would send the same result again.
+#[nervix_primitives::test]
+async fn a_window_that_closes_by_time_says_so_before_its_result_leaves() {
+    let executor = single_worker_executor();
+    let unit = TwoWindows::of(closing_by_time(), executor.clone());
+    let output = unit.fixture.start_output(&unit.runtime, &unit.domain);
+    unit.leave_branches().await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
+    let processor = unit.start();
+    // One job of the fill waits already, and each window waits with its result.
+    timeout(WAIT, async {
+        while executor.snapshot().data_path.waiting < 3 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("each window comes to build its result");
+
+    let asked = asked_of_branches(&processor).await;
+    for branch in [&unit.branches.alpha, &unit.branches.beta] {
+        assert!(
+            unit.says_it_changed(branch),
+            "the window says that it changed while its result still waits"
+        );
+    }
+    filled.release().await;
+    assert_eq!(answer_to(&asked).await, SaveAnswer::Saved);
+    assert_eq!(
+        unit.stored_windows().await,
+        StoredWindows::of(&[], &[]),
+        "the store holds each window without the rows whose result has left"
+    );
+    processor.stop().await;
+    output
+        .stop(TaskStopWait::Finish { report_after: WAIT })
+        .await
+        .expect("the fixture's output relay owner stops");
 }
 
 /// A unit that ends before it has brought its branches back cannot answer for them. The sync hears

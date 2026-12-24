@@ -1341,7 +1341,7 @@ async fn deduplicator_snapshot_task_persists_published_keys_on_interval() {
         .spawn_published_branch_state_snapshot_task(
             &shutdown_tx,
             PublishedBranchState::Deduplicator(state.clone()),
-            Some(snapshot_request_tx),
+            snapshot_request_tx,
             (),
             &UnitSaves::default(),
         )
@@ -1406,7 +1406,7 @@ async fn deduplicator_snapshot_task_persists_published_keys_after_the_branch_tas
         .spawn_published_branch_state_snapshot_task(
             &shutdown_tx,
             PublishedBranchState::Deduplicator(state.clone()),
-            Some(snapshot_request_tx),
+            snapshot_request_tx,
             (),
             &UnitSaves::default(),
         )
