@@ -421,8 +421,8 @@ records an entity gate's ingestors wait for delivers them while a participant wa
 for no reading. A node announces nothing of a paused domain before it applied the revision that
 paused the domain on the coordinator, and answering never installs runtime state. A paused domain
 that runs windows or WASM processors is asked again after its records settled: they rest then, and
-the drain ends once [nothing is on its way through the graph any
-more](./data-plane-concurrency.md#a-paused-domain-at-rest). A domain pause for a change that
+the drain ends once [none of them has a result under
+way](./data-plane-concurrency.md#a-paused-domain-at-rest). A domain pause for a change that
 replaces a reorderer's ordering key, an edit of its key schema's fields, names that reorderer in its
 drain: its branches release the rows they hold in the order of the key that admitted them during the
 drain, while the rest of the domain still carries them on, and the replaced execution ends holding

@@ -1000,10 +1000,12 @@ processed, and an ingestor with acknowledgements sends it again. A guest that bu
 must therefore release that buffer here instead of waiting for more input or for its next timeout. A
 guest that never buffers can return success without emitting.
 
-An ownership move asks the guest to flush before it copies the guest's state. From that copy on, the
-earlier instance gets no further callback: neither another `nervix_flush` nor a timeout that falls
-due before the instance ends. The new instance goes on from the copied state alone, so a result such
-as the total of a period leaves once.
+An ownership move asks the guest to flush before it copies the guest's state, and asks again
+whenever a batch reached the guest after it answered. So the copy is taken only when the guest has no
+input left that it wasn't asked to flush. From that copy on, the earlier instance runs no timeout that
+falls due, and it gets no further `nervix_flush` either, unless a callback ran since the last one.
+The new instance goes on from the copied state alone, so a result such as the total of a period leaves
+once.
 
 A change that rebuilds the domain asks for one flush while the domain drains. After it the guest
 rests until the domain runs on: its timeouts wait, unless a source still waits for an input the

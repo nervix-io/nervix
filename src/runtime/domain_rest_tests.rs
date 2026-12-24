@@ -4,8 +4,9 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** The course each kind of unit gets at every step of a paused domain's drain, as its node
-//!   starts it, once the domain runs on and as its execution leaves the node, the flushes that resting
-//!   units are asked for, and what a reading at rest counts.
+//!   starts it, once the domain runs on and as its execution leaves the node, what the node's
+//!   partitions learn of it, the flushes that resting units are asked for, and what a reading at rest
+//!   counts.
 //! - **Depends on.** The production drain steps, the withdrawal of an execution and the runtime's test
 //!   fixtures.
 //! - **Must not know.** What a unit's processor does on a course, or how a coordinator compares the
@@ -167,6 +168,14 @@ impl PausedNode {
         self.courses_in(&withdrawn)
     }
 
+    /// Whether this node's partitions hold back the removal of a branch, because its units rest.
+    fn units_rest(&self) -> bool {
+        self.runtime
+            .domain_clock_lifecycle(&self.domain)
+            .assured("the test installed the domain's state")
+            .units_rest()
+    }
+
     /// What the node counts of the work of `processor`.
     fn counters_of(&self, processor: &NodeRef) -> Arc<NodeQuiesceCounters> {
         self.runtime
@@ -274,13 +283,40 @@ async fn a_question_about_a_pause_that_is_over_leaves_the_units_alone() {
     let mut guest = node.flushes_of(&node.guest);
     node.runtime
         .let_units_run_on(&node.domain, Some(RESUMED_AT));
+    // The next pause has begun by the time the late question is taken up.
+    node.enter(DomainStatus::Paused);
     for revision in [PAUSED_AT, RESUMED_AT] {
         node.begin(revision, PausedDrainStep::Rest, &[]);
         assert_eq!(node.courses(), Courses::all(UnitCourse::RunsOn));
-        assert!(!flushed(&mut guest), "nothing pauses the guest's domain");
+        assert!(!flushed(&mut guest), "nobody asks about the present pause");
+        assert!(!node.units_rest(), "the partitions go on removing branches");
     }
     node.begin(RESUMED_AT + 1, PausedDrainStep::Rest, &[]);
     assert_eq!(node.courses(), Courses::at_rest());
+    assert!(node.units_rest());
+}
+
+/// A branch that its partition removes would first have to send what it left in its state, and the
+/// rebuild behind the pause can already have ended the relays. So a node's partitions remove none
+/// while its units rest, which they learn from the same steps as the units.
+#[nervix_primitives::test]
+async fn the_partitions_of_a_node_learn_whether_its_units_rest() {
+    let node = PausedNode::new();
+    node.enter(DomainStatus::Paused);
+    assert!(
+        !node.units_rest(),
+        "the units run on until a step has them rest"
+    );
+    for (step, rest) in [
+        (PausedDrainStep::Rest, true),
+        (PausedDrainStep::Release, false),
+        (PausedDrainStep::Rest, true),
+    ] {
+        node.begin(PAUSED_AT, step, &[]);
+        assert_eq!(node.units_rest(), rest, "{step:?}");
+    }
+    node.enter(DomainStatus::Running);
+    assert!(!node.units_rest(), "the units run on with their domain");
 }
 
 #[nervix_primitives::test]
@@ -415,7 +451,12 @@ async fn a_reading_at_rest_tells_work_in_motion_from_records_that_wait() {
     for processor in [&node.window, &node.guest] {
         let counters = node.counters_of(processor);
         counters.admit(1);
-        assert_eq!(node.reading_at_rest().unit_work, 1, "{processor}");
+        assert_eq!(
+            node.reading_at_rest().unit_work,
+            1,
+            "{}",
+            processor.kind.as_str()
+        );
         counters.withdraw_admitted(1);
         assert_eq!(node.reading_at_rest(), still);
     }

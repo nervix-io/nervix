@@ -685,8 +685,10 @@ about them is cut. The branch's final checkpoint, a final copy of the window, ke
 rows for the next task of the branch to restore, and no source sends them again.
 
 An ownership handoff publishes the remaining window for the destination to restore. Evicting a
-branch has a different endpoint: it drops the branch's retained rows and aggregate state
-before the final checkpoint, so a later branch with the same key begins with an empty window.
+branch has a different endpoint: the branch sends a result it [still
+owes](./data-plane-concurrency.md#ownership-handoff-drain-before-freeze), if there is one, and then
+drops its retained rows and aggregate state before the final checkpoint, so a later branch with the
+same key begins with an empty window.
 The lifecycle checkpoint carries each branch incarnation; window restore accepts retained state
 only from that same incarnation. A restarted owner resumes those incarnations before it accepts any
 input; see [Restoring Processor Branches](#restoring-processor-branches). A lifecycle checkpoint can

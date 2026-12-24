@@ -2095,6 +2095,7 @@ impl RelayProcessorNode {
                             // had requested ended with it.
                             break;
                         };
+                        live.runs_a_timeout();
                         let timeout_result = live
                             .guest
                             .on_timeout_in_context(
@@ -2291,9 +2292,12 @@ impl RelayProcessorNode {
             else {
                 return;
             };
-            if instance.is_none() {
+            let Some(live) = instance.as_mut() else {
                 return;
-            }
+            };
+            // Asked from here on, also where the flush ends before it reaches the guest: asking it
+            // again would end the same way, and a planned move would ask for ever.
+            live.is_asked_to_flush();
             if output_routes.routes.is_empty() {
                 return;
             }
@@ -2306,9 +2310,6 @@ impl RelayProcessorNode {
             ) else {
                 return;
             };
-            let live = instance
-                .as_mut()
-                .verified("the is_none check above returned unless this branch holds an instance");
             let flush_result = live
                 .guest
                 .flush_in_context(nervix_wasm::WasmExecutionContext::new(execution_now))
@@ -2349,10 +2350,7 @@ impl RelayProcessorNode {
                             key: &output_key,
                             module: &instance
                                 .as_ref()
-                                .verified(
-                                    "the is_none check above returned unless this branch holds an \
-                                     instance",
-                                )
+                                .verified("the guest that emitted this output is this instance's")
                                 .module,
                             callback: WasmCallbackOutput::QuiesceFlush,
                             result_roots,

@@ -518,18 +518,21 @@ async fn republish_branch_depths(counters: Arc<NodeQuiesceCounters>) {
             pending_materialized: 0,
             output_buffers: 0,
             held_rows: 0,
+            unflushed_guest: false,
         },
         BranchQuiesceDepths {
             collected_inputs: 1,
             pending_materialized: 1,
             output_buffers: 1,
             held_rows: 0,
+            unflushed_guest: true,
         },
         BranchQuiesceDepths {
             collected_inputs: 0,
             pending_materialized: 0,
             output_buffers: 2,
             held_rows: 0,
+            unflushed_guest: false,
         },
     ] {
         nervix_primitives::task::consume_budget().await;

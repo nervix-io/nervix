@@ -478,6 +478,9 @@ Expiration semantics:
   upstream delivery holds a branch's input back for longer than the TTL, the parametrizer
   partition removes the branch at its next scan, every relay owner and processor that holds a part
   of the branch releases it, and a window processor drops the rows it retained for that branch
+- an alteration that rebuilds the domain lets its window and WASM processors
+  [rest](data-plane-concurrency.md#a-paused-domain-at-rest) for a moment, and no branch is removed
+  during that time. A window whose result fell due meanwhile sends it before its branch goes
 - the parametrizer partition makes one expiry and capacity decision for every part of its branch.
   Entry points, processors, generators, relay owners and materialized relays follow its table and
   release their parts when it removes the branch. A relay owner that releases a branch's part

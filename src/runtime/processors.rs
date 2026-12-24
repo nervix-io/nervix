@@ -707,6 +707,36 @@ impl RelayProcessorOperationNode {
         }
     }
 
+    /// Whether the operation's WASM guest took input in since it was last asked to flush, so it can
+    /// hold rows that nothing else of the operation shows.
+    pub(super) fn has_unflushed_guest(&self) -> bool {
+        match self.live_guest() {
+            Some(live) => live.took_input_since_its_flush(),
+            None => false,
+        }
+    }
+
+    /// Whether anything ran the operation's WASM guest since it was last asked to flush, so a flush
+    /// can release something.
+    pub(super) fn guest_ran_since_its_flush(&self) -> bool {
+        match self.live_guest() {
+            Some(live) => live.ran_since_its_flush(),
+            None => false,
+        }
+    }
+
+    fn live_guest(&self) -> Option<&WasmLiveInstance> {
+        match self {
+            Self::WasmProcessor { instance, .. } => instance.as_deref(),
+            Self::Deduplicator { .. }
+            | Self::WindowProcessor { .. }
+            | Self::Junction { .. }
+            | Self::Reorderer { .. }
+            | Self::Correlator { .. }
+            | Self::Inferencer { .. } => None,
+        }
+    }
+
     pub(super) fn output_routes(&self) -> &RelayProcessorOutputsNode {
         match self {
             Self::Deduplicator { output_routes, .. }

@@ -280,6 +280,37 @@ mod tests {
         })
     }
 
+    /// A unit answers a drop only once its running steps have ended, and one of them can wait for a
+    /// relay to take what a removed branch still sends. The unit's course ends that wait, so it says
+    /// that the unit is dropped by the time the command reaches the unit.
+    #[nervix_primitives::test]
+    async fn a_drop_puts_its_unit_on_its_course_before_it_commands_the_unit() {
+        let (commands, mut commanded) = mpsc::channel(1);
+        let (reads, _unread) = mpsc::channel(1);
+        let (course, observed) = watch::channel(UnitCourse::RunsOn);
+        let task = nervix_primitives::task::spawn(async move {
+            let Some(ProcessorNodeCommand::Discard { response }) = commanded.recv().await else {
+                panic!("a drop has its unit discard what it holds");
+            };
+            assert_eq!(UnitCourse::current(&observed), UnitCourse::Dropped);
+            response
+                .send(entity_drop::DiscardedWorkCounts::default())
+                .assured("the drop waits for its unit's answer");
+        });
+        let unit = ScheduledNodeTask {
+            commands,
+            reads,
+            change_turn: ChangeTurn::default(),
+            course,
+            task,
+        };
+        let released = unit
+            .discard()
+            .await
+            .assured("the unit answers the drop and ends");
+        assert_eq!(released, entity_drop::DiscardedWorkCounts::default());
+    }
+
     #[test]
     fn a_placement_replicates_the_state_its_node_plan_keeps() {
         let domain = domain("default");

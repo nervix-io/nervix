@@ -1354,9 +1354,11 @@ impl BranchRuntime {
     ) {
         let now = snapshot.now();
         processor.flush_all_collected_inputs(self).await;
-        // A move copied the state of the unit it hands over, and that copy is the last word of its
-        // guest. What another callback did would be lost to the guest that goes on from it.
-        if course != UnitCourse::HandedOver {
+        // A move asks the guest to flush before it copies the guest's state, and that copy is the
+        // guest's last word: what another callback did would be lost to the guest that goes on from
+        // it. Only a guest that ran since its last flush can still hold rows nobody else has, as when
+        // its unit is taken over without a drain, and it is asked once more.
+        if course != UnitCourse::HandedOver || processor.operation.guest_ran_since_its_flush() {
             processor.flush_guest_buffers(self, now).await;
         }
         processor.refresh(routing);

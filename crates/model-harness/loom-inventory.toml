@@ -634,6 +634,28 @@ path = "src/runtime/entity_gate.rs"
 weakened = "self.force_flushes.load(Ordering::Relaxed)"
 
 [[invariant]]
+claim = "The drain of a planned move sees a row on its way through a WASM guest: the row counts as admitted work, then as input its guest has yet to be asked to flush, then as admitted work again in a route's buffer, it counts at each place before it leaves the last one, and the drain reads the admitted work on both sides of the guests, each read acquiring the update it reads."
+id = "runtime.ownership-handoff.unflushed-input"
+package = "nervix-server"
+test = "runtime::local_drain::loom_models::loom_an_ownership_handoff_drain_sees_a_row_on_its_way_through_a_guest"
+
+[[qualification]]
+failure = "an ownership drain missed a row on its way through a guest"
+id = "runtime.ownership-handoff.relaxed-admitted-work"
+invariant = "runtime.ownership-handoff.unflushed-input"
+original = "self.admitted.load(Ordering::Acquire)"
+path = "src/runtime/entity_gate.rs"
+weakened = "self.admitted.load(Ordering::Relaxed)"
+
+[[qualification]]
+failure = "an ownership drain missed a row on its way through a guest"
+id = "runtime.ownership-handoff.relaxed-unflushed-guests"
+invariant = "runtime.ownership-handoff.unflushed-input"
+original = "self.unflushed_guests.load(Ordering::Acquire)"
+path = "src/runtime/entity_gate.rs"
+weakened = "self.unflushed_guests.load(Ordering::Relaxed)"
+
+[[invariant]]
 claim = "A captured Kafka offset checkpoint stamped with a commit's revision encodes that commit's offset after releasing the assignment barrier: the commit stores the partition's offset before it advances the revision, capture reads the revision before retaining the table and encoding its offsets, and advancing releases what reading the revision acquires."
 id = "runtime.kafka-offset-state.snapshot-revision"
 package = "nervix-server"

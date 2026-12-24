@@ -4,18 +4,22 @@
 //!
 //! - **Owns.** The delivery invariant of a processor's timer across the end of its branch: exactly
 //!   one of the branch a change ends and the branch that continues it sends the result, whatever
-//!   moment of the change the time runs out at.
+//!   moment of the change the time runs out at. A branch that its partition removes sends the result
+//!   it left for a branch that will never come, and waits at its relay for nothing else.
 //! - **Depends on.** The production branch loop with its timers and its last flush, the course its
 //!   unit is put on, the hold, the drain and the freeze of a planned move, the drain and the
-//!   withdrawal of a rebuilt domain, a domain clock the check holds, the open window fixture and the
-//!   server Shuttle runner.
-//! - **Must not know.** How a copy travels between nodes, or what decides a move.
+//!   withdrawal of a rebuilt domain, the step that stops a removed branch, a domain clock the check
+//!   holds, the open window fixture and the server Shuttle runner.
+//! - **Must not know.** How a copy travels between nodes, or what decides a move or a removal.
 
 #![cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use std::pin::pin;
+
+use futures_util::FutureExt as _;
 use nervix_interconnect::{
     EntityDrainRequest, EntityDrainStep, EntityGatePurpose, PausedDrainStep,
 };
@@ -26,7 +30,11 @@ use nervix_models::{
 use super::*;
 use crate::{
     registry::ExecutionRevision,
-    runtime::{entity_gate::DomainDrainStatus, test_fixtures::place_test_units},
+    runtime::{
+        entity_gate::DomainDrainStatus,
+        processor_unit_steps::{ChangingBranch, LeaveCause, StepDone, stop_branches},
+        test_fixtures::place_test_units,
+    },
     runtime_ack::AckRootTracker,
 };
 
@@ -147,7 +155,7 @@ impl OpenWindowFixture {
         domain: &DomainName,
         key: &Option<BranchKey>,
         course: UnitCourse,
-    ) -> ProcessorBranchTask {
+    ) -> Arc<ProcessorBranchSlot> {
         let revision = self.revision_on(domain, &source());
         install_test_domain_revision(node, domain, revision, self.routing());
         // The check runs the unit's one branch itself, so nothing answers the unit's commands.
@@ -162,7 +170,7 @@ impl OpenWindowFixture {
             .assured("the execution was installed above")
             .node_tasks
             .insert(self.template.owner.clone(), unit);
-        PreparedProcessorBranch::prepare(
+        let branch = PreparedProcessorBranch::prepare(
             context,
             &self.template,
             key.clone(),
@@ -171,8 +179,8 @@ impl OpenWindowFixture {
             &RetainedStateOpening::OnNodeExecutor,
         )
         .await
-        .assured("the node has the window its branch restores")
-        .start(VecDeque::new())
+        .assured("the node has the window its branch restores");
+        Arc::new(ProcessorBranchSlot::Live(branch.start(VecDeque::new())))
     }
 }
 
@@ -187,7 +195,7 @@ impl WindowOutput {
     /// at a time, so they are taken while it stops.
     async fn close(self) -> Vec<RuntimeValue> {
         let Self { owner, mut results } = self;
-        let mut stopping = std::pin::pin!(owner.stop(TaskStopWait::Finish {
+        let mut stopping = pin!(owner.stop(TaskStopWait::Finish {
             report_after: Duration::from_secs(1),
         }));
         let mut counts = Vec::new();
@@ -240,7 +248,8 @@ struct ChangedWindow {
     domain: DomainName,
     acme: Option<BranchKey>,
     node: Runtime,
-    branch: ProcessorBranchTask,
+    /// The place of the window's branch in its unit.
+    slot: Arc<ProcessorBranchSlot>,
     /// The relay the window writes to. A node that continues a window that moved writes to the same
     /// relay, and a rebuild of the domain builds another.
     output: WindowOutput,
@@ -275,7 +284,7 @@ impl ChangedWindow {
             Some(opened),
         )
         .assured("the node places the window it opens");
-        let branch = fixture
+        let slot = fixture
             .start_unit(&node, &domain, &acme, UnitCourse::RunsOn)
             .await;
         Self {
@@ -283,7 +292,7 @@ impl ChangedWindow {
             domain,
             acme,
             node,
-            branch,
+            slot,
             output,
             counts: Vec::new(),
         }
@@ -312,8 +321,25 @@ impl ChangedWindow {
         node
     }
 
+    /// The same window as its unit continues it from a copy that was published while its branch
+    /// still ran, before any list of branches named that branch.
+    fn continued_from_a_running_copy(mut self) -> Self {
+        let slot = Arc::get_mut(&mut self.slot).assured("no step holds the branch yet");
+        let ProcessorBranchSlot::Live(branch) = slot else {
+            panic!("the check just started the window's branch");
+        };
+        branch.continued_copy = Some(ContinuedCopy::window());
+        self
+    }
+
     fn unit(&self) -> &NodeUnitRef {
         &self.fixture.template.owner
+    }
+
+    fn branch(&self) -> &ProcessorBranchTask {
+        self.slot
+            .live()
+            .assured("the check runs the window's branch until it ends it")
     }
 
     /// The clock of the node that runs the window. Holding it at [`due_at`] runs the window's time
@@ -322,6 +348,66 @@ impl ChangedWindow {
         self.node
             .domain_clock_lifecycle(&self.domain)
             .assured("the node has the domain installed")
+    }
+
+    /// Waits until the branch has looked at its clock and at its unit's course again. A branch
+    /// answers a command before it looks at either, so only the second answer comes after a look.
+    async fn take_a_turn(&self) {
+        for _ in 0..2 {
+            nervix_primitives::task::consume_budget().await;
+            let (response, held) = oneshot::channel();
+            self.branch()
+                .commands
+                .send(ProcessorBranchCommand::Inspect { response })
+                .await
+                .assured("the branch runs until the check ends it");
+            drop(held.await.assured("a branch answers an inspection"));
+        }
+    }
+
+    /// Runs the window's time out and lets its branch see that.
+    async fn fall_due(&self) {
+        self.clock().hold(due_at());
+        self.take_a_turn().await;
+    }
+
+    /// Holds the relay the window writes to until the returned lease is dropped, as a change of its
+    /// routes does. A result the window sends meanwhile waits there.
+    async fn hold_output(&self) -> RelayDispatchGateLease {
+        let relay = self
+            .fixture
+            .template
+            .relays
+            .get(&self.fixture.output_relay)
+            .assured("the template has the relay its window writes to");
+        let deadline = Instant::now()
+            .checked_add(WAIT)
+            .assured("the monotonic clock represents the check's instants");
+        let mut hold = RelayDispatchGateLease::engage(
+            relay.services.fanout.dispatch_gate(),
+            deadline,
+            "the check holds the relay",
+        );
+        assert!(
+            hold.wait_quiescent().await,
+            "nothing is on its way into the relay"
+        );
+        hold
+    }
+
+    /// Waits until the branch has begun to send its result, which counts as its unit's work.
+    async fn until_it_sends(&self) {
+        let work = self
+            .node
+            .unit_quiesce_counters(&self.domain, self.unit().clone());
+        timeout(WAIT, async {
+            while work.admitted_work() == 0 {
+                nervix_primitives::task::consume_budget().await;
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .assured("a branch begins to send the result it owes at once");
     }
 
     /// Holds and freezes the window's unit, as the planned move of any unit in its placement group
@@ -364,7 +450,7 @@ impl ChangedWindow {
     /// Copies the frozen window for its next owner, as the move of its unit does.
     async fn copy(&self) -> PersistedRuntimeStateEntry {
         let (response, published) = oneshot::channel();
-        self.branch
+        self.branch()
             .commands
             .send(ProcessorBranchCommand::Checkpoint {
                 purpose: ProcessorCheckpointPurpose::OwnershipHandoff,
@@ -423,9 +509,8 @@ impl ChangedWindow {
             .assured("the node runs the execution the check installed");
     }
 
-    /// Swaps the unit out, which moved away, is replaced in place or loses its state, as `course`
-    /// says.
-    async fn swap_out(&self, course: UnitCourse) {
+    /// Puts the window's unit on `course`, as the change does that decides what becomes of it.
+    fn put_on_course(&self, course: UnitCourse) {
         self.node
             .inner
             .executions
@@ -435,6 +520,12 @@ impl ChangedWindow {
             .get(self.unit())
             .assured("the check installed the window's unit")
             .put_on_course(course);
+    }
+
+    /// Swaps the unit out, which moved away, is replaced in place or loses its state, as `course`
+    /// says.
+    async fn swap_out(&self, course: UnitCourse) {
+        self.put_on_course(course);
         let (response, handoff) = oneshot::channel();
         self.end_branch_in(ProcessorBranchStopMode::Handoff(response))
             .await;
@@ -445,8 +536,49 @@ impl ChangedWindow {
 
     async fn end_branch_in(&self, mode: ProcessorBranchStopMode) {
         self.fixture
-            .end_branch(&self.node, &self.domain, &self.acme, &self.branch, mode)
+            .end_branch(&self.node, &self.domain, &self.acme, self.branch(), mode)
             .await;
+    }
+
+    /// The step in which the unit stops the branch once its partition removed it.
+    fn removal(&self) -> impl Future<Output = StepDone> + use<> {
+        let course = self
+            .node
+            .inner
+            .executions
+            .get(&self.domain)
+            .assured("the node runs the execution the check installed")
+            .node_tasks
+            .get(self.unit())
+            .assured("the check installed the window's unit")
+            .course
+            .subscribe();
+        stop_branches(
+            self.domain.clone(),
+            self.fixture.processor.clone(),
+            LeaveCause::OwnerRemoved,
+            vec![ChangingBranch {
+                key: self.acme.clone(),
+                slot: self.slot.clone(),
+            }],
+            course,
+            self.node.graceful_task_stop(),
+        )
+    }
+
+    /// Has the unit stop the branch, which its partition removed, and waits until it has.
+    async fn remove(&self) {
+        let removed = timeout(WAIT, self.removal())
+            .await
+            .assured("no relay holds the branch up");
+        Self::assert_stopped(removed);
+    }
+
+    fn assert_stopped(removed: StepDone) {
+        let StepDone::Stopped(stopped) = removed else {
+            panic!("a step that stops branches reports them");
+        };
+        assert_eq!(stopped.branches.len(), 1, "the step stopped the one branch");
     }
 
     /// Runs the branch that continues the window from `copy` on the node the unit moved to, from
@@ -514,7 +646,7 @@ impl ChangedWindow {
     /// returns how many rows the graph had started itself by the first reading with nothing left.
     async fn round_of_rest(&mut self) -> u64 {
         let (announced, mut readings) = watch::channel(None);
-        let mut question = std::pin::pin!(self.node.drain_paused_domain(
+        let mut question = pin!(self.node.drain_paused_domain(
             &self.domain,
             PAUSED_AT,
             PausedDrainStep::Rest,
@@ -565,23 +697,26 @@ impl ChangedWindow {
             domain,
             acme,
             node,
-            branch,
+            slot,
             output,
             mut counts,
         } = self;
         let closing = nervix_primitives::task::spawn(output.close());
+        let branch = slot
+            .live()
+            .assured("the check runs the window's branch until it ends it");
         fixture
             .end_branch(
                 &node,
                 &domain,
                 &acme,
-                &branch,
+                branch,
                 ProcessorBranchStopMode::Detach,
             )
             .await;
         counts.append(&mut closing.await.assured("the relay's owner runs to its end"));
         let output = fixture.build_output(&node, &domain);
-        let branch = fixture
+        let slot = fixture
             .start_unit(&node, &domain, &acme, UnitCourse::Rests)
             .await;
         Self {
@@ -589,7 +724,7 @@ impl ChangedWindow {
             domain,
             acme,
             node,
-            branch,
+            slot,
             output,
             counts,
         }
@@ -701,6 +836,153 @@ async fn a_window_rebuilt_in_place_sends_what_fell_due_once_its_domain_runs_on()
     assert_eq!(window.results().await, Vec::new());
 }
 
+/// A window falls due while its domain rests, and its branch is removed before the domain runs on.
+/// The branch left the result to whoever goes on from its window, which nobody does any more. So it
+/// sends the result itself, whether its unit was rebuilt meanwhile or not.
+#[nervix_primitives::test]
+async fn a_branch_removed_while_its_unit_rests_sends_the_result_it_left() {
+    for rebuilt in [false, true] {
+        nervix_primitives::task::consume_budget().await;
+        let mut window = ChangedWindow::open().await;
+        window.rest().await;
+        window.fall_due().await;
+        if rebuilt {
+            window = window.rebuild_here().await;
+            window.take_a_turn().await;
+        }
+        window.rest().await;
+        assert_eq!(
+            window.counts,
+            Vec::new(),
+            "a resting window sends nothing, rebuilt: {rebuilt}"
+        );
+        window.remove().await;
+        assert_eq!(window.results().await, one_result(), "rebuilt: {rebuilt}");
+    }
+}
+
+/// The unit of a branch that left a result goes on to another course before the branch is removed.
+/// The branch still owes the result, unless the unit was handed over: then the node that has the
+/// copy of its state sends it.
+#[nervix_primitives::test]
+async fn a_removed_branch_owes_what_it_left_until_another_node_has_its_state() {
+    for (course, results) in [
+        (UnitCourse::RunsOn, one_result()),
+        (UnitCourse::Replaced, one_result()),
+        (UnitCourse::Ends, one_result()),
+        (UnitCourse::HandedOver, Vec::new()),
+    ] {
+        nervix_primitives::task::consume_budget().await;
+        let mut window = ChangedWindow::open().await;
+        window.rest().await;
+        window.fall_due().await;
+        window.put_on_course(course);
+        window.remove().await;
+        assert_eq!(window.results().await, results, "{course:?}");
+    }
+}
+
+/// A move froze the unit and copied its state when the removal of a branch reaches it. The next
+/// owner goes on from the copy, so the branch that is removed here leaves what fell due to it.
+#[nervix_primitives::test]
+async fn a_branch_removed_after_its_unit_was_copied_leaves_its_result_to_the_copy() {
+    let window = ChangedWindow::open().await;
+    window.freeze().await;
+    let copy = window.copy().await;
+    window.fall_due().await;
+    window.remove().await;
+    window.continue_elsewhere(copy).await;
+    assert_eq!(
+        window.results().await,
+        one_result(),
+        "the node that has the copy sends the result"
+    );
+}
+
+/// The key a branch leaves to another unit, or that its unit no longer has, ends here without a
+/// result: whoever has the key now sends it.
+#[nervix_primitives::test]
+async fn a_forgotten_branch_sends_nothing_it_left() {
+    let mut window = ChangedWindow::open().await;
+    window.rest().await;
+    window.fall_due().await;
+    window.end_branch_in(ProcessorBranchStopMode::Forget).await;
+    assert_eq!(window.results().await, Vec::new());
+}
+
+/// After a crash, a window can continue from a copy whose branch the partition had already removed.
+/// Only the partition's list tells, so until it named the branch, a removal lets nothing of that copy
+/// leave.
+#[nervix_primitives::test]
+async fn a_removed_branch_that_no_list_named_sends_nothing_of_the_copy_it_continued_from() {
+    let mut window = ChangedWindow::open().await.continued_from_a_running_copy();
+    window.rest().await;
+    window.fall_due().await;
+    window.remove().await;
+    assert_eq!(window.results().await, Vec::new());
+}
+
+/// A window falls due while its unit runs on, and its relay takes nothing. A removed branch drops
+/// what it still holds, as at any other moment, so the removal ends the delivery where it waits.
+#[nervix_primitives::test]
+async fn a_removal_waits_at_no_relay_for_a_window_that_runs_on() {
+    let window = ChangedWindow::open().await;
+    window.take_a_turn().await;
+    let hold = window.hold_output().await;
+    window.clock().hold(due_at());
+    window.until_it_sends().await;
+    window.remove().await;
+    drop(hold);
+    assert_eq!(window.results().await, Vec::new());
+}
+
+/// A result a removed branch owes waits for its relay like any other, and so does the removal.
+#[nervix_primitives::test]
+async fn a_removal_waits_until_the_relay_takes_the_result_a_branch_owes() {
+    let mut window = ChangedWindow::open().await;
+    window.rest().await;
+    window.fall_due().await;
+    let hold = window.hold_output().await;
+    let mut removal = pin!(window.removal());
+    assert!(removal.as_mut().now_or_never().is_none());
+    window.until_it_sends().await;
+    assert!(
+        removal.as_mut().now_or_never().is_none(),
+        "the branch waits for its relay"
+    );
+    drop(hold);
+    let removed = timeout(WAIT, removal)
+        .await
+        .assured("the branch ends once its relay took the result");
+    ChangedWindow::assert_stopped(removed);
+    assert_eq!(window.results().await, one_result());
+}
+
+/// A drop finds the unit stopping a removed branch, whose result waits at a relay that takes
+/// nothing. A drop waits for no result, so the step ends at once and the result goes with everything
+/// else the processor held.
+#[nervix_primitives::test]
+async fn a_drop_ends_the_wait_for_the_result_a_removed_branch_owes() {
+    let mut window = ChangedWindow::open().await;
+    window.rest().await;
+    window.fall_due().await;
+    let hold = window.hold_output().await;
+    let mut removal = pin!(window.removal());
+    assert!(removal.as_mut().now_or_never().is_none());
+    window.until_it_sends().await;
+    assert!(
+        removal.as_mut().now_or_never().is_none(),
+        "the branch waits for its relay"
+    );
+    window.put_on_course(UnitCourse::Dropped);
+    let removed = timeout(WAIT, removal)
+        .await
+        .assured("nothing waits at a relay for a dropped processor");
+    ChangedWindow::assert_stopped(removed);
+    drop(hold);
+    assert_eq!(window.results().await, Vec::new());
+}
+
 #[cfg(feature = "shuttle")]
 mod shuttle_checks {
     use nervix_model_harness::shuttle::check_spinning_interleavings;
@@ -725,6 +1007,9 @@ mod shuttle_checks {
         Replacement,
         /// A change pauses the domain, drains it while its units rest and rebuilds it in place.
         Rebuild,
+        /// A pause lets the units rest until the window's time ran out. The partition removes the
+        /// branch just as the domain runs on.
+        RemovalAfterARest,
     }
 
     /// Invariant: the window's result reaches its relay exactly once. The domain's clock reaches the
@@ -775,6 +1060,18 @@ mod shuttle_checks {
                 time.await.assured(MODEL_TASK_JOINS);
                 window.end_branch_in(ProcessorBranchStopMode::Detach).await;
             }
+            Change::RemovalAfterARest => {
+                window.rest().await;
+                time.await.assured(MODEL_TASK_JOINS);
+                window.take_a_turn().await;
+                let node = window.node.clone();
+                let domain = window.domain.clone();
+                let running_on = nervix_primitives::task::spawn(async move {
+                    node.let_units_run_on(&domain, Some(PAUSED_AT + 1));
+                });
+                ChangedWindow::assert_stopped(window.removal().await);
+                running_on.await.assured(MODEL_TASK_JOINS);
+            }
         }
         assert_eq!(
             window.results().await,
@@ -811,5 +1108,10 @@ mod shuttle_checks {
     #[test]
     fn shuttle_a_result_due_while_its_domain_is_drained_and_rebuilt_in_place_leaves_once() {
         one_result_leaves_whenever_the_window_falls_due(Change::Rebuild);
+    }
+
+    #[test]
+    fn shuttle_a_result_due_at_rest_leaves_once_from_a_branch_removed_as_its_domain_runs_on() {
+        one_result_leaves_whenever_the_window_falls_due(Change::RemovalAfterARest);
     }
 }

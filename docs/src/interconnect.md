@@ -764,9 +764,9 @@ and claimed key counts, the two claim requests of a partition transition, the `b
 request with the revision a change follows and its answer with the revision a follower holds, and
 the [drain exchange](#drain-exchange)'s questions of every kind, each step of an entity gate's drain
 with the hold it asks about, each step of a paused domain's with the revision that paused it, the
-processors whose state its change ends and what a domain at rest still has in motion, each step of a
-backup cut's, a drop's report and the delivery of the records an ingestor's hold waits for, with
-their readings and answers. It also covers the states a forced recovery reports it reset, among them
+processors whose state its change ends and what a node also reads while the domain's units rest, each
+step of a backup cut's, a drop's report and the delivery of the records an ingestor's hold waits for,
+with their readings and answers. It also covers the states a forced recovery reports it reset, among them
 those [no replica keeps](./control-plane.md#what-each-graph-node-keeps), with the `no_replica`
 cause, in the committed schedule's ownership transitions and in a destination's answer to the
 recovery's preparation. Peers must match it exactly.
@@ -1286,9 +1286,9 @@ withdraws it:
   domain on the coordinator, and the node announces nothing until it applied that revision itself,
   so no reading comes from a state older than the pause. The question also names one of two steps.
   In the release step the domain's units run on. In the rest step windows and WASM processors start
-  no result of their own any more, and the reading adds what the domain's graph on the node has in
-  hand, the unresolved roots that do not wait on `REQUIRED WAIT`, and how many batches the domain's
-  relays there have admitted in all. [A Paused Domain At
+  no result of their own any more, and the reading adds what those processors have in hand on the
+  node, the unresolved roots that do not wait on `REQUIRED WAIT`, and how many rows the domain's
+  graph there ever started itself. [A Paused Domain At
   Rest](./data-plane-concurrency.md#a-paused-domain-at-rest) explains how the coordinator compares
   the readings of two rounds. The question names the processors whose state the change that paused
   the domain ends, too. In both steps their units go on to send what falls due in them, and every

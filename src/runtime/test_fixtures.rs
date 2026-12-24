@@ -1141,6 +1141,23 @@ pub(super) fn test_optional_schema(fields: &[OptionalTestField]) -> Arc<super::C
 /// A guest whose `nervix_load_state` runs `load`, and whose every other export succeeds without
 /// emitting anything.
 pub(super) fn quiet_wasm_guest(load: &str) -> String {
+    wasm_guest(WasmGuestBodies {
+        load,
+        flush: "i32.const 0",
+    })
+}
+
+/// The instructions of the exports in which one test guest differs from another.
+pub(super) struct WasmGuestBodies<'a> {
+    /// What `nervix_load_state` runs.
+    pub(super) load: &'a str,
+    /// What `nervix_flush` runs.
+    pub(super) flush: &'a str,
+}
+
+/// A guest that runs `bodies`, and whose every other export succeeds without emitting anything.
+pub(super) fn wasm_guest(bodies: WasmGuestBodies<'_>) -> String {
+    let WasmGuestBodies { load, flush } = bodies;
     format!(
         r#"
         (module
@@ -1151,7 +1168,7 @@ pub(super) fn quiet_wasm_guest(load: &str) -> String {
             (func (export "nervix_current_domain_time_nanos") (result i64) i64.const 0)
             (func (export "nervix_process_batch") (param i32 i32) (result i32) i32.const 0)
             (func (export "nervix_on_timeout") (param i64) (result i32) i32.const 0)
-            (func (export "nervix_flush") (result i32) i32.const 0)
+            (func (export "nervix_flush") (result i32) {flush})
             (func (export "nervix_read_emit") (result i32) i32.const 0)
             (func (export "nervix_dump_state") (result i32) i32.const 0)
             (func (export "nervix_load_state") (param i32 i32) (result i32) {load})
