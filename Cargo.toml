@@ -868,11 +868,14 @@ rcgen-pq = { package = "rcgen", version = "0.14.10", default-features = false }
 # so a broker restart could hold a commit back for a whole group session, and a lost broker forever.
 # And it numbers a partition's command and queues it in one step. librdkafka did that in two and
 # drops a command that a newer one overtook, so a pause or resume between them lost the start of the
-# partition, which stayed assigned and unread without an error.
+# partition, which stayed assigned and unread without an error (upstream PR
+# confluentinc/librdkafka#5614 does the same).
 # Its `fips` feature builds librdkafka, and libcurl's Rustls backend beneath its OIDC token
 # requests, on aws-lc-fips-sys, the FIPS module aws-lc-rs selects with its own `fips`, and takes
 # precedence over `aws-lc` as aws-lc-rs's does, so a FIPS server links that module alone.
-rdkafka = { git = "https://github.com/nervix-io/rust-rdkafka.git", branch = "nervix-aws-lc-fetch-stop-error-names", default-features = false }
+# Pin a commit of the fork's nervix-integration branch, which carries all of this and bundles
+# librdkafka from the nervix-integration branch of its own fork.
+rdkafka = { git = "https://github.com/nervix-io/rust-rdkafka.git", rev = "e8d56381fbdb0c310da7981fa5c9bb7e6774a35a", default-features = false }
 redis = { version = "1.8.4", default-features = false, features = [
   "aio",
   "bb8",
@@ -1063,8 +1066,8 @@ rustls = { git = "https://github.com/nervix-io/rustls.git", rev = "3a454c70e431a
 # curl-sys 0.4.91 defines the obsolete HAVE_POLL_FINE for bundled libcurl 8.22.
 # Its select() fallback rejects sockets at descriptor 1024 and above, so Kafka
 # OIDC token requests can fail before sending. Pin the poll() fix from the fork's
-# maintained main branch. Qualify updates with ordinary and FIPS Kafka sign-in.
-curl-sys = { git = "https://github.com/nervix-io/curl-rust.git", rev = "690a4e49cc2f2a4b4aa662455afe945d846e42c9" }
+# nervix-integration branch. Qualify updates with ordinary and FIPS Kafka sign-in.
+curl-sys = { git = "https://github.com/nervix-io/curl-rust.git", rev = "69a4fd7a6f55208f6fe14eae254a9b4560ce14d2" }
 # The nervix-integration branch keeps the alpha.33 heartbeat deadline aligned with the leader lease,
 # completes interrupted joint memberships, and resolves OpenRaft's runtime and macros from the registry.
 openraft = { git = "https://github.com/nervix-io/openraft.git", rev = "de36a3fbdaa8025efa9c3690e9cf0036aaa1dd37" }

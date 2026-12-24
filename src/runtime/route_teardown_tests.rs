@@ -4,8 +4,9 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Tests of a route whose domain's plan left the node, whose partition's owner left the
-//!   cluster, runs no graph, is not ready yet or does not answer, or whose partition removed a
-//!   branch that still has input queued, and of the tasks that feed such a route.
+//!   cluster, runs no graph, is not ready yet, does not answer or rests for a planned move, or
+//!   whose partition removed a branch that still has input queued, and of the tasks that feed such a
+//!   route.
 //! - **Depends on.** The production routes and the teardowns that end them, the node's branch
 //!   tables and a loopback interconnect.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
@@ -15,6 +16,9 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use std::pin::pin;
+
+use futures_util::poll;
 use nervix_models::{ClusterNodeName, ReingestorName};
 use nervix_primitives::sync::broadcast;
 
@@ -22,7 +26,7 @@ use super::*;
 use crate::{
     runtime::{
         RuntimeEvent,
-        test_fixtures::{SilentOwner, schedule_parametrizer},
+        test_fixtures::{RestingOwner, SilentOwner, schedule_parametrizer},
     },
     runtime_ack::AckCompletion,
 };
@@ -446,6 +450,114 @@ async fn an_enforced_stop_ends_a_route_whose_partitions_owner_does_not_answer() 
             AckOutcome::NoAck(ENFORCED_ROUTE_STOP.to_string())
         );
     }
+    tenants.finish().await;
+}
+
+/// A route whose partition moves away from this node. The partition's owner knows `acme` and rests,
+/// so the route waits with a record of `acme`, and one of the new key `globex` is queued behind it.
+struct RouteBesideAMove {
+    tenants: TenantRoute,
+    moving: RestingOwner,
+    known: AckCompletion,
+    new: AckCompletion,
+}
+
+impl RouteBesideAMove {
+    async fn start() -> Self {
+        let (runtime, domain) = running_domain();
+        let node = named::<ClusterNodeName>("node-1");
+        attach_loopback_cluster(&runtime, &node).await;
+        schedule_parametrizer(&runtime, &domain);
+        let partition = runtime.install_test_owned_branch_partition(
+            &domain,
+            &named("by_tenant"),
+            Unit::SINGLE,
+            node,
+        );
+        partition
+            .place(&tenant_key("acme"), Timestamp::from_unix_nanos(1_000_000))
+            .await;
+        let moving = RestingOwner::copied_from(&runtime, &domain, &named("by_tenant")).await;
+        let tenants = TenantRoute::start(&runtime, &domain, ModelKind::Reingestor);
+        let known = tenants.hand_over(TenantRecord::new("acme", 1)).await;
+        let new = tenants.hand_over(TenantRecord::new("globex", 2)).await;
+        moving.until_waited_for().await;
+        Self {
+            tenants,
+            moving,
+            known,
+            new,
+        }
+    }
+}
+
+/// A planned move of the partition can hold back its owner while a change of the running domain
+/// ends the route. The change refuses nothing it accepted while the cluster is healthy, so the
+/// route waits the move out and then delivers both records.
+#[nervix_primitives::test]
+async fn a_planned_stop_waits_for_a_move_of_the_routes_partition() {
+    let RouteBesideAMove {
+        mut tenants,
+        moving,
+        known,
+        new,
+    } = RouteBesideAMove::start().await;
+
+    let route = tenants.route.clone();
+    let mut stop = pin!(route.stop(RouteStop::Finish));
+    assert!(
+        poll!(stop.as_mut()).is_pending(),
+        "the stop waits for the route to end"
+    );
+    // The route hears of its stop here, and goes on waiting.
+    nervix_primitives::task::yield_now().await;
+    assert!(
+        poll!(stop.as_mut()).is_pending(),
+        "the route waits for as long as its partition moves"
+    );
+    assert!(
+        moving.is_waited_for(),
+        "the route goes on watching for the end of the move"
+    );
+    moving.give_up();
+    timeout(WAIT, stop)
+        .await
+        .expect("the end of the move lets the route end");
+
+    // Each branch delivers on its own, so either record can arrive first.
+    let delivered = tenants.receive(2).await;
+    for value in [1, 2] {
+        assert!(
+            delivered.contains(&RuntimeValue::U32(value)),
+            "the route delivers record {value}: {delivered:?}"
+        );
+    }
+    for delivered in [known, new] {
+        assert_eq!(outcome(delivered).await, AckOutcome::Ack);
+    }
+    tenants.finish().await;
+}
+
+/// A route whose domain leaves this node waits for no planned move of its partition, because the
+/// operation that ends the route can be what keeps this node from learning of the move's end. The
+/// owner that rests decides nothing, so the node's own table does: the record whose branch it names
+/// is delivered, and the other one goes back to its source.
+#[nervix_primitives::test]
+async fn a_route_that_leaves_with_its_domain_waits_for_no_move_of_its_partition() {
+    let RouteBesideAMove {
+        mut tenants,
+        moving: _moving,
+        known,
+        new,
+    } = RouteBesideAMove::start().await;
+
+    timeout(WAIT, tenants.route.stop(RouteStop::FinishWithDomain))
+        .await
+        .expect("the stop waits for no move of the route's partition");
+
+    assert_eq!(tenants.receive(1).await, [RuntimeValue::U32(1)]);
+    assert_eq!(outcome(known).await, AckOutcome::Ack);
+    assert_refused(new).await;
     tenants.finish().await;
 }
 

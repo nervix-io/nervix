@@ -302,7 +302,14 @@ pub(super) fn complete_table(
 /// The service of a node that installed the partition: the owner's when it holds one, and otherwise
 /// a follower's without a table.
 pub(super) fn service(owner: Option<ParametrizerPartition>) -> Arc<ParametrizerPartitionService> {
-    ParametrizerPartitionService::new(subject(), owner, owning(), RelayPartitioning::Whole, 1)
+    ParametrizerPartitionService::new(
+        subject(),
+        owner,
+        owning(),
+        RelayPartitioning::Whole,
+        1,
+        Default::default(),
+    )
 }
 
 /// The owner that goes on from `stored` with `followers`, and the service on its node. The
