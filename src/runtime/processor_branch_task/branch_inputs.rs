@@ -4,8 +4,8 @@
 //!
 //! - **Owns.** A unit's ends of the relays its processor reads, with the look through the batches
 //!   that wait there because no task of their branch reads them. A branch's own ends of those
-//!   relays, the order in which it takes from them, and what it asks about a batch before it takes
-//!   the batch.
+//!   relays, the offer through which its unit lets it read, the order in which it takes from them,
+//!   and what it asks about a batch before it takes the batch.
 //! - **Depends on.** The relays' ends for readers whose branches read for themselves, the question to
 //!   the parametrizer partition's owner, the branch's record of its latest input and the domain's
 //!   clock.
@@ -27,6 +27,15 @@
         reason = "every batch of a processor is taken by its branch's own task here"
     )
 )]
+#![cfg_attr(
+    nervix_lint,
+    nervix::context(
+        bounded,
+        key = "one branch of one processor unit",
+        bound = "taking or leaving one offer; no guard crosses an await",
+        reason = "a branch's task leaves the offer through which its unit lets the branch read"
+    )
+)]
 
 use std::{
     future::{Future, poll_fn},
@@ -34,6 +43,7 @@ use std::{
     task::{Context, Poll, ready},
 };
 
+use nervix_primitives::sync::blocking;
 use nervix_relay_channel::Ticket;
 
 use super::{branch_question::BranchQuestion, *};
@@ -41,12 +51,13 @@ use crate::runtime::{
     entity_gate::NodeQuiesceInputs,
     processor_branch_activity::BranchActivity,
     relay_branch_readers::{RelayBranchFanIn, RelayBranchReaders, WaitingBatch},
+    relay_part::PartUse,
     relay_readers::RelayTryRecv,
 };
 
 /// The relays one processor unit reads. A unit that only holds keys its parametrizer's previous
 /// partition count placed there reads none.
-pub(super) struct UnitRelays {
+pub(in crate::runtime) struct UnitRelays {
     /// Shows the drain of the graph node what the unit and its branches have not taken. It keeps
     /// their queues, so it is declared, and dropped, before they are.
     _queued: NodeQuiesceInputs,
@@ -62,12 +73,23 @@ struct UnitRelay {
     readers: RelayBranchReaders,
 }
 
+/// One relay of the unit with a branch's part of it.
+struct BoundRelay<'a> {
+    relay: &'a UnitRelay,
+    part: PartUse,
+}
+
 /// How far a unit has looked through the batches that wait with it.
 pub(super) struct WaitingLook {
     /// The last batch the look has passed, for each of the unit's relays.
     seen: Vec<Option<Ticket>>,
     /// The relay the look goes on with, so that a busy one does not hide the others.
     next: usize,
+    /// Whether the look waits at the batch it found, because the unit finds or claims as many keys as
+    /// it may.
+    stands: bool,
+    /// How often the look started over.
+    round: u64,
 }
 
 /// The batches that waited with a unit at one moment: the last one of each of its relays.
@@ -78,6 +100,8 @@ pub(super) struct WaitingCut(Vec<Option<Ticket>>);
 pub(super) struct FoundInput {
     relay: usize,
     ticket: Ticket,
+    /// The round of the look that found it.
+    round: u64,
     pub(super) key: Option<BranchKey>,
 }
 
@@ -85,8 +109,7 @@ pub(super) struct FoundInput {
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "a processor unit binds its relays as it starts, and looks only through batches \
-                  whose branch has no task that reads them"
+        reason = "a processor unit binds its relays once, as it starts"
     )
 )]
 impl UnitRelays {
@@ -109,12 +132,27 @@ impl UnitRelays {
         }
     }
 
+    /// The relays of a unit that reads none.
+    #[cfg(test)]
+    pub(in crate::runtime) fn reading_nothing(counters: Arc<NodeQuiesceCounters>) -> Self {
+        Self::new(Vec::new(), counters, None)
+    }
+}
+
+impl UnitRelays {
     /// A look that has passed nothing yet.
     pub(super) fn look(&self) -> WaitingLook {
         WaitingLook {
             seen: vec![None; self.relays.len()],
             next: 0,
+            stands: false,
+            round: 0,
         }
+    }
+
+    /// Counts what the unit does as work in motion, until the guard is dropped.
+    pub(super) fn begin_work(&self) -> NodeQuiesceWorkGuard {
+        NodeQuiesceWorkGuard::begin(self.counters.clone())
     }
 
     /// Finds the next batch that `look` has not passed. There is none any more once every relay
@@ -128,9 +166,17 @@ impl UnitRelays {
         let mut open = count == 0;
         for offset in 0..count {
             let relay = (look.next + offset) % count;
-            match self.relays[relay].readers.poll_waiting(look.seen[relay], cx) {
+            match self.relays[relay]
+                .readers
+                .poll_waiting(look.seen[relay], cx)
+            {
                 Poll::Ready(Some(WaitingBatch { ticket, key })) => {
-                    return Poll::Ready(Some(FoundInput { relay, ticket, key }));
+                    return Poll::Ready(Some(FoundInput {
+                        relay,
+                        ticket,
+                        round: look.round,
+                        key,
+                    }));
                 }
                 Poll::Ready(None) => {}
                 Poll::Pending => open = true,
@@ -167,6 +213,21 @@ impl UnitRelays {
         }
         true
     }
+}
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "a unit decides about a batch only while no task reads the batch's branch, which \
+                  ends as the branch begins to read"
+    )
+)]
+impl UnitRelays {
+    /// What the unit asks about a batch's branch, unless its work is unparametrized.
+    pub(super) fn question(&self) -> Option<&Arc<BranchQuestion>> {
+        self.question.as_ref()
+    }
 
     /// Takes `found` out of its relay for the unit to answer, unless it no longer waits here.
     pub(super) fn take(&self, found: &FoundInput) -> Option<ProcessorBranchInput> {
@@ -184,41 +245,46 @@ impl UnitRelays {
     ///
     /// Answers whether the task has its inputs. It has none while this node has no part of the
     /// branch in one of the relays, and what comes for the branch then waits with the unit.
-    pub(super) fn begin_reading(
+    pub(in crate::runtime) fn begin_reading(
         &self,
         key: &Option<BranchKey>,
         incarnation: u64,
         activity: Arc<BranchActivity>,
         task: &ProcessorBranchTask,
     ) -> bool {
-        // Whoever takes the sender attaches the task, so it is attached once.
-        let Some(begin) = task.reading.lock().take() else {
+        // Whoever takes the offer attaches the task, so it is attached once.
+        let Some(offer) = task.reading.take() else {
             return true;
         };
-        let mut inputs = Vec::with_capacity(self.relays.len());
-        for UnitRelay { relay, readers } in &self.relays {
-            match readers.part_of(key, incarnation) {
-                Ok(part) => inputs.push(BranchInput {
-                    relay: relay.clone(),
-                    reader: readers.attach(part),
-                    left: None,
-                }),
+        // Every part is bound before the task is attached to the first of them, so that what waits
+        // for a branch without a part in one of the relays stays where it is.
+        let mut bound = Vec::with_capacity(self.relays.len());
+        for relay in &self.relays {
+            match relay.readers.part_of(key, incarnation) {
+                Ok(part) => bound.push(BoundRelay { relay, part }),
                 Err(refusal) => {
                     debug!(
-                        relay = relay.as_str(),
+                        relay = relay.relay.as_str(),
                         scope = %BranchScope::from(key),
                         error = %refusal,
                         "a processor branch has no part of a relay it reads yet"
                     );
-                    // What the branch would have read goes back to the unit.
-                    drop(inputs);
-                    *task.reading.lock() = Some(begin);
+                    task.reading.put_back(offer);
                     return false;
                 }
             }
         }
+        let mut inputs = Vec::with_capacity(bound.len());
+        for BoundRelay { relay, part } in bound {
+            inputs.push(BranchInput {
+                relay: relay.relay.clone(),
+                reader: relay.readers.attach(part),
+                left: None,
+            });
+        }
         // A task that ended takes nothing, and what it would have read goes back to the unit.
-        begin
+        offer
+            .begin
             .send(BranchReading {
                 inputs: BranchInputs { inputs, next: 0 },
                 activity,
@@ -226,6 +292,20 @@ impl UnitRelays {
             })
             .means_peer_left("processor branch task");
         true
+    }
+
+    /// Lets the branch `key`, whose part the unit holds, read for itself, unless an earlier lifetime
+    /// of the key still holds this unit's part: its batches run first.
+    pub(in crate::runtime) fn let_read(&self, parts: &ProcessorParts, key: &Option<BranchKey>) {
+        let Some(part) = parts.part(key) else {
+            return;
+        };
+        if part.follows_earlier {
+            return;
+        }
+        if let Some(task) = part.slot.live() {
+            self.begin_reading(key, part.incarnation, part.activity.clone(), task);
+        }
     }
 
     /// Hands the task that reads `found`'s branch in the lifetime `incarnation` every batch of the
@@ -250,15 +330,74 @@ impl UnitRelays {
 }
 
 impl WaitingLook {
-    /// Goes on behind `found`.
+    /// Goes on behind `found`. A look that started over since it found the batch comes to it again,
+    /// after the batches before it.
     pub(super) fn pass(&mut self, found: &FoundInput) {
+        if found.round != self.round {
+            return;
+        }
         self.seen[found.relay] = Some(found.ticket);
         self.next = (found.relay + 1) % self.seen.len();
+        self.stands = false;
+    }
+
+    /// Waits at the batch it found until something that decides about it changed.
+    pub(super) fn stand_still(&mut self) {
+        self.stands = true;
+    }
+
+    pub(super) fn stands(&self) -> bool {
+        self.stands
     }
 
     /// Looks through everything that waits once more, because what decides about it changed.
     pub(super) fn start_over(&mut self) {
         self.seen.fill(None);
+        self.stands = false;
+        self.round = self
+            .round
+            .checked_add(1)
+            .assured("a unit looks through what waits with it fewer than 2^64 times");
+    }
+}
+
+/// Where the unit lets one branch read. The branch's task leaves an offer here, and the unit takes
+/// it as it lets the branch read. A branch that lets go of its inputs leaves another one.
+#[derive(Clone)]
+pub(super) struct ReadingOffer(Arc<blocking::Mutex<Option<OfferedReading>>>);
+
+struct OfferedReading {
+    begin: oneshot::Sender<BranchReading>,
+    /// Whether the branch read before, until its partition's owner no longer named its lifetime.
+    let_go: bool,
+}
+
+impl ReadingOffer {
+    fn leave(&self, let_go: bool) -> oneshot::Receiver<BranchReading> {
+        let (begin, reading) = oneshot::channel();
+        self.put_back(OfferedReading { begin, let_go });
+        reading
+    }
+
+    fn take(&self) -> Option<OfferedReading> {
+        self.0.lock().take()
+    }
+
+    fn put_back(&self, offer: OfferedReading) {
+        *self.0.lock() = Some(offer);
+    }
+
+    /// Whether the unit let the branch read.
+    pub(super) fn is_taken(&self) -> bool {
+        self.0.lock().is_none()
+    }
+
+    /// Whether the branch read before and waits to be let read again.
+    pub(super) fn follows_a_reading(&self) -> bool {
+        match self.0.lock().as_ref() {
+            Some(offer) => offer.let_go,
+            None => false,
+        }
     }
 }
 
@@ -284,12 +423,19 @@ struct BranchInput {
     left: Option<usize>,
 }
 
+/// The input whose batch the branch takes next, and the key that batch came with. The key names the
+/// branch, and its origin outside the branch may differ from batch to batch.
+struct NextInput {
+    input: usize,
+    key: Option<BranchKey>,
+}
+
 impl BranchInputs {
     /// Waits for an input with a batch the branch may take, and leaves the batch there. There is
     /// none any more once every relay ended, or once the branch took what it still takes.
-    fn poll_unread(&self, cx: &Context<'_>) -> Poll<Option<usize>> {
+    fn poll_unread(&self, cx: &Context<'_>) -> Poll<Option<NextInput>> {
         let count = self.inputs.len();
-        let mut open = count == 0;
+        let mut open = false;
         for offset in 0..count {
             let index = (self.next + offset) % count;
             let input = &self.inputs[index];
@@ -297,8 +443,10 @@ impl BranchInputs {
                 continue;
             }
             match input.reader.poll_unread(cx) {
-                Poll::Ready(true) => return Poll::Ready(Some(index)),
-                Poll::Ready(false) => {}
+                Poll::Ready(Some(WaitingBatch { key, .. })) => {
+                    return Poll::Ready(Some(NextInput { input: index, key }));
+                }
+                Poll::Ready(None) => {}
                 Poll::Pending => open = true,
             }
         }
@@ -346,14 +494,17 @@ impl BranchInputs {
 /// A batch stays in its place while its question is asked, so nothing is lost when the task ends
 /// meanwhile. The owner ends a branch without asking its tasks. A branch that learns that its
 /// lifetime ended lets go of its inputs, and what waits there goes to the unit, which finds the
-/// key's next lifetime or refuses it.
-pub(super) struct BranchIntake {
-    key: Option<BranchKey>,
+/// lifetime it belongs to or refuses it. That can be the same lifetime again, because a key whose
+/// partition changed back keeps its lifetime, so the branch leaves an offer to read once more.
+pub(in crate::runtime) struct BranchIntake {
     incarnation: u64,
     clock: DomainClock,
     counters: Arc<NodeQuiesceCounters>,
+    offer: ReadingOffer,
     source: IntakeSource,
     asked: Asked,
+    /// Whether the branch only takes what waited for it as it was told to stop.
+    ending: bool,
 }
 
 enum IntakeSource {
@@ -375,24 +526,34 @@ enum Asked {
         answer: Pin<Box<dyn Future<Output = bool> + Send>>,
     },
     /// The branch takes the next batch of `input`.
-    Answered { input: usize, accepted_at: Timestamp },
+    Answered {
+        input: usize,
+        accepted_at: Timestamp,
+    },
 }
 
 impl BranchIntake {
     pub(super) fn new(
-        reading: oneshot::Receiver<BranchReading>,
         branch: &BranchRuntime,
         incarnation: u64,
         counters: Arc<NodeQuiesceCounters>,
     ) -> Self {
+        let offer = ReadingOffer(Arc::new(blocking::Mutex::new(None)));
+        let source = IntakeSource::Awaited(offer.leave(false));
         Self {
-            key: branch.key.clone(),
             incarnation,
             clock: branch.domain_clock.clone(),
             counters,
-            source: IntakeSource::Awaited(reading),
+            offer,
+            source,
             asked: Asked::Nothing,
+            ending: false,
         }
+    }
+
+    /// Where the branch's unit lets it read.
+    pub(super) fn offer(&self) -> ReadingOffer {
+        self.offer.clone()
     }
 
     /// Asks about the branch's next batch while the branch still runs an event, so that the answer
@@ -427,6 +588,7 @@ impl BranchIntake {
 
     /// Ends the intake behind the batches that wait for the branch now.
     pub(super) fn end_after_what_waits(&mut self) {
+        self.ending = true;
         if let IntakeSource::Awaited(reading) = &mut self.source {
             self.source = match reading.try_recv() {
                 Ok(reading) => IntakeSource::Reading(reading),
@@ -441,10 +603,8 @@ impl BranchIntake {
     /// Waits until the branch may take its next batch. `false` says that it takes none any more.
     #[cfg_attr(
         nervix_lint,
-        nervix::dispatch(
-            reason = "polls the branch's one question to its partition's owner, which \
-                      `Self::poll_question` builds"
-        )
+        nervix::dispatch(reason = "polls the branch's one question to its partition's owner, \
+                                   which `Self::poll_question` builds")
     )]
     fn poll_asked(&mut self, cx: &mut Context<'_>) -> Poll<bool> {
         loop {
@@ -458,7 +618,7 @@ impl BranchIntake {
                     let lives_on = ready!(answer.as_mut().poll(cx));
                     if !lives_on {
                         self.let_go();
-                        return Poll::Ready(false);
+                        continue;
                     }
                     self.asked = Asked::Answered {
                         input: *input,
@@ -467,7 +627,7 @@ impl BranchIntake {
                 }
                 Asked::Nothing => {
                     let Some(asked) = ready!(self.poll_question(cx)) else {
-                        self.let_go();
+                        self.end();
                         return Poll::Ready(false);
                     };
                     self.asked = asked;
@@ -489,28 +649,24 @@ impl BranchIntake {
         let IntakeSource::Reading(reading) = &self.source else {
             return Poll::Ready(None);
         };
-        let Some(input) = ready!(reading.inputs.poll_unread(cx)) else {
+        let Some(NextInput { input, key }) = ready!(reading.inputs.poll_unread(cx)) else {
             return Poll::Ready(None);
         };
-        // The branch became active with this batch now. Without the domain's clock it takes nothing:
-        // its loop ends on the same loss, and the unit refuses what waits.
+        // The branch became active with this batch now. Without the domain's clock it takes nothing,
+        // and its loop ends on the same loss.
         let Ok(now) = self.clock.snapshot() else {
             return Poll::Ready(None);
         };
         let accepted_at = now.now();
-        let (Some(question), Some(key)) = (&reading.question, &self.key) else {
+        let (Some(question), Some(key)) = (reading.question.clone(), key) else {
             return Poll::Ready(Some(Asked::Answered { input, accepted_at }));
         };
-        let question = question.clone();
-        let key = key.clone();
         let incarnation = self.incarnation;
         Poll::Ready(Some(Asked::Waiting {
             input,
             accepted_at,
             answer: Box::pin(async move {
-                question
-                    .lives_on_with(&key, incarnation, accepted_at)
-                    .await
+                question.lives_on_with(&key, incarnation, accepted_at).await
             }),
         }))
     }
@@ -528,8 +684,22 @@ impl BranchIntake {
         Some(taken)
     }
 
-    /// Lets go of every relay, so that what the branch has not taken waits with the unit.
+    /// Lets go of every relay, because the partition's owner no longer names the branch's lifetime.
+    /// What the branch has not taken waits with the unit, which learns the lifetime it belongs to.
     fn let_go(&mut self) {
+        self.asked = Asked::Nothing;
+        let source = if self.ending {
+            IntakeSource::Ended
+        } else {
+            // The offer is there before the inputs go, so a unit that finds what the branch left also
+            // finds that the branch let go of it.
+            IntakeSource::Awaited(self.offer.leave(true))
+        };
+        drop(std::mem::replace(&mut self.source, source));
+    }
+
+    /// Lets go of every relay for good. The branch waits for its stop.
+    fn end(&mut self) {
         self.asked = Asked::Nothing;
         self.source = IntakeSource::Ended;
     }

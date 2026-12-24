@@ -59,6 +59,23 @@ pub(super) struct HeldBranch {
     pub(super) slot: Arc<ProcessorBranchSlot>,
 }
 
+/// The unit's part of one branch, as a batch that waits for the branch finds it.
+pub(super) struct ProcessorPart {
+    pub(super) incarnation: u64,
+    pub(super) slot: Arc<ProcessorBranchSlot>,
+    pub(super) activity: Arc<BranchActivity>,
+    /// Whether an earlier lifetime of the key still holds this unit's part, whose batches run first.
+    pub(super) follows_earlier: bool,
+}
+
+/// What became of a branch that a waiting batch opened.
+pub(super) enum BranchEntry {
+    /// The branch entered the unit.
+    Entered,
+    /// The pass over the partition's decisions created it first.
+    HeldAlready,
+}
+
 impl HeldProcessorParts {
     /// The parts of a unit that has followed no decision of `partition` yet.
     fn following(partition: FollowedPartition) -> Self {
@@ -197,6 +214,23 @@ impl ProcessorParts {
         self.with_held(key, |_, part| part.slot.clone())
     }
 
+    /// The unit's part of `key`'s branch, in whichever lifetime it holds one.
+    pub(super) fn part(&self, key: &Option<BranchKey>) -> Option<ProcessorPart> {
+        let parts = self.holding(key)?;
+        let incarnation = parts.incarnation();
+        // Read before the visit below, which holds the container's lock.
+        let follows_earlier = parts.earlier_holding(&self.node).is_some();
+        parts.with_part(&self.node, |part| {
+            let part = part?.processor();
+            Some(ProcessorPart {
+                incarnation,
+                slot: part.slot.clone(),
+                activity: part.activity.clone(),
+                follows_earlier,
+            })
+        })
+    }
+
     pub(super) fn contains_key(&self, key: &Option<BranchKey>) -> bool {
         self.holding(key).is_some()
     }
@@ -221,9 +255,30 @@ impl ProcessorParts {
         self.with_held(key, |_, part| part.slot = slot);
     }
 
-    /// Install the unit's part of `key`'s branch in the lifetime `incarnation`. A branch the
-    /// partition's view does not name, because the owner's table has not reached this node or the
-    /// key belongs to another partition by now, is held without a decision until the unit ends it.
+    /// The container that keeps the unit's part of `key`'s branch in the lifetime `incarnation`. A
+    /// branch the partition's view does not name, because the owner's table has not reached this
+    /// node or the key belongs to another partition by now, is held without a decision until the
+    /// unit ends it.
+    fn container(&mut self, key: &Option<BranchKey>, incarnation: u64) -> Option<BranchParts> {
+        match (&mut self.held, key) {
+            (HeldProcessorParts::Unparametrized(parts), None) => {
+                // Unparametrized work runs once outside any branch; each new lifetime of its one
+                // part takes a container of its own.
+                if parts.incarnation() != incarnation {
+                    *parts = BranchParts::new(incarnation, None);
+                }
+                Some(parts.clone())
+            }
+            (HeldProcessorParts::Parametrized { partition, .. }, Some(key)) => {
+                partition.hold(key, incarnation)
+            }
+            (HeldProcessorParts::Unparametrized(_), Some(_))
+            | (HeldProcessorParts::Parametrized { .. }, None) => None,
+        }
+    }
+
+    /// Install the unit's part of `key`'s branch in the lifetime `incarnation`, in place of the one
+    /// it holds in that lifetime.
     pub(super) fn install(
         &mut self,
         key: &Option<BranchKey>,
@@ -232,21 +287,7 @@ impl ProcessorParts {
         slot: ProcessorBranchSlot,
     ) -> Option<Arc<ProcessorBranchSlot>> {
         let enters = self.incarnation_of(key) != Some(incarnation);
-        let parts = match (&mut self.held, key) {
-            (HeldProcessorParts::Unparametrized(parts), None) => {
-                // Unparametrized work runs once outside any branch; each new lifetime of its one
-                // part takes a container of its own.
-                if parts.incarnation() != incarnation {
-                    *parts = BranchParts::new(incarnation, None);
-                }
-                parts.clone()
-            }
-            (HeldProcessorParts::Parametrized { partition, .. }, Some(key)) => {
-                partition.hold(key, incarnation)?
-            }
-            (HeldProcessorParts::Unparametrized(_), Some(_))
-            | (HeldProcessorParts::Parametrized { .. }, None) => return None,
-        };
+        let parts = self.container(key, incarnation)?;
         let slot = Arc::new(slot);
         let part = ProcessorBranchPart {
             slot: slot.clone(),
@@ -325,6 +366,46 @@ impl ProcessorParts {
         let slot = self.install(key, incarnation, last_activity, slot)?;
         self.revision.advance_past(incarnation);
         Some(slot)
+    }
+
+    /// Install the part of a branch that a waiting batch opened at `at`, unless the pass over the
+    /// partition's decisions, which runs beside the opening, installed one first. `begin` starts the
+    /// branch, and runs only when its part enters the unit.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "starts the one task of the branch that enters, under the \
+                                   branch's bounded lock")
+    )]
+    pub(super) fn install_appeared(
+        &mut self,
+        key: &Option<BranchKey>,
+        incarnation: u64,
+        at: Timestamp,
+        begin: impl FnOnce() -> ProcessorBranchSlot,
+    ) -> Option<BranchEntry> {
+        // The pass can also have created a later lifetime of the key, which then takes the key's input.
+        if self.contains_key(key) {
+            return Some(BranchEntry::HeldAlready);
+        }
+        let parts = self.container(key, incarnation)?;
+        let activity = BranchActivity::begin(key.clone(), at, &self.revision);
+        let mut entry = BranchEntry::HeldAlready;
+        parts.with_part_or_install(
+            &self.node,
+            || {
+                entry = BranchEntry::Entered;
+                NodePart::Processor(ProcessorBranchPart {
+                    slot: Arc::new(begin()),
+                    activity,
+                })
+            },
+            |_| (),
+        );
+        if let BranchEntry::Entered = entry {
+            self.count_appearance();
+            self.revision.advance_past(incarnation);
+        }
+        Some(entry)
     }
 }
 

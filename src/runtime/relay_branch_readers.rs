@@ -384,10 +384,13 @@ impl RelayBranchFanIn {
         self.inbox.unread.len()
     }
 
-    /// Waits until the branch has a batch to take, which stays where it is. `false` says that none
-    /// comes any more.
-    pub(super) fn poll_unread(&self, cx: &std::task::Context<'_>) -> std::task::Poll<bool> {
-        self.inbox.unread.poll_unread(cx)
+    /// Waits until the branch has a batch to take, and finds it where it is. There is none any more
+    /// once the relay ended here and the branch took what it left.
+    pub(super) fn poll_unread(
+        &self,
+        cx: &std::task::Context<'_>,
+    ) -> std::task::Poll<Option<WaitingBatch>> {
+        self.inbox.unread.poll_look(None, cx)
     }
 
     /// Polls one batch while keeping quiesce accounting continuous across the take.

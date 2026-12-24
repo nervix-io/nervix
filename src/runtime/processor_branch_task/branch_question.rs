@@ -179,11 +179,10 @@ impl BranchQuestion {
     async fn follow_owner(&self, key: &BranchKey) -> Option<u64> {
         loop {
             nervix_primitives::task::consume_budget().await;
-            if let Ok(Some(incarnation)) = self.runtime.entrypoint_branch_incarnation(
-                &self.domain,
-                &self.parametrizer,
-                key,
-            ) {
+            if let Ok(Some(incarnation)) =
+                self.runtime
+                    .entrypoint_branch_incarnation(&self.domain, &self.parametrizer, key)
+            {
                 return Some(incarnation);
             }
             match self
