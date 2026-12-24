@@ -233,8 +233,9 @@ An ingestor plan also carries its typed rate-limit plan: each `RATE LIMIT` claus
 into the allowance's quota, within the engine's bounds, and the charge a payload pays in it, one
 unit, a payload fact read directly such as `payload.bytes`, or a measure lowered into the program
 the host compiles against the payload facts, metadata and headers the entity declares. The plan
-also states whether an empty allowance holds the source or consumes an excess payload immediately
-as a `THROTTLED` error, as the entity and delivery mode declare. A clause
+also states whether the ingestor's entity and delivery mode can use an empty allowance to hold
+the source before a read. Every payload the ingestor reads that exceeds its current allowance
+is consumed as a `THROTTLED` error. A clause
 the conversion refuses fails the plan as `EntrypointPlanError::InvalidRateLimit`; `CREATE` and
 `ALTER` refuse it before through the same conversion. Binding compiles each measure once per node
 with the projection of what the measures read, and every execution unit's allowance starts from
