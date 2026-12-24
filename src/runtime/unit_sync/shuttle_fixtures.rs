@@ -495,10 +495,10 @@ impl CheckedServer {
         }
     }
 
-    /// The revision of the newest list of the unit's branches that this server holds, which an owner
-    /// publishes before it answers the first record of a branch.
+    /// The revision of the list of the unit's branches that this server told its replicas of last. An
+    /// owner tells them of a new branch before it answers the branch's first record.
     pub(super) fn list_revision(&self) -> Option<CheckpointRevision> {
-        self.branch_list().latest().map(|list| list.revision())
+        self.branch_list().offered().map(|list| list.revision())
     }
 
     /// The users in the stored copy of the branch of `tenant`, none when the store holds no copy.

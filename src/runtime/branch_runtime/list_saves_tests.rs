@@ -210,7 +210,10 @@ impl EntryPoint {
 
     /// The list the server sends its replicas, or nothing before it published one.
     fn published(&self) -> Option<ReadList> {
-        let list = self.runtime.branch_lifecycle(&self.placement())?.latest()?;
+        let list = self
+            .runtime
+            .branch_lifecycle(&self.placement())?
+            .offered()?;
         Some(ReadList::of(list.snapshot()))
     }
 

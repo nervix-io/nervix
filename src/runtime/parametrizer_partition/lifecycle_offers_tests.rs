@@ -125,8 +125,8 @@ fn named_branches(payload: &[u8]) -> BTreeSet<String> {
 /// it offered one.
 fn offered(runtime: &Runtime, partition: &TestBranchPartition) -> Option<BTreeSet<String>> {
     let lifecycle = runtime.branch_lifecycle(&registry_placement(runtime, partition))?;
-    let held = lifecycle.latest()?;
-    Some(named_branches(&held.snapshot().payload))
+    let offered = lifecycle.offered()?;
+    Some(named_branches(&offered.snapshot().payload))
 }
 
 /// The branches named by the registry the partition last stored, or nothing before it stored one.

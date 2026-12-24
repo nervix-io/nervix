@@ -5,7 +5,7 @@
 //! - **Owns.** Installing every branch a processor's branch lifecycle checkpoint or its previous
 //!   task's handoff names, all of them or none, except a branch the checkpoint names although its
 //!   key moved to another unit for good; releasing that lifecycle only once they are installed,
-//!   and publishing it to the unit's replicas then; building the branches on executor work that
+//!   and telling the unit's replicas of it again then; building the branches on executor work that
 //!   waits for capacity instead of being refused, while telling the task when it waits so that the
 //!   task answers its commands meanwhile; and what a failed attempt waits for before the next one.
 //! - **Depends on.** Planned processor templates, processor branch startup, the runtime's
@@ -116,8 +116,9 @@ struct BuiltBranch {
 
 /// What installing every branch of one restore left its unit.
 struct InstalledBranches {
-    /// The revision of the lifecycle the branches resumed.
-    lsm: u64,
+    /// The revision of the unit's lifecycle that its replicas were told of, or nothing where this
+    /// node cannot say. It is the one the branches resumed, or an earlier one.
+    offered: Option<u64>,
     /// Whether any of them continued from a copy whose rows the partition's list of branches
     /// decides about: a window's running copy, or the rows a reorderer held.
     copies_await_list: bool,
@@ -279,8 +280,8 @@ impl PendingProcessorBranchRestore {
     }
 
     /// Install every branch `attempt` built into `instances`, all of them or none, release the
-    /// lifecycle that names them and publish it to the unit's replicas. Returns whether any of
-    /// them continued from a copy whose rows the partition's list of branches decides about.
+    /// lifecycle that names them and tell the unit's replicas of it. Returns whether any of them
+    /// continued from a copy whose rows the partition's list of branches decides about.
     ///
     /// A failed attempt leaves `instances`, the lifecycle and the handed-over input as they were,
     /// and has the next one wait for what ends its cause.
@@ -317,29 +318,38 @@ impl PendingProcessorBranchRestore {
             return Ok(false);
         };
         let installed = built.start(context, template, instances, &mut self.source);
-        installed.publish_lifecycle(context, template, instances, last_persisted_lru_lsm);
+        installed.tell_replicas(context, template, instances, last_persisted_lru_lsm);
         Ok(installed.copies_await_list)
     }
 }
 
 impl InstalledBranches {
-    /// Publish the lifecycle these branches resumed to the unit's replicas, and leave the revision
-    /// of it this node stored last in `last_persisted_lru_lsm`.
+    /// Tell the unit's replicas of the lifecycle these branches resumed, and leave in
+    /// `last_persisted_lru_lsm` the revision they were told of last.
     ///
     /// A replica takes a branch's state only once it holds a lifecycle that names the branch, and it
-    /// is sent only what its owner published. Branches that take no input do not change their
-    /// lifecycle, so a replica assigned meanwhile would keep nothing of them until their next input.
-    /// The lifecycle a previous task of the unit on this node published is neither stored nor
-    /// published again.
-    fn publish_lifecycle(
+    /// is sent only what this process published. Branches that take no input do not change their
+    /// lifecycle, so a replica assigned since the process started would keep nothing of them until
+    /// their next input. The lifecycle a previous task of the unit in this process published is
+    /// neither stored nor published again.
+    ///
+    /// A lifecycle that the replicas may not have been told of before counts as changed: the unit's
+    /// next periodic snapshot tells them, which is no sooner than they are to hear of a key it no
+    /// longer names.
+    fn tell_replicas(
         &self,
         context: &ProcessorRuntimeContext,
         template: &BranchTemplate,
         instances: &ProcessorBranches,
         last_persisted_lru_lsm: &mut u64,
     ) {
-        // The restored lifecycle is the revision this node last persisted or had transferred to it.
-        *last_persisted_lru_lsm = self.lsm;
+        let Some(offered) = self.offered else {
+            return;
+        };
+        *last_persisted_lru_lsm = offered;
+        if offered != instances.version() {
+            return;
+        }
         if let Err(error) = save_branch_list(
             &context.runtime_handle,
             &context.domain,
@@ -533,11 +543,11 @@ impl BuiltBranches {
         let processor = ModelName::from(&template.owner.node.identifier);
         recoveries.report(runtime, &context.domain, &processor);
         report_continued_branches(&context.domain, &processor, continued_with_rows);
-        let lsm = lifecycle.lsm();
-        instances.set_version(lsm);
+        let offered = lifecycle.offered_lsm(template.may_have_given_keys_away());
+        instances.set_version(lifecycle.lsm());
         runtime.release_restored_branch_lru_snapshot(lifecycle);
         if moved_away > 0 {
-            // The lifecycle the unit publishes now names them no longer.
+            // The unit's next snapshot stores a lifecycle that names them no longer.
             instances.set_version(instances.next_incarnation());
             info!(
                 domain = context.domain.as_str(),
@@ -548,7 +558,7 @@ impl BuiltBranches {
             );
         }
         InstalledBranches {
-            lsm,
+            offered,
             copies_await_list: recoveries.any() || continued_with_rows > 0,
         }
     }

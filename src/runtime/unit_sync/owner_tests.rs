@@ -27,7 +27,10 @@ use super::{
     *,
 };
 use crate::runtime::{
-    RuntimeState, RuntimeStatePlacement, named, state_replication::routing::ReplicatedState,
+    RuntimeState, RuntimeStatePlacement,
+    branch_lifecycle_state::{BranchLifecycleCheckpoint, LifecycleReach},
+    named,
+    state_replication::routing::ReplicatedState,
 };
 
 /// What a server held in memory of one state when a sync asked for it.
@@ -141,6 +144,50 @@ async fn a_sync_saves_everything_each_unit_held_when_it_asked() {
         "every node of the graph that remembers something was synced"
     );
     assert_eq!(server.remembered_keys(), 1);
+}
+
+/// A unit that forgot a key saves its list for its own server first, and tells its replicas with its
+/// next regular save. A sync whose save came just before asks the replicas for the list they were
+/// told of, because their owner does not give them the later one yet.
+#[nervix_primitives::test]
+async fn a_replica_is_asked_for_the_list_it_was_told_of_and_not_for_one_saved_here_alone() {
+    let server = SyncedServer::start(OWNER).await;
+    server.install(&[]).await;
+    server.work().await;
+    let ledger = unit(ModelKind::Deduplicator, "ledger");
+    let saved = server.save(&ledger, false).await;
+    let placement = server.placement(&ledger, RuntimeStateKind::BranchLru);
+    let list = server
+        .runtime
+        .branch_lifecycle(&placement)
+        .assured("the unit holds its list");
+    let told = list
+        .offered()
+        .assured("the sync had the unit tell its replicas of its list");
+    let mut later = told.snapshot().clone();
+    later.lsm += 1;
+    list.install_own(
+        &StdArc::new(BranchLifecycleCheckpoint::new(later)),
+        &placement.checkpoint_lineage,
+        LifecycleReach::Node,
+    );
+    assert!(list.latest().map(|list| list.revision()) > Some(told.revision()));
+
+    let marks = server
+        .runtime
+        .unit_copy_marks(
+            server.store(),
+            server.asked(&ledger, false),
+            &saved.standing.states,
+        )
+        .assured("the store reads back")
+        .assured("the server still runs the unit");
+    let mark = marks
+        .states
+        .iter()
+        .find(|mark| mark.state == placement.state)
+        .assured("a replica has to copy the list");
+    assert_eq!(mark.revision, told.revision());
 }
 
 /// A save that nobody forces to the disk is in the memory of the operating system, where the end of

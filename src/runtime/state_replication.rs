@@ -44,9 +44,21 @@ pub(crate) struct StateSyncAck {
 #[derive(Debug)]
 pub(in crate::runtime) struct RestorableBranchLifecycle {
     snapshot: PersistedRuntimeStateEntry,
-    /// The placement of the prepared checkpoint this is, when a transfer left it for the owner to
-    /// install once. The lifecycle this node holds or stores is not consumed by a restore.
-    transferred: Option<RuntimeStatePlacement>,
+    origin: RestorableLifecycleOrigin,
+}
+
+/// Where this node had the lifecycle a task restores its branches from, which says what the unit's
+/// replicas were told of.
+#[derive(Debug)]
+enum RestorableLifecycleOrigin {
+    /// A transfer left it as the prepared checkpoint of this placement, for the owner to install
+    /// once.
+    Transfer(RuntimeStatePlacement),
+    /// This node holds it in memory. It told the replicas of the lifecycle of revision `offered`, or
+    /// of none yet.
+    Memory { offered: Option<u64> },
+    /// Only this node's store keeps it, from before the process started.
+    Storage,
 }
 
 /// A copy a transfer left, read whole for the unit starting on this node, and the
@@ -77,6 +89,21 @@ impl RestorableBranchLifecycle {
         self.snapshot.lsm
     }
 
+    /// The revision of the unit's lifecycle that its replicas were told of, or nothing where this
+    /// node cannot say.
+    ///
+    /// They were told of every lifecycle a node stores, except by a unit that
+    /// `may_have_given_keys_away`: it stores one that lacks a forgotten key before they hear of it,
+    /// and the store does not say whether they have.
+    pub(in crate::runtime) fn offered_lsm(&self, may_have_given_keys_away: bool) -> Option<u64> {
+        match self.origin {
+            RestorableLifecycleOrigin::Transfer(_) => Some(self.snapshot.lsm),
+            RestorableLifecycleOrigin::Memory { offered } => offered,
+            RestorableLifecycleOrigin::Storage if may_have_given_keys_away => None,
+            RestorableLifecycleOrigin::Storage => Some(self.snapshot.lsm),
+        }
+    }
+
     /// The branches the lifecycle names, least recently active first.
     pub(in crate::runtime) fn branches(
         &self,
@@ -104,7 +131,7 @@ pub(in crate::runtime) use handoff::{
     OwnershipHandoffActivationAuthorization, PreparedRuntimeStateHandoff,
 };
 pub(in crate::runtime) use ingestor_unit_layout::ProjectedIngestorUnitSlice;
-pub(in crate::runtime) use lifecycle_saves::require_later_own_lifecycle;
+pub(in crate::runtime) use lifecycle_saves::settle_stored_lifecycle;
 use preparation::{ForcedRecoveryCheckpoint, RecoveryCandidate, RuntimeStatePreparationIdentity};
 pub(in crate::runtime) use preparation::{
     PreparedForcedRuntimeStateRecovery, PreparedRuntimeStateSnapshot,
@@ -167,13 +194,19 @@ impl Runtime {
         {
             return Ok(Some(RestorableBranchLifecycle {
                 snapshot,
-                transferred: Some(placement.clone()),
+                origin: RestorableLifecycleOrigin::Transfer(placement.clone()),
             }));
         }
-        if let Some(held) = self.held_branch_lifecycle(placement) {
+        let held = match self.branch_lifecycle(placement) {
+            Some(lifecycle) => lifecycle.held(),
+            None => None,
+        };
+        if let Some(held) = held {
             return Ok(Some(RestorableBranchLifecycle {
-                snapshot: held.snapshot().clone(),
-                transferred: None,
+                snapshot: held.newest.snapshot().clone(),
+                origin: RestorableLifecycleOrigin::Memory {
+                    offered: held.offered.as_ref().map(|offered| offered.lsm()),
+                },
             }));
         }
         let Some(stored) = self.stored_runtime_state_snapshot(placement)? else {
@@ -181,7 +214,7 @@ impl Runtime {
         };
         Ok(Some(RestorableBranchLifecycle {
             snapshot: stored,
-            transferred: None,
+            origin: RestorableLifecycleOrigin::Storage,
         }))
     }
 
@@ -196,7 +229,7 @@ impl Runtime {
         )
     )]
     pub(super) fn release_restored_branch_lru_snapshot(&self, restored: RestorableBranchLifecycle) {
-        let Some(placement) = restored.transferred else {
+        let RestorableLifecycleOrigin::Transfer(placement) = restored.origin else {
             return;
         };
         self.inner
@@ -1992,8 +2025,8 @@ impl Runtime {
 
     /// What the live state `state` publishes for `placement` when its revision is after
     /// `after_lsm`, encoded from its current generation. Materialized state travels as a sealed
-    /// stream, guest saves are already held, and a reorderer's held rows are read from the store,
-    /// so none of them has one.
+    /// stream, guest saves and lifecycles are already held, and a reorderer's held rows are read
+    /// from the store, so none of them has one.
     async fn live_state_snapshot(
         &self,
         placement: &RuntimeStatePlacement,
@@ -2031,17 +2064,12 @@ impl Runtime {
                 .change_context_lazy(capture)?;
                 Ok(snapshot.after(after_lsm))
             }
-            ReplicatedState::BranchLru(lifecycle) => {
-                let Some(held) = lifecycle.latest() else {
-                    return Ok(None);
-                };
-                Ok(held.snapshot().clone().after(after_lsm))
-            }
             // Held rows can exceed what one memory class holds, so they are stored in pieces and
             // never encoded here.
             ReplicatedState::WasmProcessor(_)
             | ReplicatedState::MaterializedRelay(_)
-            | ReplicatedState::Reorderer(_) => Ok(None),
+            | ReplicatedState::Reorderer(_)
+            | ReplicatedState::BranchLru(_) => Ok(None),
         }
     }
 
@@ -2836,6 +2864,13 @@ mod inferencer_handoff_tests;
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod held_rows_handoff_tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod relay_writer_tests;
 
 #[cfg(test)]
 #[cfg_attr(

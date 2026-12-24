@@ -22,11 +22,11 @@
 use ahash::RandomState;
 use error_stack::{Report, ResultExt as _};
 use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
-use meticulous::OptionExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_branches::ClaimOrigin;
 use nervix_checkpoint_replication::CheckpointReplication;
 use nervix_execution::{Executor, MemoryClass, Reservation};
-use nervix_models::ClusterNodeName;
+use nervix_models::{CheckpointLineage, CheckpointRevision, ClusterNodeName};
 use nervix_primitives::{
     publication::{ArcSwap, ArcSwapOption},
     sync::{
@@ -185,13 +185,18 @@ pub(super) struct ReplicatedMaterializedRelayState {
     /// an assignment the owner has already left behind arrives stale, and installing it would undo
     /// what the current assignment published.
     installed_fence: AtomicU64,
+    /// The owner history that numbers the rows held here: the one whose snapshot was restored or
+    /// installed last. An owner that goes on in a later history keeps numbering on in this one.
     installed_lineage: AtomicU64,
     current_lsm: LsmSequence,
-    last_persisted_lineage: AtomicU64,
-    last_persisted_lsm: AtomicU64,
-    /// Announces each raise of the persisted revision to the claims of rows this unit took from
-    /// other units, whose holders forget a row once its revision is persisted here.
-    persisted: watch::Sender<u64>,
+    /// How far this node has saved the state, which only its checkpoint writer raises. Each raise
+    /// wakes the unit's moves: a claimed row's holder is asked to forget the row once the state's
+    /// replicas were offered a revision with it, and a row given away counts as forgotten once this
+    /// node has stored a revision without it.
+    saves: watch::Sender<SaveProgress>,
+    /// The newest revision something waits to see stored, in the history that numbers the rows,
+    /// which this state's checkpoint writer saves at once instead of at its next interval.
+    requested_save: watch::Sender<CheckpointRevision>,
     /// Counts and announces, once it is published, each change of which branches hold a row here:
     /// a branch's first row, its removal, a rebound origin or an installed snapshot of another
     /// branch generation or owner run. A message that `REQUIRED WAIT` parks for a row of this unit
@@ -211,6 +216,61 @@ pub(super) struct ReplicatedMaterializedRelayState {
     /// What each replica reported holding and the offer of the newest snapshot to them while this
     /// node originates the state, and the owner's announcements while it replicates it.
     replication: CheckpointReplication,
+}
+
+/// A revision of a materialized state that this node stored, or offered the state's replicas.
+#[derive(Debug, Clone, Copy)]
+struct SavedRevision {
+    /// The owner history that numbered the rows as they were captured. It says nothing about rows
+    /// another history numbers, which a replica may have installed since.
+    rows: CheckpointLineage,
+    /// The revision under the owner history it was saved in. An owner that goes on in a later
+    /// history saves the same rows again in that one.
+    revision: CheckpointRevision,
+}
+
+impl SavedRevision {
+    /// What a state holds as saved whose rows are the ones of `revision`: the snapshot it was
+    /// restored from, or nothing at all.
+    fn restored(revision: CheckpointRevision) -> Self {
+        Self {
+            rows: revision.lineage,
+            revision,
+        }
+    }
+
+    /// How far the save reaches among the rows that the owner history `rows` numbers, or nothing
+    /// when it was made of another history's.
+    fn number_in(self, rows: CheckpointLineage) -> Option<u64> {
+        (self.rows == rows).then_some(self.revision.lsm)
+    }
+
+    /// Whether the save holds what the rows were at `awaited`, a revision in the history that
+    /// numbers them.
+    fn covers(self, awaited: CheckpointRevision) -> bool {
+        CheckpointRevision::new(self.rows, self.revision.lsm) >= awaited
+    }
+}
+
+/// How far a node has saved a materialized state.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SaveProgress {
+    /// The newest revision this node stored.
+    stored: SavedRevision,
+    /// The newest revision the state's replicas were offered. Every regular save offers what is
+    /// stored by then. A save that something asked for ahead of it stores more than was offered.
+    offered: SavedRevision,
+}
+
+impl SaveProgress {
+    /// The progress of a state whose rows are the ones of `revision`. Replicas synchronize with the
+    /// state as they start, so what it begins with needs no offer.
+    fn restored(revision: CheckpointRevision) -> Self {
+        Self {
+            stored: SavedRevision::restored(revision),
+            offered: SavedRevision::restored(revision),
+        }
+    }
 }
 
 /// Read-only access to materialized records and snapshots.
@@ -366,11 +426,11 @@ impl ReplicatedMaterializedRelayState {
             .store(restored.lineage.raft_index(), Ordering::SeqCst);
         state.current_lsm.adopt(restored.revision);
         state
-            .last_persisted_lineage
-            .store(restored.lineage.raft_index(), Ordering::SeqCst);
-        state
-            .last_persisted_lsm
-            .store(restored.revision, Ordering::SeqCst);
+            .saves
+            .send_replace(SaveProgress::restored(CheckpointRevision::new(
+                restored.lineage,
+                restored.revision,
+            )));
         state
     }
 
@@ -402,6 +462,7 @@ impl ReplicatedMaterializedRelayState {
         placement: RuntimeStatePlacement,
         schema: StdArc<arrow_schema::Schema>,
     ) -> Self {
+        let nothing = CheckpointRevision::new(CheckpointLineage::new(0), 0);
         Self {
             inspection_instance,
             placement,
@@ -416,11 +477,10 @@ impl ReplicatedMaterializedRelayState {
             _observe: None,
             branch_generation: AtomicU64::new(0),
             installed_fence: AtomicU64::new(0),
-            installed_lineage: AtomicU64::new(0),
-            current_lsm: LsmSequence::restored(0),
-            last_persisted_lineage: AtomicU64::new(0),
-            last_persisted_lsm: AtomicU64::new(0),
-            persisted: watch::Sender::new(0),
+            installed_lineage: AtomicU64::new(nothing.lineage.raft_index()),
+            current_lsm: LsmSequence::restored(nothing.lsm),
+            saves: watch::Sender::new(SaveProgress::restored(nothing)),
+            requested_save: watch::Sender::new(nothing),
             held_branch_changes: HeldBranchChanges::new(),
             sealed: nervix_primitives::sync::blocking::Mutex::new(None),
             build: nervix_primitives::sync::Mutex::new(()),
@@ -579,23 +639,39 @@ impl MaterializedRelayStateRead {
     }
 
     pub(super) fn current_revision(&self) -> nervix_models::CheckpointRevision {
-        nervix_models::CheckpointRevision::new(
-            nervix_models::CheckpointLineage::new(
-                self.state.installed_lineage.load(Ordering::SeqCst),
-            ),
-            self.current_lsm(),
-        )
+        CheckpointRevision::new(self.rows_lineage(), self.current_lsm())
     }
 
-    /// The newest revision of this state persisted on this node.
-    pub(super) fn persisted_lsm(&self) -> u64 {
-        self.state.last_persisted_lsm.load(Ordering::SeqCst)
+    /// The owner history that numbers the rows held here.
+    pub(super) fn rows_lineage(&self) -> CheckpointLineage {
+        CheckpointLineage::new(self.state.installed_lineage.load(Ordering::SeqCst))
     }
 
-    /// The announcements of every raise of the revision persisted on this node. A waiter
-    /// subscribes before it reads [`Self::persisted_lsm`].
-    pub(super) fn persisted_revisions(&self) -> watch::Receiver<u64> {
-        self.state.persisted.subscribe()
+    /// The newest revision persisted on this node, with the owner history it was saved in.
+    pub(super) fn last_persisted_revision(&self) -> CheckpointRevision {
+        self.state.saves.borrow().stored.revision
+    }
+
+    /// The newest revision of the rows held here that this node persisted, the one the state was
+    /// restored from included. `None` while it persisted only rows that another owner history
+    /// numbered, whose numbers say nothing about these.
+    pub(super) fn persisted_lsm(&self) -> Option<u64> {
+        let stored = self.state.saves.borrow().stored;
+        stored.number_in(self.rows_lineage())
+    }
+
+    /// The newest revision of the rows held here that this state's replicas were offered, or
+    /// started from, and `None` as for [`Self::persisted_lsm`].
+    pub(super) fn offered_lsm(&self) -> Option<u64> {
+        let offered = self.state.saves.borrow().offered;
+        offered.number_in(self.rows_lineage())
+    }
+
+    /// The announcements of every raise of what this node stored of the state and offered its
+    /// replicas. A waiter subscribes before it reads [`Self::persisted_lsm`] or
+    /// [`Self::offered_lsm`].
+    pub(super) fn save_progress(&self) -> watch::Receiver<SaveProgress> {
+        self.state.saves.subscribe()
     }
 
     /// Whether `other` reads the same state.
@@ -1079,6 +1155,20 @@ struct UsableSealedSnapshot {
 }
 
 impl MaterializedRelayStateOriginator {
+    /// Asks this state's checkpoint writer to save `revision` now, because something waits to see
+    /// it persisted. Everything asked for before a save starts shares that save.
+    pub(super) fn request_save(&self, revision: u64) {
+        let state = &self.read.state;
+        let awaited = CheckpointRevision::new(self.read.rows_lineage(), revision);
+        state.requested_save.send_if_modified(|requested| {
+            if awaited <= *requested {
+                return false;
+            }
+            *requested = awaited;
+            true
+        });
+    }
+
     /// Replaces only the immutable origin of an established key. Captured generations keep their
     /// original key handle, while the current membership publication advances as one generation.
     pub(super) fn rebind_key(
@@ -1461,29 +1551,65 @@ impl MaterializedRelayStatePersistence {
     }
 
     pub(super) fn last_persisted_revision(&self) -> nervix_models::CheckpointRevision {
-        nervix_models::CheckpointRevision::new(
-            nervix_models::CheckpointLineage::new(
-                self.read
-                    .state
-                    .last_persisted_lineage
-                    .load(Ordering::SeqCst),
-            ),
-            self.read.state.last_persisted_lsm.load(Ordering::SeqCst),
-        )
+        self.read.last_persisted_revision()
     }
 
-    pub(super) fn record_persisted(&self, revision: nervix_models::CheckpointRevision) {
-        let previous_revision = self.last_persisted_revision();
+    /// The saves something asks for ahead of the writer's interval.
+    pub(super) fn requested_saves(&self) -> RequestedSaves {
+        RequestedSaves {
+            read: self.read.clone(),
+            requested: self.read.state.requested_save.subscribe(),
+        }
+    }
+
+    /// Records that this node stored `revision`. `rows` is the owner history that numbered the
+    /// rows, read before they were captured: were it read later, a snapshot of another history
+    /// installed meanwhile would pass for stored.
+    pub(super) fn record_persisted(&self, revision: CheckpointRevision, rows: CheckpointLineage) {
+        let stored = SavedRevision { rows, revision };
         self.read
             .state
-            .last_persisted_lsm
-            .store(revision.lsm, Ordering::SeqCst);
+            .saves
+            .send_modify(|saves| saves.stored = stored);
+    }
+
+    /// The newest revision this node stored, unless the state's replicas were offered it already.
+    pub(super) fn unoffered_lsm(&self) -> Option<u64> {
+        let saves = *self.read.state.saves.borrow();
+        (saves.stored.revision > saves.offered.revision).then_some(saves.stored.revision.lsm)
+    }
+
+    /// Records that the state's replicas were offered the newest revision this node stored.
+    pub(super) fn record_offered(&self) {
         self.read
             .state
-            .last_persisted_lineage
-            .store(revision.lineage.raft_index(), Ordering::SeqCst);
-        if revision > previous_revision {
-            self.read.state.persisted.send_replace(revision.lsm);
+            .saves
+            .send_modify(|saves| saves.offered = saves.stored);
+    }
+}
+
+/// The saves of one materialized state that something waits for, as its checkpoint writer takes
+/// them.
+pub(super) struct RequestedSaves {
+    read: MaterializedRelayStateRead,
+    requested: watch::Receiver<CheckpointRevision>,
+}
+
+impl RequestedSaves {
+    /// Waits until a save is asked for that no save has served yet. A request the writer's last
+    /// save already covered asks for nothing more.
+    pub(super) async fn next(&mut self) {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            self.requested
+                .changed()
+                .await
+                .assured("the state this handle reads keeps the sender of its requests");
+            let requested = *self.requested.borrow_and_update();
+            let stored = self.read.state.saves.borrow().stored;
+            if !stored.covers(requested) {
+                return;
+            }
         }
     }
 }
@@ -1513,7 +1639,7 @@ impl MaterializedPublications {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use meticulous::ResultExt as _;
+    use futures_util::FutureExt as _;
     use nervix_models::{DomainName, ModelKind, ModelName, RelayName};
 
     use super::{
@@ -2183,6 +2309,132 @@ mod tests {
             .assured("a captured generation should seal");
         assert_eq!(sealed.descriptor.revision, captured.revision());
         assert!(sealed.descriptor.revision < originator.read().current_lsm());
+    }
+
+    /// A unit that took a row over, or gave one away, reads from this whether its node has stored
+    /// that and told its replicas. An owner whose history moves on goes on with the rows it saved,
+    /// so what it saved of them still counts. The rows of another owner, which a replica installs
+    /// in their place, are numbered on their own: an earlier save of a higher number holds none of
+    /// them.
+    #[test]
+    fn a_save_counts_for_the_rows_it_was_made_of() {
+        let executor = Executor::default();
+        let placement = test_placement("tenant_state");
+        let local = ClusterNodeName::parse("node-2").assured("the literal node name is valid");
+        let owner = ClusterNodeName::parse("node-1").assured("the literal node name is valid");
+        let state = Arc::new(ReplicatedMaterializedRelayState::new(
+            1,
+            placement.clone(),
+            timestamped_row(1).arrow_schema(),
+        ));
+        let replica = ReplicatedMaterializedRelayState::bind(
+            &state,
+            StateReplicationRoles::new(Some(owner), vec![local.clone()], 0),
+            Some(&local),
+            2,
+        );
+        let installer = replica
+            .installer
+            .assured("a replica installs its owner's snapshots");
+        let persistence = replica.persistence;
+        let read = persistence.read().clone();
+        let install = |lineage: CheckpointLineage, revision: u64| {
+            let mut snapshot =
+                RestoredMaterializedSnapshot::from_captured_generation(&executor, read.capture());
+            snapshot.lineage = lineage;
+            snapshot.revision = revision;
+            installer
+                .install(snapshot)
+                .assured("a newer revision of the owner's rows is installed");
+        };
+        let first = CheckpointLineage::new(3);
+        let later = CheckpointLineage::new(9);
+        assert_eq!(read.persisted_lsm(), Some(0));
+
+        install(first, 4);
+        assert_eq!(read.persisted_lsm(), None);
+        persistence.record_persisted(CheckpointRevision::new(first, 4), first);
+        assert_eq!(read.persisted_lsm(), Some(4));
+        assert_eq!(read.offered_lsm(), None);
+        assert_eq!(persistence.unoffered_lsm(), Some(4));
+        persistence.record_offered();
+        assert_eq!(read.offered_lsm(), Some(4));
+        assert_eq!(persistence.unoffered_lsm(), None);
+
+        placement.checkpoint_lineage.store(later);
+        assert_eq!(
+            (read.persisted_lsm(), read.offered_lsm()),
+            (Some(4), Some(4)),
+            "the rows are the same ones, whatever history their owner goes on in"
+        );
+        assert!(persistence.is_dirty());
+        persistence.record_persisted(CheckpointRevision::new(later, 4), first);
+        assert_eq!(
+            persistence.unoffered_lsm(),
+            Some(4),
+            "a later history offers the same rows again"
+        );
+        persistence.record_offered();
+
+        install(later, 2);
+        assert_eq!(
+            (read.persisted_lsm(), read.offered_lsm()),
+            (None, None),
+            "a save of other rows holds none of these, however high its number"
+        );
+    }
+
+    /// The writer saves ahead of its interval only for a revision that nothing has saved, and one
+    /// such save serves everything asked for before it.
+    #[nervix_primitives::test]
+    async fn a_save_is_asked_for_once_and_only_until_one_served_it() {
+        let placement = test_placement("tenant_state");
+        let state = Arc::new(ReplicatedMaterializedRelayState::new(
+            1,
+            placement.clone(),
+            timestamped_row(1).arrow_schema(),
+        ));
+        let assignment = ReplicatedMaterializedRelayState::bind(
+            &state,
+            StateReplicationRoles::owned_by(None),
+            None,
+            2,
+        );
+        let originator = assignment
+            .originator
+            .assured("branch-local state is authoritative in this process");
+        let persistence = assignment.persistence;
+        let mut requested = persistence.requested_saves();
+        let lineage = placement.checkpoint_lineage.current();
+        let mut is_asked_for = || requested.next().now_or_never().is_some();
+
+        for revision in [1, 2, 1] {
+            originator.request_save(revision);
+        }
+        assert!(is_asked_for(), "a revision nothing saved is asked for");
+        assert!(!is_asked_for(), "one save serves all three requests");
+
+        persistence.record_persisted(CheckpointRevision::new(lineage, 2), lineage);
+        originator.request_save(2);
+        assert!(!is_asked_for(), "a saved revision asks for nothing");
+
+        originator.request_save(3);
+        persistence.record_persisted(CheckpointRevision::new(lineage, 3), lineage);
+        assert!(
+            !is_asked_for(),
+            "a save that came first has served the request"
+        );
+
+        placement
+            .checkpoint_lineage
+            .store(CheckpointLineage::new(9));
+        originator.request_save(3);
+        assert!(
+            !is_asked_for(),
+            "the rows are saved, whatever history their owner goes on in"
+        );
+        originator.request_save(4);
+        assert!(is_asked_for(), "a change since is not");
     }
 
     #[nervix_primitives::test]

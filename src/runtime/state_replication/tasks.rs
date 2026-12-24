@@ -18,7 +18,7 @@
 
 use std::future::Future;
 
-use nervix_checkpoint_replication::SaveShare;
+use nervix_checkpoint_replication::{SaveDue, SaveShare};
 use nervix_primitives::sync::DropGuard;
 
 use super::{
@@ -46,6 +46,16 @@ impl SnapshotFailureReporter for crate::metrics::InferencerStateMetrics {
     fn failed(&self, runtime: &Runtime) -> bool {
         self.snapshot_failed(Instant::now(), runtime.state_snapshot_interval())
     }
+}
+
+/// Why a materialized relay's checkpoint writer saves the relay's records.
+enum RelaySaveCause {
+    /// The snapshot interval has passed.
+    Interval,
+    /// A sync asked for what the relay holds now, on this node and on the relay's replicas.
+    Sync(SaveDue),
+    /// The relay's unit waits to see a revision persisted.
+    Request,
 }
 
 /// When a checkpoint writer saves next: one snapshot interval after its previous save, or after it
@@ -609,10 +619,20 @@ impl Runtime {
     }
 
     /// Start the checkpoint writer of a materialized relay's records on this node, its owner or one
-    /// of its replicas, which writes them on every snapshot interval and once more when its
+    /// of its replicas, which writes them on every snapshot interval, at once when a sync asks for
+    /// it or the relay's unit waits to see a revision persisted, and once more when its
     /// [`CheckpointWriter`] tells it to: once its domain's stop has ended the relay's state task,
     /// which applies what the relay still delivers as it stops, and every other task that changes
     /// the records.
+    ///
+    /// A save for a sync is a regular one that comes early: it offers the replicas what it stored.
+    ///
+    /// A save the unit waits for only stores the records. The unit asks for one to confirm that it
+    /// forgot rows it gave away, and the copy its own replicas keep of such a row can be the last
+    /// one beside the row's new unit, whose replicas may still be catching up. So this save tells
+    /// the replicas nothing, and the regular ones fall due as if it had never been made. The next
+    /// of those, or the last write, offers the replicas what is stored by then. A save the unit
+    /// waits for that fails is not repeated: the next regular one stores the records.
     pub(in crate::runtime) fn spawn_materialized_stream_snapshot_task(
         &self,
         state: MaterializedRelayStatePersistence,
@@ -625,12 +645,14 @@ impl Runtime {
         let domain = state.read().placement().domain.clone();
         let saves = UnitSaves::default();
         let asked_executor = saves.executor(&executor);
+        // The writer listens before the unit that asks for saves starts, so it misses none of them.
+        let mut requested = state.requested_saves();
         Some(self.inner.state_snapshot_tasks.spawn_checkpoint_writer(
             &domain,
             RuntimeStateKind::MaterializedRelay,
             saves,
             move |last_write, mut asked| async move {
-                let save_and_offer =
+                let flush_latest_snapshot =
                     async |executor: &nervix_execution::Executor| {
                         if !state.is_dirty() {
                             return Ok(());
@@ -645,6 +667,7 @@ impl Runtime {
                             )
                             .await;
                         let last_persisted = state.last_persisted_revision();
+                        let rows = state.read().rows_lineage();
                         let sealed = state
                             .read()
                             .seal_held_after(
@@ -671,38 +694,59 @@ impl Runtime {
                         store
                             .publish_checkpoint_artifact(&placement, revision, sealed.artifact)
                             .await?;
-                        state.record_persisted(revision);
-                        runtime.announce_checkpoint(
-                            &placement, materialized.replication(), revision.lsm,
-                        );
+                        state.record_persisted(revision, rows);
                         Ok::<(), Report<RuntimePersistenceError>>(())
                     };
                 loop {
                     nervix_primitives::task::consume_budget().await;
                     parameters.borrow_and_update();
                     cadence.follow(runtime.state_snapshot_interval(), Instant::now());
-                    nervix_primitives::select! {
+                    // A regular save that is due comes first and serves what was asked for as well,
+                    // so however often a unit asks, its replicas hear of its records on time.
+                    let cause = nervix_primitives::select! {
+                        biased;
                         _ = last_write.arrived() => break,
-                        _ = parameters.changed() => {}
+                        _ = parameters.changed() => continue,
                         () = nervix_primitives::declare_timer!(cadence, "the materialized relay checkpoint writer saves the records once every state snapshot interval", sleep_until(cadence.due())) => {
-                            cadence.saved(Instant::now());
-                            if let Err(error) = save_and_offer(&executor).await {
-                                warn!(error = format!("{error:#}"), "failed to persist materialized relay snapshot");
-                            }
+                            RelaySaveCause::Interval
                         }
-                        due = asked.asked() => match save_and_offer(&asked_executor).await {
-                            Ok(()) => asked.saved(due),
-                            Err(error) => {
-                                warn!(error = format!("{error:#}"), "failed to persist materialized relay snapshot for a sync");
-                                asked.failed(due);
-                            }
-                        },
+                        due = asked.asked() => RelaySaveCause::Sync(due),
+                        () = requested.next() => RelaySaveCause::Request,
+                    };
+                    let executor = match &cause {
+                        RelaySaveCause::Interval => {
+                            cadence.saved(Instant::now());
+                            &executor
+                        }
+                        RelaySaveCause::Sync(_) => &asked_executor,
+                        RelaySaveCause::Request => &executor,
+                    };
+                    if let Err(error) = flush_latest_snapshot(executor).await {
+                        warn!(
+                            error = format!("{error:#}"),
+                            "failed to persist materialized relay snapshot"
+                        );
+                        if let RelaySaveCause::Sync(due) = cause {
+                            asked.failed(due);
+                        }
+                        continue;
+                    }
+                    match cause {
+                        RelaySaveCause::Interval => runtime.offer_stored_relay(&state),
+                        RelaySaveCause::Sync(due) => {
+                            runtime.offer_stored_relay(&state);
+                            asked.saved(due);
+                        }
+                        RelaySaveCause::Request => {}
                     }
                 }
                 let placement = state.read().placement().clone();
                 runtime.wait_for_slow_last_write(&placement).await;
-                match save_and_offer(&executor).await {
-                    Ok(()) => asked.leave_saved(),
+                match flush_latest_snapshot(&executor).await {
+                    Ok(()) => {
+                        runtime.offer_stored_relay(&state);
+                        asked.leave_saved();
+                    }
                     Err(error) => warn!(
                         error = format!("{error:#}"),
                         "failed to flush materialized relay snapshot during shutdown"
@@ -710,6 +754,17 @@ impl Runtime {
                 }
             },
         ))
+    }
+
+    /// Offer the replicas of a materialized relay the newest revision of its records that this node
+    /// stored, unless they were offered it already.
+    fn offer_stored_relay(&self, state: &MaterializedRelayStatePersistence) {
+        let Some(lsm) = state.unoffered_lsm() else {
+            return;
+        };
+        let materialized = state.read();
+        self.announce_checkpoint(materialized.placement(), materialized.replication(), lsm);
+        state.record_offered();
     }
 
     /// Start the checkpoint writer of a node's branch-aggregated state on the cluster node that

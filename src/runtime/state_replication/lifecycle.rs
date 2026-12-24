@@ -197,9 +197,10 @@ impl Runtime {
         self.inner.branch_lifecycle_installs.subscribe()
     }
 
-    /// Whether this node publishes the branch lifecycle `placement` places at `lsm`, or a newer one,
-    /// in the history of the run `placement` belongs to. A processor unit publishes the lifecycle it
-    /// restored at once, an entry point only once the lifecycle changes or a sync asks for it. The
+    /// Whether this node tells the replicas of the branch lifecycle `placement` places at `lsm`, or
+    /// of a newer one, in the history of the run `placement` belongs to. A processor unit tells them
+    /// of the lifecycle it restored, an entry point only once the lifecycle changes or a sync asks
+    /// for it. One that a unit saved for this node alone is not one they are told of yet, and the
     /// copy this node holds for a later owner is not one the run published.
     pub(in crate::runtime) fn publishes_branch_list(
         &self,
@@ -209,11 +210,11 @@ impl Runtime {
         let Some(lifecycle) = self.branch_lifecycle(placement) else {
             return false;
         };
-        let Some(published) = lifecycle.latest() else {
+        let Some(offered) = lifecycle.offered() else {
             return false;
         };
-        let published = published.revision();
-        published.lineage == placement.checkpoint_lineage.current() && published.lsm >= lsm
+        let offered = offered.revision();
+        offered.lineage == placement.checkpoint_lineage.current() && offered.lsm >= lsm
     }
 
     /// Store and publish the branch list `placement` places as the last reader of a suspended

@@ -465,8 +465,8 @@ impl SyncedServer {
         match self.state(unit, kind)?.as_ref() {
             ReplicatedState::BranchAggregated(state) => Some(state.current_revision()),
             ReplicatedState::BranchLru(state) => {
-                let published = state.latest()?;
-                Some(published.revision())
+                let newest = state.latest()?;
+                Some(newest.revision())
             }
             ReplicatedState::Deduplicator(state) => Some(CheckpointRevision::new(
                 state.placement.checkpoint_lineage.current(),

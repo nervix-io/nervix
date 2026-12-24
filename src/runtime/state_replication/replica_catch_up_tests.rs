@@ -1,7 +1,7 @@
 //! Layer: test harness.
 //! Owns: owner regressions for the round in which a replica task catches the branch states of an
 //! entity up: the requests a round sends its owner, the branches it fetches, and the branches it
-//! looks at again.
+//! looks at again; and for when a replica drops its copy of a branch its owner forgot.
 //! May depend on: runtime internals and an owner runtime the replica reaches in the same process.
 //! Must not know: the interconnect, production control-plane orchestration or edge protocols.
 
@@ -22,7 +22,11 @@ use super::{
     in_process_owner::{InProcessOwner, OwnerRequest},
     *,
 };
-use crate::runtime::branch_lifecycle_state::ChangedBranches;
+use crate::runtime::{
+    branch_lifecycle_state::{ChangedBranches, LifecycleReach},
+    branch_lru_state::decode_branch_lru_snapshot,
+    claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd},
+};
 
 const DEDUPLICATOR: &str = "dedup_orders";
 
@@ -167,8 +171,24 @@ impl<State> CaughtUpReplica<State> {
         self.owner.take_requests()
     }
 
-    /// What the owner offers of the entity's changes as it holds them now: its newest lifecycle and
-    /// how far its catalog reached.
+    /// Asks the owner for a lifecycle later than the replica's and installs the one it gets, as an
+    /// assigned replica does in a round.
+    async fn take_owners_lifecycle(&self) {
+        let held = self.lifecycle.latest().map(|held| held.revision());
+        let answer = self
+            .owner
+            .lifecycle_after(&self.branch_lru, held)
+            .await
+            .expect("the owner answers the replica");
+        if let Some((lifecycle, _charge)) = answer {
+            self.replica
+                .install_replica_branch_lru_snapshot(&self.branch_lru, &self.lifecycle, lifecycle)
+                .expect("the owner's lifecycle installs");
+        }
+    }
+
+    /// What the owner offers of the entity's changes as it holds them now: the lifecycle it tells its
+    /// replicas of and how far its catalog reached.
     fn owner_changes(&self) -> ChangedBranches {
         let owner = self
             .owner
@@ -176,7 +196,7 @@ impl<State> CaughtUpReplica<State> {
             .branch_lifecycle(&self.branch_lru)
             .expect("the owner keeps the entity's lifecycle");
         ChangedBranches {
-            lifecycle: owner.latest().map(|held| held.revision()),
+            lifecycle: owner.offered().map(|offered| offered.revision()),
             catalog: owner.catalog().cursor(),
         }
     }
@@ -552,6 +572,45 @@ async fn an_announced_branch_is_fetched_while_the_catalog_cannot_be_read() {
         fetches_announced_branch,
         "an announcement this node could not acknowledge yet is kept for the next round"
     );
+}
+
+/// A replica drops its copy of a branch with the first lifecycle that no longer names it. A unit
+/// that gave the branch's key away stores such a lifecycle before it confirms the forget, and the
+/// replica's copy can be the only one left beside the key's new owner then. So the replica keeps it
+/// until the unit's next regular save, whose lifecycle its owner tells it of.
+#[nervix_primitives::test]
+async fn a_replica_keeps_its_copy_of_a_forgotten_branch_until_the_owners_next_regular_save() {
+    let replica = CaughtUpReplica::new(2);
+    let [kept, forgotten] = [0, 1].map(|index| replica.owned_placement(index));
+    let without_forgotten = branch_lifecycle_snapshot(LIFECYCLE + 1, &replica.branches[..1]);
+
+    let mut save = ClaimedLifecycleSave::default();
+    save.start(
+        &replica.owner.runtime,
+        replica.branch_lru.clone(),
+        without_forgotten.lsm,
+        decode_branch_lru_snapshot(&without_forgotten.payload).expect("the lifecycle decodes"),
+        LifecycleReach::Node,
+    );
+    let saved = save.until_ended().await;
+    assert!(
+        matches!(saved, Some(LifecycleSaveEnd::Stored { .. })),
+        "the owner stores the lifecycle its forget waits for, found {saved:?}"
+    );
+    replica.take_owners_lifecycle().await;
+    assert!(
+        replica.lifecycle.passive_checkpoint(&forgotten).is_some(),
+        "the replica dropped a copy that may be the only one left beside the key's new owner"
+    );
+
+    replica
+        .owner
+        .runtime
+        .persist_branch_lru_snapshot(replica.branch_lru.clone(), without_forgotten)
+        .expect("the owner's regular save stores its lifecycle");
+    replica.take_owners_lifecycle().await;
+    assert_eq!(replica.lifecycle.passive_checkpoint(&forgotten), None);
+    assert!(replica.lifecycle.passive_checkpoint(&kept).is_some());
 }
 
 /// A runtime with a state store in `directory`, as each node of a cluster has.
