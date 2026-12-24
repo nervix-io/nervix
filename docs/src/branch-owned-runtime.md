@@ -67,6 +67,31 @@ the domain accepted. It turns to the table only when the owner's node has left t
 own node's transport has stopped: no answer can come then, and the change that waits for the route
 is what installs the owner's successor.
 
+A processor unit keeps asking in such a change as well, unless the change also gives the partition
+to another owner. The node turns to the next owner only after the parts the change stops have
+delivered what they hold, so until then a unit asks the former one. That owner may be gone, or it
+may have made the change already and no longer answer for the partition, while the change waits for
+the very record the unit asks about. The node therefore notes who keeps each partition next before
+it stops anything. Once the former owner fails to answer, the first of these that applies decides
+about the record:
+
+1. The copy of the branch table this node holds from the former owner names the branch. The record
+   runs in that branch.
+2. The next owner keeps the partition already. Its table decides: the record runs in the branch it
+   names, or is refused.
+3. The node's copy is complete and does not name the branch. The branch ended, since an owner tells
+   every node it reaches of a branch before the branch's first record travels, so the record is
+   refused.
+4. The node holds no copy and can read no table. A unit that leaves the node refuses the record,
+   because whatever could still answer comes only after the unit has ended. A unit that stays asks
+   again.
+
+A refused record is reported, never dropped, so its source sends it again. For a record that runs,
+the node tells the next owner once that the branch is active, since the next owner goes on with the
+branch's idle lifetime. An owner that does not keep the partition yet cannot note it, and the
+lifetime then goes on from what the former owner last heard. When the partition or its epoch ends
+with the change, nobody is told.
+
 The
 [repository rule](https://github.com/nervix-io/nervix/blob/main/AGENTS.md#a-branch-owns-its-runtime)
 defines the ownership and partition contracts.

@@ -4,8 +4,9 @@
 //! Layer: data plane.
 //! - **Owns.** Stopping the outgoing runtime of one swapped entity on this node, moving its relay
 //!   consumer registrations to the incoming plan, and starting the entity's replacement where it
-//!   runs. The swap calls the stops of generators, reingestors and processors in the order rows
-//!   flow, and starts their replacements once it holds every relay it has to hold.
+//!   runs. The swap calls the stops of generators and reingestors, and of the processors whose rows
+//!   reach a relay it holds, in the order rows flow. It starts every replacement once it holds
+//!   all its relays.
 //! - **Depends on.** The installed domain execution, the desired execution revision and the task
 //!   supervisors of each entity kind.
 //! - **Must not know.** Placement decisions, connector drivers or the schedule's other entities.

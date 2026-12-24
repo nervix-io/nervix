@@ -280,6 +280,14 @@ impl RunStanding {
             Self::Unknown | Self::Answering | Self::Unrecorded(_) => false,
         }
     }
+
+    /// Whether probes have failed without a break for the whole interval.
+    pub const fn is_silent(self) -> bool {
+        match self {
+            Self::Silent => true,
+            Self::Unknown | Self::Answering | Self::Unrecorded(_) | Self::Failing => false,
+        }
+    }
 }
 
 /// A change to what is recorded about one run that this node's probes of it call for.

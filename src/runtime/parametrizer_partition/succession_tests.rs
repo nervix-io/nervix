@@ -26,6 +26,7 @@ use nervix_primitives::{
 use nonzero_ext::nonzero;
 
 use super::{
+    succession::NamedPartitionSuccessions,
     tests::{at, tenant},
     *,
 };

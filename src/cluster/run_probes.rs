@@ -162,26 +162,44 @@ impl<'a> PresentRunsWatcher<'a> {
     }
 }
 
-/// Resolves once `probes` cannot reach the run that `node`'s record names: the latest probe of
-/// that run failed, however long probes have failed since. A run that no probe has decided about,
-/// and a node the probes do not follow, never resolve it. Its caller keeps a sender of `probes`
-/// for as long as it waits.
+/// What this node's probes must have found of a run before a wait for it ends.
+#[derive(Clone, Copy)]
+enum RunAbsence {
+    /// The latest probe of the run failed, however long probes have failed since.
+    Unreachable,
+    /// Every probe of the run failed for the whole node-unavailability interval.
+    Silent,
+}
+
+impl RunAbsence {
+    const fn is_found_by(self, standing: RunStanding) -> bool {
+        match self {
+            Self::Unreachable => standing.is_unreachable(),
+            Self::Silent => standing.is_silent(),
+        }
+    }
+}
+
+/// Resolves once `probes` found `absence` of the run that `node`'s record names. A run that no
+/// probe has decided about, and a node the probes do not follow, never resolve it. Its caller
+/// keeps a sender of `probes` for as long as it waits.
 ///
-/// Only a probe's result makes a run unreachable, and each result, like each change of the
-/// interval, changes `probes`, so the wait needs no timer. It subscribes before it reads, so a
-/// result recorded while it starts is not missed.
-async fn until_followed_run_unreachable(
+/// Each result, like each change of the interval, changes `probes`, and a run whose probes fail
+/// goes on being probed. A failed probe therefore decides each absence, and the wait needs no
+/// timer. It subscribes before it reads, so a result recorded while it starts is not missed.
+async fn until_followed_run_absent(
     mut probes: watch::Receiver<RunProbes>,
     interval: &ArcSwap<Duration>,
     node: &ClusterNodeName,
+    absence: RunAbsence,
 ) {
     loop {
         nervix_primitives::task::consume_budget().await;
-        let unreachable = probes
-            .borrow_and_update()
-            .followed_standing(node, Instant::now(), **interval.load())
-            .is_unreachable();
-        if unreachable {
+        let standing =
+            probes
+                .borrow_and_update()
+                .followed_standing(node, Instant::now(), **interval.load());
+        if absence.is_found_by(standing) {
             return;
         }
         probes
@@ -200,10 +218,20 @@ pub(crate) struct RunProbesWatch {
 }
 
 impl RunProbesWatch {
-    /// Resolves once this node's own probes cannot reach the run that `node`'s record names, as
-    /// [`until_followed_run_unreachable`] decides.
+    /// Resolves once this node's own probes cannot reach the run that `node`'s record names: the
+    /// latest probe of it failed, however long probes have failed since.
     pub(crate) async fn until_unreachable(&self, node: &ClusterNodeName) {
-        until_followed_run_unreachable(self.probes.subscribe(), &self.interval, node).await;
+        self.until_absent(node, RunAbsence::Unreachable).await;
+    }
+
+    /// Resolves once every probe this node sent the run that `node`'s record names has failed for
+    /// the whole node-unavailability interval, the evidence by which this node rules a run lost.
+    pub(crate) async fn until_silent(&self, node: &ClusterNodeName) {
+        self.until_absent(node, RunAbsence::Silent).await;
+    }
+
+    async fn until_absent(&self, node: &ClusterNodeName, absence: RunAbsence) {
+        until_followed_run_absent(self.probes.subscribe(), &self.interval, node, absence).await;
     }
 }
 

@@ -695,9 +695,9 @@ impl RemoteDispatcher {
     ///
     /// Nothing but the delivery's own outcome ends it: its receiver admitting or refusing it, its
     /// receiver leaving the cluster or its run ending, its route changing, the relay owner that
-    /// sends it leaving this node while this node cannot reach its receiver, or `deadline`, the
-    /// delivery's admission bound, passing. A receiver that is slow or applies backpressure holds
-    /// the delivery back for as long as that takes.
+    /// sends it leaving this node while its receiver answers none of this node's probes, or
+    /// `deadline`, the delivery's admission bound, passing. A receiver that is slow or applies
+    /// backpressure holds the delivery back for as long as that takes.
     pub(super) async fn dispatch_admitted_relay_payload(
         &self,
         node_id: &ClusterNodeName,
@@ -1130,9 +1130,12 @@ impl RemoteDispatcher {
     }
 
     /// Resolves once a delivery of `kind` to `node_id` along `route` comes from a relay owner that
-    /// a forced swap ends, and this node cannot reach `node_id`. The routes of such an owner stay
-    /// open while it hands on what it holds, so nothing else ends the delivery while membership
-    /// still lists the node.
+    /// a forced swap ends, and `node_id` has failed this node's probes for the whole
+    /// node-unavailability interval. The routes of such an owner stay open while it hands on what
+    /// it holds, so nothing else ends the delivery while membership still lists the node.
+    ///
+    /// Fewer failed probes do not end it. The owner may leave because its own node was frozen, and
+    /// the first probe that node sends after it wakes can fail although `node_id` runs on.
     ///
     /// A producer's delivery to an owner never resolves this. The swap ends the route to an owner
     /// it replaces right after it withdraws it, and the delivery then follows its unit to the owner
@@ -1145,7 +1148,8 @@ impl RemoteDispatcher {
     ) {
         match kind {
             RelayPayloadKind::Routed | RelayPayloadKind::SubscriptionFanout => {
-                self.receiver_route_withdrawn(node_id, route).await;
+                route.route_withdrawn().await;
+                self.run_probes.until_silent(node_id).await;
             }
             RelayPayloadKind::Ingress => std::future::pending().await,
         }

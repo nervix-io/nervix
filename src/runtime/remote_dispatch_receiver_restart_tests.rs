@@ -7,8 +7,9 @@
 //!   one the earlier run may have admitted ends as indeterminate, and neither waits for an answer
 //!   that no run can give. Likewise a delivery whose owner failover replaced while membership still
 //!   lists it: it waits for no answer once this node cannot reach that owner, and takes the owner's
-//!   answer while this node can. So does a delivery of a relay owner that leaves this node, whose
-//!   routes stay open until it ended. It also owns the Deloxide lane's entry points for the
+//!   answer while this node can. A delivery of a relay owner that leaves this node, whose routes
+//!   stay open until it ended, waits longer: until its receiver has failed this node's probes for
+//!   the whole node-unavailability interval. It also owns the Deloxide lane's entry points for the
 //!   interrupted-body and cancelled-grant tests, which start the deadlock detector before the
 //!   fixture binds its transports.
 //! - **Depends on.** Production remote dispatch over authenticated loopback transports, the
@@ -593,6 +594,23 @@ fn probe_receiver(fixture: &RestartingReceiver, incarnation: u64, answer: &Healt
     cluster.record_run_probe(receiver, recorded, answer, Instant::now());
 }
 
+/// As [`probe_receiver`], with every probe of that run failing for the whole node-unavailability
+/// interval of `fixture`'s sender.
+fn silence_receiver(fixture: &RestartingReceiver, incarnation: u64) {
+    let receiver = &fixture.sender.receiver;
+    let recorded = Some(ClusterNodeIncarnation::new(incarnation));
+    let cluster = &fixture.sender.dispatcher.cluster;
+    cluster.follow_member_runs(&BTreeMap::from([(receiver.clone(), recorded)]));
+    let interval = cluster.node_unavailability_timeout();
+    let now = Instant::now();
+    for age in [interval, interval / 2, Duration::ZERO] {
+        let failed_at = now
+            .checked_sub(age)
+            .expect("the test host has run for longer than the interval");
+        cluster.record_run_probe(receiver, recorded, &HealthProbeAnswer::Failed, failed_at);
+    }
+}
+
 /// A channel to a relay unit's owner, and what withdraws its route from that owner, as a forced swap
 /// that moves the owner does.
 fn owner_route() -> (CancellationToken, StdArc<RelayOutboundSlot>) {
@@ -753,11 +771,11 @@ fn leaving_owner(fixture: &RestartingReceiver) -> (CancellationToken, RelaySende
 
 /// A relay owner that leaves this node hands on what it holds along routes that stay open, so a
 /// delivery to a node that membership lists and that answers nothing would last as long as its
-/// admission bound. It ends once the forced swap withdrew the owner's receivers and this node's own
-/// probes cannot reach that node. Nothing of it was sent, so its position on the channel is free
-/// again.
+/// admission bound. It ends once the forced swap withdrew the owner's receivers and that node has
+/// failed this node's own probes for the whole node-unavailability interval. Nothing of it was
+/// sent, so its position on the channel is free again.
 #[nervix_primitives::test]
-async fn a_leaving_owners_delivery_ends_once_this_node_cannot_reach_its_receiver() {
+async fn a_leaving_owners_delivery_ends_once_its_receiver_stays_silent() {
     let (fixture, run) = RestartingReceiver::start(8).await;
     // The receiver answers nothing more, and membership still lists it.
     run.stop().await;
@@ -765,13 +783,13 @@ async fn a_leaving_owners_delivery_ends_once_this_node_cannot_reach_its_receiver
     let receiver = &sender.receiver;
     let replacing = async {
         withdrawing.cancel();
-        probe_receiver(&fixture, 1, &HealthProbeAnswer::Failed);
+        silence_receiver(&fixture, 1);
     };
     let (delivered, ()) = timeout(HANG_GUARD, async {
         tokio::join!(sender.clone().deliver(), replacing)
     })
     .await
-    .expect("the receiver this node cannot reach ends the delivery");
+    .expect("the silent receiver ends the delivery");
     let error = delivered.expect_err("the receiver admitted nothing");
     assert!(
         matches!(
@@ -792,20 +810,25 @@ async fn a_leaving_owners_delivery_ends_once_this_node_cannot_reach_its_receiver
 }
 
 /// The swap withdraws the receivers of an owner that leaves this node before that owner hands on
-/// what it holds, and a receiver this node reaches takes its batch all the same.
+/// what it holds, and a receiver that runs takes its batch all the same. It does so even when the
+/// latest probe of it failed, as the first probe can that this node sends after it was frozen.
+#[rstest::rstest]
+#[case::answered_its_latest_probe(true)]
+#[case::failed_its_latest_probe(false)]
 #[nervix_primitives::test]
-async fn a_leaving_owners_delivery_reaches_a_receiver_this_node_can_reach() {
+async fn a_leaving_owners_delivery_reaches_a_receiver_that_runs(#[case] answered: bool) {
     let (fixture, mut run) = RestartingReceiver::start(8).await;
     let (withdrawing, sender) = leaving_owner(&fixture);
     withdrawing.cancel();
-    probe_receiver(
-        &fixture,
-        1,
-        &HealthProbeAnswer::Answered(ClusterNodeIdentity::new(
+    let answer = if answered {
+        HealthProbeAnswer::Answered(ClusterNodeIdentity::new(
             sender.receiver.clone(),
             ClusterNodeIncarnation::new(1),
-        )),
-    );
+        ))
+    } else {
+        HealthProbeAnswer::Failed
+    };
+    probe_receiver(&fixture, 1, &answer);
     let delivery = spawn(sender.deliver());
     assert_eq!(run.admit_next().await.sequence, 0);
     assert_admitted(delivery).await;
@@ -823,7 +846,7 @@ async fn a_withdrawn_owner_does_not_end_a_producers_delivery_before_its_route_en
     run.stop().await;
     let (withdrawing, sender) = leaving_owner(&fixture);
     withdrawing.cancel();
-    probe_receiver(&fixture, 1, &HealthProbeAnswer::Failed);
+    silence_receiver(&fixture, 1);
     let gives_up = |kind: RelayPayloadKind| {
         sender
             .dispatcher

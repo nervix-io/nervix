@@ -2212,9 +2212,14 @@ buffered batch starts fan-out, the batch waits for the swap and then fans out al
 swap published. A coordinated hold that waits for relays to empty holds producers only, so the
 drain completes by delivering what the owner buffered rather than refusing it. In particular, an
 attached sibling on the old destination cannot acknowledge a batch while another attached consumer
-moves to a new destination before the owner selected routes for that batch. A routed delivery that
-reaches a node while that node's swap holds its partition still fails its record acknowledgements:
-it holds the sending owner's permit, and two nodes swapping at once must not wait for each other.
+moves to a new destination before the owner selected routes for that batch.
+
+A routed delivery that reaches a node while that node's swap replaces a consumer of the relay waits
+there, already admitted, and then goes to the replacement. One that reaches a node while that node's
+swap holds its partition still fails its record acknowledgements: the owner's next batch of the
+branch would wait behind it under the owner's permit, and two nodes swapping at once must not wait
+for each other. [The holds of a schedule
+swap](data-plane-concurrency.md#the-holds-of-a-schedule-swap) describes both.
 
 The receiver decides admission before it hands the batch to the runtime consumers of the relay, and
 it hands the batch to the consumers that run on the node at that moment. An owner routes an attached
@@ -2241,8 +2246,10 @@ reachable former destination can still settle deliveries it had begun receiving.
 When forced recovery takes the owner itself from a node that still runs, the swap there keeps that
 owner's routes open until the owner has handed on what its buffer holds. It withdraws every
 destination of those routes first, the nodes of the relay's consumers and those of its subscribers.
-A delivery to one of them ends in the same way once the node's own probes cannot reach the
-destination, so the owner's end never waits for a node that only membership still lists.
+A delivery to one of them ends in the same way once the destination has failed the node's own probes
+for `NODE_UNAVAILABILITY_TIMEOUT`, so the owner's end never waits for a node that only membership
+still lists. Fewer failed probes do not end it: a node that wakes after it was frozen may see its
+first probes fail although no other node is gone, and what its owner holds would be lost.
 
 A routed batch that carries record acknowledgements and finds no attached consumer of its relay on
 the receiving node fails those acknowledgements. Its admission stands, so the transport does not
@@ -2295,6 +2302,15 @@ the count of work a follower still owns for a draining branch, requests that tak
 drained place, and withdrawal of a request whose entry point stopped. These shapes allow the
 draining and waiting rules to use the same request path when those rules are enabled. The
 ownership-handoff poll interval supplies the retry cadence after an owner becomes unavailable.
+
+A schedule can give a partition to another owner. A node that changes to that schedule goes on
+asking the former owner until the parts it stops have delivered what they hold, and turns to the
+next one after that. Meanwhile a processor unit's request to the former owner can fail, because that
+owner left, or because it runs the new schedule already and refuses a partition it no longer owns.
+Where the node's own view does not name the branch, it then reads the next owner's pages, without
+taking them for its view. For a record it lets run, it sends the next owner one activity report,
+which it does not repeat when it fails. [Branch-Owned Runtime](branch-owned-runtime.md) describes
+what decides about the record.
 
 ## Membership, Consensus, And Bulk Transfer
 
@@ -3106,14 +3122,15 @@ Materialized installation refuses a lower revision, fence or branch generation b
 live rows. Transport decoding and the snapshot container remain owned by their existing engines;
 this publication introduces no wire or stored-container variant.
 
-A materialized dependency reader observes its selected unit's delivery fence before reading local
-state or requesting remote state; a sibling unit's fence leaves its read available. The reader may
-observe the committed destination just before that node activates its prepared state, or the
-previous destination just after it leaves the assignment. A
-rejected, absent, or not-ready snapshot description in this handoff window means the dependency has
-no available record for that read. The dependency policy then waits, skips, or supplies its declared
-default; `REQUIRED WAIT` retains the batch and retries after routing, state, or bounded poll progress.
-Execution failures and transport failures remain errors.
+A materialized dependency reader looks whether a hold keeps reads of its selected unit's state back
+before it reads local state or requests remote state; a hold of a sibling unit leaves its read
+available. [Dispatch-gate engagement](data-plane-concurrency.md#dispatch-gate-engagement) states
+which holds keep such reads back. The reader may observe the committed destination just before that
+node activates its prepared state, or the previous destination just after it leaves the assignment.
+A rejected, absent, or not-ready snapshot description in this handoff window means the dependency
+has no available record for that read. The dependency policy then waits, skips, or supplies its
+declared default; `REQUIRED WAIT` retains the batch and retries after routing, state, or bounded
+poll progress. Execution failures and transport failures remain errors.
 
 Generator scans describe their selected source owner on every occurrence. They retain one
 verified decoded generation and fetch bytes only when the owner, placement or complete sealed

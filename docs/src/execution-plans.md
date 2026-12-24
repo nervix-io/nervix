@@ -626,29 +626,40 @@ schedule the domain runs:
   it. Each finishes the work in its hands into relays nobody holds yet. An ingestor unit whose rows
   reach no relay the swap holds stops under the swap's hold, so its intake ends no sooner than the
   swap needs.
-- Then the swap goes through the relays it holds and the reingestors, processors and emitters it
-  replaces or moves, in the order rows flow through them, and takes each in its turn. Before such a
-  part stops, the swap holds the part's input relays and waits for what entered them. The part then
-  ends where it runs: it takes the input it already received and delivers what it holds into relays
-  the swap does not hold yet, through its routes, through every error arm that sends, and through a
-  correlator's timeouts. A processor hands over its branches as it ends, with the rows that wait
-  there for materialized state. An emitter writes what it holds to its sink within the time a
-  domain's drain has, or fails the swap and keeps what it holds.
-- A relay whose owner leaves the node with the swap is given up in the same order. Once the swap
-  holds the relay, its owner here passes on what its buffer holds, which includes what a part that
-  stopped before it delivered last. The relay's readers still run then, so nothing waits for the
-  swap, and the owner ends. A relay whose partition count changes ends every owner it has here in
-  the same way.
-- Once it holds every relay, the swap force-flushes the domain and replaces the rest of what it
-  changes. The replacement of a processor starts last, once nothing else of the swap can fail: it
-  takes over branches that can hold rows, and would write them into relays the swap still holds if
-  it had to end again.
+- Then the swap goes through its relays and the parts it replaces or moves in stages, in the order
+  rows flow. A stage holds its relays together and waits for what already entered them. After that
+  it stops its parts. A relay belongs to the stage after the last one in which something still
+  delivers into it. That is a part an earlier stage stops, and also a node the swap leaves in place,
+  which goes on handing on the rows it took from a relay of an earlier stage.
+- When the owner of a relay leaves the node with the swap, it ends in the stage that holds the
+  relay, before any part of that stage stops. It first hands on what its buffer holds, and with it
+  what a part of an earlier stage delivered last. Every reader of the relay here still runs then. A
+  relay whose partition count changes ends every owner it has here in the same way.
+- A stage stops the reingestors the swap replaces or moves that read its relays, and the processors
+  and emitters among them whose rows can reach a relay the swap holds. Such a part takes the input
+  it already received and delivers what it holds, through its routes, through every error arm that
+  sends and through a correlator's timeouts, into relays of later stages. A processor hands over its
+  branches as it ends, with the rows that wait there for materialized state. An emitter has the time
+  a domain's drain has to write what it holds to its sink. One that needs longer keeps what it
+  holds, and the swap fails. Where the error arms of a stopped part batch records for a relay whose
+  owner leaves the node, the swap also waits until those records are in the relay.
+- Once every stage is done, the swap force-flushes the domain and replaces the rest of what it
+  changes. A processor or emitter whose rows reach no held relay ends only now, so its input is
+  without a reader no longer than its own replacement takes. The replacement of a processor starts
+  last, once nothing else of the swap can fail: it takes over branches that can hold rows, and would
+  write them into relays the swap still holds if it had to end again. Only a WASM processor whose
+  guest state the change resets starts in its turn, because its running units apply the reset.
 
-A domain's graph has no loops, so this order always exists, and no stop waits for a hold its own
-swap engaged. That matters most when nothing emptied the domain before the swap, as a planned move
-or an alteration does: when a node learns that failover took its work although it still runs, and
-when a node applies a change again after a try that failed. A row that a processor holds with `FLUSH
-EACH 1h` then leaves when the swap stops the processor, and arrives once.
+A domain's graph has no loops, so this order always exists, and no part the swap stops delivers into
+a relay the swap already holds. That matters most when nothing emptied the domain before the swap,
+as a planned move or an alteration does: when a node learns that failover took its work although it
+still runs, and when a node applies a change again after a try that failed. A row that a processor
+holds with `FLUSH EACH 1h` then leaves when the swap stops the processor, and arrives once.
+
+The stages come from the schedule the domain runs and from the change alone. Nodes that change from
+the same schedule therefore go through the same stages, also where nothing ends on them. [Data-Plane
+Concurrency](data-plane-concurrency.md#the-holds-of-a-schedule-swap) describes why no two nodes that
+swap at once wait for each other, what each hold keeps back and how long a swap waits for it.
 
 A part the swap replaces or moves stops under the state identity the new revision gives it, so the
 last branch snapshot it writes is the one its replacement reads. An ingestor whose unit layout
@@ -749,11 +760,12 @@ issues their originator again, so every unit reads under the new layout with aut
 offsets.
 
 The affected relay gates remain closed through publication. An already buffered owner batch takes
-its permit before fan-out: it finishes under the prior consumer set if admitted before the fence,
-or waits for the swap and fans out to the published consumer set. A producer whose batch finds the
-owner's buffer full waits for room before it takes its permit, so the fence never waits for a
-producer that waits for the owner, whose next fan-out waits for the swap. A node that tries a
-failed swap again while records are still in motion therefore reaches its swap at once.
+its permit before fan-out: it finishes under the prior consumer set if admitted before the fence, or
+waits for the swap and fans out to the published consumer set. Only an owner that ends with the swap
+hands its batches on under the hold. A producer whose batch finds the owner's buffer full waits for
+room before it takes its permit, so the fence never waits for a producer that waits for the owner,
+whose next fan-out waits for the swap. A node that tries a failed swap again while records are still
+in motion therefore reaches its swap at once.
 
 A forced ownership change additionally identifies the input relays of its reassigned nodes. Once
 their local dispatch gates close, installation retires the preceding channel generation of each
@@ -761,8 +773,9 @@ selected relay whose owner or remote-consumer routes change, before waiting for 
 permits. It leaves the preceding routes published and creates no successor channel until normal
 post-swap publication. A dispatch already using a retired channel cancels its unresolved remote
 admission; another destination or branch selected during the fence cannot open a fresh delivery
-under the preceding routes. Unchanged routing and completed planned handoffs retain their ordinary
-drain path.
+under the preceding routes. The routes of an owner that leaves this node with the swap stay open
+until the owner has handed on along them what it holds. Unchanged routing and completed planned
+handoffs retain their ordinary drain path.
 
 The decision requires an actual execution-owner change: retained recovery metadata on a later
 replica-only assignment change does not retire delivery channels.

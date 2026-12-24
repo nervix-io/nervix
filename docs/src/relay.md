@@ -382,7 +382,7 @@ Operationally that means:
 - an owner batch that starts fan-out while a schedule swap fences its consumer routes waits for the
   swap and fans out along the routes it published; fan-out already holding a dispatch permit
   finishes before those routes change, and an owner the swap ends hands on every batch its buffer
-  holds before any of the relay's consumers stops
+  holds before any of the relay's consumers on its node stops
 - an acknowledgement a receiver returns after the sending node restarted names that node's earlier
   run, so the restarted node rejects it and its own records stay pending until their own
   acknowledgements resolve; see
