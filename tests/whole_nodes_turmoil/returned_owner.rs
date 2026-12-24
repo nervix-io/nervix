@@ -1,0 +1,355 @@
+//! The whole-node check of a replica whose acknowledgement of a stored copy never reached the owner.
+//! The link between the two breaks for so long that each drops the other from its live members, which
+//! ends the acknowledgement. The owner offers each revision once and has no newer one to offer, so
+//! it learns of the copy only because the replica acknowledges it again once the owner is back.
+//!
+//! Outside the layer order: a harness. It may name any layer, and no product code may name it.
+//!
+//! - **Owns.** The graph whose WASM processor saves a guest checkpoint after every record, its
+//!   placement on two nodes, and the plan that loses the acknowledgement of one checkpoint.
+//! - **Depends on.** The whole-node fixture's faults, the harness controls of gossip and of a
+//!   replica's acknowledgements, the checked-in counting guest, and client sessions.
+//! - **Must not know.** How a replica acknowledges a copy or what the owner records of it.
+
+use std::{
+    io,
+    num::{NonZeroU32, NonZeroU64},
+    path::Path,
+    time::Duration,
+};
+
+use arrow_array::{Int64Array, RecordBatch, StringArray};
+use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_client_core::{Client, ProducerOutcome};
+use nervix_client_wire::StateInspectionResult;
+use nervix_models::{
+    ClientProducerLimits, ClusterNodeName, ParseAsType, SchemaField, WasmCheckpointStage,
+    WasmCheckpointState,
+};
+use nervix_primitives::{
+    sync::StdArc,
+    task::{AbortOnDropHandle, consume_budget, spawn},
+    time::{sleep, timeout},
+};
+use nervix_server::ConfiguredFaultInjection;
+
+use super::{
+    Fault, FaultRequest, NODES, POLL, READY, SemanticTrace, WORKSPACE, command, domain, host_name,
+    mpsc, request, wait_for_status_line,
+};
+
+/// The directory whose guest counts the records of its branch and saves that count after each. The
+/// chaos suite uploads the same file, and `just test-chaos-wasm-fixture` holds it to the guest ABI.
+const COUNTING_GUEST: &str = "scripts/chaos/fixtures/wasm/processors";
+
+/// A counting guest that saves one checkpoint after every record. The guest declares the fields of
+/// its record and the name of the relay it emits to.
+const COUNTING_GRAPH: &str = "
+    CREATE SCHEMA event (
+        event_id STRING, branch_name STRING, sequence I64, branch_index I64, dedup_key STRING,
+        content STRING
+    );
+    CREATE SCHEMA counted_event (
+        event_id STRING, branch_name STRING, sequence I64, branch_index I64, dedup_key STRING,
+        content STRING, branch_count I64
+    );
+    CREATE SCHEMA tenant_branch ( branch_name STRING );
+    CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 1h MAX BRANCHES 16 EVICT LRU;
+    CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+    CREATE RELAY chaos_counted SCHEMA counted_event PARAMETRIZED BY by_tenant;
+    CREATE CLIENT PRODUCER INGESTOR event_in FROM SCHEMA event
+        MODE ACK SEQUENTIAL ACK TIMEOUT 10m RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET branch_name = message.branch_name
+        FLUSH IMMEDIATE;
+    CREATE WASM PROCESSOR counter FROM events
+        USING RESOURCE counting_guest VERSION 1 FILE 'branch-counter.wat'
+        MAX FUEL 100000000 MAX MEMORY 16MiB MAX TABLE ELEMENTS 0
+        PARAMETRIZED BY by_tenant
+        TO chaos_counted
+            SET event_id = event_id, branch_name = branch_name, sequence = sequence,
+                branch_index = branch_index, dedup_key = dedup_key, content = content,
+                branch_count = branch_count
+        ON REJECTED STATE PRESERVE;
+";
+
+/// How long the plan lets the replica store everything that was on its way to it, before the link
+/// breaks and once an acknowledgement ended: several round trips and synchronizations.
+const SETTLE: Duration = Duration::from_secs(3);
+
+/// How long an exchange of gossip with the owner waits before it fails while the plan blocks it.
+const GOSSIP_DELAY: Duration = Duration::from_secs(5);
+
+/// How soon the owner must count the copy once the two nodes can reach each other again. Membership
+/// lists the owner again with its next health round, and the acknowledgement then sets out at once.
+const RETURN_BOUND: Duration = Duration::from_secs(30);
+
+/// The revision of the guest checkpoint whose acknowledgement the plan loses: the second record's.
+const LOST_REVISION: u64 = 2;
+
+pub(super) async fn returned_owner_plan(
+    trace: SemanticTrace,
+    sessions: [&Client; NODES.len()],
+    faults: &mpsc::Sender<FaultRequest>,
+    pauses: &ConfiguredFaultInjection,
+    leader: &ClusterNodeName,
+) -> io::Result<()> {
+    let coordinator = host_name(leader)?;
+    let mut others = NODES.into_iter().filter(|name| *name != coordinator);
+    let (Some(owner), Some(replica), None) = (others.next(), others.next(), others.next()) else {
+        return Err(io::Error::other(format!(
+            "the leader {leader} is not one of the three simulated nodes"
+        )));
+    };
+    let owner_node: ClusterNodeName = owner.parse().assured("a fixture node name is valid");
+    let replica_node: ClusterNodeName = replica.parse().assured("a fixture node name is valid");
+    let session = sessions[NODES
+        .into_iter()
+        .position(|name| name == coordinator)
+        .assured("the leader is one of the simulated nodes")];
+    start_counting_graph(session, coordinator, owner, replica).await?;
+    publish(session, 1).await?;
+    wait_until_confirmed(session, replica, 1, READY).await?;
+    trace.record(
+        "observer",
+        format!("the counter runs on {owner} and {replica} confirmed its first checkpoint"),
+    );
+
+    pauses.hold_replica_acknowledgements(replica_node.clone(), owner_node.clone());
+    let waiting = begin_publishing(session, 2);
+    timeout(
+        READY,
+        pauses.wait_for_held_replica_acknowledgement(&replica_node, &owner_node),
+    )
+    .await
+    .map_err(|_| io::Error::other(format!("{replica} never acknowledged the second record")))?;
+    // The list of branches and the branch's checkpoint are acknowledged each on its own. Once both
+    // are stored, the broken link can lose nothing but the acknowledgements.
+    sleep(SETTLE).await;
+    request(faults, Fault::Sever(owner, replica)).await?;
+    // Gossip about the owner would reach the replica through the leader, and a live peer keeps an
+    // acknowledgement waiting for its link. The leader goes on hearing both, so nothing moves.
+    pauses.block_gossip_for_node(owner_node.clone(), GOSSIP_DELAY);
+    for (observer, peer) in [(&replica_node, &owner_node), (&owner_node, &replica_node)] {
+        consume_budget().await;
+        timeout(READY, pauses.wait_until_live_targets_omit(observer, peer))
+            .await
+            .map_err(|_| io::Error::other(format!("{observer} never dropped {peer}")))?;
+    }
+    pauses.release_replica_acknowledgements(&replica_node, &owner_node);
+    timeout(
+        READY,
+        pauses.wait_for_undelivered_replica_acknowledgement(&replica_node, &owner_node),
+    )
+    .await
+    .map_err(|_| io::Error::other(format!("{replica}'s acknowledgement never ended")))?;
+    sleep(SETTLE).await;
+    let lost = checkpoint(session).await?;
+    if lost.latest_revision.map(NonZeroU64::get) != Some(LOST_REVISION)
+        || lost.confirmed_replicas != Some(0)
+    {
+        return Err(io::Error::other(format!(
+            "{owner} should wait for the acknowledgement of revision {LOST_REVISION}, which ended \
+             undelivered: {lost:?}"
+        )));
+    }
+    trace.record(
+        "observer",
+        format!(
+            "{replica} holds revision {LOST_REVISION}, but its acknowledgement ended with \
+             {owner}'s membership"
+        ),
+    );
+
+    request(faults, Fault::Mend(owner, replica)).await?;
+    pauses.restore_gossip_for_node(&owner_node);
+    wait_until_confirmed(session, replica, LOST_REVISION, RETURN_BOUND).await?;
+    timeout(RETURN_BOUND, waiting)
+        .await
+        .map_err(|_| io::Error::other("the confirmed second record was never answered"))?
+        .map_err(io::Error::other)??;
+    trace.record(
+        "observer",
+        format!("{replica} acknowledged revision {LOST_REVISION} again once {owner} was back"),
+    );
+    // The branch goes on, and the next checkpoint is acknowledged over the mended link.
+    publish(session, 3).await?;
+    wait_until_confirmed(session, replica, 3, READY).await?;
+    trace.record(
+        "observer",
+        format!("{replica} acknowledged the third record's checkpoint"),
+    );
+    Ok(())
+}
+
+/// Uploads the counting guest and starts its graph with every unit on `owner`, so its one replica
+/// is `replica`: the leader takes no unit, and the link the plan breaks carries nothing but copies.
+async fn start_counting_graph(
+    session: &Client,
+    coordinator: &str,
+    owner: &str,
+    replica: &str,
+) -> io::Result<()> {
+    command(session, &format!("CORDON NODE {coordinator};")).await?;
+    command(session, "CREATE UNPACED DOMAIN replay_domain;").await?;
+    session.set_domain(Some(domain())).await;
+    command(session, "CREATE RESOURCE counting_guest;").await?;
+    let uploaded = session
+        .upload_resource_from_directory(
+            "counting_guest",
+            Path::new(WORKSPACE).join(COUNTING_GUEST),
+            |_| {},
+        )
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    if !uploaded.succeeded() {
+        return Err(io::Error::other(format!(
+            "the counting guest was not uploaded: {}",
+            uploaded.message
+        )));
+    }
+    command(session, "BEGIN;").await?;
+    command(session, COUNTING_GRAPH).await?;
+    command(session, "COMMIT;").await?;
+    command(session, "START;").await?;
+    for entity in [
+        "INGESTOR event_in",
+        "RELAY events",
+        "RELAY chaos_counted",
+        "WASM PROCESSOR counter",
+    ] {
+        consume_budget().await;
+        command(
+            session,
+            &format!("RELOCATE {entity} ONTO NODE {owner} IGNORE PREFERENCES;"),
+        )
+        .await?;
+    }
+    let placed = [format!("owner={owner}"), format!("replicas={replica}")];
+    wait_for_status_line(
+        session,
+        "wasm_processor",
+        "counter",
+        &format!("on {owner} with a replica on {replica}"),
+        |fields| placed.iter().all(|field| fields.contains(&field.as_str())),
+    )
+    .await?;
+    Ok(())
+}
+
+/// What the counter's owner reports of its one branch's latest checkpoint.
+async fn checkpoint(session: &Client) -> io::Result<WasmCheckpointState> {
+    let outcome = command(session, "SHOW WASM PROCESSOR counter STATE;").await?;
+    let Some(inspection) = outcome.state else {
+        return Err(io::Error::other("the state read answered no typed state"));
+    };
+    let StateInspectionResult::Page(page) = inspection.result else {
+        return Err(io::Error::other(format!(
+            "the state read answered no page: {:?}",
+            inspection.result
+        )));
+    };
+    let mut checkpoints = page
+        .units
+        .iter()
+        .filter_map(|unit| unit.wasm.as_ref())
+        .flat_map(|unit| &unit.branches)
+        .filter_map(|branch| branch.checkpoint);
+    let (Some(checkpoint), None) = (checkpoints.next(), checkpoints.next()) else {
+        return Err(io::Error::other(format!(
+            "the counter has not exactly one branch with a checkpoint: {:?}",
+            page.units
+        )));
+    };
+    Ok(checkpoint)
+}
+
+/// Waits for at most `bound` until the owner counts `replica`'s copy of checkpoint `revision`.
+async fn wait_until_confirmed(
+    session: &Client,
+    replica: &str,
+    revision: u64,
+    bound: Duration,
+) -> io::Result<()> {
+    timeout(bound, async {
+        loop {
+            consume_budget().await;
+            if let Ok(checkpoint) = checkpoint(session).await
+                && checkpoint.stage == WasmCheckpointStage::ReplicaConfirmed
+                && checkpoint.committed_revision.map(NonZeroU64::get) == Some(revision)
+                && checkpoint.confirmed_replicas == Some(1)
+            {
+                return;
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        io::Error::other(format!(
+            "the owner did not learn within {bound:?} that {replica} holds revision {revision}"
+        ))
+    })
+}
+
+/// Sends the record `sequence` from a task of its own, which ends once the record is answered: only
+/// once the checkpoint that covers it is confirmed.
+fn begin_publishing(session: &Client, sequence: i64) -> AbortOnDropHandle<io::Result<()>> {
+    let session = session.clone();
+    AbortOnDropHandle::new(spawn(async move { publish(&session, sequence).await }))
+}
+
+/// Sends one record of the tenant `acme` and waits until it is answered.
+async fn publish(session: &Client, sequence: i64) -> io::Result<()> {
+    let limits = ClientProducerLimits {
+        batches: NonZeroU32::MIN,
+        bytes: NonZeroU64::new(65_536).assured("the test permits one small Arrow batch"),
+    };
+    let field = |name: &str, ty| SchemaField {
+        name: name.parse().assured("the fixture column name is valid"),
+        ty,
+        optional: false,
+        sensitive: false,
+    };
+    let fields = vec![
+        field("event_id", ParseAsType::String),
+        field("branch_name", ParseAsType::String),
+        field("sequence", ParseAsType::I64),
+        field("branch_index", ParseAsType::I64),
+        field("dedup_key", ParseAsType::String),
+        field("content", ParseAsType::String),
+    ];
+    let name = "event_in"
+        .parse()
+        .assured("the fixture ingestor name is valid");
+    let producer = session
+        .open_ingestor(domain(), name, fields, limits)
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    let event = format!("event-{sequence}");
+    let batch = RecordBatch::try_new(
+        StdArc::new(producer.arrow_schema()),
+        vec![
+            StdArc::new(StringArray::from(vec![event.as_str()])),
+            StdArc::new(StringArray::from(vec!["acme"])),
+            StdArc::new(Int64Array::from(vec![sequence])),
+            StdArc::new(Int64Array::from(vec![sequence])),
+            StdArc::new(StringArray::from(vec![event.as_str()])),
+            StdArc::new(StringArray::from(vec!["counted"])),
+        ],
+    )
+    .map_err(io::Error::other)?;
+    let batch = producer
+        .batch(&batch)
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    let outcome = producer
+        .send(batch)
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    if outcome != ProducerOutcome::Completed {
+        return Err(io::Error::other(format!(
+            "the producer did not confirm record {sequence}: {outcome:?}"
+        )));
+    }
+    Ok(())
+}

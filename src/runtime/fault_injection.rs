@@ -301,6 +301,20 @@ impl ConfiguredFaultInjection {
     ) {
     }
 
+    pub(in crate::runtime) async fn hold_replica_acknowledgement_if_armed(
+        &self,
+        _replica: &ClusterNodeName,
+        _owner: &ClusterNodeName,
+    ) {
+    }
+
+    pub(in crate::runtime) fn observe_undelivered_replica_acknowledgement(
+        &self,
+        _replica: &ClusterNodeName,
+        _owner: &ClusterNodeName,
+    ) {
+    }
+
     pub(in crate::runtime) fn registrar_live_view_override(
         &self,
         _observer: &ClusterNodeName,
