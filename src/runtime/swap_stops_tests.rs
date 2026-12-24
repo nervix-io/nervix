@@ -550,9 +550,16 @@ impl RunningJunctions {
                 None,
             )
             .assured("the fixture's schedule places the list of its partition");
+        let now = self
+            .runtime
+            .bind_domain_clock(&self.domain)
+            .assured("the running domain has its clock")
+            .snapshot()
+            .assured("the clock of a running domain can be read")
+            .now();
         let entry = BranchSnapshotEntry {
             key: Some(branch),
-            last_ingestion: Timestamp::now(),
+            last_ingestion: now,
             incarnation: INCARNATION,
         };
         let list = PersistedRuntimeStateEntry {

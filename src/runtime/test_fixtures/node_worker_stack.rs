@@ -33,7 +33,8 @@ pub(in crate::runtime) fn on_a_node_worker_stack(test: impl Future<Output = ()> 
                 .block_on(test);
         })
         .assured("the thread of the test starts");
-    if let Err(failure) = worker.join() {
-        std::panic::resume_unwind(failure);
-    }
+    assert!(
+        worker.join().is_ok(),
+        "the test failed on its own thread, which reported why"
+    );
 }
