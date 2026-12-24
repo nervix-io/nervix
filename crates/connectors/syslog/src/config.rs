@@ -2,11 +2,12 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** How a client configuration fails at this connector, and loading the TLS files a
-//!   client names into rustls configurations.
-//! - **Depends on.** The connector contract's TLS files and shared TLS client, the typed clients the
-//!   vocabulary reads, and rustls.
-//! - **Must not know.** Which keys a side reads, runtime tasks, relays, branches, schedules, or
+//! - **Owns.** Loading the listener's TLS identity and optional client trust roots, building the
+//!   collector's TLS client configuration, and reporting unusable configuration.
+//! - **Depends on.** The connector contract's TLS files, policy and client configuration provider,
+//!   typed vocabulary configuration, the `nervix-crypto` TLS provider, shared ownership from
+//!   `nervix-primitives`, `rustls`, `error-stack` and `thiserror`.
+//! - **Must not know.** Client key declarations, runtime tasks, relays, branches, schedules, or
 //!   registry state.
 
 #![cfg_attr(

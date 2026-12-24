@@ -61,7 +61,8 @@ Options:
                          cluster-restart; endpoints and lifetimes fault: none, owner-crash,
                          owner-partition or cluster-restart; repartition fault: none,
                          holder-crash, claimant-crash, or leader-crash with --growth
-                         sequential; database-failure: node-volume (default) or
+                         sequential; moved-branch: cluster-restart (default) or
+                         holder-crash; database-failure: node-volume (default) or
                          consensus-volume; binding-endpoints: none, owner-crash,
                          owner-stop or cluster-restart; domain-time fault: none,
                          voter-crash, voter-pause, voter-partition, voter-stop or
@@ -159,7 +160,7 @@ declare -A scenario_verdict_symptoms=(
         negative-acknowledgements emitter-failures source-replay source-unread'
     [window-terminal]='window-results negative-acknowledgements emitter-failures'
     [returning-branch]='window-results returning-row-lost'
-    [moved-branch]='window-results readings-lost change-unfinished'
+    [moved-branch]='window-results readings-lost branches-returned change-unfinished'
     [replaced-owner]='window-results readings-lost'
     [replaced-state]='window-results readings-lost deduplicator-results inferencer-results guest-results'
     [held-rows]='missing-records duplicate-records changed-records unexpected-records order-broken'
@@ -823,6 +824,10 @@ fi
 if [[ "${scenario}" == database-failure && "${fault_option_set}" != true ]]; then
     fault='node-volume'
 fi
+# A moved-branch run always crashes nodes; without --fault it crashes every one.
+if [[ "${scenario}" == moved-branch && "${fault_option_set}" != true ]]; then
+    fault='cluster-restart'
+fi
 case "${scenario}" in
     database-failure)
         case "${fault}" in
@@ -846,6 +851,12 @@ case "${scenario}" in
         # The leader is killed for the topology it observes and publishes while the sources disagree.
         [[ "${fault}" != leader-crash || "${repartition_growth}" == sequential ]] \
             || setup_error '--fault leader-crash for repartition requires --growth sequential'
+        ;;
+    moved-branch)
+        case "${fault}" in
+            cluster-restart | holder-crash) ;;
+            *) setup_error "--fault for moved-branch must be cluster-restart or holder-crash, not ${fault}" ;;
+        esac
         ;;
     binding-endpoints)
         case "${fault}" in
@@ -879,7 +890,7 @@ case "${scenario}" in
         ;;
     *)
         [[ "${fault_option_set}" != true ]] \
-            || setup_error '--fault applies only to stateful, repartition, database-failure, endpoints, binding-endpoints, lifetimes, domain-time, backup-fault and restore-fault'
+            || setup_error '--fault applies only to stateful, repartition, moved-branch, database-failure, endpoints, binding-endpoints, lifetimes, domain-time, backup-fault and restore-fault'
         ;;
 esac
 if [[ "${node_count}" == 1 && "${fault}" != none && "${fault}" != cluster-restart ]]; then
@@ -1152,6 +1163,11 @@ if [[ "${scenario}" == pause-resume || "${scenario}" == replaced-owner || "${fau
         export CHAOS_RAFT_HEARTBEAT_INTERVAL=1500ms
     fi
 fi
+if [[ "${scenario}" == moved-branch && "${fault}" == holder-crash ]]; then
+    # The killed node is back well within this time, so no other node takes its partitions over and
+    # each of them starts again from its own volume.
+    export CHAOS_NODE_UNAVAILABILITY_TIMEOUT=2m
+fi
 if [[ "${scenario}" == paused-subscriber ]]; then
     # The freeze ends well before the cluster would give the frozen node up, on a slow host too.
     export CHAOS_NODE_UNAVAILABILITY_TIMEOUT=30s
@@ -1248,7 +1264,7 @@ fi
 if [[ "${scenario}" == returning-branch || "${scenario}" == moved-branch ]]; then
     # A one-second snapshot interval saves the processors' branch lists and the branches' windows
     # within each hold of the scenario, before it raises the interval and after it lowers it again.
-    # No state replica: every node restarts from its own volume.
+    # No state replica: every killed node restarts from its own volume.
     export CHAOS_STATE_SNAPSHOT_INTERVAL=1s
 fi
 if [[ "${scenario}" == replaced-owner ]]; then
@@ -2246,11 +2262,14 @@ finish() {
             || "${scenario}" == stopped-confirmations || "${scenario}" == iceberg-commit-drop \
             || "${scenario}" == kept-connections || "${scenario}" == moved-timers \
             || "${scenario}" == inferencer-errors || "${scenario}" == backup-moving-keys ]]; then
-            # These runs take no option beyond their records and what an alteration replaces;
-            # window-terminal's restart is part of the scenario. An expected failure is part of their
-            # reproduction.
+            # These runs take no option beyond their records, which nodes moved-branch crashes and
+            # what an alteration replaces; window-terminal's restart is part of the scenario. An
+            # expected failure is part of their reproduction.
             reproducer="$(printf 'just chaos run %q --image %q --nodes %q --records %q' \
                 "${scenario}" "${reproducer_image}" "${node_count}" "${record_count}")"
+            if [[ "${scenario}" == moved-branch ]]; then
+                reproducer+="$(printf ' --fault %q' "${fault}")"
+            fi
             if [[ "${alteration_replaces_set}" == true ]]; then
                 reproducer+="$(printf ' --replaces %q' "${alteration_replaces}")"
             fi
@@ -3175,7 +3194,7 @@ elif [[ "${scenario}" == former-owner-restart ]]; then
 elif [[ "${scenario}" == cluster-restart ]]; then
     # shellcheck disable=SC2016
     update_manifest '.recovery = {minimum_outage_seconds: $seconds}' --argjson seconds "${outage_seconds}"
-elif [[ "${scenario}" == stateful || "${scenario}" == repartition || "${scenario}" == endpoints || "${scenario}" == binding-endpoints || "${scenario}" == lifetimes || "${scenario}" == domain-time ]]; then
+elif [[ "${scenario}" == stateful || "${scenario}" == repartition || "${scenario}" == moved-branch || "${scenario}" == endpoints || "${scenario}" == binding-endpoints || "${scenario}" == lifetimes || "${scenario}" == domain-time ]]; then
     # The dollars in this jq filter are jq variables, not shell expansion.
     # shellcheck disable=SC2016
     update_manifest '.fault = $fault | .deployment = {replica_count: ($replicas | tonumber), state_snapshot_interval: $interval}' \
