@@ -65,7 +65,7 @@ impl InHand {
     async fn take_in(
         self,
         host: &mut RuntimeIngestorHost,
-    ) -> IngestorIntakeResult<Option<RuntimeBatchAcknowledgement>> {
+    ) -> IngestorIntakeResult<Option<IngestorBatchAcknowledgement>> {
         match self {
             Self::Unacknowledged => host.intake_unacknowledged(Self::batch(), None).await?,
             Self::Acknowledged => {
@@ -99,7 +99,7 @@ impl InHand {
 /// Waits until everything of a batch is acknowledged, if its transport waits for that. The graph
 /// acknowledges the rows it was handed once its subscriber has taken them, and a pause that
 /// retained them did so at once.
-async fn acknowledged(acknowledgement: Option<RuntimeBatchAcknowledgement>) {
+async fn acknowledged(acknowledgement: Option<IngestorBatchAcknowledgement>) {
     if let Some(mut acknowledgement) = acknowledgement {
         assert_eq!(
             acknowledgement.wait(SOON).await,
@@ -264,7 +264,7 @@ struct WaitingBehind {
     filled: FilledCpuPlace,
     stop: watch::Sender<bool>,
     looped: nervix_primitives::task::JoinHandle<
-        IngestorIntakeResult<Option<RuntimeBatchAcknowledgement>>,
+        IngestorIntakeResult<Option<IngestorBatchAcknowledgement>>,
     >,
 }
 
