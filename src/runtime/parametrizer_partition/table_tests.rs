@@ -158,8 +158,8 @@ fn sent_change(change: &BranchTablePublication) -> BranchTablePublication {
 }
 
 /// `entries` as the node that asked for them gets them.
-fn sent_entries(entries: &Vec<BranchTableEntryWire>) -> Vec<BranchTableEntryWire> {
-    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(entries).assured("a small table encodes");
+fn sent_entries(entries: Vec<BranchTableEntryWire>) -> Vec<BranchTableEntryWire> {
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&entries).assured("a small table encodes");
     rkyv::from_bytes::<Vec<BranchTableEntryWire>, rkyv::rancor::Error>(&bytes)
         .assured("an encoded table decodes")
 }
@@ -398,7 +398,7 @@ impl Partition {
         while entries.len() < own.branches.len() {
             let page = own.wire_entries(entries.len(), 3);
             assert!((1..=3).contains(&page.len()), "a page brings the read on");
-            entries.extend(sent_entries(&page));
+            entries.extend(sent_entries(page));
         }
         assert!(own.wire_entries(entries.len(), 3).is_empty());
         let read = BranchTableView::replace_from_wire(order(), owning(), table.version, entries)
@@ -549,7 +549,7 @@ fn bolero_a_view_takes_exactly_the_keys_its_parametrizer_declares() {
     };
     let sent = |key: &BranchKey| entry(BranchKey::to_remote_key(&Some(key.clone())));
     let of_entries =
-        |entries| BranchTableView::replace_from_wire(order(), owning(), 1, sent_entries(&entries));
+        |entries| BranchTableView::replace_from_wire(order(), owning(), 1, sent_entries(entries));
     let view = of_entries(vec![sent(&first)]).assured("the key is a customer's");
     bolero::check!()
         .with_iterations(512)
