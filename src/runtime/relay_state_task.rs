@@ -495,6 +495,7 @@ impl RelayStateRun {
         } = settled;
         if let Some(page) = forgotten {
             for key in page.keys() {
+                nervix_primitives::task::consume_budget().await;
                 self.state.note_forgotten(&key, page.holder);
             }
         }
