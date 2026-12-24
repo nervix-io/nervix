@@ -199,6 +199,10 @@ impl CallingOff<'_> {
     }
 }
 
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "admission_shuttle_tests.rs"]
+mod shuttle_tests;
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;

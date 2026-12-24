@@ -451,3 +451,7 @@ impl Runtime {
 #[cfg(test)]
 #[path = "copies_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "copies_shuttle_tests.rs"]
+mod shuttle_tests;

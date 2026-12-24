@@ -156,6 +156,13 @@ path = "src/runtime/state_store/durability_shuttle_tests.rs"
 reason = "Each record must change in the same scheduling step as the operation it records, so recording adds no scheduling point."
 
 [[permission]]
+items = ["sync::atomic::AtomicU64", "sync::atomic::Ordering"]
+limit = "The count only names the domain of each schedule; no invariant reads it, and it synchronizes nothing."
+owner = "The fixtures of the Shuttle checks of a sync's save and copy of a unit."
+path = "src/runtime/unit_sync/shuttle_fixtures.rs"
+reason = "Every schedule of a check takes a domain of its own in one state database, so the count outlives each model execution."
+
+[[permission]]
 items = [
   "sync::atomic::AtomicBool",
   "sync::atomic::AtomicU64",

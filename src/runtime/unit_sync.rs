@@ -35,6 +35,8 @@ mod copies;
 #[cfg(test)]
 mod fixtures;
 mod owner;
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_fixtures;
 
 pub(in crate::runtime) use copies::{BranchRound, UnitCopies};
 pub(crate) use owner::{SavedUnit, UnitSave, UnitSaveError};

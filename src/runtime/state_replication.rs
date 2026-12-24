@@ -111,6 +111,8 @@ pub(in crate::runtime) use preparation::{
 };
 pub(in crate::runtime) use published_branch_state::PublishedBranchState;
 use replica_branch_checkpoints::{BranchStep, Held, ReplicaBranchCheckpoints, StepOutcome};
+#[cfg(all(test, feature = "shuttle"))]
+pub(in crate::runtime) use replica_catch_up::in_process_owner::InProcessOwner;
 use replica_catch_up::{CatchUpRound, RemoteStateOwner, StateOwner};
 pub(in crate::runtime) use replica_readiness::ReplicaReadinessLedger;
 use routing::ReplicatedState;

@@ -1,0 +1,646 @@
+//! The unit of one deduplicator on a server with a state store, for checks that run it in every
+//! schedule.
+//!
+//! Layer: test harness.
+//!
+//! - **Owns.** The state database the schedules of a check share, the domain each of them has to
+//!   itself there, a server that runs the unit with its branches and all of their writers, and the
+//!   account of the records the unit answered.
+//! - **Depends on.** The runtime's installation of a schedule, the production loop of a processor's
+//!   unit and a state store in a temporary directory.
+//! - **Must not know.** What a sync concludes from any of it, or what disturbs the unit while one
+//!   waits.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "owns the test harness boundary declared above")
+)]
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
+    time::Duration,
+};
+
+use fjall::Database;
+use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_execution::Executor;
+use nervix_models::{
+    CheckpointLineage, CheckpointRevision, ClusterNodeName, ClusterParameterChange,
+    ClusterParameterUpdates, ClusterParameterValues, ClusterSchedule, DataPlaneSettingOverrides,
+    DataPlaneSettings, DomainName, Model, ModelKind, NodeRef, NodeUnitRef, RelayName, Unit,
+};
+use nervix_primitives::{
+    sync::{Arc, blocking, watch},
+    task,
+    unmodeled::sync::atomic::{AtomicU64, Ordering},
+};
+use tempfile::TempDir;
+
+use super::{
+    UnitCopies, UnitSave,
+    fixtures::{OWNER, models, placed},
+};
+use crate::{
+    registry::{ExecutionRevision, PlannedClusterRevision},
+    runtime::{
+        AckOutcome, AckSet, BranchKey, DomainNodeUnitRef, DomainRoutingSnapshot,
+        PersistedRuntimeStateEntry, PlacementTasks, ProcessorBranchHandoff,
+        ProcessorRuntimeContext, RelayBroadcast, RelayRecordBatch, RelayRuntimeFanIn,
+        ReorderKeyPart, Runtime, RuntimeEnvironment, RuntimeSettings, RuntimeStateKind,
+        RuntimeStatePlacement,
+        branch_lifecycle_state::ReplicatedBranchLifecycle,
+        decode_branch_lru_snapshot,
+        deduplicator::decode_deduplicator_snapshot,
+        domain,
+        entity_swap_restore::EntitySwapJournal,
+        install_test_domain_revision, install_unpaced_test_domain, named, nonzero_capacity, picked,
+        processor_unit_steps::deduplicator_branch_removal_tests::{
+            deduplicator, unique_users, user_schema,
+        },
+        spawn_processor_node_runtime_with_handoffs,
+        state_replication::InProcessOwner,
+        string_branch_key,
+    },
+    runtime_schema::{RuntimeValue, test_runtime_row},
+};
+
+/// Longer than any time the modeled clock lets pass, so a timer this far away never fires.
+pub(super) const NEVER: Duration = Duration::from_secs(400 * 24 * 60 * 60);
+
+/// So near that a timer fires as soon as the schedule comes to it.
+pub(super) const SOON: Duration = Duration::from_millis(1);
+
+/// The owner history the unit first runs in.
+pub(super) const FIRST_HISTORY: CheckpointLineage = CheckpointLineage::new(10);
+
+/// The one that follows it.
+pub(super) const LATER_HISTORY: CheckpointLineage = CheckpointLineage::new(11);
+
+/// The relay the deduplicator reads.
+const INPUT: &str = "orders";
+
+/// The graph. The unit's loop runs from a template of its own, so the graph only says which states
+/// the unit keeps and where.
+const GRAPH: [&str; 4] = [
+    "CREATE SCHEMA known_user (user_id I64)",
+    "CREATE RELAY orders SCHEMA known_user UNPARAMETRIZED",
+    "CREATE RELAY unique_orders SCHEMA known_user UNPARAMETRIZED",
+    "CREATE DEDUPLICATOR unique_users FROM orders DEDUPLICATE ON SCHEMA known_user INHERIT ALL \
+     MAX TIME 10m UNPARAMETRIZED TO unique_orders INHERIT ALL FLUSH IMMEDIATE",
+];
+
+/// The state database a server of every schedule opens. Opening one forces files to disk, so a check
+/// opens it once, outside the model, and each schedule takes a domain of its own in it: a store
+/// keeps the newer copy it already has.
+#[derive(Clone)]
+pub(super) struct CheckStore {
+    shared: Arc<SharedStore>,
+}
+
+struct SharedStore {
+    database: Database,
+    /// The Models of [`GRAPH`], parsed once for every schedule.
+    graph: Vec<Model>,
+    /// How many domains the schedules took so far.
+    domains: AtomicU64,
+    _directory: TempDir,
+}
+
+impl CheckStore {
+    /// An empty store.
+    pub(super) fn new() -> Self {
+        let directory = tempfile::tempdir().assured("the check can create a state directory");
+        let database = Database::builder(directory.path())
+            .open()
+            .assured("the state directory opens as a database");
+        Self {
+            shared: Arc::new(SharedStore {
+                database,
+                graph: models(&GRAPH),
+                domains: AtomicU64::new(0),
+                _directory: directory,
+            }),
+        }
+    }
+
+    /// A domain no other schedule uses.
+    pub(super) fn take_domain(&self) -> DomainName {
+        let taken = self.shared.domains.fetch_add(1, Ordering::Relaxed);
+        domain(&format!("schedule_{taken}"))
+    }
+
+    /// The plan that has `owner` run the graph in `domain`, and `replicas` keep copies of it.
+    pub(super) fn plan(
+        &self,
+        domain: &DomainName,
+        owner: &str,
+        replicas: &[&str],
+    ) -> PlannedClusterRevision {
+        let scheduled = placed(domain, self.shared.graph.clone(), owner, replicas);
+        PlannedClusterRevision::of(&ClusterSchedule::from_iter([scheduled]))
+            .assured("the fixture schedules a complete domain")
+    }
+
+    /// The server `name` over this store, which knows `domain` and runs nothing of it yet.
+    ///
+    /// Its regular saves never come, until [`CheckedServer::save_every`] says otherwise, and a round
+    /// of copies that failed is never repeated, so a check finds what such a repeat would hide. A
+    /// branch publishes its first change at once, and every later one at most once per
+    /// `publication_interval`.
+    pub(super) fn server(
+        &self,
+        name: &str,
+        domain: &DomainName,
+        publication_interval: Duration,
+    ) -> CheckedServer {
+        let environment = RuntimeEnvironment {
+            db: Some(self.shared.database.clone()),
+            ..RuntimeEnvironment::transient(Executor::default())
+        };
+        let mut settings = RuntimeSettings::resolve(Some(NEVER), None)
+            .assured("the runtime settings declare no validation");
+        settings.data_plane = DataPlaneSettings::resolve(DataPlaneSettingOverrides {
+            state_publication_interval: Some(publication_interval),
+            ..DataPlaneSettingOverrides::default()
+        })
+        .assured("the fixture's intervals are valid publication intervals");
+        let runtime = Runtime::with_environment(environment, settings)
+            .assured("the runtime opens its state store");
+        install_unpaced_test_domain(&runtime, domain);
+        let server = CheckedServer {
+            runtime,
+            domain: domain.clone(),
+            name: named(name),
+            unit: NodeUnitRef::new(
+                NodeRef::new(ModelKind::Deduplicator, deduplicator()),
+                Unit::SINGLE,
+            ),
+        };
+        server.save_every(NEVER);
+        server
+    }
+}
+
+/// A server that owns the deduplicator's unit and runs it, and the relay the unit reads.
+pub(super) struct OwnedUnit {
+    pub(super) server: CheckedServer,
+    pub(super) input: UnitInput,
+}
+
+impl OwnedUnit {
+    /// The unit on [`OWNER`] over `store`, in a domain of its own and in [`FIRST_HISTORY`], with
+    /// `replicas` to keep copies of it. A branch it begins beyond `most_branches` drives out the one
+    /// that was idle the longest.
+    ///
+    /// The schedule picks whether a branch publishes what it changes as soon as it can, or keeps
+    /// every change after its first to itself until something asks for it.
+    pub(super) fn start(
+        store: &CheckStore,
+        replicas: &[&str],
+        most_branches: Option<NonZeroUsize>,
+    ) -> Self {
+        let domain = store.take_domain();
+        let server = store.server(OWNER, &domain, picked(&[NEVER, SOON]));
+        let plan = store.plan(&domain, OWNER, replicas);
+        server.install(&plan, FIRST_HISTORY);
+        server.place_unit(&plan);
+        let input = server.run_unit(most_branches, Vec::new());
+        server.announce();
+        Self { server, input }
+    }
+}
+
+/// A server that follows the plans a check hands it, and runs the deduplicator's unit when it is
+/// told to.
+#[derive(Clone)]
+pub(super) struct CheckedServer {
+    pub(super) runtime: Runtime,
+    pub(super) domain: DomainName,
+    /// The name under which the cluster knows the server.
+    pub(super) name: ClusterNodeName,
+    /// The deduplicator's one unit.
+    pub(super) unit: NodeUnitRef,
+}
+
+impl CheckedServer {
+    /// Learns that the owner `plan` gives the unit runs it in `history`.
+    pub(super) fn follow_history(&self, plan: &PlannedClusterRevision, history: CheckpointLineage) {
+        let unit = DomainNodeUnitRef::new(self.unit.node.in_domain(&self.domain), self.unit.unit);
+        self.runtime.install_checkpoint_lineages(
+            &BTreeMap::from([(unit, history)]),
+            plan,
+            &self.name,
+        );
+    }
+
+    /// Installs `plan`, whose owner runs the unit in `history`, with nothing of the unit running
+    /// yet.
+    pub(super) fn install(&self, plan: &PlannedClusterRevision, history: CheckpointLineage) {
+        self.follow_history(plan, history);
+        let revision = self.revision_of(plan);
+        self.runtime.install_state_identities(&revision);
+        install_test_domain_revision(
+            &self.runtime,
+            &self.domain,
+            revision,
+            DomainRoutingSnapshot::default(),
+        );
+    }
+
+    /// Starts what the assignment `plan` gives this server runs beside the unit's loop: on the
+    /// unit's owner, the writer of its metric totals.
+    pub(super) fn place_unit(&self, plan: &PlannedClusterRevision) {
+        let revision = self.revision_of(plan);
+        let node = revision
+            .nodes
+            .get(&self.unit.node)
+            .assured("the fixture's graph has the deduplicator");
+        let placement = self
+            .runtime
+            .build_scheduled_node_placement(
+                &self.domain,
+                &self.shutdown(),
+                node,
+                &self.name,
+                None,
+                None,
+            )
+            .assured("the installed plan names the unit's identity");
+        let mut execution = self
+            .runtime
+            .inner
+            .executions
+            .get_mut(&self.domain)
+            .assured("the check installed a plan first");
+        for (unit, tasks) in placement.tasks {
+            execution
+                .placement_tasks
+                .insert(NodeUnitRef::new(self.unit.node.clone(), unit), tasks);
+        }
+    }
+
+    /// Starts the unit's loop with the branches that `handoffs` bring, over a relay of its own.
+    pub(super) fn run_unit(
+        &self,
+        most_branches: Option<NonZeroUsize>,
+        handoffs: Vec<ProcessorBranchHandoff>,
+    ) -> UnitInput {
+        let mut template = unique_users();
+        template.branch_max_branches = most_branches;
+        let relay = RelayBroadcast::with_capacity(nonzero_capacity(4));
+        let task = spawn_processor_node_runtime_with_handoffs(
+            ProcessorRuntimeContext::new(self.runtime.clone(), self.domain.clone()),
+            &self.shutdown(),
+            template,
+            vec![(
+                named::<RelayName>(INPUT),
+                RelayRuntimeFanIn::new(relay.new_receiver()),
+            )],
+            handoffs,
+            NEVER,
+        );
+        let replaced = self
+            .runtime
+            .inner
+            .executions
+            .get_mut(&self.domain)
+            .assured("the check installed a plan first")
+            .node_tasks
+            .insert(self.unit.clone(), task);
+        assert!(replaced.is_none(), "a unit runs one loop at a time");
+        UnitInput {
+            relay: Arc::new(relay),
+        }
+    }
+
+    /// Starts the task that keeps this server's copy of the unit's branches and tells `copies` of
+    /// each round, as a server does for a unit it replicates. The task asks `owner`, which runs the
+    /// unit in the same process.
+    pub(super) fn copy_branches_of(&self, owner: &CheckedServer, copies: UnitCopies) {
+        let list = self.branch_list_placement();
+        let lifecycle = self.runtime.replicated_branch_lifecycle(&list);
+        let asked = InProcessOwner::new(
+            owner.runtime.clone(),
+            owner.name.clone(),
+            self.runtime.clone(),
+            self.name.clone(),
+        );
+        let task = task::spawn({
+            let runtime = self.runtime.clone();
+            let copies = copies.clone();
+            let shutdown = self.shutdown().subscribe();
+            async move {
+                runtime
+                    .follow_branch_states(
+                        asked,
+                        list,
+                        lifecycle,
+                        Some(RuntimeStateKind::Deduplicator),
+                        copies,
+                        shutdown,
+                    )
+                    .await;
+            }
+        });
+        let mut execution = self
+            .runtime
+            .inner
+            .executions
+            .get_mut(&self.domain)
+            .assured("the check installed a plan first");
+        let tasks = execution
+            .placement_tasks
+            .entry(self.unit.clone())
+            .or_default();
+        assert!(
+            tasks.branch_copies.replace(task).is_none(),
+            "one task copies a unit's branches at a time"
+        );
+        tasks.copies = copies;
+    }
+
+    /// Takes every task that keeps the unit's states out of the installed execution, for the check to
+    /// end.
+    pub(super) fn take_placement(&self) -> PlacementTasks {
+        self.runtime
+            .inner
+            .executions
+            .get_mut(&self.domain)
+            .assured("the check installed a plan first")
+            .placement_tasks
+            .remove(&self.unit)
+            .assured("the check placed the unit's tasks")
+    }
+
+    /// Takes only the task that copies the unit's branches, and leaves the unit's place with its
+    /// other tasks.
+    pub(super) fn take_branch_copies(&self) -> ReplacedCopies {
+        let mut execution = self
+            .runtime
+            .inner
+            .executions
+            .get_mut(&self.domain)
+            .assured("the check installed a plan first");
+        let tasks = execution
+            .placement_tasks
+            .get_mut(&self.unit)
+            .assured("the check placed the unit's tasks");
+        ReplacedCopies {
+            task: tasks
+                .branch_copies
+                .take()
+                .assured("the check started the task that copies the unit's branches"),
+            copies: tasks.copies.clone(),
+        }
+    }
+
+    /// The list of the unit's branches that this server keeps, whether it runs them or copies them.
+    pub(super) fn branch_list(&self) -> Arc<ReplicatedBranchLifecycle> {
+        self.runtime
+            .replicated_branch_lifecycle(&self.branch_list_placement())
+    }
+
+    /// Ends the unit's loop, which hands over every branch it runs.
+    pub(super) async fn hand_over(&self) -> Vec<ProcessorBranchHandoff> {
+        let ended = self
+            .runtime
+            .inner
+            .executions
+            .get_mut(&self.domain)
+            .assured("the check installed a plan first")
+            .node_tasks
+            .remove(&self.unit)
+            .assured("the check started the unit's loop");
+        ended
+            .handoff()
+            .await
+            .expect("the unit hands its branches over")
+    }
+
+    /// Follows `plan`, which gives the unit another owner or other replicas, in the order in which a
+    /// server applies one, up to the announcement: that is [`Self::announce`].
+    pub(super) async fn reassign(&self, plan: &PlannedClusterRevision, history: CheckpointLineage) {
+        self.follow_history(plan, history);
+        let revision = self.revision_of(plan);
+        self.runtime.install_state_identities(&revision);
+        self.runtime
+            .rebind_reassigned_nodes(
+                &self.domain,
+                &revision,
+                std::slice::from_ref(&self.unit.node),
+                Some(&self.name),
+                &BTreeSet::new(),
+                &mut EntitySwapJournal::new(None),
+            )
+            .await
+            .expect("the server takes the unit's new assignment");
+        let mut execution = self
+            .runtime
+            .inner
+            .executions
+            .get_mut(&self.domain)
+            .assured("the check installed a plan first");
+        execution.revision = revision;
+        execution.routing.publish();
+    }
+
+    /// Announces what the server installed last, as it does once its tasks are in place.
+    pub(super) fn announce(&self) {
+        self.runtime.announce_installed_revision(&self.domain);
+    }
+
+    /// Commits that every server saves on its own each time `interval` passed.
+    pub(super) fn save_every(&self, interval: Duration) {
+        let committed = ClusterParameterValues::default()
+            .changed(
+                &ClusterParameterUpdates::try_from(vec![
+                    ClusterParameterChange::StateSnapshotInterval(interval),
+                    ClusterParameterChange::OwnershipHandoffPollInterval(NEVER),
+                ])
+                .assured("two different parameters make a complete update"),
+            )
+            .assured("the fixture's intervals are valid cluster parameters");
+        self.runtime.install_cluster_parameters(committed);
+    }
+
+    /// The unit as a sync asks for it whose question names `history`.
+    pub(super) fn asked(&self, history: CheckpointLineage) -> UnitSave<'_> {
+        UnitSave {
+            server: &self.name,
+            domain: &self.domain,
+            unit: &self.unit,
+            lineage: history,
+            durable: false,
+        }
+    }
+
+    /// Ends everything the server runs of the domain, as a stop does, last writes included.
+    pub(super) async fn stop(&self) {
+        self.runtime
+            .abort_domain_execution_start(&self.domain)
+            .await;
+        self.runtime.inner.state_replication_tasks.close();
+        self.runtime.inner.state_replication_tasks.wait().await;
+    }
+
+    /// Asserts that the store holds every user of `answered`, in the copy of the branch it was
+    /// answered in, and that the stored list of the unit's branches names that branch.
+    pub(super) fn assert_stores(&self, answered: &UsersByTenant) {
+        for (tenant, users) in answered {
+            assert!(
+                self.lists_branch_of(tenant),
+                "the stored list names the branch of {tenant}, which answered {users:?}"
+            );
+            let stored = self.stored_users(tenant);
+            assert!(
+                stored.is_superset(users),
+                "the store holds {stored:?} of {tenant}, which answered {users:?}"
+            );
+        }
+    }
+
+    /// The revision of the stored list of the unit's branches, when the store holds one.
+    pub(super) fn stored_list_revision(&self) -> Option<CheckpointRevision> {
+        self.stored(RuntimeStateKind::BranchLru, None)
+            .map(|list| list.revision())
+    }
+
+    /// The users in the stored copy of the branch of `tenant`, none when the store holds no copy.
+    fn stored_users(&self, tenant: &str) -> BTreeSet<i64> {
+        let key = string_branch_key("tenant", tenant);
+        let Some(copy) = self.stored(RuntimeStateKind::Deduplicator, key) else {
+            return BTreeSet::new();
+        };
+        let saved = decode_deduplicator_snapshot(&copy.payload)
+            .expect("the stored copy of a branch decodes");
+        let mut users = BTreeSet::new();
+        for (key, _) in saved.recent_keys.iter() {
+            let [ReorderKeyPart::Int64(user)] = key.parts() else {
+                panic!("the deduplicator is keyed by one integer, not by {key:?}");
+            };
+            users.insert(*user);
+        }
+        users
+    }
+
+    /// Whether the stored list of the unit's branches names the branch of `tenant`. No check gives
+    /// the unit more than three.
+    fn lists_branch_of(&self, tenant: &str) -> bool {
+        let Some(list) = self.stored(RuntimeStateKind::BranchLru, None) else {
+            return false;
+        };
+        let branches = decode_branch_lru_snapshot(&list.payload).expect("the stored list decodes");
+        let key = string_branch_key("tenant", tenant);
+        branches.iter().any(|branch| branch.key == key)
+    }
+
+    /// What the store holds of the unit's state of kind `state` for `branch`.
+    fn stored(
+        &self,
+        state: RuntimeStateKind,
+        branch: Option<BranchKey>,
+    ) -> Option<PersistedRuntimeStateEntry> {
+        self.runtime
+            .inner
+            .state_store
+            .as_ref()
+            .assured("the fixture gives every server a state store")
+            .latest_snapshot(&self.placement(state, branch))
+            .expect("the store reads what it holds")
+    }
+
+    fn branch_list_placement(&self) -> RuntimeStatePlacement {
+        self.placement(RuntimeStateKind::BranchLru, None)
+    }
+
+    /// Where the unit's state of kind `state` for `branch` is placed.
+    fn placement(
+        &self,
+        state: RuntimeStateKind,
+        branch: Option<BranchKey>,
+    ) -> RuntimeStatePlacement {
+        self.runtime
+            .owner_state_placement_for_unit(
+                &self.domain,
+                state,
+                self.unit.node.kind,
+                self.unit.node.identifier.clone(),
+                self.unit.unit,
+                branch,
+            )
+            .assured("the installed plan names the unit's identity")
+    }
+
+    fn revision_of(&self, plan: &PlannedClusterRevision) -> Arc<ExecutionRevision> {
+        plan.domains
+            .get(&self.domain)
+            .assured("the check plans its own domain")
+            .revision
+            .clone()
+    }
+
+    /// What tells the installed execution to stop, which everything the unit runs listens to.
+    fn shutdown(&self) -> watch::Sender<bool> {
+        self.runtime
+            .inner
+            .executions
+            .get(&self.domain)
+            .assured("the check installed a plan first")
+            .shutdown
+            .clone()
+    }
+}
+
+/// The task that copied a unit's branches, taken from its place to be replaced.
+pub(super) struct ReplacedCopies {
+    pub(super) task: task::JoinHandle<()>,
+    /// Where every task that copies the unit tells a sync that it finished a round.
+    pub(super) copies: UnitCopies,
+}
+
+/// The relay that a unit's loop reads.
+#[derive(Clone)]
+pub(super) struct UnitInput {
+    relay: Arc<RelayBroadcast<RelayRecordBatch>>,
+}
+
+impl UnitInput {
+    /// Hands the unit one record of `user` for the branch of `tenant`, and notes it in `answered`
+    /// once the unit answered it, which it does only after the branch remembers the user.
+    pub(super) async fn send(&self, tenant: &'static str, user: i64, answered: &AnsweredUsers) {
+        let (acks, answer) = AckSet::root();
+        let row = test_runtime_row([("user_id".to_string(), RuntimeValue::I64(user))]);
+        let key = string_branch_key("tenant", tenant);
+        let record = RelayRecordBatch::single(user_schema(), key, row, acks)
+            .assured("one test row forms a relay batch");
+        let sent = self.relay.broadcast(record).await;
+        assert!(sent.is_ok(), "the unit's loop reads its relay");
+        assert_eq!(
+            answer.wait().await,
+            AckOutcome::Ack,
+            "the deduplicator takes the record in"
+        );
+        answered.note(tenant, user);
+    }
+}
+
+/// Users, by the tenant whose branch remembers them.
+pub(super) type UsersByTenant = BTreeMap<&'static str, BTreeSet<i64>>;
+
+/// The records the unit answered.
+#[derive(Clone, Default)]
+pub(super) struct AnsweredUsers {
+    noted: Arc<blocking::Mutex<UsersByTenant>>,
+}
+
+impl AnsweredUsers {
+    fn note(&self, tenant: &'static str, user: i64) {
+        self.noted.lock().entry(tenant).or_default().insert(user);
+    }
+
+    /// The records answered until now.
+    pub(super) fn by_now(&self) -> UsersByTenant {
+        self.noted.lock().clone()
+    }
+}

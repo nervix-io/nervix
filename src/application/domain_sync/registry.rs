@@ -468,6 +468,10 @@ impl SyncProgress {
     }
 }
 
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "registry_shuttle_tests.rs"]
+mod shuttle_tests;
+
 #[cfg(test)]
 mod tests {
     use nervix_models::{ModelKind, ModelName, NodeUnitRef, SyncReplicas, SyncTarget, Unit};

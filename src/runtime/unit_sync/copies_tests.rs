@@ -400,6 +400,46 @@ async fn the_branches_of_a_unit_count_once_a_round_left_none_behind() {
     assert_eq!(readings.next().await, UnitCopyStatus::Held);
 }
 
+/// A change can give a unit's state another identity in its place. The unit's other tasks go on then,
+/// and with them the sync that follows the copy, while another task begins to copy the branches.
+/// What the first one held says nothing about them any more, so they count again after a round of
+/// the second.
+#[nervix_primitives::test]
+async fn the_branches_of_a_unit_count_anew_once_another_task_copies_them() {
+    let server = SyncedServer::start(REPLICA).await;
+    server.install(&[REPLICA]).await;
+    let repartition = unit(ModelKind::Reingestor, "repartition");
+    let catalog = BranchCheckpointCursor {
+        epoch: 1,
+        sequence: 8,
+    };
+    let complete = BranchRound {
+        list: None,
+        catalog: Some(catalog),
+        lacking: 0,
+    };
+    let copies = server.unit_copies(&repartition);
+    copies.record_branches(complete);
+    let marks = UnitCopyMarks {
+        states: Vec::new(),
+        branches: Some(catalog),
+    };
+    let mut readings = server.follow(repartition, marks, false);
+    assert_eq!(readings.next().await, UnitCopyStatus::Held);
+
+    copies.forget_branches();
+    server.runtime.announce_installed_revision(&server.domain);
+    assert_eq!(
+        readings.next().await,
+        UnitCopyStatus::Behind,
+        "the task that copies the branches now has finished no round yet"
+    );
+
+    copies.record_branches(complete);
+    copies.finish_round();
+    assert_eq!(readings.next().await, UnitCopyStatus::Held);
+}
+
 /// A round says something about the branches the owner had when it saved only if it read a list and
 /// a catalog that are at least as new.
 #[test]
