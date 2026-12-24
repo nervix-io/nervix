@@ -613,6 +613,11 @@ pub(super) struct NodeQuiesceCounters {
     /// can keep that input where no other count shows it. Only the drain of a planned move waits for
     /// it, because the copy of a guest's state never holds it.
     unflushed_guests: DrainCount,
+    /// The node's branches that hold a record which waits for what only other input brings, while its
+    /// source waits for the answer. Only the drain of a paused domain reads it, while the domain's
+    /// units rest: one of them can have left that input. A record parked on `REQUIRED WAIT` waits like
+    /// this too, and the domain's acknowledgement roots count it.
+    waiting_records: AtomicUsize,
     /// The relay queues the node's tasks read. A queued batch is none of the node's work until the
     /// node takes it, and only the drain of a planned move tells one reader's backlog from another's.
     inputs: QuiesceInputs,
@@ -642,6 +647,8 @@ pub(super) struct NodeQuiesceContribution {
     /// WASM guests that took input in since they were last asked to flush, which only the drain of a
     /// planned move waits for.
     unflushed_guests: usize,
+    /// Branches that hold a record which waits for what only other input brings.
+    waiting_records: usize,
 }
 
 impl NodeQuiesceContribution {
@@ -662,6 +669,7 @@ impl From<BranchQuiesceDepths> for NodeQuiesceContribution {
             parked: depths.pending_materialized,
             held: depths.held_rows,
             unflushed_guests: usize::from(depths.unflushed_guest),
+            waiting_records: usize::from(depths.waiting_record),
         }
     }
 }
@@ -723,6 +731,12 @@ impl NodeQuiesceCounters {
     /// ends.
     pub(super) fn unflushed_guest_count(&self) -> &DrainCount {
         &self.unflushed_guests
+    }
+
+    /// Whether a branch of this node holds a record that waits for what only other input brings. The
+    /// branch counts it before it lets go of the turn that left the record waiting.
+    pub(super) fn holds_waiting_record(&self) -> bool {
+        self.waiting_records.load(Ordering::Acquire) != 0
     }
 
     /// How often work arrived where this node keeps it until a force flush releases it, while a
@@ -881,6 +895,11 @@ impl NodeQuiesceCounters {
                 .add(next.unflushed_guests - previous.unflushed_guests);
         }
         Self::raise(&self.parked, previous.parked, next.parked);
+        Self::raise(
+            &self.waiting_records,
+            previous.waiting_records,
+            next.waiting_records,
+        );
         if previous.admitted > next.admitted {
             self.admitted.subtract(previous.admitted - next.admitted);
         }
@@ -889,6 +908,11 @@ impl NodeQuiesceCounters {
                 .subtract(previous.unflushed_guests - next.unflushed_guests);
         }
         Self::lower(&self.parked, previous.parked, next.parked);
+        Self::lower(
+            &self.waiting_records,
+            previous.waiting_records,
+            next.waiting_records,
+        );
         if held > holding {
             self.outstanding.subtract(held - holding);
         }
@@ -1045,6 +1069,9 @@ pub(super) struct BranchQuiesceDepths {
     /// keep those rows where no other depth shows them, and only the drain of a planned move waits
     /// until it was asked again.
     pub(super) unflushed_guest: bool,
+    /// Whether the processor holds a record that waits for what only other input brings, while its
+    /// source waits for the answer. A paused domain's units rest only while no branch holds one.
+    pub(super) waiting_record: bool,
 }
 
 impl BranchQuiesceGauges {
@@ -1055,7 +1082,13 @@ impl BranchQuiesceGauges {
         }
     }
 
-    pub(super) fn observe(&mut self, branch: &BranchRuntime, processor: &ModelName) {
+    /// Publishes what the branch's `processor` holds, in a unit on `course`.
+    pub(super) fn observe(
+        &mut self,
+        branch: &BranchRuntime,
+        processor: &ModelName,
+        course: UnitCourse,
+    ) {
         let depths = match branch.processors.get(processor) {
             Some(processor) => BranchQuiesceDepths {
                 collected_inputs: processor
@@ -1073,6 +1106,7 @@ impl BranchQuiesceGauges {
                     .sum(),
                 held_rows: processor.operation.held_rows(),
                 unflushed_guest: processor.operation.has_unflushed_guest(),
+                waiting_record: processor.operation.holds_waiting_record(course),
             },
             None => BranchQuiesceDepths::default(),
         };

@@ -19,7 +19,7 @@
 
 use nervix_models::{DomainStatus, SchemaFingerprint};
 
-use super::*;
+use super::{super::entity_gate::BranchQuiesceDepths, *};
 use crate::{runtime::test_fixtures::place_test_units, runtime_ack::AckSet};
 
 /// The runtime revision whose application paused the domain.
@@ -443,7 +443,7 @@ async fn a_reading_at_rest_tells_work_in_motion_from_records_that_wait() {
         still,
         DomainRestStatus {
             unit_work: 0,
-            unparked_acks: 0,
+            waiting_record: false,
             new_rows: 0,
         }
     );
@@ -463,17 +463,48 @@ async fn a_reading_at_rest_tells_work_in_motion_from_records_that_wait() {
 
     let roots = node.runtime.domain_ack_root_tracker(&node.domain);
     let (record, _source) = AckSet::tracked_root(roots);
-    assert_eq!(node.reading_at_rest().unparked_acks, 1);
-    let waiting_for_a_state = record.park_guard();
-    let status = node.runtime.domain_rest_status(&node.domain);
-    assert_eq!(status.rest, Some(still), "a parked record moves nothing");
+    let on_its_way = node.runtime.domain_rest_status(&node.domain);
+    assert_eq!(on_its_way.outstanding_acks, 1);
     assert_eq!(
-        status.outstanding_acks, 1,
-        "the drain still knows that a record waits"
+        on_its_way.rest,
+        Some(still),
+        "a record on its way waits for no other one"
+    );
+    let queued_behind_it = record.attached();
+    let waiting_for_a_state = record.park_guard();
+    let waiting = node.runtime.domain_rest_status(&node.domain);
+    assert_eq!(waiting.outstanding_acks, 1);
+    assert_eq!(
+        waiting.rest,
+        Some(DomainRestStatus {
+            waiting_record: true,
+            ..still
+        }),
+        "one share of the record waits, whatever became of the other"
     );
     drop(waiting_for_a_state);
+    assert_eq!(node.reading_at_rest(), still);
+    queued_behind_it.ack_success();
     record.ack_success();
     assert_eq!(node.reading_at_rest(), still);
+}
+
+/// A correlator holds a record for its partner, and a guest one it has not decided, without telling
+/// the record's root, so the unit says so itself. It need not start anything in time to hold one.
+#[nervix_primitives::test]
+async fn a_reading_at_rest_finds_the_record_that_a_unit_holds_for_another_one() {
+    let node = PausedNode::new();
+    for processor in node.processors() {
+        let kind = processor.kind.as_str();
+        let mut branch = BranchQuiesceGauges::new(node.counters_of(processor));
+        branch.publish(BranchQuiesceDepths {
+            waiting_record: true,
+            ..BranchQuiesceDepths::default()
+        });
+        assert!(node.reading_at_rest().waiting_record, "{kind}");
+        branch.publish(BranchQuiesceDepths::default());
+        assert!(!node.reading_at_rest().waiting_record, "{kind}");
+    }
 }
 
 /// A consumer that waits for a state on `REQUIRED WAIT`, or an emitter for its destination, holds up
@@ -508,22 +539,22 @@ async fn a_reading_at_rest_still_counts_a_result_whose_outcome_is_known() {
     let node = PausedNode::new();
     let roots = node.runtime.domain_ack_root_tracker(&node.domain);
     let result = AckSet::new_row(&roots);
-    let on_its_way = DomainRestStatus {
+    let with_the_result = DomainRestStatus {
         unit_work: 0,
-        unparked_acks: 1,
+        waiting_record: false,
         new_rows: 1,
     };
-    assert_eq!(node.reading_at_rest(), on_its_way);
+    let on_its_way = node.runtime.domain_rest_status(&node.domain);
+    assert_eq!(on_its_way.outstanding_acks, 1);
+    assert_eq!(on_its_way.rest, Some(with_the_result));
     result.ack_success();
-    let arrived = DomainRestStatus {
-        unparked_acks: 0,
-        ..on_its_way
-    };
-    assert_eq!(node.reading_at_rest(), arrived);
+    let arrived = node.runtime.domain_rest_status(&node.domain);
+    assert_eq!(arrived.outstanding_acks, 0);
+    assert_eq!(arrived.rest, Some(with_the_result));
 
     let (record, _source) = AckSet::tracked_root(roots);
     record.ack_success();
-    assert_eq!(node.reading_at_rest(), arrived);
+    assert_eq!(node.reading_at_rest(), with_the_result);
 }
 
 /// The relays end beside the units, and the same node runs every unit on once the rebuild is through.

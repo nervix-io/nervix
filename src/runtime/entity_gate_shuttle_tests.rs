@@ -519,6 +519,7 @@ async fn republish_branch_depths(counters: Arc<NodeQuiesceCounters>) {
             output_buffers: 0,
             held_rows: 0,
             unflushed_guest: false,
+            waiting_record: true,
         },
         BranchQuiesceDepths {
             collected_inputs: 1,
@@ -526,6 +527,7 @@ async fn republish_branch_depths(counters: Arc<NodeQuiesceCounters>) {
             output_buffers: 1,
             held_rows: 0,
             unflushed_guest: true,
+            waiting_record: true,
         },
         BranchQuiesceDepths {
             collected_inputs: 0,
@@ -533,6 +535,7 @@ async fn republish_branch_depths(counters: Arc<NodeQuiesceCounters>) {
             output_buffers: 2,
             held_rows: 0,
             unflushed_guest: false,
+            waiting_record: false,
         },
     ] {
         nervix_primitives::task::consume_budget().await;
@@ -594,6 +597,10 @@ fn every_gauge_withdraws_exactly_what_it_contributed() {
             counters.outstanding_work_for(EntityGatePurpose::OwnershipHandoff),
             0,
             "an ownership handoff sees no work left once every count has been withdrawn"
+        );
+        assert!(
+            !counters.holds_waiting_record(),
+            "every depth published with a waiting record was replaced or withdrawn"
         );
     });
 }

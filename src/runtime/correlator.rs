@@ -571,6 +571,9 @@ pub(super) struct CorrelatorBranchState {
     line: Option<nervix_execution::HeldLine>,
     waiting_inputs: HashMap<usize, usize>,
     waiting_input_bytes: u64,
+    /// How many of the waiting records still owe their source an answer. A record that a `DETACHED`
+    /// input brought owes none.
+    unanswered: usize,
 }
 
 /// The materialized values a batch of records observed together at arrival.
@@ -2542,6 +2545,11 @@ mod tests {
                         ),
                         (reference.left.clone(), reference.right.clone()),
                         "after record {record}, every record waits on its side in its order"
+                    );
+                    assert_eq!(
+                        state.owes_an_answer(),
+                        !reference.left.is_empty() || !reference.right.is_empty(),
+                        "after record {record}, the branch owes an answer while a record waits"
                     );
                     for waiting in reference.left.iter().chain(&reference.right) {
                         let Some(completion) = completions.get_mut(waiting) else {

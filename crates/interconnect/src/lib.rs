@@ -903,8 +903,10 @@ pub struct DomainRestEnvelope {
     /// the node: turns under way, what they collected or buffered, and flushes they owe. A message
     /// that such a unit parked on `REQUIRED WAIT` is not part of it.
     pub unit_work: u64,
-    /// The outstanding acknowledgements, apart from those that only wait on `REQUIRED WAIT`.
-    pub unparked_acks: u64,
+    /// Whether a record waits on the node for what only another record brings, while its source waits
+    /// for the answer: on `REQUIRED WAIT` for a state, in a correlator for its partner, or in a WASM
+    /// guest that has not decided it.
+    pub waiting_record: bool,
     /// Every row that the domain's graph on the node ever started itself, as a window starts its
     /// results. It only tells whether two readings are the same: if they differ here, such a row
     /// started between them.
@@ -929,14 +931,14 @@ impl DomainDrainStatusEnvelope {
         self.is_drained() && rest.unit_work == 0
     }
 
-    /// Whether the node, whose units rest, holds a record that only waits for a state on
-    /// `REQUIRED WAIT`. The reading counts the acknowledgements that wait for nothing else first, so
-    /// one that ends while the node reads is never taken for one that waits.
+    /// Whether the node, whose units rest, holds a record that waits for another one while its
+    /// outcome is open. A wait on `REQUIRED WAIT` can outlast the outcome, so one without any
+    /// outstanding acknowledgement holds nothing up.
     pub fn holds_waiting_record(&self) -> bool {
         let Some(rest) = &self.rest else {
             return false;
         };
-        self.outstanding_acks > rest.unparked_acks
+        rest.waiting_record && self.outstanding_acks != 0
     }
 }
 

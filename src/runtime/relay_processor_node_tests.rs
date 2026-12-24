@@ -1291,6 +1291,49 @@ async fn a_correlator_branch_resolves_sent_metrics_for_its_timeout_relays_beside
     assert_eq!(relays, ["expired", "paired", "unclaimed"]);
 }
 
+/// The share of a record that waits for its partner stays active, so the drain of a paused domain
+/// learns only from the branch that the record waits. A resting window can have left the partner.
+#[nervix_primitives::test]
+async fn a_correlator_branch_shows_its_unit_the_record_that_waits_for_a_partner() {
+    let mut node = OneProcessorBranch::new(|processor| {
+        correlator_with_timeout_relays(
+            processor,
+            CorrelationTimeoutPolicy {
+                left: CorrelationTimeoutAction::Drop,
+                right: CorrelationTimeoutAction::Drop,
+            },
+        );
+    })
+    .await;
+    let counters = Arc::new(NodeQuiesceCounters::default());
+    let mut gauges = BranchQuiesceGauges::new(counters.clone());
+
+    node.hand(value_batch(AckSet::empty())).await;
+    gauges.observe(&node.branch, &named("node"), UnitCourse::RunsOn);
+    assert!(
+        !counters.holds_waiting_record(),
+        "nobody waits for a record of a DETACHED input"
+    );
+
+    let (acks, completion) = AckSet::root();
+    node.hand(value_batch(acks)).await;
+    gauges.observe(&node.branch, &named("node"), UnitCourse::RunsOn);
+    assert!(counters.holds_waiting_record());
+
+    let snapshot = node
+        .branch
+        .domain_clock
+        .snapshot()
+        .assured("the test domain's clock is running");
+    node.branch.tick(UnitCourse::RunsOn, &snapshot).await;
+    gauges.observe(&node.branch, &named("node"), UnitCourse::RunsOn);
+    assert!(
+        !counters.holds_waiting_record(),
+        "both records waited as long as they may"
+    );
+    assert_eq!(completion.wait().await, AckOutcome::Ack);
+}
+
 #[nervix_primitives::test]
 async fn a_correlator_timeout_its_branch_cannot_deliver_fails_as_an_internal_error() {
     let value_schema = test_schema(&[("value", ParseAsType::I64)]);

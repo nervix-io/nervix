@@ -658,7 +658,7 @@ impl RelayProcessorNode {
                 | UnitCourse::Ends
                 | UnitCourse::Replaced
                 | UnitCourse::Dropped => false,
-                UnitCourse::Rests => ack_map.values().all(|input| input.acks.is_empty()),
+                UnitCourse::Rests => !ack_map.owe_an_answer(),
                 UnitCourse::HandedOver => true,
             },
             RelayProcessorOperationNode::Reorderer { .. }

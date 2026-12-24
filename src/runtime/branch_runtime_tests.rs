@@ -222,7 +222,7 @@ async fn pending_materialized_batches_remain_visible_in_entity_drain_status() {
         runtime.node_quiesce_counters(&domain, NodeRef::new(ModelKind::Junction, &processor));
     let mut gauges = BranchQuiesceGauges::new(counters.clone());
 
-    gauges.observe(&branch, &processor);
+    gauges.observe(&branch, &processor, UnitCourse::RunsOn);
 
     assert_eq!(counters.admitted_work(), 0);
     assert_eq!(counters.parked_work(), 1);

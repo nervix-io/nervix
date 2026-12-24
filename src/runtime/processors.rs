@@ -39,7 +39,7 @@ use super::{
     HeldReordererBatch, HeldRowSchemas, HeldRowsCopy, HeldRowsJournal, HeldRowsSnapshot,
     KeyPartErrors, PendingMaterializedBatch, RelayBoundaryServices, RelayMessage, RelayRecordBatch,
     ReplicatedWasmProcessorState, ReplicatedWindowProcessorState, RuntimeFlushPolicy,
-    RuntimeInputCollectPolicy, RuntimeInputCollector, SharedRemoteAckTiming,
+    RuntimeInputCollectPolicy, RuntimeInputCollector, SharedRemoteAckTiming, UnitCourse,
     WasmGuestStateResetFence, WasmLiveInstance, WindowAccumulatorPlan, WindowProcessorState,
     inferencer::{InferenceSession, PreparedInference},
 };
@@ -192,6 +192,12 @@ impl WasmHeldInputs {
             inputs: WasmAckMap::default(),
             ending: WasmBranchEnded { processor, branch },
         }
+    }
+
+    /// Whether one of the held inputs still owes its source an answer. An input that a `DETACHED`
+    /// consumer took in owes none. This goes through every input the guest holds.
+    pub(super) fn owe_an_answer(&self) -> bool {
+        self.inputs.values().any(|input| !input.acks.is_empty())
     }
 }
 
@@ -720,6 +726,31 @@ impl RelayProcessorOperationNode {
             | Self::Junction { .. }
             | Self::Inferencer { .. }
             | Self::WasmProcessor { .. } => 0,
+        }
+    }
+
+    /// Whether the operation holds a record that waits for what only other input brings, while its
+    /// source waits for the answer: a correlator until the partner arrives, or a WASM guest that has
+    /// not decided its input. A resting unit can have left that other input, so a paused domain's
+    /// drain needs to know. What a reorderer holds leaves at its own time, whatever else arrives.
+    ///
+    /// A guest is only looked at on the courses its unit can be on while a paused domain drains,
+    /// because that goes through every input it holds.
+    pub(super) fn holds_waiting_record(&self, course: UnitCourse) -> bool {
+        match self {
+            Self::Correlator { state, .. } => state.owes_an_answer(),
+            Self::WasmProcessor { ack_map, .. } => match course {
+                UnitCourse::Rests | UnitCourse::Ends => ack_map.owe_an_answer(),
+                UnitCourse::RunsOn
+                | UnitCourse::Replaced
+                | UnitCourse::HandedOver
+                | UnitCourse::Dropped => false,
+            },
+            Self::Deduplicator { .. }
+            | Self::WindowProcessor { .. }
+            | Self::Junction { .. }
+            | Self::Reorderer { .. }
+            | Self::Inferencer { .. } => false,
         }
     }
 

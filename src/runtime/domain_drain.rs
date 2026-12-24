@@ -78,9 +78,6 @@ pub(in crate::runtime) enum DomainAcknowledgements {
     /// Every root apart from those whose pending shares wait on `REQUIRED WAIT`, as a backup cut
     /// does, like a planned handoff.
     ExceptParked,
-    /// Every root, and again every root apart from the parked ones, as a paused domain's drain does
-    /// while the domain's units rest: it tells a record on its way from one that waits for a state.
-    EveryAndUnparked,
     /// Only the roots that resolved and whose acknowledgement is still on its way to its source,
     /// as a stop's view and a node's save do. The work an unresolved root waits for shows with
     /// whatever holds it, in motion or held.
@@ -94,10 +91,6 @@ impl DomainAcknowledgements {
         match self {
             Self::Every => counts.push(roots.drain_count(false).observe()),
             Self::ExceptParked => counts.push(roots.drain_count(true).observe()),
-            Self::EveryAndUnparked => {
-                counts.push(roots.drain_count(false).observe());
-                counts.push(roots.drain_count(true).observe());
-            }
             Self::OnTheirWay => counts.push(roots.confirmed_count().observe()),
         }
     }
@@ -206,9 +199,7 @@ impl DomainDrainOwners {
         }
         if let Some(acks) = &self.acks {
             motion.acknowledgements = match acknowledgements {
-                Some(DomainAcknowledgements::Every | DomainAcknowledgements::EveryAndUnparked) => {
-                    acks.outstanding()
-                }
+                Some(DomainAcknowledgements::Every) => acks.outstanding(),
                 Some(DomainAcknowledgements::ExceptParked) => {
                     acks.outstanding_for_ownership_handoff()
                 }
@@ -456,12 +447,9 @@ impl Runtime {
     ) -> Infallible {
         self.wait_until_applied(domain, revision).await;
         self.begin_paused_drain_step(domain, revision, step, ending);
-        let (acknowledgements, flush) = match step {
-            PausedDrainStep::Release => (DomainAcknowledgements::Every, FlushDemand::WhileHolding),
-            PausedDrainStep::Rest => (
-                DomainAcknowledgements::EveryAndUnparked,
-                FlushDemand::WhileResting,
-            ),
+        let flush = match step {
+            PausedDrainStep::Release => FlushDemand::WhileHolding,
+            PausedDrainStep::Rest => FlushDemand::WhileResting,
         };
         loop {
             nervix_primitives::task::consume_budget().await;
@@ -471,7 +459,7 @@ impl Runtime {
                 DomainQuestion {
                     domain,
                     reach: DrainReach::Domain,
-                    acknowledgements: Some(acknowledgements),
+                    acknowledgements: Some(DomainAcknowledgements::Every),
                     flush,
                     read: |runtime: &Self| match step {
                         PausedDrainStep::Release => runtime.domain_drain_status(domain),

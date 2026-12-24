@@ -1413,7 +1413,7 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                 rest: if messages.arbitrary.entropy().flag() {
                     Some(DomainRestEnvelope {
                         unit_work: messages.number(),
-                        unparked_acks: messages.number(),
+                        waiting_record: messages.arbitrary.entropy().flag(),
                         new_rows: messages.number(),
                     })
                 } else {

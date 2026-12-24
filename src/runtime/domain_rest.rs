@@ -4,7 +4,8 @@
 //! Layer: data plane.
 //! - **Owns.** The course a domain's state gives its processor units on this node: as they start, at
 //!   each step of the domain's drain, and once the domain runs on. The reading that shows, while they
-//!   rest, whether they have anything in hand to make a result from, and how many the graph started.
+//!   rest, whether they have anything in hand to make a result from, whether a record waits for what
+//!   one of them can have left, and how many rows the graph started itself.
 //! - **Depends on.** The units' courses, the domain's installed lifecycle and its notes about a pause,
 //!   the runtime revision a pass applies, and the domain's counts of work.
 //! - **Must not know.** What the change that paused the domain does, or how its coordinator compares
@@ -49,48 +50,74 @@ pub(crate) struct DomainRestStatus {
     /// what they collected or buffered, and flushes they owe. A message that such a unit parked on
     /// `REQUIRED WAIT` is not part of it.
     pub(crate) unit_work: usize,
-    /// The unresolved acknowledgement roots, apart from those whose every pending share waits on
-    /// `REQUIRED WAIT`.
-    pub(crate) unparked_acks: usize,
+    /// Whether a record waits on this node for what only another record brings, while its source waits
+    /// for the answer: on `REQUIRED WAIT` for a state, in a correlator for its partner, or in a WASM
+    /// guest that has not decided it.
+    pub(crate) waiting_record: bool,
     /// Every row that the domain's graph on this node ever started itself. It only tells whether two
     /// readings are the same: if they differ here, such a row started between them.
     pub(crate) new_rows: u64,
 }
 
-impl DomainRestStatus {
-    /// Reads what `units` have in hand, all those of a domain on this node that start results as time
-    /// passes, and then the domain's `roots`, unless no record ever began one here.
+/// A domain on this node whose units rest, as a reading looks at it.
+struct DomainAtRest {
+    units: Vec<UnitAtRest>,
+    /// The domain's acknowledgement roots, unless no record ever began one here.
+    roots: Option<Arc<AckRootTracker>>,
+}
+
+/// One unit of a [`DomainAtRest`], of whichever kind.
+struct UnitAtRest {
+    counters: Arc<NodeQuiesceCounters>,
+    /// Whether the unit starts results as time passes, so what it has in hand can still become one.
+    starts_results_in_time: bool,
+}
+
+impl DomainAtRest {
+    /// Reads what the units have in hand, whether a record waits for another one, and how many rows
+    /// the graph started, and only then, through `drain`, what every drain of the domain waits for.
+    /// That reads the domain's acknowledgement roots last.
     ///
     /// The order lets two readings in a row settle that no result is left. A unit counts a turn as
     /// its work before it looks up its course, so a turn this reading misses finds that the unit
-    /// rests. A turn whose end it saw has counted every row it started. And a row whose root begins
-    /// after the roots were read here counts after the rows were, so the next reading finds one more.
-    /// What is left are rows whose roots had resolved by this reading.
-    fn observe(units: &[Arc<NodeQuiesceCounters>], roots: Option<&AckRootTracker>) -> Self {
+    /// rests. A turn whose end it saw has counted every row it started, and every record it left
+    /// waiting. And a row whose root begins after the roots were read here counts after the rows were,
+    /// so the next reading finds one more. What is left are rows whose roots had resolved by this
+    /// reading.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies the one reading of the domain's drain \
+                                   that this observation ends with")
+    )]
+    fn read(&self, drain: impl FnOnce() -> DomainDrainStatus) -> DomainDrainStatus {
         let mut unit_work = 0_usize;
-        for unit in units {
-            // The flushes first: whoever acquires a completed flush also sees the work it resumed.
-            let flushes = unit.force_flush_obligations_after_quiesce();
-            let admitted = unit.admitted_work_after_quiesce();
-            for items in [flushes, admitted] {
-                unit_work = unit_work
-                    .checked_add(items)
-                    .assured("both counts total work items this node already holds in memory");
+        let mut waiting_record = false;
+        for unit in &self.units {
+            if unit.starts_results_in_time {
+                // The flushes first: whoever acquires a completed flush also sees the work it
+                // resumed.
+                let flushes = unit.counters.force_flush_obligations_after_quiesce();
+                let admitted = unit.counters.admitted_work_after_quiesce();
+                for items in [flushes, admitted] {
+                    unit_work = unit_work
+                        .checked_add(items)
+                        .assured("both counts total work items this node already holds in memory");
+                }
             }
+            waiting_record |= unit.counters.holds_waiting_record();
         }
-        let Some(roots) = roots else {
-            return Self {
-                unit_work,
-                unparked_acks: 0,
-                new_rows: 0,
-            };
-        };
-        let new_rows = roots.new_rows();
-        Self {
+        let mut new_rows = 0;
+        if let Some(roots) = &self.roots {
+            waiting_record |= roots.holds_parked_share();
+            new_rows = roots.new_rows();
+        }
+        let mut status = drain();
+        status.rest = Some(DomainRestStatus {
             unit_work,
-            unparked_acks: roots.outstanding_for_ownership_handoff(),
+            waiting_record,
             new_rows,
-        }
+        });
+        status
     }
 }
 
@@ -204,17 +231,15 @@ impl Runtime {
     }
 
     /// Reads what this node holds of `domain` while the domain's units rest.
-    ///
-    /// What every drain of the domain waits for comes last, all of its acknowledgement roots at the
-    /// end. A root that ends while this reads can be in the count of those that wait for no state and
-    /// missing from the count of all, never the other way round, so it doesn't pass for one that
-    /// waits.
     pub(super) fn domain_rest_status(&self, domain: &DomainName) -> DomainDrainStatus {
         let mut units = Vec::new();
         for counters in self.inner.node_quiesce_counters.iter() {
             let entity = &counters.key().entity;
-            if &entity.domain == domain && entity.node.kind.starts_results_in_time() {
-                units.push(counters.value().clone());
+            if &entity.domain == domain {
+                units.push(UnitAtRest {
+                    counters: counters.value().clone(),
+                    starts_results_in_time: entity.node.kind.starts_results_in_time(),
+                });
             }
         }
         let roots = self
@@ -222,10 +247,7 @@ impl Runtime {
             .in_flight_by_domain
             .get(domain)
             .map(|roots| roots.value().clone());
-        let rest = DomainRestStatus::observe(&units, roots.as_deref());
-        let mut status = self.domain_drain_status(domain);
-        status.rest = Some(rest);
-        status
+        DomainAtRest { units, roots }.read(|| self.domain_drain_status(domain))
     }
 }
 

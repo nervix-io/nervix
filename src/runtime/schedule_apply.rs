@@ -276,12 +276,39 @@ impl Runtime {
         Ok(())
     }
 
+    /// Lets the units run on of every domain that `revision_plan` changes nothing about but its
+    /// pause. They rested for a change of their own domain, and nothing of another domain's change
+    /// concerns them, which can take long or fail at every attempt. A domain that the pass still
+    /// changes waits for its turn: the units that run on are the ones its change leaves.
+    fn let_resumed_units_run_on(
+        &self,
+        pass: SchedulePass<'_>,
+        revision_plan: &PlannedClusterRevision,
+    ) {
+        for (domain, change) in &revision_plan.domains {
+            if !self.runs_domain_change(domain, change) {
+                continue;
+            }
+            let Some(state) = self.inner.domains.get(domain) else {
+                continue;
+            };
+            let status = state.status.clone();
+            drop(state);
+            if let nervix_models::DomainStatus::Running | nervix_models::DomainStatus::Stopping =
+                status
+            {
+                self.let_units_run_on(domain, pass.revision);
+            }
+        }
+    }
+
     /// Brings one domain after another to `revision_plan`, up to the first that fails.
     async fn apply_domain_changes(
         &self,
         pass: SchedulePass<'_>,
         revision_plan: &PlannedClusterRevision,
     ) -> error_stack::Result<(), RuntimeError> {
+        self.let_resumed_units_run_on(pass, revision_plan);
         let mut standing = BTreeMap::new();
         for execution in self.inner.executions.iter() {
             standing.insert(execution.key().clone(), StandingExecution::of(&execution));

@@ -1289,8 +1289,8 @@ withdraws it:
   so no reading comes from a state older than the pause. The question also names one of two steps.
   In the release step the domain's units run on. In the rest step windows and WASM processors start
   no result of their own any more, and the reading adds what those processors have in hand on the
-  node, the unresolved roots that do not wait on `REQUIRED WAIT`, and how many rows the domain's
-  graph there ever started itself. [A Paused Domain At
+  node, whether a record waits there for what only another record brings, and how many rows the
+  domain's graph there ever started itself. [A Paused Domain At
   Rest](./data-plane-concurrency.md#a-paused-domain-at-rest) explains how the coordinator compares
   the readings of two rounds. The question names the processors whose state the change that paused
   the domain ends, too. In both steps their units go on to send what falls due in them, and every
@@ -1356,9 +1356,10 @@ progress. While it holds a paused domain's question, a cut's quiet step or a sto
 drives the force flushes that release the work it holds, including work another node's flush sends
 it after its own part drained; a standing question is how the coordinator keeps every node doing so
 until the last one drains. A record delivery question drives flushes of the graph nodes it names
-alone, and a rehearsal's records step asks each of their units for one. The node takes a backup
-cut's, a drop report's, a stop's, a partition transition's, a record delivery's or a publication
-rehearsal's question only from a coordinator it sees leading, and holds the question until it does.
+alone, and a rehearsal's records step asks each of their units for one. The node takes a paused
+domain's, a backup cut's, a drop report's, a stop's, a partition transition's, a record delivery's or
+a publication rehearsal's question only from a coordinator it sees leading, and holds the question
+until it does.
 Answering never installs runtime state.
 
 The exchange uses one of the management connection's eight progress slots per peer for all of a

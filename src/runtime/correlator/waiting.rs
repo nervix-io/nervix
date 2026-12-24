@@ -143,6 +143,11 @@ impl CorrelatorBranchState {
             .assured("records a node holds in memory are fewer than usize::MAX")
     }
 
+    /// Whether one of the waiting records still owes its source an answer.
+    pub(in crate::runtime) fn owes_an_answer(&self) -> bool {
+        self.unanswered != 0
+    }
+
     /// When the first waiting record times out, `max_time` after it arrived.
     pub(in crate::runtime) fn next_timeout(&self, max_time: Duration) -> Option<Timestamp> {
         self.pending_left
@@ -170,6 +175,12 @@ impl CorrelatorBranchState {
         mut pending: CorrelatorPendingMessage,
     ) {
         self.hold_inputs(&pending.materialized_state);
+        if !pending.message.acks.is_empty() {
+            self.unanswered = self
+                .unanswered
+                .checked_add(1)
+                .assured("records a node holds in memory are fewer than usize::MAX");
+        }
         let (waiting, held) = match side {
             CorrelatorSide::Left => (&mut self.pending_left, &mut self.held_left),
             CorrelatorSide::Right => (&mut self.pending_right, &mut self.held_right),
@@ -188,6 +199,12 @@ impl CorrelatorBranchState {
         pending: &CorrelatorPendingMessage,
     ) {
         self.release_inputs(&pending.materialized_state);
+        if !pending.message.acks.is_empty() {
+            self.unanswered = self
+                .unanswered
+                .checked_sub(1)
+                .assured("the record counted when it started waiting, with the same shares");
+        }
         let held = match side {
             CorrelatorSide::Left => &mut self.held_left,
             CorrelatorSide::Right => &mut self.held_right,
@@ -236,6 +253,82 @@ impl CorrelatorBranchState {
         self.held_right.clear();
         self.waiting_inputs.clear();
         self.waiting_input_bytes = 0;
+        self.unanswered = 0;
         released
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests {
+    use super::*;
+    use crate::{
+        runtime_ack::AckSet,
+        runtime_schema::{RuntimeValue, test_runtime_row},
+    };
+
+    /// A record that arrives at `received_at` and carries `acks`.
+    fn arriving(received_at: Timestamp, acks: AckSet) -> CorrelatorPendingMessage {
+        CorrelatorPendingMessage::arriving(
+            received_at,
+            RelayMessage {
+                key: None,
+                record: test_runtime_row([("id".to_string(), RuntimeValue::U32(1))]),
+                acks,
+            },
+            Arc::new(CorrelatorSideInputs::default()),
+        )
+    }
+
+    fn with_a_source() -> AckSet {
+        let (acks, _source) = AckSet::root();
+        acks
+    }
+
+    #[test]
+    fn a_branch_owes_an_answer_until_no_record_with_a_source_waits() {
+        let max_time = Duration::from_secs(60);
+        let now = Timestamp::now();
+        let mut state = CorrelatorBranchState::default();
+        for side in [CorrelatorSide::Left, CorrelatorSide::Right] {
+            state.wait_on(side, arriving(now, AckSet::empty()));
+        }
+        assert!(
+            !state.owes_an_answer(),
+            "nobody waits for a record of a DETACHED input"
+        );
+
+        state.wait_on(CorrelatorSide::Right, arriving(now, with_a_source()));
+        assert!(state.owes_an_answer());
+        let timed_out =
+            state.take_timed_out(max_time, checked_add_duration_to_timestamp(now, max_time));
+        assert_eq!(timed_out.len(), 3);
+        assert!(!state.owes_an_answer(), "every record timed out");
+
+        for _ in 0..2 {
+            state.wait_on(CorrelatorSide::Left, arriving(now, with_a_source()));
+        }
+        let candidates = take_correlator_opposite_pending(&mut state, CorrelatorSide::Right);
+        let pair = state
+            .settle_comparison(
+                CorrelatorSide::Right,
+                CorrelatorMatchPolicy::Earliest,
+                arriving(now, with_a_source()),
+                candidates,
+                Ok(BooleanBuffer::new_set(2)),
+            )
+            .assured("the comparison answered for both candidates");
+        assert!(pair.is_some());
+        assert!(
+            !state.owes_an_answer(),
+            "one match left with the pair and the other one was acknowledged"
+        );
+
+        state.wait_on(CorrelatorSide::Left, arriving(now, with_a_source()));
+        assert_eq!(state.release_all().len(), 1);
+        assert!(!state.owes_an_answer(), "the branch let go of every record");
     }
 }

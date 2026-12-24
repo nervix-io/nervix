@@ -1587,7 +1587,7 @@ async fn run_processor_branch_task(
     );
     let domain_clock = branch.domain_clock.clone();
     let mut parked_rows = ParkedRows::default();
-    quiesce_gauges.observe(&branch, &processor);
+    quiesce_gauges.observe(&branch, &processor, course.latest());
     let stop_mode;
     let mut handoff_execution_snapshot = None;
     let mut events = HandledEvents::default();
@@ -1652,7 +1652,7 @@ async fn run_processor_branch_task(
             beside_commands!(commands, branch, events, now, |node| {
                 branch.tick_processor(node, on_course, &execution_snapshot)
             });
-            quiesce_gauges.observe(&branch, &processor);
+            quiesce_gauges.observe(&branch, &processor, course.latest());
             drop(work);
             continue;
         }
@@ -1725,7 +1725,7 @@ async fn run_processor_branch_task(
                     beside_commands!(commands, branch, events, now, |node| {
                         branch.release_processor_held_rows(node, &execution_snapshot)
                     });
-                    quiesce_gauges.observe(&branch, &processor);
+                    quiesce_gauges.observe(&branch, &processor, course.latest());
                 }
             }
             () = async {
@@ -1743,7 +1743,7 @@ async fn run_processor_branch_task(
                     beside_commands!(commands, branch, events, now, |node| {
                         branch.release_processor_held_rows(node, &execution_snapshot)
                     });
-                    quiesce_gauges.observe(&branch, &processor);
+                    quiesce_gauges.observe(&branch, &processor, course.latest());
                 }
             }
             snapshot_request = async {
@@ -1783,7 +1783,7 @@ async fn run_processor_branch_task(
                                 branch.release_processor_held_rows(node, &execution_snapshot)
                             });
                         }
-                        quiesce_gauges.observe(&branch, &processor);
+                        quiesce_gauges.observe(&branch, &processor, course.latest());
                         drop(work);
                     }
                     None => {
@@ -1802,7 +1802,7 @@ async fn run_processor_branch_task(
                 beside_commands!(commands, branch, events, now, |node| {
                     branch.retry_processor_parked(node)
                 });
-                quiesce_gauges.observe(&branch, &processor);
+                quiesce_gauges.observe(&branch, &processor, course.latest());
                 drop(work);
             }
             completion = force_flush.changed(), if takes_force_flush => {
@@ -1840,7 +1840,7 @@ async fn run_processor_branch_task(
                 let flushed = beside_commands!(commands, branch, events, now, |node| {
                     branch.force_flush_processor(node, on_course, &flush_snapshot)
                 });
-                quiesce_gauges.observe(&branch, &processor);
+                quiesce_gauges.observe(&branch, &processor, course.latest());
                 // A dropped branch owes the flush nothing: dropping its completion gives the
                 // generation's claim back, and the loop's next turn ends the branch.
                 let Some(()) = flushed else {
@@ -1904,6 +1904,7 @@ async fn run_processor_branch_task(
         &processor,
         &mut input,
         &stop_mode,
+        course.latest(),
         &mut quiesce_gauges,
     )
     .await;
@@ -2054,6 +2055,7 @@ async fn finish_queued_input(
     processor: &ModelName,
     input: &mut mpsc::Receiver<ProcessorBranchInput>,
     stop_mode: &Option<ProcessorBranchStopMode>,
+    course: UnitCourse,
     quiesce_gauges: &mut BranchQuiesceGauges,
 ) -> entity_drop::DiscardedWorkCounts {
     let mut released = entity_drop::DiscardedWorkCounts::default();
@@ -2066,7 +2068,7 @@ async fn finish_queued_input(
         branch
             .execute_processor_input(processor, &relay, batch)
             .await;
-        quiesce_gauges.observe(branch, processor);
+        quiesce_gauges.observe(branch, processor, course);
         drop(work);
     }
     released

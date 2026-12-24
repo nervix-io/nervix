@@ -919,9 +919,20 @@ impl SessionServiceImpl {
                 });
             };
             if node == self.inner.consensus.local_node_id() {
-                match self
-                    .answer_paused_domain_drain(domain, revision, step, ending_processors, announce)
-                    .await {}
+                let Err(failure) = self
+                    .answer_paused_domain_drain(
+                        node,
+                        domain,
+                        revision,
+                        step,
+                        ending_processors,
+                        announce,
+                    )
+                    .await;
+                return EndedQuestion {
+                    node,
+                    unanswered: UnansweredDrain::refused_here(node, failure),
+                };
             }
             let asked = self
                 .ask_peer_drain(
@@ -944,24 +955,34 @@ impl SessionServiceImpl {
         })
     }
 
-    /// Drains this node's part of a paused domain once it applied `revision`, announcing each new
-    /// reading to `progress` until the coordinator withdraws the question. First it puts the domain's
-    /// units on the course that `step` gives them, those of `ending_processors` on the one of a unit
-    /// that ends.
+    /// Drains this node's part of a paused domain for `coordinator` once it applied `revision`,
+    /// announcing each new reading to `progress` until the coordinator withdraws the question. First
+    /// it puts the domain's units on the course that `step` gives them, those of `ending_processors`
+    /// on the one of a unit that ends.
+    ///
+    /// It does so only once it observes `coordinator` leading. A leader that lost its leadership can
+    /// go on asking until its operation ends, and its successor can have adopted the pause by then. A
+    /// late step would put units to rest that the successor has run on, or the other way round.
     pub(in crate::application) async fn answer_paused_domain_drain(
         &self,
+        coordinator: &ClusterNodeName,
         domain: &DomainName,
         revision: u64,
         step: PausedDrainStep,
         ending_processors: &[NodeRef],
         mut progress: impl FnMut(DomainDrainStatusEnvelope),
-    ) -> Infallible {
-        self.inner
-            .runtime
+    ) -> Result<Infallible, RemoteOperationFailure> {
+        let runtime = &self.inner.runtime;
+        // The revision can take long to apply and the leadership can pass on meanwhile, so the
+        // leadership is looked at last, right before the step begins.
+        runtime.wait_until_applied(domain, revision).await;
+        self.wait_for_leading_coordinator(coordinator, domain)
+            .await?;
+        match runtime
             .drain_paused_domain(domain, revision, step, ending_processors, |status| {
                 progress(domain_drain_status_envelope(status));
             })
-            .await
+            .await {}
     }
 
     /// Drains the paused domain for a quiesced backup cut through the shutdown drain's
@@ -1175,13 +1196,7 @@ impl SessionServiceImpl {
                 let answer = self
                     .answer_backup_cut_drain(node, domain, step, announce)
                     .await
-                    .map_err(|failure| UnansweredDrain {
-                        report: Report::new(DrainAskError::Refused {
-                            node: node.clone(),
-                            failure,
-                        }),
-                        ask_again: AskAgain::AfterRunEnds(None),
-                    });
+                    .map_err(|failure| UnansweredDrain::refused_here(node, failure));
                 return CutStepAnswer {
                     node,
                     run: None,
@@ -1667,7 +1682,7 @@ mod tests {
         let mut reading = paused_reading(0);
         reading.rest = Some(DomainRestEnvelope {
             unit_work: 3,
-            unparked_acks: 0,
+            waiting_record: false,
             new_rows: 12,
         });
         let parts = PausedParts::from([(
@@ -1870,6 +1885,74 @@ mod tests {
         assert_eq!(cap, policy.retained_log_cap_bytes);
         assert_eq!(Some(retained), cap.checked_add(1));
         assert_eq!(waited, policy.retention_admission_timeout);
+
+        drop(service);
+        drop(registry);
+        std::fs::remove_dir_all(path).discarded("the throwaway test database may already be gone");
+    }
+
+    /// A leader that lost its leadership can ask for a step of a paused domain's drain after its
+    /// successor began one of its own. Its step waits until this node sees it leading, which it does
+    /// not again, so the units stay on the course that the successor's step gave them.
+    #[nervix_primitives::test]
+    async fn a_step_of_a_paused_drain_begins_only_for_the_node_that_leads() {
+        let TestService {
+            service,
+            registry,
+            path,
+        } = build_test_service(true).await;
+        let domain = named::<DomainName>("default");
+        let leading = service.inner.consensus.local_node_id().clone();
+        let deposed = named::<ClusterNodeName>("former_leader");
+        service
+            .apply_current_cluster_state()
+            .await
+            .assured("the fixture's only node applies its committed state");
+        let revision = service
+            .inner
+            .runtime
+            .latest_applied_runtime_revision()
+            .assured("the node applied its committed state above");
+        let (late, late_readings) = watch::channel(None);
+        let late_question = service.answer_paused_domain_drain(
+            &deposed,
+            &domain,
+            revision,
+            PausedDrainStep::Rest,
+            &[],
+            |status| {
+                late.send_replace(Some(status));
+            },
+        );
+        let (announced, mut readings) = watch::channel(None);
+        let question = service.answer_paused_domain_drain(
+            &leading,
+            &domain,
+            revision,
+            PausedDrainStep::Release,
+            &[],
+            |status| {
+                announced.send_replace(Some(status));
+            },
+        );
+        // The late question comes first at every turn, so it had every chance to begin its step by
+        // the time the leader's question announced a reading.
+        nervix_primitives::select! {
+            biased;
+            ended = late_question => {
+                panic!("a question that waits for its coordinator to lead ended: {ended:?}");
+            }
+            ended = question => {
+                panic!("the leader's standing question ended: {ended:?}");
+            }
+            reading = readings.wait_for(Option::is_some) => {
+                reading.assured("the leader's question keeps its announcing sender");
+            }
+        }
+        assert!(
+            late_readings.borrow().is_none(),
+            "the step of a node that does not lead has not begun"
+        );
 
         drop(service);
         drop(registry);

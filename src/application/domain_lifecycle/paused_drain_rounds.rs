@@ -14,7 +14,8 @@
 //! the domain runs one, they rest in the rounds that follow, and what they started before comes to
 //! its end.
 //!
-//! A record can wait on `REQUIRED WAIT` for a state that only the result of a resting unit brings.
+//! A record can wait for what only the result of a resting unit brings: on `REQUIRED WAIT` for a
+//! state, in a correlator for its partner, or in a WASM guest for the input it decides the record by.
 //! One such record on any node sends the drain back to its first round at once, whatever else is
 //! still in motion, because that can wait behind the record.
 //!
@@ -212,8 +213,10 @@ mod tests {
         unit_work: u64,
         /// The records in motion, whose outcome is open.
         moving: u64,
-        /// The records that only wait for a state.
+        /// The records that wait for another one, whose outcome is open.
         waiting: u64,
+        /// The waits of records whose outcome is known already.
+        waiting_on: u64,
         /// The messages that emitters hold.
         emitting: u64,
         /// The rows that the graph on the node ever started itself.
@@ -238,7 +241,7 @@ mod tests {
                 emitter_publishing: Vec::new(),
                 rest: Some(DomainRestEnvelope {
                     unit_work: self.unit_work,
-                    unparked_acks: self.moving,
+                    waiting_record: self.waiting + self.waiting_on != 0,
                     new_rows: self.new_rows,
                 }),
             })
@@ -298,7 +301,7 @@ mod tests {
     /// behind that record: batches that queue at a consumer it blocks, or a node that has yet to
     /// answer. So the round ends at once, whatever it still waits for elsewhere.
     #[test]
-    fn a_record_that_waits_for_a_state_ends_a_round_of_rest_whatever_else_moves() {
+    fn a_record_that_waits_for_another_one_ends_a_round_of_rest_whatever_else_moves() {
         let waiting = Reading {
             waiting: 1,
             ..Reading::still(5)
@@ -327,7 +330,28 @@ mod tests {
         );
     }
 
-    /// While the units run on, one of them can still bring the state a record waits for, so the first
+    /// A wait on `REQUIRED WAIT` goes on when another share failed the record. Its source has the answer
+    /// then, so nobody waits for what the wait is for, and the units can rest.
+    #[test]
+    fn a_wait_that_outlasts_the_outcome_of_its_record_holds_no_round_up() {
+        let waiting_on = Reading {
+            waiting_on: 1,
+            ..Reading::still(5)
+        };
+        for (round, end) in [
+            (PausedRound::Release, PausedRoundEnd::Released),
+            (PausedRound::Rest, still(5, 8)),
+            (PausedRound::AfterChange, PausedRoundEnd::Released),
+        ] {
+            assert_eq!(
+                round.end(&parts(waiting_on, Reading::still(8).announced())),
+                Some(end),
+                "{round:?}"
+            );
+        }
+    }
+
+    /// While the units run on, one of them can still bring what a record waits for, so the first
     /// round waits for that record too. It waits for nothing that has no record behind it: a window
     /// can always have something in hand then.
     #[test]
@@ -360,7 +384,7 @@ mod tests {
     }
 
     /// Once every node announced a reading, every node applied the change, and no unit has to rest any
-    /// longer. A record that is unfinished by then may need them, whether it waits for a state or
+    /// longer. A record that is unfinished by then may need them, whether it waits for another one or
     /// moves: a flush that some other record blocks can hold it up.
     #[test]
     fn a_round_after_the_change_ends_once_every_node_applied_it() {

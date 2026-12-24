@@ -230,7 +230,7 @@ pub(in crate::application) fn domain_drain_status_envelope(
 fn domain_rest_envelope(rest: DomainRestStatus) -> DomainRestEnvelope {
     DomainRestEnvelope {
         unit_work: rest.unit_work.arch_into(),
-        unparked_acks: rest.unparked_acks.arch_into(),
+        waiting_record: rest.waiting_record,
         new_rows: rest.new_rows,
     }
 }

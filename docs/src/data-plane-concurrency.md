@@ -1677,12 +1677,12 @@ that registers or retires its counts, makes the question register afresh, becaus
 registers its counts once it runs, which can follow the revision that started it.
 
 The questions differ in the acknowledgement roots they wait for. A paused domain's drain waits for
-every root, and as the domain [rests](#a-paused-domain-at-rest) it also reads how many of them have
-a pending share that does not wait on `REQUIRED WAIT`. A backup cut's drain waits for every root
-apart from those whose pending shares all wait on it. A stop's steps and a node's save wait only for
-the roots that resolved and whose owner has yet to confirm the outcome, the [acknowledgements on
-their way](#acknowledgements-on-their-way). What an unresolved root waits for shows with whatever
-holds it, in motion or held, so a stop neither counts it twice nor waits for held work through it.
+every root, and as the domain [rests](#a-paused-domain-at-rest) it also reads whether a share is
+parked on `REQUIRED WAIT`. A backup cut's drain waits for every root apart from those whose pending
+shares are all parked that way. A stop's steps and a node's save wait only for the roots that
+resolved and whose owner has yet to confirm the outcome, the [acknowledgements on their
+way](#acknowledgements-on-their-way). What an unresolved root waits for shows with whatever holds
+it, in motion or held, so a stop neither counts it twice nor waits for held work through it.
 
 While the node holds any work of the domain, the question requests a force-flush generation unless
 one is running, and another only once work moved since the previous one: a count of work fell, a
@@ -1767,7 +1767,8 @@ relays can still carry what it has collected. Then it announces three more facts
 
 - what its windows and guests have in hand: turns under way, what they collected or buffered, and
   flushes they owe
-- how many roots have a pending share that does not wait on `REQUIRED WAIT`
+- whether a record waits on the node for what only another record brings: on `REQUIRED WAIT` for a
+  state, in a correlator for its partner, or in a guest that has not decided it yet
 - how many rows the domain's graph on the node ever started itself, as a window starts its results
 
 A round of rest ends once every node shows what the first step waits for and no window or guest has
@@ -1795,9 +1796,18 @@ result, and the second of the two readings of its node:
   the row. The first reading counts it too, because both counts are the same. It read the roots after
   the count and found none open, so the result's outcome was known by then.
 
-A record parked on `REQUIRED WAIT` can wait for a result that a resting window leaves, and other work
-can wait behind that record. So as soon as one node shows such a record, the drain goes back to the
-first step, where the windows run on, and rests again after it.
+A record that waits for another one can wait for a result that a resting window leaves. Take two
+windows that feed a correlator. One sends its result just before it rests, and the partner of that
+result falls due in the other one, which rests already. Other work can wait behind such a record
+too. So as soon as one node shows one whose outcome is open, the drain goes back to the first step,
+where the windows run on, and rests again after it. The first step ended without an open record, so
+only a result that started between that end and the rest can cause this. The rows a reorderer holds
+are no such records, because its `MAX TIME` releases them.
+
+One wait doesn't show. A `DETACHED` emitter or reingestor can wait on `REQUIRED WAIT` with a batch
+that has no root, and a record that started in that same short time can be queued behind it. If the
+missing state is a result that a window leaves, the drain runs into its deadline. The change then
+fails, the domain runs on, and nothing is lost.
 
 Some changes end the state of a window or a guest, as an `ALTER` of a schema it reads does. Nothing
 goes on from that state, so its units are told so in both steps and send what falls due until they
@@ -1810,14 +1820,19 @@ parametrizer partitions there remove no branch. A scan that comes due meanwhile 
 maintenance tick after the rest. A removal that was decided just before it can still arrive, and the
 branch then [sends what it left](#ownership-handoff-drain-before-freeze) as it ends.
 
+Each count of a waiting record rises before the turn that leaves the record lets go of the unit's
+work. The end of that work is what wakes the question, so the reading it causes finds the record.
+
 All rounds of one drain share its deadline. A domain without windows and WASM processors has only
 the first step. A [stop](./shutdown.md#a-domains-stop) and a [quiesced
 backup](./backup-and-restore-architecture.md#the-quiesced-cut) have steps of their own.
 
 The units a change starts rest as well, until a node applies the state in which the domain runs. The
 nodes rebuild at different times, so another node can still run the old relays when a new unit
-starts. Once the domain runs, an overdue window sends its result at once. The drain that follows the
-change therefore keeps the units at rest until every node announced a reading, which a node does only
+starts. Once the domain runs, an overdue window sends its result at once. A node applies a state one
+domain after another and stops at the first change that fails, so it lets the units of every domain
+run on whose pause merely ends before it changes any other domain. The drain that follows the change
+therefore keeps the units at rest until every node announced a reading, which a node does only
 once it applied the change. If a record is unfinished by then, the drain lets the units run on until
 its outcome is known, as in the first step. It waits for nothing else, because the change is
 committed by then, and a drain that fails takes it back. A new leader that recovers a paused domain
@@ -1825,11 +1840,14 @@ drains it in the same way, also when the step that needed the pause failed befor
 
 A question can reach a node late, after its coordinator gave up and the domain ran on. The node
 remembers the revision under which the units last began to run on, and a question about an older
-pause leaves them alone.
+pause leaves them alone. A leader that lost its leadership can also go on asking while its successor
+drains the same pause. A node therefore begins a step only once it sees the coordinator leading, so
+no late step undoes one of the successor's.
 
-Four Loom models hold the order of a reading at rest over the production counts, among them
-`loom_a_turn_behind_a_still_reading_starts_no_row_in_time` and
-`loom_a_row_that_came_and_went_between_two_still_readings_shows_in_the_count` ([Memory-ordering
+Six Loom models hold the order of a reading at rest over the production counts, among them
+`loom_a_turn_behind_a_still_reading_starts_no_row_in_time`,
+`loom_a_row_that_came_and_went_between_two_still_readings_shows_in_the_count` and
+`loom_a_reading_that_finds_a_turn_over_finds_the_record_its_branch_keeps` ([Memory-ordering
 models](#memory-ordering-models)). Owner tests cover what each node reads and which round follows
 which.
 
@@ -3050,16 +3068,18 @@ pending count, and each completion resolves one share with a compare-and-swap. A
 encodes either a typed tracking state with its active-share count or the completed state; its
 reserved raw representation stays inside the encoding's owner. That state records whether shares
 still count against ownership handoff; a message parked on materialized `REQUIRED WAIT` does not
-keep a handoff blocked. Its processor holds one park guard per retained message and drops it before
-it acknowledges, so the acknowledgement removes the share the holder owns. A processor keeps a
-parked message in its queue, with its guard, while it reads the message's dependencies again, and
-takes it out only once they decided what becomes of it. A message whose dependency is still absent
-never left its park, so the re-evaluation publishes no progress and makes no share active, and
-whatever ends the read early finds the message where it waited. A window holds no share to park:
-it completes each row's acknowledgement as it admits the row, and each window result starts a new
-root on the domain's root tracker, as a generator's row does, which nothing waits on and which a
-drain counts only while it is in motion. A WASM guest's output row that carries no input starts its
-root the same way, from the tracker its branch resolved once when it was created.
+keep a handoff blocked. The domain's root tracker also counts the parked shares, for the readings of
+a [domain at rest](#a-paused-domain-at-rest). Its processor holds one park guard per retained
+message and drops it before it acknowledges, so the acknowledgement removes the share the holder
+owns. A processor keeps a parked message in its queue, with its guard, while it reads the message's
+dependencies again, and takes it out only once they decided what becomes of it. A message whose
+dependency is still absent never left its park, so the re-evaluation publishes no progress and makes
+no share active, and whatever ends the read early finds the message where it waited. A window holds
+no share to park: it completes each row's acknowledgement as it admits the row, and each window
+result starts a new root on the domain's root tracker, as a generator's row does, which nothing
+waits on and which a drain counts only while it is in motion. A WASM guest's output row that carries
+no input starts its root the same way, from the tracker its branch resolved once when it was
+created.
 Remote ACK progress publishes a monotonic sequence with the root's parked handoff state. An
 upstream remote share follows that state, and its root publishes the resulting transition farther
 upstream. A delayed progress event cannot reactivate a newer parked state. Terminal ACK resolution
@@ -6472,7 +6492,9 @@ against reports and announcements.
 | `runtime.domain-rest.turn-behind-reading` | A unit of a [domain at rest](#a-paused-domain-at-rest) that takes a turn behind a still reading of its node knows that it rests, so it starts no result in time. The node has the unit rest before it reads the unit's admitted work by read-modify-write. The unit counts the turn as admitted work before it looks up its course, and lets go of it once a row it started has a root. So the reading holds the turn or its row, or the turn acquires the reading. A flag that orders nothing stands for the course, whose channel stays opaque | `loom_a_turn_behind_a_still_reading_starts_no_row_in_time` (`src/runtime/domain_rest_loom_models.rs`); fails when `self.admitted.read()` in `src/runtime/entity_gate.rs` weakened to `self.admitted.load(Ordering::Acquire)` |
 | `runtime.domain-rest.flush-behind-reading` | The same holds for a flush that the unit is asked for behind a still reading: the unit owes it before it looks up its course, and the reading takes the owed flushes by read-modify-write | `loom_a_flush_behind_a_still_reading_starts_no_row_in_time` (`src/runtime/domain_rest_loom_models.rs`); fails when `self.force_flushes.fetch_add(0, Ordering::AcqRel)` in `src/runtime/entity_gate.rs` weakened to `self.force_flushes.load(Ordering::Acquire)` |
 | `runtime.domain-rest.row-between-readings` | A result that starts after one still reading of its node, and whose outcome is known before the next one, shows in the rows the next one counts. The count rises within the turn that starts the row, and a reading that no longer holds the turn acquires its end before it takes the count, so the count itself needs no ordering | `loom_a_row_that_came_and_went_between_two_still_readings_shows_in_the_count` (`src/runtime/domain_rest_loom_models.rs`); fails when `self.admitted.read()` in `src/runtime/entity_gate.rs` weakened to `self.admitted.load(Ordering::Acquire)` |
-| `runtime.domain-rest.row-on-its-way` | No still reading counts a result whose outcome is open. A row counts only once its root has begun, and the reading takes the count before it takes the roots by read-modify-write, so a count that holds the row leaves its root for the reading to find | `loom_a_still_reading_counts_no_row_that_is_on_its_way` (`src/runtime/domain_rest_loom_models.rs`); fails when `self.ownership_handoff_outstanding.read()` in `src/runtime_ack.rs` weakened to `self.ownership_handoff_outstanding.load(Ordering::Acquire)` |
+| `runtime.domain-rest.row-on-its-way` | No still reading counts a result whose outcome is open. A row counts only once its root has begun, and the reading takes the count before it takes the roots by read-modify-write, so a count that holds the row leaves its root for the reading to find | `loom_a_still_reading_counts_no_row_that_is_on_its_way` (`src/runtime/domain_rest_loom_models.rs`); fails when `self.outstanding.read()` in `src/runtime_ack.rs` weakened to `self.outstanding.load(Ordering::Acquire)` |
+| `runtime.domain-rest.record-left-parked` | A reading that finds a turn over also finds the share that the turn parked on `REQUIRED WAIT`. The turn counts the parked share before it lets go of its admitted work, and the reading acquires the end of that work before it looks for parked shares, so their count needs no ordering of its own | `loom_a_reading_that_finds_a_turn_over_finds_the_share_it_parked` (`src/runtime/domain_rest_loom_models.rs`); fails when `self.admitted.read()` in `src/runtime/entity_gate.rs` weakened to `self.admitted.load(Ordering::Relaxed)` |
+| `runtime.domain-rest.record-left-waiting` | The same holds for a record that a branch keeps for another one, in a correlator until the partner arrives and in a WASM guest until it decides: the branch publishes that it keeps one before the turn lets go of its admitted work | `loom_a_reading_that_finds_a_turn_over_finds_the_record_its_branch_keeps` (`src/runtime/domain_rest_loom_models.rs`); fails when `self.admitted.read()` in `src/runtime/entity_gate.rs` weakened to `self.admitted.load(Ordering::Relaxed)` |
 | `server.state-assignment.drained-publication` | A state-assignment drain observes every write an operation admitted under the superseded assignment completed before it returns; `ArcSwap` internals stay opaque | `loom_assignment_drain_observes_every_completed_materialized_publication` (`src/runtime/state_store_loom_models.rs`); fails when `.fetch_sub(1, Ordering::Release)` in `src/runtime/state_store.rs` weakened to `.fetch_sub(1, Ordering::Relaxed)` |
 | `interconnect.relay.irreversible-admission` | Concurrent runtime admission and transport cancellation choose exactly one irreversible relay verdict, and a later participant cannot overwrite the winner | `loom_admission_and_cancellation_choose_one_irreversible_verdict` (`crates/interconnect/src/connection/relay_admission_choice.rs`); fails when the verdict's `compare_exchange` from pending is weakened to a `swap` |
 | `runtime.kafka-offset-state.snapshot-revision` | A Kafka offset snapshot stamped with a commit's revision encodes that commit's offset: the commit stores the partition's offset before it advances the revision, the snapshot reads the revision before the offsets, and advancing releases what reading the revision acquires | `loom_a_snapshot_carrying_a_commits_revision_carries_its_offset` (`src/runtime/kafka_offset_state.rs`); fails when `LsmSequence::advance` is weakened from `SeqCst` to `Relaxed` |

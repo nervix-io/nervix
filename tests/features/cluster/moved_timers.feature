@@ -174,6 +174,112 @@ Feature: A result that falls due while its graph node moves to another server le
       | 1ms   |
       | 7s    |
 
+  @moved_timers_guest
+  Scenario: A total whose timeout falls due while its WASM guest moves leaves once although the guest is one that a state reset started, on 3 nodes
+    Given the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And node "node-1" has WASM processor fixture resource directory "wasm_processor"
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed through the client on the leader node
+      """
+      CREATE RESOURCE wasm_summary;
+      UPLOAD RESOURCE wasm_summary VERSION '{{wasm_processor}}';
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA purchase ( tenant STRING, amount I64 );
+      CREATE SCHEMA summary ( period_total I64 );
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE WIRE JSON SCHEMA purchase_wire MODE STRICT ( tenant string, amount integer );
+      CREATE WIRE JSON CODEC purchase_codec FROM WIRE SCHEMA purchase_wire TO SCHEMA purchase;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 16 EVICT LRU;
+      CREATE RELAY purchases SCHEMA purchase PARAMETRIZED BY by_tenant;
+      CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge http-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/purchases';
+      CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING purchase_codec
+        TO purchases INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
+      CREATE WASM PROCESSOR summarizing FROM purchases
+        USING RESOURCE wasm_summary VERSION 1
+        FILE 'processors/filter_even.wasm'
+        MAX FUEL 1000000000
+        MAX MEMORY 64MiB
+        MAX TABLE ELEMENTS 4096
+        PARAMETRIZED BY by_tenant
+        TO summaries SET period_total = period_total;
+      START;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      RELOCATE RELAY purchases, RELAY summaries ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE WASM PROCESSOR summarizing ONTO NODE node-3 IGNORE PREFERENCES;
+      CREATE SUBSCRIPTION observed TO summaries;
+      """
+    # The reset ends the guests that sent these totals and starts fresh ones, which move later.
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/purchases"
+      """
+      {"tenant":"acme","amount":5}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/purchases"
+      """
+      {"tenant":"globex","amount":50}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"acme"} | "period_total":5
+      key={"tenant":"globex"} | "period_total":50
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      RESET WASM PROCESSOR summarizing STATE FOR ALL BRANCHES;
+      """
+    Given ownership handoff for domain "{{domain}}" pauses after preparation
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/purchases"
+      """
+      {"tenant":"acme","amount":3}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/purchases"
+      """
+      {"tenant":"globex","amount":100}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/purchases"
+      """
+      {"tenant":"acme","amount":4}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/purchases"
+      """
+      {"tenant":"globex","amount":200}
+      """
+    And these Plexus commands begin executing in the background
+      """
+      RELOCATE WASM PROCESSOR summarizing ONTO NODE node-2 IGNORE PREFERENCES;
+      """
+    Then the ownership handoff preparation pause for domain "{{domain}}" is reached
+    When physical time passes for "7s"
+    And the ownership handoff preparation pause for domain "{{domain}}" is released
+    Then the background Plexus execution succeeds
+    # The guest on the new server asks for its timeout with its next input. An amount of zero makes it
+    # ask and changes no total, so the totals are the same if a period ended before the move began.
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/purchases"
+      """
+      {"tenant":"acme","amount":0}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/purchases"
+      """
+      {"tenant":"globex","amount":0}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"acme"} | "period_total":7
+      key={"tenant":"globex"} | "period_total":300
+      """
+    And the relay subscription does not receive a payload within "8s"
+
   # The copy of a reorderer holds none of its rows, so only the former server can send them. It sends
   # those whose time ran out and gives the others back to their source, which sends them again. A
   # source without acknowledgements has nothing to send again, so its rows leave only because the
