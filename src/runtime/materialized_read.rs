@@ -26,6 +26,9 @@ use super::{
 };
 
 #[cfg(test)]
+#[path = "materialized_read_origin_tests.rs"]
+mod origin_tests;
+#[cfg(test)]
 #[path = "materialized_read_reuse_tests.rs"]
 mod reuse_tests;
 

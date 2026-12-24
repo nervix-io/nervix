@@ -107,6 +107,23 @@ fn installed_claim(key: &BranchKey, incarnation: u64) -> ClaimProgress {
     }
 }
 
+/// The latency of the one row in each of `inputs`, in their order.
+fn latencies_of(inputs: &[ProcessorBranchInput]) -> Vec<i64> {
+    let mut latencies = Vec::new();
+    for input in inputs {
+        let latency = input
+            .batch
+            .batch
+            .value(0, "latency")
+            .expect("the input's row has its latency column");
+        let Some(RuntimeValue::I64(latency)) = latency else {
+            panic!("a latency is an I64, found {latency:?}");
+        };
+        latencies.push(latency);
+    }
+    latencies
+}
+
 /// The counts of a unit that claims one key, whose input waits, and settled no claim before.
 const ONE_CLAIM: UnitPartitionCounts = UnitPartitionCounts {
     held: 0,
@@ -858,19 +875,7 @@ impl<'unit> DrivenClaims<'unit> {
             ),
             "the holder of a key is asked to forget it only once a stored lifecycle names the key"
         );
-        let mut latencies = Vec::new();
-        for input in self.progress(recorded).released {
-            let latency = input
-                .batch
-                .batch
-                .value(0, "latency")
-                .expect("the input's row has its latency column");
-            let Some(RuntimeValue::I64(latency)) = latency else {
-                panic!("a latency is an I64, found {latency:?}");
-            };
-            latencies.push(latency);
-        }
-        latencies
+        latencies_of(&self.progress(recorded).released)
     }
 
     /// Waits until the holder of `expected` was asked to forget it and no other key, which fails

@@ -1,8 +1,23 @@
-//! When a unit offers the keys it holds.
+//! When a unit offers the keys it holds, and to which partition.
 
-use std::time::Duration;
+use std::{num::NonZeroU16, time::Duration};
 
-use super::{IdleKeys, Timestamp};
+use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_models::{
+    ModelKind, ModelName, NodeUnitRef, ParametrizerPartitionEpoch, PartitionEpochNumber,
+    ResolvedParametrizerPartitions,
+};
+use nervix_primitives::{sync::mpsc, task::spawn, time::timeout};
+
+use super::{super::partition_holdings::HoldingsTracker, *};
+use crate::runtime::{
+    DomainRoutingSnapshot, RelayPartitioning,
+    test_fixtures::{
+        attach_loopback_cluster, domain, inherited_tenant_key, install_test_domain_revision,
+        install_unpaced_test_domain, named, place_test_units, scheduled_unit_without_reads,
+        test_repartitioning_revision,
+    },
+};
 
 const TTL: Duration = Duration::from_secs(10);
 
@@ -31,4 +46,136 @@ fn a_clock_behind_the_first_scan_delays_the_offers() {
     assert!(!idle.scanned(at(70), Some(TTL)));
     assert!(!idle.scanned(at(110), Some(TTL)));
     assert!(idle.scanned(at(111), Some(TTL)));
+}
+
+/// A partition took over the branch whose state this unit still has. The unit's own partition then
+/// began the key anew for an older record, so both tables name the key. The unit offers the branch
+/// to the partition that took it over.
+#[nervix_primitives::test]
+async fn a_held_branch_is_offered_to_the_partition_that_took_it_over() {
+    /// The partition the topic's older records of the key still arrive in.
+    const FORMER: u32 = 1;
+    /// The partition its newer records arrive in.
+    const CURRENT: u32 = 5;
+    let node = named::<nervix_models::ClusterNodeName>("node-1");
+    let runtime = Runtime::default();
+    attach_loopback_cluster(&runtime, &node).await;
+    let domain = domain("default");
+    install_unpaced_test_domain(&runtime, &domain);
+    let inherited = |count: u16| {
+        ResolvedParametrizerPartitions::Inherited(
+            NonZeroU16::new(count).assured("the fixture uses positive partition counts"),
+        )
+    };
+    let grown = ParametrizerPartitionEpoch::changed(None, inherited(4), inherited(8));
+    let entity = NodeRef::new(
+        ModelKind::Deduplicator,
+        named::<ModelName>("distinct_orders"),
+    );
+    let mut revision = test_repartitioning_revision(&domain, &grown, []);
+    let units = || (0..8).map(Unit::partition);
+    place_test_units(&mut revision, &entity, units(), &node);
+    install_test_domain_revision(
+        &runtime,
+        &domain,
+        revision,
+        DomainRoutingSnapshot::default(),
+    );
+    let transition = UnitPartitionTransition {
+        parametrizer: named("by_tenant"),
+        epoch: grown.number,
+        current: RelayPartitioning::of_partitions(inherited(8)),
+        previous: RelayPartitioning::of_partitions(inherited(4)),
+        unit: Unit::partition(FORMER),
+    };
+    let mut lifetimes =
+        BTreeMap::from([(Unit::partition(FORMER), 2), (Unit::partition(CURRENT), 1)]);
+    for (partition, unit) in (0..8).zip(units()) {
+        let table = runtime.install_test_branch_partition_of_epoch(
+            &domain,
+            &transition.parametrizer,
+            unit,
+            transition.epoch,
+            node.clone(),
+        );
+        let named_here = lifetimes.remove(&unit).map(|lifetime| {
+            (
+                inherited_tenant_key("acme", partition, transition.epoch),
+                lifetime,
+            )
+        });
+        table.replace(1, named_here);
+    }
+    let held = inherited_tenant_key("acme", FORMER, PartitionEpochNumber::FIRST);
+    let _holdings = HoldingsTracker::begin(
+        &runtime,
+        DomainNodeUnitRef::new(entity.clone().in_domain(&domain), transition.unit),
+        &transition,
+        [Some(held)],
+    );
+
+    // Either unit answers that it takes no key now, and tells the test that it was asked.
+    let (asked, mut offers) = mpsc::channel(8);
+    for unit in [transition.unit, Unit::partition(CURRENT)] {
+        let (commands, mut received) = mpsc::channel(1);
+        let asked = asked.clone();
+        let answering = spawn(async move {
+            while let Some(command) = received.recv().await {
+                let ProcessorNodeCommand::PartitionOffer(offer) = command else {
+                    panic!("a unit that holds a key only offers it here");
+                };
+                asked
+                    .send((unit, offer.key))
+                    .await
+                    .assured("the test reads every offer");
+                offer
+                    .end
+                    .send(PartitionKeyOfferEnd::Keep)
+                    .assured("the offering unit waits for the end of its offer");
+            }
+        });
+        runtime
+            .inner
+            .executions
+            .get_mut(&domain)
+            .assured("the fixture installed the domain's execution")
+            .node_tasks
+            .insert(
+                NodeUnitRef::new(entity.clone(), unit),
+                scheduled_unit_without_reads(commands, answering),
+            );
+    }
+    let offering = OfferingUnit {
+        runtime: runtime.clone(),
+        domain: domain.clone(),
+        entity,
+        transition,
+    };
+    timeout(Duration::from_secs(30), offering.offer_held_keys())
+        .await
+        .assured("each unit answers its offers at once");
+
+    let (unit, key) = offers
+        .try_recv()
+        .assured("a branch that a partition's table names is in use, so it is offered");
+    assert_eq!(
+        unit,
+        Unit::partition(CURRENT),
+        "the branch goes on in the partition that took it over"
+    );
+    let origin = key
+        .inherited_origin()
+        .assured("the key came from a partition of the topic");
+    assert_eq!(
+        origin.unit,
+        Unit::partition(CURRENT),
+        "the claimant is offered the key as its own partition knows it"
+    );
+    while let Ok((unit, _)) = offers.try_recv() {
+        assert_eq!(
+            unit,
+            Unit::partition(CURRENT),
+            "the unit is not asked to take its own copy"
+        );
+    }
 }

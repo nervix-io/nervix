@@ -999,7 +999,8 @@ async fn a_holder_forgets_a_running_key_once_its_branch_has_stopped() {
 /// resumed here, and any branch of a key the unit has yet to locate.
 #[nervix_primitives::test]
 async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim() {
-    let epoch = PartitionEpochNumber::FIRST.next();
+    let before = PartitionEpochNumber::FIRST;
+    let epoch = before.next();
     let unit = Unit::partition(1);
     let key = |name: &str| inherited_tenant_key(name, 1, epoch);
     let mut instances = ProcessorBranches::new();
@@ -1085,7 +1086,7 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
             (key("renewed"), 2),
             (key("resumed"), 1),
             (key("replaced"), 2),
-            (key("unlocated"), 2),
+            (inherited_tenant_key("unlocated", 1, before), 2),
         ],
     );
     partition.publish(2, [(key("resumed"), 1, BranchDecisionKind::Drain)]);
@@ -1100,7 +1101,10 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
             "replaced",
             "its partition names a later branch than this one",
         ),
-        ("unlocated", "no input has found the key in this unit"),
+        (
+            "unlocated",
+            "no record has shown yet where the key belongs, here or in its partition",
+        ),
     ] {
         let (request, _answer) = holder.forget(&Some(key(name)));
         let started = holder.take(
@@ -1114,6 +1118,55 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
             "the forget ends the branch: {why}"
         );
     }
+}
+
+/// A claimant finds every copy of a key that some unit has, takes one of them and has the other
+/// units forget theirs. The partition of one of those units may name the very branch that runs
+/// there, for a record that has yet to reach the unit. The branch goes on for that record.
+#[nervix_primitives::test]
+async fn a_forget_leaves_the_branch_its_own_partition_keeps_before_a_record_of_it_arrives() {
+    let epoch = PartitionEpochNumber::FIRST.next();
+    let unit = Unit::partition(1);
+    let kept = inherited_tenant_key("kept", 1, epoch);
+    let mut instances = ProcessorBranches::new();
+    drop(instances.insert_restored(
+        Some(kept.clone()),
+        just_now(),
+        1,
+        ProcessorBranchSlot::Live(held_branch().task),
+    ));
+    let holder = Holder::of(unit, ResolvedParametrizerPartitions::Inherited);
+    let partition = holder
+        .context
+        .runtime_handle
+        .install_test_branch_partition_of_epoch(
+            &holder.context.domain,
+            &named("by_tenant"),
+            unit,
+            epoch,
+            named("node-1"),
+        );
+    partition.replace(1, [(kept.clone(), 1)]);
+    let mut moves = holder.moves_of(&instances);
+
+    let kept = Some(kept);
+    let (request, answer) = holder.forget(&kept);
+    let forgotten = holder.answer_at_once(
+        &mut instances,
+        &mut UnitSteps::new(),
+        Some(&mut moves),
+        request,
+        answer,
+    );
+    assert!(
+        forgotten.is_ok(),
+        "a unit in the claimant's epoch takes the forget"
+    );
+    let slot = instances.get(&kept).assured("the key stays in the unit");
+    assert!(
+        slot.live().is_some(),
+        "the unit's own partition names the branch that runs here"
+    );
 }
 
 /// The external partition a key left can still hold older records of it. When the key's former

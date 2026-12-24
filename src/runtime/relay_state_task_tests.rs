@@ -71,6 +71,13 @@ mod forget_shuttle_tests;
 #[path = "relay_claim_offer_tests.rs"]
 mod claim_offers;
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "relay_renewed_key_tests.rs"]
+mod renewed_keys;
+
 fn direct(count: u16) -> ResolvedParametrizerPartitions {
     ResolvedParametrizerPartitions::Direct(
         std::num::NonZeroU16::new(count).assured("the fixture uses positive partition counts"),

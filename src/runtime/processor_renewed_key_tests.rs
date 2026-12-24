@@ -1,14 +1,16 @@
-//! What a processor unit does with a branch another partition took over, when a record of the key
-//! arrives here all the same.
+//! What the processor units of a key's former and new partition do with its branch when records of
+//! the key arrive in both.
 //!
 //! An external topic that got more partitions can still hold older records of a key whose newer
-//! ones go to another partition. Such a record begins the key anew in its former partition, while
-//! the state of the branch that moved may still be there.
+//! ones go to another partition. The partition that places a record of the key first keeps its
+//! branch, and the other one begins the key anew. The state of the kept branch may still lie in the
+//! former partition's unit then.
 //!
 //! Layer: test harness.
 //!
 //! - **Owns.** Tests of the former partition's unit from the moment its partition names the key
-//!   anew until the claimant has the branch that moved and the older record has run.
+//!   anew until the claimant has the branch that moved and the older record has run, and of the
+//!   claimant's unit whose own partition began the key anew.
 //! - **Depends on.** The repartitioned unit of the claim settlement tests and the tables of the
 //!   parametrizer's partitions.
 //! - **Must not know.** How a partition takes a key over, or how state travels between nodes.
@@ -18,18 +20,72 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use nervix_interconnect::ReleasedKey;
+use nervix_interconnect::{ReleasedBranch, ReleasedKey};
 
 use super::*;
 use crate::runtime::{
     parametrizer_partition::TestBranchPartition,
-    test_fixtures::{attach_loopback_cluster, inherited_tenant_key, test_repartitioning_revision},
+    test_fixtures::{
+        attach_loopback_cluster, inherited_tenant_key, scheduled_unit_without_reads,
+        test_repartitioning_revision,
+    },
 };
 
 /// The lifetime of the branch the claimant's partition took over.
 const MOVED: u64 = 4;
 
 impl RepartitionedUnit {
+    /// Has the unit's parametrizer follow a topic that grew from four partitions to eight. Every
+    /// unit of the processor and every partition is placed on this node.
+    async fn follow_grown_topic(&mut self) {
+        self.inherit_partitions();
+        self.divide_relays_by(self.transition.current);
+        attach_loopback_cluster(&self.runtime, &named("node-1")).await;
+
+        let inherited = ResolvedParametrizerPartitions::Inherited;
+        let epoch = ParametrizerPartitionEpoch::changed(
+            None,
+            inherited(FORMER_PARTITIONS),
+            inherited(PARTITIONS),
+        );
+        let mut revision = test_repartitioning_revision(&self.domain, &epoch, []);
+        place_test_units(
+            &mut revision,
+            &self.fixture.template.owner.node,
+            Self::partitions(),
+            &named("node-1"),
+        );
+        install_test_domain_revision(
+            &self.runtime,
+            &self.domain,
+            revision,
+            DomainRoutingSnapshot::default(),
+        );
+        self.fixture.template.parametrizer = Some(self.transition.parametrizer.clone());
+    }
+
+    /// The units of the parametrizer's partitions.
+    fn partitions() -> impl Iterator<Item = Unit> {
+        (0..u32::from(PARTITIONS.get())).map(Unit::partition)
+    }
+
+    /// Installs the table of the partition `unit`, which names `branches` with their lifetimes.
+    fn install_partition(
+        &self,
+        unit: Unit,
+        branches: impl IntoIterator<Item = (BranchKey, u64)>,
+    ) -> TestBranchPartition {
+        let partition = self.runtime.install_test_branch_partition_of_epoch(
+            &self.domain,
+            &self.transition.parametrizer,
+            unit,
+            self.transition.epoch,
+            named("node-1"),
+        );
+        partition.replace(1, branches);
+        partition
+    }
+
     /// Names this node the owner of the unit's checkpoints, as a schedule does for the node that
     /// runs the unit. A release then describes what the branch it gives away remembered.
     fn own_checkpoints(&self) {
@@ -70,49 +126,15 @@ struct FormerUnit {
 impl FormerUnit {
     async fn start() -> Self {
         let mut unit = RepartitionedUnit::holder(SNAPSHOTS_LATER);
-        unit.inherit_partitions();
-        unit.divide_relays_by(unit.transition.current);
-        attach_loopback_cluster(&unit.runtime, &named("node-1")).await;
-
-        let inherited = ResolvedParametrizerPartitions::Inherited;
-        let epoch = ParametrizerPartitionEpoch::changed(
-            None,
-            inherited(FORMER_PARTITIONS),
-            inherited(PARTITIONS),
-        );
-        let mut revision = test_repartitioning_revision(&unit.domain, &epoch, []);
-        let units = || (0..u32::from(PARTITIONS.get())).map(Unit::partition);
-        place_test_units(
-            &mut revision,
-            &unit.fixture.template.owner.node,
-            units(),
-            &named("node-1"),
-        );
-        install_test_domain_revision(
-            &unit.runtime,
-            &unit.domain,
-            revision,
-            DomainRoutingSnapshot::default(),
-        );
-        let parametrizer = unit.transition.parametrizer.clone();
-        unit.fixture.template.parametrizer = Some(parametrizer.clone());
-
+        unit.follow_grown_topic().await;
         let epoch = unit.transition.epoch;
-        let moved = inherited_tenant_key("beta", 5, epoch);
-        for other in units().filter(|other| *other != HOLDER) {
-            let partition = unit.runtime.install_test_branch_partition_of_epoch(
-                &unit.domain,
-                &parametrizer,
-                other,
-                epoch,
-                named("node-1"),
-            );
-            let named_here = (other == CLAIMANT).then(|| (moved.clone(), MOVED));
-            partition.replace(1, named_here);
+        for other in RepartitionedUnit::partitions().filter(|other| *other != HOLDER) {
+            let moved = (inherited_tenant_key("beta", 5, epoch), MOVED);
+            unit.install_partition(other, (other == CLAIMANT).then_some(moved));
         }
         let former = unit.runtime.install_test_owned_branch_partition_of_epoch(
             &unit.domain,
-            &parametrizer,
+            &unit.transition.parametrizer,
             HOLDER,
             epoch,
             named("node-1"),
@@ -271,4 +293,98 @@ async fn an_older_record_runs_in_its_own_branch_once_the_claimant_has_the_moved_
     former.until_renewed_window_holds(renewed, &[20]).await;
     drop(done);
     former.processor.stop().await;
+}
+
+/// The claimant's partition began the key anew for a newer record, because the former partition had
+/// already kept the branch for an older one. The former partition's unit may not know that yet and
+/// releases its branch. The claimant leaves it there, and its record begins the branch its own
+/// partition names.
+#[nervix_primitives::test]
+async fn a_claimant_whose_partition_began_the_key_anew_takes_no_branch_of_the_former_one() {
+    const BEGUN_ANEW: u64 = 9;
+    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    unit.follow_grown_topic().await;
+    let epoch = unit.transition.epoch;
+    let beta = inherited_tenant_key("beta", 5, epoch);
+    for partition in RepartitionedUnit::partitions() {
+        let named_here = if partition == CLAIMANT {
+            Some((beta.clone(), BEGUN_ANEW))
+        } else if partition == HOLDER {
+            Some((inherited_tenant_key("beta", 1, epoch), MOVED))
+        } else {
+            None
+        };
+        unit.install_partition(partition, named_here);
+    }
+    let (commands, mut asked) = mpsc::channel(4);
+    let holder = NodeUnitRef::new(unit.fixture.template.owner.node.clone(), HOLDER);
+    let task = nervix_primitives::task::spawn(async {});
+    unit.runtime
+        .inner
+        .executions
+        .get_mut(&unit.domain)
+        .expect("the unit's domain runs")
+        .node_tasks
+        .insert(holder, scheduled_unit_without_reads(commands, task));
+
+    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    assert!(
+        claims.admit(&beta, 20).is_none(),
+        "the record waits until the unit knows where its key lies"
+    );
+    let located = claims.progress(ClaimProgress::Located {
+        key: beta.clone(),
+        result: Ok(Some(HOLDER)),
+        offer: None,
+    });
+    assert!(located.released.is_empty() && located.install.is_none());
+    let request = timeout(WAIT, asked.recv())
+        .await
+        .expect("the claimant asks the unit that still has the key");
+    let Some(ProcessorNodeCommand::PartitionKey(HolderKeyRequest {
+        step: HolderStep::Release { reply, .. },
+        ..
+    })) = request
+    else {
+        panic!("a claim begins with a release");
+    };
+    reply.answer(Ok(PartitionClaimOutcome::Released {
+        key: ReleasedKey::Branch(ReleasedBranch {
+            incarnation: MOVED,
+            last_activity: Timestamp::from_unix_nanos(1_000),
+            checkpoints: Vec::new(),
+        }),
+        start: holder_start(1),
+    }));
+
+    let claimed = timeout(WAIT, async {
+        loop {
+            let Some(ProcessorNodeCommand::PartitionClaim(progress)) = claims.reports.recv().await
+            else {
+                panic!("the unit's claim tasks report their progress");
+            };
+            if matches!(progress, ClaimProgress::Claimed { .. }) {
+                return progress;
+            }
+        }
+    })
+    .await
+    .expect("the claim ends once its holder answered");
+    let outcome = claims.progress(claimed);
+    assert!(
+        outcome.install.is_none(),
+        "the branch of the former partition stays there"
+    );
+    assert_eq!(
+        latencies_of(&outcome.released),
+        vec![20],
+        "the record goes on to the branch that the claimant's partition began"
+    );
+    drop(claims);
+    assert!(
+        timeout(Duration::from_millis(100), asked.recv())
+            .await
+            .is_err(),
+        "nobody asks the former partition's unit to forget its branch"
+    );
 }
