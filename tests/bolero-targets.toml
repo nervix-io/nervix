@@ -822,10 +822,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/__fuzz__/runtime__endpoint_route_table__properties__bolero_revisions_and_switches_publish_whole_route_sets_and_exact_intake_lifetimes/corpus"
-domain_version = 6
+domain_version = 7
 features = []
 id = "endpoint-route-table"
-invariant = "Any sequence of whole revisions over three domains, of passes that failed, of switches and of source binds, unbinds, hand-overs to a stand-in, ingestor ends, execution ends and teardowns leaves each route with exactly the endpoints and the seats of its live sources and stand-ins, in creation order, that a reference derives from scratch: those the installed revision declares, or on a held hostname those its previous owners answered with. After a failed pass a domain that is behind keeps its routes, a hostname that passes to or from one keeps those of every domain it passes between, no ingestor the revision brings to that hostname reaches them, no hostname is prepared to switch, and every other route follows the revision. A revision leaves what the previous owners of a held hostname answer unchanged route by route, a hostname switches exactly when every awaited ingestor has a source on it, a switch changes no other hostname, a stopping domain's routes stay withheld while its sources keep their intakes, and a missing route is final only in an installed table. A stand-in keeps its seat on a route its domain still declares until the next source of its ingestor binds or the ingestor ends, and shares a route with no other seat of that ingestor. A retained route admits a request through whoever has the ingestor's seat, and a connection only through an intake that replies to frames as the one it opened with, behind the definition it opened with. One request or frame reaches every ingestor its route still has, or none where one of a connection's ingestors went on at another seat or the last one that replies to it ended."
+invariant = "Any sequence of whole revisions over three domains, each giving a hostname to one domain at most, of passes that failed, of switches and of source binds, unbinds, hand-overs to a stand-in, ingestor ends, execution ends and teardowns leaves each route with exactly the owning domain, its endpoint and the seats of that domain's live sources and stand-ins, in creation order, that a reference derives from scratch: those the installed revision declares, or on a held hostname those its previous owners answered with. No route reaches an ingestor of another domain than its owner. After a failed pass a domain that is behind keeps its routes, a hostname that passes to or from one keeps those of every domain it passes between, no ingestor the revision brings to that hostname reaches them, no hostname is prepared to switch, and every other route follows the revision. A revision leaves what the previous owners of a held hostname answer unchanged route by route, a hostname switches exactly when every awaited ingestor has a source on it, a switch changes no other hostname, a stopping domain's routes stay withheld while its sources keep their intakes, and a missing route is final only in an installed table. A stand-in keeps its seat on a route its domain still declares until the next source of its ingestor binds or the ingestor ends, and shares a route with no other seat of that ingestor. A retained route admits a request through whoever has the ingestor's seat, and a connection only through an intake that replies to frames as the one it opened with, behind the definition it opened with. One request or frame reaches every ingestor its route still has, or none where one of a connection's ingestors went on at another seat or the last one that replies to it ended."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-server"
@@ -1962,10 +1962,10 @@ test_target = "test:representations"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/partition_transition__properties__bolero_partition_transition_messages_round_trip/corpus"
-domain_version = 7
+domain_version = 8
 features = []
 id = "partition-transition-wire"
-invariant = "Every current partition claim request and answer retains its complete value through its declared class's production wire codec, sent to a partition's owner and to the holder of a processor's or a relay's state alike: a release, a forget of several keys and its confirmation, catalog pages with and without a cursor, holdings, released rows and branches with their checkpoints and the start of the holding unit that released them, catalog keys with their fields, holdings with each unit's held, claiming, waiting and claimed counts, a refusal, and the held question about holding units with what it knows of each and its answer, empty or naming a changed unit."
+invariant = "Every current partition claim request and answer retains its complete value through its declared class's production wire codec, sent to a partition's owner and to the holder of a processor's or a relay's state alike: a release, a forget of several keys and its confirmation, catalog pages with and without a cursor, holdings, released rows and branches with their checkpoints and the start of the holding unit that released them, catalog keys with their fields, holdings with each unit's held, claiming, waiting and claimed counts, a refusal, a refusal whose holding unit is moving to another node, and the held question about holding units with what it knows of each and its answer, empty or naming a changed unit."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-interconnect"
@@ -1977,10 +1977,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/branch_ownership__properties__bolero_branch_ownership_messages_round_trip/corpus"
-domain_version = 4
+domain_version = 5
 features = []
 id = "branch-ownership-wire"
-invariant = "Every branch ownership request and answer retains its complete value through the production wire codec: both place modes, withdrawal, every activity source and decision kind, follower progress, a table publication with the revision it follows and a replacement, the revision a follower holds or none, a page query on a reserved Commands stream, and the refusal of an operation or of a node that runs no graph."
+invariant = "Every branch ownership request and answer retains its complete value through the production wire codec: both place modes, withdrawal, every activity source and decision kind, follower progress, a table publication with the revision it follows and a replacement, the revision a follower holds or none, a page query on a reserved Commands stream, the refusal of an operation, one whose partition is moving to another node, and the refusal of a node that runs no graph."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-interconnect"
@@ -2167,6 +2167,21 @@ package = "nervix-interconnect"
 random_iterations = 128
 source = "crates/interconnect/src/held_memory.rs"
 test = "held_memory::tests::bolero_held_memory_messages_round_trip"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/interconnect/src/__fuzz__/handoff_releases__tests__bolero_handoff_releases_messages_round_trip/corpus"
+domain_version = 1
+features = []
+id = "handoff-releases-wire"
+invariant = "A node's question how often a node released the hold of a planned move or changed its partition services, with the count it holds or without one, and the answer of the node it asks, the count or that the node cannot be followed, each count with the run that counted, survive the production typed-request payload encoder and decoder unchanged."
+manifest = "Cargo.toml"
+max_input_bytes = 64
+package = "nervix-interconnect"
+random_iterations = 128
+source = "crates/interconnect/src/handoff_releases.rs"
+test = "handoff_releases::tests::bolero_handoff_releases_messages_round_trip"
 test_target = "lib"
 
 [[target]]
@@ -2712,10 +2727,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/__fuzz__/runtime__entity_gate__tests__bolero_freeze_sequences_publish_exact_coordination_owners/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "entity-freeze-transitions"
-invariant = "Every engagement and release publishes exactly its active coordination owners and every retained watch sees that publication."
+invariant = "Every engagement, copy and release publishes exactly the moves that freeze a unit and which of them copied its state, a copy is recorded only for a move that still freezes the unit, and every retained watch sees that publication."
 manifest = "Cargo.toml"
 max_input_bytes = 64
 package = "nervix-server"

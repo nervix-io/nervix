@@ -56,6 +56,7 @@ pub use relay_message_span::{RelayMessagePosition, RelayMessageSpan};
 pub use remote_ack_watch_charge::RemoteAckWatchCharge;
 mod connection;
 mod entropy;
+mod handoff_releases;
 mod health;
 mod held_memory;
 mod identity;
@@ -102,6 +103,9 @@ pub use connection::{
     RelayAdmission, RelayCancellationGuard, RelaySendProgress,
 };
 pub use entropy::TransportEntropy;
+pub use handoff_releases::{
+    HandoffRelease, HandoffReleaseCount, HandoffReleasesAnswer, HandoffReleasesRequest,
+};
 pub use health::{
     HealthProbeAnswer, LossRuling, ProbeEvidence, ProbeFinding, ProbeHistory, ProbeStanding,
     RunProbes, RunStanding,

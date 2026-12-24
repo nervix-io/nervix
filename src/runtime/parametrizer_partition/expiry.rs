@@ -132,6 +132,8 @@ enum BranchWorkError {
     RowsAwaited { holder: NodeRef },
     #[error("a node missed one of the owner's decisions")]
     Unheard,
+    #[error("the partition moves, or this node installed it again meanwhile")]
+    NotDeciding,
 }
 
 impl BranchWorkError {
@@ -150,7 +152,8 @@ impl BranchWorkError {
             | Self::UnexpectedAnswer { .. }
             | Self::NoTable
             | Self::RowsAwaited { .. }
-            | Self::Unheard => None,
+            | Self::Unheard
+            | Self::NotDeciding => None,
         }
     }
 }
@@ -631,18 +634,15 @@ impl Runtime {
     ) -> Option<ExpiryScan> {
         let dispatcher = self.inner.remote_dispatcher.load_full()?;
         let row_holders = self.row_holders(&service.subject)?;
-        let mut guard = nervix_primitives::expect_lint!(
-            nervix::sync_acquisition,
-            "one short owner lock per scan reads the idle and the draining branches",
-            service.owner.lock().await,
-        );
-        let owner = guard.as_mut()?;
-        // A partition that was installed again decides in its newest service alone. An owner whose
-        // followers miss a decision sends them its whole table before it asks them anything.
-        if !self.is_installed(service) || !service.table_is_current(owner, self) {
+        // An owner that rests takes nothing up either: the nodes' words stay for the scan after a
+        // move that was given up.
+        let mut owner = self.deciding_owner(service).await?;
+        // An owner whose followers miss a decision sends them its whole table before it asks them
+        // anything.
+        if !service.table_is_current(&owner, self) {
             return None;
         }
-        let nodes = nodes_with_branch_parts(&dispatcher, owner, &row_holders)?;
+        let nodes = nodes_with_branch_parts(&dispatcher, &owner, &row_holders)?;
         let mut draining = service.take_finished_branches();
         if owner.expiry.asks_about_every_draining_branch(&nodes) {
             draining = owner.draining_branches();
@@ -693,18 +693,10 @@ impl Runtime {
         now: Timestamp,
         asked: Vec<AskedBranch>,
     ) -> error_stack::Result<Vec<AskedBranch>, BranchWorkError> {
-        let mut guard = nervix_primitives::expect_lint!(
-            nervix::sync_acquisition,
-            "one owner lock per page of idle branches serializes the decision to drain them with \
-             placement and reports",
-            service.owner.lock().await,
-        );
-        let Some(owner) = guard.as_mut() else {
+        let Some(mut installed) = self.deciding_owner(service).await else {
             return Ok(Vec::new());
         };
-        if !self.is_installed(service) {
-            return Ok(Vec::new());
-        }
+        let owner = &mut *installed;
         let _backup_publication = self.backup_publication(&owner.subject.domain);
         let (draining, publication) = owner.drain_idle_branches(now, asked);
         let Some(publication) = publication else {
@@ -744,20 +736,15 @@ impl Runtime {
         let branches = answered.iter().map(|asked| asked.branch.clone()).collect();
         let again = self.ask_about(service, scan, branches).await?;
         let row_holders = self.row_holders(&service.subject);
-        let mut guard = nervix_primitives::expect_lint!(
-            nervix::sync_acquisition,
-            "one owner lock per page of draining branches serializes their removal with placement \
-             and reports",
-            service.owner.lock().await,
-        );
-        let Some(owner) = guard.as_mut() else {
-            return Ok(());
+        let Some(mut installed) = self.deciding_owner(service).await else {
+            return Err(Report::new(BranchWorkError::NotDeciding));
         };
+        let owner = &mut *installed;
         // A node that joined or started again since the first round can hold something of a branch
         // that no answer told of, and so can a reorderer that another node runs by now.
         let nodes = row_holders
             .and_then(|holders| nodes_with_branch_parts(&scan.dispatcher, owner, &holders));
-        if !self.is_installed(service) || nodes.as_ref() != Some(&scan.nodes) {
+        if nodes.as_ref() != Some(&scan.nodes) {
             owner.expiry.ask_again();
             return Ok(());
         }
@@ -775,6 +762,26 @@ impl Runtime {
             return Err(Report::new(BranchWorkError::Unheard));
         }
         Ok(())
+    }
+
+    /// The owner of `service`, if a scan may decide with it: this node runs the partition with that
+    /// service, and no planned move holds a copy of the owner's registry.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "each step of an expiry scan takes the owner once, before it reads or \
+                      changes the partition's branches"
+        )
+    )]
+    async fn deciding_owner<'service>(
+        &self,
+        service: &'service ParametrizerPartitionService,
+    ) -> Option<InstalledOwner<'service>> {
+        match self.partition_owner_readiness(service).await {
+            OwnerReadiness::Decides(owner) if self.is_installed(service) => Some(owner),
+            OwnerReadiness::Decides(_) | OwnerReadiness::Rests | OwnerReadiness::NotOwner => None,
+        }
     }
 
     /// Whether `service` is the one this node runs its partition with, rather than an earlier one

@@ -183,6 +183,10 @@ pub(in crate::runtime) struct RuntimeInner {
     /// its lease expires.
     pub(in crate::runtime) frozen_ownership_handoff_entities:
         Arc<DashMap<DomainNodeUnitRef, Arc<OwnershipHandoffFreezeState>, RandomState>>,
+    /// What this node did that can end a wait for a planned move, counted for whoever waits, here
+    /// or on another node: it released a hold of one, or changed `parametrizer_partitions`. Also
+    /// held by the entity gate's deadline task, alongside the freezes a release lifts.
+    pub(in crate::runtime) handoff_releases: Arc<handoff_releases::HandoffReleases>,
     /// Owns the tasks that finish entity-gate engagements and releases and end each lease, so
     /// teardown can end every lease this node holds once its domains have stopped and wait for
     /// them, rather than leave one to a deadline past the node's stop.

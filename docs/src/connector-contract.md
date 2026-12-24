@@ -5818,9 +5818,10 @@ scheduled, so a capped hint reads shorter there.
   left, they alone decide what the client is told. An ingestor whose next lifetime replies to frames
   otherwise, or whose route changed its signaling protocol, takes another seat, and the connections
   of the first close the same way, as do those that lose their last ingestor in `MODE ACK`.
-  Domain teardown removes only that domain's definitions and ends its bound lifetimes, preserving
-  other domains publishing the same host and path. The host continues to own quiesce, buffering,
-  decoding, routing, flush cadence, and error reporting.
+  Each host and path belongs to the one domain whose VHOST serves the hostname, and reaches only
+  that domain's ingestors. Domain teardown removes only that domain's routes and ends its bound
+  lifetimes. The host continues to own quiesce, buffering, decoding, routing, flush cadence, and
+  error reporting.
   Both entities execute on every live node, independently of leadership and placement. The host
   captures HTTP method, path, raw query, TCP peer and routed host, or WebSocket data-frame kind,
   upgrade path and TCP peer. Requested metadata columns are projected from this retained context,

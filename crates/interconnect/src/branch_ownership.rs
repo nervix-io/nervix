@@ -302,6 +302,16 @@ mod properties {
             }
         }
 
+        fn unit(&self) -> NodeUnitRef {
+            NodeUnitRef::new(
+                NodeRef::new(
+                    ModelKind::Parametrizer,
+                    ModelName::parse("tenants").assured("valid branch"),
+                ),
+                Unit::partition(self.partition),
+            )
+        }
+
         fn key(&self) -> RemoteBranchKey {
             RemoteBranchKey::parametrized(
                 vec![RemoteRuntimeField {
@@ -435,18 +445,28 @@ mod properties {
             ]
         }
 
-        fn refusals(&self) -> [BranchExchangeRefusal; 2] {
-            let failure = RemoteOperationFailure::not_ready(RemoteOperationSubject::Entity {
-                domain: self.subject().domain,
-                entity: NodeRef::new(
-                    ModelKind::Parametrizer,
-                    ModelName::parse("tenants").assured("valid branch"),
-                ),
-            });
-            [
-                BranchExchangeRefusal::RunsNoGraph,
-                BranchExchangeRefusal::Operation(failure),
-            ]
+        fn refusals(&self) -> Vec<BranchExchangeRefusal> {
+            let owner = ClusterNodeName::parse("node-1").assured("valid node");
+            let subjects = [
+                RemoteOperationSubject::Entity {
+                    domain: self.subject().domain,
+                    entity: self.unit().node,
+                },
+                RemoteOperationSubject::moving_unit(&self.subject().domain, self.unit(), &owner),
+                RemoteOperationSubject::MovingUnit {
+                    domain: self.subject().domain,
+                    unit: self.unit(),
+                    node: owner,
+                    claimant: Some(ClusterNodeName::parse("node-2").assured("valid node")),
+                },
+            ];
+            let mut refusals = vec![BranchExchangeRefusal::RunsNoGraph];
+            for subject in subjects {
+                refusals.push(BranchExchangeRefusal::Operation(
+                    RemoteOperationFailure::not_ready(subject),
+                ));
+            }
+            refusals
         }
 
         fn held_tables(&self) -> Vec<BranchPublicationResponse> {

@@ -4526,15 +4526,15 @@ taken, so the client sends it again, after a close on a new connection. An inter
 acknowledgement wait returns HTTP 503 or the equivalent WebSocket outcome frame. A request admitted
 before its ingestor ended may still finish.
 
-Stopping a domain withdraws only its routes and intakes; other domains on the same host and path
-continue receiving requests. A withdrawn route returns HTTP 404.
+Stopping a domain withdraws only its routes and intakes; the hostnames of its VHOSTs belong to no
+other domain. A withdrawn route returns HTTP 404.
 
 An endpoint that is declared but that no ingestor reads from returns HTTP 503. Once the endpoint, or
 its `VHOST`, is dropped, its paths return HTTP 404. This needs no other change in the domain.
 
-A hostname can move to another domain. One domain drops its endpoints and its `VHOST`, and another
-domain takes the same name for a `VHOST` of its own. A node can learn of both changes at once, for
-example after it was cut off for a while. It then answers every path of the hostname from the first
+A hostname can move to another domain. One domain drops its endpoints and its `VHOST`, and once that
+has finished another domain takes the same name for a `VHOST` of its own. A node can learn of both
+changes at once, for example after it was cut off for a while. It then answers every path of the hostname from the first
 domain until the ingestors of the second one run, and from then on every path from the second one. A
 request never finds some paths of each. An HTTP request that the first domain accepted finishes
 there, and a WebSocket connection opened there closes with 1013 on its next frame. A node that learns
@@ -4558,6 +4558,24 @@ same way. A route that is already published is served at once. Stopping the node
 and returns it to that state.
 
 Server-side endpoints are hosted under a `VHOST`. A plain VHOST serves HTTP and WS on the HTTP listener. A TLS-enabled VHOST serves HTTPS and WSS on the separate HTTPS listener.
+
+A hostname belongs to the one domain whose VHOST serves it. A statement that gives a VHOST a
+hostname a VHOST of another domain serves, compared in ASCII lowercase, is refused and changes
+nothing:
+
+```text
+vhost 'edge' in domain 'billing' claims hostname 'shop.example.com', which vhost 'web' in domain 'orders' already serves
+```
+
+Dropping the VHOST that serves a hostname releases it once the transaction step that dropped it has
+finished, and another domain can claim it from then on. A statement sent outside `BEGIN`/`COMMIT`
+applies through [a transaction of its own](./control-plane.md#replicated-plexus-transactions), so
+the same holds for it. Until the step finishes, the hostname stays with its domain and a claim is
+refused as above, because undoing the step gives the VHOST back. In a running domain the step
+finishes once every live node has installed the change, or once its wait for them failed. When two
+domains claim one hostname at the same moment, only the claim that commits first takes effect. The
+other is refused as it commits, naming the domain that now serves the hostname, and running it
+again reports the refusal above.
 
 TLS is configured on the VHOST itself:
 

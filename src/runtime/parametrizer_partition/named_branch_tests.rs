@@ -53,12 +53,9 @@ fn install_partition(
         two_partitions(),
         1,
         clock_at(at(0)),
-        ServiceOrigin::default(),
+        ServiceOrigin::on(runtime, &subject),
     );
-    runtime
-        .inner
-        .parametrizer_partitions
-        .insert(partition_key(&subject), service.clone());
+    runtime.install_partition_service(&service);
     let partition = TestBranchPartition { service };
     partition.replace(1, branches);
     partition

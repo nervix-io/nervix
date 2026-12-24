@@ -10,6 +10,16 @@
 
 use super::*;
 
+impl ServiceOrigin<'_> {
+    /// The origin of a partition's first service on the node of `runtime`.
+    pub(super) fn on(runtime: &Runtime, subject: &BranchPartitionSubject) -> Self {
+        Self {
+            freeze: OwnershipHandoffFreezeState::of_unit(runtime, partition_key(subject)),
+            ..Self::default()
+        }
+    }
+}
+
 /// A partition table a test controls: the service this node keeps for one partition, either a
 /// follower's with the scheduled owner's complete table already in its view, or the owner's own.
 pub(in crate::runtime) struct TestBranchPartition {
@@ -195,11 +205,9 @@ impl Runtime {
             RelayPartitioning::Whole,
             1,
             self.test_partition_clock(domain),
-            ServiceOrigin::default(),
+            ServiceOrigin::on(self, &subject),
         );
-        self.inner
-            .parametrizer_partitions
-            .insert(partition_key(&subject), service.clone());
+        self.install_partition_service(&service);
         TestBranchPartition { service }
     }
 
@@ -245,11 +253,9 @@ impl Runtime {
             RelayPartitioning::Whole,
             1,
             self.test_partition_clock(domain),
-            ServiceOrigin::default(),
+            ServiceOrigin::on(self, &subject),
         );
-        self.inner
-            .parametrizer_partitions
-            .insert(partition_key(&subject), service.clone());
+        self.install_partition_service(&service);
         TestBranchPartition { service }
     }
 }

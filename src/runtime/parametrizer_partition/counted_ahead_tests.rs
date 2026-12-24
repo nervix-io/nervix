@@ -100,12 +100,10 @@ impl ScheduledPartition {
                 transition: self.transition,
                 replaced: replaced.as_deref(),
                 former,
+                freeze: OwnershipHandoffFreezeState::of_unit(runtime, key),
             },
         );
-        runtime
-            .inner
-            .parametrizer_partitions
-            .insert(key, service.clone());
+        runtime.install_partition_service(&service);
         service
     }
 }
