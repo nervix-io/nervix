@@ -226,9 +226,11 @@ newest installed copy before reading or resuming a key.
 
 `DELETE ... STATE` changes a key once, in whichever partition holds its state when the statement
 reaches it. The statement asks the partitions that still hold moving keys first and the partitions
-the keys belong in after them, and waits for a key that is being handed over. [While The Partition
-Count Changes](state-inspection.md#while-the-partition-count-changes) describes the order. A
-statement that was already running when the partition count changes ends as cancelled instead.
+the keys belong in after them, and waits for a key that is being handed over. Where a producer
+places the keys, two partitions can each keep rows of one key, and the statement changes both. [While
+The Partition Count Changes](state-inspection.md#while-the-partition-count-changes) describes the
+order. A statement that was already running when the partition count changes ends as cancelled
+instead.
 
 `SHOW DEDUPLICATOR ... STATE` and `SHOW WINDOW PROCESSOR ... STATE` list a moving key under
 exactly one partition: its holder until the claimant installs the key, and the claimant from then
