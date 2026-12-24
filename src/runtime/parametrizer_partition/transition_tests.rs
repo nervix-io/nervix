@@ -28,10 +28,10 @@ use nervix_interconnect::{
 };
 use nervix_models::{
     AckMode, CheckpointLineage, ClusterSchedule, CreateParametrizer, CreateRelay, CreateSchema,
-    ExternalPartition, InheritedPartitionOrigin, Model, NodeEndpoint, NodeSchedule, NodeUnitRef,
-    ParametrizerPartitionEpoch, ParametrizerPartitions, ParseAsType, RelayParametrization,
-    ResolvedParametrization, ResolvedParametrizerPartitions, ScheduledDomain, SchemaField,
-    SchemaFingerprint,
+    ExternalPartition, InheritedPartitionOrigin, MaterializedRelayState, Model, NodeEndpoint,
+    NodeSchedule, NodeUnitRef, ParametrizerPartitionEpoch, ParametrizerPartitions, ParseAsType,
+    RelayParametrization, ResolvedParametrization, ResolvedParametrizerPartitions, ScheduledDomain,
+    SchemaField, SchemaFingerprint,
 };
 use nervix_primitives::{
     sync::{
@@ -48,11 +48,12 @@ use super::{
     *,
 };
 use crate::{
+    application::test_fixtures::test_interconnect,
     runtime::{
         branch_lru_state::decode_branch_lru_snapshot,
         test_fixtures::{
-            attach_loopback_cluster, branch_lifecycle_snapshot, domain, named, test_event_relays,
-            test_junction, unpaced_domain_state,
+            attach_loopback_cluster_over, branch_lifecycle_snapshot, domain, named,
+            test_event_relays, test_junction, unpaced_domain_state,
         },
     },
     runtime_schema::RuntimeValue,
@@ -74,7 +75,7 @@ fn lifetimes_after(instant: Timestamp, lifetimes: u32) -> Timestamp {
 pub(super) const HANG_GUARD: Duration = Duration::from_secs(30);
 
 /// The node under test.
-fn local() -> ClusterNodeName {
+pub(super) fn local() -> ClusterNodeName {
     named("node-1")
 }
 
@@ -123,11 +124,12 @@ pub(super) fn changed_epoch(
     ParametrizerPartitionEpoch::changed(Some(&first_epoch(from)), from, to)
 }
 
-/// `default` in `epoch` of `by_tenant`, with every unit on the node under test: the parametrizer
-/// with the units its transition still holds keys in, a relay of its branches, and a junction
-/// outside them that a change can replace.
-pub(super) fn scheduled(epoch: &ParametrizerPartitionEpoch) -> ScheduledDomain {
-    let key = CreateSchema {
+/// The schema fingerprint of every node of the test domain that belongs to the parametrizer.
+const FINGERPRINT: SchemaFingerprint = SchemaFingerprint::from_digest([1; 32]);
+
+/// The key schema of the parametrizer's branches.
+fn tenant_key() -> CreateSchema {
+    CreateSchema {
         labels: Default::default(),
         name: named("tenant_key"),
         fields: vec![SchemaField {
@@ -136,15 +138,52 @@ pub(super) fn scheduled(epoch: &ParametrizerPartitionEpoch) -> ScheduledDomain {
             optional: false,
             sensitive: false,
         }],
-    };
-    let fingerprint = SchemaFingerprint::from_digest([1; 32]);
-    let parametrization = || {
-        Some(ResolvedParametrization::parametrized(
-            by_tenant(),
-            key.clone(),
-            epoch.partitions,
-        ))
-    };
+    }
+}
+
+/// How `epoch` divides the nodes of the parametrizer's branches.
+fn parametrization(epoch: &ParametrizerPartitionEpoch) -> Option<ResolvedParametrization> {
+    Some(ResolvedParametrization::parametrized(
+        by_tenant(),
+        tenant_key(),
+        epoch.partitions,
+    ))
+}
+
+/// The unplaced relay `name` of the parametrizer's branches in `epoch`, which keeps of each branch
+/// what `state` says.
+pub(super) fn tenant_relay(
+    name: &str,
+    epoch: &ParametrizerPartitionEpoch,
+    state: Option<MaterializedRelayState>,
+) -> NodeSchedule {
+    NodeSchedule::new(
+        Model::Relay(CreateRelay {
+            labels: Default::default(),
+            name: named(name),
+            schema: named("event"),
+            buffer: nonzero!(2usize),
+            parametrization: RelayParametrization::parametrized_by(by_tenant()),
+            materialized_state: state,
+        }),
+        FINGERPRINT,
+    )
+    .with_resolved_parametrization(parametrization(epoch))
+}
+
+/// `default` in `epoch` of `by_tenant`, with every unit on the node under test: the parametrizer
+/// with the units its transition still holds keys in, a relay of its branches, and a junction
+/// outside them that a change can replace.
+pub(super) fn scheduled(epoch: &ParametrizerPartitionEpoch) -> ScheduledDomain {
+    let events = tenant_relay("tenant_events", epoch, None).placed_on(Some(local()), vec![local()]);
+    scheduled_with(epoch, vec![events])
+}
+
+/// [`scheduled`] with `relays` in the place of its relay of the parametrizer's branches.
+pub(super) fn scheduled_with(
+    epoch: &ParametrizerPartitionEpoch,
+    relays: Vec<NodeSchedule>,
+) -> ScheduledDomain {
     let declared = match epoch.partitions {
         ResolvedParametrizerPartitions::Direct(count) => ParametrizerPartitions::Direct(count),
         ResolvedParametrizerPartitions::Inherited(_) => ParametrizerPartitions::Inherited,
@@ -155,33 +194,20 @@ pub(super) fn scheduled(epoch: &ParametrizerPartitionEpoch) -> ScheduledDomain {
         Model::Parametrizer(CreateParametrizer {
             labels: Default::default(),
             name: by_tenant(),
-            schema: key.name.clone(),
+            schema: tenant_key().name,
             ttl: format!("{}s", TTL.as_secs()),
             partitions: declared,
             max_branches: nonzero!(1024u64),
         }),
-        fingerprint,
+        FINGERPRINT,
     )
-    .with_resolved_parametrization(parametrization())
+    .with_resolved_parametrization(parametrization(epoch))
     .with_units(&units)
     .placed_on(Some(local()), vec![local()]);
-    let events = NodeSchedule::new(
-        Model::Relay(CreateRelay {
-            labels: Default::default(),
-            name: named("tenant_events"),
-            schema: named("event"),
-            buffer: nonzero!(2usize),
-            parametrization: RelayParametrization::parametrized_by(by_tenant()),
-            materialized_state: None,
-        }),
-        fingerprint,
-    )
-    .with_resolved_parametrization(parametrization())
-    .placed_on(Some(local()), vec![local()]);
     let mut nodes = test_event_relays(&["orders", "copies"]);
-    nodes.push(NodeSchedule::new(Model::Schema(key.clone()), fingerprint));
+    nodes.push(NodeSchedule::new(Model::Schema(tenant_key()), FINGERPRINT));
     nodes.push(parametrizer);
-    nodes.push(events);
+    nodes.extend(relays);
     nodes.push(test_junction("copy_orders", "orders", "copies"));
     ScheduledDomain::new(domain("default"), nodes, Vec::new())
         .with_partition_epochs(BTreeMap::from([(by_tenant(), epoch.clone())]))
@@ -283,8 +309,14 @@ pub(super) struct TestNode {
 
 impl TestNode {
     pub(super) async fn start() -> Self {
+        Self::start_over(test_interconnect("test", &local()).await).await
+    }
+
+    /// [`Self::start`] over `transport`, which a test gives this node when it also runs others of
+    /// the cluster. None of them is alive at first.
+    pub(super) async fn start_over(transport: Transport) -> Self {
         let runtime = Runtime::default();
-        attach_loopback_cluster(&runtime, &local()).await;
+        attach_loopback_cluster_over(&runtime, &local(), transport).await;
         runtime.sync_domains(&BTreeMap::from([(
             domain("default"),
             unpaced_domain_state("default"),
@@ -295,8 +327,9 @@ impl TestNode {
         node
     }
 
-    /// The transport of this node's cluster, in which no other node is alive.
-    fn transport(&self) -> Transport {
+    /// The transport of this node's cluster, in which no other node is alive unless a test has it
+    /// so.
+    pub(super) fn transport(&self) -> Transport {
         let dispatcher = self
             .runtime
             .inner
@@ -318,6 +351,11 @@ impl TestNode {
     /// or leaves only where a test has it do so.
     pub(super) async fn apply(&self, scheduled: &ScheduledDomain) {
         self.apply_and_maintain(scheduled).await;
+        self.end_maintenance();
+    }
+
+    /// Ends the scans and claims the installed partitions run by themselves.
+    pub(super) fn end_maintenance(&self) {
         for service in &self.runtime.inner.parametrizer_partitions {
             drop(service.maintenance.lock().take());
         }
@@ -543,6 +581,19 @@ impl TestNode {
     }
 }
 
+/// What a follower answers that has the table `news` brings.
+pub(super) fn takes_the_table_of(news: &BranchPublicationRequest) -> BranchPublicationResponse {
+    let version = match news {
+        BranchPublicationRequest::Publish(change) => change.version,
+        BranchPublicationRequest::ReplaceTable { version, .. } => *version,
+    };
+    BranchPublicationResponse {
+        result: Ok(HeldBranchTable {
+            version: Some(version),
+        }),
+    }
+}
+
 /// A follower that hears what its partition's owner tells it. While it is silent it never answers.
 #[derive(Clone, Default)]
 struct SilentFollower {
@@ -557,15 +608,7 @@ impl SilentFollower {
             self.heard.notify_one();
             std::future::pending::<()>().await;
         }
-        let version = match news {
-            BranchPublicationRequest::Publish(change) => change.version,
-            BranchPublicationRequest::ReplaceTable { version, .. } => version,
-        };
-        BranchPublicationResponse {
-            result: Ok(HeldBranchTable {
-                version: Some(version),
-            }),
-        }
+        takes_the_table_of(&news)
     }
 
     /// From now on this follower takes whatever its partition's owner tells it.
@@ -600,26 +643,39 @@ impl KeyToMove {
     /// Starts a node whose partition 1 holds the key's branch, then grows the parametrizer from
     /// four partitions to eight, which gives the key to partition 5.
     pub(super) async fn start() -> (TestNode, Self) {
-        let (from, to) = (direct(4), direct(8));
-        let (holder, claimant) = (Unit::partition(1), Unit::partition(5));
-        let key = moved_tenant(from, holder, to, claimant);
-        let epoch = changed_epoch(from, to);
         let node = TestNode::start().await;
-        node.apply(&scheduled(&first_epoch(from))).await;
-        node.place(&key, at(1))
-            .await
-            .assured("the partition places a key of its own");
-        node.apply(&scheduled(&epoch)).await;
-        node.activate().await;
-        (
-            node,
+        let [moving] = Self::start_on(&node, [(1, 5)], scheduled).await;
+        (node, moving)
+    }
+
+    /// Has `node` hold the branch of one key for each of `moves`, in the first partition it names,
+    /// then grows the parametrizer from four partitions to eight, which gives the key to the
+    /// second one. `schedule` is the domain `node` runs in an epoch.
+    pub(super) async fn start_on<const KEYS: usize>(
+        node: &TestNode,
+        moves: [(u32, u32); KEYS],
+        schedule: impl Fn(&ParametrizerPartitionEpoch) -> ScheduledDomain,
+    ) -> [Self; KEYS] {
+        let (from, to) = (direct(4), direct(8));
+        let epoch = changed_epoch(from, to);
+        let moving = moves.map(|(holder, claimant)| {
+            let (holder, claimant) = (Unit::partition(holder), Unit::partition(claimant));
             Self {
-                key,
+                key: moved_tenant(from, holder, to, claimant),
                 holder,
                 claimant,
-                epoch,
-            },
-        )
+                epoch: epoch.clone(),
+            }
+        });
+        node.apply(&schedule(&first_epoch(from))).await;
+        for moved in &moving {
+            node.place(&moved.key, at(1))
+                .await
+                .assured("the partition places a key of its own");
+        }
+        node.apply(&schedule(&epoch)).await;
+        node.activate().await;
+        moving
     }
 
     /// Starts a node whose partition 1 holds the branch of `acme`, then grows the parametrizer's
@@ -679,7 +735,7 @@ impl KeyToMove {
 
     /// Asserts that the former partition keeps the branch while the claimant, which took it over,
     /// has followers that may not know it there.
-    async fn stays_while_a_follower_may_not_know_it(&self, node: &TestNode) {
+    pub(super) async fn stays_while_a_follower_may_not_know_it(&self, node: &TestNode) {
         node.run_takeover(self.claimant).await;
         assert!(
             node.holds(self.holder, &self.key).await,
@@ -689,7 +745,7 @@ impl KeyToMove {
 
     /// Asserts that the former partition forgets the branch once every follower of the claimant
     /// knows it there.
-    async fn moves_once_every_follower_knows_it(&self, node: &TestNode) {
+    pub(super) async fn moves_once_every_follower_knows_it(&self, node: &TestNode) {
         node.take_keys_over(self.claimant).await;
         assert!(
             !node.holds(self.holder, &self.key).await,
@@ -1061,51 +1117,6 @@ async fn a_claim_cut_short_while_it_tells_followers_leaves_the_branch_with_its_f
     moving.stays_while_a_follower_may_not_know_it(&node).await;
     follower.answer_again();
     moving.moves_once_every_follower_knows_it(&node).await;
-}
-
-#[nervix_primitives::test]
-async fn a_record_can_place_a_moved_key_while_an_unreachable_follower_keeps_the_forget_pending() {
-    let (node, moving) = KeyToMove::start().await;
-    node.owner(moving.claimant, |owner| {
-        owner.followers.reschedule(&[elsewhere()]);
-    })
-    .await;
-
-    node.place(&moving.key, at(2))
-        .await
-        .assured("the missing follower holds back only the forget");
-    assert!(node.holds(moving.claimant, &moving.key).await);
-    assert!(
-        node.holds(moving.holder, &moving.key).await,
-        "the former partition must keep the key while a scheduled follower has missed the claim"
-    );
-
-    node.take_keys_over(moving.claimant).await;
-    assert!(
-        node.holds(moving.holder, &moving.key).await,
-        "maintenance must also wait for the scheduled follower"
-    );
-
-    node.owner(moving.claimant, |owner| owner.followers.reschedule(&[]))
-        .await;
-    moving.moves_once_every_follower_knows_it(&node).await;
-}
-
-#[nervix_primitives::test]
-async fn a_catalog_claim_keeps_the_former_copy_while_its_scheduled_follower_is_unreachable() {
-    let (node, moving) = KeyToMove::start().await;
-    node.owner(moving.claimant, |owner| {
-        owner.followers.reschedule(&[elsewhere()]);
-    })
-    .await;
-
-    node.take_keys_over(moving.claimant).await;
-
-    assert!(node.holds(moving.claimant, &moving.key).await);
-    assert!(
-        node.holds(moving.holder, &moving.key).await,
-        "a catalog claim must keep both copies while a scheduled follower has missed the claim"
-    );
 }
 
 /// The former partition tells its followers that a branch left before it answers the claimant. When

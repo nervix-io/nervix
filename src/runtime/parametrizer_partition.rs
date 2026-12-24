@@ -35,6 +35,8 @@ mod transition;
 mod transition_shuttle_tests;
 #[cfg(test)]
 mod transition_tests;
+#[cfg(test)]
+mod withheld_forget_tests;
 
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
