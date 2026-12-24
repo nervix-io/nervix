@@ -242,8 +242,8 @@ pub(super) struct ProcessorPartitionMoves {
     may_owe_forgets: bool,
     /// The parent of every install that waits beside the unit's commands, for capacity or for the
     /// end of the unit's ownership freeze, and of every claim step that waits for what can end its
-    /// failure or for its domain to run, so that the unit's stop, its handoff or its retired
-    /// transition ends their waits.
+    /// failure or for the end of a backup's copy of this node, so that the unit's stop, its handoff
+    /// or its retired transition ends their waits.
     builds: CancellationToken,
     /// Cancels `builds` once these moves end.
     _builds_end: DropGuard,
@@ -650,10 +650,11 @@ impl ProcessorPartitionMoves {
     }
 
     /// Tells each holder in `owed`, the keys this unit claimed before it restarted, to forget its
-    /// key, one after another, after the wait `stored` for a stored lifecycle that names them. A
-    /// forget that fails waits for what can end its failure and is taken again then, like every
-    /// claim step. When these moves end first, no holder is told further and the unit's successor
-    /// settles the keys. Only a forget that fails for good is reported.
+    /// key, one after another, after the wait `stored` for a stored lifecycle that names them, and
+    /// after a backup's copy of this node. A forget that fails waits for what can end its failure
+    /// and is taken again then, like every claim step. When these moves end first, no holder is told
+    /// further and the unit's successor settles the keys. Only a forget that fails for good is
+    /// reported.
     fn spawn_owed_forgets(
         &self,
         runtime: &Runtime,
@@ -683,8 +684,9 @@ impl ProcessorPartitionMoves {
                 };
                 let Some(forgotten) = nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
-                    "a restored claimant waits for each forget it owes once",
-                    runtime.request_partition_forget(&subject, &key, &ended)
+                    "a restored claimant tells each holder that still names one of its keys to \
+                     forget it, once",
+                    runtime.forget_claimed_key(&subject, &key, &ended)
                 )
                 .await
                 else {
@@ -725,9 +727,8 @@ impl ProcessorPartitionMoves {
                 .await;
             let Some(result) = nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
-                "a holder is asked to forget one claimed key once, after a stored lifecycle of \
-                 its claimant names it",
-                runtime.request_partition_forget(&subject, &key, &ended)
+                "a holder forgets one claimed key once a stored lifecycle of its claimant names it",
+                runtime.forget_claimed_key(&subject, &key, &ended)
             )
             .await
             else {
@@ -1022,6 +1023,26 @@ impl ProcessorPartitionMoves {
             Ok(Some(named)) => instances.incarnation_of(&Some(key.clone())) == Some(named),
             Ok(None) | Err(_) => false,
         }
+    }
+
+    /// Whether the branch of `key` that runs here is another one than a claimant took over, so the
+    /// claimant's forget leaves it.
+    fn took_back(
+        &self,
+        context: &ProcessorRuntimeContext,
+        instances: &ProcessorBranches,
+        key: &Option<BranchKey>,
+    ) -> bool {
+        let Some(branch) = key else {
+            return false;
+        };
+        self.holdings.took_back(
+            &context.runtime_handle,
+            &context.domain,
+            &self.transition,
+            branch,
+            instances.incarnation_of(key),
+        )
     }
 
     /// Settles the claims that installed their keys' branches, for a unit that ends once its stored
@@ -1400,16 +1421,15 @@ pub(super) enum HolderStepStart {
     Waits(HolderKeyRequest),
 }
 
-/// Takes a claimant's step at this holding unit, once the unit restored its branches and executes
-/// in the claimant's epoch; until then the claimant is told to try again. `start` names the start
-/// of the unit's part in its transition, which it has from when it restored its branches until the
-/// transition retires.
+/// Takes a claimant's step at this holding unit, which began its `moves` once it had restored its
+/// branches, and executes in the claimant's epoch; until then the claimant is told to try again.
 ///
 /// A release stops the key's live branch, which drains its pending work and persists its final
 /// state, keeps the key in the lifecycle as a released slot whose expiry counts from when it was
 /// asked, and answers with the descriptor of each checkpoint of its state. A forget drops the slot
-/// and the key's state. Both are idempotent. Stopping a running branch is a step of its own beside
-/// the unit's loop: the key's slot changes meanwhile, and the step is answered once it has ended.
+/// and the key's state, unless the unit took the key back since the claim. Both are idempotent.
+/// Stopping a running branch is a step of its own beside the unit's loop: the key's slot changes
+/// meanwhile, and the step is answered once it has ended.
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -1423,7 +1443,7 @@ pub(super) fn begin_holder_step(
     template: &Arc<BranchTemplate>,
     instances: &mut ProcessorBranches,
     steps: &mut UnitSteps,
-    start: Option<HolderStart>,
+    moves: Option<&ProcessorPartitionMoves>,
     clock: &DomainClock,
     request: HolderKeyRequest,
 ) -> HolderStepStart {
@@ -1434,18 +1454,10 @@ pub(super) fn begin_holder_step(
             ModelName::from(&template.owner.node.identifier),
         )
     };
-    let Some(start) = start else {
+    let Some(moves) = moves.filter(|moves| moves.transition.epoch == request.epoch) else {
         answer_holder(request, Err(RemoteOperationFailure::not_ready(subject())));
         return HolderStepStart::Answered;
     };
-    let same_epoch = match &template.partition_transition {
-        Some(transition) => transition.epoch == request.epoch,
-        None => false,
-    };
-    if !same_epoch {
-        answer_holder(request, Err(RemoteOperationFailure::not_ready(subject())));
-        return HolderStepStart::Answered;
-    }
     let asked_at = match clock.snapshot() {
         Ok(snapshot) => snapshot.now(),
         Err(error) => {
@@ -1493,6 +1505,12 @@ pub(super) fn begin_holder_step(
             HolderStepStart::Answered
         }
         ProcessorBranchSlot::Live(_) => {
+            if let PartitionClaimStep::Forget = request.step
+                && moves.took_back(context, instances, &request.key)
+            {
+                answer_holder(request, Ok(PartitionClaimOutcome::Forgotten));
+                return HolderStepStart::Answered;
+            }
             let in_reset = match (steps.reset_scope(), request.key.as_ref()) {
                 (Some(scope), key) => scope.contains(key.map(BranchKey::fingerprint).as_ref()),
                 (None, _) => false,
@@ -1512,6 +1530,7 @@ pub(super) fn begin_holder_step(
             let template = Arc::clone(template);
             match step {
                 PartitionClaimStep::Release => {
+                    let start = moves.start();
                     steps.start_branch_step(StepReach::Branches, async move {
                         let outcome = release_branch(&context, &template, &branch, start).await;
                         StepDone::Released(Released {

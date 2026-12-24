@@ -710,36 +710,39 @@ impl Runtime {
         request: PartitionTransitionRequest,
     ) -> error_stack::Result<PartitionTransitionAnswer, PartitionClaimError> {
         let owner = self.partition_unit_owner(domain, entity, unit)?;
-        let dispatcher = self.inner.remote_dispatcher.load_full().ok_or_else(|| {
-            Report::new(PartitionClaimError::Request {
-                entity: entity.clone(),
-                unit,
-            })
-        })?;
-        let answer = if &owner == dispatcher.local_node_id() {
-            self.answer_partition_transition(request).await
-        } else {
-            // A request that fails on the way is sent again by the transport, once a connection to
-            // the owner can carry it, until the owner answers or its run or membership ends.
-            let answered = if entity.kind == ModelKind::Parametrizer {
-                let claim = BranchClaimRequest(request);
-                dispatcher
-                    .retry::<BranchClaimRequest>(&owner)
-                    .until_answered(|| dispatcher.request(&owner, claim.clone()))
-                    .await
-            } else {
-                let claim = StateClaimRequest(request);
-                dispatcher
-                    .retry::<StateClaimRequest>(&owner)
-                    .until_answered(|| dispatcher.request(&owner, claim.clone()))
-                    .await
-            };
-            answered
-                .change_context_lazy(|| PartitionClaimError::Request {
-                    entity: entity.clone(),
-                    unit,
-                })?
-                .result
+        let unsent = || PartitionClaimError::Request {
+            entity: entity.clone(),
+            unit,
+        };
+        let answer = match self.inner.remote_dispatcher.load_full() {
+            Some(dispatcher) if &owner != dispatcher.local_node_id() => {
+                // A request that fails on the way is sent again by the transport, once a connection
+                // to the owner can carry it, until the owner answers or its run or membership ends.
+                let answered = if entity.kind == ModelKind::Parametrizer {
+                    let claim = BranchClaimRequest(request);
+                    dispatcher
+                        .retry::<BranchClaimRequest>(&owner)
+                        .until_answered(|| dispatcher.request(&owner, claim.clone()))
+                        .await
+                } else {
+                    let claim = StateClaimRequest(request);
+                    dispatcher
+                        .retry::<StateClaimRequest>(&owner)
+                        .until_answered(|| dispatcher.request(&owner, claim.clone()))
+                        .await
+                };
+                answered.change_context_lazy(unsent)?.result
+            }
+            Some(_) => self.answer_partition_transition(request).await,
+            // A node in no cluster asks the units it runs itself. Nobody answers for any other, and
+            // nothing announces that somebody could.
+            None => match self.answer_partition_transition(request).await {
+                Err(
+                    RemoteOperationFailure::NotReady { .. }
+                    | RemoteOperationFailure::Unavailable { .. },
+                ) => return Err(Report::new(unsent())),
+                answer => answer,
+            },
         };
         answer.map_err(|failure| {
             Report::new(PartitionClaimError::Refused {
@@ -784,39 +787,52 @@ impl Runtime {
         }
     }
 
-    /// Asks the holder `subject` names to forget `key`, which the claimant's stored state names by
-    /// now, once the domain runs on this node, and again once what can end a failed attempt arrived.
-    /// Nothing once `ended`, the end of the claimant's moves, comes first: the unit's next owner
-    /// settles the key with its holder.
+    /// Has the processor unit `subject` names as holder forget `key`, once the claimant's node has
+    /// stored the key: the last step of the key's claim. It is taken like every claim step, so
+    /// [`Self::until_partition_step`] says when a failed one is taken again.
     ///
-    /// A backup pauses the domain, and each node captures its units when it comes to them. A key
-    /// installed during the pause may be missing from what its claimant captured, and then only its
-    /// holder's copy reaches the archive. The holder is therefore asked after the pause. A later
-    /// pause finds the key at its claimant, so a further attempt does not wait for its end. The wait
-    /// holds up nothing but the end of the key's move: the key's input runs at its claimant already.
+    /// While this node's capture holds the domain, the holder keeps the key for its own capture, so
+    /// this step first waits for the end of the hold. `ended` ends with the claimant's moves. When
+    /// that comes during the wait, the holder is never asked and nothing is returned: it may hold
+    /// the only state of the key by the time the domain runs again, and whoever claims for the unit
+    /// next finds out. A step that has nothing to wait for goes ahead even then, since a unit settles
+    /// its claims as it ends. A hold that begins later holds back no step under way, whose key this
+    /// node stored before its capture.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "a claimant asks a holder to forget a key once, again only once what ended a \
-                      failed attempt arrived"
+            reason = "a claimant has a key's former holder forget it once per claim, again only \
+                      once what ended a failed attempt arrived"
         )
     )]
-    pub(super) async fn request_partition_forget(
+    pub(super) async fn forget_claimed_key(
         &self,
         subject: &PartitionClaimSubject,
         key: &BranchKey,
         ended: &CancellationToken,
     ) -> Option<error_stack::Result<(), PartitionClaimError>> {
-        ended
-            .run_until_cancelled(self.until_domain_runs(&subject.domain))
-            .await?;
-        let answered = self
-            .until_partition_step(&subject.domain, &subject.entity, ended, || {
-                self.request_partition_step(subject, key, PartitionClaimStep::Forget)
-            })
-            .await?;
-        Some(answered.map(|_| ()))
+        // No capture holds a domain this node no longer has, and the request then fails.
+        if let Ok(clock) = self.domain_clock_lifecycle(&subject.domain)
+            && clock.is_held_for_capture()
+        {
+            nervix_primitives::select! {
+                // Where both ended, the claimant's end decides.
+                biased;
+                () = ended.cancelled() => return None,
+                () = clock.capture_hold_ended() => {}
+            }
+        }
+        // A copy can settle every claim since the last snapshot at once, and all their forgets then
+        // wait here. The step is many times the size of the wait, so it is built after it.
+        let step = Box::pin(self.until_partition_step(
+            &subject.domain,
+            &subject.entity,
+            ended,
+            || self.request_partition_step(subject, key, PartitionClaimStep::Forget),
+        ));
+        let forgotten = step.await?;
+        Some(forgotten.map(|_| ()))
     }
 
     /// A demanded inherited key may have moved to any external shard on growth. Ask holders
@@ -1243,7 +1259,7 @@ async fn revision_changed(revisions: &mut Option<watch::Receiver<u64>>) {
 #[cfg(test)]
 mod tests {
     use nervix_interconnect::PartitionTransitionResponse;
-    use nervix_models::{FieldName, ModelName};
+    use nervix_models::{DeduplicatorName, FieldName, ModelName};
 
     use super::*;
     use crate::{
@@ -1311,6 +1327,34 @@ mod tests {
                 .expect("the node that owns the unit answers this kind of claim");
             assert_eq!(outcome, PartitionClaimOutcome::NotHeld);
         }
+    }
+
+    /// A backup's copy can settle every claim of a unit at once, and all their forgets then wait for
+    /// the end of the pause. So a forget that waits holds no request yet.
+    #[test]
+    fn a_forget_that_waits_for_the_end_of_a_copy_holds_no_request() {
+        let runtime = Runtime::default();
+        let subject = PartitionClaimSubject {
+            domain: domain("payments"),
+            entity: NodeRef::new(ModelKind::Deduplicator, named::<DeduplicatorName>("unique")),
+            epoch: PartitionEpochNumber::FIRST.next(),
+            holder: Unit::partition(1),
+            claimant: Unit::partition(5),
+        };
+        let beta = tenant("beta");
+        let ended = CancellationToken::new();
+
+        let waiting = size_of_val(&runtime.forget_claimed_key(&subject, &beta, &ended));
+        let request = size_of_val(&runtime.request_partition_step(
+            &subject,
+            &beta,
+            PartitionClaimStep::Forget,
+        ));
+
+        assert!(
+            waiting < request,
+            "a waiting forget of {waiting} bytes holds its request of {request} bytes"
+        );
     }
 
     #[test]

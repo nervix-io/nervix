@@ -28,10 +28,11 @@ use nervix_models::{
     Assignment, AssignmentTarget, AssignmentTargetScope, ClusterNodeIdentity,
     ClusterNodeIncarnation, ClusterNodeName, CreateParametrizer, CreateSchema, DomainConfig,
     DomainName, DomainPace, DomainState, DomainStatus, DomainStop, DomainStopCause,
-    DomainStopEnding, ErrorArms, Expression, FieldName, FieldReference, FieldScope,
-    IngestQuiesceMode, IngestorName, ModelKind, ModelName, NodeParametrization, ParametrizerName,
-    ParseAsType, ProcessorOutput, ProcessorOutputs, RelayName, ResolvedParametrization,
-    RouteParametrization, SchemaField, SchemaFingerprint, SchemaName, StopEnding, Timestamp,
+    DomainStopEnding, ErrorArms, Expression, ExternalPartition, FieldName, FieldReference,
+    FieldScope, IngestQuiesceMode, IngestorName, InheritedPartitionOrigin, ModelKind, ModelName,
+    NodeParametrization, ParametrizerName, ParseAsType, PartitionEpochNumber, ProcessorOutput,
+    ProcessorOutputs, RelayName, ResolvedParametrization, RouteParametrization, SchemaField,
+    SchemaFingerprint, SchemaName, StopEnding, Timestamp,
 };
 use nervix_primitives::{
     sync::{Arc, watch},
@@ -352,6 +353,25 @@ pub(super) fn string_branch_key(field: &str, value: &str) -> Option<BranchKey> {
     branch_key([(named(field), RuntimeValue::String(value.to_string()))])
 }
 
+/// The branch of tenant `name` as a record names it in `epoch` that came from the external
+/// partition `partition`, which a parametrizer that inherits its partitions keeps in the unit of
+/// the same number.
+pub(super) fn inherited_tenant_key(
+    name: &str,
+    partition: u32,
+    epoch: PartitionEpochNumber,
+) -> BranchKey {
+    BranchKey::from_inherited_fields(
+        [(named("tenant"), RuntimeValue::String(name.to_string()))],
+        InheritedPartitionOrigin {
+            partition: ExternalPartition::new(partition),
+            epoch,
+            unit: Unit::partition(partition),
+        },
+    )
+    .expect("one field forms a branch key")
+}
+
 pub(super) fn u32_branch_key(field: &str, value: u32) -> Option<BranchKey> {
     branch_key([(named(field), RuntimeValue::U32(value))])
 }
@@ -657,11 +677,7 @@ pub(super) fn apply_test_domain_status(
     status: DomainStatus,
     revision: u64,
 ) {
-    let state = DomainState {
-        status,
-        ..unpaced_domain_state(domain.as_str())
-    };
-    runtime.sync_domains(&BTreeMap::from([(domain.clone(), state)]));
+    install_test_domain_status(runtime, domain, status);
     runtime.record_applied_runtime_revision(revision, []);
 }
 
@@ -709,6 +725,18 @@ pub(super) fn end_test_domain_stop(
         stop: Some(DomainStop::Ended(ended)),
         ..unpaced_domain_state(domain.as_str())
     };
+    runtime.sync_domains(&BTreeMap::from([(domain.clone(), state)]));
+}
+
+/// Installs that the unpaced `domain` is now `status`, as this node does when a backup pauses the
+/// domain and when the pause ends.
+pub(super) fn install_test_domain_status(
+    runtime: &super::Runtime,
+    domain: &DomainName,
+    status: DomainStatus,
+) {
+    let mut state = unpaced_domain_state(domain.as_str());
+    state.status = status;
     runtime.sync_domains(&BTreeMap::from([(domain.clone(), state)]));
 }
 
@@ -1812,6 +1840,81 @@ pub(super) fn test_execution_revision(
 ) -> Arc<ExecutionRevision> {
     ExecutionRevision::from_scheduled(&ScheduledDomain::new(domain.clone(), nodes, Vec::new()))
         .assured("the test fixture schedules a complete domain revision")
+}
+
+/// The revision of `domain` in which the partition count of its parametrizer `by_tenant` changes as
+/// `epoch` says. Every partition of the parametrizer runs on node-1, and so does every unit of
+/// `followers`, whose branches `by_tenant` divides.
+pub(super) fn test_repartitioning_revision(
+    domain: &DomainName,
+    epoch: &nervix_models::ParametrizerPartitionEpoch,
+    followers: impl IntoIterator<Item = nervix_models::Model>,
+) -> Arc<ExecutionRevision> {
+    let parametrizer = named::<ParametrizerName>("by_tenant");
+    let key = CreateSchema {
+        labels: Default::default(),
+        name: named("tenant_key"),
+        fields: vec![SchemaField {
+            name: named("tenant"),
+            ty: ParseAsType::String,
+            optional: false,
+            sensitive: false,
+        }],
+    };
+    let declared = match epoch.partitions {
+        nervix_models::ResolvedParametrizerPartitions::Direct(count) => {
+            nervix_models::ParametrizerPartitions::Direct(count)
+        }
+        nervix_models::ResolvedParametrizerPartitions::Inherited(_) => {
+            nervix_models::ParametrizerPartitions::Inherited
+        }
+    };
+    let mut units = epoch.partitions.units();
+    units.extend(epoch.holding_units());
+    let divided = |model: nervix_models::Model| {
+        NodeSchedule::new(model, SchemaFingerprint::from_digest([1; 32]))
+            .with_resolved_parametrization(Some(ResolvedParametrization::parametrized(
+                parametrizer.clone(),
+                key.clone(),
+                epoch.partitions,
+            )))
+            .with_units(&units)
+            .placed_on(Some(named("node-1")), vec![named("node-1")])
+    };
+    let mut nodes = test_event_relays(&[]);
+    nodes.push(scheduled_model(nervix_models::Model::Schema(key.clone())));
+    nodes.push(divided(nervix_models::Model::Parametrizer(
+        CreateParametrizer {
+            labels: Default::default(),
+            name: parametrizer.clone(),
+            schema: key.name.clone(),
+            ttl: "5m".to_string(),
+            partitions: declared,
+            max_branches: nonzero_ext::nonzero!(1024u64),
+        },
+    )));
+    for follower in followers {
+        nodes.push(divided(follower));
+    }
+    let scheduled = ScheduledDomain::new(domain.clone(), nodes, Vec::new())
+        .with_partition_epochs(BTreeMap::from([(parametrizer.clone(), epoch.clone())]));
+    ExecutionRevision::from_scheduled(&scheduled)
+        .assured("the test fixture schedules a complete domain revision")
+}
+
+/// The relay `name` of the schema `event`, whose branches the parametrizer `by_tenant` divides.
+pub(super) fn test_tenant_relay(
+    name: &str,
+    materialized_state: Option<nervix_models::MaterializedRelayState>,
+) -> nervix_models::Model {
+    nervix_models::Model::Relay(nervix_models::CreateRelay {
+        labels: Default::default(),
+        name: named(name),
+        schema: named("event"),
+        buffer: NonZeroUsize::new(2).assured("two is not zero"),
+        parametrization: nervix_models::RelayParametrization::parametrized_by(named("by_tenant")),
+        materialized_state,
+    })
 }
 
 /// Adds `entity` to `revision`, a revision built here and not yet installed, with each of `units`

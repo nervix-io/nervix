@@ -157,16 +157,19 @@ impl RelayStateRun {
         });
     }
 
-    /// Waits until a revision that a claimed row waits for may have been persisted here, and lets the
-    /// holders of the rows it covers forget them. Never ends while no claimed row waits.
-    async fn forget_once_persisted(&mut self) {
+    /// Resolves when the unit can go on with claims that waited for this node, and never while none
+    /// does.
+    async fn claims_can_go_on(&mut self) {
         match self.moves.as_mut() {
-            Some(moves) => {
-                moves
-                    .forget_once_persisted(&self.runtime, self.state.read())
-                    .await;
-            }
+            Some(moves) => moves.can_go_on().await,
             None => std::future::pending().await,
+        }
+    }
+
+    /// Goes on with the claims that waited for this node.
+    fn go_on_with_claims(&mut self) {
+        if let Some(moves) = self.moves.as_mut() {
+            moves.go_on(&self.runtime, self.state.read());
         }
     }
 
@@ -547,8 +550,8 @@ impl Drop for RelayStateRun {
 
 /// What woke a materialized relay unit's state task.
 enum StateTaskWake<T> {
-    /// The unit's ownership freeze ended, or its persisted revision rose while a claimed row's
-    /// holder waited for it: the task looks again at what it waits for.
+    /// The unit's ownership freeze ended, or the unit went on with claims that waited for this
+    /// node: the task looks again at what it waits for.
     LookAgain,
     /// The parametrizer partition published a removal or a drain, or replaced its table here.
     PartitionChanged,
@@ -627,8 +630,8 @@ impl Runtime {
                         domain: domain.clone(),
                         entity: NodeRef::new(ModelKind::Relay, relay_model_name),
                         schema: state.read().schema().clone(),
-                        persisted: state.read().persisted_revisions(),
                         transition,
+                        persisted: runtime.persisted_row_revisions(state.read()),
                     };
                     Some(state.read().with_held_keys(|held| {
                         MaterializedPartitionMoves::begin(
@@ -709,7 +712,10 @@ impl Runtime {
                 let next = nervix_primitives::select! {
                     biased;
                     () = freeze.changed(), if frozen => StateTaskWake::LookAgain,
-                    () = run.forget_once_persisted() => StateTaskWake::LookAgain,
+                    () = run.claims_can_go_on() => {
+                        run.go_on_with_claims();
+                        StateTaskWake::LookAgain
+                    }
                     () = until_branch_partition_change(
                         &runtime,
                         &domain,
