@@ -519,10 +519,13 @@ fn run_batch_transformation(
 ) -> error_stack::Result<TransformedValue, BatchContainerError> {
     let values = member_values(members, "batch transformation")
         .change_context(BatchContainerError::Evaluation)?;
-    values.run(program).map_err(|error| {
-        let context = BatchContainerError::from(error.current_context());
-        error.change_context(context)
-    })
+    match values.run(program) {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            let context = BatchContainerError::from(error.current_context());
+            Err(error.change_context(context))
+        }
+    }
 }
 
 #[cfg(test)]
