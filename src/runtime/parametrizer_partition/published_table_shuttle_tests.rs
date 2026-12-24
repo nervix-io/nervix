@@ -66,11 +66,13 @@ impl FollowerNews for Way<'_> {
         &self,
         _follower: &ClusterNodeName,
         news: BranchPublicationRequest,
-    ) -> Result<HeldBranchTable, RemoteOperationFailure> {
+    ) -> Result<HeldBranchTable, BranchExchangeRefusal> {
         if self.loses {
-            return Err(RemoteOperationFailure::failed(
-                subject_failure(news.subject()),
-                "the news got lost on its way",
+            return Err(BranchExchangeRefusal::Operation(
+                RemoteOperationFailure::failed(
+                    subject_failure(news.subject()),
+                    "the news got lost on its way",
+                ),
             ));
         }
         self.nodes
@@ -79,6 +81,7 @@ impl FollowerNews for Way<'_> {
                 std::future::ready(complete_table(&self.nodes.home, version))
             })
             .await
+            .map_err(BranchExchangeRefusal::Operation)
     }
 }
 

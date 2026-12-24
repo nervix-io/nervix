@@ -23,10 +23,9 @@ use jni::{
 use nervix_client_host::{FailedBranchChange, PartitionStateChange};
 
 use crate::{
-    command_reports::{objects, put},
     error::Error,
     inspection::optional_unsigned,
-    marshal,
+    marshal::{self, objects, put},
 };
 
 native!(outcome_state_change(handle: long) -> [JObject]);

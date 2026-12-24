@@ -4,7 +4,7 @@
 //! - **Owns.** Bounded generation of every current progress query with the record its asker holds
 //!   and its answer, progress report, report receipt, and completion-peers query with the term it
 //!   addresses and the view its follower holds and its answer, every record carrying its phases,
-//!   runtime failure and HTTPS listener installation, and their exact round trips.
+//!   runtime failure, HTTPS listener installation and refused graphs, and their exact round trips.
 //! - **Depends on.** The current message types, the request codec, the executor and the
 //!   vocabulary generators.
 //! - **Must not know.** What a barrier waits for or which node leads.
@@ -21,10 +21,11 @@ use nervix_arbitrary::{Arbitrary, Domain};
 use nervix_execution::Executor;
 use nervix_models::ClusterNodeName;
 
-use super::{
+use super::{InterconnectRequest, RkyvMessage};
+use crate::{
     ApplicationCompletionPeersRequest, ApplicationCompletionPeersResponse, ApplicationProgress,
     ApplicationProgressReceipt, ApplicationProgressReport, ApplicationRevisionRequest,
-    HttpsListenerInstallation, InterconnectRequest, RkyvMessage, RuntimeApplicationFailure,
+    HttpsListenerInstallation, RuntimeApplicationFailure,
 };
 
 /// The current progress messages one generated input describes.
@@ -92,6 +93,7 @@ impl<'a> Generator<'a> {
             domain_clock_installed: self.phase(),
             runtime_failure: self.runtime_failure(),
             https_listener: self.https_listener(),
+            refused_graphs: self.phase(),
         }
     }
 

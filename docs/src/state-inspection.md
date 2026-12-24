@@ -360,7 +360,9 @@ planned by and runs the partition as that state places it, within the time its p
 and holds no memory meanwhile. It waits in the same way for the branch table of a partition it has
 only just begun to follow, as right after a domain starts. When a node could not put the new state
 in place, it runs nothing of the domain, and nothing says when it will. A page does not wait for
-that and is refused as `owner_unavailable`.
+that and is refused as `owner_unavailable`. A node that [runs no graph at
+all](control-plane.md#a-node-that-runs-no-graph) refuses every page the same way, until its units
+have moved to nodes that do.
 
 A refusal is only explained this way by a committed state that is later than the plan. Without one
 it stands, so a unit whose owner is gone is reported at once. A new plan is always of a later state

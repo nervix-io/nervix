@@ -1,9 +1,10 @@
 //! A partition owner's rounds against what is left of the rounds that were cut short before them,
-//! explored under Shuttle.
+//! and against a follower whose node runs its first graphs meanwhile, explored under Shuttle.
 //!
 //! Layer: test harness.
-//! - **Owns.** The invariant that a follower keeps the table its owner brought it to, whenever the
-//!   news of a round that was cut short still reaches it.
+//! - **Owns.** The invariants that a follower keeps the table its owner brought it to, whenever the
+//!   news of a round that was cut short still reaches it, and that a node which begins to run
+//!   graphs during a round never stays at an older table than its owner's.
 //! - **Depends on.** The production owner, its rounds, the production views of both nodes and the
 //!   model harness's Shuttle runner.
 //! - **Must not know.** Connections, sockets, or whose request a round ended with.
@@ -11,6 +12,10 @@
 //! A round ends with the request it serves. The follower's node may only then begin with the news
 //! that round sent, or still be reading the complete table it announced, while the owner has gone
 //! on to its next decision.
+//!
+//! A node that runs no graph holds no part of a partition, and the owner answers without it. Once
+//! it runs graphs, it can read the owner's table by itself, while the owner still goes by what the
+//! node answered before.
 
 #![cfg_attr(
     nervix_lint,
@@ -20,7 +25,10 @@
 use meticulous::ResultExt as _;
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_primitives::{
-    sync::{oneshot, watch},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        oneshot, watch,
+    },
     task::JoinHandle,
 };
 use nervix_recovery::Discarded as _;
@@ -39,6 +47,8 @@ struct Nodes {
     /// The service on the owner's node, whose view the follower reads the complete table from.
     home: Arc<ParametrizerPartitionService>,
     follower: Arc<ParametrizerPartitionService>,
+    /// Whether the follower's node runs graphs. It holds no part of the partition before.
+    follower_runs_graphs: AtomicBool,
     /// Told when the news of the round that runs, or the pages of the table it announced, have left
     /// the owner's node.
     leaving: blocking::Mutex<Option<oneshot::Sender<()>>>,
@@ -53,6 +63,7 @@ impl Nodes {
         Self {
             home,
             follower: service(None),
+            follower_runs_graphs: AtomicBool::new(true),
             leaving: blocking::Mutex::default(),
             pages_arrive: watch::Sender::new(false),
             answering: blocking::Mutex::default(),
@@ -88,6 +99,29 @@ impl Nodes {
             .assured("these nodes keep the sending side");
         table
     }
+
+    /// What the follower's node answers to `news` of the owner.
+    async fn answer(
+        &self,
+        news: BranchPublicationRequest,
+    ) -> Result<HeldBranchTable, BranchExchangeRefusal> {
+        if !self.follower_runs_graphs.load(Ordering::SeqCst) {
+            return Err(BranchExchangeRefusal::RunsNoGraph);
+        }
+        self.follower
+            .take_news(&owning(), news, |version| self.pages_of(version))
+            .await
+            .map_err(BranchExchangeRefusal::Operation)
+    }
+
+    /// The follower's node begins to run graphs, and reads the owner's table for the first branch
+    /// it lacks. The owner can go on to its next decision while that table is on its way.
+    async fn run_first_graphs(&self) {
+        self.follower_runs_graphs.store(true, Ordering::SeqCst);
+        let table = self.home.view.load_full();
+        nervix_primitives::task::yield_now().await;
+        self.follower.replace_view((*table).clone());
+    }
 }
 
 /// The way from the owner's node to the follower's.
@@ -108,20 +142,15 @@ impl FollowerNews for Way {
         &self,
         _follower: &ClusterNodeName,
         news: BranchPublicationRequest,
-    ) -> Result<HeldBranchTable, RemoteOperationFailure> {
+    ) -> Result<HeldBranchTable, BranchExchangeRefusal> {
         let (answer, answered) = oneshot::channel();
         if matches!(news, BranchPublicationRequest::Publish(_)) {
             self.nodes.left();
         }
         let nodes = self.nodes.clone();
         let answering = nervix_primitives::task::spawn(async move {
-            let owner = owning();
-            let held = nodes
-                .follower
-                .take_news(&owner, news, |version| nodes.pages_of(version))
-                .await;
             answer
-                .send(held)
+                .send(nodes.answer(news).await)
                 .discarded("the round that sent this news was cut short");
         });
         self.nodes.answering.lock().push(answering);
@@ -210,4 +239,57 @@ fn rounds_against_the_remains_of_rounds_cut_short() {
 #[test]
 fn shuttle_late_news_of_rounds_cut_short_never_takes_back_later_news() {
     check_interleavings(rounds_against_the_remains_of_rounds_cut_short);
+}
+
+/// The follower's node begins to run graphs, and reads the owner's table by itself, while the owner
+/// tells its followers of two changes. No round fails. Whatever table the follower holds after that
+/// is the owner's present one, and the owner's own look brings it to a follower without one.
+fn rounds_around_the_first_graphs_of_a_follower() {
+    shuttle::future::block_on(async {
+        let (mut owner, home) = owner_from(Stored::default(), vec![node("node-2")]);
+        let nodes = Arc::new(Nodes::new(home));
+        nodes.pages_arrive.send_replace(true);
+        nodes.follower_runs_graphs.store(false, Ordering::SeqCst);
+        let way = Way {
+            nodes: nodes.clone(),
+        };
+
+        let starting = nervix_primitives::task::spawn({
+            let nodes = nodes.clone();
+            async move { nodes.run_first_graphs().await }
+        });
+        for (name, accepted_at) in [("acme", 1), ("beta", 2)] {
+            let change = owner
+                .place(ordered(&tenant(name)), at(accepted_at))
+                .publication;
+            nodes
+                .home
+                .publish_table(&mut owner, change.as_ref(), &way)
+                .await
+                .assured("a follower that runs no graph fails no round");
+        }
+        starting.await.assured(MODEL_TASK_JOINS);
+        assert_eq!(
+            Table::held_by(&nodes.follower),
+            Some(Table::of_owner(&owner)),
+            "a node that runs graphs is not left at an older table than its owner's"
+        );
+
+        if nodes.home.owes_news(&owner, &way) {
+            nodes
+                .home
+                .publish_table(&mut owner, None, &way)
+                .await
+                .assured("the follower answers whatever it hears");
+        }
+        assert!(
+            !nodes.home.owes_news(&owner, &way),
+            "the owner knows that its follower runs graphs"
+        );
+    });
+}
+
+#[test]
+fn shuttle_a_follower_that_runs_its_first_graphs_is_never_left_behind() {
+    check_interleavings(rounds_around_the_first_graphs_of_a_follower);
 }

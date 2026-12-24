@@ -311,15 +311,9 @@ impl Runtime {
     /// every shared command stream is holding a branch placement request open.
     pub(crate) fn answer_branch_table_page(
         &self,
-        request: BranchTablePageRequest,
-    ) -> BranchOwnershipResponse {
-        BranchOwnershipResponse {
-            result: self.answer_branch_table_query(
-                &request.subject,
-                request.version,
-                request.offset,
-            ),
-        }
+        request: &BranchTablePageRequest,
+    ) -> Result<BranchOwnershipAnswer, RemoteOperationFailure> {
+        self.answer_branch_table_query(&request.subject, request.version, request.offset)
     }
 
     /// Read a page without taking the owner's placement lock. The owner may be waiting for this
