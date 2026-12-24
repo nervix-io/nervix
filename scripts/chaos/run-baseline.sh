@@ -199,6 +199,8 @@ declare -A scenario_verdict_symptoms=(
     [kept-connections]='statement-refused alteration-refused connection-closed upgrade-refused post-refused
         failed-but-delivered failed-frames refused-but-delivered unanswered-frames unanswered-posts
         reordered-records duplicate-records missing-records changed-records unexpected-records'
+    [kept-records]='alteration-refused reordered-records duplicate-records missing-records
+        changed-records unexpected-records'
     [crowded-relays]='duplicate-records missing-records changed-records unexpected-records
         negative-acknowledgements emitter-failures'
     [many-rows]='duplicate-records missing-records changed-records unexpected-records
@@ -346,7 +348,7 @@ while [[ "$#" -gt 0 ]]; do
                 || "${scenario}" == stopped-poll || "${scenario}" == alteration-handover \
                 || "${scenario}" == key-failures || "${scenario}" == correlator-comparison \
                 || "${scenario}" == stopped-confirmations \
-                || "${scenario}" == kept-connections ]]; then
+                || "${scenario}" == kept-connections || "${scenario}" == kept-records ]]; then
                 record_count=1000
                 overall_timeout=1800
             elif [[ "${scenario}" == window-result || "${scenario}" == inferencer-errors ]]; then
@@ -694,7 +696,7 @@ case "${scenario}" in
     slow-replica) ;;
     many-rows) ;;
     held-rows | backup-moving-keys) ;;
-    kept-connections | node-file-failure) ;;
+    kept-connections | kept-records | node-file-failure) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
 esac
 # The node-settings scenarios start every node through node-launch.sh, which applies the settings
@@ -783,7 +785,7 @@ case "${scenario}" in
     slow-replica) recovery_scenario=true ;;
     many-rows) recovery_scenario=true ;;
     held-rows) recovery_scenario=true ;;
-    kept-connections) recovery_scenario=true ;;
+    kept-connections | kept-records) recovery_scenario=true ;;
 esac
 if [[ "${node_settings_scenario}" == true ]]; then
     recovery_scenario=true
@@ -1148,6 +1150,7 @@ export CHAOS_OBJECT_STORE_IMAGE="${chaos_object_store_image}"
 export CHAOS_AWS_CLI_IMAGE="${chaos_aws_cli_image}"
 export CHAOS_ICEBERG_CATALOG_IMAGE="${chaos_iceberg_catalog_image}"
 export CHAOS_STORAGE_IMAGE="${chaos_storage_image}"
+export CHAOS_MOSQUITTO_IMAGE="${chaos_mosquitto_image}"
 # The filesystems storage-faults.sh prepares, one directory for each node: the nodes' temporary files,
 # which the iceberg-commit-drop overlay binds, or their databases, which the slow-replica overlay
 # binds.
@@ -1186,7 +1189,7 @@ case "${scenario}" in
         # One record every two seconds keeps the bounded fixture flowing through all four cases.
         load_interval_ms=2000
         ;;
-    kept-connections)
+    kept-connections | kept-records)
         # One record a second keeps the bounded fixture flowing until the last statement.
         load_interval_ms=1000
         ;;
@@ -1350,6 +1353,10 @@ export CHAOS_ENDPOINT_DIR="${artifact_dir}/endpoints"
 export CHAOS_ANSWERS_DIR="${artifact_dir}/answers"
 export CHAOS_LIFE_LOAD_FILE="${artifact_dir}/fixtures/life-input.ndjson"
 export CHAOS_SUBSCRIBED_LOAD_FILE="${artifact_dir}/fixtures/subscribed-input.ndjson"
+# The kept-records load publishes one record after another to its own MQTT broker, with a pause of this
+# length after each. The ingestor it feeds takes them faster.
+export CHAOS_KEPT_RECORDS_LOAD_FILE="${artifact_dir}/fixtures/kept-records-input.ndjson"
+export CHAOS_KEPT_RECORDS_LOAD_INTERVAL_MS=10
 # The stateful load produces one record a second, the paced load one every 250 ms, the endpoint
 # client one HTTP record every 250 ms, the life load one record every 500 ms and the subscribed load
 # one every 200 ms.
@@ -1572,6 +1579,8 @@ elif [[ "${scenario}" == paused-subscriber ]]; then
     compose_args+=(--profile paused-subscriber)
 elif [[ "${scenario}" == kept-connections ]]; then
     compose_args+=(--profile kept-connections)
+elif [[ "${scenario}" == kept-records ]]; then
+    compose_args+=(--file "${script_dir}/compose.kept-records.yaml" --profile kept-records)
 elif [[ "${scenario}" == binding-endpoints ]]; then
     compose_args+=(--profile binding)
 elif [[ "${scenario}" == hostname-handover ]]; then
@@ -2035,7 +2044,7 @@ finish() {
         done < <(docker container ls --quiet --filter "label=io.nervix.chaos.run=${run_id}" \
             --filter label=io.nervix.chaos.role=node 2>/dev/null)
     fi
-    if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == relocated-chain || "${scenario}" == stopped-confirmations || "${scenario}" == hostname-handover || "${scenario}" == backup-moving-keys ]]; then
+    if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == relocated-chain || "${scenario}" == stopped-confirmations || "${scenario}" == hostname-handover || "${scenario}" == backup-moving-keys || "${scenario}" == kept-records ]]; then
         local heal_prefix=network
         if [[ "${scenario}" == partition-recovery ]]; then
             heal_prefix=partition
@@ -2260,7 +2269,7 @@ finish() {
             || "${scenario}" == relocated-chain || "${scenario}" == traded-keys || "${scenario}" == new-keys \
             || "${scenario}" == paused-endpoint || "${scenario}" == stopped-requests \
             || "${scenario}" == stopped-confirmations || "${scenario}" == iceberg-commit-drop \
-            || "${scenario}" == kept-connections \
+            || "${scenario}" == kept-connections || "${scenario}" == kept-records \
             || "${scenario}" == inferencer-errors || "${scenario}" == backup-moving-keys ]]; then
             # These runs take no option beyond their records, which nodes moved-branch crashes and
             # what an alteration replaces; window-terminal's restart is part of the scenario. An
@@ -2467,7 +2476,7 @@ finish() {
             for case_directory in stale former-owner restart stateful stateful/database-failure repartition endpoints lifetimes domain-time mixed graceful-stop \
                 stopped-intake stopped-poll alteration-handover key-failures correlator-comparison window-result window-terminal returning-branch moved-branch replaced-owner replaced-state observed-handoff relocated-chain traded-keys new-keys backup-moving-keys paused-endpoint stopped-requests stopped-confirmations iceberg-commit-drop paused-subscriber inferencer-errors state-defaults slow-replica wasm-replica-loss wasm-reset-owner-loss crowded-relays capability-roll parameter-return \
                 many-rows \
-                parameter-live prerequisite-refusal credential-renewal kept-connections \
+                parameter-live prerequisite-refusal credential-renewal kept-connections kept-records \
                 node-file-failure/upload node-file-failure/replica node-file-failure/restore; do
                 [[ -d "${artifact_dir}/${case_directory}" ]] || continue
                 while IFS= read -r evidence_path; do
@@ -3013,6 +3022,9 @@ fi
 if [[ "${scenario}" == iceberg-commit-drop || "${scenario}" == slow-replica ]]; then
     resolve_tool_image storage "${CHAOS_STORAGE_IMAGE}"
 fi
+if [[ "${scenario}" == kept-records ]]; then
+    resolve_tool_image mosquitto "${CHAOS_MOSQUITTO_IMAGE}"
+fi
 if [[ -n "${binding_image_ref}" ]]; then
     command -v python3 >/dev/null || setup_error 'the binding verifier requires Python 3'
     resolve_tool_image binding "${binding_image_ref}"
@@ -3021,7 +3033,7 @@ fi
 if [[ "${scenario}" == lifetimes ]]; then
     resolve_tool_image postgres "${CHAOS_POSTGRES_IMAGE}"
 fi
-if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == backup-fault || "${scenario}" == restore-fault || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == relocated-chain || "${scenario}" == stopped-confirmations || "${scenario}" == hostname-handover || "${scenario}" == backup-moving-keys ]]; then
+if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == backup-fault || "${scenario}" == restore-fault || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == relocated-chain || "${scenario}" == stopped-confirmations || "${scenario}" == hostname-handover || "${scenario}" == backup-moving-keys || "${scenario}" == kept-records ]]; then
     resolve_tool_image nettools "${CHAOS_NETTOOLS_IMAGE}"
 fi
 # A recorded tool image is the one its recorded image ID names in a store of the recording kind, or
@@ -3103,7 +3115,7 @@ if [[ "${uses_pumba}" == true ]]; then
         pumba_preflight=(pause --duration 1s impossible-chaos-preflight-target)
     elif [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${fault}" == *-partition \
         || "${scenario}" == mixed-instability || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == relocated-chain \
-        || "${scenario}" == stopped-confirmations || "${scenario}" == hostname-handover ]]; then
+        || "${scenario}" == stopped-confirmations || "${scenario}" == hostname-handover || "${scenario}" == kept-records ]]; then
         pumba_preflight=(netem --duration 1s --target 192.0.2.1 loss --percent 100 impossible-chaos-preflight-target)
     fi
     run_bounded 30 docker run --rm \
@@ -3113,7 +3125,7 @@ if [[ "${uses_pumba}" == true ]]; then
         >"${artifact_dir}/diagnostics/pumba-docker-preflight.txt" 2>&1 \
         || setup_error 'Pumba cannot access the selected Docker daemon'
 fi
-if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == backup-fault || "${scenario}" == restore-fault || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == relocated-chain || "${scenario}" == stopped-confirmations || "${scenario}" == hostname-handover ]]; then
+if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == backup-fault || "${scenario}" == restore-fault || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == relocated-chain || "${scenario}" == stopped-confirmations || "${scenario}" == hostname-handover || "${scenario}" == kept-records ]]; then
     # Pumba's netem and iptables faults must take effect on this worker's kernel and heal on SIGTERM.
     network_preflight_status=0
     run_bounded 120 "${script_dir}/network-faults.sh" preflight --run-id "${run_id}" \
@@ -3416,6 +3428,9 @@ elif [[ "${scenario}" == stopped-confirmations ]]; then
     scenario_topics=(chaos_confirm_input chaos_confirm_output)
 elif [[ "${scenario}" == kept-connections ]]; then
     scenario_topics=(chaos_kept_output)
+elif [[ "${scenario}" == kept-records ]]; then
+    # Its input comes from its own MQTT broker.
+    scenario_topics=(chaos_kept_records_output)
 elif [[ "${scenario}" == crowded-relays ]]; then
     scenario_topics=(chaos_crowded_acked_input chaos_crowded_unacked_input chaos_crowded_output)
 elif [[ "${scenario}" == many-rows ]]; then
@@ -3960,6 +3975,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=kept-connections-scenario.sh
         source "${script_dir}/kept-connections-scenario.sh"
         run_kept_connections
+    elif [[ "${scenario}" == kept-records ]]; then
+        # shellcheck source=kept-records-scenario.sh
+        source "${script_dir}/kept-records-scenario.sh"
+        run_kept_records
     elif [[ "${scenario}" == crowded-relays ]]; then
         # shellcheck source=crowded-relays-scenario.sh
         source "${script_dir}/crowded-relays-scenario.sh"
@@ -4108,7 +4127,7 @@ ledger_args=()
 # either. The node-settings scenarios crash no node. Their graceful stops or parameter changes
 # retain every accepted payload, so their ledger is strict too, as is a credential renewal's, which
 # only retires connections.
-# The kept connections and many rows scenarios use their own domains as well.
+# The kept connections, kept records and many rows scenarios use their own domains as well.
 if [[ "${scenario}" == *-crash || "${scenario}" == pause-resume || "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${backup_graph}" == true || "${recovery_scenario}" == true ]] \
     && [[ "${scenario}" != graceful-stop && "${scenario}" != stopped-intake \
         && "${scenario}" != stopped-poll \
@@ -4121,7 +4140,7 @@ if [[ "${scenario}" == *-crash || "${scenario}" == pause-resume || "${scenario}"
         && "${scenario}" != paused-endpoint && "${scenario}" != stopped-requests \
         && "${scenario}" != stopped-confirmations && "${scenario}" != iceberg-commit-drop \
         && "${scenario}" != paused-subscriber \
-        && "${scenario}" != kept-connections \
+        && "${scenario}" != kept-connections && "${scenario}" != kept-records \
         && "${scenario}" != crowded-relays \
         && "${scenario}" != many-rows \
         && "${node_settings_scenario}" != true \
