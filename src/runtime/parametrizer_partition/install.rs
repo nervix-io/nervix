@@ -15,6 +15,7 @@ use std::{collections::BTreeMap, time::Duration};
 
 use error_stack::ResultExt as _;
 use nervix_interconnect::HandoffRelease;
+use nervix_recovery::Discarded as _;
 
 use super::{
     super::{ExecutionBuildError, RuntimeError, schedule_apply::StandingExecution},
@@ -556,7 +557,9 @@ impl Runtime {
                 .install_moved_partitions(&change.revision, local_node_id)
                 .await;
             if let Err(failure) = installed {
-                failures.insert(domain.clone(), failure);
+                failures
+                    .insert(domain.clone(), failure)
+                    .discarded("a plan names each domain once, so this replaces no failure");
             }
         }
         failures
