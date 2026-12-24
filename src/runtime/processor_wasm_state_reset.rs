@@ -1015,7 +1015,7 @@ impl ProcessorWasmStateResetContext<'_> {
             );
             let superseded = self
                 .runtime
-                .wasm_state_placement_for_branch(
+                .run_wasm_state_placement_for_branch(
                     self.domain,
                     processor.clone(),
                     self.template.owner.unit,

@@ -12,7 +12,7 @@
 
 use nervix_models::{
     BranchKeyFingerprint, ClusterNodeName, CommandExecutionReference, DomainName, DomainNodeRef,
-    ParametrizerName, RestoreStep, Unit,
+    DomainNodeUnitRef, ParametrizerName, RestoreStep, Unit,
 };
 
 use super::{DomainResumeBoundary, StandaloneTransactionBoundary, StartPlacementBoundary};
@@ -22,6 +22,8 @@ use super::{DomainResumeBoundary, StandaloneTransactionBoundary, StartPlacementB
 pub(super) enum CommandPausePoint {
     /// The owner's answer to a count read of one unit of an inspected entity.
     StateCountAnswer(DomainNodeRef, Unit),
+    /// The next page of a statement's change of one unit's state, before it takes the unit's turn.
+    StateChange(DomainNodeUnitRef),
     /// One owner's holdings answer to an operator's parametrizer description.
     ParametrizerHoldingsAnswer {
         domain: DomainName,
@@ -125,6 +127,8 @@ pub(super) enum CommandPausePoint {
     MaterializedRowRelease(DomainNodeRef),
     MaterializedRowTake(DomainNodeRef),
     MaterializedCheckpointSeal(DomainNodeRef),
+    /// The units of an entity, each before it asks another unit for a key that moved to it.
+    PartitionTakeover(DomainNodeRef),
     /// A participant holding a coordinator's request for the hold of a planned move, before it
     /// judges whether that coordinator leads.
     PlannedMoveHoldRequest {
@@ -134,6 +138,8 @@ pub(super) enum CommandPausePoint {
     OwnershipHandoffCommit(DomainName),
     OwnershipHandoffActivation(DomainName),
     OwnershipHandoffRelease(DomainName),
+    /// A leader's watcher about to ask the brokers for the partitions of a domain's sources.
+    PartitionObservationPass(DomainName),
     /// A leader's watcher holding the changed partition topology it observed for a domain, before
     /// it publishes it.
     PartitionObservationPublication(DomainName),

@@ -382,9 +382,14 @@ impl Runtime {
         if let Some(publication) = publication {
             // The changed record is stored before any node learns of it, so no follower holds a
             // record its owner could lose.
-            self.persist_partition_registry(owner).map_err(|error| {
+            let saved = self.persist_partition_registry(owner).map_err(|error| {
                 RemoteOperationFailure::failed(subject_failure(&subject), format!("{error:#}"))
             })?;
+            // A later owner's registry stays stored, and with it this record is not: the requester
+            // asks again, as a claim step does, once the later owner answers.
+            if saved == RegistrySave::Superseded {
+                return Err(RemoteOperationFailure::not_ready(subject_failure(&subject)));
+            }
             nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "a changed WASM guest-state record reaches this node's view and the partition's \
@@ -459,15 +464,9 @@ impl Runtime {
     /// every shared command stream is holding a branch placement request open.
     pub(crate) fn answer_branch_table_page(
         &self,
-        request: BranchTablePageRequest,
-    ) -> BranchOwnershipResponse {
-        BranchOwnershipResponse {
-            result: self.answer_branch_table_query(
-                &request.subject,
-                request.version,
-                request.offset,
-            ),
-        }
+        request: &BranchTablePageRequest,
+    ) -> Result<BranchOwnershipAnswer, RemoteOperationFailure> {
+        self.answer_branch_table_query(&request.subject, request.version, request.offset)
     }
 
     /// Read a page without taking the owner's placement lock. The owner may be waiting for this

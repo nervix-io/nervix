@@ -35,16 +35,16 @@ use nervix_models::{
     ResolvedParametrization, ScheduledDomain, ScheduledNode, SchemaField, ShowProcessorState,
     StateInspectedProcessor, StateInspectionBranchSelection, StateInspectionCounts,
     StateInspectionOrigin, StateInspectionPosition, StateInspectionRejection, StateInspectionStage,
-    Unit, expression_to_plexus, processor_key_metadata_field,
+    Unit, expression_to_plexus,
 };
 use nervix_primitives::time::timeout;
 
 use super::{
     describe_stream::{PendingPart, SummaryPart, UnitSummary},
     inspection_pages::{
-        InspectionGrowth, distinct_field, domain_udf_signatures, grow_inspection, inspection_owner,
-        inspection_refusal, owner_page_refusal, rendered_inspection, resume_position,
-        validate_state_table_where, within_owner_page_shares,
+        InspectionGrowth, deduplicator_key_columns, distinct_field, domain_udf_signatures,
+        grow_inspection, inspection_owner, inspection_refusal, owner_page_refusal,
+        rendered_inspection, resume_position, validate_state_table_where, within_owner_page_shares,
     },
     state_table_plan::{
         DirectStateTableLookup, partition_number_of_unit, plan_direct_lookup, state_table_columns,
@@ -154,11 +154,7 @@ fn section_fields(
             cancellation
                 .check()
                 .map_err(|error| inspection_refusal(error, StateInspectionRejection::Deadline))?;
-            fields.push(processor_key_metadata_field(
-                &fields,
-                nervix_backup::DEDUPLICATOR_SEEN_AT_COLUMN,
-                ParseAsType::Datetime,
-            ));
+            fields = deduplicator_key_columns(&fields);
         }
         ProcessorStateSection::Rows => {
             if key_types.len() != layout.sensitive_keys.len() {

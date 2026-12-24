@@ -37,7 +37,9 @@ use tonic::{
     server::{Grpc, NamedService, StreamingService},
 };
 
-use super::{ServerExchange, SessionService, TestServer, domain, limits, within_deadline};
+use super::{
+    super::install, ServerExchange, SessionService, TestServer, domain, limits, within_deadline,
+};
 use crate::{
     ClientError, ConnectOptions,
     exchange::{Exchange, PendingReplies},
@@ -403,7 +405,7 @@ async fn assert_rejected_reply_is_uncertain(rejected: Option<RejectedReply>) {
     )
     .await
     .assured("the server accepts a subsequent session");
-    client.install(replacement).await;
+    install(&client, replacement).await;
     let mut replacement = server.next_exchange().await;
     assert_exchange_answers(&client, &mut replacement).await;
 }
@@ -458,7 +460,7 @@ async fn a_restore_codec_rejection_preserves_a_replacement_session() {
     .await
     .assured("the server accepts the replacement");
     let generation = replacement.generation.clone();
-    client.install(replacement).await;
+    install(&client, replacement).await;
     let mut replacement = server.next_exchange().await;
     received
         .answer
@@ -703,6 +705,8 @@ async fn assert_retry_preserves_the_original_archive(reply: ScriptedReply) {
             restore: None,
             drop_report: None,
             stop_report: None,
+            state_change: None,
+            cluster_status: None,
         })),
     }
     .encode(&limits())

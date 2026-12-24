@@ -385,7 +385,7 @@ pub(super) enum BranchLruSnapshotError {
     Restore { entry: usize },
     #[error("failed to persist the branch-LRU snapshot at lsm {lsm}")]
     Persist { lsm: u64 },
-    #[error("the state store keeps another owner's branch-LRU snapshot instead of lsm {lsm}")]
+    #[error("this node keeps a later owner's branch-LRU snapshot instead of lsm {lsm}")]
     Superseded { lsm: u64 },
     #[error("failed to carry the branch lifecycle checkpoint to the replacement")]
     Handoff,

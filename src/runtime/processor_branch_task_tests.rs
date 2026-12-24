@@ -225,6 +225,7 @@ async fn a_branch_task_ends_with_the_handle_its_processor_task_holds() {
         task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
         continued_copy: None,
         wasm_generation: None,
+        claimed: None,
     };
 
     drop(entry);
@@ -275,6 +276,7 @@ async fn waiting_branch_task_for_test(
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_copy: None,
             wasm_generation: None,
+            claimed: None,
         },
         has_ended,
     )
@@ -802,6 +804,7 @@ async fn processor_dispatch_hands_dequeued_work_into_branch_mailbox() {
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_copy: None,
             wasm_generation: None,
+            claimed: None,
         }),
     );
 
@@ -879,6 +882,7 @@ async fn accepted_processor_input_records_branch_activity_at_its_own_domain_time
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_copy: None,
             wasm_generation: None,
+            claimed: None,
         }),
     );
     let domain_clock = runtime
@@ -1783,7 +1787,8 @@ mod beside_a_waiting_batch {
     /// deduplicator does not support, is refused at once.
     #[nervix_primitives::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_deduplicator_checkpoint_waits_for_its_batch_while_inspections_are_answered() {
-        let (fixture, executor) = branch_on_one_permit(FixtureProcessor::Deduplicator).await;
+        let (fixture, executor) =
+            branch_on_one_permit(FixtureProcessor::Deduplicator { max_time: "1h" }).await;
         let filled = hand_a_batch_that_waits(
             &fixture,
             &executor,

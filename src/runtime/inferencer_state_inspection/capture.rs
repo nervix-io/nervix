@@ -28,7 +28,7 @@ impl Runtime {
             .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?
             .load_full();
         let expected = self
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 domain,
                 RuntimeStateKind::Inferencer,
                 ModelKind::Inferencer,

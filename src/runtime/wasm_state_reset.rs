@@ -482,7 +482,7 @@ impl Runtime {
             processor: processor.clone(),
         };
         let placement = self
-            .wasm_state_placement_for_branch(domain, processor, unit, key, Some(generation))
+            .owner_wasm_state_placement_for_branch(domain, processor, unit, key, Some(generation))
             .change_context_lazy(failed)?;
         let state = self
             .replicated_wasm_processor_state(placement)

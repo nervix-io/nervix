@@ -224,12 +224,18 @@ retained for the unit's other keys read their own rows again; they stay retained
 missing. A newer row of a key that already has one, or any row of another relay, wakes no retained
 message.
 
+A record that [`DELETE RELAY ... MATERIALIZED STATE`](relay.md#delete-materialized-records) removed
+is missing like one that never arrived. From its next batch on, each consumer of that branch does
+what its dependency declares, until the relay's next record for the branch arrives.
+
 `REQUIRED SKIP` and `REQUIRED WAIT` gate a node's input. Dependencies resolve once per batch, and
 every output route of that batch reads the same resolved values, including the constants bound by
 `DEFAULT`. Routes never observe a partially resolved or per-route view of state.
 
 Defaults must initialize every required field. Omitted optional fields become typed nulls. Default
-expressions cannot contain field reads, side effects, or nondeterministic calls.
+expressions cannot contain field reads, side effects, or nondeterministic calls. A value takes the
+type of the field it fills, so `level = 5` fills a `U8` field. A value that is null, such as
+`TRY_PARSE('n/a')`, needs an optional field and leaves it null.
 
 ## Junction
 
@@ -385,6 +391,38 @@ rows or counts; a branch-catalog change racing the read produces `not_ready`.
 `DESCRIBE DEDUPLICATOR` reports `branches:`, `keys:` and `state bytes:` for each execution unit;
 bytes include key values and their `seen_at` timestamps. Partitioned units prefix these lines with
 the partition. An unavailable owner reports its typed refusal in place of the count.
+
+### Delete Remembered Keys
+
+A record that went wrong after the deduplicator let it through cannot simply be sent again, because
+its next copy is a repeat. Make the deduplicator forget the record's key first:
+
+```plexus
+DELETE DEDUPLICATOR unique_notifications STATE keys
+  WHERE state.event_id = 'evt-21234';
+```
+
+The deduplicator forgets the keys the condition selects, in every branch, and keeps every other key.
+The next record with a forgotten key passes as a first record does and is remembered again. The
+deduplicator goes on working meanwhile: it refuses and loses no record, and a branch holds its input
+only for the moment in which it removes the keys. A copy the deduplicator had already dropped stays
+dropped.
+
+The condition reads the columns that [`SHOW DEDUPLICATOR ... STATE
+keys`](#inspect-remembered-keys) lists, so the same condition in a `SHOW` lists beforehand the keys
+that will go. Without `WHERE` every branch forgets every key. Expired keys are neither shown nor
+counted.
+
+The reply says how many keys went in all, and gives one line for each partition where the
+deduplicator has partitions, with the branches it examined and changed and the number of keys that
+went. The statement waits while the domain is stopped and for a partition whose node is gone. Ctrl-C,
+the end of the session or `CANCEL AFTER <duration>` ends it early. The keys that went by then stay
+forgotten, and the reply names the partitions that did not finish.
+
+The keys go from memory at once and from the saved state with the next snapshot, so a key can come
+back when the node that ran the partition is lost before that. [Changing
+State](state-inspection.md#changing-state) describes this, alterations and moves that meet the
+statement, and the complete reply. The statement cannot be part of a `BEGIN ... COMMIT` transaction.
 
 ### Altering Deduplicators
 
@@ -1041,9 +1079,10 @@ before storing the inferencer and prepares it once per revision, shared by every
 
 `INPUTS` hands a field to the model with `'<port>' <tensor type> = state.<field>`. The binding is
 the whole value of that model input, with no function, cast or arithmetic, and the VM never
-compiles it: the tensor a branch carries goes to the model as it is. An input that reads a state
-field inside a larger expression, such as `abs(state.total)`, is refused before activation. Every
-field is read by exactly one model input, whose tensor type is exactly the field's.
+compiles it: the tensor a branch carries goes to the model as it is. Parentheses around the field
+change nothing, so `(state.<field>)` is the same binding. An input that reads a state field inside a
+larger expression, such as `abs(state.total)`, is refused before activation. Every field is read by
+exactly one model input, whose tensor type is exactly the field's.
 
 `SAVE { <field> = '<port>' <tensor type>, ... }` names, for every field exactly once, the model
 output that holds its next value, with the output's tensor type written as `OUTPUT SCHEMA` writes

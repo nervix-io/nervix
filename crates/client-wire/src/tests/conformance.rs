@@ -22,13 +22,13 @@ use nervix_models::{
     AckWindow, ArchiveDigest, BackupArchiveSummary, BackupDomainSummary, BackupResources,
     ClientBatchDefect, ClientConsumerLimits, ClientOutcomeUncertainty, ClientProcessingFailure,
     ClientProducerAdmission, ClientProducerDescription, ClientProducerEndReason,
-    ClientProducerRefusal, ClientSubmissionOutcome, ClientSubmissionRefusal,
+    ClientProducerRefusal, ClientSubmissionOutcome, ClientSubmissionRefusal, ClusterStatus,
     CommandExecutionReference, DomainClockObservation, DomainClockObservedState,
     DomainClockTickObservation, DropReport, MessageErrorClass, ModelKind, ModelName, NodeRef,
-    NodeStopReport, ParseAsType, PlacementPolicy, ReportedError, RequestedResourceVersion,
-    ResourceUploadIdentity, RestoreArchive, RestoreMode, RestoreReport, RestoreStep,
-    RestoreStepOutcome, RestoreStepReport, RestoredDomain, RestoredUsers, SchemaField, StopEnding,
-    StopReport, StopRequestId, Timestamp,
+    NodeStopReport, ParseAsType, PartitionChangeOutcome, PlacementPolicy, ReportedError,
+    RequestedResourceVersion, ResourceUploadIdentity, RestoreArchive, RestoreMode, RestoreReport,
+    RestoreStep, RestoreStepOutcome, RestoreStepReport, RestoredDomain, RestoredUsers, SchemaField,
+    StateChangeReport, StopEnding, StopReport, StopRequestId, Timestamp,
 };
 
 use super::{
@@ -504,6 +504,36 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             reply(6, ReplyBody::Command(Box::new(backup))),
         ),
         (
+            "server_command_cluster_status.nxsm",
+            reply(
+                36,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Completed {
+                        already_existed: false,
+                    });
+                    outcome.cluster_status = Some(Box::new(crate::cluster_status::tests::example(
+                        Some(7),
+                        true,
+                    )));
+                    outcome
+                })),
+            ),
+        ),
+        (
+            "server_command_cluster_status_unloaded.nxsm",
+            reply(
+                37,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Completed {
+                        already_existed: false,
+                    });
+                    outcome.cluster_status =
+                        Some(Box::new(crate::cluster_status::tests::example(None, false)));
+                    outcome
+                })),
+            ),
+        ),
+        (
             "server_command_domain_labels.nxsm",
             reply(
                 25,
@@ -737,6 +767,57 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
                     outcome.state = Some(Box::new(crate::state_inspection::tests::inspection(
                         u64::MAX,
                     )));
+                    outcome
+                })),
+            ),
+        ),
+        (
+            "server_command_state_change.nxsm",
+            reply(
+                36,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Failed);
+                    outcome.state_change =
+                        Some(Box::new(crate::state_change::tests::state_change_example()));
+                    outcome
+                })),
+            ),
+        ),
+        (
+            "server_command_state_change_applied.nxsm",
+            reply(
+                39,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Completed {
+                        already_existed: false,
+                    });
+                    outcome.state_change =
+                        Some(Box::new(crate::state_change::tests::applied_example()));
+                    outcome
+                })),
+            ),
+        ),
+        (
+            "server_command_state_change_full_list.nxsm",
+            reply(
+                37,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Failed);
+                    outcome.state_change =
+                        Some(Box::new(crate::state_change::tests::full_list_example()));
+                    outcome
+                })),
+            ),
+        ),
+        (
+            "server_command_state_change_unparametrized.nxsm",
+            reply(
+                38,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Failed);
+                    outcome.state_change = Some(Box::new(
+                        crate::state_change::tests::unparametrized_example(),
+                    ));
                     outcome
                 })),
             ),
@@ -2655,6 +2736,12 @@ fn render_command(head: &str, outcome: &CommandOutcome, lines: &mut Vec<String>)
     if let Some(report) = &outcome.stop_report {
         render_stop_report(report, lines);
     }
+    if let Some(report) = &outcome.state_change {
+        render_state_change(report, lines);
+    }
+    if let Some(status) = &outcome.cluster_status {
+        render_cluster_status(status, lines);
+    }
     if let Some(state) = &outcome.state {
         render_state_inspection(state, lines);
     }
@@ -2761,6 +2848,25 @@ fn render_restore_report(report: &RestoreReport, lines: &mut Vec<String>) {
     }
 }
 
+fn render_cluster_status(status: &ClusterStatus, lines: &mut Vec<String>) {
+    let loaded = match status.graphs.loaded_revision {
+        Some(revision) => revision.to_string(),
+        None => "none".to_string(),
+    };
+    lines.push(format!(
+        "CLUSTER_STATUS node={} loaded_revision={loaded}",
+        status.node
+    ));
+    if let Some(refused) = &status.graphs.refused {
+        lines.push(format!(
+            "REFUSED_GRAPHS revision={} domain={} reason={}",
+            refused.revision,
+            refused.domain,
+            text(&refused.reason)
+        ));
+    }
+}
+
 fn render_drop_report(report: &DropReport, lines: &mut Vec<String>) {
     let mut unreported = report
         .unreported
@@ -2814,6 +2920,47 @@ fn render_stop_report(report: &StopReport, lines: &mut Vec<String>) {
             ));
         }
     }
+}
+
+fn render_state_change(report: &StateChangeReport, lines: &mut Vec<String>) {
+    lines.push(format!(
+        "STATE_CHANGE entity={:?}/{} table={} operation={:?}",
+        report.target.kind,
+        report.target.identifier,
+        report.table.name(),
+        report.operation
+    ));
+    for change in &report.partitions {
+        let outcome = match change.outcome {
+            PartitionChangeOutcome::Applied => "applied".to_string(),
+            PartitionChangeOutcome::Cancelled(cause) => format!("cancelled cause={cause:?}"),
+            PartitionChangeOutcome::Failed(failure) => format!("failed failure={failure:?}"),
+        };
+        lines.push(format!(
+            "STATE_CHANGE_UNIT placement={} branches_examined={} branches_changed={} \
+             rows_changed={} rows_in_flight={} outcome={outcome}",
+            state_placement(change.unit),
+            change.counts.branches_examined,
+            change.counts.branches_changed,
+            change.counts.rows_changed,
+            change.counts.rows_in_flight
+        ));
+    }
+    for failed in report.failed_branches.shown() {
+        let branch = match &failed.branch {
+            Some(branch) => hex(branch.fingerprint()),
+            None => "unparametrized".to_string(),
+        };
+        lines.push(format!(
+            "STATE_CHANGE_FAILED placement={} branch={branch} failure={:?}",
+            state_placement(failed.unit),
+            failed.failure
+        ));
+    }
+    lines.push(format!(
+        "STATE_CHANGE_NOT_SHOWN branches={}",
+        report.failed_branches.not_shown()
+    ));
 }
 
 fn render_upload(message: &UploadMessage, lines: &mut Vec<String>) {

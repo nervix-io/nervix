@@ -20,8 +20,8 @@
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_models::{
-    DomainName, DomainNodeRef, DomainNodeUnitRef, ModelKind, ModelName, NodeUnitRef,
-    ParametrizerName, PartitionEpochNumber, Unit,
+    CheckpointLineage, DomainName, DomainNodeRef, DomainNodeUnitRef, ModelKind, ModelName,
+    NodeUnitRef, ParametrizerName, PartitionEpochNumber, Unit,
 };
 use nervix_primitives::sync::{
     CancellationToken, StdArc,
@@ -29,8 +29,8 @@ use nervix_primitives::sync::{
 };
 
 use super::{
-    KeyPartitionTarget, MisplacedKey, MisplacedKeys, PartitionHoldingsRegistry, UnitHoldings,
-    UnitMovesFence,
+    HolderStart, KeyPartitionTarget, MisplacedKey, MisplacedKeys, PartitionHoldingsRegistry,
+    UnitHoldings, UnitMovesFence,
 };
 use crate::{runtime::BranchKey, runtime_schema::RuntimeValue};
 
@@ -83,6 +83,10 @@ fn holdings(claimed: u64) -> UnitHoldings {
     UnitHoldings {
         parametrizer: parametrizer(),
         epoch: epoch(),
+        start: HolderStart {
+            lineage: CheckpointLineage::new(1),
+            sequence: 0,
+        },
         misplaced: MisplacedKeys::new(),
         claimed,
         claiming: 0,

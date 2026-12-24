@@ -31,7 +31,7 @@ fn a_branch_runs_its_own_generation_until_every_branch_moves_on() {
     let in_generation = |branch: &Option<BranchKey>, own| {
         let unit = guest_state_placement(&runtime, &domain, branch.clone()).unit;
         runtime
-            .wasm_state_placement_for_branch(
+            .owner_wasm_state_placement_for_branch(
                 &domain,
                 named::<ModelName>("counting_guest"),
                 unit,
@@ -155,7 +155,7 @@ async fn evicting_a_window_branch_withdraws_the_state_of_the_unit_that_evicts_it
     );
     let branch = crate::runtime::test_fixtures::string_branch_key("tenant", "beta");
     let placement = runtime
-        .state_placement_for_unit(
+        .owner_state_placement_for_unit(
             &domain,
             RuntimeStateKind::WindowProcessor,
             ModelKind::WindowProcessor,

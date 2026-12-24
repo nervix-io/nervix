@@ -107,7 +107,7 @@ impl Runtime {
     ) -> Option<AbortOnDropHandle<()>> {
         let subject = &service.subject;
         let placement = self
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 &subject.domain,
                 RuntimeStateKind::BranchLru,
                 ModelKind::Parametrizer,

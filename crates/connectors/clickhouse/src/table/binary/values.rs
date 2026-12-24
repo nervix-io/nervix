@@ -14,21 +14,45 @@ use arrow_array::{
     Array,
     cast::AsArray as _,
     types::{
-        Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
-        TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+        Decimal128Type, Decimal256Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
+        Int64Type, TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
     },
 };
 use arrow_schema::{DataType, Field, TimeUnit};
-use clickhouse_rowbinary::{TypeDesc, Value};
+use clickhouse_rowbinary::{DecimalSize, TypeDesc, Value};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
+use nervix_models::{
+    DecimalDigits, DecimalRescaleRefusal, DecimalType, DecimalValue, DecimalWidth, i256,
+};
 
 #[cfg_attr(
     nervix_lint,
     nervix::constant(fixed, reason = "a nanosecond is the ninth decimal place of a second")
 )]
 const NANOSECOND_DIGITS: u8 = 9;
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(fixed, reason = "ClickHouse Decimal32 has a precision of 9 digits")
+)]
+const DECIMAL32_PRECISION: u8 = 9;
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(fixed, reason = "ClickHouse Decimal64 has a precision of 18 digits")
+)]
+const DECIMAL64_PRECISION: u8 = 18;
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(fixed, reason = "ClickHouse Decimal128 has a precision of 38 digits")
+)]
+const DECIMAL128_PRECISION: u8 = 38;
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(fixed, reason = "ClickHouse Decimal256 has a precision of 76 digits")
+)]
+const DECIMAL256_PRECISION: u8 = 76;
 
 #[derive(Debug, thiserror::Error)]
 #[cfg_attr(
@@ -78,6 +102,24 @@ fn native_type(data_type: &DataType) -> Option<TypeDesc> {
             precision: NANOSECOND_DIGITS,
             timezone: None,
         },
+        DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => {
+            let decimal = DecimalType::of_arrow(data_type)?;
+            let precision = decimal.precision();
+            let size = if precision <= DECIMAL32_PRECISION {
+                DecimalSize::Bits32
+            } else if precision <= DECIMAL64_PRECISION {
+                DecimalSize::Bits64
+            } else if precision <= DECIMAL128_PRECISION {
+                DecimalSize::Bits128
+            } else {
+                DecimalSize::Bits256
+            };
+            TypeDesc::Decimal {
+                precision,
+                scale: decimal.scale(),
+                size,
+            }
+        }
         DataType::List(field) | DataType::FixedSizeList(field, _) => {
             TypeDesc::Array(Box::new(native_field_type(field)?))
         }
@@ -96,9 +138,7 @@ pub(super) fn native_field_type(field: &Field) -> Option<TypeDesc> {
 
 #[cfg_attr(
     nervix_lint,
-    nervix::dispatch(
-        reason = "the immutable Arrow array supplies the row's null flag and its concrete type"
-    )
+    nervix::dispatch(reason = "reads the Arrow null flag to encode the destination wrapper")
 )]
 pub(super) fn mapped_value(
     array: &dyn Array,
@@ -121,9 +161,22 @@ pub(super) fn mapped_value(
             target: target.clone(),
         }));
     }
+    mapped_non_null_value(array, row, target)
+}
 
+#[inline(always)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(reason = "reads the Arrow type and the value of the non-null row")
+)]
+fn mapped_non_null_value(
+    array: &dyn Array,
+    row: usize,
+    target: &TypeDesc,
+) -> error_stack::Result<Value, RefusedValue> {
     let source = array.data_type();
     match source {
+        DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => decimal(array, row, target),
         DataType::Boolean => {
             let value = array.as_boolean().value(row);
             match target {
@@ -218,6 +271,72 @@ pub(super) fn mapped_value(
         }
         _ => Err(incompatible(source, target)),
     }
+}
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "the immutable Arrow decimal array supplies its declared type and unscaled \
+                  integer"
+    )
+)]
+fn decimal(
+    array: &dyn Array,
+    row: usize,
+    target: &TypeDesc,
+) -> error_stack::Result<Value, RefusedValue> {
+    let source = array.data_type();
+    let decimal_type = DecimalType::of_arrow(source).ok_or_else(|| incompatible(source, target))?;
+    let unscaled = match decimal_type.width() {
+        DecimalWidth::Bits128 => i256::from_i128(array.as_primitive::<Decimal128Type>().value(row)),
+        DecimalWidth::Bits256 => array.as_primitive::<Decimal256Type>().value(row),
+    };
+    let digits =
+        |precision: u8, scale: u8| DecimalDigits::new(u64::from(precision), u64::from(scale));
+    let (destination, size) = match target {
+        TypeDesc::Decimal {
+            precision,
+            scale,
+            size,
+        } => (digits(*precision, *scale), *size),
+        TypeDesc::Decimal32 { scale } => (digits(DECIMAL32_PRECISION, *scale), DecimalSize::Bits32),
+        TypeDesc::Decimal64 { scale } => (digits(DECIMAL64_PRECISION, *scale), DecimalSize::Bits64),
+        TypeDesc::Decimal128 { scale } => {
+            (digits(DECIMAL128_PRECISION, *scale), DecimalSize::Bits128)
+        }
+        TypeDesc::Decimal256 { scale } => {
+            (digits(DECIMAL256_PRECISION, *scale), DecimalSize::Bits256)
+        }
+        _ => return Err(incompatible(source, target)),
+    };
+    let range = || RefusedValue::Range {
+        target: target.clone(),
+    };
+    let destination = destination.change_context_lazy(range)?;
+    let value = DecimalValue::new(unscaled, decimal_type.digits()).change_context_lazy(range)?;
+    let scaled = match value.rescale(destination) {
+        Ok(scaled) => scaled,
+        Err(error @ DecimalRescaleRefusal::LostDigit { .. }) => {
+            return Err(Report::new(error).change_context(RefusedValue::Precision {
+                target: target.clone(),
+            }));
+        }
+        Err(error @ DecimalRescaleRefusal::TooManyDigits { .. }) => {
+            return Err(Report::new(error).change_context(range()));
+        }
+    };
+    let signed = || scaled.unscaled_i128().ok_or_else(|| Report::new(range()));
+    let value = match size {
+        DecimalSize::Bits32 => {
+            Value::Decimal32(i32::try_from(signed()?).change_context_lazy(range)?)
+        }
+        DecimalSize::Bits64 => {
+            Value::Decimal64(i64::try_from(signed()?).change_context_lazy(range)?)
+        }
+        DecimalSize::Bits128 => Value::Decimal128(signed()?),
+        DecimalSize::Bits256 => Value::Decimal256(scaled.unscaled().to_le_bytes()),
+    };
+    Ok(value)
 }
 
 fn incompatible(source: &DataType, target: &TypeDesc) -> Report<RefusedValue> {

@@ -21,11 +21,14 @@ mod describe_stream;
 use describe_stream::{PendingPart, StreamedDescribe, SummaryPart, concurrent_parts};
 mod inferencer;
 mod inspection_pages;
-pub(in crate::application) use inspection_pages::rendered_inspection;
+pub(in crate::application) use inspection_pages::{
+    deduplicator_key_columns, domain_udf_signatures, materialized_record_fields,
+    rendered_inspection, validate_state_table_where,
+};
 mod materialized_state;
 mod processor_descriptions;
 mod processor_state;
-mod state_table_plan;
+pub(in crate::application) mod state_table_plan;
 
 use std::{collections::BTreeSet, num::NonZeroU64};
 

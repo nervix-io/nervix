@@ -616,6 +616,20 @@ async fn prepared_units_that_never_started_go_with_their_relay_their_domain_or_t
     assert!(!prepared(&first), "a domain's units go with it");
     assert!(prepared(&other_domain));
 
+    let local = node("node-1");
+    runtime.install_schedule_state_identities(&relay.schedule([&local, &local]));
+    relay.prepare(&runtime, &first).await;
+    runtime.install_schedule_state_identities(&ScheduledDomain::new(
+        relay.domain.clone(),
+        Vec::new(),
+        Vec::new(),
+    ));
+    assert!(
+        !prepared(&first),
+        "a relay's units go with it when the schedule no longer names it"
+    );
+    assert!(prepared(&other_domain));
+
     relay.prepare(&runtime, &first).await;
     relay.prepare(&runtime, &branch).await;
     runtime

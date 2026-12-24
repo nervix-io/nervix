@@ -24,13 +24,38 @@ impl ParametrizerPartitionService {
     }
 
     /// Whether this node's view, and every follower `news` reaches, hold the table of `owner`, so
-    /// that an answer of the owner has nobody to wait for.
+    /// that an answer of the owner has nobody to wait for. A follower whose node ran no graph when
+    /// it was told last needs no table, so none is missing there.
     pub(super) fn table_is_current(
         &self,
         owner: &ParametrizerPartition,
         news: &impl FollowerNews,
     ) -> bool {
         self.shows_table_of(owner) && owner.followers_are_current(news)
+    }
+
+    /// Whether the owner's own look at its partition has news to tell. An answer of the owner waits
+    /// for no follower whose node ran no graph, so this look finds out whether it runs some by now.
+    pub(super) fn owes_news(
+        &self,
+        owner: &ParametrizerPartition,
+        news: &impl FollowerNews,
+    ) -> bool {
+        !self.table_is_current(owner, news) || owner.reaches_followers_without_graphs(news)
+    }
+
+    /// Whether every step of a claim that `owner` took is settled, so that the other partition may
+    /// rely on it: it is stored, and this node's view and every follower `news` reaches know it.
+    ///
+    /// No view shows a step that is not stored, which [`Self::publish_table`] sees to, with one
+    /// exception: an owner whose registry a later owner's keeps out of the store goes on telling its
+    /// followers what it decides.
+    pub(super) fn claim_steps_are_settled(
+        &self,
+        owner: &ParametrizerPartition,
+        news: &impl FollowerNews,
+    ) -> bool {
+        owner.last_save == RegistrySave::Stored && self.table_is_current(owner, news)
     }
 
     /// Bring this node's view, and every follower `news` reaches, to the table of `owner`. `change`
@@ -161,9 +186,14 @@ impl FollowerNews for Runtime {
     }
 
     fn store(&self, owner: &mut ParametrizerPartition) -> Result<(), RemoteOperationFailure> {
-        self.persist_partition_registry(owner).map_err(|error| {
-            RemoteOperationFailure::failed(subject_failure(&owner.subject), format!("{error:#}"))
-        })
+        match self.persist_partition_registry(owner) {
+            // The followers of an owner another node replaced still learn what it decides.
+            Ok(RegistrySave::Stored | RegistrySave::Superseded) => Ok(()),
+            Err(error) => Err(RemoteOperationFailure::failed(
+                subject_failure(&owner.subject),
+                format!("{error:#}"),
+            )),
+        }
     }
 
     /// Placements and activity reports wait for the owner's lock, which this news is sent under,
@@ -173,16 +203,17 @@ impl FollowerNews for Runtime {
         &self,
         follower: &ClusterNodeName,
         news: BranchPublicationRequest,
-    ) -> Result<HeldBranchTable, RemoteOperationFailure> {
+    ) -> Result<HeldBranchTable, BranchExchangeRefusal> {
         let subject = subject_failure(news.subject());
         let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
-            return Err(RemoteOperationFailure::not_ready(subject));
+            return Err(BranchExchangeRefusal::Operation(
+                RemoteOperationFailure::not_ready(subject),
+            ));
         };
         match dispatcher.request(follower, news).await {
             Ok(response) => response.result,
-            Err(error) => Err(RemoteOperationFailure::failed(
-                subject,
-                format!("{error:#}"),
+            Err(error) => Err(BranchExchangeRefusal::Operation(
+                RemoteOperationFailure::failed(subject, format!("{error:#}")),
             )),
         }
     }

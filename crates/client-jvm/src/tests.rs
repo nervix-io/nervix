@@ -15,7 +15,9 @@ static VM: OnceLock<JavaVM> = OnceLock::new();
 #[path = "../../../tests/common/native_inspection.rs"]
 mod inspection_fixture;
 
+mod cluster_status;
 mod command_reports;
+mod state_change;
 
 fn inspection_object<'local>(
     env: &mut Env<'local>,
@@ -165,6 +167,7 @@ fn vm() -> &'static JavaVM {
                 crate::METHODS,
                 crate::batches::METHODS,
                 crate::clocks::METHODS,
+                crate::cluster_status::METHODS,
                 crate::command_reports::METHODS,
                 crate::completion::METHODS,
                 crate::endpoints::METHODS,
@@ -175,6 +178,7 @@ fn vm() -> &'static JavaVM {
                 crate::inspection::SECTION_METHODS,
                 crate::inspection::TABLE_METHODS,
                 crate::sessions::METHODS,
+                crate::state_change::METHODS,
             ] {
                 // SAFETY: Every descriptor comes from native_method!'s checked static export,
                 // with JClass as its second argument. Registering this harness's implementations

@@ -76,7 +76,7 @@ impl SavingUnit {
             processor.clone(),
         );
         let placement = runtime
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 &domain,
                 RuntimeStateKind::BranchLru,
                 ModelKind::Deduplicator,

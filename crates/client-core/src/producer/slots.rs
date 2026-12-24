@@ -2,8 +2,8 @@
 //! the batch's outcome, and the credit each of them holds.
 //!
 //! - **Owns.** The granted batch and byte credit, submission identities, each submission's pending,
-//!   resolved or released state with the credit a resolved one still holds, and waking every
-//!   caller that waits for an outcome.
+//!   resolved or released state with the credit a resolved one still holds, the outcome of one
+//!   whose delivery stopped without any, and waking every caller that waits for an outcome.
 //! - **Depends on.** Tokio's semaphores and notification, and the producer's outcome vocabulary.
 //! - **Must not know.** Exchanges, frames, or how an outcome was decided.
 //!
@@ -18,7 +18,9 @@ use nervix_primitives::sync::{
     Notify, OwnedSemaphorePermit, Semaphore, StdArc, blocking::Mutex as SyncMutex,
 };
 
-use super::{PendingSubmission, ProducerError, ProducerOutcome, SubmissionId};
+use super::{
+    PendingSubmission, ProducerError, ProducerOutcome, SubmissionId, SubmissionUncertainty,
+};
 
 /// The submissions of one producer and the credit it was granted.
 pub(super) struct SubmissionSlots {
@@ -57,6 +59,40 @@ pub(super) struct Credit {
     _bytes: OwnedSemaphorePermit,
 }
 
+/// A held submission whose outcome is still to come, with the credit it holds until then.
+///
+/// The submission gets an outcome however its delivery ends. One that stops without any, as when
+/// its own code panics, leaves the batch of unknown outcome: it may have been sent.
+pub(super) struct Unresolved<'a> {
+    slots: &'a SubmissionSlots,
+    id: SubmissionId,
+    /// Taken by the outcome.
+    credit: Option<Credit>,
+}
+
+impl Unresolved<'_> {
+    /// Records the submission's outcome.
+    pub(super) fn resolve(mut self, outcome: ProducerOutcome) {
+        if let Some(credit) = self.credit.take() {
+            self.slots.resolve(self.id, outcome, credit);
+        }
+    }
+}
+
+impl Drop for Unresolved<'_> {
+    fn drop(&mut self) {
+        let Some(credit) = self.credit.take() else {
+            return;
+        };
+        let outcome = ProducerOutcome::OutcomeUnknown {
+            cause: SubmissionUncertainty::SessionLost,
+            message: "the client stopped following the batch before its outcome arrived"
+                .to_string(),
+        };
+        self.slots.resolve(self.id, outcome, credit);
+    }
+}
+
 impl SubmissionSlots {
     /// Slots granted `batches` batches and `bytes` bytes at once.
     pub(super) fn new(batches: usize, bytes: usize) -> Self {
@@ -92,8 +128,17 @@ impl SubmissionSlots {
         id
     }
 
+    /// The held submission `id`, for whoever delivers its batch under `credit`.
+    pub(super) fn unresolved(&self, id: SubmissionId, credit: Credit) -> Unresolved<'_> {
+        Unresolved {
+            slots: self,
+            id,
+            credit: Some(credit),
+        }
+    }
+
     /// Records a submission's outcome with the credit it holds until the application takes it.
-    pub(super) fn resolve(&self, id: SubmissionId, outcome: ProducerOutcome, credit: Credit) {
+    fn resolve(&self, id: SubmissionId, outcome: ProducerOutcome, credit: Credit) {
         let mut submissions = self.submissions.lock();
         let Some(slot) = submissions.slots.get_mut(&id) else {
             return;
@@ -204,3 +249,55 @@ impl SubmissionSlots {
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "slots_shuttle_tests.rs"]
 mod shuttle_tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests {
+    use std::time::Duration;
+
+    use meticulous::ResultExt as _;
+    use nervix_primitives::time::timeout;
+
+    use super::*;
+
+    /// Generous: a step that takes this long never happens.
+    const DEADLINE: Duration = Duration::from_secs(30);
+
+    #[nervix_primitives::test]
+    async fn a_submission_whose_delivery_panicked_ends_of_unknown_outcome() {
+        let slots = StdArc::new(SubmissionSlots::new(1, 8));
+        let credit = slots
+            .credit(8)
+            .await
+            .assured("open slots grant their one batch");
+        let id = slots.hold();
+        let delivering = slots.clone();
+        // The task's handle is dropped, so nothing awaits its panic.
+        drop(nervix_primitives::task::spawn(async move {
+            let _submission = delivering.unresolved(id, credit);
+            panic!("injected panic in a batch's delivery");
+        }));
+
+        let outcome = timeout(DEADLINE, slots.rejoin(id))
+            .await
+            .assured("the wait for the outcome ends with the delivery")
+            .assured("the slots hold the submission");
+        assert!(
+            matches!(
+                outcome,
+                ProducerOutcome::OutcomeUnknown {
+                    cause: SubmissionUncertainty::SessionLost,
+                    ..
+                }
+            ),
+            "the delivery may have sent the batch: {outcome:?}"
+        );
+        let again = timeout(DEADLINE, slots.credit(8))
+            .await
+            .assured("taking the outcome returned the credit");
+        assert!(again.is_some(), "the slots stay open");
+    }
+}

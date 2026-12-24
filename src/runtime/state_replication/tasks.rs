@@ -20,7 +20,10 @@ use std::future::Future;
 
 use nervix_primitives::sync::DropGuard;
 
-use super::*;
+use super::{
+    unit_lineages::{UnitHistory, UnitRun},
+    *,
+};
 
 /// Inference writers retain their recorder; other writers carry a zero-sized reporter.
 pub(in crate::runtime) trait SnapshotFailureReporter:
@@ -773,25 +776,15 @@ impl Runtime {
                 };
                 match synchronized {
                     Ok(revision) => {
-                        let dispatcher = runtime.inner.remote_dispatcher.load_full();
-                        if let Some(dispatcher) = dispatcher
-                            && let Err(error) = dispatcher
-                                .dispatch(
-                                    &primary_node,
-                                    Envelope::Control(
-                                        nervix_interconnect::ControlEnvelope::StateReplicationAck(
-                                            nervix_interconnect::StateReplicationAck {
-                                                placement: placement.to_remote(),
-                                                lineage: revision.lineage,
-                                                lsm: revision.lsm,
-                                            },
-                                        ),
-                                    ),
-                                )
-                                .await
-                        {
-                            warn!(node_id = %dispatcher.local_node_id(), error = %format_args!("{error:#}"), "failed to acknowledge replicated kafka offset snapshot");
-                        }
+                        runtime
+                            .acknowledge_replica_copy(
+                                &primary_node,
+                                &placement,
+                                revision,
+                                || state.acknowledged_revision().ok(),
+                                replica_told_to_stop(&shutdown_rx),
+                            )
+                            .await;
                     }
                     Err(error) => {
                         warn!(error = %format_args!("{error:#}"), "failed to sync replicated kafka offsets");
@@ -825,7 +818,7 @@ impl Runtime {
         let Some(primary_node) = node.unit_execution_node(unit).cloned() else {
             return Ok(None);
         };
-        let branch_lru = self.state_placement_for_unit(
+        let branch_lru = self.owner_state_placement_for_unit(
             domain,
             RuntimeStateKind::BranchLru,
             node.kind(),
@@ -841,7 +834,7 @@ impl Runtime {
                 warn!(error = %format_args!("{error:#}"), "failed to read the stored replicated branch lifecycle");
             }
             runtime.say_ready_if_declined(&primary_node, &branch_lru);
-            let owner = RemoteStateOwner::new(runtime.clone(), primary_node);
+            let owner = RemoteStateOwner::new(runtime.clone(), primary_node, lifecycle.clone());
             let mut checkpoints = ReplicaBranchCheckpoints::default();
             let mut initial_sync_pending = true;
             loop {
@@ -917,25 +910,15 @@ impl Runtime {
                     .await;
                 match installed {
                     Ok(Some(revision)) => {
-                        let dispatcher = runtime.inner.remote_dispatcher.load_full();
-                        if let Some(dispatcher) = dispatcher
-                            && let Err(error) = dispatcher
-                                .dispatch(
-                                    &primary_node,
-                                    Envelope::Control(
-                                        nervix_interconnect::ControlEnvelope::StateReplicationAck(
-                                            nervix_interconnect::StateReplicationAck {
-                                                placement: materialized.placement().to_remote(),
-                                                lineage: revision.lineage,
-                                                lsm: revision.lsm,
-                                            },
-                                        ),
-                                    ),
-                                )
-                                .await
-                        {
-                            warn!(node_id = %dispatcher.local_node_id(), error = %format_args!("{error:#}"), "failed to acknowledge replicated materialized relay snapshot");
-                        }
+                        runtime
+                            .acknowledge_replica_copy(
+                                &primary_node,
+                                materialized.placement(),
+                                revision,
+                                || Some(materialized.current_revision()),
+                                replica_told_to_stop(&shutdown_rx),
+                            )
+                            .await;
                     }
                     Ok(None) => {}
                     Err(error) => {
@@ -1044,25 +1027,15 @@ impl Runtime {
                             );
                             continue;
                         }
-                        let dispatcher = runtime.inner.remote_dispatcher.load_full();
-                        if let Some(dispatcher) = dispatcher
-                            && let Err(error) = dispatcher
-                                .dispatch(
-                                    &primary_node,
-                                    Envelope::Control(
-                                        nervix_interconnect::ControlEnvelope::StateReplicationAck(
-                                            nervix_interconnect::StateReplicationAck {
-                                                placement: state.placement.to_remote(),
-                                                lineage: snapshot.lineage,
-                                                lsm: snapshot.lsm,
-                                            },
-                                        ),
-                                    ),
-                                )
-                                .await
-                        {
-                            warn!(node_id = %dispatcher.local_node_id(), error = %format_args!("{error:#}"), "failed to acknowledge replicated branch-aggregated state snapshot");
-                        }
+                        runtime
+                            .acknowledge_replica_copy(
+                                &primary_node,
+                                &state.placement,
+                                snapshot.revision(),
+                                || Some(state.current_revision()),
+                                replica_told_to_stop(&shutdown_rx),
+                            )
+                            .await;
                     }
                     Ok(None) => {}
                     Err(error) => {
@@ -1140,9 +1113,9 @@ impl Runtime {
         revision_plan: &PlannedClusterRevision,
         local_node_id: &ClusterNodeName,
     ) {
-        // Only a continuing local owner may carry its live state into the new history. A former
-        // owner or replica keeps its previous handle until its assignment ends; otherwise an
-        // in-flight capture could stamp its earlier bytes with the new owner's history.
+        // Only a continuing local owner may carry its live state into the new history. The run of a
+        // former owner goes on in its own history until it has stopped, so nothing it still
+        // captures or saves is stamped with the new owner's.
         let locally_continued = self
             .inner
             .state_identities
@@ -1176,44 +1149,9 @@ impl Runtime {
             .iter()
             .filter_map(|unit| lineages.get(unit).map(|lineage| (unit.clone(), *lineage)))
             .collect::<std::collections::BTreeMap<_, _>>();
-        let continuing_lifecycles = self
-            .inner
-            .replicated_branch_lifecycles
-            .iter()
-            .filter_map(|entry| {
-                let unit = entry.key().unit_ref();
-                continuing_lineages
-                    .get(&unit)
-                    .map(|lineage| (entry.value().clone(), *lineage))
-            })
-            .collect::<Vec<_>>();
-        let retired = self
-            .inner
-            .checkpoint_lineages
-            .iter()
-            .filter(|entry| !lineages.contains_key(entry.key()))
-            .map(|entry| entry.key().clone())
-            .collect::<Vec<_>>();
-        for unit in retired {
-            self.inner.checkpoint_lineages.remove(&unit);
-        }
-        for (unit, lineage) in lineages {
-            if let Some(current) = self.inner.checkpoint_lineages.get(unit) {
-                if current.current() == *lineage {
-                    continue;
-                }
-                if locally_continued.contains(unit) {
-                    current.store(*lineage);
-                    continue;
-                }
-            }
-            self.inner
-                .checkpoint_lineages
-                .insert(unit.clone(), (*lineage).into());
-        }
-        self.inner
-            .state_replication_routing
-            .set_checkpoint_lineages(&continuing_lineages);
+        // The assignments of the units that continue go first. An owner offers a checkpoint only in
+        // the history its assignment names, and drops an offer made in another one. So whatever
+        // reads the later history from a placement below finds the assignment in it.
         let mut changed = false;
         for unit in &locally_continued {
             let Some(entry) = self.inner.state_identities.get(unit) else {
@@ -1231,12 +1169,39 @@ impl Runtime {
             entry.value().store(Some(StdArc::new(assignment)));
             changed = true;
         }
+        let retired = self
+            .inner
+            .checkpoint_lineages
+            .iter()
+            .filter(|entry| !lineages.contains_key(entry.key()))
+            .map(|entry| entry.key().clone())
+            .collect::<Vec<_>>();
+        for unit in retired {
+            self.inner.checkpoint_lineages.remove(&unit);
+        }
+        for (unit, lineage) in lineages {
+            let run = if locally_continued.contains(unit) {
+                UnitRun::Continues
+            } else if revision_plan.executes_on(unit, local_node_id) {
+                UnitRun::Begins
+            } else {
+                UnitRun::Elsewhere
+            };
+            if let Some(mut histories) = self.inner.checkpoint_lineages.get_mut(unit) {
+                histories.follow(*lineage, run);
+                continue;
+            }
+            self.inner
+                .checkpoint_lineages
+                .insert(unit.clone(), (*lineage).into());
+        }
+        self.inner
+            .state_replication_routing
+            .set_checkpoint_lineages(&continuing_lineages);
         if changed {
             self.announce_state_assignments();
         }
-        for (lifecycle, lineage) in continuing_lifecycles {
-            lifecycle.advance_lineage(lineage);
-        }
+        self.continue_held_lifecycles(&continuing_lineages);
     }
 
     /// The announcements of every change of a state assignment this node published.
@@ -1244,8 +1209,35 @@ impl Runtime {
         self.inner.state_assignment_publications.subscribe()
     }
 
+    /// Publishes the identity `revision` gives each unit of its domain and withdraws every unit it
+    /// no longer names.
     pub(in crate::runtime) fn install_state_identities(&self, revision: &ExecutionRevision) {
         self.install_state_identities_from_nodes(&revision.domain, revision.nodes.values());
+    }
+
+    /// Publishes the identity `revision` gives each unit of its domain and leaves the units it no
+    /// longer names as installed. A swap that can still fail publishes them this way: a restore
+    /// then finds what this node holds for each of those units, and its replication, in place. Once
+    /// the swap can't fail any more, [`Self::withdraw_unscheduled_state_identities`] ends them.
+    pub(in crate::runtime) fn publish_state_identities(&self, revision: &ExecutionRevision) {
+        self.publish_state_identities_from_nodes(&revision.domain, revision.nodes.values());
+        self.say_ready_where_declined();
+    }
+
+    /// Withdraws every unit of `revision`'s domain the revision no longer names, after
+    /// [`Self::publish_state_identities`] published the others.
+    pub(in crate::runtime) fn withdraw_unscheduled_state_identities(
+        &self,
+        revision: &ExecutionRevision,
+    ) {
+        let mut scheduled = HashSet::default();
+        for node in revision.nodes.values() {
+            let entity = node.identity().in_domain(&revision.domain);
+            for unit in node.units.keys() {
+                scheduled.insert(DomainNodeUnitRef::new(entity.clone(), *unit));
+            }
+        }
+        self.retain_state_identities(&revision.domain, &scheduled);
     }
 
     /// Publishes the identity `revision` gives each unit of `node`, leaving the identity of every
@@ -1297,6 +1289,19 @@ impl Runtime {
         domain: &DomainName,
         nodes: impl Iterator<Item = &'a ExecutionNode>,
     ) {
+        let scheduled = self.publish_state_identities_from_nodes(domain, nodes);
+        self.retain_state_identities(domain, &scheduled);
+        // A replica that declined an owner's offers before it installed the schedule naming that
+        // owner can take them now.
+        self.say_ready_where_declined();
+    }
+
+    /// Publishes the identity of every unit of `nodes`, and returns those units.
+    fn publish_state_identities_from_nodes<'a>(
+        &self,
+        domain: &DomainName,
+        nodes: impl Iterator<Item = &'a ExecutionNode>,
+    ) -> HashSet<DomainNodeUnitRef> {
         let start_version = self.identity_start_version(domain);
         let mut scheduled = HashSet::default();
         for node in nodes {
@@ -1311,10 +1316,7 @@ impl Runtime {
                 scheduled.insert(key);
             }
         }
-        self.retain_state_identities(domain, &scheduled);
-        // A replica that declined an owner's offers before it installed the schedule naming that
-        // owner can take them now.
-        self.say_ready_where_declined();
+        scheduled
     }
 
     /// The start of `domain` that qualifies the identity of its materialized relay state: the
@@ -1354,7 +1356,7 @@ impl Runtime {
             unit,
         );
         let checkpoint_lineage = match self.inner.checkpoint_lineages.get(&key) {
-            Some(lineage) => lineage.current(),
+            Some(histories) => histories.of(UnitHistory::CommittedOwner).current(),
             None => CheckpointLineage::new(0),
         };
         self.publish_unit_state_assignment(
@@ -1470,6 +1472,10 @@ impl Runtime {
     }
 
     /// Drops the identities of `domain` that `keep` no longer names, leaving the rest in place.
+    ///
+    /// What this node holds in memory for a unit ends together with the unit's identity. A later
+    /// schedule that names the unit again publishes another assignment for it, and whatever stayed
+    /// would keep following the one this emptied.
     fn retain_state_identities(&self, domain: &DomainName, keep: &HashSet<DomainNodeUnitRef>) {
         let stale = self
             .inner
@@ -1480,7 +1486,9 @@ impl Runtime {
                     .then(|| entry.key().clone())
             })
             .collect::<Vec<_>>();
-        let dropped = !stale.is_empty();
+        if stale.is_empty() {
+            return;
+        }
         for key in stale {
             if let Some(slot) = self.inner.state_identities.get(&key) {
                 slot.store(None);
@@ -1488,9 +1496,10 @@ impl Runtime {
             self.inner.state_identities.remove(&key);
             self.inner.state_replication_routing.withdraw_unit(&key);
         }
-        if dropped {
-            self.announce_state_assignments();
-        }
+        self.end_held_states(|placement| {
+            &placement.domain == domain && !keep.contains(&placement.unit_ref())
+        });
+        self.announce_state_assignments();
     }
 
     /// The placement of `branch_key`'s state of `state` in the `Single` unit of an unpartitioned
@@ -1504,7 +1513,7 @@ impl Runtime {
         identifier: impl Into<ModelName>,
         branch_key: Option<BranchKey>,
     ) -> error_stack::Result<RuntimeStatePlacement, StateIdentityError> {
-        self.state_placement_for_unit(
+        self.owner_state_placement_for_unit(
             domain,
             state,
             kind,
@@ -1527,21 +1536,35 @@ impl Runtime {
     fn checkpoint_lineage_for_unit(
         &self,
         node: &DomainNodeUnitRef,
+        history: UnitHistory,
         fallback: CheckpointLineage,
     ) -> CheckpointLineageHandle {
         match self.inner.checkpoint_lineages.get(node) {
-            Some(entry) => entry.value().clone(),
+            Some(histories) => histories.of(history).clone(),
             None => fallback.into(),
         }
     }
 
+    /// The history this node's own run of `unit` is in, whoever owns the unit by now. A unit that
+    /// has no committed owner is in none, and is run by this process alone.
+    pub(in crate::runtime) fn run_lineage_of_unit(
+        &self,
+        unit: &DomainNodeUnitRef,
+    ) -> CheckpointLineage {
+        self.checkpoint_lineage_for_unit(unit, UnitHistory::LocalRun, CheckpointLineage::new(0))
+            .current()
+    }
+
     /// The placement of runtime state of `state` for `branch_key` in `unit`, in the identity the
-    /// committed schedule publishes for its node.
+    /// committed schedule publishes for its node and in the history of the unit's committed owner.
     ///
     /// Branch-aggregated metrics and Kafka offsets depend on no schema and are placed without one.
     /// Every other kind is placed under the schema fingerprint the schedule publishes for the node,
     /// and WASM guest state also in the generation it names for the branch, so neither can be
     /// placed for a node that no schedule has published them for.
+    ///
+    /// A replica, a transfer and a read find the owner's state here. What this node's own run of
+    /// the unit saves is placed by [`Self::run_state_placement_for_unit`].
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1554,7 +1577,7 @@ impl Runtime {
         nervix_lint,
         nervix::dispatch(reason = "the caller supplies the typed model-name conversion")
     )]
-    pub(in crate::runtime) fn state_placement_for_unit(
+    pub(in crate::runtime) fn owner_state_placement_for_unit(
         &self,
         domain: &DomainName,
         state: RuntimeStateKind,
@@ -1563,7 +1586,62 @@ impl Runtime {
         unit: nervix_models::Unit,
         branch_key: Option<BranchKey>,
     ) -> error_stack::Result<RuntimeStatePlacement, StateIdentityError> {
-        let identifier = identifier.into();
+        let unit = DomainNodeUnitRef::new(
+            DomainNodeRef::node_in(domain.clone(), kind, identifier.into()),
+            unit,
+        );
+        self.place_unit_state(unit, UnitHistory::CommittedOwner, state, branch_key)
+    }
+
+    /// The placement [`Self::owner_state_placement_for_unit`] names, in the history in which this
+    /// node's own run of `unit` forms its state.
+    ///
+    /// Whatever a run saves, a branch's state as well as the list of its branches, is placed here.
+    /// The two histories differ from the moment this node learns that another node owns the unit
+    /// until it runs the unit again.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "a running unit resolves its own published state identity as it saves its \
+                      branches or begins one"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies the typed model-name conversion")
+    )]
+    pub(in crate::runtime) fn run_state_placement_for_unit(
+        &self,
+        domain: &DomainName,
+        state: RuntimeStateKind,
+        kind: ModelKind,
+        identifier: impl Into<ModelName>,
+        unit: nervix_models::Unit,
+        branch_key: Option<BranchKey>,
+    ) -> error_stack::Result<RuntimeStatePlacement, StateIdentityError> {
+        let unit = DomainNodeUnitRef::new(
+            DomainNodeRef::node_in(domain.clone(), kind, identifier.into()),
+            unit,
+        );
+        self.place_unit_state(unit, UnitHistory::LocalRun, state, branch_key)
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "a record, frame or checkpoint poll resolves one unit's published state \
+                      identity"
+        )
+    )]
+    fn place_unit_state(
+        &self,
+        unit: DomainNodeUnitRef,
+        history: UnitHistory,
+        state: RuntimeStateKind,
+        branch_key: Option<BranchKey>,
+    ) -> error_stack::Result<RuntimeStatePlacement, StateIdentityError> {
         let (state, checkpoint_lineage) = match state {
             RuntimeStateKind::BranchAggregated
             | RuntimeStateKind::KafkaOffset
@@ -1575,55 +1653,52 @@ impl Runtime {
             | RuntimeStateKind::Inferencer
             | RuntimeStateKind::Reorderer
             | RuntimeStateKind::BranchLru => {
-                let node = DomainNodeUnitRef::new(
-                    DomainNodeRef::node_in(domain.clone(), kind, identifier.clone()),
-                    unit,
-                );
                 let assignment = self
                     .inner
                     .state_replication_routing
-                    .assignment_for_unit(&node)
+                    .assignment_for_unit(&unit)
                     .and_then(|slot| slot.load_full());
                 let Some(assignment) = assignment else {
                     return Err(Report::new(StateIdentityError::SchemaFingerprint {
-                        domain: domain.clone(),
-                        kind,
-                        identifier,
+                        domain: unit.entity.domain,
+                        kind: unit.entity.node.kind,
+                        identifier: unit.entity.node.identifier,
                     }));
                 };
                 let Some(state) = assignment.identity.state_of(state) else {
                     return Err(Report::new(StateIdentityError::GuestGeneration {
-                        domain: domain.clone(),
-                        kind,
-                        identifier,
+                        domain: unit.entity.domain,
+                        kind: unit.entity.node.kind,
+                        identifier: unit.entity.node.identifier,
                     }));
                 };
                 if !cfg!(test) && assignment.checkpoint_lineage.raft_index() == 0 {
                     return Err(Report::new(StateIdentityError::CheckpointLineage {
-                        domain: domain.clone(),
-                        kind,
-                        identifier,
+                        domain: unit.entity.domain,
+                        kind: unit.entity.node.kind,
+                        identifier: unit.entity.node.identifier,
                     }));
                 }
                 let lineage =
-                    self.checkpoint_lineage_for_unit(&node, assignment.checkpoint_lineage);
+                    self.checkpoint_lineage_for_unit(&unit, history, assignment.checkpoint_lineage);
                 (state, lineage)
             }
         };
         Ok(RuntimeStatePlacement {
             checkpoint_lineage,
-            domain: domain.clone(),
+            domain: unit.entity.domain,
             state,
-            kind,
-            identifier,
-            unit,
+            kind: unit.entity.node.kind,
+            identifier: unit.entity.node.identifier,
+            unit: unit.unit,
             branch_key,
         })
     }
 
     /// The placement of `processor`'s guest state for the branch of `branch_key` in `unit`, in the
     /// generation the branch runs: the one it started of its own, `own`, while the unit's
-    /// generations still admit it, and every branch's otherwise.
+    /// generations still admit it, and every branch's otherwise. It is placed in the history of the
+    /// unit's committed owner, as [`Self::owner_state_placement_for_unit`] places other state.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1636,7 +1711,7 @@ impl Runtime {
         nervix_lint,
         nervix::dispatch(reason = "the caller supplies the typed model-name conversion")
     )]
-    pub(in crate::runtime) fn wasm_state_placement_for_branch(
+    pub(in crate::runtime) fn owner_wasm_state_placement_for_branch(
         &self,
         domain: &DomainName,
         processor: impl Into<ModelName>,
@@ -1644,7 +1719,66 @@ impl Runtime {
         branch_key: Option<BranchKey>,
         own: Option<nervix_models::WasmStateGeneration>,
     ) -> error_stack::Result<RuntimeStatePlacement, StateIdentityError> {
-        let identifier = processor.into();
+        self.place_wasm_branch_state(
+            domain,
+            processor.into(),
+            unit,
+            UnitHistory::CommittedOwner,
+            branch_key,
+            own,
+        )
+    }
+
+    /// The placement [`Self::owner_wasm_state_placement_for_branch`] names, in the history in which
+    /// this node's own run of `unit` forms its state, as
+    /// [`Self::run_state_placement_for_unit`] places other state.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "a running unit resolves its own published guest state identity as it begins \
+                      or resets a branch"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies the typed model-name conversion")
+    )]
+    pub(in crate::runtime) fn run_wasm_state_placement_for_branch(
+        &self,
+        domain: &DomainName,
+        processor: impl Into<ModelName>,
+        unit: nervix_models::Unit,
+        branch_key: Option<BranchKey>,
+        own: Option<nervix_models::WasmStateGeneration>,
+    ) -> error_stack::Result<RuntimeStatePlacement, StateIdentityError> {
+        self.place_wasm_branch_state(
+            domain,
+            processor.into(),
+            unit,
+            UnitHistory::LocalRun,
+            branch_key,
+            own,
+        )
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "a branch's creation, restore or reset resolves one unit's published guest \
+                      state identity"
+        )
+    )]
+    fn place_wasm_branch_state(
+        &self,
+        domain: &DomainName,
+        identifier: ModelName,
+        unit: nervix_models::Unit,
+        history: UnitHistory,
+        branch_key: Option<BranchKey>,
+        own: Option<nervix_models::WasmStateGeneration>,
+    ) -> error_stack::Result<RuntimeStatePlacement, StateIdentityError> {
         let kind = ModelKind::WasmProcessor;
         let node = DomainNodeUnitRef::new(
             DomainNodeRef::node_in(domain.clone(), kind, identifier.clone()),
@@ -1677,7 +1811,7 @@ impl Runtime {
             }));
         }
         let checkpoint_lineage =
-            self.checkpoint_lineage_for_unit(&node, assignment.checkpoint_lineage);
+            self.checkpoint_lineage_for_unit(&node, history, assignment.checkpoint_lineage);
         Ok(RuntimeStatePlacement {
             checkpoint_lineage,
             domain: domain.clone(),
@@ -1719,139 +1853,14 @@ impl Runtime {
         domain: &DomainName,
     ) -> Result<(), error_stack::Report<RuntimePersistenceError>> {
         self.inner.state_replication_routing.purge_stale(domain);
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
-        let stale_deduplicators = self
-            .inner
-            .replicated_deduplicator_states
-            .iter()
-            .filter_map(|entry| {
-                let placement = entry.key();
-                (&placement.domain == domain && !self.runtime_state_placement_is_current(placement))
-                    .then(|| placement.clone())
-            })
-            .collect::<Vec<_>>();
-        for placement in stale_deduplicators {
-            self.inner.replicated_deduplicator_states.remove(&placement);
-        }
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
-        let stale_materialized = self
-            .inner
-            .replicated_materialized_stream_states
-            .iter()
-            .filter_map(|entry| {
-                let placement = entry.key();
-                (&placement.domain == domain && !self.runtime_state_placement_is_current(placement))
-                    .then(|| placement.clone())
-            })
-            .collect::<Vec<_>>();
-        for placement in stale_materialized {
-            self.inner
-                .replicated_materialized_stream_states
-                .remove(&placement);
-        }
+        self.end_held_states(|placement| {
+            &placement.domain == domain && !self.runtime_state_placement_is_current(placement)
+        });
         // Every unit this revision places here took what was prepared for it. What is left was
         // prepared by an application that failed, for a unit this one places elsewhere.
         self.inner
             .restored_materialized_stream_states
             .retain(|placement, _| &placement.domain != domain || placement.branch_key.is_some());
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
-        let stale_windows = self
-            .inner
-            .replicated_window_processor_states
-            .iter()
-            .filter_map(|entry| {
-                let placement = entry.key();
-                (&placement.domain == domain && !self.runtime_state_placement_is_current(placement))
-                    .then(|| placement.clone())
-            })
-            .collect::<Vec<_>>();
-        for placement in stale_windows {
-            self.inner
-                .replicated_window_processor_states
-                .remove(&placement);
-        }
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
-        let stale_wasm = self
-            .inner
-            .replicated_wasm_processor_states
-            .iter()
-            .filter_map(|entry| {
-                let placement = entry.key();
-                (&placement.domain == domain && !self.runtime_state_placement_is_current(placement))
-                    .then(|| placement.clone())
-            })
-            .collect::<Vec<_>>();
-        for placement in stale_wasm {
-            self.inner
-                .replicated_wasm_processor_states
-                .remove(&placement);
-        }
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
-        let stale_offsets = self
-            .inner
-            .replicated_kafka_offset_states
-            .iter()
-            .filter_map(|entry| {
-                let placement = entry.key();
-                (&placement.domain == domain && !self.runtime_state_placement_is_current(placement))
-                    .then(|| placement.clone())
-            })
-            .collect::<Vec<_>>();
-        for placement in stale_offsets {
-            self.inner.replicated_kafka_offset_states.remove(&placement);
-        }
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
-        let stale_aggregates = self
-            .inner
-            .replicated_branch_aggregated_states
-            .iter()
-            .filter_map(|entry| {
-                let placement = entry.key();
-                (&placement.domain == domain && !self.runtime_state_placement_is_current(placement))
-                    .then(|| placement.clone())
-            })
-            .collect::<Vec<_>>();
-        for placement in stale_aggregates {
-            self.inner
-                .replicated_branch_aggregated_states
-                .remove(&placement);
-        }
         if let Some(store) = self.inner.state_store.as_ref() {
             let current = self
                 .inner
@@ -1880,125 +1889,7 @@ impl Runtime {
         self.inner
             .reingestor_discards
             .retain(|key, _| &key.domain != domain);
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
-        let deduplicator_placements = self
-            .inner
-            .replicated_deduplicator_states
-            .iter()
-            .map(|entry| entry.key().clone())
-            .filter(|placement| &placement.domain == domain)
-            .collect::<Vec<_>>();
-        for placement in deduplicator_placements {
-            self.inner.replicated_deduplicator_states.remove(&placement);
-        }
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
-        let kafka_offset_placements = self
-            .inner
-            .replicated_kafka_offset_states
-            .iter()
-            .map(|entry| entry.key().clone())
-            .filter(|placement| &placement.domain == domain)
-            .collect::<Vec<_>>();
-        for placement in kafka_offset_placements {
-            self.inner.replicated_kafka_offset_states.remove(&placement);
-        }
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
-        let materialized_placements = self
-            .inner
-            .replicated_materialized_stream_states
-            .iter()
-            .map(|entry| entry.key().clone())
-            .filter(|placement| &placement.domain == domain)
-            .collect::<Vec<_>>();
-        for placement in materialized_placements {
-            self.inner
-                .replicated_materialized_stream_states
-                .remove(&placement);
-        }
-        self.inner
-            .restored_materialized_stream_states
-            .retain(|placement, _| &placement.domain != domain);
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
-        let window_placements = self
-            .inner
-            .replicated_window_processor_states
-            .iter()
-            .map(|entry| entry.key().clone())
-            .filter(|placement| &placement.domain == domain)
-            .collect::<Vec<_>>();
-        for placement in window_placements {
-            self.inner
-                .replicated_window_processor_states
-                .remove(&placement);
-        }
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
-        let wasm_placements = self
-            .inner
-            .replicated_wasm_processor_states
-            .iter()
-            .map(|entry| entry.key().clone())
-            .filter(|placement| &placement.domain == domain)
-            .collect::<Vec<_>>();
-        for placement in wasm_placements {
-            self.inner
-                .replicated_wasm_processor_states
-                .remove(&placement);
-        }
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
-        let aggregated_placements = self
-            .inner
-            .replicated_branch_aggregated_states
-            .iter()
-            .map(|entry| entry.key().clone())
-            .filter(|placement| &placement.domain == domain)
-            .collect::<Vec<_>>();
-        for placement in aggregated_placements {
-            self.inner
-                .replicated_branch_aggregated_states
-                .remove(&placement);
-        }
-        self.inner
-            .replicated_branch_lifecycles
-            .retain(|placement, _| &placement.domain != domain);
-        self.inner
-            .passive_runtime_state_snapshots
-            .retain(|placement, _| &placement.domain != domain);
+        self.end_held_states(|placement| &placement.domain == domain);
     }
 }
 

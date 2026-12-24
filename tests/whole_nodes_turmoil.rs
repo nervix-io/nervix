@@ -15,10 +15,14 @@ mod node_detection;
 mod presented_certificate;
 #[path = "whole_nodes_turmoil/required_wait.rs"]
 mod required_wait;
+#[path = "whole_nodes_turmoil/returned_owner.rs"]
+mod returned_owner;
 #[path = "../crates/interconnect/tests/simulation/runner.rs"]
 mod runner;
 #[path = "../crates/interconnect/tests/simulation/scenario.rs"]
 mod scenario;
+#[path = "whole_nodes_turmoil/state_change.rs"]
+mod state_change;
 
 use std::{
     cell::Cell,
@@ -34,8 +38,8 @@ use arrow_array::{Int64Array, RecordBatch, StringArray};
 use hostname_handover::HandoverFault;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_core::{
-    Client, CommandOutcome, ConnectOptions, DomainClockEvent, EmitterConsumer, Producer,
-    ProducerOutcome, SubmissionId,
+    Client, ClientError, CommandOutcome, ConnectOptions, DomainClockEvent, EmitterConsumer,
+    Producer, ProducerOutcome, SubmissionId,
 };
 use nervix_client_wire::{
     CellView, Leadership, StateInspectionResult, StateTableColumnScope, StateTablePage,
@@ -44,8 +48,8 @@ use nervix_dns::{DnsResolver, DnsSettings};
 use nervix_interconnect::{TransportEntropy, domain_stop::StopDrainStep};
 use nervix_model_harness::turmoil;
 use nervix_models::{
-    AdmissionVerdict, ClientConsumerLimits, ClientProducerLimits, ClusterNodeName, DomainName,
-    NodeEndpoint, ParseAsType, SchemaField,
+    AdmissionVerdict, ClientConsumerLimits, ClientProducerLimits, ClientProducerRefusal,
+    ClusterNodeName, DomainName, NodeEndpoint, ParseAsType, SchemaField,
 };
 use nervix_primitives::{
     net::TcpStream,
@@ -70,6 +74,7 @@ use runner::{
 };
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use scenario::{Scenario, ScenarioRun};
+use state_change::StateChangeFault;
 use ubyte::ByteUnit;
 
 const WORKSPACE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
@@ -291,6 +296,22 @@ fn whole_nodes_finish_an_ingestors_move_once_the_node_holding_its_row_is_reachab
 }
 
 #[test]
+fn whole_nodes_retry_a_topology_publication_once_a_node_answers_or_returns() {
+    let plan = "refuse the commits of a partition topology, partition a node while it is asked to \
+                rehearse the publication and repair it, then restart the node";
+    Scenario {
+        name: plan,
+        fault_plan: plan,
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::PublicationRehearsal)
+    });
+}
+
+#[test]
 fn whole_nodes_hold_stop_questions_across_partitions_restarts_and_leader_changes() {
     for (fault, plan) in [
         (
@@ -464,6 +485,23 @@ fn whole_nodes_deliver_a_checkpoint_offer_across_a_broken_link() {
         Fixture::new()
             .assured("the simulation provisions node directories and certificates")
             .run(run, Check::ReplicaFreshness)
+    });
+}
+
+#[test]
+fn whole_nodes_confirm_a_copy_again_once_its_owner_is_back() {
+    Scenario {
+        name: "a replica acknowledges its copy again once the owner it lost is back",
+        fault_plan: "hold a replica's acknowledgement of a WASM branch's checkpoint, break its \
+                     link to the owner and block gossip about the owner until each drops the \
+                     other, let the acknowledgement end undelivered, then mend the link and \
+                     require the owner to count the copy without a newer checkpoint",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::ReturnedOwner)
     });
 }
 
@@ -722,6 +760,54 @@ fn whole_nodes_read_filtered_state_table_from_remote_owner() {
     });
 }
 
+#[test]
+fn whole_nodes_delete_each_state_row_once_while_its_owner_is_cut_off_restarts_or_gives_it_away() {
+    for (fault, plan) in [
+        (
+            StateChangeFault::LostLink,
+            "break the link between the node a client asked and the units' owner while both units \
+             wait to be changed, let them be changed, and repair the link",
+        ),
+        (
+            StateChangeFault::OwnerRestart,
+            "crash the units' owner while both units wait to be changed, and start it again with \
+             its own files",
+        ),
+        (
+            StateChangeFault::Move,
+            "break the link between the node a client asked and the units' owner, change one \
+             unit, move both to the third node, and repair the link",
+        ),
+    ] {
+        Scenario {
+            name: plan,
+            fault_plan: plan,
+            seeds: &[41],
+        }
+        .check(configuration, |run| {
+            Fixture::new()
+                .assured("the simulation provisions node directories and certificates")
+                .run(run, Check::StateChange(fault))
+        });
+    }
+}
+
+#[test]
+fn whole_nodes_end_a_called_off_delete_while_the_rows_owner_cannot_be_reached() {
+    Scenario {
+        name: "a statement that is called off ends although the units' owner cannot answer",
+        fault_plan: "break the link between the node a client asked and the units' owner, change \
+                     one unit, call the statement off, repair the link once the statement ended, \
+                     and send the same statement again",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::CalledOffStateChange)
+    });
+}
+
 fn configuration(seed: u64) -> SimulationConfig {
     SimulationConfig {
         seed,
@@ -753,6 +839,7 @@ enum Check {
     Drain(DrainFault),
     DomainDrain(DomainDrainFault),
     RecordDelivery,
+    PublicationRehearsal,
     ClockWrite,
     Resources,
     ResourceJoin,
@@ -762,11 +849,14 @@ enum Check {
     BackupOwnerDeparture,
     Barrier(BarrierFault),
     ReplicaFreshness,
+    ReturnedOwner,
     RestartedOwnerHistory,
     FormerOwnerHistory,
     BranchFollowing,
     CredentialReload,
     FilteredStateTable,
+    StateChange(StateChangeFault),
+    CalledOffStateChange,
     Retirement(RetirementFault),
     UnreplicatedState,
     RemoteWait(RemoteWaitFault),
@@ -1058,12 +1148,14 @@ impl Fixture {
             | Check::Drain(_)
             | Check::DomainDrain(_)
             | Check::RecordDelivery
+            | Check::PublicationRehearsal
             | Check::ClockWrite
             | Check::Resources
             | Check::ResourceJoin
             | Check::BackupOwnerDeparture
             | Check::Placement
             | Check::ReplicaFreshness
+            | Check::ReturnedOwner
             | Check::RestartedOwnerHistory
             | Check::FormerOwnerHistory
             | Check::OneWayLoss(_)
@@ -1071,6 +1163,8 @@ impl Fixture {
             | Check::BranchFollowing
             | Check::CredentialReload
             | Check::FilteredStateTable
+            | Check::StateChange(_)
+            | Check::CalledOffStateChange
             | Check::Retirement(_)
             | Check::UnreplicatedState
             | Check::RemoteWait(_)
@@ -1164,6 +1258,20 @@ impl Fixture {
             settings.runtime = nervix_server::runtime::RuntimeSettings::resolve(
                 Some(Duration::from_secs(1)),
                 None,
+            )
+            .map_err(|report| io::Error::other(report.into_error()))?;
+        }
+        if check == Check::ReturnedOwner {
+            // The owner waits for exactly one copy, the one whose acknowledgement the plan loses.
+            settings.scheduling = nervix_server::application::SchedulingSettings::resolve(Some(1))
+                .map_err(|report| io::Error::other(report.into_error()))?;
+            // The engine interrupts a guest's call after a stretch of real time. That never passes
+            // within the scenario, so a call yields at the same points in both runs of the seed.
+            settings.runtime.data_plane = nervix_models::DataPlaneSettings::resolve(
+                nervix_models::DataPlaneSettingOverrides {
+                    wasm_epoch_tick_interval: Some(Duration::from_secs(3600)),
+                    ..Default::default()
+                },
             )
             .map_err(|report| io::Error::other(report.into_error()))?;
         }
@@ -1293,9 +1401,22 @@ async fn exercise(
         Check::RecordDelivery => {
             return record_delivery_plan(trace, faults, pauses, leader).await;
         }
+        Check::PublicationRehearsal => {
+            return publication_rehearsal_plan(trace, faults, pauses, leader).await;
+        }
         Check::Placement => return placement_fault_plan(trace, faults, pauses, leader).await,
         Check::ReplicaFreshness => {
             return replica_freshness_plan(trace, [&first, &second, &third], faults, leader).await;
+        }
+        Check::ReturnedOwner => {
+            return returned_owner::returned_owner_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &pauses,
+                &leader,
+            )
+            .await;
         }
         Check::RestartedOwnerHistory => {
             return restarted_owner_history_plan(
@@ -1336,6 +1457,27 @@ async fn exercise(
         Check::FilteredStateTable => {
             return filtered_state_table_plan(trace, [&first, &second, &third], &faults, &leader)
                 .await;
+        }
+        Check::StateChange(fault) => {
+            return state_change::state_change_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &pauses,
+                &leader,
+                fault,
+            )
+            .await;
+        }
+        Check::CalledOffStateChange => {
+            return state_change::called_off_state_change_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &pauses,
+                &leader,
+            )
+            .await;
         }
         Check::Retirement(fault) => {
             return retirement_fault_plan(trace, faults, pauses, leader, fault).await;
@@ -4297,7 +4439,7 @@ async fn restarted_owner_history_plan(
         ),
     );
 
-    publish(&observer, EVENT_KEY + 3).await?;
+    publish_after_repair(&observer, EVENT_KEY + 3).await?;
     wait_for_checkpoint_keys_containing(&observer, &[EVENT_KEY, EVENT_KEY + 3]).await?;
     sleep(Duration::from_secs(15)).await;
     let (published_owner, published_keys) =
@@ -5106,6 +5248,211 @@ async fn record_delivery_plan(
     Ok(())
 }
 
+/// Two topics feed one inherited parametrizer. The simulated network has no broker, so the test
+/// reports each topic's partitions. The two counts differ, which keeps both readers suspended, and
+/// a suspended reader opens no client.
+const INHERITED_GRAPH: &str = "
+    CREATE SCHEMA event ( tenant STRING, seq I64 );
+    CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+    CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+    CREATE SCHEMA tenant_key ( tenant STRING );
+    CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED
+        MAX BRANCHES 1024 EVICT LRU;
+    CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+    CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = 'broker:9092' };
+    CREATE KAFKA TOPIC INGESTOR first_reader FROM broker TOPIC 'first'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+    CREATE KAFKA TOPIC INGESTOR second_reader FROM broker TOPIC 'second'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+";
+
+/// How long the leader is left alone after the domain started, so what the start commits is behind
+/// the first try, and how long a try is waited for that nothing allows. The leader looks at the
+/// topics once a second, so a publication tried again at each look would show many times over.
+const QUIET: Duration = Duration::from_secs(10);
+
+/// What the leader told a session about its tries to publish a topology.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PublicationNews {
+    Failed,
+    Published,
+}
+
+/// The next try to publish a topology that the leader reports to `client`.
+async fn next_publication_news(client: &Client) -> io::Result<PublicationNews> {
+    loop {
+        consume_budget().await;
+        let event = client
+            .next_server_event()
+            .await
+            .map_err(|report| io::Error::other(report.into_error()))?;
+        if event
+            .message
+            .contains("partition topology could not be published")
+        {
+            return Ok(PublicationNews::Failed);
+        }
+        // The leader reports the disagreement once the topology that records it is committed.
+        if event
+            .message
+            .contains("observes different external partition counts")
+        {
+            return Ok(PublicationNews::Published);
+        }
+    }
+}
+
+/// Requires that the leader makes no try to publish a topology for `window`.
+async fn expect_no_publication(client: &Client, window: Duration, during: &str) -> io::Result<()> {
+    if let Ok(news) = timeout(window, next_publication_news(client)).await {
+        return Err(io::Error::other(format!(
+            "the leader tried to publish the topology {during}: {:?}",
+            news?
+        )));
+    }
+    Ok(())
+}
+
+/// The leader's commits of a partition topology are refused, so its first try fails and it has
+/// every node rehearse the publication. One node is partitioned while it is asked, for less time
+/// than it takes to lose it, so the question ends with its link and no input of the publication
+/// changes. The leader makes no other try until the node, reachable again, has answered the question
+/// asked anew. That try fails too, and then nothing but a changed input allows another: the leader
+/// stays quiet although commits would succeed again, until the node restarts. The node's new run
+/// allows the try that publishes.
+async fn publication_rehearsal_plan(
+    trace: SemanticTrace,
+    faults: mpsc::Sender<FaultRequest>,
+    pauses: ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+) -> io::Result<()> {
+    let coordinator = host_name(&leader)?;
+    let held = NODES
+        .into_iter()
+        .find(|name| *name != coordinator)
+        .assured("two of the three simulated nodes follow");
+    let node: ClusterNodeName = held.parse().assured("the simulated follower is named");
+    let domain = domain();
+    for (reader, partitions) in [("first_reader", 12), ("second_reader", 16)] {
+        pauses.report_topic_partitions(
+            domain.clone(),
+            reader.parse().assured("the simulated reader is named"),
+            NonZeroU32::new(partitions).assured("both simulated topics have partitions"),
+        );
+    }
+    pauses.refuse_partition_topology_commits(domain.clone());
+    pauses.hold_partition_observation_pass(domain.clone());
+    let client = ready(coordinator).await?;
+    let session = ready(coordinator).await?;
+    command(&client, "CREATE UNPACED DOMAIN replay_domain;").await?;
+    client.set_domain(Some(domain.clone())).await;
+    command(&client, "BEGIN;").await?;
+    command(&client, INHERITED_GRAPH).await?;
+    command(&client, "COMMIT;").await?;
+    command(&client, "START;").await?;
+    timeout(
+        READY,
+        pauses.wait_for_partition_observation_pass_hold(&domain),
+    )
+    .await
+    .map_err(|_| io::Error::other("the leader never looked at the domain's topics"))?;
+    sleep(QUIET).await;
+
+    let question = HeldDomainQuestion::PublicationRehearsal;
+    pauses.pause_domain_question_on(node.clone(), domain.clone(), question);
+    pauses.release_partition_observation_pass(&domain);
+    let first = timeout(READY, next_publication_news(&session))
+        .await
+        .map_err(|_| io::Error::other("the leader never tried to publish the topology"))??;
+    assert_eq!(first, PublicationNews::Failed, "the commit is refused");
+    timeout(
+        READY,
+        pauses.wait_for_domain_question_pause(&node, &domain, question),
+    )
+    .await
+    .map_err(|_| io::Error::other("the leader never asked a follower to rehearse"))?;
+    trace.record(
+        "observer",
+        format!("the first try failed and {held} is asked to rehearse it"),
+    );
+
+    // A follower that hears nothing from its leader runs a pre-vote each time its election timeout
+    // passes. After the repair the leader grants the first such pre-vote that reaches it, unless its
+    // own append reached the follower before. The follower would then lead, start the tries afresh
+    // and report them on its own node, so the node that is cut off does not campaign.
+    let observer = pauses.consensus_observer(&leader);
+    let tenure = observer.current_leader_tenure();
+    pauses.withhold_consensus_elections(&node);
+    request(&faults, Fault::Partition(held)).await?;
+    pauses.release_domain_question_pause(&node, &domain, question);
+    expect_no_publication(
+        &session,
+        DRAIN_PARTITION,
+        "while a node that rehearses it was out of reach",
+    )
+    .await?;
+    request(&faults, Fault::Repair(held)).await?;
+    let second = timeout(READY, next_publication_news(&session))
+        .await
+        .map_err(|_| io::Error::other("a rehearsal that fits allowed no further try"))??;
+    assert_eq!(
+        second,
+        PublicationNews::Failed,
+        "the commit is refused again"
+    );
+    trace.record(
+        "observer",
+        format!("{held} answered once it was reachable again, and the second try failed"),
+    );
+
+    pauses.accept_partition_topology_commits(&domain);
+    expect_no_publication(
+        &session,
+        QUIET,
+        "a third time on the inputs that failed twice",
+    )
+    .await?;
+    assert_eq!(
+        observer.current_leader_tenure(),
+        tenure,
+        "one leader made both tries and then stayed quiet"
+    );
+    request(&faults, Fault::Crash(held)).await?;
+    request(&faults, Fault::Restart(held)).await?;
+    // The node's new run may win the next term as it joins, and a try can meet the node while it
+    // still joins. So this waits for the committed topology, whoever leads and however many tries
+    // that takes.
+    let mut schedules = observer.subscribe_schedule();
+    let published = async {
+        loop {
+            consume_budget().await;
+            let current = observer.current_schedule().await;
+            if let Some(scheduled) = current.domain(&domain)
+                && !scheduled.schedule.partition_topology.sources.is_empty()
+            {
+                return io::Result::Ok(());
+            }
+            schedules.changed().await.map_err(io::Error::other)?;
+        }
+    };
+    timeout(READY, published)
+        .await
+        .map_err(|_| io::Error::other("the node's new run never let the topology through"))??;
+    trace.record(
+        "observer",
+        format!("the restart of {held} let the topology be published"),
+    );
+    Ok(())
+}
+
 const RETIREMENT_DOMAIN: &str = "retire_domain";
 
 /// Longer than the whole simulated run, so no cadence can retire the transition: only the owners'
@@ -5336,7 +5683,44 @@ fn host_name(node: &ClusterNodeName) -> io::Result<&'static str> {
 
 async fn publish(client: &Client, key: i64) -> io::Result<()> {
     let producer = open_event_producer(client).await?;
-    let outcome = send_event(&producer, key).await?;
+    publish_through(&producer, key).await
+}
+
+/// Publishes `key` soon after the repair of a partition, through a node that may still hold a
+/// producer link the partition broke.
+///
+/// The simulated network does not repeat a lost segment, so a link that lost one stays silent. The
+/// node ends that link at its silence limit, refuses an open that waited on it, attaches nothing,
+/// and says that opening again may succeed. This client opens again, as the contract allows. Any
+/// other refusal fails the run.
+async fn publish_after_repair(client: &Client, key: i64) -> io::Result<()> {
+    let producer = timeout(READY, async {
+        loop {
+            consume_budget().await;
+            let report = match try_open_event_producer(client).await {
+                Ok(producer) => return Ok(producer),
+                Err(report) => report,
+            };
+            let ClientError::ProducerRefused {
+                refusal: ClientProducerRefusal::EndpointUnavailable,
+                ..
+            } = report.current_context()
+            else {
+                return Err(io::Error::other(report.into_error()));
+            };
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        io::Error::other("the ingestor's node never answered an open after the repair")
+    })??;
+    publish_through(&producer, key).await
+}
+
+/// Sends one event with `key` through `producer` and requires that it completes.
+async fn publish_through(producer: &Producer, key: i64) -> io::Result<()> {
+    let outcome = send_event(producer, key).await?;
     if outcome != ProducerOutcome::Completed {
         return Err(io::Error::other(format!(
             "the producer did not confirm the batch: {outcome:?}"
@@ -5347,6 +5731,13 @@ async fn publish(client: &Client, key: i64) -> io::Result<()> {
 
 /// A producer of the graph's `ingest` ingestor through `client`'s session.
 async fn open_event_producer(client: &Client) -> io::Result<Producer> {
+    try_open_event_producer(client)
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))
+}
+
+/// One open of a producer of the graph's `ingest` ingestor through `client`'s session.
+async fn try_open_event_producer(client: &Client) -> error_stack::Result<Producer, ClientError> {
     let limits = ClientProducerLimits {
         batches: NonZeroU32::MIN,
         bytes: NonZeroU64::new(65_536).assured("the test permits one small Arrow batch"),
@@ -5362,10 +5753,7 @@ async fn open_event_producer(client: &Client) -> io::Result<Producer> {
     let name = "ingest"
         .parse()
         .assured("the fixture ingestor name is valid");
-    client
-        .open_ingestor(domain(), name, fields, limits)
-        .await
-        .map_err(|report| io::Error::other(report.into_error()))
+    client.open_ingestor(domain(), name, fields, limits).await
 }
 
 /// Sends one event with `key` through `producer` and returns what became of it.

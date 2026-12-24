@@ -120,7 +120,7 @@ impl StateReplicationBenchmark {
             },
         );
         let branch_lru = runtime
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 &domain,
                 RuntimeStateKind::BranchLru,
                 ModelKind::Deduplicator,
@@ -140,7 +140,7 @@ impl StateReplicationBenchmark {
             .assured("a benchmark branch key names one field");
             branch_checkpoints.push(
                 runtime
-                    .state_placement_for_unit(
+                    .owner_state_placement_for_unit(
                         &domain,
                         RuntimeStateKind::Deduplicator,
                         ModelKind::Deduplicator,
@@ -316,6 +316,14 @@ impl StateOwner for InProcessStateOwner {
         self.requests.fetch_add(1, AtomicOrdering::Relaxed);
         Ok(self.runtime.branch_checkpoint_listing(lifecycle, after))
     }
+
+    /// No interconnect joins the two runtimes, so nothing carries an acknowledgement.
+    fn acknowledge(
+        &self,
+        _placement: &RuntimeStatePlacement,
+        _revision: nervix_models::CheckpointRevision,
+    ) {
+    }
 }
 
 impl ReplicaCatchUpBenchmark {
@@ -349,7 +357,7 @@ impl ReplicaCatchUpBenchmark {
             );
         }
         let branch_lru = owner
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 &domain,
                 RuntimeStateKind::BranchLru,
                 ModelKind::Deduplicator,
@@ -368,7 +376,7 @@ impl ReplicaCatchUpBenchmark {
             )])
             .assured("a benchmark branch key names one field");
             let placement = owner
-                .state_placement_for_unit(
+                .owner_state_placement_for_unit(
                     &domain,
                     RuntimeStateKind::Deduplicator,
                     ModelKind::Deduplicator,
