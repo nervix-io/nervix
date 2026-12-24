@@ -1,8 +1,8 @@
 //! What becomes of a processor unit and of the state it keeps, as the unit's branches need to know.
 //!
 //! Layer: data plane.
-//! - **Owns.** The courses a unit can be on, and the publication that takes a course from the unit's
-//!   handle to its branches.
+//! - **Owns.** The courses a unit can be on, the publication that takes a course from the unit's
+//!   handle to its branches, and which changes of it a branch waits for.
 //! - **Depends on.** The vocabulary's kinds, and which of them start results as time passes.
 //! - **Must not know.** Which change a unit is part of, who decided it, or what a processor does with
 //!   a course.
@@ -71,5 +71,63 @@ impl UnitCourse {
     /// The course the unit is on, marked as seen, so the branch wakes only for a later one.
     pub(in crate::runtime) fn observe(unit: &mut watch::Receiver<Self>) -> Self {
         *unit.borrow_and_update()
+    }
+}
+
+/// The course of its unit, as one branch follows it.
+///
+/// A reorderer releases the rows it holds as soon as their key ends, so its branch waits for every
+/// change. Any other branch reads the course as it acts, and waits for a change only while its unit
+/// does not run on, when results it leaves can become its own again.
+pub(in crate::runtime) struct BranchCourse {
+    unit: watch::Receiver<UnitCourse>,
+    /// The course the branch read last.
+    latest: UnitCourse,
+    /// Whether the unit's handle can still publish a change. A context without a unit, as a test
+    /// builds, has no publisher, and its course never changes.
+    is_published: bool,
+    waits_for_every_change: bool,
+}
+
+impl BranchCourse {
+    /// The course a branch of a unit of `kind` follows, whose handle publishes it to `unit`.
+    pub(in crate::runtime) fn follow(
+        mut unit: watch::Receiver<UnitCourse>,
+        kind: ModelKind,
+    ) -> Self {
+        let latest = UnitCourse::observe(&mut unit);
+        Self {
+            unit,
+            latest,
+            is_published: true,
+            waits_for_every_change: kind == ModelKind::Reorderer,
+        }
+    }
+
+    /// The course the branch read last.
+    pub(in crate::runtime) fn latest(&self) -> UnitCourse {
+        self.latest
+    }
+
+    /// Reads the course the unit is on now, as the branch does when it acts. A change it finds still
+    /// wakes a branch that waits for one.
+    pub(in crate::runtime) fn read(&mut self) -> UnitCourse {
+        self.latest = UnitCourse::current(&self.unit);
+        self.latest
+    }
+
+    /// Whether the branch waits for the next change beside its other events.
+    pub(in crate::runtime) fn awaits_change(&self) -> bool {
+        self.is_published && (self.waits_for_every_change || self.latest != UnitCourse::RunsOn)
+    }
+
+    /// Waits for the next change and reads it, or answers nothing once no change can come any more.
+    pub(in crate::runtime) async fn changed(&mut self) -> Option<UnitCourse> {
+        if self.unit.changed().await.is_err() {
+            self.is_published = false;
+            return None;
+        }
+        self.latest = UnitCourse::observe(&mut self.unit);
+        Some(self.latest)
     }
 }

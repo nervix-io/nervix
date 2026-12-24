@@ -790,7 +790,7 @@ use test_fixtures::{
 pub(crate) use test_fixtures::{FilledCpuPlace, single_worker_executor};
 #[cfg(all(test, feature = "shuttle"))]
 pub(crate) use test_fixtures::{RowHolder, picked};
-pub(in crate::runtime) use unit_course::UnitCourse;
+pub(in crate::runtime) use unit_course::{BranchCourse, UnitCourse};
 pub(in crate::runtime) use vm_compile::{
     CompiledEmitterFilterMapProgram, CompiledParametrizationProgram, EmitterHeaders, KeyPartErrors,
     KeyProjectionKind, MaterializedFieldInterest, MaterializedLookupKeyMode,

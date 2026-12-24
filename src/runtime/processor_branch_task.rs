@@ -1449,16 +1449,9 @@ async fn run_processor_branch_task(
     let ProcessorRuntimeContext {
         runtime_handle,
         domain,
-        mut course,
+        course,
     } = context;
-    // What becomes of the unit, as this branch read it last. A reorderer releases the rows it holds
-    // as soon as their key ends, so it waits for every change. Any other branch reads the course as
-    // it acts, and waits for a change only while its unit does not run on, when results it leaves
-    // can become its own again. A context without a unit, as a test builds, has no publisher, and
-    // its course never changes.
-    let mut on_course = UnitCourse::observe(&mut course);
-    let mut course_is_published = true;
-    let follows_every_course = branch.owner.node.kind == ModelKind::Reorderer;
+    let mut course = BranchCourse::follow(course, branch.owner.node.kind);
     let mut force_flush = nervix_primitives::expect_lint!(
         nervix::lifecycle_call,
         "branch task startup registers and retains its exact force-flush participant before \
@@ -1529,7 +1522,7 @@ async fn run_processor_branch_task(
         if !ownership_frozen
             && (buffer_deadline_due
                 || branch
-                    .next_deadline(on_course)
+                    .next_deadline(course.latest())
                     .is_some_and(|deadline| deadline <= now))
         {
             // What a timer releases is the unit's work from here on, unless the unit froze since the
@@ -1539,7 +1532,7 @@ async fn run_processor_branch_task(
             };
             // Read once the work counts: the unit's course can have changed since the branch read it,
             // and whoever changed it reads the unit's work only afterwards.
-            on_course = UnitCourse::current(&course);
+            let on_course = course.read();
             beside_commands!(commands, branch, events, now, |node| {
                 branch.tick_processor(node, on_course, &execution_snapshot)
             });
@@ -1554,7 +1547,7 @@ async fn run_processor_branch_task(
             None
         } else {
             branch
-                .next_deadline(on_course)
+                .next_deadline(course.latest())
                 .map(|deadline| domain_clock.deadline_at(deadline))
         };
         let buffer_deadlines = if ownership_frozen {
@@ -1579,9 +1572,7 @@ async fn run_processor_branch_task(
         // participant answered this one. A frozen branch that still holds output is about to thaw
         // and answers once it has.
         let takes_force_flush =
-            branch.processor_takes_force_flush(&processor, ownership_frozen, on_course);
-        let awaits_course =
-            course_is_published && (follows_every_course || on_course != UnitCourse::RunsOn);
+            branch.processor_takes_force_flush(&processor, ownership_frozen, course.latest());
         nervix_primitives::select! {
             biased;
             command = commands.recv() => {
@@ -1606,15 +1597,10 @@ async fn run_processor_branch_task(
                     }
                 }
             }
-            changed = course.changed(), if awaits_course => {
-                if changed.is_err() {
-                    course_is_published = false;
-                    continue;
-                }
-                on_course = UnitCourse::observe(&mut course);
+            changed = course.changed(), if course.awaits_change() => {
                 // A frozen branch takes no event; its handoff's finalizing flush releases what it
                 // holds instead.
-                if on_course == UnitCourse::Ends && !ownership_frozen {
+                if changed == Some(UnitCourse::Ends) && !ownership_frozen {
                     beside_commands!(commands, branch, events, now, |node| {
                         branch.release_processor_held_rows(node, &execution_snapshot)
                     });
@@ -1632,7 +1618,7 @@ async fn run_processor_branch_task(
                 branch.open_held_rows(&processor);
                 // Under a key that ended meanwhile, the rows leave now. A frozen branch leaves them
                 // to its handoff's finalizing flush, as for the end itself above.
-                if on_course == UnitCourse::Ends && !ownership_frozen {
+                if course.latest() == UnitCourse::Ends && !ownership_frozen {
                     beside_commands!(commands, branch, events, now, |node| {
                         branch.release_processor_held_rows(node, &execution_snapshot)
                     });
@@ -1671,7 +1657,7 @@ async fn run_processor_branch_task(
                         });
                         // Under an ended key nothing holds rows back for an order that no longer
                         // applies: the batch leaves while it still counts as work in motion.
-                        if on_course == UnitCourse::Ends {
+                        if course.latest() == UnitCourse::Ends {
                             beside_commands!(commands, branch, events, now, |node| {
                                 branch.release_processor_held_rows(node, &execution_snapshot)
                             });
@@ -1729,7 +1715,7 @@ async fn run_processor_branch_task(
                 }
                 let now = flush_snapshot.now();
                 // The flush the branch owes counts as its work until it completes below.
-                on_course = UnitCourse::current(&course);
+                let on_course = course.read();
                 let flushed = beside_commands!(commands, branch, events, now, |node| {
                     branch.force_flush_processor(node, on_course, &flush_snapshot)
                 });
@@ -1822,9 +1808,7 @@ async fn run_processor_branch_task(
     if let Some(snapshot) = &finalization_snapshot {
         // Read again: a change publishes what becomes of the unit before it stops the unit's
         // branches, and the stop can be taken before the loop saw the course.
-        branch
-            .force_flush(UnitCourse::current(&course), snapshot)
-            .await;
+        branch.force_flush(course.read(), snapshot).await;
     }
     if let Some(ProcessorBranchStopMode::Evict) = &stop_mode {
         branch.evict().await;
