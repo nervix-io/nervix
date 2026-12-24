@@ -228,11 +228,7 @@ impl DeduplicatorUnit {
 
     /// Ends the branch of `key` in `mode`, outside any removal.
     async fn stop(&mut self, key: &Option<BranchKey>, mode: ProcessorBranchStopMode) {
-        let slot = self
-            .stepped
-            .parts
-            .remove(key)
-            .assured("the branch runs");
+        let slot = self.stepped.parts.remove(key).assured("the branch runs");
         let task = slot.live().assured("the branch runs");
         stop_processor_branch_task(
             &self.stepped.context.domain,

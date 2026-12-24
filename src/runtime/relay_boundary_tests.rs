@@ -2108,4 +2108,4 @@ mod channel_tests;
 pub(super) mod following_tests;
 
 #[path = "relay_branch_readers_tests.rs"]
-mod branch_readers_tests;
+pub(super) mod branch_readers_tests;

@@ -43,7 +43,9 @@ fn reader_ended() -> AckOutcome {
 }
 
 /// A processor's unit reads `orders`, and each of its branches will read for itself.
-fn unit_reading(relays: &TenantRelays) -> RelayBranchReaders {
+pub(in crate::runtime::relay_boundary) fn unit_reading(
+    relays: &TenantRelays,
+) -> RelayBranchReaders {
     relays.orders.fanout.register_branch_readers(
         &test_reader("scorer"),
         AckMode::Attached,
@@ -52,19 +54,31 @@ fn unit_reading(relays: &TenantRelays) -> RelayBranchReaders {
 }
 
 /// The task of the branch `name` in its lifetime `incarnation` begins to read.
-fn branch_reading(unit: &RelayBranchReaders, name: &str, incarnation: u64) -> RelayBranchFanIn {
+pub(in crate::runtime::relay_boundary) fn branch_reading(
+    unit: &RelayBranchReaders,
+    name: &str,
+    incarnation: u64,
+) -> RelayBranchFanIn {
     unit.attach(part_read(unit, name, incarnation))
 }
 
 /// The part that the task of the branch `name` in its lifetime `incarnation` reads.
-fn part_read(unit: &RelayBranchReaders, name: &str, incarnation: u64) -> PartUse {
+pub(in crate::runtime::relay_boundary) fn part_read(
+    unit: &RelayBranchReaders,
+    name: &str,
+    incarnation: u64,
+) -> PartUse {
     unit.part_of(&tenant(name), incarnation)
         .expect("the partition is installed here")
 }
 
 /// Puts a batch of `name` that carries `value` into `part`, which has a free place, as the relay's
 /// owner does.
-fn put(part: &PartUse, name: &str, value: i64) -> AckCompletion {
+pub(in crate::runtime::relay_boundary) fn put(
+    part: &PartUse,
+    name: &str,
+    value: i64,
+) -> AckCompletion {
     let part = part.part();
     let TryTake::Reserved(turn) = part.try_take_turn() else {
         panic!("the branch {name} has a free place for {value}");

@@ -1621,5 +1621,9 @@ mod reroute_tests;
 mod branch_following_shuttle_tests;
 
 #[cfg(all(test, feature = "shuttle"))]
+#[path = "relay_branch_readers_shuttle_tests.rs"]
+mod branch_readers_shuttle_tests;
+
+#[cfg(all(test, feature = "shuttle"))]
 #[path = "relay_boundary_hold_shuttle_tests.rs"]
 mod hold_shuttle_tests;

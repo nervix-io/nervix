@@ -57,10 +57,24 @@ impl ProcessorFeed {
         places: usize,
         partitioning: RelayPartitioning,
     ) -> Self {
+        let parametrizer = named::<ParametrizerName>("by_tenant");
+        Self::parametrized(runtime, domain, &parametrizer, relay, places, partitioning)
+    }
+
+    /// A relay with `places` places for every branch of `parametrizer`, which `partitioning`
+    /// divides.
+    pub(in crate::runtime) fn parametrized(
+        runtime: &Runtime,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        relay: &RelayName,
+        places: usize,
+        partitioning: RelayPartitioning,
+    ) -> Self {
         let fanout = RelayBoundaryFanout::parametrized_with_capacity(
             runtime,
             domain,
-            &named::<ParametrizerName>("by_tenant"),
+            parametrizer,
             relay,
             nonzero_capacity(places),
         );

@@ -487,3 +487,7 @@ impl BranchTemplate {
         self.owner.node.kind == ModelKind::WasmProcessor || self.parametrizer.is_none()
     }
 }
+
+#[cfg(test)]
+#[path = "waiting_input_tests.rs"]
+mod tests;

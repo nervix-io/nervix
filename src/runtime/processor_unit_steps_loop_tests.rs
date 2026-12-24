@@ -338,6 +338,7 @@ async fn a_reset_held_past_the_lifecycle_snapshot_interval_leaves_its_unit_takin
     let snapshot_interval = Duration::from_millis(20);
     let directory = tempfile::tempdir().expect("the state directory opens");
     let (runtime, domain) = wasm_unit_runtime(&fixture, snapshot_interval, &directory);
+    attach_loopback_cluster(&runtime, &named::<ClusterNodeName>("node-1")).await;
     let partition = parametrize(&mut fixture, &runtime, &domain);
     let [alpha, beta, gamma] =
         ["alpha", "beta", "gamma"].map(|name| string_branch_key("tenant", name));

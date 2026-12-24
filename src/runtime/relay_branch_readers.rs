@@ -393,15 +393,6 @@ impl RelayBranchFanIn {
         self.inbox.unread.poll_look(None, cx)
     }
 
-    /// Polls one batch while keeping quiesce accounting continuous across the take.
-    pub(super) fn poll_recv_with_quiesce(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-        counters: Option<&Arc<NodeQuiesceCounters>>,
-    ) -> std::task::Poll<Option<(RelayRecordBatch, Option<NodeQuiesceWorkGuard>)>> {
-        self.inbox.unread.poll_take_with_quiesce(cx, counters)
-    }
-
     /// Tries one batch while keeping quiesce accounting continuous across the take.
     pub(super) fn try_recv_with_quiesce(
         &mut self,

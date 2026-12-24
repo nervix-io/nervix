@@ -18,7 +18,7 @@ use std::task::{Context, Poll, Waker};
 
 use super::{
     branch_inputs::WaitingLook,
-    waiting_input::{Attention, OpeningTurn, WaitingInput},
+    waiting_input::{Attention, BranchOpening, OpeningProgress, OpeningTurn, WaitingInput},
     *,
 };
 use crate::runtime::test_fixtures::processor_feed::ProcessorFeed;
@@ -46,6 +46,26 @@ impl SteppedUnit {
         let template = Arc::new(junction_branch_template("route_orders", "orders"));
         let parts = ProcessorParts::new(runtime, domain, &template);
         let inputs = vec![orders.input(&template.owner)];
+        let context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
+        Self::new(context, template, parts, inputs)
+    }
+
+    /// The unit of the junction `route_orders`, parametrized by tenant, which reads `feeds` and has no
+    /// branch yet. The test has installed the partition of `by_tenant` on this node.
+    pub(in crate::runtime) fn of_tenant_junction(
+        runtime: &Runtime,
+        domain: &DomainName,
+        feeds: &[&ProcessorFeed],
+    ) -> Self {
+        let template = Arc::new(BranchTemplate {
+            parametrizer: Some(named("by_tenant")),
+            ..junction_branch_template("route_orders", "orders")
+        });
+        let parts = ProcessorParts::new(runtime, domain, &template);
+        let mut inputs = Vec::new();
+        for feed in feeds {
+            inputs.push(feed.input(&template.owner));
+        }
         let context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
         Self::new(context, template, parts, inputs)
     }
@@ -96,6 +116,55 @@ impl SteppedUnit {
             .unit_quiesce_counters(&self.context.domain, self.template.owner.clone())
     }
 
+    /// The oldest batch that waits with the unit and that its look has not passed.
+    pub(super) fn found(&self) -> Option<FoundInput> {
+        let polled = self
+            .relays
+            .poll_waiting(&self.look, &Context::from_waker(Waker::noop()));
+        match polled {
+            Poll::Ready(found) => found,
+            Poll::Pending => None,
+        }
+    }
+
+    fn input(&self) -> WaitingInput<'_> {
+        WaitingInput {
+            context: &self.context,
+            template: &self.template,
+            relays: &self.relays,
+        }
+    }
+
+    /// Decides about `found` as the unit's loop does while no reset runs and the unit claims no key.
+    pub(super) fn attend(&self, found: &FoundInput) -> Attention {
+        self.input()
+            .attend(&self.parts, &self.steps, None, None, found)
+    }
+
+    /// Begins to open the branch of `found`, which the unit accepts now.
+    pub(super) fn open(&self, found: FoundInput) -> BranchOpening {
+        let accepted_at = self
+            .clock
+            .snapshot()
+            .assured("the test keeps the domain running while it opens a branch")
+            .now();
+        self.input().open(&self.parts, found, accepted_at)
+    }
+
+    /// Goes on with an `opening` that waited for `progress`.
+    pub(super) async fn go_on(
+        &mut self,
+        opening: BranchOpening,
+        progress: OpeningProgress,
+    ) -> OpeningTurn {
+        let input = WaitingInput {
+            context: &self.context,
+            template: &self.template,
+            relays: &self.relays,
+        };
+        input.go_on(&mut self.parts, opening, progress).await
+    }
+
     /// Looks after every batch that waits with the unit now, as the unit's loop does when it has
     /// nothing else to do: a branch that may read begins to, and a missing branch is opened. A unit
     /// whose steps pause its input looks after none.
@@ -103,35 +172,19 @@ impl SteppedUnit {
         if self.steps.pauses_input() {
             return;
         }
-        loop {
+        while let Some(found) = self.found() {
             nervix_primitives::task::consume_budget().await;
-            let polled = self
-                .relays
-                .poll_waiting(&self.look, &Context::from_waker(Waker::noop()));
-            let Poll::Ready(Some(found)) = polled else {
-                return;
-            };
-            let input = WaitingInput {
-                context: &self.context,
-                template: &self.template,
-                relays: &self.relays,
-            };
-            match input.attend(&self.parts, &self.steps, None, None, &found) {
+            match self.attend(&found) {
                 Attention::Settled => {}
                 Attention::NoClaimFree => {
                     panic!("only a unit that claims keys runs out of claims")
                 }
                 Attention::Unopened => {
-                    let accepted_at = self
-                        .clock
-                        .snapshot()
-                        .assured("the test keeps the domain running while it opens a branch")
-                        .now();
-                    let mut opening = input.open(&self.parts, found.clone(), accepted_at);
+                    let mut opening = self.open(found.clone());
                     loop {
                         nervix_primitives::task::consume_budget().await;
                         let progress = opening.progress().await;
-                        match input.go_on(&mut self.parts, opening, progress).await {
+                        match self.go_on(opening, progress).await {
                             OpeningTurn::GoesOn(next) => opening = next,
                             OpeningTurn::Over(_) => break,
                             OpeningTurn::Superseded(_) => {
@@ -142,9 +195,39 @@ impl SteppedUnit {
                         }
                     }
                 }
-                Attention::TaskEnded => input.end_unavailable(&mut self.parts, &found).await,
+                Attention::TaskEnded => {
+                    let input = WaitingInput {
+                        context: &self.context,
+                        template: &self.template,
+                        relays: &self.relays,
+                    };
+                    input.end_unavailable(&mut self.parts, &found).await;
+                }
             }
             self.look.pass(&found);
+        }
+    }
+
+    /// Goes on looking after input until `done` ends: after every batch that begins to wait with the
+    /// unit, and after everything that waits each time the partition's table changed. The unit follows
+    /// none of the table's decisions itself.
+    #[cfg(feature = "shuttle")]
+    pub(in crate::runtime) async fn look_after_input_until<T>(
+        &mut self,
+        done: impl Future<Output = T>,
+    ) -> T {
+        let mut done = std::pin::pin!(done);
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            drop(self.parts.take_decisions());
+            self.look_after_input().await;
+            let waits = std::future::poll_fn(|cx| self.relays.poll_waiting(&self.look, cx));
+            nervix_primitives::select! {
+                biased;
+                ended = &mut done => return ended,
+                () = self.parts.changed() => self.look.start_over(),
+                _found = waits => {}
+            }
         }
     }
 

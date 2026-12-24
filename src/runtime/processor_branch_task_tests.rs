@@ -23,8 +23,7 @@ use nervix_primitives::{
 use super::*;
 use crate::{
     runtime::{
-        parametrizer_partition::BranchTableView,
-        processor_branch_task::stepped_unit::SteppedUnit,
+        parametrizer_partition::BranchTableView, processor_branch_task::stepped_unit::SteppedUnit,
         processor_wasm_state_reset::processor_reset_target_keys,
         scheduled_node::ScheduledNodeHandoffError, test_fixtures::processor_feed::ProcessorFeed,
     },
@@ -1138,7 +1137,10 @@ async fn processor_handoff_drains_ready_batches_from_every_input() {
     let parts = ProcessorParts::over_test_partition(&runtime, &domain, &template.owner);
     let orders = ProcessorFeed::of_tenants(&runtime, &domain, &orders, 1);
     let returns = ProcessorFeed::of_tenants(&runtime, &domain, &returns, 1);
-    let inputs = vec![orders.input(&template.owner), returns.input(&template.owner)];
+    let inputs = vec![
+        orders.input(&template.owner),
+        returns.input(&template.owner),
+    ];
     let acme = string_branch_key("tenant", "acme");
     let beta = string_branch_key("tenant", "beta");
     orders
@@ -1732,9 +1734,7 @@ mod waiting_for_required_state {
         /// Hands the branch one message and returns what its source hears about it.
         async fn hand(&self, value: i64) -> AckCompletion {
             let (acks, completion) = AckSet::root();
-            self.incoming
-                .publish(valued_batch(None, value, acks))
-                .await;
+            self.incoming.publish(valued_batch(None, value, acks)).await;
             completion
         }
     }
