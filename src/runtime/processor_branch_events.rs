@@ -80,7 +80,8 @@ impl CheckpointsWithoutLiveState {
                 backup_cut: false,
                 ownership_handoff: false,
             },
-            // A checkpoint after a WASM callback already holds its guest state.
+            // A WASM guest saves after every callback, so the newest save holds what each finished
+            // callback did.
             ModelKind::WasmProcessor => Self {
                 backup_cut: true,
                 ownership_handoff: false,
@@ -463,10 +464,11 @@ impl BranchCommands {
         }
     }
 
-    /// How the branch stops once it takes `mode`. A handoff captures the domain time it finalizes
-    /// at now, and a branch that lost its clock detaches instead of handing off.
+    /// How the branch stops once it takes `mode`. A branch that hands over, to a reset too,
+    /// captures the domain time it finalizes at now, and one that lost its clock detaches instead.
     pub(super) fn stop(&self, branch: &BranchRuntime, mode: ProcessorBranchStopMode) -> BranchStop {
-        let ProcessorBranchStopMode::Handoff(_) = &mode else {
+        let (ProcessorBranchStopMode::Handoff(_) | ProcessorBranchStopMode::Reset(_)) = &mode
+        else {
             return BranchStop::ending(mode);
         };
         match branch.domain_clock.snapshot() {

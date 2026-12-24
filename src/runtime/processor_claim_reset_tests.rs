@@ -173,16 +173,16 @@ impl CountingUnit {
             .expect("the processor's unit has a published state identity")
     }
 
-    /// How many batches the last checkpoint of `key` counted in the generation this node runs
-    /// under, once the key's guest saved one there.
+    /// How many batches the guest of `key` had counted when it saved last, in the generation this
+    /// node runs under, or `None` while no branch of the key runs in that generation.
     fn counted(&self, key: &BranchKey) -> Option<u64> {
-        let stored = self
-            .unit
-            .runtime
-            .stored_runtime_state_snapshot(&self.guest_placement(key))
-            .expect("the state store reads the guest's checkpoint")?;
-        let batches = stored
-            .payload
+        let states = &self.unit.runtime.inner.replicated_wasm_processor_states;
+        let state = states.get(&self.guest_placement(key))?.clone();
+        let saved = state
+            .newest_save()
+            .expect("the key's branch has not left the unit")?;
+        let batches = saved
+            .bytes()
             .try_into()
             .expect("the counting guest saves one 64-bit count");
         Some(u64::from_le_bytes(batches))

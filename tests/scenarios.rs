@@ -263,7 +263,6 @@ mod held_memory;
 mod http_transport;
 mod iceberg_delivery;
 mod inferencer_describe;
-mod inferencer_state_benchmark;
 mod ingestion_time;
 mod ingestor_instances;
 mod ingestor_intake;
@@ -336,6 +335,7 @@ mod session_settings;
 mod session_tls;
 mod standalone_transaction;
 mod start_placement;
+mod state_benchmark;
 mod state_changes;
 mod storage_keys;
 mod storage_keys_metadata;
@@ -10392,81 +10392,16 @@ async fn when_runtime_state_replicas_take_offers_again(world: &mut ScenarioWorld
     world.fault_injection.accept_state_replica_offers();
 }
 
-#[when("WASM guest-state checkpoints fail to reach stable storage on every node")]
-async fn when_wasm_checkpoints_fail_to_reach_stable_storage(world: &mut ScenarioWorld) {
-    world.fault_injection.fail_wasm_checkpoint_storage();
+/// Every node's disk holds back the snapshots of branch-local runtime state, as one does that
+/// takes no writes for a while without failing any.
+#[when("runtime state snapshots wait for stable storage on every node")]
+async fn when_runtime_state_snapshots_wait_for_stable_storage(world: &mut ScenarioWorld) {
+    world.fault_injection.hold_branch_state_writes();
 }
 
-#[when("WASM guest-state checkpoints reach stable storage again on every node")]
-async fn when_wasm_checkpoints_reach_stable_storage_again(world: &mut ScenarioWorld) {
-    world.fault_injection.restore_wasm_checkpoint_storage();
-}
-
-/// The checkpoint window of one WASM processor in the scenario's domain that a pause selects.
-struct WasmCheckpointPauseTarget {
-    domain: nervix_models::DomainName,
-    processor: nervix_models::ModelName,
-    window: nervix_server::WasmCheckpointWindow,
-}
-
-impl WasmCheckpointPauseTarget {
-    fn of(world: &ScenarioWorld, processor: &str, window: &str) -> Self {
-        let domain = nervix_models::DomainName::try_from(world.domain.as_str())
-            .expect("the scenario domain must be valid");
-        let processor = nervix_models::ModelName::try_from(processor)
-            .expect("the scenario WASM processor name must be valid");
-        let window = window
-            .parse::<nervix_server::WasmCheckpointWindow>()
-            .unwrap_or_else(|_| panic!("unknown WASM checkpoint window '{window}'"));
-        Self {
-            domain,
-            processor,
-            window,
-        }
-    }
-}
-
-#[given(expr = "the next guest-state checkpoint of WASM processor {string} pauses {word}")]
-#[when(expr = "the next guest-state checkpoint of WASM processor {string} pauses {word}")]
-async fn when_next_wasm_checkpoint_pauses(
-    world: &mut ScenarioWorld,
-    processor: String,
-    window: String,
-) {
-    let target = WasmCheckpointPauseTarget::of(world, &processor, &window);
-    world
-        .fault_injection
-        .pause_wasm_checkpoint(target.domain, target.processor, target.window);
-}
-
-#[then(expr = "a guest-state checkpoint of WASM processor {string} is held {word}")]
-async fn then_wasm_checkpoint_is_held(
-    world: &mut ScenarioWorld,
-    processor: String,
-    window: String,
-) {
-    let target = WasmCheckpointPauseTarget::of(world, &processor, &window);
-    let reached = nervix_primitives::time::timeout(
-        Duration::from_secs(30),
-        world.fault_injection.wait_for_wasm_checkpoint_pause(
-            target.domain,
-            target.processor.clone(),
-            target.window,
-        ),
-    )
-    .await;
-    assert!(
-        reached.is_ok(),
-        "no guest-state checkpoint of WASM processor '{}' reached the armed {} window within \
-         thirty seconds",
-        target.processor.as_str(),
-        target.window.as_ref()
-    );
-}
-
-#[when("every held WASM guest-state checkpoint is released")]
-async fn when_every_held_wasm_checkpoint_is_released(world: &mut ScenarioWorld) {
-    world.fault_injection.release_all_wasm_checkpoint_pauses();
+#[when("runtime state snapshots reach stable storage again on every node")]
+async fn when_runtime_state_snapshots_reach_stable_storage_again(world: &mut ScenarioWorld) {
+    world.fault_injection.release_branch_state_writes();
 }
 
 #[when("fresh WASM reset guest initialization fails on every node")]
@@ -12957,28 +12892,34 @@ async fn place_onnx_fixture_resource_directory_at(
     resource_dir
 }
 
-#[given(expr = "an ONNX fixture resource directory {string} exists")]
-async fn given_onnx_fixture_resource_directory_exists(
-    world: &mut ScenarioWorld,
-    placeholder: String,
-) {
+/// The directory of the fixtures a scenario places without a cluster node to keep them, created
+/// with the first one.
+async fn scenario_fixture_root(world: &mut ScenarioWorld) -> PathBuf {
     if world.temp_root.is_none() {
         world.temp_root = Some(
             crate::common::runner_offload::off_the_runner(|| {
                 tempfile::Builder::new()
-                    .prefix("nervix-inference-fixtures-")
+                    .prefix("nervix-scenario-fixtures-")
                     .tempdir()
                     .expect("the scenario owns its fixture root")
             })
             .await,
         );
     }
-    let base_dir = world
+    world
         .temp_root
         .as_ref()
         .expect("the fixture root was initialized")
         .path()
-        .to_path_buf();
+        .to_path_buf()
+}
+
+#[given(expr = "an ONNX fixture resource directory {string} exists")]
+async fn given_onnx_fixture_resource_directory_exists(
+    world: &mut ScenarioWorld,
+    placeholder: String,
+) {
+    let base_dir = scenario_fixture_root(world).await;
     place_onnx_fixture_resource_directory_at(world, base_dir, &placeholder).await;
 }
 
@@ -13377,6 +13318,39 @@ async fn given_node_has_state_counting_wasm_processor_fixture_resource_directory
     .await;
 }
 
+#[given(expr = "a state-counting WASM processor fixture resource directory {string} exists")]
+async fn given_state_counting_wasm_processor_fixture_resource_directory_exists(
+    world: &mut ScenarioWorld,
+    placeholder: String,
+) {
+    let base_dir = scenario_fixture_root(world).await;
+    place_generated_wasm_processor_fixture_at(
+        world,
+        base_dir,
+        &placeholder,
+        state_counting_wasm_fixture("counted_events"),
+    )
+    .await;
+}
+
+#[given(
+    expr = "node {string} has state-counting WASM processor fixture that traps on a large batch \
+            in resource directory {string}"
+)]
+async fn given_node_has_trapping_state_counting_wasm_processor_fixture_resource_directory(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    placeholder: String,
+) {
+    place_generated_wasm_processor_fixture(
+        world,
+        &node_id,
+        &placeholder,
+        trapping_state_counting_wasm_fixture("counted_events"),
+    )
+    .await;
+}
+
 #[given(
     expr = "node {string} has memory-growing WASM processor fixture growing {int} MiB a batch in \
             resource directory {string}"
@@ -13399,7 +13373,7 @@ async fn given_node_has_memory_growing_wasm_processor_fixture_resource_directory
         world,
         &node_id,
         &placeholder,
-        state_counting_wasm_fixture_growing("counted_events", 4, pages),
+        growing_state_counting_wasm_fixture("counted_events", pages),
     )
     .await;
 }
@@ -13493,6 +13467,15 @@ async fn place_generated_wasm_processor_fixture(
         .cluster()
         .node_base_dir(node_id)
         .expect("node base dir should exist");
+    place_generated_wasm_processor_fixture_at(world, base_dir, placeholder, wasm).await;
+}
+
+async fn place_generated_wasm_processor_fixture_at(
+    world: &mut ScenarioWorld,
+    base_dir: PathBuf,
+    placeholder: &str,
+    wasm: Vec<u8>,
+) {
     let resource_dir = base_dir.join("fixtures").join(placeholder);
     if tokio::fs::try_exists(&resource_dir)
         .await
@@ -13939,6 +13922,28 @@ fn state_counting_wasm_fixture(output_relay: &str) -> Vec<u8> {
     state_counting_wasm_fixture_with_size(output_relay, 4)
 }
 
+fn state_counting_wasm_fixture_with_size(output_relay: &str, state_bytes: usize) -> Vec<u8> {
+    state_counting_wasm_module(output_relay, state_bytes, "")
+}
+
+/// The state-counting guest that traps on a batch larger than
+/// [`WasmLifecycleFailureFixture::LARGE_INPUT_BYTES`], after it raised its count. The instance that
+/// trapped holds a count its last successful callback never reached.
+fn trapping_state_counting_wasm_fixture(output_relay: &str) -> Vec<u8> {
+    let trap = format!(
+        "local.get $size i32.const {} i32.gt_u if unreachable end",
+        WasmLifecycleFailureFixture::LARGE_INPUT_BYTES
+    );
+    state_counting_wasm_module(output_relay, 4, &trap)
+}
+
+/// The state-counting guest that also grows its linear memory by `grow_pages` pages of 64 KiB in
+/// every batch it processes, keeping all of it for as long as it lives.
+fn growing_state_counting_wasm_fixture(output_relay: &str, grow_pages: u32) -> Vec<u8> {
+    let growth = format!("i32.const {grow_pages} memory.grow drop");
+    state_counting_wasm_module(output_relay, 4, &growth)
+}
+
 /// The state description every state-counting guest returns: one `counters` section of one
 /// required `U32` field and one row. Inspection withholds every value of a guest's state, so the
 /// row's value never reaches a read and the description can be the same for every branch.
@@ -13999,24 +14004,13 @@ fn oversized_state_description() -> Vec<u8> {
     nervix_wasm_protocol::StateDescription { sections }.encode()
 }
 
-fn state_counting_wasm_fixture_with_size(output_relay: &str, state_bytes: usize) -> Vec<u8> {
-    state_counting_wasm_fixture_growing(output_relay, state_bytes, 0)
-}
-
-/// A state-counting guest that also grows its linear memory by `grow_pages` pages of 64 KiB at the
-/// start of every batch it processes, keeping all of it for as long as it lives.
-fn state_counting_wasm_fixture_growing(
+/// The state-counting guest that saves `state_bytes` and runs `once_counted`, instructions that
+/// leave the stack as they find it, each time it raised its count.
+fn state_counting_wasm_module(
     output_relay: &str,
     state_bytes: usize,
-    grow_pages: u32,
+    once_counted: &str,
 ) -> Vec<u8> {
-    // A guest that does not grow runs no growth instruction at all, so every other state-counting
-    // fixture stays exactly as it was.
-    let growth = if grow_pages == 0 {
-        String::new()
-    } else {
-        format!("i32.const {grow_pages} memory.grow drop")
-    };
     let memory_bytes = state_bytes
         .checked_add(65536)
         .assured("the bounded fixture save fits beside its input and output buffers");
@@ -14124,13 +14118,13 @@ fn state_counting_wasm_fixture_growing(
             global.get $read_ptr)
           (func (export "nervix_init") (param i32 i32) (result i32) (i32.const 0))
           (func (export "nervix_current_domain_time_nanos") (result i64) (i64.const 0))
-          (func (export "nervix_process_batch") (param $ptr i32) (param i32) (result i32)
-            {growth}
+          (func (export "nervix_process_batch") (param $ptr i32) (param $size i32) (result i32)
             local.get $ptr call $ack_input
             global.get $count
             i32.const 1
             i32.add
             global.set $count
+            {once_counted}
             global.get $count
             i32.const 2
             i32.rem_u
@@ -20925,6 +20919,14 @@ async fn when_next_schedule_publication_fails(world: &mut ScenarioWorld, domain:
         .fail_next_schedule_publication_on_all_nodes(&domain);
 }
 
+#[when(expr = "the next WASM reset readiness publication for domain {string} fails")]
+fn when_next_wasm_reset_readiness_publication_fails(world: &mut ScenarioWorld, domain: String) {
+    let domain = expand_placeholders(world, &domain);
+    world
+        .cluster()
+        .fail_next_wasm_reset_readiness_publication(&domain);
+}
+
 #[when(expr = "the next {int} WASM reset publications for domain {string} lose authority")]
 fn when_wasm_reset_publications_lose_authority(
     world: &mut ScenarioWorld,
@@ -21947,6 +21949,7 @@ fn http_content_type_for_codec(wire_format: &str) -> &'static str {
         "JSON" => "application/json",
         "AVRO" => "application/avro",
         "CBOR" => "application/cbor",
+        "PROTOBUF" => "application/x-protobuf",
         other => panic!("unsupported codec wire format '{other}'"),
     }
 }
@@ -32887,78 +32890,6 @@ async fn then_within_duration_describe_wasm_processor_on_leader_contains(
     }
 }
 
-#[then(
-    expr = "within {string} the {int} branches of WASM PROCESSOR {string} have committed revision \
-            {int} with {int} confirmed replicas"
-)]
-async fn then_all_wasm_branches_have_confirmed_checkpoint(
-    world: &mut ScenarioWorld,
-    duration: String,
-    branch_count: usize,
-    processor: String,
-    revision: u64,
-    replicas: usize,
-) {
-    let duration = parse_duration_text(&duration).expect("step duration must be valid");
-    let deadline = Instant::now() + duration;
-    // The scenario reconnects its subscription to a live node after owner loss. Inspect through
-    // that same node: the cluster-wide leader helper waits on stopped nodes as well as live ones.
-    let node = match world.active_session_node.clone() {
-        Some(node) => node,
-        None => current_leader_node(world).await,
-    };
-    let expected = format!(
-        "committed_revision={revision} latest_revision={revision} stage=REPLICA_CONFIRMED \
-         required_replicas={replicas} confirmed_replicas={replicas}"
-    );
-    loop {
-        nervix_primitives::task::consume_budget().await;
-        // An owner that is failing over refuses the read until its successor serves the unit, so
-        // a refusal is another sample that has not converged yet.
-        let output = match run_plexus_commands_on_node(
-            world,
-            &node,
-            &format!("SHOW WASM PROCESSOR {processor} STATE;"),
-        )
-        .await
-        {
-            Ok(output) => output,
-            Err(error) => error,
-        };
-        let checkpoints = output
-            .lines()
-            .filter(|line| line.trim_start().starts_with("checkpoint branch="))
-            .collect::<Vec<_>>();
-        let structures = output
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix("state structures: "))
-            .map(|count| count.parse::<usize>().expect("state counts are unsigned"))
-            .sum::<usize>();
-        let failed = output
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix("failed checkpoints: "))
-            .map(|count| {
-                count
-                    .parse::<usize>()
-                    .expect("checkpoint counts are unsigned")
-            })
-            .sum::<usize>();
-        if structures == branch_count
-            && failed == 0
-            && checkpoints.len() == branch_count
-            && checkpoints.iter().all(|line| line.contains(&expected))
-        {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for {branch_count} branch checkpoints at revision {revision} with \
-             {replicas} replicas. last output: {output}"
-        );
-        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
 #[then(expr = "the last client outcome reports WASM reset phase {string} at generation {int}")]
 fn then_last_client_outcome_reports_wasm_reset(
     world: &mut ScenarioWorld,
@@ -34018,12 +33949,13 @@ async fn wait_for_cluster_observability_total(
         .map(str::to_owned)
         .collect::<Vec<_>>();
     // A node that exposes no such family counts nothing, since it never ran an instance the family
-    // counts; at least one node must expose it, so a misspelled family still fails.
+    // counts; at least one node must expose it, so a misspelled family still fails. The reading the
+    // step reports when its time runs out is the last one that covers every node.
     let mut observed = BTreeMap::new();
     let outcome = nervix_primitives::time::timeout(wait, async {
         loop {
             nervix_primitives::task::consume_budget().await;
-            observed.clear();
+            let mut reading = BTreeMap::new();
             let mut total = 0.0;
             let mut exposed = false;
             for node in world.cluster().node_ids() {
@@ -34042,8 +33974,9 @@ async fn wait_for_cluster_observability_total(
                     exposed = true;
                     total += value;
                 }
-                observed.insert(node, value);
+                reading.insert(node, value);
             }
+            observed = reading;
             if exposed && expected.is_met_by(total) {
                 break;
             }
@@ -34085,7 +34018,7 @@ async fn then_surviving_cluster_observability_metric_eventually_totals(
         nervix_primitives::time::timeout(common::status_request::STATUS_WAIT_BUDGET, async {
             loop {
                 nervix_primitives::task::consume_budget().await;
-                observed.clear();
+                let mut reading = BTreeMap::new();
                 let mut total = 0.0;
                 let mut exposed = false;
                 for node in world
@@ -34106,8 +34039,9 @@ async fn then_surviving_cluster_observability_metric_eventually_totals(
                         exposed = true;
                         total += value;
                     }
-                    observed.insert(node, value);
+                    reading.insert(node, value);
                 }
+                observed = reading;
                 if exposed && total == expected {
                     break;
                 }
@@ -34148,7 +34082,7 @@ async fn then_cluster_observability_metric_eventually_totals_across_counting_nod
         nervix_primitives::time::timeout(common::status_request::STATUS_WAIT_BUDGET, async {
             loop {
                 nervix_primitives::task::consume_budget().await;
-                observed.clear();
+                let mut reading = BTreeMap::new();
                 let mut total = 0.0;
                 for node in world.cluster().node_ids() {
                     nervix_primitives::task::consume_budget().await;
@@ -34163,8 +34097,9 @@ async fn then_cluster_observability_metric_eventually_totals_across_counting_nod
                     if let Some(value) = declared {
                         total += value;
                     }
-                    observed.insert(node, declared);
+                    reading.insert(node, declared);
                 }
+                observed = reading;
                 if total == expected {
                     break;
                 }
@@ -46056,9 +45991,9 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                 world.fault_injection.release_all_command_pauses();
                 world.fault_injection.release_all_held_applications();
                 let backup_gates_released = world.fault_injection.release_all_backup_cut_pauses();
-                world.fault_injection.release_all_wasm_checkpoint_pauses();
                 world.fault_injection.release_all_ingestor_intake_pauses();
                 world.fault_injection.release_all_iceberg_staging_removals();
+                world.fault_injection.release_branch_state_writes();
                 world.fault_injection.release_all_replica_acknowledgements();
                 // A step that failed while any semaphore was held full leaves no node's work parked
                 // behind its shutdown.
