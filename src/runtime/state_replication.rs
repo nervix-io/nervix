@@ -89,6 +89,10 @@ impl RestorableBranchLifecycle {
         self.snapshot.lsm
     }
 
+    pub(in crate::runtime) fn revision(&self) -> nervix_models::CheckpointRevision {
+        self.snapshot.revision()
+    }
+
     /// The revision of the unit's lifecycle that its replicas were told of, or nothing where this
     /// node cannot say.
     ///

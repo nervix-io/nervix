@@ -76,12 +76,12 @@ fn lifetimes_after(instant: Timestamp, lifetimes: u32) -> Timestamp {
 pub(super) const HANG_GUARD: Duration = Duration::from_secs(30);
 
 /// The node under test.
-fn local() -> ClusterNodeName {
+pub(super) fn local() -> ClusterNodeName {
     named("node-1")
 }
 
 /// A node the schedule names and this test never starts.
-fn elsewhere() -> ClusterNodeName {
+pub(super) fn elsewhere() -> ClusterNodeName {
     named("node-2")
 }
 
@@ -94,7 +94,7 @@ pub(super) fn parametrizer_node() -> NodeRef {
     NodeRef::new(ModelKind::Parametrizer, ModelName::from(&by_tenant()))
 }
 
-pub(super) fn direct(count: u16) -> ResolvedParametrizerPartitions {
+pub(in crate::runtime) fn direct(count: u16) -> ResolvedParametrizerPartitions {
     ResolvedParametrizerPartitions::Direct(partitions(count))
 }
 
@@ -118,7 +118,7 @@ pub(super) fn first_epoch(
 }
 
 /// The epoch the change of `from` to `to` partitions begins, in transition.
-pub(super) fn changed_epoch(
+pub(in crate::runtime) fn changed_epoch(
     from: ResolvedParametrizerPartitions,
     to: ResolvedParametrizerPartitions,
 ) -> ParametrizerPartitionEpoch {
@@ -128,7 +128,7 @@ pub(super) fn changed_epoch(
 /// `default` in `epoch` of `by_tenant`, with every unit on the node under test: the parametrizer
 /// with the units its transition still holds keys in, a relay of its branches, and a junction
 /// outside them that a change can replace.
-pub(super) fn scheduled(epoch: &ParametrizerPartitionEpoch) -> ScheduledDomain {
+pub(in crate::runtime) fn scheduled(epoch: &ParametrizerPartitionEpoch) -> ScheduledDomain {
     let key = CreateSchema {
         labels: Default::default(),
         name: named("tenant_key"),
@@ -205,7 +205,7 @@ fn with_replaced_junction(mut scheduled: ScheduledDomain) -> ScheduledDomain {
 }
 
 /// `scheduled` with the parametrizer's partition `unit` owned by `owner`.
-fn with_partition_on(
+pub(super) fn with_partition_on(
     mut scheduled: ScheduledDomain,
     unit: Unit,
     owner: ClusterNodeName,
@@ -276,6 +276,61 @@ pub(super) async fn let_others_wait() {
 /// Whether `owner` still executes in a partition transition, or keeps anything only one needs.
 fn in_transition(owner: &ParametrizerPartition) -> bool {
     owner.transition.is_some()
+}
+
+impl Runtime {
+    /// Installs the service of `parametrizer`'s partition `unit` in `domain`, in the count that
+    /// `epoch` began, as this node, `owner`, owns it, with an empty registry of up to 64 branches.
+    pub(in crate::runtime) fn install_test_owned_branch_partition_of_epoch(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+        epoch: PartitionEpochNumber,
+        owner: ClusterNodeName,
+    ) -> TestBranchPartition {
+        let subject = BranchPartitionSubject {
+            domain: domain.clone(),
+            parametrizer: parametrizer.clone(),
+            unit,
+            epoch,
+        };
+        let registry = ParametrizerPartition::new(
+            subject.clone(),
+            nonzero!(64usize),
+            Duration::from_secs(3600),
+            Vec::new(),
+            BranchRegistry::new(),
+            CheckpointLineage::new(1).into(),
+        );
+        self.install_test_partition_service(subject, Some(registry), owner)
+    }
+
+    /// Installs `partition` anew with the table of its owner that names `branches`, as a node does
+    /// once one plan gave the partition to another owner and the next one gave it back.
+    pub(in crate::runtime) fn install_test_branch_partition_anew(
+        &self,
+        partition: &TestBranchPartition,
+        branches: impl IntoIterator<Item = (BranchKey, u64)>,
+    ) -> TestBranchPartition {
+        let former = &partition.service;
+        let generation = former
+            .generation
+            .checked_add(1)
+            .assured("a test installs a partition a handful of times");
+        let service = ParametrizerPartitionService::new(
+            former.subject.clone(),
+            None,
+            former.scheduled_owner.clone(),
+            former.partitioning,
+            generation,
+            Default::default(),
+        );
+        let next = TestBranchPartition { service };
+        next.replace(1, branches);
+        self.install_partition_service(&next.service);
+        next
+    }
 }
 
 /// One node that applies the test domain's schedules as the control plane does.

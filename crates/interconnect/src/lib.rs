@@ -149,8 +149,8 @@ pub use request::RkyvMessage;
 pub use request::{
     ApplicationHealthProbe, DomainClockAttachReceipt, DomainClockAttachRequest,
     HandlerRegistrationError, InterconnectDuplexRequest, InterconnectRequest,
-    InterconnectStreamRequest, RemoteRequestFailure, RequestContext, RequestError, RequestFitError,
-    RequestSubquota, StreamHandlerError, StreamingResponse,
+    InterconnectStreamRequest, MemberReturns, RemoteRequestFailure, RequestContext, RequestError,
+    RequestFitError, RequestSubquota, StreamHandlerError, StreamingResponse,
 };
 use request::{RequestEnvelope, RequestState, ResponseEnvelope};
 pub use retry::{LinkState, PeerRetry, PeerRunChanges, RetryEnd, Undelivered};
