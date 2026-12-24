@@ -26,7 +26,7 @@
 
 use error_stack::ResultExt as _;
 use futures_util::StreamExt as _;
-use nervix_execution::AdmissionError;
+use nervix_execution::{AdmissionError, BufferLimitExceeded};
 use nervix_primitives::time::timeout_at;
 
 use super::{
@@ -306,6 +306,38 @@ impl TransportState {
         Ok(response.status)
     }
 
+    /// The request that asks for a grant for `payload`, encoded.
+    ///
+    /// It describes every row of the batch: when it was ingested, and where its acknowledgement
+    /// goes. A batch of very many small rows therefore outgrows what this node encodes for one
+    /// relay operation long before its body does. Such a batch is refused here, before anything of
+    /// it is sent, and its sender delivers it in parts.
+    async fn encode_relay_grant_request(
+        &self,
+        payload: &RelayPayload,
+    ) -> Result<ChargedBytes, Report<TransportError>> {
+        let request = RelayGrantRequest {
+            sender_epoch: self.process_epoch,
+            delivery: payload.delivery,
+            body_bytes: payload
+                .batch_ipc
+                .len()
+                .try_into()
+                .assured("an in-memory allocation length fits in u64"),
+            metadata: wire::RelayMetadata::from_payload(payload),
+        };
+        let limit = self.executor.limits().relay_encoded_bytes.as_u64();
+        let error =
+            match wire::encode_rkyv(&self.executor, MemoryClass::Relay, limit, request).await {
+                Ok(encoded) => return Ok(encoded),
+                Err(error) => error,
+            };
+        if error.contains::<BufferLimitExceeded>() {
+            return Err(error.change_context(TransportError::RelayRowDescriptions { limit }));
+        }
+        Err(error)
+    }
+
     #[tracing::instrument(
         name = "relay_sender",
         target = "nervix_relay_admission",
@@ -341,23 +373,7 @@ impl TransportState {
         {
             return Err(Report::new(TransportError::RelayBoundsRefused(bounds)));
         }
-        let grant = RelayGrantRequest {
-            sender_epoch: self.process_epoch,
-            delivery: payload.delivery,
-            body_bytes: payload
-                .batch_ipc
-                .len()
-                .try_into()
-                .assured("an in-memory allocation length fits in u64"),
-            metadata: wire::RelayMetadata::from_payload(&payload),
-        };
-        let metadata = wire::encode_rkyv(
-            &self.executor,
-            MemoryClass::Relay,
-            self.executor.limits().relay_encoded_bytes.as_u64(),
-            grant,
-        )
-        .await?;
+        let grant = self.encode_relay_grant_request(&payload).await?;
         let management = self
             .lease(
                 node_id,
@@ -417,7 +433,7 @@ impl TransportState {
                 self,
                 RawRequest {
                     path: RELAY_GRANT_PATH,
-                    body: Some(metadata),
+                    body: Some(grant),
                     response_class: PoolClass::Management,
                     response_limit: self.executor.limits().management_event_bytes.as_u64(),
                     deadline: None,
@@ -980,10 +996,20 @@ impl TransportState {
                 "the grant's declared wait overflows the clock".to_string(),
             ))
         })?;
-        let declared = declared_length(
-            request.headers(),
-            self.executor.limits().relay_encoded_bytes.as_u64(),
-        )?;
+        let declared = declared_bytes(request.headers())?;
+        let limit = self.executor.limits().relay_encoded_bytes.as_u64();
+        if declared > limit {
+            // The answer goes out before the rest of the request comes in, and the request is
+            // dropped unread. The delivery leaves no attempt here, so the batch's first part takes
+            // its position.
+            debug!(
+                declared,
+                limit, "relay grant refused: its request is too long to read"
+            );
+            return self
+                .refuse_relay_grant(respond, RelayGrantRefusal::RowDescriptions)
+                .await;
+        }
         let reading = nervix_primitives::declare_timer!(
             deadline,
             "Bounds the wait by the operation's deadline",

@@ -49,11 +49,8 @@ mod client_endpoints;
 pub mod domain_stop;
 pub mod entity_drop;
 mod relay_message_span;
-mod relay_slicing;
 mod remote_ack_watch_charge;
 pub use relay_message_span::{RelayMessagePosition, RelayMessageSpan};
-#[doc(hidden)]
-pub use relay_slicing::RelaySliceCursor;
 pub use remote_ack_watch_charge::RemoteAckWatchCharge;
 mod connection;
 mod entropy;
@@ -422,6 +419,10 @@ pub enum RelayGrantRefusal {
     /// acknowledgement watches the receiver's whole relay budget could never hold beside them. The
     /// receiver answers with the bounds it asks for the batch's parts within.
     ReceiveBounds,
+    /// The grant request is longer than the receiver reads for one relay operation. It describes
+    /// every row of the batch, so a batch of very many rows outgrows it whatever its body takes,
+    /// and its sender asks for a part of the batch instead.
+    RowDescriptions,
     /// The grant carries no admission registration.
     MissingAdmission,
     /// The grant's admission registration names a node other than its authenticated sender.
@@ -460,6 +461,7 @@ impl RelayGrantRefusal {
             Self::OutOfOrder => 9,
             Self::AdmissionActive => 10,
             Self::ChannelUnopened => 11,
+            Self::RowDescriptions => 12,
         }
     }
 }
@@ -497,7 +499,7 @@ impl RelayPayloadRoute {
         }
     }
 
-    /// Preserve the original positions when the peer's receive bound splits a batch.
+    /// Preserve the original positions when a batch travels in parts.
     pub fn at_offset(self, rows: u64) -> Option<Self> {
         match self {
             Self::Routed(first) => Some(Self::Routed(first.offset(rows)?)),
@@ -1850,6 +1852,10 @@ pub enum TransportError {
     RelayGrantRefused(RelayGrantRefusal),
     #[error("the peer's receive bounds require a smaller relay batch: {0:?}")]
     RelayBoundsRefused(nervix_models::PeerReceiveBounds),
+    /// This node's grant request for the batch, which describes each of its rows, outgrew what this
+    /// node encodes for one relay operation. Nothing was sent.
+    #[error("describing the rows of the relay batch takes more than {limit} bytes")]
+    RelayRowDescriptions { limit: u64 },
     #[error("relay delivery was cancelled before runtime admission")]
     RelayCancelled,
     #[error("relay delivery outcome is indeterminate after a peer process epoch change")]
@@ -1953,8 +1959,9 @@ pub struct JoinRefusal {
 impl TransportError {
     /// Whether sending again can succeed while the peer stays live: a connection that failed or
     /// closed is set up anew, and a full queue or pool has room again later. This node's own
-    /// shutdown, an envelope it cannot encode or that exceeds its class limit, invalid settings and
-    /// a refused join fail every later send the same way.
+    /// shutdown, an envelope it cannot encode or that exceeds its class limit, a relay batch with
+    /// more rows than it can describe, invalid settings and a refused join fail every later send
+    /// the same way.
     pub fn is_transient(&self) -> bool {
         match self {
             Self::Io(_)
@@ -1984,6 +1991,7 @@ impl TransportError {
             | Self::Encode(_)
             | Self::Http(_)
             | Self::PayloadTooLarge { .. }
+            | Self::RelayRowDescriptions { .. }
             | Self::BulkReceiveWindowUnbacked { .. }
             | Self::Http2StreamCapacity { .. }
             | Self::InvalidConnectionSlot { .. }
