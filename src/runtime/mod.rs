@@ -792,7 +792,7 @@ use test_fixtures::{
 #[cfg(test)]
 pub(crate) use test_fixtures::{FilledCpuPlace, RecordInMotion, single_worker_executor};
 #[cfg(all(test, feature = "shuttle"))]
-pub(crate) use test_fixtures::{RowHolder, picked};
+pub(crate) use test_fixtures::{RowHolder, let_the_raced_work_go_on, picked};
 pub(in crate::runtime) use vm_compile::{
     CompiledEmitterFilterMapProgram, CompiledParametrizationProgram, EmitterHeaders, KeyPartErrors,
     KeyProjectionKind, MaterializedFieldInterest, MaterializedLookupKeyMode,

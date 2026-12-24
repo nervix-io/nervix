@@ -5733,9 +5733,10 @@ gives the turn back and drains on ([Saving What The Node
 Holds](shutdown.md#saving-what-the-node-holds)).
 `shuttle_a_save_lets_installations_begin_until_its_node_rests_and_none_afterwards` in
 `src/application/runtime_admission_shuttle_tests.rs` races the production save against an
-installation that a record the node holds waits for, and against another one that installs a domain
-with a record of its own. The save never keeps the first one waiting, it ends with no record in
-motion and no domain running, and no installation begins after it. A save that drains under the turn
+installation that a record the node holds waits for, against another one that installs a domain with
+a record of its own, and against a third that asks for the turn once the save told the domains to
+stop. The save never keeps the first one waiting, stops no domain in which a record is still in
+motion, leaves none running, and lets the third one never begin. A save that drains under the turn
 is a deadlock, which Shuttle reports.
 
 `shuttle_an_installation_whose_caller_goes_away_ends_before_the_next_turn_and_the_runtime_stop` in

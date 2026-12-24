@@ -2810,7 +2810,7 @@ pub(crate) fn picked<T: Copy>(choices: &[T]) -> T {
 /// takes far fewer turns than the work it meets, so without them nearly every schedule finds that
 /// work where it waited as the race began, and none finds it further on.
 #[cfg(feature = "shuttle")]
-pub(super) async fn let_the_raced_work_go_on() {
+pub(crate) async fn let_the_raced_work_go_on() {
     use shuttle::rand::{Rng as _, thread_rng};
 
     const MOST_TURNS: usize = 64;
