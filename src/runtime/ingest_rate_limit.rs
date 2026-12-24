@@ -136,7 +136,10 @@ pub(super) struct UnitAllowance {
 /// What admitting one payload decided.
 pub(super) enum AllowanceDecision {
     Admitted,
-    Rejected(RateLimitRejection),
+    Rejected {
+        clause: usize,
+        cause: RateLimitRejectionCause,
+    },
 }
 
 /// What one payload costs, clause by clause, or why no allowance can take it.
@@ -178,30 +181,6 @@ impl UnitAllowance {
 
     pub(super) fn handling(&self) -> RateLimitHandling {
         self.bound.handling
-    }
-
-    /// The error of a payload the ingestor read when the allowance had no room.
-    fn throttled(
-        clause: usize,
-        retry_after: Duration,
-        metadata: &IngestMetadataRow<'_>,
-        occurred_at: Timestamp,
-    ) -> RateLimitRejection {
-        let nanoseconds = i64::try_from(retry_after.as_nanos()).verified(
-            "a quota bounds the complete burst horizon below 2^63 nanoseconds, and the remaining \
-             wait is no longer than that horizon",
-        );
-        let clause = clause
-            .checked_add(1)
-            .verified("a body's clauses are far fewer than usize::MAX");
-        RateLimitRejection::new(
-            clause,
-            RateLimitRejectionCause::Throttled {
-                retry_after: DurationValue::from_nanoseconds(nanoseconds),
-            },
-            metadata,
-            occurred_at,
-        )
     }
 
     /// How many messages the next read may take: the `window` its delivery mode leaves room for,
@@ -446,54 +425,59 @@ impl UnitAllowance {
     }
 
     /// Decides immediately whether a payload can be admitted through its measured `cost`.
-    /// The intake supplies the actual UTC observation only when the payload is refused.
+    /// The intake attaches the payload's position and the time of any refusal.
     pub(super) fn admit(
         &mut self,
         cost: PayloadCost,
-        metadata: &IngestMetadataRow<'_>,
-        observe_rejection: impl FnOnce() -> Timestamp,
     ) -> Result<AllowanceDecision, Report<AllowanceError>> {
         let charges = match cost {
             PayloadCost::Charges(charges) => charges,
             PayloadCost::Rejected { clause, cause } => {
-                let rejection =
-                    RateLimitRejection::new(clause, cause, metadata, observe_rejection());
-                return Ok(AllowanceDecision::Rejected(rejection));
+                return Ok(AllowanceDecision::Rejected { clause, cause });
             }
         };
         let now = Instant::now();
-        match self
+        let (clause, cause) = match self
             .limiter
             .admit_at(&charges, now)
             .change_context(AllowanceError::Admission)?
         {
-            Admission::Admitted => Ok(AllowanceDecision::Admitted),
+            Admission::Admitted => return Ok(AllowanceDecision::Admitted),
             Admission::WaitUntil { clause, until } => {
                 let retry_after = until.checked_duration_since(now).verified(
                     "an exhausted allowance returns an instant after this admission attempt",
                 );
-                let rejection = Self::throttled(clause, retry_after, metadata, observe_rejection());
-                Ok(AllowanceDecision::Rejected(rejection))
+                let nanoseconds = i64::try_from(retry_after.as_nanos()).verified(
+                    "a quota bounds the complete burst horizon below 2^63 nanoseconds, and the \
+                     remaining wait is no longer than that horizon",
+                );
+                (
+                    clause,
+                    RateLimitRejectionCause::Throttled {
+                        retry_after: DurationValue::from_nanoseconds(nanoseconds),
+                    },
+                )
             }
             Admission::NeverAdmissible {
                 clause,
                 cost,
                 burst,
-            } => {
-                let clause = clause
-                    .checked_add(1)
-                    .verified("a body's clauses are far fewer than usize::MAX");
-                let cause = RateLimitRejectionCause::AboveBurst {
+            } => (
+                clause,
+                RateLimitRejectionCause::AboveBurst {
                     cost: cost.get().into(),
                     burst,
-                };
-                let rejection =
-                    RateLimitRejection::new(clause, cause, metadata, observe_rejection());
-                Ok(AllowanceDecision::Rejected(rejection))
-            }
+                },
+            ),
             // No clause of this allowance is keyed, so no key budget can run out.
-            Admission::KeyBudgetExhausted { .. } => Err(Report::new(AllowanceError::Admission)),
-        }
+            Admission::KeyBudgetExhausted { .. } => {
+                return Err(Report::new(AllowanceError::Admission));
+            }
+        };
+        let clause = clause
+            .checked_add(1)
+            .verified("a body's clauses are far fewer than usize::MAX");
+        Ok(AllowanceDecision::Rejected { clause, cause })
     }
 
     /// Counts one hold of the unit's source for the allowance as it starts, so a long hold is

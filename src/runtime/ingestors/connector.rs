@@ -1702,12 +1702,11 @@ impl RuntimeIngestorHost {
         let mut run = Vec::with_capacity(messages.len());
         for (message, cost) in messages.into_iter().zip(costs) {
             nervix_primitives::task::consume_budget().await;
-            match self.admit_payload(cost, &message.metadata)? {
-                AllowanceDecision::Admitted => run.push(message),
-                AllowanceDecision::Rejected(rejection) => {
-                    self.reject_rate_limited(&rejection, &message, AckSet::empty())
-                        .await;
-                }
+            if let Some(rejection) = self.admit_payload(cost, &message.metadata)? {
+                self.reject_rate_limited(&rejection, &message, AckSet::empty())
+                    .await;
+            } else {
+                run.push(message);
             }
         }
         if run.is_empty() {
@@ -1748,12 +1747,11 @@ impl RuntimeIngestorHost {
         let mut run = Vec::with_capacity(messages.len());
         for (message, cost) in messages.into_iter().zip(costs) {
             nervix_primitives::task::consume_budget().await;
-            match self.admit_payload(cost, &message.metadata)? {
-                AllowanceDecision::Admitted => run.push(message),
-                AllowanceDecision::Rejected(rejection) => {
-                    self.reject_acknowledged(&rejection, &message, &mut acknowledgement)
-                        .await;
-                }
+            if let Some(rejection) = self.admit_payload(cost, &message.metadata)? {
+                self.reject_acknowledged(&rejection, &message, &mut acknowledgement)
+                    .await;
+            } else {
+                run.push(message);
             }
         }
         if !run.is_empty() {

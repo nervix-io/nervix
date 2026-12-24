@@ -1893,9 +1893,12 @@ impl ClientIntake {
                 return BatchAllowance::Refused(ClientSubmissionRefusal::Busy);
             }
         };
-        match allowance.admit(cost, &metadata, actual_utc_now) {
+        match allowance.admit(cost) {
             Ok(AllowanceDecision::Admitted) => BatchAllowance::Admitted,
-            Ok(AllowanceDecision::Rejected(rejection)) => BatchAllowance::Rejected(rejection),
+            Ok(AllowanceDecision::Rejected { clause, cause }) => {
+                let rejection = RateLimitRejection::new(clause, cause, &metadata, actual_utc_now());
+                BatchAllowance::Rejected(rejection)
+            }
             Err(error) => {
                 debug!(
                     domain = self.request.context.domain.as_str(),

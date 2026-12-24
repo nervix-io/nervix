@@ -18,19 +18,29 @@
 use super::*;
 
 impl RuntimeIngestorHost {
-    /// Admits or refuses the payload `metadata` names through this unit's allowance.
+    /// Admits the payload through this unit's allowance, or stamps its refusal at intake.
     pub(super) fn admit_payload(
         &mut self,
         cost: PayloadCost,
         metadata: &IngestMetadataRow<'_>,
-    ) -> IngestorIntakeResult<AllowanceDecision> {
+    ) -> IngestorIntakeResult<Option<RateLimitRejection>> {
         let allowance = self
             .allowance
             .as_mut()
             .verified("only an ingestor with a RATE LIMIT allowance costs its payloads");
-        allowance
-            .admit(cost, metadata, actual_utc_now)
-            .change_context(IngestorIntakeError::RateLimit)
+        let decision = allowance
+            .admit(cost)
+            .change_context(IngestorIntakeError::RateLimit)?;
+        let rejection = match decision {
+            AllowanceDecision::Admitted => None,
+            AllowanceDecision::Rejected { clause, cause } => Some(RateLimitRejection::new(
+                clause,
+                cause,
+                metadata,
+                actual_utc_now(),
+            )),
+        };
+        Ok(rejection)
     }
 
     /// Consumes `message` as `rejection`, once the ingestor's own arms have handled it: `acks`
