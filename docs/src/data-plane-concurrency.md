@@ -221,38 +221,40 @@ channel's watermark left charged. These
 native probes also run through the existing benchmark smoke producer; local debug timings describe
 their measured build and host load, rather than a production throughput guarantee.
 
-Remote record correlation uses an immutable array of delivery and admission routing positions.
-Each delivery generation owns its mutable rows under one short synchronous guard; a row's outcome
-is independent of the other rows. Each side claims unused positions on demand and returns retired
-positions to its own bounded free queue, preserving admission room when delivery positions fill.
-Shutdown seals first claims before closing the queues and visits only positions that were claimed.
-Deliveries with the same captured sweep interval share a clock phase (one second by default).
-At a due tick the acknowledgement sweep reads each side's first-claim count and takes a guard only
-for the positions below it, so a node that forwards
-nothing takes none and a sweep's cost follows the positions its deliveries have used, not the
-configured routing capacity (16,384 positions by default). The counts bound the scan and order nothing: a position's
-guard publishes its correlation, and nothing relies on a sweep having observed a claim. A share
-whose first claim races a sweep is seen by that sweep or by the first one after its registration,
-so a share whose receiver run already ended still fails within one sweep interval. A sweep reads
-the decision about each admitted share's receiver run from the transport's published live-node set
-and the peer run its connections bound. Runtime
-shutdown cancels the sweep task and waits for it. The task returns to its executor after every
-sweep, because a sweep that overran its interval finds the next tick already due and that tick does
-not suspend the task, so it observes the cancellation between sweeps and a sweep's guard count also
-bounds how long a stopping node waits for it. A diagnostic
-build pays for every one of those guards: the acquisition-order selection enters Deloxide's
-process-wide detector on each tracked acquisition and release, and the nodes of every scenario in
-one process share that detector, which is why a recurring pass takes guards in proportion to its
-live work and never to a fixed capacity.
-Record allocation reserves relay memory before creating its retained rows, and a receiver batch
-watcher task takes the part of its delivery's grant that was charged for its rows. A batch task multiplexes row progress and keepalive polls on its captured alive interval (100 milliseconds by default);
-each row and the single task have fixed charges. The cadence remains shorter than a one-second
-ingestor ACK timeout while task cardinality stays bounded by admitted batches. Before admission, the
-delivering side reports the batch's records alive from inside the delivery itself: the task that
-runs the delivery races it against a timer of the committed alive interval and, each time the timer
-wins, publishes progress on each record's own acknowledgement root. That adds no task, no
-wait-and-notify protocol and no shared state beyond the node's installed acknowledgement timing,
-and a delivery admitted within one interval publishes nothing.
+Remote record correlation uses an immutable array of delivery and admission routing positions. Each
+delivery generation owns its mutable rows under one short synchronous guard; a row's outcome is
+independent of the other rows. Each side claims unused positions on demand and returns retired
+positions to its own bounded free queue, so a side whose positions are all in use leaves the other
+side's alone. A delivery that finds no position free waits for one. A position that comes back goes
+to the delivery that has waited longest, is never announced to all of them, and no delivery is
+refused for their number. Shutdown seals first claims, ends those waits, and visits only positions
+that were claimed. Deliveries with the same captured sweep interval share a clock phase (one second
+by default). At a due tick the acknowledgement sweep reads each side's first-claim count and takes a
+guard only for the positions below it, so a node that forwards nothing takes none and a sweep's cost
+follows the positions its deliveries have used, not the configured routing capacity (16,384
+positions by default). The counts bound the scan and order nothing: a position's guard publishes its
+correlation, and nothing relies on a sweep having observed a claim. A share whose first claim races
+a sweep is seen by that sweep or by the first one after its registration, so a share whose receiver
+run already ended still fails within one sweep interval. A sweep reads the decision about each
+admitted share's receiver run from the transport's published live-node set and the peer run its
+connections bound. Runtime shutdown cancels the sweep task and waits for it. The task returns to its
+executor after every sweep, because a sweep that overran its interval finds the next tick already
+due and that tick does not suspend the task, so it observes the cancellation between sweeps and a
+sweep's guard count also bounds how long a stopping node waits for it. A diagnostic build pays for
+every one of those guards: the acquisition-order selection enters Deloxide's process-wide detector
+on each tracked acquisition and release, and the nodes of every scenario in one process share that
+detector, which is why a recurring pass takes guards in proportion to its live work and never to a
+fixed capacity. The one charge of an ask pays for its records before their retained rows are
+created, and a receiver batch watcher task takes the part of its delivery's grant that was charged
+for its rows. A batch task multiplexes row progress and keepalive polls on its captured alive
+interval (100 milliseconds by default); each row and the single task have fixed charges. The cadence
+remains shorter than a one-second ingestor ACK timeout while task cardinality stays bounded by
+admitted batches. Before admission, the delivering side reports the batch's records alive from
+inside the delivery itself: the task that runs the delivery races it against a timer of the
+committed alive interval and, each time the timer wins, publishes progress on each record's own
+acknowledgement root. That adds no task, no wait-and-notify protocol and no shared state beyond the
+node's installed acknowledgement timing, and a delivery admitted within one interval publishes
+nothing.
 
 Every owner of held work reports the acknowledgements it holds alive at the committed
 `REMOTE_ACK_ALIVE_INTERVAL` in the same way: a delivery waiting for admission, a processor branch's
@@ -276,20 +278,43 @@ grant waits for the class, so a granted delivery never waits for memory that ano
 delivery holds, and the handover adds no lock, no notification and no shared state beyond the
 budget's own atomic permit count.
 
-A sender storing a delivery's record acknowledgements waits for room inside the delivery's channel
-slot. It checks the budget again after the node's `--runtime-relay-memory-recheck` (10 milliseconds
-by default), or when the delivery's admission deadline arrives if that comes sooner. It polls the
-budget directly so each release into the class stays independent of the hold. It stays outside
-the budget's semaphore queue, whose released permits would otherwise go to the held charge
-ahead of the relay work that frees it. A sender whose grant the
-receiver refused for capacity, or whose send failed in transport, waits on its own retry timer
-before it asks again. Neither registers for a notification, so neither adds a wait-and-notify
-protocol: each ends on its own timer, the delivery's admission bound, its receiver leaving
-membership, or the cancellation of its channel.
-The registered wire number selects the position, exact generation and row without a concurrent
-map lookup. The process identity is checked before routing. Generation exhaustion seals the
-position, and cancellation, timeout, terminal resolution and shutdown compete to take each row
-once. The ACK tree resolves after the routing guard is released.
+A sender takes everything an ask needs before it asks, in one order, and an ask is one whole: what
+it takes belongs to that one question to the receiver and goes back when the receiver refuses it.
+Each wait has a line of its own.
+
+| What the ask waits for | What scopes the wait | Order | What else ends the wait |
+| --- | --- | --- | --- |
+| Its channel's turn | One branch's channel to one node | First come | The channel's end |
+| A position for the records of its rows, if a source waits for an answer to one | The registry's record positions | First come | The registry's end |
+| A turn towards the receiver, one for each of its relay streams | One peer's endpoint, and also its first appearance | First come | The transport's end |
+| A position for the receiver's decision | The registry's admission positions | First come | The registry's end |
+| The encoded batch, if another ask for the whole batch is encoding it | One batch | First come | |
+| Relay memory for the records, the encoded batch and the encoded request, as one charge | The node's relay class | First come | The class's end |
+
+Every wait after the first also ends with the delivery's channel, with its receiver leaving
+membership, and at the one admission deadline the delivery computed before the first of them.
+Dropping the ask that waits gives back whatever it had. The lines are fair semaphores and one
+asynchronous lock, so what comes back is handed to the first in line and no wait needs a timer to
+notice it.
+
+The order is what keeps deliveries from waiting for each other. An ask holds no relay memory while
+it waits for some, and one that has its memory waits only for the receiver's streams and its answer.
+A position for records can take as long as the graph behind the receiver does, so an ask waits for
+it before it has a turn that rows without acknowledgements could use. The turn comes before the
+decision's position and the memory, so a receiver that takes nothing holds no more of this node than
+its own turns.
+
+A sender whose ask was refused for capacity, or failed in transport before the receiver can have the
+batch, gives the ask back. It keeps the rows and the channel's turn, waits on its own retry timer
+and prepares a new ask. That timer registers for no notification, so it adds no wait-and-notify
+protocol. An ask whose outcome is unknown is repeated as it was, with the same positions,
+registrations and bytes. Once the receiver has the whole body, the sender keeps only the records and
+the two positions.
+
+The registered wire number selects the position, exact generation and row without a concurrent map
+lookup. The process identity is checked before routing. Generation exhaustion seals the position,
+and cancellation, timeout, terminal resolution and shutdown compete to take each row once. The ACK
+tree resolves after the routing guard is released.
 
 Relay services retain the domain drain tracker resolved during construction. Received rows create
 ACK roots through that handle; they never register or discover the tracker per row. Watchers read
@@ -314,30 +339,31 @@ grant retirement keeps cancellation effects deterministic. Cold binding and memb
 publish routing through CAS. [Cluster Interconnect](./interconnect.md#bounded-correlation-and-peer-owners)
 owns the capacities, grace periods and reconciliation deadlines.
 
-Production-owner Shuttle checks cover delayed events against a reused position, registration
-against shutdown, admission waiter drop against a reply, the sweep that gives up a share of an ended
-receiver run against terminal and Alive reports, a first claim against a sweep, a sweep that
-completes while an unclaimed position's
-guard is held, body claim against cancellation, admission against peer ending, a channel's next
-grant against the return of the outcome delivery of the attempt before it, and another peer's
-progress while one peer holds its guard. The production admission choice has a Loom model for one
-irreversible verdict; replacing its compare-and-exchange with an overwriting swap must fail and
-replay. ArcSwap, queues and external semaphore internals remain outside that atomic claim.
-Registered bounded Bolero sequences check complete verdicts, capacity and generation outcomes.
-The `remote-correlation-lifetimes` sequence uses an independent sequential model to predict
-registration identities and FIFO reuse before calling the production owner. It varies both pools'
-capacity, receiver identities, attached and detached batch rows, admission receiver closure,
+Production-owner Shuttle checks cover delayed events against a reused position, registration against
+shutdown, returned positions against the deliveries that wait for one, a sealed side against those
+waits, turns towards a peer whose endpoint appears meanwhile, the transport's end against a wait for
+a turn, admission waiter drop against a reply, the sweep that gives up a share of an ended receiver
+run against terminal and Alive reports, a first claim against a sweep, a sweep that completes while
+an unclaimed position's guard is held, body claim against cancellation, admission against peer
+ending, a channel's next grant against the return of the outcome delivery of the attempt before it,
+and another peer's progress while one peer holds its guard. The production admission choice has a
+Loom model for one irreversible verdict; replacing its compare-and-exchange with an overwriting swap
+must fail and replay. ArcSwap, queues and external semaphore internals remain outside that atomic
+claim. Registered bounded Bolero sequences check complete verdicts, capacity and generation
+outcomes. The `remote-correlation-lifetimes` sequence uses an independent sequential model to
+predict registration identities and FIFO reuse before calling the production owner. It varies both
+pools' capacity, receiver identities, attached and detached batch rows, admission receiver closure,
 single and bulk admission by one of three receiver runs, Alive and sequenced parking/resume,
-terminal replies, clear, a receiver run replaced or its node removed from membership, relay-memory
-refusal and shutdown. Every operation and every individual sweep checks exact root outcomes
-and progress, drain and handoff counts, admission updates, per-receiver expiry counts, retained
-memory and the positions ever first-claimed. Stale generations and non-record admission row
-numbers are also checked through the public routing operations. This is sequential representation
-evidence; the registered Shuttle checks above own races, and the runtime scenarios own the timed
-sweep loop and its public delivery behavior.
-Turmoil covers transport loss, retry, cancellation, reconnect and process restart within its
-documented scope; public one/three-node branch delivery and producer-restart scenarios cover host
-ACKs. External immutable-image faults remain separate evidence.
+terminal replies, clear, a receiver run replaced or its node removed from membership, positions
+given back before anything was stored in them, and shutdown. Every operation and every individual
+sweep checks exact root outcomes and progress, drain and handoff counts, admission updates,
+per-receiver expiry counts, retained memory and the positions ever first-claimed. Stale generations
+and non-record admission row numbers are also checked through the public routing operations. This is
+sequential representation evidence; the registered Shuttle checks above own races, and the runtime
+scenarios own the timed sweep loop and its public delivery behavior. Turmoil covers transport loss,
+retry, cancellation, reconnect and process restart within its documented scope; public
+one/three-node branch delivery and producer-restart scenarios cover host ACKs. External
+immutable-image faults remain separate evidence.
 
 Deloxide applies to the new delivery, peer and record blocking guards and their acquisition order.
 The active and order selections run the remote ACK scenarios alongside their existing workloads,

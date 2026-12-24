@@ -1249,7 +1249,7 @@ environment variable, formed by uppercasing the option and replacing hyphens wit
 
 | Server option | Default | Meaning |
 | --- | --- | --- |
-| `--runtime-delivery-capacity` | 8192 | Maximum concurrent remote deliveries in each correlation lane |
+| `--runtime-delivery-capacity` | 8192 | How many deliveries to other nodes can wait at once for the answers to their rows, and as many again for their receiver's decision; further ones wait their turn |
 | `--runtime-ingest-group-max-rows` | 1024 | Decoded rows that close an ingest group |
 | `--runtime-ingest-group-idle-flush` | 5ms | Idle deadline of a partial ingest group |
 | `--runtime-unacknowledged-poll-batch` | 1 | Messages requested per unacknowledged broker poll |

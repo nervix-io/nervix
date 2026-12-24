@@ -3275,29 +3275,29 @@ that refuses the reservation reports `BulkReceiveWindowRefused` naming the peer,
 with `BulkReceiveWindowUnbacked`, which carries the window and the budget as numbers.
 
 The interconnect validates and bounds the wire request before its operation handler runs. A delivery
-correlation that has no free position reports `CorrelationCapacity`; an exhausted generation reports
-`CorrelationIdentityExhausted`. Record storage the sender's relay budget has no room for waits for
-room before the delivery's body is encoded, because that lack of room is temporary, and reports
-`CorrelationMemory`, with the budget's typed `AdmissionError` beneath it, only when it is larger
-than the whole budget or still without room when the delivery's five-minute bound has passed. A
-receiver that cannot issue a relay grant answers with a typed `RelayGrantRefusal`, never an HTTP
-status, and the sender decides from the refusal's class, a method of the refusal, without reading
-any text. A grant request waits for the relay memory its reading, decoding and operation need, as
-one charge taken while the grant holds nothing of the budget, for as long as its sender declared it
-may be held: half the delivery's dispatch timeout. A grant still without room when that wait ends
-is answered with the memory refusal, a capacity refusal the delivery is held back on, and so is a
-budget closed because the node stops. A delivery larger than the whole relay budget is answered with
-the receive bound its sender cuts the batch to, and with the memory refusal only when its batch is
-too small to cut. The sender's transport reports the refusal as
-`TransportError::RelayGrantRefused`. A capacity refusal is temporary: the delivery is held back, the
-refusal counts as the receiver's progress, and the sender asks for the grant again. A permanent
+that finds no free correlation position waits for one in the order it asked. Only a registry whose
+positions have all used up their identities ends it, with `CorrelationIdentityExhausted`, or one
+that ended with its runtime, with `CorrelationOwnerEnded`. An ask waits for relay memory as one
+charge for its records, its encoded batch and its encoded request, because that lack of room is
+temporary. Rows that take more than the node's whole relay budget report `ExceedsRelayMemory`, with
+the budget's typed `AdmissionError` beneath it, and the delivery asks for fewer of them, so only a
+single row that large fails. A receiver that cannot issue a relay grant answers with a typed
+`RelayGrantRefusal`, never an HTTP status, and the sender decides from the refusal's class, a method
+of the refusal, without reading any text. A grant request waits for the relay memory its reading,
+decoding and operation need, as one charge taken while the grant holds nothing of the budget, for as
+long as its sender declared it may be held: half the delivery's dispatch timeout. A grant still
+without room when that wait ends is answered with the memory refusal, a capacity refusal the
+delivery is held back on, and so is a budget closed because the node stops. A delivery larger than
+the whole relay budget is answered with the receive bound its sender cuts the batch to, and with the
+memory refusal only when its batch is too small to cut. The sender's transport reports the refusal
+as `TransportError::RelayGrantRefused`. A capacity refusal is temporary: the delivery is held back,
+the refusal counts as the receiver's progress, and the sender asks for the grant again. A permanent
 refusal fails the delivery at once with `RemoteDispatchError::GrantRefused`, which names the target
 and the refusal and keeps the transport report beneath it. A delivery still held when its bound
 passes fails with `AdmissionTotalTimeout`, with the last capacity refusal beneath it. These refusals
-judge no payload and preserve ingestor retry
-ownership. Ending a registered delivery before admission or shutting its owner down resolves its
-held shares negatively once. Stale generations and registrar runs are ordinary unmatched reports
-logged at `debug`, and never resolve current work.
+judge no payload and preserve ingestor retry ownership. An ask dropped before its receiver decided
+it, and a registry that ends, resolve the shares they hold negatively once. Stale generations and
+registrar runs are ordinary unmatched reports logged at `debug`, and never resolve current work.
 
 A transport error describes connection, admission, framing, deadline, or delivery failure. A remote
 control response instead preserves a typed failure *subject* and one of four classes: rejected by

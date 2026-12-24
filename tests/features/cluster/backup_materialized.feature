@@ -23,9 +23,9 @@ Feature: Materialized backup and archived lifecycle resumption
       """
     Then node "node-2" reuses its remote materialized generation across five complete observations of round 1 with 64 KiB rows
     # With no subscription left, node-2 has no relay work: the generator's output relay runs on
-    # node-2 too, and node-1, its source owner, refuses every relay grant, so any delivery node-2
-    # still sent would keep node-2's relay memory charged. The retained generation stays charged
-    # to state_read_cache.
+    # node-2 too, and node-1, its source owner, refuses every relay grant. So only the retained
+    # generation could stay charged to node-2's relay memory, and it stays charged to
+    # state_read_cache instead.
     When the materialized summary subscription "repeated_summaries" is closed
     And node "node-1" fills its relay memory, leaving room for no relay grant
     Then within "30s" node "node-2" observability metric "nervix_execution_memory_reserved_bytes" with labels eventually equals 0

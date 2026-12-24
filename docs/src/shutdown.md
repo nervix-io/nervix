@@ -1698,34 +1698,34 @@ itself just before it releases it, because the storage engine's own synchronizat
 reports a failure only as the log line `Flush error on drop`: a synchronization that fails there
 stops the node with a local database failure that names the close.
 
-The interconnect rejects new admission, cancels pool and operation waiters, and retires the pool
-and peer protocol owners. An ending peer owner cancels unadmitted records and releases item and
+The interconnect rejects new admission, cancels pool and operation waiters, and retires the pool and
+peer protocol owners. An ending peer owner cancels unadmitted records and releases item and
 terminal-outcome permits even if the runtime retains an intake already admitted; that intake's
 verdict remains admitted. A batch the runtime holds back until its relay is instantiated on the node
-is unadmitted, so that cancellation ends its hold, and so does the end of the relay intake lane
-when the node stops; it is never admitted afterwards. The relay intake ends with the background
-tasks, before the interconnect. Until the interconnect stops, the node refuses every new relay grant
-for capacity instead of taking a batch that nothing would admit, so its peers hold their batches
-back, as [Held Deliveries](./interconnect.md#held-deliveries) describes, and a node that returns
-before membership removes it takes them as a new run. Decoded metadata stays charged while a
-borrower keeps it. Runtime
-teardown cancels and joins its charged ACK watcher tasks, closes delivery and admission routing
-queues, and negatively resolves remaining volatile correlations exactly once. The once-a-second
-acknowledgement sweep is one of the joined tasks. A sweep is synchronous, so its task cannot observe the
-cancellation while one runs, and a sweep that overran the second between sweeps finds the next tick
-already due, which does not suspend the task. The task therefore returns to its executor after every
-sweep and observes the cancellation there, whatever the sweep took, so the join waits for the sweep
-in progress and for no other. The receiver-side acknowledgement watchers the same join waits for
-have no cadence that can fall behind: each of their steps takes one row's progress and awaits its
-delivery to the forwarding node, so they return to the executor within their cooperative budget. A
-sweep, like the resolution that follows, visits only the correlation positions the node's deliveries
-and admissions have claimed, never its fixed capacity, which is what keeps it inside that second. No
-ACK owner state is stored for restart. The interconnect also retires the pool
-connections the node opened, giving their leased streams up to the task grace period,
-`--shutdown-task-grace-period`, before closing whatever remains. Connections that peers opened to the node close at once, together with the handlers still
-serving their streams, so a peer's request the node has not answered fails instead of completing.
-A forced ending skips this entirely, so peers observe the connections ending exactly as they do
-when a process crashes.
+is unadmitted, so that cancellation ends its hold, and so does the end of the relay intake lane when
+the node stops; it is never admitted afterwards. The relay intake ends with the background tasks,
+before the interconnect. Until the interconnect stops, the node refuses every new relay grant for
+capacity instead of taking a batch that nothing would admit, so its peers hold their batches back,
+as [Held Deliveries](./interconnect.md#held-deliveries) describes, and a node that returns before
+membership removes it takes them as a new run. Decoded metadata stays charged while a borrower keeps
+it. Runtime teardown cancels and joins its charged ACK watcher tasks, seals the delivery and
+admission positions and ends the waits for one, and negatively resolves remaining volatile
+correlations exactly once. The once-a-second acknowledgement sweep is one of the joined tasks. A
+sweep is synchronous, so its task cannot observe the cancellation while one runs, and a sweep that
+overran the second between sweeps finds the next tick already due, which does not suspend the task.
+The task therefore returns to its executor after every sweep and observes the cancellation there,
+whatever the sweep took, so the join waits for the sweep in progress and for no other. The
+receiver-side acknowledgement watchers the same join waits for have no cadence that can fall behind:
+each of their steps takes one row's progress and awaits its delivery to the forwarding node, so they
+return to the executor within their cooperative budget. A sweep, like the resolution that follows,
+visits only the correlation positions the node's deliveries and admissions have claimed, never its
+fixed capacity, which is what keeps it inside that second. No ACK owner state is stored for restart.
+The interconnect also retires the pool connections the node opened, giving their leased streams up
+to the task grace period, `--shutdown-task-grace-period`, before closing whatever remains.
+Connections that peers opened to the node close at once, together with the handlers still serving
+their streams, so a peer's request the node has not answered fails instead of completing. A forced
+ending skips this entirely, so peers observe the connections ending exactly as they do when a
+process crashes.
 
 Runtime teardown stops a Kafka ingestor's instances like any other ingestor's, and a Kafka emitter
 like any other emitter, and each stopped instance hands its consumer, and each emitter its producer,

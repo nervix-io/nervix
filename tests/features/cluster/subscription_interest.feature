@@ -153,13 +153,17 @@ Feature: Gossip subscription interest
       direction="inbound"
       reason="memory"
       """
+    And node "node-1" eventually reports held memory "relays" between 1 and 4095 bytes
     # Deleting the subscription withdraws node-3's interest, and the owner ends the fan-out it held
-    # back for that interest without waiting for room on node-3, releasing what the fan-out held.
+    # back for that interest without waiting for room on node-3, releasing what the fan-out held. The
+    # batch stays the relay's for as long as its delivery is held back, while the delivery keeps no
+    # relay memory between two asks, so the batch shows that the delivery is over.
     When these Plexus commands are executed on the active session
       """
       DELETE SUBSCRIPTION remote_events;
       """
-    Then within "30s" node "node-1" observability metric "nervix_execution_memory_reserved_bytes" with labels eventually equals 0
+    Then node "node-1" eventually reports held memory "relays" between 0 and 0 bytes
+    And within "30s" node "node-1" observability metric "nervix_execution_memory_reserved_bytes" with labels eventually equals 0
       """
       class="relay"
       """
