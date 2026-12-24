@@ -521,9 +521,10 @@ Expiration semantics:
   no branch
 - one record that cannot be finished keeps its branch alive, together with every branch before it on
   the attached path, and each of them occupies its place within `MAX BRANCHES` until then
-- the parametrizer partition asks every node that runs a part of the domain's graph what it still
-  holds of a branch whose TTL seems to have passed. While one of them cannot answer, the partition
-  removes no branch, so an unreachable node delays expiry and never loses a record to it
+- the parametrizer partition asks every node that runs a part of the domain's graph, or listens for
+  its input as an HTTP endpoint does on every node, what it still holds of a branch whose TTL seems
+  to have passed. While one of them cannot answer, the partition removes no branch, so an
+  unreachable node delays expiry and never loses a record to it
 - after a crash, the rows a reorderer
   [continues with](processors.md#held-rows-when-a-node-is-lost) are in motion again and keep their
   branches. The partition removes no branch before its reorderers have those rows back, however long

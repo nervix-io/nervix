@@ -55,12 +55,12 @@ use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
 pub(in crate::runtime) use installed::InstalledPartitions;
 use meticulous::OptionExt as _;
 use nervix_interconnect::{
-    BranchDecisionChange, BranchDecisionKind, BranchOwnershipAnswer, BranchOwnershipRequest,
-    BranchOwnershipResponse, BranchPartitionSubject, BranchPlaceMode, BranchPublicationRequest,
-    BranchReference, BranchTableEntryWire, BranchTablePageRequest, BranchTablePublication,
-    BranchTableStanding, HeldBranchTable, PartitionClaimOutcome, PartitionClaimSubject,
-    PartitionTransitionAnswer, PoolClass, ReleasedBranch, ReleasedKey, RemoteOperationFailure,
-    RemoteOperationSubject, RuntimeStateKind,
+    BranchDecisionChange, BranchDecisionKind, BranchExchangeRefusal, BranchOwnershipAnswer,
+    BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject, BranchPlaceMode,
+    BranchPublicationRequest, BranchReference, BranchTableEntryWire, BranchTablePageRequest,
+    BranchTablePublication, BranchTableStanding, HeldBranchTable, PartitionClaimOutcome,
+    PartitionClaimSubject, PartitionTransitionAnswer, PoolClass, ReleasedBranch, ReleasedKey,
+    RemoteOperationFailure, RemoteOperationSubject, RuntimeStateKind,
 };
 use nervix_models::{
     ClusterNodeName, DomainName, DomainNodeRef, DomainNodeUnitRef, HolderStart, ModelKind,

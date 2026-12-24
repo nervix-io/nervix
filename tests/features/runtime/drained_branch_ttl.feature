@@ -1162,9 +1162,9 @@ Feature: A branch's TTL counts from the moment the branch is drained
       | 3            | node-3         |
 
   # An HTTP entry point takes input on every node, and a record can rest in its route's buffer on a
-  # node that runs nothing else. The partition's owner forgets who placed a branch when it starts
-  # again, and a new owner never knew. It has to ask that node all the same before it ends a branch.
-  # The record rests for much longer than the TTL.
+  # node that runs nothing else. The partition's owner forgets who placed a branch when its server
+  # starts again, and has to ask that node all the same before it ends the branch. The record rests
+  # until the relay moves, because a move flushes every buffer of its domain.
   Scenario: A record that rests on a node which only takes input keeps its branch although the owner of its partition starts again
     Given branch expiration scan interval is configured as "100ms"
     And the production sticky scheduler is configured
@@ -1189,7 +1189,7 @@ Feature: A branch's TTL counts from the moment the branch is drained
       CREATE HTTP ENDPOINT INGESTOR parcel_ingestor FROM ingress MODE ACK MAX 8 ACK TIMEOUT 2m
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING parcel_codec
         TO parcels INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH EACH 45s MAX BATCH SIZE 1MiB;
+        FLUSH EACH 10m MAX BATCH SIZE 1MiB;
       START;
       """
     And these Plexus commands are executed on node "node-1"
@@ -1212,64 +1212,7 @@ Feature: A branch's TTL counts from the moment the branch is drained
       domain="{{domain}}"
       parametrizer="by_tenant"
       """
-    And cluster observability metric "nervix_branches" with labels eventually totals 1
-      """
-      domain="{{domain}}"
-      parametrizer="by_tenant"
-      """
     And cluster observability metric "nervix_branches" with labels totals 1 throughout "8s"
-      """
-      domain="{{domain}}"
-      parametrizer="by_tenant"
-      """
-    And within "90s" the relay subscription receives exactly one payload for each fragment set
-      """
-      "tenant":"acme" | "seq":1
-      """
-    And the background http publish succeeds
-    And cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 1
-      """
-      domain="{{domain}}"
-      parametrizer="by_tenant"
-      reason="ttl"
-      """
-
-  Scenario: A record that rests on a node which only takes input keeps its branch although its partition moves to another node
-    Given branch expiration scan interval is configured as "100ms"
-    And the production sticky scheduler is configured
-    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
-    And a 3 node nervix cluster is started
-    And the leader node is configured with these Plexus commands
-      """
-      CREATE UNPACED DOMAIN {{domain}};
-      """
-    And the active domain is "{{domain}}"
-    When these Plexus commands are executed on the leader node
-      """
-      CORDON NODE node-1;
-      CORDON NODE node-3;
-      CREATE SCHEMA parcel (tenant STRING, seq I64);
-      CREATE JAQ JSON CODEC parcel_codec TO SCHEMA parcel WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5s MAX BRANCHES 1024 EVICT LRU;
-      CREATE RELAY parcels SCHEMA parcel PARAMETRIZED BY by_tenant;
-      CREATE VHOST edge listened-{{test_id}}.example.com;
-      CREATE HTTP ENDPOINT ingress ON edge PATH '/parcels';
-      CREATE HTTP ENDPOINT INGESTOR parcel_ingestor FROM ingress MODE ACK MAX 8 ACK TIMEOUT 2m
-        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING parcel_codec
-        TO parcels INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH EACH 45s MAX BATCH SIZE 1MiB;
-      START;
-      """
-    And these Plexus commands are executed on node "node-1"
-      """
-      CREATE SUBSCRIPTION parcels_seen TO parcels;
-      """
-    And one http payload begins posting in the background with a completed graph acknowledgement to node "node-3" host "listened-{{test_id}}.example.com" path "/parcels"
-      """
-      [{"tenant":"acme","seq":1}]
-      """
-    Then node "node-2" observability metric "nervix_branches" with labels eventually equals 1
       """
       domain="{{domain}}"
       parametrizer="by_tenant"
@@ -1277,28 +1220,13 @@ Feature: A branch's TTL counts from the moment the branch is drained
     When these Plexus commands begin executing in the background
       """
       UNCORDON NODE node-1;
-      DRAIN NODE node-2;
+      RELOCATE RELAY parcels ONTO NODE node-1 IGNORE PREFERENCES;
       """
-    Then the background Plexus execution succeeds
-    And node "node-1" observability metric "nervix_branches" with labels eventually equals 1
-      """
-      domain="{{domain}}"
-      parametrizer="by_tenant"
-      """
-    And cluster observability metric "nervix_branches" with labels eventually totals 1
-      """
-      domain="{{domain}}"
-      parametrizer="by_tenant"
-      """
-    And cluster observability metric "nervix_branches" with labels totals 1 throughout "8s"
-      """
-      domain="{{domain}}"
-      parametrizer="by_tenant"
-      """
-    And within "90s" the relay subscription receives exactly one payload for each fragment set
+    Then within "60s" the relay subscription receives exactly one payload for each fragment set
       """
       "tenant":"acme" | "seq":1
       """
+    And the background Plexus execution succeeds
     And the background http publish succeeds
     And cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 1
       """

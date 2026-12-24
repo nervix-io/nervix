@@ -2330,8 +2330,12 @@ Each scheduled parametrizer partition has one owner; [Execution
 Units](partitioned-branches.md#execution-units) describes the unit. A route that computes a new branch key sends
 one typed place request to that owner while retaining its one source record and acknowledgement.
 The owner serializes these requests, chooses any capacity removal, persists its registry revision,
-and publishes the removal and creation in one immutable branch-table revision. Nodes running
-entry points, processor units or generator units keep one view of that partition's table.
+and publishes the removal and creation in one immutable branch-table revision. Every node that runs
+a unit of the domain or listens for its input keeps one view of that partition's table. A node whose
+sessions read a relay of the partition's branches keeps one too, although it may run no part of the
+graph. The owner takes the nodes of the first kind from the domain's schedule and those of the
+second from the [subscription interest](#membership-consensus-and-bulk-transfer) the cluster
+announces.
 
 The owner tells these followers of a revision before it answers the request that caused it. A
 `branch_publication` request carries the news on [command slots of its

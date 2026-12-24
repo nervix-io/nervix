@@ -58,7 +58,8 @@ Current session behavior:
 - a subscription keeps no branch alive. A `BLOCKING` subscription waits for room only while the
   branch of its rows takes records: once the branch's [`TTL`](relay.md#ttl) has passed or the branch
   limit has evicted it, the rows of that branch that find no room are discarded, and the session is
-  told how many as soon as there is room again
+  told how many as soon as there is room again. That holds on every node a session can connect to,
+  also on one that runs no part of the domain's graph
 - subscription changes belong to the session rather than to a transaction, so `CREATE SUBSCRIPTION`
   and `DELETE SUBSCRIPTION` are refused while the session holds a transaction
 - subscription events are delivered asynchronously to the connected client session

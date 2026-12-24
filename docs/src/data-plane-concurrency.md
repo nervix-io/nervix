@@ -1926,6 +1926,17 @@ fetched, so one that arrives late never takes back later news. A follower that i
 nobody up, nor does one whose node answers that it runs no graph, and one that fails does not keep
 the news from the others.
 
+An owner knows most of its followers as soon as it is installed: the domain's schedule names every
+node that runs a unit of the domain, and every node that listens for its input, which for a server
+endpoint is every node of the cluster. So a new owner, and one whose process started again, need no
+word from these nodes first. Two kinds of nodes join while the owner runs. One is an entry point's
+node that knows a later schedule than the owner. It follows from its first place request on. The
+other is a node whose sessions read a relay of the partition's branches. It can run no part of the
+graph and asks the owner for nothing, so the owner's maintenance looks for such nodes at each tick,
+in the [subscription interest](interconnect.md#membership-consensus-and-bulk-transfer) the cluster
+announces. It does so before the first expiry scan, so an owner tells them of every branch it
+drains. A follower stays one for as long as the owner is installed.
+
 An entry point waits with one source record and its acknowledgement while a new key is placed; later
 records in an already accepted input stay behind it. For each output relay, the ingestor keeps
 consecutive runs of each key in source order, so records for A, B and A cannot become an A batch
@@ -2666,8 +2677,10 @@ has answered.
 
 **The owner's rounds.** At each expiry scan the owner reads its clock and chooses the branches that
 took no input for their `TTL`. It asks every node that runs a part of the domain's graph, and every
-node that takes input for it, what it has in motion of them. It holds no lock while they answer, so
-records are placed and reported meanwhile, and it checks each branch again before it acts.
+node that listens for its input, what it has in motion of them. A record can rest in the route
+buffer of a server endpoint on a node that runs nothing else, and only that node can tell. It holds
+no lock while they answer, so records are placed and reported meanwhile, and it checks each branch
+again before it acts.
 
 1. A branch with accepted work anywhere counts its idle time from this scan, and one that finished
    its last accepted message less than a `TTL` ago counts from that moment. A message that was in
@@ -2685,14 +2698,16 @@ A branch that still finishes something stays draining. The node that ends its la
 branch's count as finished and wakes the one task that reports such branches to the owner, which
 asks again then instead of at every scan. The marks stay in the counts, so neither node keeps a list
 of branches. A node that takes in the owner's whole table reports its finished branches once more,
-because an earlier report can have gone with the service it replaced. While a scheduled node cannot
-answer, the owner decides nothing about any of these branches. A live node that [runs no
-graph](control-plane.md#a-node-that-runs-no-graph) has nothing of any branch, so the owner goes on
-without it, unless a reorderer there is to bring back its rows. A node that has no table from this
-owner refuses the question, as one that started again does until the owner publishes something. The
-owner then sends its whole table before it asks again, so that the branches of a partition that
-takes no input any more expire as well. A node whose clock cannot be read reports a finish it could
-not date as work in motion.
+because an earlier report can have gone with the service it replaced.
+
+While a scheduled node cannot answer, one that only listens for input included, the owner decides
+nothing about any of these branches. A follower the schedule does not name is asked only while it is
+live. A live node that [runs no graph](control-plane.md#a-node-that-runs-no-graph) has nothing of
+any branch, so the owner goes on without it, unless a reorderer there is to bring back its rows. A
+node that has no table from this owner refuses the question, as one that started again does until
+the owner publishes something. The owner then sends its whole table before it asks again, so that
+the branches of a partition that takes no input any more expire as well. A node whose clock cannot
+be read reports a finish it could not date as work in motion.
 
 A node that starts has nothing in motion until its reorderers have the rows of their last copies
 back, and its word before that would end branches that still hold rows. So the owner names, in each
