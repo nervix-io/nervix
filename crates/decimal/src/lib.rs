@@ -17,7 +17,8 @@
 //! - **Owns.** The bounds of a decimal's digits and the width its value is stored in; the value and
 //!   whether it fits its digits; the exact comparison of two values of any digits; the exact change
 //!   of a value to other digits; the exact reading of a coefficient and scale or decimal text;
-//!   its canonical text; and the little-endian two's complement bytes of its unscaled value.
+//!   rounding decimal text to a fixed scale; canonical text; and the little-endian two's
+//!   complement bytes of its unscaled value.
 //! - **Depends on.** Arrow's 256-bit integer, its decimal bounds, its check of a value's digits and
 //!   its decimal formatting, and bigdecimal's reading of decimal text.
 //! - **Must not know.** Anything in Nervix: no Model, type name, codec, wire format, VM or client. A
@@ -34,7 +35,7 @@ pub use arrow_buffer::i256;
 use arrow_data::decimal::{format_decimal_str, is_validate_decimal256_precision};
 use arrow_schema::{DECIMAL128_MAX_PRECISION, DECIMAL256_MAX_PRECISION};
 use bigdecimal::{
-    BigDecimal,
+    BigDecimal, RoundingMode,
     num_bigint::{BigInt, Sign},
     num_traits::Zero as _,
 };
@@ -183,6 +184,16 @@ impl DecimalValue {
         Self::new(i256::from_i128(unscaled), digits)
     }
 
+    /// Converts a whole number exactly to the requested decimal digits.
+    pub fn from_integer(value: i128, digits: DecimalDigits) -> Result<Self, ValueRefusal> {
+        let unscaled = i256::from_i128(value)
+            .checked_mul(power_of_ten(digits.scale))
+            .ok_or(ValueRefusal::TooManyDigits {
+                precision: digits.precision,
+            })?;
+        Self::new(unscaled, digits)
+    }
+
     /// Zero, in `digits`.
     pub const fn zero(digits: DecimalDigits) -> Self {
         Self {
@@ -259,18 +270,38 @@ impl DecimalValue {
     /// The work done is bounded by the length of the text and the 76 digits, whatever exponent it
     /// writes.
     pub fn read(text: &str, digits: DecimalDigits) -> Result<Self, TextRefusal> {
-        // bigdecimal joins the digits around the point and reads them as one whole number, so with
-        // nothing before the point it would take a sign after it for the number's own.
-        if text.starts_with(".-") || text.starts_with(".+") {
-            return Err(TextRefusal::Unreadable);
+        Self::fit_number(read_number(text)?, digits).map_err(TextRefusal::from)
+    }
+
+    /// Rounds the number named by decimal text to the requested scale, with ties away from zero.
+    /// The rounded value still has to fit the requested precision.
+    pub fn read_round_half_away(text: &str, digits: DecimalDigits) -> Result<Self, TextRefusal> {
+        let number = read_number(text)?;
+        if number.is_zero() {
+            return Ok(Self::zero(digits));
         }
-        let Ok(number) = BigDecimal::from_str(text) else {
-            return Err(TextRefusal::Unreadable);
-        };
-        Self::fit_number(number, digits).map_err(|refusal| match refusal {
-            RescaleRefusal::LostDigit { scale } => TextRefusal::LostDigit { scale },
-            RescaleRefusal::TooManyDigits { precision } => TextRefusal::TooManyDigits { precision },
-        })
+        let before_point = i128::from(number.digits())
+            .checked_sub(i128::from(number.fractional_digit_count()))
+            .assured("the difference of two 64-bit counts fits 128 bits");
+        let scale = i128::from(digits.scale);
+        let room_before_point = i128::from(
+            digits
+                .precision
+                .checked_sub(digits.scale)
+                .assured("a decimal scale never exceeds its precision"),
+        );
+        if before_point > room_before_point {
+            return Err(TextRefusal::TooManyDigits {
+                precision: digits.precision,
+            });
+        }
+        // The first discarded digit is zero here. Returning now also avoids rescaling text
+        // whose exponent describes far more leading fractional zeros than the target can hold.
+        if before_point < -scale {
+            return Ok(Self::zero(digits));
+        }
+        let rounded = number.with_scale_round(i64::from(digits.scale), RoundingMode::HalfUp);
+        Self::fit_number(rounded, digits).map_err(TextRefusal::from)
     }
 
     /// Reads `coefficient` times ten to the power `-source_scale` in `digits`. The integer and
@@ -460,6 +491,24 @@ pub enum TextRefusal {
     LostDigit { scale: u8 },
     #[error("the number does not fit {precision} digits")]
     TooManyDigits { precision: u8 },
+}
+
+impl From<RescaleRefusal> for TextRefusal {
+    fn from(refusal: RescaleRefusal) -> Self {
+        match refusal {
+            RescaleRefusal::LostDigit { scale } => Self::LostDigit { scale },
+            RescaleRefusal::TooManyDigits { precision } => Self::TooManyDigits { precision },
+        }
+    }
+}
+
+fn read_number(text: &str) -> Result<BigDecimal, TextRefusal> {
+    // The reader joins the digits around the point to build the coefficient. A sign belongs
+    // at the start of the number, or at the start of its exponent.
+    if text.starts_with(".-") || text.starts_with(".+") {
+        return Err(TextRefusal::Unreadable);
+    }
+    BigDecimal::from_str(text).map_err(|_| TextRefusal::Unreadable)
 }
 
 /// Why bytes hold no value of the digits they are read into.

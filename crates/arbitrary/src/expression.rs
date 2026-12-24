@@ -247,6 +247,19 @@ impl Arbitrary<'_> {
     }
 
     fn conversion(&mut self, function: ConversionFunction, depth: u8) -> Expression {
+        if matches!(
+            function,
+            ConversionFunction::Parse | ConversionFunction::TryParse
+        ) && self.entropy.byte().is_multiple_of(4)
+        {
+            let decimal = self.decimal_type();
+            let text = self.decimal_value(decimal).to_string();
+            return Expression::Conversion {
+                expression: Box::new(Expression::Literal(Literal::String(text))),
+                function,
+                target: Some(ParseAsType::Decimal(decimal)),
+            };
+        }
         let expression = Box::new(self.expression_within(depth));
         let target = self.written_type();
         Expression::Conversion {

@@ -1,9 +1,10 @@
 @wasm_state_qualification
 Feature: Large WASM guest saves across the replication message limit
-  A guest save fits the host's buffer even when it cannot fit in one replication message. Each
-  branch must reach the replica-confirmed boundary before the next callback completes.
+  A guest save fits the host's buffer even when it cannot fit in one replication message. The
+  owner writes it to its disk and streams it to each replica in pieces, and the newest save of
+  each branch reaches both.
 
-  Scenario Outline: <save_mib> MiB saves reach the checkpoint boundary for interleaved branches
+  Scenario Outline: <save_mib> MiB saves of interleaved branches reach the disk and <replicas> replicas
     Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
@@ -17,7 +18,7 @@ Feature: Large WASM guest saves across the replication message limit
       """
       {"tenant":"beta","sequence":1}
       """
-    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have committed revision 1 with <replicas> confirmed replicas
+    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have revision 1 on disk and on <replicas> replicas
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"alpha","sequence":2}
@@ -26,7 +27,7 @@ Feature: Large WASM guest saves across the replication message limit
       """
       {"tenant":"beta","sequence":2}
       """
-    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have committed revision 2 with <replicas> confirmed replicas
+    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have revision 2 on disk and on <replicas> replicas
     And within "30s" the relay subscription receives payloads containing all fragments
       """
       key={"tenant":"alpha"} | "tenant":"alpha" | "note":"even"
@@ -68,7 +69,7 @@ Feature: Large WASM guest saves across the replication message limit
       """
       {"tenant":"beta","sequence":1}
       """
-    Then within "60s" the 2 branches of WASM PROCESSOR "counting_guest" have committed revision 1 with 1 confirmed replicas
+    Then within "60s" the 2 branches of WASM PROCESSOR "counting_guest" have revision 1 on disk and on 1 replicas
     When node "{{former_owner}}" is stopped
     Then node "{{promoted_replica}}" eventually observes a stable leader
     And within "60s" node "{{promoted_replica}}" eventually reports scheduled "wasm_processor" "counting_guest" owner equals placeholder "promoted_replica"
@@ -84,7 +85,7 @@ Feature: Large WASM guest saves across the replication message limit
       """
       {"tenant":"beta","sequence":2}
       """
-    Then within "60s" the 2 branches of WASM PROCESSOR "counting_guest" have committed revision 2 with 1 confirmed replicas
+    Then within "60s" the 2 branches of WASM PROCESSOR "counting_guest" have revision 2 on disk and on 1 replicas
     And within "30s" the relay subscription receives payloads containing all fragments
       """
       key={"tenant":"alpha"} | "tenant":"alpha" | "note":"even"
@@ -107,7 +108,7 @@ Feature: Large WASM guest saves across the replication message limit
       """
       {"tenant":"beta","sequence":1}
       """
-    Then within "60s" the 2 branches of WASM PROCESSOR "counting_guest" have committed revision 1 with 1 confirmed replicas
+    Then within "60s" the 2 branches of WASM PROCESSOR "counting_guest" have revision 1 on disk and on 1 replicas
     When these Plexus commands are executed on the leader node
       """
       SHOW CLUSTER STATUS;
@@ -135,8 +136,8 @@ Feature: Large WASM guest saves across the replication message limit
       """
       {"tenant":"beta","sequence":2}
       """
-    # Drain checkpoints each branch once before the successor handles its next callback.
-    Then within "60s" the 2 branches of WASM PROCESSOR "counting_guest" have committed revision 3 with 1 confirmed replicas
+    # The drain saves each branch once more before the successor handles its next callback.
+    Then within "60s" the 2 branches of WASM PROCESSOR "counting_guest" have revision 3 on disk and on 1 replicas
     And within "30s" the relay subscription receives payloads containing all fragments
       """
       key={"tenant":"alpha"} | "tenant":"alpha" | "note":"even"

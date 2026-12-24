@@ -1,14 +1,16 @@
-//! The strict consensus read that admits one process to start its runtime.
+//! The strict consensus read that admits one process to start its runtime, and that confirms a
+//! domain's records for a reader of the running cluster.
 //!
 //! Layer: engines and infrastructure.
 //! - **Owns.** Obtaining a quorum-confirmed read index from the current leader and waiting for
 //!   its local application. The leader holds a requested read while it waits for a quorum.
 //! - **Depends on.** Raft metrics, read-index confirmation and the authenticated interconnect.
-//! - **Must not know.** How the runtime installs or serves a revision.
+//! - **Must not know.** How the runtime installs or serves a revision, or why a domain's records
+//!   are confirmed.
 
 #![cfg_attr(
     nervix_lint,
-    nervix::layer(engine, reason = "owns the consensus admission read")
+    nervix::layer(engine, reason = "owns the strict consensus read")
 )]
 
 use openraft::{
@@ -23,13 +25,13 @@ use super::*;
 
 #[derive(Debug, Error)]
 pub enum RuntimeAdmissionReadError {
-    #[error("no leader is known for the runtime admission read")]
+    #[error("no leader is known for the strict consensus read")]
     NoLeader,
-    #[error("the admission read could not reach the leader")]
+    #[error("the strict consensus read could not reach the leader")]
     LeaderUnreachable,
-    #[error("leadership changed during the runtime admission read")]
+    #[error("leadership changed during the strict consensus read")]
     LeadershipChanged,
-    #[error("raft stopped during the runtime admission read")]
+    #[error("raft stopped during the strict consensus read")]
     RaftStopped,
 }
 
@@ -39,45 +41,64 @@ impl Observer {
     pub async fn admitted_runtime_state(
         &self,
     ) -> Result<AdmittedRuntimeState, Report<RuntimeAdmissionReadError>> {
+        let boundary = self.apply_through_strict_read().await?;
+        let runtime_state = self.current_runtime_state().await;
+        Ok(AdmittedRuntimeState {
+            committed_log_index: boundary.index(),
+            runtime_state,
+        })
+    }
+
+    /// The committed records of `domain` once this node applied everything that any node had
+    /// applied before the call. A node applies an entry as soon as it learns that a quorum holds
+    /// it, which can be before the leader itself has applied it.
+    pub async fn confirmed_domain_records(
+        &self,
+        domain: &DomainName,
+    ) -> Result<DomainRecords, Report<RuntimeAdmissionReadError>> {
+        self.apply_through_strict_read().await?;
+        Ok(self.domain_records(domain))
+    }
+
+    /// Establishes a strict read boundary with the current leader and returns it once this node
+    /// has applied through it.
+    async fn apply_through_strict_read(
+        &self,
+    ) -> Result<ReadLogId<TypeConfig>, Report<RuntimeAdmissionReadError>> {
         let mut topology = self.subscribe_topology();
         let tenure = self
             .current_leader_tenure()
             .ok_or(RuntimeAdmissionReadError::NoLeader)?;
         let leader = tenure.leader_id();
-        let read_log_id = if leader == self.local_node_id() {
-            self.confirm_runtime_admission_read(&tenure, &mut topology)
-                .await?
-        } else {
-            let request = async {
-                self.inner.connectivity.wait_until_restored().await;
-                self.inner
-                    .interconnect
-                    .request_with_capacity_notice(leader, wire::RuntimeAdmissionRead)
-                    .await
-                    .change_context(RuntimeAdmissionReadError::LeaderUnreachable)
-            };
-            let response = nervix_primitives::select! {
-                biased;
-                error = self.wait_for_tenure_end(&tenure, &mut topology) => return Err(Report::new(error)),
-                response = request => response?,
-            };
-            // The responding leader withholds its reply while a majority cannot be reached.
-            // A negative answer ends this leader's attempt and waits for another tenure.
-            let log_id = response
-                .change_context(RuntimeAdmissionReadError::LeadershipChanged)?
-                .into_log_id();
-            let read_log_id = ReadLogId::from_log_id(log_id);
-            Linearizer::new(leader.clone(), read_log_id.clone(), None)
-                .await_ready(&self.inner.raft)
+        if leader == self.local_node_id() {
+            return self
+                .confirm_runtime_admission_read(&tenure, &mut topology)
+                .await;
+        }
+        let request = async {
+            self.inner.connectivity.wait_until_restored().await;
+            self.inner
+                .interconnect
+                .request_with_capacity_notice(leader, wire::RuntimeAdmissionRead)
                 .await
-                .change_context(RuntimeAdmissionReadError::RaftStopped)?;
-            read_log_id
+                .change_context(RuntimeAdmissionReadError::LeaderUnreachable)
         };
-        let runtime_state = self.current_runtime_state().await;
-        Ok(AdmittedRuntimeState {
-            committed_log_index: read_log_id.index(),
-            runtime_state,
-        })
+        let response = nervix_primitives::select! {
+            biased;
+            error = self.wait_for_tenure_end(&tenure, &mut topology) => return Err(Report::new(error)),
+            response = request => response?,
+        };
+        // The responding leader withholds its reply while a majority cannot be reached.
+        // A negative answer ends this leader's attempt and waits for another tenure.
+        let log_id = response
+            .change_context(RuntimeAdmissionReadError::LeadershipChanged)?
+            .into_log_id();
+        let read_log_id = ReadLogId::from_log_id(log_id);
+        Linearizer::new(leader.clone(), read_log_id.clone(), None)
+            .await_ready(&self.inner.raft)
+            .await
+            .change_context(RuntimeAdmissionReadError::RaftStopped)?;
+        Ok(read_log_id)
     }
 
     async fn wait_for_tenure_end(
