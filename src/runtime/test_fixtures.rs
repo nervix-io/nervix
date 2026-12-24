@@ -13,6 +13,7 @@
 //! that module's own test module instead.
 
 pub(super) mod delivering_nodes;
+pub(super) mod held_branch;
 pub(super) mod processor_feed;
 
 use std::{collections::BTreeMap, num::NonZeroUsize};
