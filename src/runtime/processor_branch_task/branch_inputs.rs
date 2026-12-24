@@ -47,6 +47,8 @@ use nervix_primitives::sync::blocking;
 use nervix_relay_channel::Ticket;
 
 use super::{branch_question::BranchQuestion, *};
+#[cfg(any(test, feature = "benchmarks"))]
+use crate::runtime::processor_branch_activity::LifecycleRevision;
 use crate::runtime::{
     entity_gate::NodeQuiesceInputs,
     processor_branch_activity::BranchActivity,
@@ -136,6 +138,34 @@ impl UnitRelays {
     #[cfg(test)]
     pub(in crate::runtime) fn reading_nothing(counters: Arc<NodeQuiesceCounters>) -> Self {
         Self::new(Vec::new(), counters, None)
+    }
+}
+
+#[cfg(any(test, feature = "benchmarks"))]
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(lifecycle, reason = "a fixture's one branch begins to read once")
+)]
+impl UnitRelays {
+    /// The relays of an unparametrized unit whose one branch, run by `task` in its first lifetime,
+    /// reads them. The branch reads for as long as the unit keeps them.
+    pub(in crate::runtime) fn read_by_one_branch(
+        inputs: Vec<(RelayName, RelayBranchReaders)>,
+        counters: Arc<NodeQuiesceCounters>,
+        task: &ProcessorBranchTask,
+    ) -> Self {
+        let relays = Self::new(inputs, counters, None);
+        let activity = BranchActivity::begin(
+            None,
+            Timestamp::from_unix_nanos(1),
+            &LifecycleRevision::begin(),
+        );
+        let reads = relays.begin_reading(&None, 1, Arc::new(activity), task);
+        assert!(
+            reads,
+            "an unparametrized relay has the part its one branch reads"
+        );
+        relays
     }
 }
 
@@ -401,6 +431,15 @@ impl ReadingOffer {
     }
 }
 
+#[cfg(test)]
+impl ReadingOffer {
+    /// The offer of a task that never reads. It counts as taken, so what comes for its branch waits
+    /// with the unit.
+    pub(super) fn of_no_reader() -> Self {
+        Self(Arc::new(blocking::Mutex::new(None)))
+    }
+}
+
 /// What a branch's task reads, once its unit lets it.
 pub(super) struct BranchReading {
     inputs: BranchInputs,
@@ -533,8 +572,8 @@ enum Asked {
 }
 
 impl BranchIntake {
-    pub(super) fn new(
-        branch: &BranchRuntime,
+    pub(in crate::runtime) fn new(
+        clock: DomainClock,
         incarnation: u64,
         counters: Arc<NodeQuiesceCounters>,
     ) -> Self {
@@ -542,7 +581,7 @@ impl BranchIntake {
         let source = IntakeSource::Awaited(offer.leave(false));
         Self {
             incarnation,
-            clock: branch.domain_clock.clone(),
+            clock,
             counters,
             offer,
             source,
@@ -558,7 +597,7 @@ impl BranchIntake {
 
     /// Asks about the branch's next batch while the branch still runs an event, so that the answer
     /// is there when the event ends.
-    pub(super) fn look_ahead(&mut self, cx: &mut Context<'_>) {
+    pub(in crate::runtime) fn look_ahead(&mut self, cx: &mut Context<'_>) {
         match self.poll_asked(cx) {
             Poll::Ready(_) | Poll::Pending => {}
         }
@@ -566,7 +605,7 @@ impl BranchIntake {
 
     /// The next batch for the branch to run. A branch that takes nothing any more waits for its stop
     /// here. Dropping the wait loses nothing: the batch stays where it is, and so does its question.
-    pub(super) async fn next(&mut self) -> ProcessorBranchInput {
+    pub(in crate::runtime) async fn next(&mut self) -> ProcessorBranchInput {
         match self.next_left().await {
             Some(input) => input,
             None => std::future::pending().await,

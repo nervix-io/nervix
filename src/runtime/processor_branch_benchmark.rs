@@ -1,12 +1,14 @@
 //! One processor branch task of a planned processor, driven through its production owner, for
-//! owner tests and for measuring what a branch task spends on each batch it handles.
+//! owner tests and for measuring what each batch costs from the relay the branch reads it from until
+//! the branch has handled it.
 //!
 //! This module only exists in tests and with the `benchmarks` feature. Its public surface exposes
 //! benchmark operations instead of Nervix runtime carriers.
 //!
 //! Layer: harness.
 //! - **Owns.** A planned junction, reorderer, correlator or deduplicator, the task that runs one
-//!   of its branches, the relays of its outputs and the tasks that drain them.
+//!   of its branches, the relays that branch reads, the relays of its outputs and the tasks that
+//!   drain them.
 //! - **Depends on.** The production planner, branch template, branch task and relays.
 //! - **Must not know.** Schedules, interconnect or control-plane placement.
 
@@ -29,24 +31,21 @@ use nervix_models::{
     CreateCorrelator, CreateJunction, CreateReorderer, CreateSchema, DomainConfig, DomainName,
     DomainNodeRef, DomainPace, DomainStartPoint, DomainState, DomainStatus, ErrorArms, FlushPolicy,
     Model, ModelKind, ModelName, NodeParametrization, NodeRef, ParseAsType, ProcessorInputs,
-    ProcessorOutput, ProcessorOutputs, RelayName, SchemaField, SchemaFingerprint,
+    ProcessorOutput, ProcessorOutputs, RelayName, SchemaField, SchemaFingerprint, Unit,
 };
 use nervix_primitives::sync::{
     Arc, StdArc,
     atomic::{AtomicU64, Ordering},
-    mpsc,
 };
 use nervix_recovery::Discarded as _;
 
 use super::{
-    DomainRoutingSnapshot, NodeQuiesceCounters, NodeQuiesceWorkGuard, PreparedProcessorBranch,
-    ProcessorBranchLifetime, ProcessorBranchTask, ProcessorRuntimeContext, RelayBoundaryFanout,
-    RelayBoundaryServices, RelayPartitioning, RelayRecordBatch, RemoteRuntimeConsumers,
-    RetainedStateOpening, Runtime, RuntimeEnvironment, RuntimeSettings, ScheduledStateAssignment,
-    ScheduledStateIdentity, TaskStopWait, planning,
-    processor_branch_task::{
-        ProcessorBranchInput, ProcessorBranchStopMode, stop_processor_branch_task,
-    },
+    DomainRoutingSnapshot, NodeQuiesceCounters, PreparedProcessorBranch, ProcessorBranchLifetime,
+    ProcessorBranchTask, ProcessorRuntimeContext, RelayBoundaryFanout, RelayBoundaryServices,
+    RelayPartitioning, RelayRecordBatch, RemoteRuntimeConsumers, RetainedStateOpening, Runtime,
+    RuntimeEnvironment, RuntimeSettings, ScheduledStateAssignment, ScheduledStateIdentity,
+    TaskStopWait, planning,
+    processor_branch_task::{ProcessorBranchStopMode, UnitRelays, stop_processor_branch_task},
 };
 use crate::{
     registry::{PlannedModel, parametrized_node_specs_from_models},
@@ -229,13 +228,47 @@ pub(in crate::runtime) struct FixtureExecution {
     pub(in crate::runtime) behind_data_path: bool,
 }
 
-/// One branch of a planned processor run by its production branch task, with its output relay and a
-/// task that drains, and acknowledges, everything that relay delivers.
+/// A relay the fixture's branch reads. It holds one batch the branch has not taken, as a relay does
+/// whose statement names no capacity.
+struct FixtureInput {
+    relay: RelayName,
+    services: Arc<RelayBoundaryServices>,
+}
+
+impl FixtureInput {
+    fn new(runtime: &Runtime, relay: &RelayName) -> Self {
+        let fanout = RelayBoundaryFanout::unparametrized(
+            NonZeroUsize::MIN,
+            runtime.executor().held_memory(),
+        );
+        Self {
+            relay: relay.clone(),
+            services: relay_services_of(fanout),
+        }
+    }
+}
+
+/// The services of an unparametrized relay that no other node reads.
+fn relay_services_of(fanout: RelayBoundaryFanout) -> Arc<RelayBoundaryServices> {
+    Arc::new(RelayBoundaryServices::new(
+        fanout,
+        &RemoteRuntimeConsumers::default(),
+        None,
+        RelayPartitioning::Whole,
+        Arc::new(AckRootTracker::default()),
+    ))
+}
+
+/// One branch of a planned processor run by its production branch task, with the relays it reads,
+/// its output relay and a task that drains, and acknowledges, everything that relay delivers.
 pub(in crate::runtime) struct ProcessorBranchFixture {
     pub(in crate::runtime) runtime: Runtime,
     pub(in crate::runtime) domain: DomainName,
     pub(in crate::runtime) processor: ModelName,
-    pub(in crate::runtime) inputs: Vec<RelayName>,
+    /// The branch's input relays, in the order its processor names them.
+    inputs: Vec<FixtureInput>,
+    /// The unit's ends of those relays. The branch reads them for as long as they are here.
+    _reads: UnitRelays,
     pub(in crate::runtime) schema: Arc<CompiledSchema>,
     pub(in crate::runtime) task: ProcessorBranchTask,
     counters: Arc<NodeQuiesceCounters>,
@@ -298,15 +331,8 @@ impl ProcessorBranchFixture {
         );
         let reader = NodeRef::new(ModelKind::Junction, name::<ModelName>("downstream"));
         let mut downstream = fanout.register_reader(&reader, AckMode::Attached);
-        let services = Arc::new(RelayBoundaryServices::new(
-            fanout,
-            &RemoteRuntimeConsumers::default(),
-            None,
-            RelayPartitioning::Whole,
-            Arc::new(AckRootTracker::default()),
-        ));
         let mut relay_services = HashMap::default();
-        relay_services.insert(output.clone(), services);
+        relay_services.insert(output.clone(), relay_services_of(fanout));
         runtime.inner.domain_routings.insert(
             domain.clone(),
             StdArc::new(nervix_primitives::publication::ArcSwap::from_pointee(
@@ -391,6 +417,20 @@ impl ProcessorBranchFixture {
         .await
         .assured("the fixture branch builds")
         .start(std::collections::VecDeque::new());
+        let mut fixture_inputs = Vec::with_capacity(inputs.len());
+        let mut readers = Vec::with_capacity(inputs.len());
+        for relay in &inputs {
+            let input = FixtureInput::new(&runtime, relay);
+            let reader = input.services.fanout.register_branch_readers(
+                &node,
+                AckMode::Attached,
+                Unit::SINGLE,
+            );
+            readers.push((relay.clone(), reader));
+            fixture_inputs.push(input);
+        }
+        let counters = runtime.node_quiesce_counters(&domain, node);
+        let reads = UnitRelays::read_by_one_branch(readers, counters.clone(), &task);
         let delivered = StdArc::new(AtomicU64::new(0));
         let drain = nervix_primitives::task::spawn({
             let delivered = delivered.clone();
@@ -402,12 +442,12 @@ impl ProcessorBranchFixture {
                 }
             }
         });
-        let counters = runtime.node_quiesce_counters(&domain, node);
         Self {
             runtime,
             domain,
             processor,
-            inputs,
+            inputs: fixture_inputs,
+            _reads: reads,
             schema,
             task,
             counters,
@@ -450,22 +490,25 @@ impl ProcessorBranchFixture {
         .assured("fixture batches carry one acknowledgement per row")
     }
 
-    /// Hands `batch` of input relay `input` to the branch task, as the unit does once it accepted
-    /// the batch, and returns once the branch's mailbox took it.
+    /// Puts `batch` into input relay `input`, as a producer on the branch's node does, and returns
+    /// once the relay holds it. The relay has room again when the branch has taken the batch.
     pub(in crate::runtime) async fn hand(&self, input: usize, batch: RelayRecordBatch) {
-        self.task
-            .input
-            .send(ProcessorBranchInput {
-                relay: self.inputs[input].clone(),
-                batch,
-                work: NodeQuiesceWorkGuard::begin(self.counters.clone()),
-            })
+        let FixtureInput { relay, services } = &self.inputs[input];
+        self.runtime
+            .ingest_stream_boundary_message(&self.domain, relay, services, &batch)
             .await
-            .assured("the fixture branch takes input until it is stopped");
+            .assured("the fixture branch reads its relays until it is stopped");
+        batch.ack_success();
     }
 
-    /// Whether the branch still holds accepted input it has not finished.
+    /// Whether the branch has not finished every batch it was handed.
     pub(in crate::runtime) fn holds_accepted_work(&self) -> bool {
+        // A batch the branch takes counts as the branch's work before it stops counting in its relay.
+        for input in &self.inputs {
+            if input.services.fanout.outstanding_work_len() != 0 {
+                return true;
+            }
+        }
         self.counters.admitted_work() != 0
     }
 
@@ -516,7 +559,7 @@ impl ProcessorBranchFixture {
 /// The processor one measurement runs, and what its batches do there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessorBranchBenchmarkCase {
-    /// A junction passes every batch on: the branch task's own cost per batch.
+    /// A junction passes every batch on: what the relays and the branch task cost per batch.
     Junction,
     /// A reorderer holds every batch for a millisecond and then releases what it holds in order.
     Reorderer,

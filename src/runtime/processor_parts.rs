@@ -479,14 +479,23 @@ impl ProcessorParts {
         domain: &DomainName,
         owner: &NodeUnitRef,
     ) -> Self {
-        let parametrizer = named::<ParametrizerName>("by_tenant");
-        let node = named::<ClusterNodeName>("node-1");
         runtime.install_test_branch_partition_without_table(
             domain,
-            &parametrizer,
+            &named::<ParametrizerName>("by_tenant"),
             owner.unit,
-            node,
+            named::<ClusterNodeName>("node-1"),
         );
+        Self::following_test_partition(runtime, domain, owner)
+    }
+
+    /// The parts of `owner` over the partition of `by_tenant` that a test installed on this node
+    /// before.
+    pub(super) fn following_test_partition(
+        runtime: &Runtime,
+        domain: &DomainName,
+        owner: &NodeUnitRef,
+    ) -> Self {
+        let parametrizer = named::<ParametrizerName>("by_tenant");
         Self {
             node: owner.node.clone(),
             held: HeldProcessorParts::following(FollowedPartition::new(

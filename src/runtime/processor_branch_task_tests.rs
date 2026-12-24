@@ -24,8 +24,9 @@ use super::*;
 use crate::{
     runtime::{
         parametrizer_partition::BranchTableView,
+        processor_branch_task::stepped_unit::SteppedUnit,
         processor_wasm_state_reset::processor_reset_target_keys,
-        scheduled_node::ScheduledNodeHandoffError,
+        scheduled_node::ScheduledNodeHandoffError, test_fixtures::processor_feed::ProcessorFeed,
     },
     runtime_ack::AckSet,
     runtime_schema::{RuntimeValue, compile_schema, test_runtime_row},
@@ -207,19 +208,12 @@ fn reset_completion_rejects_a_different_fence_or_preparation() {
 #[nervix_primitives::test]
 async fn a_branch_task_ends_with_the_handle_its_processor_task_holds() {
     let (ended_tx, ended_rx) = nervix_primitives::sync::oneshot::channel::<()>();
-    let (input, _input_rx) = mpsc::channel(1);
     let (commands, _command_rx) = mpsc::channel(1);
     let task = nervix_primitives::task::spawn(async move {
         let _ended = ended_tx;
         std::future::pending::<()>().await;
     });
-    let entry = ProcessorBranchTask {
-        input,
-        commands,
-        delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
-        task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
-        continued_copy: None,
-    };
+    let entry = ProcessorBranchTask::of_test_task(commands, task);
 
     drop(entry);
 
@@ -235,13 +229,11 @@ async fn a_branch_task_ends_with_the_handle_its_processor_task_holds() {
 async fn waiting_branch_task_for_test(
     executor: &Executor,
 ) -> (ProcessorBranchTask, oneshot::Receiver<()>) {
-    let (input, input_rx) = mpsc::channel(1);
     let (commands, command_rx) = mpsc::channel(1);
     let (ready, is_ready) = oneshot::channel();
     let (ended, has_ended) = oneshot::channel::<()>();
     let executor = executor.clone();
     let task = nervix_primitives::task::spawn(async move {
-        let _input_rx = input_rx;
         let _command_rx = command_rx;
         let _ended = ended;
         let charge = executor
@@ -261,16 +253,7 @@ async fn waiting_branch_task_for_test(
     is_ready
         .await
         .assured("the real CPU future reaches its full-queue wait");
-    (
-        ProcessorBranchTask {
-            input,
-            commands,
-            delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
-            task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
-            continued_copy: None,
-        },
-        has_ended,
-    )
+    (ProcessorBranchTask::of_test_task(commands, task), has_ended)
 }
 
 /// A planned stop, an eviction here, waits for the accepted work its branch holds, however long the
@@ -506,6 +489,21 @@ fn dedup_users_fixture() -> (Arc<CompiledSchema>, Arc<BranchTemplate>) {
     (schema, template)
 }
 
+/// One record of `user` that belongs to the branch `key`.
+fn user_batch(
+    schema: &Arc<CompiledSchema>,
+    key: &Option<BranchKey>,
+    user: i64,
+) -> RelayRecordBatch {
+    RelayRecordBatch::single(
+        schema.clone(),
+        key.clone(),
+        test_runtime_row([("user_id".to_string(), RuntimeValue::I64(user))]),
+        AckSet::empty(),
+    )
+    .expect("one test row forms a relay batch")
+}
+
 /// A branch the unit builds for a key's first batch follows the unit's held-row ordering, as a
 /// restored branch does, so a change that ends the key its rows were admitted under reaches it.
 #[nervix_primitives::test]
@@ -520,44 +518,27 @@ async fn a_branch_built_for_a_first_batch_follows_its_units_held_row_ordering() 
         named::<ModelName>("dedup_users"),
     );
     let (schema, template) = dedup_users_fixture();
-    let mut parts = ProcessorParts::over_test_partition(&runtime, &domain, &template.owner);
-    let domain_clock = runtime
-        .bind_domain_clock(&domain)
-        .expect("the fixture installs a running unpaced clock");
-    let (unit, held_rows) = watch::channel(HeldRowOrdering::Continues);
-    let (_domain, stop) = watch::channel(false);
-    let batch = RelayRecordBatch::from_messages(
-        schema,
-        vec![RelayMessage {
-            key: string_branch_key("tenant", "acme"),
-            record: test_runtime_row([("user_id".to_string(), RuntimeValue::I64(42))]),
-            acks: AckSet::empty(),
-        }],
-    )
-    .expect("branch batch should build");
+    let parts = ProcessorParts::over_test_partition(&runtime, &domain, &template.owner);
+    let orders = ProcessorFeed::of_tenants(&runtime, &domain, &named("orders"), 1);
+    let inputs = vec![orders.input(&template.owner)];
+    let (ordering, held_rows) = watch::channel(HeldRowOrdering::Continues);
+    let context = ProcessorRuntimeContext {
+        held_rows,
+        ..ProcessorRuntimeContext::new(runtime, domain)
+    };
+    let mut unit = SteppedUnit::new(context, template, parts, inputs);
+    let acme = string_branch_key("tenant", "acme");
+    orders.publish(user_batch(&schema, &acme, 42)).await;
 
-    dispatch_processor_node_input(
-        ProcessorNodeDispatchContext {
-            runtime_handle: &runtime,
-            domain: &domain,
-            template: &template,
-            domain_clock: &domain_clock,
-            held_rows: &held_rows,
-            stop: &stop,
-        },
-        &mut parts,
-        named("orders"),
-        batch,
-        NodeQuiesceWorkGuard::begin(runtime.node_quiesce_counters(
-            &domain,
-            NodeRef::new(ModelKind::Deduplicator, named::<ModelName>("dedup_users")),
-        )),
-    )
-    .await;
+    unit.look_after_input().await;
 
-    assert_eq!(parts.slots().len(), 1, "the first batch built its branch");
+    assert_eq!(
+        unit.parts.slots().len(),
+        1,
+        "the first batch built its branch"
+    );
     assert!(
-        unit.receiver_count() > 1,
+        ordering.receiver_count() > 1,
         "the new branch watches the unit's own publication of its held-row ordering"
     );
 }
@@ -574,96 +555,42 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
         named::<ModelName>("dedup_users"),
     );
     let (schema, template) = dedup_users_fixture();
-    let mut instances = ProcessorParts::over_test_partition(&runtime, &domain, &template.owner);
-    let domain_clock = runtime
-        .bind_domain_clock(&domain)
-        .expect("the fixture installs a running unpaced clock");
-    let (_domain, stop) = watch::channel(false);
-    let dequeued_work = || {
-        NodeQuiesceWorkGuard::begin(runtime.node_quiesce_counters(
-            &domain,
-            NodeRef::new(ModelKind::Deduplicator, named::<ModelName>("dedup_users")),
-        ))
-    };
-    let branch_batch = |user_id: i64, tenant: &str| {
-        RelayRecordBatch::from_messages(
-            schema.clone(),
-            vec![RelayMessage {
-                key: string_branch_key("tenant", tenant),
-                record: test_runtime_row([("user_id".to_string(), RuntimeValue::I64(user_id))]),
-                acks: AckSet::empty(),
-            }],
-        )
-        .expect("branch batch should build")
-    };
+    let parts = ProcessorParts::over_test_partition(&runtime, &domain, &template.owner);
+    let orders = ProcessorFeed::of_tenants(&runtime, &domain, &named("orders"), 1);
+    let inputs = vec![orders.input(&template.owner)];
+    let context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
+    let mut unit = SteppedUnit::new(context, template, parts, inputs);
+    let acme = string_branch_key("tenant", "acme");
+    let beta = string_branch_key("tenant", "beta");
 
-    dispatch_processor_node_input(
-        ProcessorNodeDispatchContext {
-            runtime_handle: &runtime,
-            domain: &domain,
-            template: &template,
-            domain_clock: &domain_clock,
-            held_rows: &continuing_held_rows(),
-            stop: &stop,
-        },
-        &mut instances,
-        named("orders"),
-        branch_batch(42, "acme"),
-        dequeued_work(),
-    )
-    .await;
-    let mut states = instances.slots();
-    assert_eq!(states.len(), 1);
-    let first = states.pop().expect("first branch task must exist");
+    orders.publish(user_batch(&schema, &acme, 42)).await;
+    unit.look_after_input().await;
+    let mut slots = unit.parts.slots();
+    assert_eq!(slots.len(), 1);
+    let first = slots.pop().expect("the first branch's task runs");
 
-    dispatch_processor_node_input(
-        ProcessorNodeDispatchContext {
-            runtime_handle: &runtime,
-            domain: &domain,
-            template: &template,
-            domain_clock: &domain_clock,
-            held_rows: &continuing_held_rows(),
-            stop: &stop,
-        },
-        &mut instances,
-        named("orders"),
-        branch_batch(43, "acme"),
-        dequeued_work(),
-    )
-    .await;
-    let states = instances.slots();
-    assert_eq!(states.len(), 1);
+    orders.publish(user_batch(&schema, &acme, 43)).await;
+    unit.look_after_input().await;
+    let slots = unit.parts.slots();
+    assert_eq!(slots.len(), 1);
     assert!(
-        Arc::ptr_eq(&first, &states[0]),
-        "same branch key must reuse the existing processor branch task"
+        Arc::ptr_eq(&first, &slots[0]),
+        "the key's next batch goes to the task that runs its branch"
     );
 
-    dispatch_processor_node_input(
-        ProcessorNodeDispatchContext {
-            runtime_handle: &runtime,
-            domain: &domain,
-            template: &template,
-            domain_clock: &domain_clock,
-            held_rows: &continuing_held_rows(),
-            stop: &stop,
-        },
-        &mut instances,
-        named("orders"),
-        branch_batch(7, "beta"),
-        dequeued_work(),
-    )
-    .await;
-    assert_eq!(instances.slots().len(), 2);
+    orders.publish(user_batch(&schema, &beta, 7)).await;
+    unit.look_after_input().await;
+    assert_eq!(unit.parts.slots().len(), 2);
 
     shutdown_all_processor_branches(
         &runtime,
         &domain,
         &named::<ModelName>("dedup_users"),
         None,
-        &mut instances,
+        &mut unit.parts,
     )
     .await;
-    assert!(instances.slots().is_empty());
+    assert!(unit.parts.slots().is_empty());
 }
 
 /// An unparametrized processor's one branch is all of its work, and its replicas copy that
@@ -693,48 +620,24 @@ async fn an_unparametrized_processor_offers_its_lifecycle_as_its_branch_appears(
         offered_lifecycle().is_none(),
         "the processor holds no lifecycle before its work begins"
     );
-    let mut instances = ProcessorParts::new(&runtime, &domain, &template);
-    let domain_clock = runtime
-        .bind_domain_clock(&domain)
-        .expect("the fixture installs a running unpaced clock");
-    let (_domain, stop) = watch::channel(false);
-    let first_record = RelayRecordBatch::from_messages(
-        schema,
-        vec![RelayMessage {
-            key: None,
-            record: test_runtime_row([("user_id".to_string(), RuntimeValue::I64(42))]),
-            acks: AckSet::empty(),
-        }],
-    )
-    .expect("the unparametrized batch should build");
+    let parts = ProcessorParts::new(&runtime, &domain, &template);
+    let orders = ProcessorFeed::unparametrized(&runtime, &domain, &named("orders"), 1);
+    let inputs = vec![orders.input(&template.owner)];
+    let context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
+    let mut unit = SteppedUnit::new(context, template, parts, inputs);
 
-    dispatch_processor_node_input(
-        ProcessorNodeDispatchContext {
-            runtime_handle: &runtime,
-            domain: &domain,
-            template: &template,
-            domain_clock: &domain_clock,
-            held_rows: &continuing_held_rows(),
-            stop: &stop,
-        },
-        &mut instances,
-        named("orders"),
-        first_record,
-        NodeQuiesceWorkGuard::begin(runtime.node_quiesce_counters(
-            &domain,
-            NodeRef::new(ModelKind::Deduplicator, named::<ModelName>("dedup_users")),
-        )),
-    )
-    .await;
+    orders.publish(user_batch(&schema, &None, 42)).await;
+    unit.look_after_input().await;
 
-    let incarnation = instances
+    let incarnation = unit
+        .parts
         .incarnation_of(&None)
         .expect("the first record began the unparametrized branch");
     let offered =
         offered_lifecycle().expect("the processor offered its lifecycle as its branch appeared");
     assert_eq!(
         offered.lsm(),
-        instances.version(),
+        unit.parts.version(),
         "the offered lifecycle is the revision that began the branch"
     );
     let lifetimes = offered.branches().expect("the offered lifecycle decodes");
@@ -757,82 +660,68 @@ async fn an_unparametrized_processor_offers_its_lifecycle_as_its_branch_appears(
         &domain,
         &named::<ModelName>("dedup_users"),
         None,
-        &mut instances,
+        &mut unit.parts,
     )
     .await;
 }
 
+/// A unit of the junction `route_orders` whose one branch, begun at `last_input`, hands the test
+/// every batch it takes.
+fn unit_of_a_handed_over_branch(
+    runtime: &Runtime,
+    domain: &DomainName,
+    orders: &ProcessorFeed,
+    last_input: Timestamp,
+) -> (SteppedUnit, mpsc::Receiver<ProcessorBranchInput>) {
+    let mut unit = SteppedUnit::of_junction(runtime, domain, orders);
+    let (takes, taken) = mpsc::channel(1);
+    let task = ProcessorBranchTask::stand_in(
+        unit.clock.clone(),
+        1,
+        unit.counters(),
+        |mut intake, commands| async move {
+            // A task whose commands closed is one that ended.
+            let _commands = commands;
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                if takes.send(intake.next().await).await.is_err() {
+                    return;
+                }
+            }
+        },
+    );
+    unit.parts
+        .restored(None, last_input, 1, ProcessorBranchSlot::Live(task));
+    (unit, taken)
+}
+
+/// A batch counts in its relay until its branch takes it, and as the work of the processor's node
+/// from then on, so a drain that reads the relay before the node never misses it.
 #[nervix_primitives::test]
-async fn processor_dispatch_hands_dequeued_work_into_branch_mailbox() {
+async fn a_batch_counts_as_its_nodes_work_once_its_branch_took_it() {
     let runtime = Runtime::default();
     let domain = domain("default");
     install_unpaced_test_domain(&runtime, &domain);
-    let processor = named::<ModelName>("route_orders");
-    let input_relay = named::<RelayName>("orders");
-    let template = Arc::new(junction_branch_template(
-        processor.as_str(),
-        input_relay.as_str(),
-    ));
-    let counters =
-        runtime.node_quiesce_counters(&domain, NodeRef::new(ModelKind::Junction, &processor));
-    let (_domain, stop) = watch::channel(false);
-    let (input_tx, mut input_rx) = mpsc::channel(1);
-    let (commands, _command_rx) = mpsc::channel(1);
-    let task = nervix_primitives::task::spawn(std::future::pending::<()>());
-    let mut instances = ProcessorParts::new(&runtime, &domain, &template);
-    instances.restored(
-        None,
-        Timestamp::from_unix_nanos(1),
-        1,
-        ProcessorBranchSlot::Live(ProcessorBranchTask {
-            input: input_tx,
-            commands,
-            delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
-            task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
-            continued_copy: None,
-        }),
-    );
+    let orders = ProcessorFeed::unparametrized(&runtime, &domain, &named("orders"), 1);
+    let (mut unit, mut taken) =
+        unit_of_a_handed_over_branch(&runtime, &domain, &orders, Timestamp::from_unix_nanos(1));
+    let counters = unit.counters();
 
-    dispatch_processor_node_input(
-        ProcessorNodeDispatchContext {
-            runtime_handle: &runtime,
-            domain: &domain,
-            template: &template,
-            domain_clock: &runtime
-                .bind_domain_clock(&domain)
-                .expect("the fixture installs a running unpaced clock"),
-            held_rows: &continuing_held_rows(),
-            stop: &stop,
-        },
-        &mut instances,
-        input_relay.clone(),
-        quiesce_test_batch(),
-        NodeQuiesceWorkGuard::begin(counters.clone()),
-    )
-    .await;
-
-    assert_eq!(counters.admitted_work(), 1);
-    let queued = input_rx
-        .recv()
-        .await
-        .expect("processor input should remain in the branch mailbox");
-    assert_eq!(queued.relay, input_relay);
-    assert_eq!(counters.admitted_work(), 1);
-    drop(queued);
+    orders.publish(quiesce_test_batch()).await;
+    assert_eq!(orders.unread(), 1);
     assert_eq!(counters.admitted_work(), 0);
 
-    let entry = instances
-        .remove(&None)
-        .expect("test branch task should remain registered");
-    let task = entry
-        .live()
-        .expect("test branch task should still be live")
-        .task
-        .lock()
-        .take()
-        .expect("test branch task should still be running");
-    task.abort();
-    let _ = task.await;
+    unit.look_after_input().await;
+    let input = taken
+        .recv()
+        .await
+        .expect("the branch takes the batch that waited for it");
+    assert_eq!(input.relay, named("orders"));
+    assert_eq!(orders.unread(), 0);
+    assert_eq!(counters.admitted_work(), 1);
+
+    drop(input);
+    assert_eq!(counters.admitted_work(), 0);
 }
 
 #[nervix_primitives::test]
@@ -840,88 +729,33 @@ async fn accepted_processor_input_records_branch_activity_at_its_own_domain_time
     let runtime = Runtime::default();
     let domain = domain("default");
     install_unpaced_test_domain(&runtime, &domain);
-    let processor = named::<ModelName>("route_orders");
-    let input_relay = named::<RelayName>("orders");
-    let template = Arc::new(junction_branch_template(
-        processor.as_str(),
-        input_relay.as_str(),
-    ));
-    let counters =
-        runtime.node_quiesce_counters(&domain, NodeRef::new(ModelKind::Junction, &processor));
-    let (_domain, stop) = watch::channel(false);
-    let (input_tx, mut input_rx) = mpsc::channel(1);
-    let (commands, _command_rx) = mpsc::channel(1);
-    let task = nervix_primitives::task::spawn(std::future::pending::<()>());
-    let mut instances = ProcessorParts::new(&runtime, &domain, &template);
-    // A supervisor that started waiting long before this batch arrived would hold a sample
-    // this old. Accepting the input must replace it with the domain time of the acceptance.
+    let orders = ProcessorFeed::unparametrized(&runtime, &domain, &named("orders"), 1);
+    // A branch that took its last batch long before this one arrived holds a time this old. Taking
+    // the batch must replace it with the domain time at which the branch accepted it.
     let stale = Timestamp::from_unix_nanos(1_000_000_000);
-    instances.restored(
-        None,
-        stale,
-        1,
-        ProcessorBranchSlot::Live(ProcessorBranchTask {
-            input: input_tx,
-            commands,
-            delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
-            task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
-            continued_copy: None,
-        }),
-    );
-    let domain_clock = runtime
-        .bind_domain_clock(&domain)
-        .expect("the fixture installs a running unpaced clock");
-    let before = domain_clock
+    let (mut unit, mut taken) = unit_of_a_handed_over_branch(&runtime, &domain, &orders, stale);
+    let before = unit
+        .clock
         .snapshot()
         .expect("the fixture installs a running unpaced clock")
         .now();
 
-    dispatch_processor_node_input(
-        ProcessorNodeDispatchContext {
-            runtime_handle: &runtime,
-            domain: &domain,
-            template: &template,
-            domain_clock: &domain_clock,
-            held_rows: &continuing_held_rows(),
-            stop: &stop,
-        },
-        &mut instances,
-        input_relay.clone(),
-        quiesce_test_batch(),
-        NodeQuiesceWorkGuard::begin(counters.clone()),
-    )
-    .await;
+    orders.publish(quiesce_test_batch()).await;
+    unit.look_after_input().await;
+    let input = taken.recv().await.expect("the branch takes the batch");
 
     let mut recorded = None;
-    for entry in instances.snapshot_entries() {
+    for entry in unit.parts.snapshot_entries() {
         if entry.key.is_none() {
             recorded = Some(entry.last_ingestion);
         }
     }
-    let recorded = recorded.expect("the unparametrized instance stays registered");
+    let recorded = recorded.expect("the unit holds its one branch");
     assert!(
         recorded >= before,
         "accepted input must record activity at or after the acceptance, got {recorded:?}"
     );
-
-    let queued = input_rx
-        .recv()
-        .await
-        .expect("processor input should remain in the branch mailbox");
-    drop(queued);
-    let entry = instances
-        .remove(&None)
-        .expect("test branch task should remain registered");
-    let task = entry
-        .live()
-        .expect("test branch task should still be live")
-        .task
-        .lock()
-        .take()
-        .expect("test branch task should still be running");
-    task.abort();
-    task.await
-        .discarded("an aborted fixture task reports only its own cancellation");
+    drop(input);
 }
 
 #[nervix_primitives::test]
@@ -994,36 +828,7 @@ async fn detached_branch_publishes_buffered_route_output_before_it_stops() {
         "an hour-long cadence must hold the accepted output"
     );
 
-    let (_input_sender, input) = mpsc::channel(1);
-    let (commands, command_rx) = mpsc::channel(1);
-    commands
-        .send(ProcessorBranchCommand::Stop(
-            ProcessorBranchStopMode::Detach,
-        ))
-        .await
-        .expect("the stop command queues before the branch task runs");
-    let (snapshot_shutdown, _) = watch::channel(false);
-    timeout(
-        Duration::from_secs(2),
-        run_processor_branch_task(
-            ProcessorRuntimeContext::new(runtime.clone(), domain.clone()),
-            ProcessorBranchRunIdentity {
-                processor: processor.clone(),
-                incarnation: 1,
-            },
-            branch,
-            input,
-            command_rx,
-            runtime.node_quiesce_counters(&domain, NodeRef::new(ModelKind::Junction, &processor)),
-            ProcessorSnapshotTask {
-                shutdown_tx: snapshot_shutdown,
-                task: None,
-                requests: None,
-            },
-        ),
-    )
-    .await
-    .expect("a detached branch task stops");
+    detach_branch(&runtime, &domain, branch).await;
 
     let published = timeout(Duration::from_millis(500), downstream.recv())
         .await
@@ -1136,7 +941,7 @@ async fn a_frozen_branch_answers_a_force_flush_at_once_only_once_it_holds_nothin
         .clone();
     let gate = nervix_models::CoordinationIdentity::new(named("coordinator"), 1, 1);
     freeze.insert(gate.clone());
-    let (_input_sender, input) = mpsc::channel(1);
+    let intake = BranchIntake::new(branch.domain_clock.clone(), 1, counters.clone());
     let (commands, command_rx) = mpsc::channel(1);
     let (snapshot_shutdown, _) = watch::channel(false);
     let task = nervix_primitives::task::spawn(run_processor_branch_task(
@@ -1146,7 +951,7 @@ async fn a_frozen_branch_answers_a_force_flush_at_once_only_once_it_holds_nothin
             incarnation: 1,
         },
         branch,
-        input,
+        intake,
         command_rx,
         counters.clone(),
         ProcessorSnapshotTask {
@@ -1223,10 +1028,13 @@ async fn a_frozen_branch_answers_a_force_flush_at_once_only_once_it_holds_nothin
         .expect("the branch task does not panic");
 }
 
-/// Runs `branch` until a detach stop ends it, as a domain's teardown ends each branch.
+/// Runs `branch`, which nobody lets read, until a detach stop ends it, as a domain's teardown ends
+/// each branch.
 async fn detach_branch(runtime: &Runtime, domain: &DomainName, branch: BranchRuntime) {
     let processor = named::<ModelName>("route_orders");
-    let (_input_sender, input) = mpsc::channel(1);
+    let counters =
+        runtime.node_quiesce_counters(domain, NodeRef::new(ModelKind::Junction, &processor));
+    let intake = BranchIntake::new(branch.domain_clock.clone(), 1, counters.clone());
     let (commands, command_rx) = mpsc::channel(1);
     commands
         .send(ProcessorBranchCommand::Stop(
@@ -1244,9 +1052,9 @@ async fn detach_branch(runtime: &Runtime, domain: &DomainName, branch: BranchRun
                 incarnation: 1,
             },
             branch,
-            input,
+            intake,
             command_rx,
-            runtime.node_quiesce_counters(domain, NodeRef::new(ModelKind::Junction, &processor)),
+            counters,
             ProcessorSnapshotTask {
                 shutdown_tx: snapshot_shutdown,
                 task: None,
@@ -1307,6 +1115,8 @@ async fn a_branch_holding_output_reports_what_it_cannot_publish_without_its_cloc
     );
 }
 
+/// A handoff that reaches the unit after its input takes the branches of that input along, whichever
+/// relay it came through.
 #[nervix_primitives::test]
 async fn processor_handoff_drains_ready_batches_from_every_input() {
     let runtime = Runtime::default();
@@ -1323,24 +1133,20 @@ async fn processor_handoff_drains_ready_batches_from_every_input() {
         .expect("junction processor should exist")
         .input_relays
         .push(returns.clone());
-    let schema = test_schema(&[("value", ParseAsType::I64)]);
-    let orders_broadcast = ReadersOnlyRelay::with_capacity(nonzero_capacity(2));
-    let returns_broadcast = ReadersOnlyRelay::with_capacity(nonzero_capacity(2));
-    let orders_input = orders_broadcast.new_reader();
-    let returns_input = returns_broadcast.new_reader();
+    // The keyed batches reach a unit whose template names no parametrizer, so its parts follow a
+    // partition of this test node.
+    let parts = ProcessorParts::over_test_partition(&runtime, &domain, &template.owner);
+    let orders = ProcessorFeed::of_tenants(&runtime, &domain, &orders, 1);
+    let returns = ProcessorFeed::of_tenants(&runtime, &domain, &returns, 1);
+    let inputs = vec![orders.input(&template.owner), returns.input(&template.owner)];
     let acme = string_branch_key("tenant", "acme");
     let beta = string_branch_key("tenant", "beta");
-    let batch = |key, value| {
-        RelayRecordBatch::single(
-            schema.clone(),
-            key,
-            test_runtime_row([("value".to_string(), RuntimeValue::I64(value))]),
-            AckSet::empty(),
-        )
-        .expect("processor input batch should build")
-    };
-    orders_broadcast.publish(batch(acme.clone(), 1)).await;
-    returns_broadcast.publish(batch(beta.clone(), 2)).await;
+    orders
+        .publish(valued_batch(acme.clone(), 1, AckSet::empty()))
+        .await;
+    returns
+        .publish(valued_batch(beta.clone(), 2, AckSet::empty()))
+        .await;
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (commands, command_rx) = mpsc::channel(1);
@@ -1350,13 +1156,10 @@ async fn processor_handoff_drains_ready_batches_from_every_input() {
         .send(ProcessorNodeCommand::Handoff { response })
         .await
         .expect("handoff command should queue before the processor starts");
-    // The keyed batches reach a unit whose template names no parametrizer, so its parts follow a
-    // partition of this test node.
-    let parts = ProcessorParts::over_test_partition(&runtime, &domain, &template.owner);
     let task = nervix_primitives::task::spawn(run_processor_unit(
         ProcessorRuntimeContext::new(runtime.clone(), domain.clone()),
         ProcessorUnitStart { template, parts },
-        vec![(orders, orders_input), (returns, returns_input)],
+        inputs,
         shutdown_rx,
         ProcessorNodeChannels {
             commands: command_rx,
@@ -1837,7 +1640,9 @@ mod waiting_for_required_state {
         runtime: Runtime,
         domain: DomainName,
         junction: ModelName,
-        input: RelayName,
+        incoming: ProcessorFeed,
+        /// The branch reads `incoming` for as long as this is here.
+        _reads: UnitRelays,
         task: ProcessorBranchTask,
     }
 
@@ -1879,22 +1684,31 @@ mod waiting_for_required_state {
                 .collect(),
                 ..DomainRoutingSnapshot::default()
             }));
+            let task = PreparedProcessorBranch::prepare(
+                ProcessorRuntimeContext::new(runtime.clone(), domain.clone()),
+                &template,
+                None,
+                ProcessorBranchLifetime::Appeared,
+                1,
+                &RetainedStateOpening::OnNodeExecutor,
+            )
+            .await
+            .expect("the junction branch builds")
+            .start(VecDeque::new());
+            let incoming = ProcessorFeed::unparametrized(&runtime, &domain, &input, 1);
+            let counters = runtime.unit_quiesce_counters(&domain, template.owner.clone());
+            let reads = UnitRelays::read_by_one_branch(
+                vec![incoming.input(&template.owner)],
+                counters,
+                &task,
+            );
             let branch = Self {
-                task: PreparedProcessorBranch::prepare(
-                    ProcessorRuntimeContext::new(runtime.clone(), domain.clone()),
-                    &template,
-                    None,
-                    ProcessorBranchLifetime::Appeared,
-                    1,
-                    &RetainedStateOpening::OnNodeExecutor,
-                )
-                .await
-                .expect("the junction branch builds")
-                .start(VecDeque::new()),
                 runtime,
                 domain,
                 junction,
-                input,
+                incoming,
+                _reads: reads,
+                task,
             };
             branch.slow_reads(Duration::ZERO);
             branch
@@ -1918,26 +1732,9 @@ mod waiting_for_required_state {
         /// Hands the branch one message and returns what its source hears about it.
         async fn hand(&self, value: i64) -> AckCompletion {
             let (acks, completion) = AckSet::root();
-            let batch = RelayRecordBatch::single(
-                test_schema(&[("value", ParseAsType::I64)]),
-                None,
-                test_runtime_row([("value".to_string(), RuntimeValue::I64(value))]),
-                acks,
-            )
-            .expect("the single-row fixture batch matches its schema");
-            let counters = self.runtime.node_quiesce_counters(
-                &self.domain,
-                NodeRef::new(ModelKind::Junction, &self.junction),
-            );
-            self.task
-                .input
-                .send(ProcessorBranchInput {
-                    relay: self.input.clone(),
-                    batch,
-                    work: NodeQuiesceWorkGuard::begin(counters),
-                })
-                .await
-                .expect("the branch takes input until it is stopped");
+            self.incoming
+                .publish(valued_batch(None, value, acks))
+                .await;
             completion
         }
     }

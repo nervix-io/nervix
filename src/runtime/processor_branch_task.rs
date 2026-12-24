@@ -160,6 +160,49 @@ impl ProcessorBranchTask {
     }
 }
 
+#[cfg(test)]
+impl ProcessorBranchTask {
+    /// The handle of a branch whose `task` never reads and whose commands go to `commands`.
+    pub(super) fn of_test_task(
+        commands: mpsc::Sender<ProcessorBranchCommand>,
+        task: JoinHandle<()>,
+    ) -> Self {
+        Self::of_test_reading(ReadingOffer::of_no_reader(), commands, task)
+    }
+
+    /// The handle of a branch in its lifetime `incarnation` that `run` plays: it takes the branch's
+    /// input, once the unit lets the branch read, and its commands.
+    pub(super) fn stand_in<F>(
+        clock: DomainClock,
+        incarnation: u64,
+        counters: Arc<NodeQuiesceCounters>,
+        run: impl FnOnce(BranchIntake, mpsc::Receiver<ProcessorBranchCommand>) -> F,
+    ) -> Self
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let intake = BranchIntake::new(clock, incarnation, counters);
+        let reading = intake.offer();
+        let (commands, command_rx) = mpsc::channel(BRANCH_COMMAND_CAPACITY);
+        let task = nervix_primitives::task::spawn(run(intake, command_rx));
+        Self::of_test_reading(reading, commands, task)
+    }
+
+    fn of_test_reading(
+        reading: ReadingOffer,
+        commands: mpsc::Sender<ProcessorBranchCommand>,
+        task: JoinHandle<()>,
+    ) -> Self {
+        Self {
+            reading,
+            commands,
+            delivery_lifetime: CancellationToken::new(),
+            task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
+            continued_copy: None,
+        }
+    }
+}
+
 pub(super) struct ProcessorBranchInput {
     pub(super) relay: RelayName,
     pub(super) batch: RelayRecordBatch,
@@ -439,6 +482,8 @@ mod branch_inputs;
 mod branch_question;
 mod lifecycle_offers;
 mod node_runtime;
+#[cfg(test)]
+pub(in crate::runtime) mod stepped_unit;
 mod waiting_input;
 pub(super) use branch_inputs::{BranchIntake, UnitRelays};
 use branch_inputs::{FoundInput, ReadingOffer, WaitingCut, WaitingLook};
@@ -803,7 +848,11 @@ impl PreparedProcessorBranch {
             .runtime_handle
             .unit_quiesce_counters(&context.domain, branch.owner.clone());
         let awaited_listing = branch.awaited_listing(&processor);
-        let intake = BranchIntake::new(&branch, incarnation, quiesce_counters.clone());
+        let intake = BranchIntake::new(
+            branch.domain_clock.clone(),
+            incarnation,
+            quiesce_counters.clone(),
+        );
         let reading = intake.offer();
         let task = nervix_primitives::task::spawn(run_processor_branch_task(
             context,
