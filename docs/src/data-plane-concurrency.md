@@ -276,14 +276,24 @@ grant waits for the class, so a granted delivery never waits for memory that ano
 delivery holds, and the handover adds no lock, no notification and no shared state beyond the
 budget's own atomic permit count.
 
-A sender storing a delivery's record acknowledgements waits for room inside the delivery's channel
-slot. It checks the budget again after the node's `--runtime-relay-memory-recheck` (10 milliseconds
-by default), or when the delivery's admission deadline arrives if that comes sooner. It polls the
-budget directly so each release into the class stays independent of the hold. It stays outside
-the budget's semaphore queue, whose released permits would otherwise go to the held charge
-ahead of the relay work that frees it. A sender whose grant the
-receiver refused for capacity, or whose send failed in transport, waits on its own retry timer
-before it asks again. Neither registers for a notification, so neither adds a wait-and-notify
+A sender takes everything a delivery holds of its relay memory as one charge in the same way, while
+the delivery holds nothing of that class: the encoded body, the records of the rows'
+acknowledgements and the question the delivery asks its receiver. The charge waits in the budget's
+queue inside the delivery's channel slot, and ends with the channel, its producer or the delivery's
+admission bound. No step after it waits for the class: the records are stored in their part, the body
+is encoded within its part, and every ask sends the same question bytes. A body that outgrows its part
+gives the whole charge back before anything is stored, and a body kept from the batch's previous
+destination is kept only while the rest of the next charge finds room at once. A new question, or a
+part of a batch asked for in parts, is written into the room its predecessor held, which comes back to
+the delivery through a one-shot hand-off when the transport drops the last handle of the bytes it
+sent, so no other waiter in the budget's queue takes it in between. The allocation's drop sends the
+room on that hand-off, or leaves it to the class when the delivery no longer waits; the
+production-owner Shuttle checks
+`shuttle_a_room_comes_back_to_its_owner_and_never_to_another_waiter_of_its_class` and
+`shuttle_an_owner_that_gives_up_its_wait_leaves_the_room_to_its_class_once` race the last handle's
+drop with the delivery's wait, its giving up and another waiter of the class. A sender whose grant the
+receiver refused for capacity, or whose send failed in transport, waits on its own retry timer before
+it asks again. Neither of those waits registers for a notification, so neither adds a wait-and-notify
 protocol: each ends on its own timer, the delivery's admission bound, its receiver leaving
 membership, or the cancellation of its channel.
 The registered wire number selects the position, exact generation and row without a concurrent

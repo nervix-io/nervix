@@ -131,7 +131,7 @@ pub(crate) use links::ACKNOWLEDGEMENT_LINK_BREAK;
 pub use links::MemberLink;
 #[cfg(all(test, not(any(feature = "shuttle", feature = "turmoil"))))]
 pub(crate) use links::MemberLinks;
-pub use relay::RelaySendProgress;
+pub use relay::{RelayQuestion, RelaySendProgress};
 use relay_owner::{
     PeerRuns, RelayControl, RelayGrantPosition, RelayOwnersPublication, RelayPeerOwner,
 };
@@ -2133,8 +2133,12 @@ impl TransportState {
     ) -> Result<(), Report<TransportError>> {
         let control = match envelope {
             Envelope::RelayPayload(payload) => {
+                // A payload sent as an envelope has no delivery that took room for its question, so
+                // the question takes memory of its own and waits for it as every message does. The
+                // node's own deliveries ask with the question they wrote in the room they took.
+                let question = self.relay_question_charged(&payload).await?;
                 return self
-                    .send_relay(node_id, payload, &RelaySendProgress::default())
+                    .send_relay(node_id, payload, &question, &RelaySendProgress::default())
                     .await;
             }
             Envelope::Ack(ack) => return self.send_acknowledgement(node_id, ack).await,

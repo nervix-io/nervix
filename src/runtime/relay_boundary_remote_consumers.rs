@@ -22,7 +22,12 @@
 )]
 
 use super::*;
-use crate::runtime::relay_slicing::OutboundRelayBody;
+use crate::runtime::{
+    relay_delivery_charge::{
+        DeliveryCourse, DeliveryPreparation, PreparationStep, PreparedDelivery,
+    },
+    relay_slicing::{EncodedRelayBody, OutboundRelayBody},
+};
 
 impl RelayBoundaryServices {
     #[cfg_attr(
@@ -220,93 +225,123 @@ impl RelayBoundaryServices {
                 AckMode::Attached => batch.attached(),
                 AckMode::Detached => batch.detached(),
             };
-            // The records are stored before the body is encoded, so the first destination that
-            // waits for room to store them holds no encoded body meanwhile.
+            // Each destination's delivery takes what it holds of this node's relay memory as one
+            // charge while it holds none of it: the records of its rows and its question to the
+            // destination, and the body unless the batch's earlier destination left one that the
+            // rest finds room beside at once.
             let timing = dispatcher.registry.timing();
             let deadline = dispatcher.delivery_deadline(timing);
-            let mut registration_owner = if mode == AckMode::Attached {
-                let storage = dispatcher
-                    .store_pending_acks(
-                        &consumer.node_id,
-                        remote_batch.acks.to_vec(),
-                        deadline,
-                        timing,
-                        outbound_slot.cancellation().cancelled(),
-                    )
-                    .await;
-                match storage {
-                    Ok(RemoteAckStorage::Stored(owner)) => Some(owner),
-                    Ok(RemoteAckStorage::Cancelled { unstored }) => {
-                        let refusal = RelayRefusal::ChannelLifetimeEnded;
-                        let reason = refusal.to_string();
-                        for ack in unstored.iter().chain(batch.acks.iter()) {
-                            ack.no_ack(reason.clone());
-                        }
-                        return Err(RelayRejection::new(batch.clone(), Report::new(refusal)));
-                    }
-                    Err(error) => {
-                        let reason = format!("{error:#}");
-                        for ack in &remote_batch.acks {
-                            ack.no_ack(reason.clone());
-                        }
-                        let cause = error.change_context(RelayRefusal::RemoteAcknowledgements);
-                        return Err(RelayRejection::new(batch.clone(), cause));
-                    }
-                }
-            } else {
-                None
+            let course = DeliveryCourse {
+                node: &consumer.node_id,
+                channel: RelayDeliveryChannel::new(&outbound_slot, None),
+                deadline,
+                timing,
             };
-            let encoded = match outbound.encoded(dispatcher).await {
-                Ok(encoded) => encoded,
-                Err(error) => {
-                    if let Some(owner) = &registration_owner {
-                        for registration in owner.registrations().iter().flatten() {
-                            dispatcher.clear_pending_ack(registration);
+            let payload_of = |encoded: EncodedRelayBody, acks, delivery| {
+                routed_payload(RoutedDelivery {
+                    ack_timing: timing,
+                    decoded_bytes: encoded.decoded_bytes,
+                    delivery,
+                    first_message,
+                    domain,
+                    unit,
+                    consumer,
+                    batch: &remote_batch,
+                    batch_ipc: encoded.batch_ipc,
+                    acks,
+                })
+            };
+            let shares = (mode == AckMode::Attached).then(|| remote_batch.acks.to_vec());
+            let prepared = dispatcher
+                .prepare_delivery(course, &mut outbound, shares, &payload_of)
+                .await;
+            let PreparedDelivery {
+                payload,
+                records: mut registration_owner,
+                mut question,
+            } = match prepared {
+                DeliveryPreparation::Prepared(prepared) => *prepared,
+                DeliveryPreparation::Cancelled { unstored } => {
+                    if mode == AckMode::Detached {
+                        // A detached destination decides none of the batch's acknowledgements, so
+                        // its channel's end fails only its own delivery.
+                        warn!(
+                            target_node = %consumer.node_id,
+                            "detached remote delivery failed: its channel ended before it took its \
+                             relay memory"
+                        );
+                        continue;
+                    }
+                    let refusal = RelayRefusal::ChannelLifetimeEnded;
+                    let reason = refusal.to_string();
+                    for ack in unstored.iter().chain(batch.acks.iter()) {
+                        ack.no_ack(reason.clone());
+                    }
+                    return Err(RelayRejection::new(batch.clone(), Report::new(refusal)));
+                }
+                DeliveryPreparation::Failed {
+                    unstored,
+                    failure,
+                    step,
+                } => {
+                    let reason = format!("{failure:#}");
+                    match (step, mode) {
+                        (PreparationStep::Charge, AckMode::Attached) => {
+                            // The shares handed back are the destination's own, which the
+                            // destination's batch holds as well and fails here once.
+                            drop(unstored);
+                            for ack in remote_batch.acks.iter() {
+                                ack.no_ack(reason.clone());
+                            }
+                            let cause =
+                                failure.change_context(RelayRefusal::RemoteAcknowledgements);
+                            return Err(RelayRejection::new(batch.clone(), cause));
+                        }
+                        (PreparationStep::Charge, AckMode::Detached) => {
+                            warn!(
+                                error = %format_args!("{failure:#}"),
+                                target_node = %consumer.node_id,
+                                "detached remote delivery failed"
+                            );
+                            continue;
+                        }
+                        (PreparationStep::Encoding, _) => {
+                            for ack in unstored.iter() {
+                                ack.no_ack(reason.clone());
+                            }
+                            if remote_runtime_consumers
+                                .iter()
+                                .any(|consumer| consumer.mode_for(unit) == Some(AckMode::Attached))
+                            {
+                                for ack in batch.acks.iter() {
+                                    ack.no_ack(reason.clone());
+                                }
+                                let cause = failure.change_context(RelayRefusal::RemoteEncoding);
+                                return Err(RelayRejection::new(batch.clone(), cause));
+                            }
+                            warn!(
+                                error = %format_args!("{failure:#}"),
+                                "failed to serialize detached remote relay batch"
+                            );
+                            return Ok(());
                         }
                     }
-                    if remote_runtime_consumers
-                        .iter()
-                        .any(|consumer| consumer.mode_for(unit) == Some(AckMode::Attached))
-                    {
-                        for ack in batch.acks.iter() {
-                            ack.no_ack(format!("{error:#}"));
-                        }
-                        let cause = error.change_context(RelayRefusal::RemoteEncoding);
-                        return Err(RelayRejection::new(batch.clone(), cause));
-                    }
-                    warn!(
-                        error = %format_args!("{error:#}"),
-                        "failed to serialize detached remote relay batch"
-                    );
-                    return Ok(());
                 }
             };
             let remote_acks = match &registration_owner {
                 Some(owner) => owner.registrations().to_vec(),
                 None => vec![None; remote_batch.acks.len()],
             };
-            let delivery = outbound_slot.next_delivery_with_policy(timing);
             let result = dispatcher
                 .dispatch_sliced_relay_payload(
-                    &consumer.node_id,
-                    routed_payload(RoutedDelivery {
-                        ack_timing: timing,
-                        decoded_bytes: encoded.decoded_bytes,
-                        delivery,
-                        first_message,
-                        domain,
-                        unit,
-                        consumer,
-                        batch: &remote_batch,
-                        batch_ipc: encoded.batch_ipc,
-                        acks: remote_acks.clone(),
-                    }),
+                    course,
+                    payload,
                     &mut outbound,
-                    RelayDeliveryChannel::new(&outbound_slot, None),
-                    deadline,
+                    &mut question,
                     registration_owner.as_mut(),
                 )
                 .await;
+            drop(question);
 
             match (mode, result) {
                 (AckMode::Attached, Ok(())) => {}

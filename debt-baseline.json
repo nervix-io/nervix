@@ -5,7 +5,7 @@
   "functions_over_complexity_30": 101,
   "non_aws_lc_crypto": 60,
   "testing_feature_struct_fields": 0,
-  "timer_expectations": 33,
+  "timer_expectations": 32,
   "branch_inversion_sites": [
     "nervix_interconnect::runtime_state::BranchCheckpointPage::removed",
     "nervix_interconnect::state_inspection::MaterializedPartitionFilter::excluded",
@@ -172,7 +172,6 @@
     "src/application/scheduling.rs | nervix_server::application::scheduling::{impl}::wait_for_shutdown_drain_leader | async::sleep | Stopping node polls for a leader before releasing its cordon. https://app.clickup.com/t/86bd72dnh",
     "src/application/start_placement.rs | nervix_server::application::start_placement::{impl}::wait_for_start_placement | async::sleep | START waits \"for the cluster to change\" by sleeping one scheduling interval. https://app.clickup.com/t/86bd72dxj",
     "src/cluster.rs | nervix_server::cluster::{impl}::let_terminating_advertisement_propagate | async::sleep | Stopping node keeps gossiping two rounds so peers hear terminating. https://app.clickup.com/t/86bd72dnh",
-    "src/runtime/relay_memory_hold.rs | nervix_server::runtime::relay_memory_hold::{impl}::charge | async::sleep_until | Poll the relay memory class for room. https://app.clickup.com/t/86bd821rz",
     "src/runtime/remote_ack_owner.rs | nervix_server::runtime::remote_ack_owner::{impl}::run | async::sleep_until | Registrar sweep. membership poll and admission bound. https://app.clickup.com/t/86bd5uj3h",
     "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::dispatch_admitted_relay_payload | async::sleep_until | The next delivery position waits on the resend delay after an interrupted body. https://app.clickup.com/t/86bd8220c",
     "src/runtime/remote_dispatch.rs | nervix_server::runtime::remote_dispatch::{impl}::dispatch_relay_payload | async::sleep_until | Resend after a capacity refusal or a failed send. https://app.clickup.com/t/86bd8220c",

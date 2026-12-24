@@ -94,7 +94,7 @@ pub use connection::IncomingQueue;
 pub use connection::{
     ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver, DuplexResponses, DuplexSendProgress,
     DuplexSender, EncodedMessage, IncomingByteStream, IncomingEnvelopes, MemberLink,
-    RelayAdmission, RelayCancellationGuard, RelaySendProgress,
+    RelayAdmission, RelayCancellationGuard, RelayQuestion, RelaySendProgress,
 };
 pub use entropy::TransportEntropy;
 pub use health::{
@@ -1547,17 +1547,55 @@ impl Transport {
         self.inner.send(peer_node_id, envelope).await
     }
 
-    /// Send one relay payload, as [`Self::send`] does, and record in `progress` whether the send
-    /// started an exchange with `peer_node_id`. A sender that must learn whether a failed or
-    /// abandoned delivery can have reached its receiver keeps one `progress` across every send of
-    /// that delivery and reads it afterwards.
+    /// The question `payload` asks its receiver, written into `room`, relay memory its delivery
+    /// took for it together with its body and its records. The writing grows past `room` only while
+    /// the relay class can back the growth at once, and otherwise fails, with the class's
+    /// `AdmissionError::BudgetExhausted` beneath, rather than waiting while the delivery holds
+    /// memory.
+    pub async fn relay_question(
+        &self,
+        payload: &RelayPayload,
+        room: Reservation,
+    ) -> Result<RelayQuestion, Report<TransportError>> {
+        self.inner.relay_question(payload, room).await
+    }
+
+    /// The bytes the question `payload` asks its receiver takes, counted without keeping them, so
+    /// that its delivery takes room for it in its one charge before it writes it. The length
+    /// depends only on the payload's shape: its position, registrations and body length are
+    /// integers of a fixed width.
+    pub async fn relay_question_len(
+        &self,
+        payload: &RelayPayload,
+    ) -> Result<u64, Report<TransportError>> {
+        self.inner.relay_question_len(payload).await
+    }
+
+    /// The question `payload` asks its receiver, written into relay memory of its own, which the
+    /// writing waits for as every message does. Only a caller that holds no other relay memory may
+    /// wait so; the node's deliveries write their questions with [`Self::relay_question`].
+    pub async fn relay_question_charged(
+        &self,
+        payload: &RelayPayload,
+    ) -> Result<RelayQuestion, Report<TransportError>> {
+        self.inner.relay_question_charged(payload).await
+    }
+
+    /// Send one relay payload, asking its receiver with `question`, the question the payload asks,
+    /// and record in `progress` whether the send started an exchange with `peer_node_id`. A sender
+    /// that must learn whether a failed or abandoned delivery can have reached its receiver keeps
+    /// one `progress` across every send of that delivery and reads it afterwards. The question's
+    /// bytes go as they are, so asking again writes nothing and takes no memory.
     pub async fn send_relay(
         &self,
         peer_node_id: &ClusterNodeName,
         payload: RelayPayload,
+        question: &RelayQuestion,
         progress: &RelaySendProgress,
     ) -> Result<(), Report<TransportError>> {
-        self.inner.send_relay(peer_node_id, payload, progress).await
+        self.inner
+            .send_relay(peer_node_id, payload, question, progress)
+            .await
     }
 
     /// Ask `peer_node_id` to cancel `delivery`, whose sender captured `timing`. A cancellation

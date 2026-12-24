@@ -5461,6 +5461,16 @@ source is told that a record failed. A run that delivered everything must also h
 node-3 turned at least one of node-2's deliveries away for want of room. A run without that fails as
 an observation failure.
 
+**On the base revision.** Node-2's 64 MiB for deliveries was full 15 seconds after `START` and stayed
+full until its deliveries were given up. In those 50 seconds node-2 asked node-3 nothing: six
+deliveries held their encoded batches and waited for the few KiB of their first question behind the
+next delivery, which waited for room for its batch. At the 60-second bound node-2 gave up all
+sixteen deliveries. The acknowledged source was told its records failed and read them again, while
+the source without acknowledgements lost its 4,800 records. The verdict names `missing-records`,
+and `negative-acknowledgements` as well when deliveries of the acknowledged source are among those
+given up. The fixed image takes each delivery's batch, records and question as one charge, so a
+delivery that holds its batch always asks again.
+
 **Evidence.** `crowded-sender/` keeps every owner in `placement.json`, the observations in
 `settle.ndjson`, every node's metrics before and after the burst, the negative-outcome counters and
 `delivery.json`. `results/crowded-sender-progress.json` summarizes them. `just

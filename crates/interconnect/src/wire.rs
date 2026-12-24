@@ -19,8 +19,8 @@ use std::num::NonZeroUsize;
 use arch_into::ArchInto as _;
 use error_stack::Report;
 use nervix_execution::{
-    Attempt, BudgetedBuffer, Cancellation, ChargedBytes, CpuForm, CpuSemaphore, Executor,
-    MemoryClass, Reservation,
+    Attempt, BudgetedBuffer, Cancellation, ChargeReturn, ChargedBytes, CpuForm, CpuSemaphore,
+    Executor, MemoryClass, Reservation,
 };
 use nervix_models::{
     ClusterNodeName, NodePrerequisites, PrerequisiteMismatch, WireContractFingerprint,
@@ -488,6 +488,65 @@ where
     let buffer = encode_rkyv_buffer_within(executor, semaphore, limit, value, reservation).await?;
     let (bytes, reservation) = buffer.into_parts();
     Ok(EncodedPayload { bytes, reservation })
+}
+
+/// Serialize a typed value into `room`, memory its caller already holds for it, as
+/// [`encode_rkyv_payload_within`] does, and keep all of `room` beside the bytes, the part they did
+/// not use included. The room comes back to the caller through the returned [`ChargeReturn`] once
+/// nothing holds the bytes any more, rather than to its class, so the caller writes into the same
+/// room again: a caller that writes one message after another into one room finds all of it there
+/// for each of them, however long the one before was.
+pub(crate) async fn encode_rkyv_returning<T>(
+    executor: &Executor,
+    semaphore: CpuSemaphore,
+    limit: u64,
+    value: T,
+    room: Reservation,
+) -> Result<(ChargedBytes, ChargeReturn), Report<TransportError>>
+where
+    T: Send + 'static + for<'a, 'b> Serialize<MessageSerializer<'a, 'b>>,
+{
+    let buffer = encode_rkyv_buffer_within(executor, semaphore, limit, value, room).await?;
+    let (bytes, room) = buffer.into_parts_keeping_charge();
+    Ok(ChargedBytes::from_owned_returning(bytes, room))
+}
+
+/// The serializer a value's encoded length is counted through: the writer every message is
+/// written through, writing into a sink that keeps nothing.
+pub(crate) type CountingSerializer<'a, 'b> =
+    HighSerializer<IoWriter<&'b mut CountedBytes>, ArenaHandle<'a>, RkyvError>;
+
+/// A writer that keeps nothing of what is written to it and counts its bytes.
+#[derive(Debug, Default)]
+pub(crate) struct CountedBytes(u64);
+
+impl std::io::Write for CountedBytes {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written: u64 = bytes.len().arch_into();
+        self.0 = self
+            .0
+            .checked_add(written)
+            .ok_or_else(|| std::io::Error::other("a counted message past u64 bytes"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The bytes `value` encodes to, counted by writing it through the same serializer every message
+/// is written through into a sink that keeps nothing, so nothing is held but the serializer's own
+/// scratch. Positions and padding come from the serializer itself, so the count is exactly the
+/// length the value's encoding has.
+pub(crate) fn encoded_len<T>(value: &T) -> Result<u64, Report<TransportError>>
+where
+    T: for<'a, 'b> Serialize<CountingSerializer<'a, 'b>>,
+{
+    let mut counted = CountedBytes::default();
+    rkyv::api::high::to_bytes_in::<_, RkyvError>(value, IoWriter::new(&mut counted))
+        .map_err(|error| TransportError::with_cause(Report::new(error), TransportError::Encode))?;
+    Ok(counted.0)
 }
 
 /// Validate and deserialize one body read together with the room its decoding takes, `decoding`

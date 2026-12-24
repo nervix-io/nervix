@@ -8,6 +8,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::sync::{
     Arc, OwnedSemaphorePermit, Semaphore, StdArc, TryAcquireError,
     atomic::{AtomicBool, AtomicU64, Ordering},
+    oneshot,
 };
 use thiserror::Error;
 
@@ -920,6 +921,16 @@ impl BudgetedBuffer {
         (self.bytes, self.reservation)
     }
 
+    /// The written bytes and the whole charge the writer held, the room it did not use included,
+    /// for an owner that writes into the same room again and must find all of it there: a relay
+    /// delivery asked for in parts writes each part into the room its whole batch took, and a part
+    /// can hold more bytes than the part before it. The vector still drops to what it holds, so
+    /// the charge only ever covers more than the allocation, never less.
+    pub fn into_parts_keeping_charge(mut self) -> (Vec<u8>, Reservation) {
+        self.bytes.shrink_to_fit();
+        (self.bytes, self.reservation)
+    }
+
     /// Charge and append `len` zeroed bytes, returning the new region for a reader to fill. A
     /// reader that cannot be charged for the bytes it is about to receive never allocates room for
     /// them.
@@ -1019,8 +1030,9 @@ impl io::Write for BudgetedBuffer {
 ///
 /// Work that produces bytes many destinations send — an encoded body, a hashed archive chunk —
 /// produces them once and hands out this handle. The class is charged for the allocation once, and
-/// the charge is returned when the last holder drops it. A destination that additionally owes
-/// bytes while its own delivery is outstanding reserves those separately.
+/// the charge is returned when the last holder drops it, to the class or, for bytes made by
+/// [`Self::from_owned_returning`], to their owner. A destination that additionally owes bytes while
+/// its own delivery is outstanding reserves those separately.
 #[derive(Clone, Debug)]
 pub struct ChargedBytes {
     allocation: Arc<ChargedAllocation>,
@@ -1034,6 +1046,56 @@ struct ChargedAllocation {
     // Held for exactly as long as `bytes` is. Its value is read only to give back room charged
     // beyond the bytes.
     reservation: Reservation,
+    /// Present on bytes whose charge goes back to their owner as the allocation drops, rather than
+    /// to the class.
+    owner: Option<oneshot::Sender<Reservation>>,
+}
+
+impl ChargedAllocation {
+    /// The allocation's whole charge, leaving it a charge of no bytes, which holds no permits.
+    fn take_charge(&mut self) -> Reservation {
+        let bytes = self.reservation.bytes();
+        self.reservation
+            .split_off(bytes)
+            .assured("a charge divides off every byte it holds")
+    }
+}
+
+impl Drop for ChargedAllocation {
+    fn drop(&mut self) {
+        let Some(owner) = self.owner.take() else {
+            return;
+        };
+        let charge = self.take_charge();
+        // An owner that stopped waiting for its charge leaves it to the class.
+        if let Err(charge) = owner.send(charge) {
+            drop(charge);
+        }
+    }
+}
+
+/// The charge of bytes made by [`ChargedBytes::from_owned_returning`], which comes back to this
+/// owner, rather than to its class, once nothing holds the bytes any more.
+///
+/// An owner that writes into the same room again, such as a relay delivery writing its next
+/// question, or the next part of a batch its receiver asked for in parts, waits here for the room
+/// while a transport still holds bytes it sent from it. No other work can take the room meanwhile,
+/// so the owner never waits behind work that waits for memory of the class. Dropping this leaves the
+/// charge to its class once the bytes are gone.
+#[derive(Debug)]
+pub struct ChargeReturn {
+    charge: oneshot::Receiver<Reservation>,
+}
+
+impl ChargeReturn {
+    /// The charge, once every handle of the bytes is dropped: at once when none is left. The owner
+    /// drops its own handles first, since one it keeps holds the charge for as long as it lives.
+    pub async fn returned(self) -> Reservation {
+        self.charge.await.assured(
+            "an allocation with an owner sends its charge to the owner as it drops, nothing else \
+             drops the sender, and such an allocation is never taken apart",
+        )
+    }
 }
 
 impl ChargedBytes {
@@ -1042,10 +1104,33 @@ impl ChargedBytes {
     pub fn from_owned(bytes: Vec<u8>, reservation: Reservation) -> Self {
         let end = bytes.len();
         Self {
-            allocation: Arc::new(ChargedAllocation { bytes, reservation }),
+            allocation: Arc::new(ChargedAllocation {
+                bytes,
+                reservation,
+                owner: None,
+            }),
             start: 0,
             end,
         }
+    }
+
+    /// Take an allocation the caller holds under a charge, as [`Self::from_owned`] does, with the
+    /// charge coming back to the caller through the returned [`ChargeReturn`] once the last handle
+    /// of the bytes is dropped, rather than to its class. The charge may cover more than the bytes:
+    /// all of it comes back.
+    pub fn from_owned_returning(bytes: Vec<u8>, reservation: Reservation) -> (Self, ChargeReturn) {
+        let (owner, charge) = oneshot::channel();
+        let end = bytes.len();
+        let handle = Self {
+            allocation: Arc::new(ChargedAllocation {
+                bytes,
+                reservation,
+                owner: Some(owner),
+            }),
+            start: 0,
+            end,
+        };
+        (handle, ChargeReturn { charge })
     }
 
     /// Return to its class the charge this allocation holds beyond its own bytes and `additional`
@@ -1159,15 +1244,16 @@ impl ChargedBytes {
 
     /// The allocation and the charge that backs it, when this handle is the allocation's only one
     /// and spans all of it, so its holder can rebuild the bytes under the same charge; the handle
-    /// itself, unchanged, while another handle shares the allocation or this one covers only part
-    /// of it.
+    /// itself, unchanged, while another handle shares the allocation, this one covers only part of
+    /// it, or the charge goes back to an owner ([`Self::from_owned_returning`]).
     pub fn try_into_parts(self) -> Result<(Vec<u8>, Reservation), Self> {
         let Self {
             allocation,
             start,
             end,
         } = self;
-        if start != 0 || end != allocation.bytes.len() {
+        // The charge of bytes with an owner goes back only to that owner.
+        if start != 0 || end != allocation.bytes.len() || allocation.owner.is_some() {
             return Err(Self {
                 allocation,
                 start,
@@ -1175,7 +1261,10 @@ impl ChargedBytes {
             });
         }
         match Arc::try_unwrap(allocation) {
-            Ok(ChargedAllocation { bytes, reservation }) => Ok((bytes, reservation)),
+            Ok(mut allocation) => {
+                let bytes = std::mem::take(&mut allocation.bytes);
+                Ok((bytes, allocation.take_charge()))
+            }
             Err(allocation) => Err(Self {
                 allocation,
                 start,
@@ -1224,3 +1313,7 @@ impl PartialEq for ChargedBytes {
 }
 
 impl Eq for ChargedBytes {}
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "charge_return_checks.rs"]
+mod charge_return_checks;

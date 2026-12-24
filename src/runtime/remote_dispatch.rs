@@ -24,15 +24,18 @@
 use error_stack::ResultExt as _;
 use futures_util::future::Either;
 use nervix_interconnect::{
-    RelayGrantRefusal, RelaySendProgress, RemoteAckWatchCharge, RetryEnd, TransportError,
+    RelayGrantRefusal, RelayQuestion, RelaySendProgress, RemoteAckWatchCharge, RetryEnd,
+    TransportError,
 };
 
 use super::{
     relay_boundary::{RelayDeliveryChannel, UnusedRelayPosition},
+    relay_delivery_charge::{
+        DeliveryCourse, DeliveryPreparation, OutboundQuestion, PreparationStep, PreparedDelivery,
+    },
     relay_held_messages::RelayHeldMessages,
     relay_send_attempts::{RelaySendAttempts, RelaySendEnd, RelaySendFailure, RelaySendStep},
-    relay_slicing::OutboundRelayBody,
-    remote_ack_owner::RecordStorage,
+    relay_slicing::{EncodedRelayBody, OutboundRelayBody},
     remote_ack_registrar::{RegistrarLook, RegistrarPresence},
     *,
 };
@@ -460,17 +463,6 @@ pub(super) struct PendingRemoteAckDelivery {
     registry: Arc<RemoteDispatchRegistry>,
     registrations: Vec<Option<RemoteAckRegistration>>,
     admitted_rows: usize,
-    timing: nervix_models::RemoteAckTiming,
-}
-
-/// How storing the acknowledgement records of an outbound delivery ended.
-pub(super) enum RemoteAckStorage {
-    /// The records are stored and travel with the delivery under these registrations.
-    Stored(PendingRemoteAckDelivery),
-    /// The delivery's producer or channel ended while it waited for room to store them. Nothing
-    /// was stored, and the shares it handed over come back unresolved: whatever ends the delivery
-    /// resolves them, so that a delivery its batch carries on elsewhere leaves no share pending.
-    Cancelled { unstored: Vec<AckSet> },
 }
 
 /// The producer can be aborted while admission is unresolved, so its shared channel must start
@@ -488,9 +480,19 @@ impl Drop for InterruptedRelayDelivery<'_> {
 }
 
 impl PendingRemoteAckDelivery {
-    pub(super) fn timing(&self) -> nervix_models::RemoteAckTiming {
-        self.timing
+    /// The records of one delivery's rows, stored under `registrations` in `registry`, none of
+    /// them admitted yet.
+    pub(super) fn new(
+        registry: Arc<RemoteDispatchRegistry>,
+        registrations: Vec<Option<RemoteAckRegistration>>,
+    ) -> Self {
+        Self {
+            registry,
+            registrations,
+            admitted_rows: 0,
+        }
     }
+
     pub(super) fn registrations(&self) -> &[Option<RemoteAckRegistration>] {
         &self.registrations
     }
@@ -535,6 +537,16 @@ impl Drop for PendingRemoteAckDelivery {
     }
 }
 
+/// How the delivery of a batch to one subscriber node ended, short of failing.
+enum SubscriptionSend {
+    /// The node admitted the batch.
+    Sent,
+    /// The node's channel ended while the delivery waited for its relay memory.
+    Ended,
+    /// The batch's body or question could not be encoded, which ends the whole fan-out.
+    NotEncoded(Report<RemoteDispatchError>),
+}
+
 impl std::fmt::Debug for RemoteDispatcher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RemoteDispatcher").finish_non_exhaustive()
@@ -567,7 +579,7 @@ impl RemoteDispatcher {
 
     /// A registration numbered in this process that names this run of the node, so its resolution
     /// can only ever resolve the entry registered under it here.
-    fn registration(&self, ack_id: u64) -> RemoteAckRegistration {
+    pub(super) fn registration(&self, ack_id: u64) -> RemoteAckRegistration {
         RemoteAckRegistration {
             ack_id,
             registrar: ClusterNodeIdentity::new(
@@ -592,59 +604,18 @@ impl RemoteDispatcher {
         receiver: &ClusterNodeName,
         acks: AckSet,
     ) -> error_stack::Result<RemoteAckRegistration, RemoteDispatchError> {
-        let id = self.registry.register_ack(receiver.clone(), acks)?;
+        let id = self
+            .registry
+            .register_ack(&self.executor, receiver.clone(), acks)?;
         Ok(self.registration(id))
     }
 
-    /// The instant a delivery starting now must be admitted by: one bound covers storing its
-    /// records, holding its grant and waiting for its admission.
+    /// The instant a delivery starting now must be admitted by: one bound covers taking its charge,
+    /// holding its grant and waiting for its admission.
     pub(super) fn delivery_deadline(&self, timing: nervix_models::RemoteAckTiming) -> Instant {
         Instant::now()
             .checked_add(timing.remote_relay_total_timeout)
             .assured("the fixed relay admission bound fits the monotonic clock")
-    }
-
-    /// Stores the records of `acks` to be resolved by `receiver`, the node the returned
-    /// registrations are sent to, holding the delivery back while this node's relay budget has no
-    /// room for them, until `deadline` or until `cancelled` resolves.
-    pub(super) async fn store_pending_acks(
-        &self,
-        receiver: &ClusterNodeName,
-        acks: Vec<AckSet>,
-        deadline: Instant,
-        timing: nervix_models::RemoteAckTiming,
-        cancelled: impl std::future::Future<Output = ()>,
-    ) -> error_stack::Result<RemoteAckStorage, RemoteDispatchError> {
-        if acks.iter().any(|acks| !acks.is_empty()) {
-            self.fault_injection
-                .fill_relay_memory_before_record_storage_if_armed(
-                    self.local_node_id(),
-                    &self.executor,
-                );
-        }
-        let storage = self
-            .registry
-            .store_acks(receiver.clone(), acks, deadline, timing, cancelled)
-            .await?;
-        let (ids, timing) = match storage {
-            RecordStorage::Stored {
-                registrations,
-                timing,
-            } => (registrations, timing),
-            RecordStorage::Cancelled { acks } => {
-                return Ok(RemoteAckStorage::Cancelled { unstored: acks });
-            }
-        };
-        let registrations = ids
-            .into_iter()
-            .map(|id| id.map(|id| self.registration(id)))
-            .collect();
-        Ok(RemoteAckStorage::Stored(PendingRemoteAckDelivery {
-            registry: self.registry.clone(),
-            registrations,
-            admitted_rows: 0,
-            timing,
-        }))
     }
 
     pub(super) fn forwarded_ack(acks: &AckSet) -> AckSet {
@@ -768,6 +739,7 @@ impl RemoteDispatcher {
         &self,
         node_id: &ClusterNodeName,
         payload: &mut RelayPayload,
+        question: &mut OutboundQuestion,
         channel: RelayDeliveryChannel<'_>,
         deadline: Instant,
     ) -> error_stack::Result<RelayAdmitted, RemoteDispatchError> {
@@ -783,7 +755,7 @@ impl RemoteDispatcher {
         let result = loop {
             nervix_primitives::task::consume_budget().await;
             let error = match self
-                .dispatch_admitted_relay_attempt(node_id, payload, channel, deadline)
+                .dispatch_admitted_relay_attempt(node_id, payload, question, channel, deadline)
                 .await
             {
                 Ok(admitted) => break Ok(admitted),
@@ -860,6 +832,7 @@ impl RemoteDispatcher {
         &self,
         node_id: &ClusterNodeName,
         payload: &mut RelayPayload,
+        question: &mut OutboundQuestion,
         channel: RelayDeliveryChannel<'_>,
         deadline: Instant,
     ) -> error_stack::Result<RelayAdmitted, RemoteDispatchError> {
@@ -894,7 +867,25 @@ impl RemoteDispatcher {
         payload.admission = Some(registration.clone());
         let progress = RelaySendProgress::default();
         let dispatch_result = {
-            let dispatch = self.dispatch_relay_payload(node_id, payload, deadline, &progress);
+            // The attempt asks with the question the delivery holds for this position and
+            // admission, written into the room the delivery's charge took for it, so it never
+            // waits for memory others can take; every send of the attempt asks with the same
+            // bytes.
+            let payload = &*payload;
+            let progress = &progress;
+            let course = DeliveryCourse {
+                node: node_id,
+                channel,
+                deadline,
+                timing: payload.ack_timing,
+            };
+            let dispatch = async move {
+                let asked = question
+                    .asked_by(&self.interconnect, course, payload)
+                    .await?;
+                self.dispatch_relay_payload(node_id, payload, asked, deadline, progress)
+                    .await
+            };
             tokio::pin!(dispatch);
             nervix_primitives::select! {
                 biased;
@@ -1287,7 +1278,10 @@ impl RemoteDispatcher {
         // One encode for the whole fanout. Every interested node carries this same allocation,
         // and the first one serializes it inside its own outbound slot: the slot is what orders
         // the batches a node receives, so an encode performed ahead of it lets a later batch
-        // overtake an earlier one.
+        // overtake an earlier one. Each node's delivery takes its share of this node's relay
+        // memory as one charge while it holds none of it: its question to the node, and the body
+        // too unless the batch's earlier node left one that the question finds room beside at
+        // once.
         let mut outbound = OutboundRelayBody::new(&batch.batch);
         for node_id in interested_nodes.keys() {
             nervix_primitives::task::consume_budget().await;
@@ -1300,21 +1294,28 @@ impl RemoteDispatcher {
             let Some(_slot) = outbound_slot.lock_for_delivery().await else {
                 continue;
             };
-            let encoded = match outbound.encoded(self).await {
-                Ok(encoded) => encoded,
-                Err(error) => {
-                    warn!(
-                        domain = domain.as_str(),
-                        relay = relay.as_str(),
-                        error = %format_args!("{error:#}"),
-                        "failed to serialize remote subscription batch"
-                    );
-                    return;
-                }
-            };
             let timing = self.registry.timing();
             let deadline = self.delivery_deadline(timing);
-            let delivery = outbound_slot.next_delivery_with_policy(timing);
+            let course = DeliveryCourse {
+                node: node_id,
+                channel: RelayDeliveryChannel::new(&outbound_slot, None),
+                deadline,
+                timing,
+            };
+            let payload_of = |encoded: EncodedRelayBody, acks, delivery| RelayPayload {
+                ack_timing: timing,
+                decoded_bytes: encoded.decoded_bytes,
+                delivery,
+                route: RelayPayloadRoute::SubscriptionFanout,
+                domain: domain.clone(),
+                relay: relay.clone(),
+                unit,
+                key: BranchKey::to_remote_key(&batch.key),
+                batch_ipc: encoded.batch_ipc,
+                metadata: batch.metadata.to_remote(),
+                acks,
+                admission: None,
+            };
             // A subscriber node that applies backpressure holds the relay owner's fan-out back,
             // as a BLOCKING session's full queue does. The delivery ends sooner only when the node
             // withdraws its interest in the relay, as its last subscription to the relay ends,
@@ -1327,27 +1328,31 @@ impl RemoteDispatcher {
                 domain.as_str(),
                 relay.as_str(),
             );
-            let sending = self.dispatch_sliced_relay_payload(
-                node_id,
-                RelayPayload {
-                    ack_timing: timing,
-                    decoded_bytes: encoded.decoded_bytes,
-                    delivery,
-                    route: RelayPayloadRoute::SubscriptionFanout,
-                    domain: domain.clone(),
-                    relay: relay.clone(),
-                    unit,
-                    key: BranchKey::to_remote_key(&batch.key),
-                    batch_ipc: encoded.batch_ipc,
-                    metadata: batch.metadata.to_remote(),
-                    acks: vec![None; batch.acks.len()],
-                    admission: None,
-                },
-                &mut outbound,
-                RelayDeliveryChannel::new(&outbound_slot, None),
-                deadline,
-                None,
-            );
+            let outbound = &mut outbound;
+            let sending = async move {
+                let prepared = self
+                    .prepare_delivery(course, outbound, None, &payload_of)
+                    .await;
+                let PreparedDelivery {
+                    payload,
+                    mut question,
+                    ..
+                } = match prepared {
+                    DeliveryPreparation::Prepared(prepared) => *prepared,
+                    DeliveryPreparation::Cancelled { .. } => {
+                        return Ok(SubscriptionSend::Ended);
+                    }
+                    DeliveryPreparation::Failed { failure, step, .. } => {
+                        return match step {
+                            PreparationStep::Encoding => Ok(SubscriptionSend::NotEncoded(failure)),
+                            PreparationStep::Charge => Err(failure),
+                        };
+                    }
+                };
+                self.dispatch_sliced_relay_payload(course, payload, outbound, &mut question, None)
+                    .await
+                    .map(|()| SubscriptionSend::Sent)
+            };
             let sent = nervix_primitives::select! {
                 biased;
                 () = withdrawn => None,
@@ -1360,7 +1365,22 @@ impl RemoteDispatcher {
                     relay = relay.as_str(),
                     "a subscriber node withdrew its interest in the relay, so the fan-out to it ended"
                 ),
-                Some(Ok(())) => {}
+                Some(Ok(SubscriptionSend::Sent)) => {}
+                Some(Ok(SubscriptionSend::Ended)) => debug!(
+                    target_node = %node_id,
+                    domain = domain.as_str(),
+                    relay = relay.as_str(),
+                    "a subscriber node's channel ended before its delivery took its relay memory"
+                ),
+                Some(Ok(SubscriptionSend::NotEncoded(error))) => {
+                    warn!(
+                        domain = domain.as_str(),
+                        relay = relay.as_str(),
+                        error = %format_args!("{error:#}"),
+                        "failed to serialize remote subscription batch"
+                    );
+                    return;
+                }
                 Some(Err(error)) => warn!(
                     target_node = %node_id,
                     domain = domain.as_str(),
@@ -1374,15 +1394,16 @@ impl RemoteDispatcher {
 
     /// Send `payload` to `node_id` until its receiver takes it in, under the retry policy of
     /// [`RelaySendAttempts`]: a capacity refusal or a failed send holds the delivery back and asks
-    /// again, until a permanent refusal, the receiver leaving the cluster, or `deadline`, the
-    /// delivery's admission bound. A definitive sizing refusal returns to the slice owner;
-    /// uncertain attempts still reconcile. A receiver that never opened the delivery's channel ends
+    /// again, every time with `question`, so asking again takes no memory, until a permanent
+    /// refusal, the receiver leaving the cluster, or `deadline`, the delivery's admission bound. A
+    /// definitive sizing refusal returns to the slice owner; uncertain attempts still reconcile. A receiver that never opened the delivery's channel ends
     /// it as indeterminate when an earlier run took the body without deciding it, and leaves it to
     /// its channel's owner to open another one when no run can have admitted it.
     async fn dispatch_relay_payload(
         &self,
         node_id: &ClusterNodeName,
         payload: &RelayPayload,
+        question: &RelayQuestion,
         deadline: Instant,
         progress: &RelaySendProgress,
     ) -> error_stack::Result<(), RemoteDispatchError> {
@@ -1401,7 +1422,8 @@ impl RemoteDispatcher {
                 }
                 sent = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", nervix_primitives::time::timeout_at(
                     attempts.admission_deadline(),
-                    self.interconnect.send_relay(node_id, payload.clone(), progress),
+                    self.interconnect
+                        .send_relay(node_id, payload.clone(), question, progress),
                 )) => sent,
             };
             let error = match sent {

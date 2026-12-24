@@ -127,8 +127,8 @@ pub use crate::{
         OperationLimits,
     },
     memory::{
-        AdmissionError, BudgetedBuffer, BufferGrowthError, BufferLimitExceeded, ChargedBytes,
-        GrowingCharge, MemoryBudgetSnapshot, Reservation, Shortfall,
+        AdmissionError, BudgetedBuffer, BufferGrowthError, BufferLimitExceeded, ChargeReturn,
+        ChargedBytes, GrowingCharge, MemoryBudgetSnapshot, Reservation, Shortfall,
     },
     workers::{ExecutionError, OrderedConsensusIo, OrderedLaneSnapshot},
 };

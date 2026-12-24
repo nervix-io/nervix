@@ -1852,9 +1852,10 @@ admitted batch multiplexes its row watches, with a fixed charge of 1 KiB per row
 task; a wide frame therefore does not allocate one task per acknowledgement. Pending rows report
 progress every 100 milliseconds. The same committed interval keeps local emitter and
 message-error acknowledgements alive while a connector request is pending, giving a one-second
-ingestor `ACK TIMEOUT` multiple chances to observe progress. Record storage waits for room before the
-delivery's body is encoded, as [Held Deliveries](#held-deliveries) describes; refusing it is typed
-and occurs before the delivery is sent. Cancellation before admission resolves every held share
+ingestor `ACK TIMEOUT` multiple chances to observe progress. Record storage takes its part of the
+delivery's one charge, which the delivery waits for before it encodes its body or stores anything, as
+[Held Deliveries](#held-deliveries) describes; refusing it is typed and occurs before the delivery is
+sent. Cancellation before admission resolves every held share
 negatively and returns its position, except that a delivery a route change carries on to the
 unit's new owner before it reached its former one releases its held shares and leaves its rows'
 acknowledgements to that next delivery. Completion of the last record returns the delivery storage
@@ -2035,11 +2036,11 @@ alike, and so does a send that fails in transport while its receiver stays live:
 timer of its own. The sender asks for a grant again after a wait that starts at 25 milliseconds,
 a quarter of the committed `REMOTE_ACK_ALIVE_INTERVAL`, and doubles after each further failure up
 to 2.5 seconds, twenty-five alive intervals, so a held delivery notices that room returned at most
-that late. Each ask leases the delivery's streams again, encodes the grant's row metadata again,
-and has the receiver read and decode that metadata again; after its first few seconds a held
+that late. Each ask leases the delivery's streams again and sends the question the delivery wrote
+once, unchanged, which the receiver reads and decodes again; after its first few seconds a held
 delivery therefore asks at most once every 2.5 seconds, and each ask holds one of the four admission
-streams the management connection reserves for one round trip. A held sender keeps its encoded body
-and its channel, and holds no grant and no memory on the receiver. The hold ends when the receiver
+streams the management connection reserves for one round trip. A held sender keeps its encoded body,
+its question and its channel, and holds no grant and no memory on the receiver. The hold ends when the receiver
 grants the delivery, refuses it permanently, leaves the cluster, or the delivery's route changes or
 its admission bound passes. A subscriber node that holds a subscription fan-out back therefore holds
 the relay owner's fan-out back with it, as a `BLOCKING` session's full queue does. A held
@@ -2057,21 +2058,37 @@ frozen or overloaded for less than that loses no row. The owner cannot tell it f
 meanwhile: a crash of a subscriber's node therefore holds the relay, and with it every other reader
 of the relay, until the node is found unavailable.
 
-Storing a delivery's record acknowledgements waits for room in the sender's own relay budget: it
-reads the budget every 10 milliseconds, registers for no release notification, and never queues in
-the budget. It waits inside the delivery's channel, so
-the deliveries of one channel keep their order, and before the body is encoded, so a delivery
-waiting for record storage holds no encoded body. Ending the delivery's channel, by evicting its
-branch or retiring its route, ends the wait without storing anything and hands the shares it was
-given back to the delivery, which resolves them negatively. While a route change being installed
-retires the route of a live branch whose producer still runs, the delivery instead releases those
-shares and its rows go on to the unit's owner on the new route with their acknowledgements
-undecided, as [Cancellation And Branch Changes](#cancellation-and-branch-changes) describes. Only a
-charge larger than the whole budget, or one still without room when the delivery's bound passes, is
-refused, as `CorrelationMemory` with the budget's typed `AdmissionError` beneath it.
+A sender takes everything a delivery holds of its own relay budget as one charge, while the delivery
+holds nothing of that class: the delivery's encoded body, the records of its rows' acknowledgements,
+and its question, the grant request that names the delivery's position, admission, body length and
+rows. The question's length is counted before the charge without keeping its bytes: positions and
+registrations are integers of a fixed width, so a delivery's questions about the same rows all take
+as many bytes, and a question about some of them takes no more. The charge waits in the budget's
+queue inside the delivery's channel, so the deliveries of one channel keep their order, and no step
+after it waits for the budget. The records are stored in their part, the body is encoded within its
+part, and every ask sends the question the delivery wrote once, the asks after a capacity refusal
+included, so a held delivery asks again however full the budget is of other work waiting for room. A
+body that needs more than its part gives the whole charge back before anything is stored, and the
+delivery waits for a charge its body fits. A body the batch's previous destination encoded is kept
+for the next one only while the rest of that destination's charge finds room at once; otherwise it
+goes back before the delivery waits. A delivery that moves to another position or admission, after an
+interrupted body, a cancelled admission or a reopened channel, writes its next question into the
+room the last one held, and a delivery asked for in parts writes each part and each part's question
+into the rooms of its whole body and its whole question. Such a room comes back to the delivery, not
+to the budget, once the transport lets go of the bytes it sent from it, so no other work takes it in
+between, and that wait ends with the delivery's channel or bound. Ending the delivery's channel, by
+evicting its branch or retiring its route, ends the wait for its charge without storing anything and
+hands the shares it was given back to the delivery, which resolves them negatively. While a route
+change being installed retires the route of a live branch whose producer still runs, the delivery
+instead releases those shares and its rows go on to the unit's owner on the new route with their
+acknowledgements undecided, as [Cancellation And Branch Changes](#cancellation-and-branch-changes)
+describes. Only a charge larger than the whole budget is refused at once, as `CorrelationMemory` with
+the budget's typed `AdmissionError` beneath it. A charge still without room when the delivery's
+bound passes fails the delivery as `AdmissionTotalTimeout`, with the budget's `BudgetExhausted`
+beneath it.
 
 One five-minute bound, the committed `REMOTE_RELAY_TOTAL_TIMEOUT`, covers the whole delivery:
-storing its records, holding its grant, and waiting for its admission. It is the operator's ceiling
+taking its charge, holding its grant, and waiting for its admission. It is the operator's ceiling
 for the delivery, not a liveness timer. A delivery still held when the bound passes fails: an
 ingestor in `MODE NO ACK` loses its rows and an acknowledged ingestor delivers them again.
 [Ingestor loops while a delivery is held](./connector-contract.md#ingestor-loops-while-a-delivery-is-held)
