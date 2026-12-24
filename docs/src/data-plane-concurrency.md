@@ -3580,11 +3580,11 @@ place request only once every running follower has its table. So the unit's node
 before the forget or the older record reaches the unit. A node that does not know the table cannot
 tell whose the key is, and its unit keeps it.
 
-What a processor's unit takes for such a key would leave with the forget. So while an inherited key
-has to be looked up, the unit takes a message only if the table of its own partition, or of the
-partition that entry points route the key to, still has the very branch that counts the message.
-Otherwise it asks that partition's owner. A message whose branch is gone from both goes back to its
-source, which sends it again to wherever the key is by then.
+What a processor's unit takes for an inherited key that its partition gave away would leave with the
+forget. So while keys have to be looked up, the unit takes a message only if the table of its own
+partition, or of the one entry points route the key to, still has the very branch that counts the
+message. Otherwise it asks the owner of the latter. A message whose branch is gone from both goes
+back to its source, which sends it again to wherever the key is by then.
 
 Only the claimant's entry for the key remembers a forget it still owes. So a branch that was taken
 over stays in the claimant until its former partition has forgotten it. Until then:
