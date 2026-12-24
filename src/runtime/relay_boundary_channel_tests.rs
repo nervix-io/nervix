@@ -94,6 +94,28 @@ fn forced_routing_fence_ends_changed_channels_until_publication(#[case] move_own
     assert!(retained.cancellation().is_cancelled());
 }
 
+/// A committed revision that leaves a relay's owner where it is still becomes the one the relay's
+/// route names, so a delivery never names an older revision than its sender installed. The channel
+/// to the owner that stays keeps its lifetime.
+#[test]
+fn a_revision_that_keeps_an_owner_is_the_one_its_route_names() {
+    let owner = named::<ClusterNodeName>("node-2");
+    let services = test_relay_boundary_services();
+    services.replace_owner_routes(RelayOwnerRoutes::single(owner.clone()).at_revision(Some(4)));
+    let channel = services.ingress_slot(&None, Unit::SINGLE);
+
+    services.replace_owner_routes(RelayOwnerRoutes::single(owner.clone()).at_revision(Some(5)));
+
+    assert_eq!(
+        services.owner_of(Unit::SINGLE),
+        Some(RelayUnitOwner {
+            node: owner,
+            installed_by: Some(5),
+        })
+    );
+    assert!(!channel.cancellation().is_cancelled());
+}
+
 #[test]
 fn a_forced_fence_withdraws_only_the_consumer_route_it_removes() {
     use futures_util::FutureExt as _;

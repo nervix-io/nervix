@@ -173,5 +173,5 @@ pub(crate) use transaction::{
     TransactionPlanningError, TransactionPlanningSnapshot, TransactionScheduleDecision,
 };
 pub(crate) use view::{
-    Registry, RegistryRevision, RegistryView, ViewPublication, WindowConfiguration,
+    RefusedDomain, Registry, RegistryRevision, RegistryView, ViewPublication, WindowConfiguration,
 };

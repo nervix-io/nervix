@@ -121,6 +121,7 @@ impl Runtime {
                 .plan(
                     local_node_id,
                     crate::registry::CommittedRevision {
+                        runtime_revision: None,
                         schedule,
                         domains: &domains,
                     },
@@ -168,7 +169,11 @@ impl Runtime {
         let revision_plan = installed
             .plan(
                 local_node_id,
-                crate::registry::CommittedRevision { schedule, domains },
+                crate::registry::CommittedRevision {
+                    runtime_revision: Some(revision),
+                    schedule,
+                    domains,
+                },
                 &self.served_hostnames(),
             )
             .change_context(RuntimeError::PlanScheduleRevision)?;
@@ -1242,7 +1247,7 @@ impl Runtime {
                         Some(node) => RelayOwnerRoutes::new(node.unit_execution_nodes()),
                         None => RelayOwnerRoutes::default(),
                     };
-                    services.replace_owner_routes(owners);
+                    services.replace_owner_routes(owners.at_revision(revision.runtime_revision));
                     services.replace_remote_runtime_consumers(
                         remote_consumers.get(relay).cloned().unwrap_or_default(),
                     );
