@@ -130,12 +130,13 @@ impl ResourceContentFile {
     /// before it is discarded.
     pub(crate) fn read_all(&self) -> io::Result<Vec<u8>> {
         let file = self.open_file()?;
-        let size = self
+        let metadata = self
             .files
-            .attempt(NodeFile::ResourceContent, Op::Inspect, || file.metadata())
-            .map_or(0, |metadata| {
-                usize::try_from(metadata.len()).unwrap_or(usize::MAX)
-            });
+            .attempt(NodeFile::ResourceContent, Op::Inspect, || file.metadata());
+        let size = match metadata {
+            Ok(metadata) => usize::try_from(metadata.len()).unwrap_or(usize::MAX),
+            Err(_) => 0,
+        };
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(size)?;
         self.files
