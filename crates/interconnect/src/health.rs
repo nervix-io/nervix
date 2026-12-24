@@ -442,6 +442,11 @@ impl RunProbes {
         }
     }
 
+    /// Whether this node follows the runs of `node`, as it does while `node` is a member.
+    pub fn follows(&self, node: &ClusterNodeName) -> bool {
+        self.members.contains_key(node)
+    }
+
     /// What this node's probes say at `now` about the run of `node` that this node follows: the one
     /// its record names. A node this node does not follow stands [`RunStanding::Unknown`].
     pub fn followed_standing(
@@ -564,10 +569,12 @@ mod tests {
     fn the_followed_standing_reads_the_run_the_record_names() {
         let (mut probes, start) = following();
         let unfollowed = ClusterNodeName::parse("node-4").expect("the test node name is valid");
+        assert!(!probes.follows(&unfollowed));
         assert_eq!(
             probes.followed_standing(&unfollowed, start, INTERVAL),
             RunStanding::Unknown
         );
+        assert!(probes.follows(&node()));
         assert_eq!(
             probes.followed_standing(&node(), start, INTERVAL),
             RunStanding::Unknown,

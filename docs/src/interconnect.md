@@ -2328,12 +2328,23 @@ the unit keeps its settlement obligation, including when its acknowledgement mod
 reachable former destination can still settle deliveries it had begun receiving.
 
 When forced recovery takes the owner itself from a node that still runs, the swap there keeps that
-owner's routes open until the owner has handed on what its buffer holds. It withdraws every
-destination of those routes first, the nodes of the relay's consumers and those of its subscribers.
-A delivery to one of them ends in the same way once the destination has failed the node's own probes
-for `NODE_UNAVAILABILITY_TIMEOUT`, so the owner's end never waits for a node that only membership
-still lists. Fewer failed probes do not end it: a node that wakes after it was frozen may see its
+owner's routes open until the owner has handed on what its buffer holds. Before it stops or holds
+anything, it withdraws every destination of those routes: the nodes of the relay's consumers and
+those of its subscribers. A delivery to one of them ends in the same way once the destination has
+failed the node's own probes for `NODE_UNAVAILABILITY_TIMEOUT`, so the owner's end never waits for a
+node that only membership still lists. Fewer failed probes do not end it, neither while it is on its
+way nor while the owner asks what became of it. A node that wakes after it was frozen may see its
 first probes fail although no other node is gone, and what its owner holds would be lost.
+
+That node also lists every other one as gone until it hears from each again. By then it may already
+have the schedule that takes its work away. An owner that stays refuses a batch at once when
+membership lists a consumer's node as gone, until [Loop-Free Graph
+2-01](https://app.clickup.com/t/1k5v1m79b6x) gives it a wait. The owner that leaves keeps such a
+batch, as long as no send of it reached that node, and delivers it once membership lists the node
+live again. It gives the batch up when that node has failed the probes for the whole
+`NODE_UNAVAILABILITY_TIMEOUT` or is no member of the cluster any more, when the route ends, when its
+own node stops, and when the delivery's admission bound passes. A subscriber's node gets no such
+wait.
 
 A routed batch that carries record acknowledgements and finds no attached consumer of its relay on
 the receiving node fails those acknowledgements. Its admission stands, so the transport does not

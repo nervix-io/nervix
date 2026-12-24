@@ -274,6 +274,11 @@ impl RelayOutboundSlot {
         self.withdrawn.cancelled().await;
     }
 
+    /// Whether a forced swap has withdrawn this route from its receiver.
+    pub(super) fn is_withdrawn(&self) -> bool {
+        self.withdrawn.is_cancelled()
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1498,9 +1503,8 @@ impl RelayBoundaryServices {
     /// node cannot reach it, and gives the gate back.
     ///
     /// The channels of the units `leaving` names stay: their owner on this node ends with the swap,
-    /// and hands on what its buffer holds along them first. The receivers of such a unit are
-    /// withdrawn, since no owner here delivers to them any more, so the ending owner gives up one
-    /// this node cannot reach rather than waiting for it.
+    /// and hands on what its buffer holds along them first. The swap withdrew the receivers of such
+    /// a unit as it began, through [`Self::withdraw_receivers_of`].
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1533,6 +1537,21 @@ impl RelayBoundaryServices {
         );
         self.channels
             .fence_routing_of(&changed, &moved_owners, &removed_consumers);
+    }
+
+    /// Withdraws every consumer and subscriber node of the units `leaving` names from their owners
+    /// on this node, which a forced swap ends, before that swap stops or holds anything. No owner
+    /// here delivers to them after it, and until then each such owner hands on what it holds and
+    /// what still reaches it. By this its deliveries know that nothing but the receiver itself can
+    /// end them, so they wait for one that may still answer and give up one that stays silent.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a forced schedule installation tells the owners it ends here once"
+        )
+    )]
+    pub(super) fn withdraw_receivers_of(&self, leaving: &BTreeSet<Unit>) {
         self.channels.withdraw_receivers_of(leaving);
     }
 

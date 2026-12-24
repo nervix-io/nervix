@@ -399,8 +399,9 @@ impl RelayChannels {
 
     /// Withdraws every consumer and subscriber node of `units` from their owners on this node,
     /// which a forced schedule swap ends once each has handed on what it holds. The units' routing
-    /// generations stay open for that, and a delivery to a receiver that has failed this node's
-    /// probes for the whole node-unavailability interval ends.
+    /// generations stay open for that. A delivery to one of those receivers ends once it has failed
+    /// this node's probes for the whole node-unavailability interval, and until then waits for a
+    /// consumer's node that membership lists as gone.
     #[cfg_attr(
         nervix_lint,
         nervix::context(

@@ -4840,6 +4840,14 @@ closed. Then the change gives the relay up, node-3 logs `runtime node failed to 
 errors`, and these four orders never arrive. The other 996 do. The arm sends one branch after
 another, so it gets to them only after the change, when the way leads to the relay's new owner.
 
+**As node-3 wakes.** For a few tenths of a second node-3 lists no other node as live, and by then it
+can already have the change. Its log shows the order: `cluster node left`, `published the registry
+view of an admitted revision`, `cluster node joined`. The owner of the relay behind the junction
+then waits for node-2, where the emitter runs, and sends it the orders once node-2 is back ([Cluster
+Interconnect](./interconnect.md#cancellation-and-branch-changes)). An owner that refused them at
+once would lose all the arm sends in that time. That was 940 of the 1,000 orders in a run where
+node-3 had the change 9 ms before it heard from the others.
+
 The verdict is strict. [`verify-strict-delivery.sh`](#the-strict-verdict) requires every order
 exactly once, with every field unchanged and no duplicate of any kind, and names `missing-records`,
 `duplicate-records`, `changed-records` and `unexpected-records`. `resumed-owner/` holds the counters

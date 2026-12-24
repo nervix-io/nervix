@@ -6,8 +6,9 @@
 //!   relays of a stage together, having each owner of one of them that leaves this node hand on
 //!   what it holds and ending it, holding back what owners on other nodes route to the readers here
 //!   that the swap replaces, and stopping the reingestors, processors and emitters of the stage.
-//!   From when on the swap holds back reads of the state those relays keep, and which routes a
-//!   pass that fails gives up.
+//!   Telling the owners that a forced recovery takes from this node, before all of that, that they
+//!   leave. From when on the swap holds back reads of the state those relays keep, and which routes
+//!   a pass that fails gives up.
 //! - **Depends on.** The swap's decided stop order, the unit stops of each kind, the local entity
 //!   gates, the relay owner tasks, the flush of a node's error arms and the swap journal that
 //!   restores what a failed swap stopped.
@@ -184,6 +185,36 @@ impl SwapStops<'_> {
 }
 
 impl Runtime {
+    /// Tells the owners of relays that a forced recovery takes from this node that they leave it,
+    /// before the swap stops or holds anything.
+    ///
+    /// Such an owner still hands on the last rows of the parts the swap stops, along the routes the
+    /// relay has, and no owner here delivers to the relay's readers after it. So its deliveries have
+    /// to know it from the first of those rows on. One that finds its reader's node gone then waits
+    /// for that node for as long as it may come back, and one whose reader's node stays silent is
+    /// given up. A planned move takes no relay by force, and its owners are told nothing.
+    pub(super) fn withdraw_receivers_of_leaving_owners(
+        &self,
+        domain: &DomainName,
+        revision: &ExecutionRevision,
+        stops: SwapStops<'_>,
+    ) {
+        if stops.forced_recovery.relays.is_empty() {
+            return;
+        }
+        let Some(execution) = self.inner.executions.get(domain) else {
+            return;
+        };
+        for relay in stops.relays.intersection(&stops.forced_recovery.relays) {
+            let Some(services) = execution.relay_services.get(relay) else {
+                continue;
+            };
+            let leaving =
+                Self::leaving_relay_owners(&execution, revision, relay, stops.local_node_id);
+            services.withdraw_receivers_of(&leaving);
+        }
+    }
+
     /// Stops, before the swap holds any relay, the generator units it replaces and the ingestor
     /// units it stops whose rows reach a relay it holds. Each finishes what it holds into relays
     /// nobody holds yet, with no limit of its own, and so do its error arms for a relay whose owner

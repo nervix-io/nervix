@@ -20,6 +20,7 @@ use std::{
 use nervix_primitives::{sync::StdArc, unmodeled::sync::OnceLock};
 
 pub(super) mod node_worker_stack;
+pub(super) mod receiver_run;
 // The tests that change a running domain also fail and pause its swaps through the swap fault
 // injection, which only a test build carries.
 #[cfg(feature = "testing")]

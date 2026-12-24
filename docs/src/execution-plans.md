@@ -802,8 +802,10 @@ permits. It leaves the preceding routes published and creates no successor chann
 post-swap publication. A dispatch already using a retired channel cancels its unresolved remote
 admission; another destination or branch selected during the fence cannot open a fresh delivery
 under the preceding routes. The routes of an owner that leaves this node with the swap stay open
-until the owner has handed on along them what it holds. Unchanged routing and completed planned
-handoffs retain their ordinary drain path.
+until the owner has handed on along them what it holds. Before the swap stops or holds anything, it
+tells each such owner that it leaves, and the owner then waits for a reader's node this node has yet
+to hear from ([Cluster Interconnect](./interconnect.md#cancellation-and-branch-changes)). Unchanged
+routing and completed planned handoffs retain their ordinary drain path.
 
 The decision requires an actual execution-owner change: retained recovery metadata on a later
 replica-only assignment change does not retire delivery channels.

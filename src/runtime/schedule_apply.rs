@@ -1205,6 +1205,7 @@ impl Runtime {
         // A forced recovery went on without this node, so from here on nothing here may confirm a
         // row into state the change leaves behind.
         let told = self.tell_of_state_left_behind(domain, &change.state_left_behind);
+        self.withdraw_receivers_of_leaving_owners(domain, &revision, stops);
         let mut stopped =
             Box::pin(self.stop_swap_sources(domain, &revision, stops, &mut journal)).await;
         if stopped.is_ok() {

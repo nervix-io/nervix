@@ -32,7 +32,20 @@ pub(in crate::runtime) async fn node_running_on(
     scheduled: ScheduledDomain,
 ) -> Runtime {
     let node = named::<ClusterNodeName>(name);
-    attach_loopback_cluster(&runtime, &node).await;
+    let interconnect = crate::application::test_fixtures::test_interconnect("test", &node).await;
+    node_running_over(runtime, interconnect, domain, scheduled).await
+}
+
+/// [`node_running_on`] over `interconnect`, a transport bound under the node's name whose test keeps
+/// what it receives.
+pub(in crate::runtime) async fn node_running_over(
+    runtime: Runtime,
+    interconnect: Transport,
+    domain: &DomainName,
+    scheduled: ScheduledDomain,
+) -> Runtime {
+    let node = interconnect.node_id().clone();
+    attach_loopback_cluster_over(&runtime, &node, interconnect).await;
     runtime.sync_domains(&BTreeMap::from([(
         domain.clone(),
         unpaced_domain_state(domain.as_str()),

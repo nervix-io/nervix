@@ -4269,14 +4269,15 @@ retires a channel before a delivery sent anything on it does the same while the 
 unit's gate; with no change in progress the delivery fails as before. Each further delivery follows
 another route change, so a producer never loops on a retired route. Remote admission that may have
 reached the former owner reconciles by cancellation. The receiver's answer or the end of its run can
-resolve the attempt. After a forced swap withdraws the exact route, failed local health probes also
-let the delivery give back its permits while cancellation continues. An answer that the delivery was
-cancelled before its admission leaves its rows with no owner, so the producer carries them on to the
-published route in the same way, which is how a live owner that runs no graph gives back what it
-holds. The receiver starts the watches of a batch's records only once it has admitted the batch, so
-a cancelled delivery leaves nothing behind that could fail them. Unconfirmed deliveries fail their
-record ACKs for ingestor retry. Work confirmed as admitted keeps its acknowledgement obligation. The
-owner tests
+resolve the attempt. After a forced swap withdraws the exact route and ends it, one failed local
+health probe also lets the delivery give back its permits while cancellation continues. The routes
+of an owner that leaves this node stay open, and there it takes failed probes for the whole
+`NODE_UNAVAILABILITY_TIMEOUT`. An answer that the delivery was cancelled before its admission leaves
+its rows with no owner, so the producer carries them on to the published route in the same way,
+which is how a live owner that runs no graph gives back what it holds. The receiver starts the
+watches of a batch's records only once it has admitted the batch, so a cancelled delivery leaves
+nothing behind that could fail them. Unconfirmed deliveries fail their record ACKs for ingestor
+retry. Work confirmed as admitted keeps its acknowledgement obligation. The owner tests
 `a_batch_forwarded_to_a_departed_owner_follows_the_route_that_replaces_it`,
 `a_batch_waiting_to_store_its_records_follows_the_route_that_replaces_its_departed_owner`,
 `a_batch_held_before_its_grant_follows_the_route_that_replaces_its_departed_owner`,
@@ -4523,10 +4524,17 @@ its admission bound. A swap that fails in its stages closes these routes for the
 to hold as well. A part that waits for the lost owner of such a relay takes nothing more in, so it
 can be what keeps the swap from holding a relay further up or from emptying a processor there. Its
 delivery ends with the route, the source of its rows sends them again, and the next try finds
-nothing in its way. The routes of an owner that leaves this node stay open instead, because it hands
-on along them. The swap withdraws the readers and subscriber nodes of that owner
-(`RelayChannels::withdraw_receivers_of`), and a delivery to one of them ends once it has failed this
-node's own probes for the whole `NODE_UNAVAILABILITY_TIMEOUT`.
+nothing in its way.
+
+The routes of an owner that leaves this node stay open instead, because it hands on along them. The
+swap withdraws the readers and subscriber nodes of every such owner before it stops or holds
+anything (`Runtime::withdraw_receivers_of_leaving_owners`): the parts of an earlier stage hand the
+owner their last rows long before the swap holds its relay. From then on a delivery to one of these
+nodes ends once that node has failed this node's own probes for the whole
+`NODE_UNAVAILABILITY_TIMEOUT`. Until then the owner also keeps a batch for a reader whose node
+membership lists as gone, and sends it as soon as membership lists that node again
+(`RemoteDispatcher::wait_for_departed_reader`). A node that wakes after it was frozen needs this: it
+can have the change before it has heard from any other node, and nobody else holds those rows.
 
 **State the change leaves behind.** A forced recovery can take a unit from a node that still runs.
 The unit's next owner went on from an earlier copy of its state, and what this node still adds to
@@ -4556,16 +4564,18 @@ one atomic load.
 
 `src/runtime/swap_stops_tests.rs` runs the whole swap over a chain of two junctions and their error
 arm. Each row a part, an error arm or a leaving owner holds comes out once and is acknowledged once,
-also when the swap fails at one of its steps and is tried again, and when a reader or the lost owner
-of a relay keeps it from finishing. `src/runtime/state_left_behind_tests.rs` swaps a window and a
-WASM processor out from under their rows. The Shuttle checks of the relay owner's fan-out and of the
-emptying race the same steps ([Protocols and their checks](#protocols-and-their-checks)). The
-three-node `live_owner_handover` Cucumber scenario moves a processor that holds rows, and the relays
-on both sides of it, away from a node that still runs. The `graceful_swap_stops` and
-`node_arm_changes` scenarios retry a change of two parts in a row on one and three nodes. Every row
-comes out once, and its source hears that it completed. The external chaos scenario
-[resumed-owner](cluster-chaos.md#resumed-owner) pauses a node of a packaged cluster until the others
-have replaced it, while an error arm there holds what a junction could not process.
+also when the swap fails at one of its steps and is tried again, when a reader or the lost owner of
+a relay keeps it from finishing, and when this node woke up and has yet to hear from a reader's
+node. `src/runtime/remote_dispatch_receiver_restart_tests.rs` covers what ends that last wait.
+`src/runtime/state_left_behind_tests.rs` swaps a window and a WASM processor out from under their
+rows. The Shuttle checks of the relay owner's fan-out and of the emptying race the same steps
+([Protocols and their checks](#protocols-and-their-checks)). The three-node `live_owner_handover`
+Cucumber scenario moves a processor that holds rows, and the relays on both sides of it, away from a
+node that still runs. The `graceful_swap_stops` and `node_arm_changes` scenarios retry a change of
+two parts in a row on one and three nodes. Every row comes out once, and its source hears that it
+completed. The external chaos scenario [resumed-owner](cluster-chaos.md#resumed-owner) pauses a node
+of a packaged cluster until the others have replaced it, while an error arm there holds what a
+junction could not process.
 
 The three-node attached-emitter move scenario injects a stale zero buffered-batch drain report while
 an owner batch is paused. That puts fan-out beside the local swap even when the coordinator's usual

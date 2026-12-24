@@ -33,7 +33,7 @@ use crate::{
             ClaimProgress, ClaimedKey, ProcessorPartitionMoves, ReleasedProcessorBranch,
         },
         processor_template::RetainedStateOpening,
-        test_fixtures::schedule_parametrizer,
+        test_fixtures::{node_worker_stack::on_a_node_worker_stack, schedule_parametrizer},
         window_state::{
             WindowSnapshotSchemas, decode_window_processor_snapshot,
             encode_window_processor_snapshot,
@@ -1986,8 +1986,12 @@ async fn a_removed_branch_withdraws_the_window_it_saved() {
 
 /// A processor whose restore is waiting refuses to checkpoint or reset its unrestored branches
 /// while its input stays queued. It resumes the open windows before processing the waiting input.
-#[nervix_primitives::test]
-async fn a_failed_restore_holds_the_processor_until_a_later_attempt_installs_every_branch() {
+#[test]
+fn a_failed_restore_holds_the_processor_until_a_later_attempt_installs_every_branch() {
+    on_a_node_worker_stack(refuses_commands_until_it_has_restored());
+}
+
+async fn refuses_commands_until_it_has_restored() {
     let fixture = OpenWindowFixture::new();
     let directory = tempfile::tempdir().expect("the state directory opens");
     let executor = single_worker_executor();
@@ -2399,8 +2403,13 @@ async fn a_schema_change_carries_the_lifecycle_when_the_outgoing_restore_is_stil
 /// A handover gives the old processor time to restore its branch lifetimes and process queued
 /// input. The successor then opens the windows left by that work.
 #[cfg(feature = "testing")]
-#[nervix_primitives::test]
-async fn a_handoff_during_restore_processes_queued_input_in_the_restored_branches() {
+#[test]
+fn a_handoff_during_restore_processes_queued_input_in_the_restored_branches() {
+    on_a_node_worker_stack(hands_over_while_it_restores());
+}
+
+#[cfg(feature = "testing")]
+async fn hands_over_while_it_restores() {
     let fixture = OpenWindowFixture::new();
     let directory = tempfile::tempdir().expect("the state directory opens");
     let executor = single_worker_executor();

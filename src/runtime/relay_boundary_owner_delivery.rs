@@ -542,7 +542,7 @@ impl RemoteDispatcher {
 
     /// Resolves once this node is stopping: its intake closed, which never reopens, or the runtime
     /// that owns the intake ended.
-    async fn node_stops(&self) {
+    pub(in crate::runtime) async fn node_stops(&self) {
         let mut intake = self.local_intake.clone();
         let closed = intake
             .wait_for(|intake| *intake == LocalIntake::Closed)

@@ -6,10 +6,11 @@
 //!   relays' state back only while that state changes hands. Tests that a swap lets out each row
 //!   its parts, their error arms and the relays that leave still hold exactly once, also when it
 //!   fails and is tried again, when a reader keeps it from finishing, when it takes the partition
-//!   of their branches from an owner that is gone, and while that partition moves elsewhere. Tests
-//!   that a try that fails gives up the routes to a lost relay owner, so the next one gets through.
+//!   of their branches from an owner that is gone, while that partition moves elsewhere, and when
+//!   this node has not heard from the node of a reader since it was frozen. Tests that a try that
+//!   fails gives up the routes to a lost relay owner, so the next one gets through.
 //! - **Depends on.** The production swap, the order the registry decides for it, the swap fault
-//!   injection and the runtime's test fixtures.
+//!   injection, authenticated loopback transports and the runtime's test fixtures.
 //! - **Must not know.** Control-plane orchestration, or how a part finishes the work it holds.
 
 #![cfg_attr(
@@ -17,11 +18,14 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::time::Duration;
+use std::{net::SocketAddr, time::Duration};
 
+use nervix_execution::Executor;
+use nervix_interconnect::{Envelope, HealthProbeAnswer, TransportOptions};
 use nervix_models::{
-    AckMode, DomainNodeRef, Model, NodeParametrization, NodeSchedule,
-    OwnershipStateRecoveryOutcome, OwnershipTransition, RelayParametrization, ScheduledDomain,
+    AckMode, ClusterNodeIncarnation, DomainNodeRef, Model, NodeParametrization, NodeSchedule,
+    OwnershipStateRecoveryOutcome, OwnershipTransition, RelayParametrization, RemoteAckOutcome,
+    ScheduledDomain,
 };
 use nervix_primitives::{
     task::JoinHandle,
@@ -30,14 +34,17 @@ use nervix_primitives::{
 
 use super::*;
 use crate::{
+    application::test_fixtures::TestCertificateAuthority,
     registry::{StateLeftBehind, SwapStopOrder},
     runtime::{
         parametrizer_partition::TestBranchPartition,
         test_fixtures::{
-            RestingOwner,
+            RestingOwner, connect_transports,
             node_worker_stack::on_a_node_worker_stack,
+            receiver_run::{ReceiverRun, resolve_outcomes},
             running_domain::{
-                node_running, relay_services, resolved_by_tenant, swap_running_domain,
+                node_running, node_running_over, relay_services, resolved_by_tenant,
+                swap_running_domain,
             },
             scheduled_domains::single_partition_nodes,
         },
@@ -51,6 +58,9 @@ const PATIENCE: Duration = Duration::from_secs(120);
 
 /// Every relay of [`Layout::schedule`].
 const RELAYS: [&str; 5] = ["incoming", "between", "outgoing", "failed", "spare"];
+
+/// Both junctions of [`Layout::schedule`], in the order rows pass them.
+const JUNCTIONS: [&str; 2] = ["first", "second"];
 
 /// The lifetime of the one branch, for a test whose partition has an owner on another node.
 const INCARNATION: u64 = 3;
@@ -73,27 +83,29 @@ struct Layout {
     first_reads_spare: bool,
     second_reads_spare: bool,
     relays_on: &'static str,
-    /// The relays that are not with the others.
-    apart: &'static [ApartRelay],
     junctions_on: &'static str,
+    /// The relays and junctions that are not with the others.
+    apart: &'static [Apart],
+    /// The node that was thought to be gone and that the cluster took the others from.
+    taken_from: Option<&'static str>,
     /// The node that owns the one partition of `by_tenant`, where the relays and junctions run once
     /// for each tenant.
     partition_on: Option<&'static str>,
 }
 
-/// A relay that runs on another node than the rest.
+/// A relay or junction that runs on another node than the rest.
 #[derive(Debug, Clone, Copy)]
-struct ApartRelay {
-    relay: &'static str,
+struct Apart {
+    part: &'static str,
     node: &'static str,
-    /// The node that is gone and that the cluster took the relay from.
+    /// The node that is gone and that the cluster took the part from.
     taken_from: Option<&'static str>,
 }
 
-impl ApartRelay {
-    const fn on(node: &'static str, relay: &'static str) -> Self {
+impl Apart {
+    const fn on(node: &'static str, part: &'static str) -> Self {
         Self {
-            relay,
+            part,
             node,
             taken_from: None,
         }
@@ -107,8 +119,9 @@ impl Layout {
             first_reads_spare: false,
             second_reads_spare: false,
             relays_on: "node-1",
-            apart: &[],
             junctions_on: "node-1",
+            apart: &[],
+            taken_from: None,
             partition_on: None,
         }
     }
@@ -140,31 +153,20 @@ impl Layout {
             nodes.extend(single_partition_nodes(owner));
         }
         for (relay, name) in relays.into_iter().zip(RELAYS) {
-            let Some(apart) = self.apart.iter().find(|apart| apart.relay == name) else {
-                nodes.push(self.place(relay, self.relays_on));
-                continue;
-            };
-            let mut placed = self.place(relay, apart.node);
-            for unit in placed.placement.units.values_mut() {
-                unit.ownership_transition = apart.taken_from.map(|source| OwnershipTransition {
-                    id: "taken-from-a-lost-node".into(),
-                    source: cluster_node(source),
-                    destination: cluster_node(apart.node),
-                    state_recovery: OwnershipStateRecoveryOutcome::Unverified,
-                    resets: Vec::new(),
-                });
-            }
-            nodes.push(placed);
+            nodes.push(self.place(relay, name, self.relays_on));
         }
-        for junction in scheduled_statements(&[&first, &second]) {
-            nodes.push(self.place(junction, self.junctions_on));
+        for (junction, name) in scheduled_statements(&[&first, &second])
+            .into_iter()
+            .zip(JUNCTIONS)
+        {
+            nodes.push(self.place(junction, name, self.junctions_on));
         }
         ScheduledDomain::new(domain.clone(), nodes, Vec::new())
     }
 
-    /// `part`, a relay or a junction, running on `node`, and once for each tenant where the layout
-    /// says so.
-    fn place(self, mut part: NodeSchedule, node: &str) -> NodeSchedule {
+    /// `part`, the relay or junction `name`, running where the layout has it: on `with_the_others`
+    /// unless it is apart from them. It runs once for each tenant where the layout says so.
+    fn place(self, mut part: NodeSchedule, name: &str, with_the_others: &str) -> NodeSchedule {
         if self.partition_on.is_some() {
             let by_tenant = named::<ParametrizerName>("by_tenant");
             match part.node.config.as_mut() {
@@ -178,8 +180,23 @@ impl Layout {
             }
             part = part.with_resolved_parametrization(Some(resolved_by_tenant()));
         }
-        let node = cluster_node(node);
-        part.placed_on(Some(node.clone()), vec![node])
+        let (node, taken_from) = match self.apart.iter().find(|apart| apart.part == name) {
+            Some(apart) => (cluster_node(apart.node), apart.taken_from),
+            None => (cluster_node(with_the_others), self.taken_from),
+        };
+        let mut placed = part.placed_on(Some(node.clone()), vec![node.clone()]);
+        if let Some(lost) = taken_from {
+            for unit in placed.placement.units.values_mut() {
+                unit.ownership_transition = Some(OwnershipTransition {
+                    id: "taken-from-a-lost-node".into(),
+                    source: cluster_node(lost),
+                    destination: node.clone(),
+                    state_recovery: OwnershipStateRecoveryOutcome::Unverified,
+                    resets: Vec::new(),
+                });
+            }
+        }
+        placed
     }
 
     /// The branch of every row the tests send.
@@ -402,6 +419,8 @@ enum Change {
     ReplacesTheSecondJunction,
     /// Another node takes over the junctions and all their relays.
     MovesEverythingAway,
+    /// The cluster has given node-3 every part of this node, which was thought to be gone.
+    LosesEverythingHere,
     /// Both junctions stop and start again where they run, and this node takes over the partition
     /// of their branches.
     ReplacesBothJunctionsAndTakesThePartition,
@@ -420,8 +439,8 @@ enum Change {
 }
 
 impl Change {
-    const LAST_RELAY_TAKEN_OVER: ApartRelay = ApartRelay {
-        relay: "outgoing",
+    const LAST_RELAY_TAKEN_OVER: Apart = Apart {
+        part: "outgoing",
         node: "node-1",
         taken_from: Some("node-2"),
     };
@@ -442,6 +461,13 @@ impl Change {
                 junctions_on: "node-2",
                 ..running
             },
+            Self::LosesEverythingHere => Layout {
+                relays_on: "node-3",
+                junctions_on: "node-3",
+                taken_from: Some("node-1"),
+                partition_on: running.partition_on.and(Some("node-3")),
+                ..running
+            },
             Self::ReplacesBothJunctionsAndTakesThePartition => Layout {
                 first_reads_spare: true,
                 second_reads_spare: true,
@@ -450,7 +476,7 @@ impl Change {
             },
             Self::ReplacesTheFirstJunctionAndTakesThePartition => Layout {
                 first_reads_spare: true,
-                apart: const { &[ApartRelay::on("node-3", "failed")] },
+                apart: const { &[Apart::on("node-3", "failed")] },
                 partition_on: Some("node-1"),
                 ..running
             },
@@ -465,12 +491,7 @@ impl Change {
                 ..running
             },
             Self::TakesTheLastRelayAndGivesTheMiddleOneAway => Layout {
-                apart: const {
-                    &[
-                        Self::LAST_RELAY_TAKEN_OVER,
-                        ApartRelay::on("node-3", "between"),
-                    ]
-                },
+                apart: const { &[Self::LAST_RELAY_TAKEN_OVER, Apart::on("node-3", "between")] },
                 ..running
             },
         }
@@ -595,6 +616,55 @@ impl RunningJunctions {
     async fn start_as(layout: Layout) -> Self {
         let domain = domain("default");
         let runtime = node_running("node-1", &domain, layout.schedule(&domain)).await;
+        Self::running(runtime, domain, layout)
+    }
+
+    /// Starts the relays and the first junction, once for each tenant where `partition_on` owns the
+    /// partition of their branches. The second junction, which reads the relay `between`, runs on
+    /// node-2, and the test takes in what reaches that node.
+    async fn start_with_a_reader_on_another_node(
+        partition_on: Option<&'static str>,
+    ) -> (Self, ReceiverRun) {
+        let layout = Layout {
+            apart: const { &[Apart::on("node-2", "second")] },
+            partition_on,
+            ..Layout::on_node_1(AckMode::Attached)
+        };
+        let authority = TestCertificateAuthority::generate();
+        let connected = |node: &'static str| {
+            let authority = &authority;
+            async move {
+                authority
+                    .interconnect_at(
+                        "test",
+                        &cluster_node(node),
+                        SocketAddr::from(([127, 0, 0, 1], 0)),
+                        TransportOptions::default(),
+                        Executor::default(),
+                    )
+                    .await
+            }
+        };
+        let (here, outcomes) = connected("node-1").await;
+        let (transport, received) = connected("node-2").await;
+        connect_transports(&here, &transport);
+        let domain = domain("default");
+        let scheduled = layout.schedule(&domain);
+        let runtime = node_running_over(Runtime::default(), here, &domain, scheduled).await;
+        resolve_outcomes(&runtime, outcomes);
+        let reader = ReceiverRun {
+            transport,
+            received,
+        };
+        let junctions = Self::running(runtime, domain, layout);
+        if let Some(branch) = layout.branch() {
+            junctions.partition().place(&branch, junctions.now()).await;
+        }
+        (junctions, reader)
+    }
+
+    /// The junctions that `runtime`, node-1's, runs in `domain` as `layout` says.
+    fn running(runtime: Runtime, domain: DomainName, layout: Layout) -> Self {
         let outgoing = relay_services(&runtime, &domain, "outgoing")
             .add_local_runtime_consumer(AckMode::Attached);
         let failed = relay_services(&runtime, &domain, "failed")
@@ -611,15 +681,40 @@ impl RunningJunctions {
         }
     }
 
-    /// Has the cluster take every node but this one for gone.
-    fn lose_every_other_node(&self) {
+    /// What this node sends other nodes with.
+    fn dispatcher(&self) -> StdArc<RemoteDispatcher> {
         self.runtime
             .inner
             .remote_dispatcher
             .load_full()
             .assured("the fixture attached the node to its cluster")
+    }
+
+    /// Has the cluster take every node but this one for gone.
+    fn lose_every_other_node(&self) {
+        self.dispatcher()
             .interconnect
             .replace_live_nodes(&BTreeSet::from([self.local_node.clone()]));
+    }
+
+    /// Has this node wake up after it was frozen. It takes every other node for gone until it hears
+    /// from that node again. The node of `reader` is still a member of the cluster, and the first
+    /// probe of it failed.
+    fn wake_up_alone(&self, reader: &ReceiverRun) {
+        let member = reader.transport.node_id();
+        let run = Some(ClusterNodeIncarnation::new(1));
+        let cluster = &self.dispatcher().cluster;
+        cluster.follow_member_runs(&BTreeMap::from([(member.clone(), run)]));
+        cluster.record_run_probe(member, run, &HealthProbeAnswer::Failed, Instant::now());
+        self.lose_every_other_node();
+    }
+
+    /// Has this node hear from the node of `reader` again.
+    fn hear_from(&self, reader: &ReceiverRun) {
+        let interconnect = &self.dispatcher().interconnect;
+        let node = reader.transport.node_id().clone();
+        interconnect.replace_live_nodes(&BTreeSet::from([self.local_node.clone(), node]));
+        connect_transports(interconnect, &reader.transport);
     }
 
     fn row_for(&self, relay: &str, seq: i64) -> SentRow {
@@ -766,7 +861,7 @@ impl RunningJunctions {
                 return true;
             }
         }
-        for name in ["first", "second"] {
+        for name in JUNCTIONS {
             let counters = self
                 .runtime
                 .node_quiesce_counters(&self.domain, junction(name));
@@ -1006,7 +1101,7 @@ async fn a_swap_that_fails_behind_a_lost_relay_owner_leaves_the_next_try_nothing
     change: Change,
 ) {
     let mut junctions = RunningJunctions::start_as(Layout {
-        apart: const { &[ApartRelay::on("node-2", "outgoing")] },
+        apart: const { &[Apart::on("node-2", "outgoing")] },
         ..Layout::on_node_1(AckMode::Attached)
     })
     .await;
@@ -1076,7 +1171,7 @@ async fn a_swap_that_fails_behind_a_lost_relay_owner_leaves_the_next_try_nothing
 #[nervix_primitives::test(start_paused = true)]
 async fn a_junction_a_swap_replaces_gives_back_the_row_that_finds_no_relay_owner() {
     let mut junctions = RunningJunctions::start_as(Layout {
-        apart: const { &[ApartRelay::on("node-2", "outgoing")] },
+        apart: const { &[Apart::on("node-2", "outgoing")] },
         ..Layout::on_node_1(AckMode::Attached)
     })
     .await;
@@ -1110,6 +1205,66 @@ async fn a_junction_a_swap_replaces_gives_back_the_row_that_finds_no_relay_owner
     junctions.flush_until_empty().await;
     assert_eq!(junctions.passed, [2]);
     acknowledged(vec![reaches_the_next_owner]).await;
+}
+
+/// This node was frozen, and the cluster gave every part of it to node-3. As it wakes, it applies
+/// that change before it has heard from any other node, so the node of the reader behind the relay
+/// `between` seems gone too. The first junction lets its row go and ends, and the relay's owner,
+/// which ends as well, is the row's only way to that reader. The row gets there once, as soon as
+/// this node hears from the reader's node. That also holds for the row of a tenant, whose branch
+/// this node then has in no list any more: node-3 owns the partition too, and is not heard from.
+#[rstest::rstest]
+#[nervix_primitives::test]
+async fn a_row_of_a_node_that_wakes_up_reaches_a_reader_it_has_not_heard_from_yet(
+    #[values(None, Some("node-1"))] partition_on: Option<&'static str>,
+) {
+    let (junctions, mut reader) =
+        RunningJunctions::start_with_a_reader_on_another_node(partition_on).await;
+    let held = junctions.send("incoming", 1).await;
+    junctions.until_the_junctions_hold_every_row().await;
+
+    junctions.wake_up_alone(&reader);
+    let taken_after_a_while = async {
+        sleep(Duration::from_millis(500)).await;
+        junctions.hear_from(&reader);
+        reader.admit_next_batch().await
+    };
+    let (swapped, taken) = futures_util::future::join(
+        junctions.swap(Change::LosesEverythingHere),
+        taken_after_a_while,
+    )
+    .await;
+    swapped.expect("nothing fails the swap");
+    assert_eq!(
+        running_here(&junctions.runtime, &junctions.domain),
+        RunningHere {
+            junctions: 0,
+            relay_owners: 0,
+        }
+    );
+
+    assert_eq!(taken.relay.as_str(), "between");
+    assert_eq!(
+        taken.key,
+        BranchKey::to_remote_key(&junctions.layout.branch())
+    );
+    let [Some(row)] = taken.acks.as_slice() else {
+        panic!("the batch carries the one row, whose source waits for its answer");
+    };
+    reader
+        .transport
+        .send(
+            &junctions.local_node,
+            Envelope::Ack(row.resolution(RemoteAckOutcome::Ack)),
+        )
+        .await
+        .expect("the reader's answer reaches this node");
+    acknowledged(vec![held]).await;
+    assert!(
+        reader.received.try_recv().is_err(),
+        "the row reaches the reader once"
+    );
+    reader.stop().await;
 }
 
 /// The first junction stops between two holds, and may read the state of a held relay for what it

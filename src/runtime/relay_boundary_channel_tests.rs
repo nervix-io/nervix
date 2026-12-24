@@ -205,12 +205,11 @@ fn a_forced_fence_keeps_the_routes_of_an_owner_that_leaves_this_node() {
     let receivers = [channel("node-2"), channel("node-3")];
     let next_owner = RelayOwnerRoutes::single(named("node-2"));
     let next_consumers = vec![consumer("node-3")];
+    let leaving = BTreeSet::from([Unit::SINGLE]);
 
-    services.fence_routing_change(
-        &next_owner,
-        &next_consumers,
-        &BTreeSet::from([Unit::SINGLE]),
-    );
+    // The swap tells the owner that it leaves before it stops anything, and fences the relay later.
+    services.withdraw_receivers_of(&leaving);
+    services.fence_routing_change(&next_owner, &next_consumers, &leaving);
 
     for receiver in &receivers {
         assert!(!receiver.cancellation().is_cancelled());
