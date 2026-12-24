@@ -350,7 +350,7 @@ impl ReplicaReadinessLedger {
             return false;
         }
         if note.said.answer == Answer::Ready {
-            drop(noted.remove());
+            noted.remove();
         } else {
             note.telling = false;
         }

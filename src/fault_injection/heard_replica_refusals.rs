@@ -16,9 +16,7 @@
     )
 )]
 
-use std::collections::HashSet;
-
-use ahash::RandomState;
+use ahash::HashSet;
 use meticulous::ResultExt as _;
 use nervix_interconnect::RuntimeStateKind;
 use nervix_models::{ClusterNodeName, DomainNodeRef};
@@ -34,7 +32,7 @@ pub(super) struct HeardReplicaRefusal {
 }
 
 /// The refusals owners heard and have not heard taken back.
-pub(super) type HeardReplicaRefusals = HashSet<HeardReplicaRefusal, RandomState>;
+pub(super) type HeardReplicaRefusals = HashSet<HeardReplicaRefusal>;
 
 impl FaultInjection {
     /// Records that the owner of `node` has heard, and acted on, whether `replica` takes its offers
