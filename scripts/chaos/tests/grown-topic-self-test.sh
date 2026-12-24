@@ -160,12 +160,10 @@ after_round_one() {
     local partition
     for partition in 0 1 2 3; do
         unit parametrizer "${partition}" 0 0 0 0
-        unit junction "${partition}" 0 0 0 0
         unit deduplicator "${partition}" 16 0 0 0
     done
     for partition in 4 5 6 7; do
         unit parametrizer "${partition}" 0 0 0 8
-        unit junction "${partition}" 0 0 0 8
         unit deduplicator "${partition}" 0 0 0 0
     done
 }
@@ -195,16 +193,16 @@ grown_topic_followed "${file}" || fail 'a parametrizer with the new partitions d
 
 mapfile -t settled < <(after_round_one)
 answers 0 "${grown[@]}" "${settled[@]}"
-grown_topic_first_placed "${file}" || fail 'a junction with every order of round 1 still waits for one'
+grown_topic_first_placed "${file}" || fail 'a parametrizer that placed every order of round 1 still places one'
 grown_topic_remembers_as_before "${file}" || fail 'a deduplicator that took nothing over changed its memory'
-answers 0 "${grown[@]}" "${settled[@]/junction junction_name partition 5: owner=node-1 held=0 claiming=0 waiting=0 claimed=8/junction junction_name partition 5: owner=node-1 held=0 claiming=1 waiting=1 claimed=7}"
-! grown_topic_first_placed "${file}" || fail 'a customer on its way to the junction already waits there'
-answers 0 "${grown[@]}" "${settled[@]/junction junction_name partition 1: owner=node-1 held=0/junction junction_name partition 1: owner=node-1 held=1}"
-! grown_topic_first_placed "${file}" || fail 'an older order that has not reached the junction already waits there'
-answers 0 "${grown[@]}" "${settled[@]/junction junction_name partition 5: owner=node-1 held=0 claiming=0 waiting=0 claimed=8/junction junction_name partition 5: owner=node-1 unavailable: no answer}"
+answers 0 "${grown[@]}" "${settled[@]/parametrizer parametrizer_name partition 5: owner=node-1 held=0 claiming=0 waiting=0 claimed=8/parametrizer parametrizer_name partition 5: owner=node-1 held=0 claiming=1 waiting=1 claimed=7}"
+! grown_topic_first_placed "${file}" || fail 'a customer whom the new partition still takes over is placed'
+answers 0 "${grown[@]}" "${settled[@]/parametrizer parametrizer_name partition 1: owner=node-1 held=0/parametrizer parametrizer_name partition 1: owner=node-1 held=1}"
+! grown_topic_first_placed "${file}" || fail 'a customer whose older order has not been read is placed'
+answers 0 "${grown[@]}" "${settled[@]/parametrizer parametrizer_name partition 5: owner=node-1 held=0 claiming=0 waiting=0 claimed=8/parametrizer parametrizer_name partition 5: owner=node-1 unavailable: no answer}"
 ! grown_topic_first_placed "${file}" || fail 'a unit that did not answer counts as settled'
 answers 0 "${grown[@]}" "${settled[@]/deduplicator deduplicator_name partition 4: owner=node-1 held=0 claiming=0 waiting=0 claimed=0/deduplicator deduplicator_name partition 4: owner=node-1 held=0 claiming=0 waiting=0 claimed=1}"
-grown_topic_first_placed "${file}" || fail 'the deduplicator decides whether round 1 waits'
+grown_topic_first_placed "${file}" || fail 'the deduplicator decides whether round 1 is placed'
 ! grown_topic_remembers_as_before "${file}" || fail 'a memory that was handed over counts as untouched'
 
 answers 0 "${grown[@]}"

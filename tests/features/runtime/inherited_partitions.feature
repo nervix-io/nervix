@@ -762,7 +762,7 @@ Feature: Parametrizers inherit their external producers' partitions
       """
     Then within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports these moves, whatever their owners
       """
-      junction collector partition 13: held=0 claiming=0 waiting=0 claimed=1
+      parametrizer by_tenant partition 13: held=0 claiming=0 waiting=0 claimed=1
       """
     When Kafka message is published to topic "overtaking_older_input_{{test_id}}" partition 7
       """
@@ -869,7 +869,7 @@ Feature: Parametrizers inherit their external producers' partitions
       """
     Then within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports these moves, whatever their owners
       """
-      junction collector partition 7: held=0 claiming=0 waiting=0 claimed=0
+      parametrizer by_tenant partition 7: held=0 claiming=0 waiting=0 claimed=0
       """
     When Kafka message is published to topic "overtaking_newer_input_{{test_id}}" partition 13
       """

@@ -176,21 +176,21 @@ grown_topic_followed() {
     return 1
 }
 
-# True once every order of round 1 waits in the junction, by the description in FILE.json: the
-# parametrizer and the junction hold no customer for another partition any more, and their new
-# partitions took over the customers whose newer order came first.
-grown_topic_waits_in_junction() {
+# True once the parametrizer decided where every customer lies, by the description in FILE.json: it
+# holds no customer for another partition any more, and the new partitions took over the customers whose
+# newer order came first. A junction keeps nothing per customer that would have to move, so the
+# description does not list it. The orders of round 1 wait there, or are on their way to it.
+grown_topic_customers_placed() {
     local file="$1"
     jq -e --argjson count "${grown_topic_next_count}" --argjson taken "$((grown_topic_customers / 2))" '
-        def settled($kind): [.units[] | select(.kind == $kind)]
-            | length == $count and all(.held == 0 and .claiming == 0 and .waiting == 0)
-              and (map(.claimed) | add) == $taken;
-        settled("parametrizer") and settled("junction")' "${file}.json" >/dev/null
+        [.units[] | select(.kind == "parametrizer")]
+        | length == $count and all(.held == 0 and .claiming == 0 and .waiting == 0)
+          and (map(.claimed) | add) == $taken' "${file}.json" >/dev/null
 }
 
-# Asks for that description, FILE, and returns whether round 1 waits in the junction.
+# Asks for that description, FILE, and returns whether round 1 is placed.
 grown_topic_first_placed() {
-    grown_topic_describe "$1" && grown_topic_waits_in_junction "$1"
+    grown_topic_describe "$1" && grown_topic_customers_placed "$1"
 }
 
 # True when no partition of the deduplicator took over what another one remembers, by the description
@@ -218,9 +218,9 @@ grown_topic_grow_and_overtake() {
 
     phase 'grown topic: older and newer orders side by side'
     grown_topic_produce 1 "${grown_topic_next_count}"
-    wait_for 'the orders of round 1 waiting in the junction' "${grown_topic_settle_bound}" \
+    wait_for 'the orders of round 1 placed' "${grown_topic_settle_bound}" \
         grown_topic_first_placed "${case_dir}/waiting" \
-        || grown_topic_fail product 'the orders of round 1 never came to wait in the junction; see grown-topic/waiting.txt'
+        || grown_topic_fail product 'the parametrizer never placed the orders of round 1; see grown-topic/waiting.txt'
     grown_topic_remembers_as_before "${case_dir}/waiting" \
         || grown_topic_fail observation 'the deduplicator handed its memory over before round 2; see grown-topic/waiting.txt'
     grown_topic_produce 2 "${grown_topic_next_count}"

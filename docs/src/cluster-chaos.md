@@ -4922,8 +4922,8 @@ of every partition send their newer order first, and the other half their older 
 2. The topic gets eight partitions. The run waits until `DESCRIBE PARAMETRIZER` shows them.
 3. Round 1 is a short order. A customer who sends the newer one first writes it to the new partition,
    which takes the customer over. The others write theirs to the former partition, which keeps them.
-   The run waits until all of these orders lie in the junction. The deduplicator must not have handed
-   anything over by then.
+   The run waits until `DESCRIBE PARAMETRIZER` shows that every customer has been placed. Their orders
+   wait in the junction then. The deduplicator must not have handed anything over by that time.
 4. Round 2 is a long order in the customer's other partition, which begins the customer there anew. It
    passes the waiting one and is delivered.
 5. Round 3 is the first order once more, in the partition of round 1. Round 4 is a new order behind
