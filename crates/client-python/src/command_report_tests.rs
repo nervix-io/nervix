@@ -9,8 +9,9 @@ use nervix_client_host as host;
 use nervix_models::{DropReport, NodeStopReport, StopEnding, StopReport, StopRequestId};
 use pyo3::prelude::*;
 
-fn outcome(drop_report: DropReport, stop_report: StopReport) -> host::Outcome {
-    host::Outcome::new(CommandOutcome {
+/// A completed command that reported nothing.
+pub(super) fn completed() -> CommandOutcome {
+    CommandOutcome {
         execution_reference: None,
         origin: None,
         disposition: CommandDisposition::Completed {
@@ -30,10 +31,18 @@ fn outcome(drop_report: DropReport, stop_report: StopReport) -> host::Outcome {
         resource_upload: None,
         backup: None,
         restore: None,
-        drop_report: Some(Box::new(drop_report)),
-        stop_report: Some(Box::new(stop_report)),
+        drop_report: None,
+        stop_report: None,
         state_change: None,
-    })
+        cluster_status: None,
+    }
+}
+
+fn outcome(drop_report: DropReport, stop_report: StopReport) -> host::Outcome {
+    let mut outcome = completed();
+    outcome.drop_report = Some(Box::new(drop_report));
+    outcome.stop_report = Some(Box::new(stop_report));
+    host::Outcome::new(outcome)
 }
 
 /// Every fact of both reports as the Python code writes it from the classes' attributes, with the
