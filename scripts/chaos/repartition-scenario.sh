@@ -232,20 +232,8 @@ repartition_describe() {
     domain_cli_command 'DESCRIBE PARAMETRIZER chaos_state_branch;' "${output}.stderr" >"${output}.txt" || status=$?
     cli_host="${previous_host}"
     ((status == 0)) || return 1
-    jq -Rs '
-        def field($name): (split("\n") | map(capture("^" + $name + ": (?<value>.*)$")? | .value) | first);
-        def number($name): (field($name) // "" | tonumber? // null);
-        {partitions: number("partitions"), external_partitions: number("external partitions"),
-         epoch: number("partition epoch"), previous: number("previous partitions"),
-         keys_pending: (field("keys pending") | tonumber? // .),
-         keys_claimed: (field("keys claimed") | tonumber? // .),
-         units: [split("\n")[]
-                 | capture("^(?<kind>[a-z_]+) (?<name>[^ ]+) partition (?<unit>[0-9]+): owner=(?<owner>[^ ]+) (?<counts>.*)$")?
-                 | {kind, name, unit: (.unit | tonumber), owner}
-                   + (if (.counts | startswith("unavailable")) then {unavailable: .counts}
-                      else (.counts | capture("^held=(?<held>[0-9]+) claiming=(?<claiming>[0-9]+) waiting=(?<waiting>[0-9]+) claimed=(?<claimed>[0-9]+)$")
-                            | map_values(tonumber)) end)]}
-    ' "${output}.txt" >"${output}.json"
+    jq -Rs -L "${script_dir}" 'include "parametrizer-description"; parametrizer_description' \
+        "${output}.txt" >"${output}.json"
 }
 
 # True once an inherited parametrizer has published the topology it observed first: DESCRIBE

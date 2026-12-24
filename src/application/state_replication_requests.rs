@@ -112,7 +112,8 @@ impl SessionServiceImpl {
                         .answer_state_sync_request(admitted, after)
                         .await;
                     let result = match answered {
-                        Ok(source) => Ok(source.map(|source| source.describe())),
+                        Ok(Some(source)) => Ok(Some(source.describe().await)),
+                        Ok(None) => Ok(None),
                         Err(error) => Err(error.current_context().as_remote_failure(subject)),
                     };
                     StateSyncResponse { result }

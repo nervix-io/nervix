@@ -2134,7 +2134,7 @@ async fn a_returning_former_owner_serves_its_stored_history_as_a_replica() {
         .await
         .expect("the replica can describe its saved copy")
         .expect("the saved copy is available");
-    let described = source.describe();
+    let described = source.describe().await;
     assert_eq!(described.lineage, former);
     assert_eq!(described.lsm, 50);
     let recovered = runtime

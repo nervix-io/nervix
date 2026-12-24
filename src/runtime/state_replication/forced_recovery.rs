@@ -373,7 +373,7 @@ impl Runtime {
         match self.capture_local_recovery_checkpoint(placement).await {
             Ok(Some(source)) => candidates.push(RecoveryCandidate {
                 source: None,
-                descriptor: source.describe(),
+                descriptor: source.describe().await,
             }),
             Ok(None) => {}
             Err(_) => reset_cause = OwnershipStateResetCause::InvalidCheckpoint,

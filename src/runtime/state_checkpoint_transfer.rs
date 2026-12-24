@@ -1,9 +1,9 @@
 //! Transfer one selected runtime checkpoint through the interconnect bulk pool.
 //!
 //! Layer: data plane.
-//! - **Owns.** Describing an exact checkpoint this node's store holds, sending it one bounded chunk
-//!   at a time, and receiving it one chunk at a time into this node's store, or into memory for a
-//!   node that decodes it at once, before a replica or handoff destination may install it.
+//! - **Owns.** Describing an exact checkpoint from what already holds it, sending it one bounded
+//!   chunk at a time, and receiving it one chunk at a time into this node's store, or into memory
+//!   for a node that decodes it at once, before a replica or handoff destination may install it.
 //! - **Depends on.** Assigned state handles, the runtime state store, the execution memory budget
 //!   and bulk streams.
 //! - **Must not know.** Placement policy, Plexus, or how a state kind decodes its checkpoint.
@@ -22,6 +22,7 @@
 
 use std::io::Read as _;
 
+use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use futures_util::stream;
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -36,7 +37,8 @@ use thiserror::Error;
 
 use super::{
     PersistedRuntimeStateEntry, Runtime, RuntimePersistenceError, RuntimeStatePlacement,
-    RuntimeStateStore,
+    RuntimeStateStore, StdArc,
+    branch_lifecycle_state::BranchLifecycleCheckpoint,
     state_replication::{StateReplicationError, routing::StateReplicationRequest},
     state_store::{
         checkpoint_reader::SelectedCopy,
@@ -73,74 +75,137 @@ pub(super) enum CheckpointTransferError {
     Read { lsm: u64 },
 }
 
-/// The checkpoint this node describes or sends: a copy its store selects or holds, read through one
-/// database view that keeps it readable whatever is selected later. Nothing is copied for the
-/// transfer.
-pub(crate) struct CheckpointSource(SelectedCopy);
+/// The checkpoint this node describes or sends. Neither form is a copy made for the transfer: the
+/// store and the unit's lifecycle state already hold the bytes.
+pub(crate) struct CheckpointSource(Held);
+
+enum Held {
+    /// A copy this node's store selects or holds, read through one database view that keeps it
+    /// readable whatever is selected later. Boxed: its reader holds that view, its chunk cursor and
+    /// the store's failure report, far more than the lifecycle beside it.
+    Stored(Box<SelectedCopy>),
+    /// The lifecycle a unit's replicas are told of, which its node holds in memory for them while
+    /// the store keeps a later one that the unit saved for this node alone.
+    Offered(StdArc<BranchLifecycleCheckpoint>),
+}
 
 impl CheckpointSource {
     pub(super) fn stored(copy: SelectedCopy) -> Self {
-        Self(copy)
+        Self(Held::Stored(Box::new(copy)))
+    }
+
+    pub(super) fn offered(lifecycle: StdArc<BranchLifecycleCheckpoint>) -> Self {
+        Self(Held::Offered(lifecycle))
     }
 
     fn revision(&self) -> nervix_models::CheckpointRevision {
-        self.0.metadata.revision()
+        match &self.0 {
+            Held::Stored(copy) => copy.metadata.revision(),
+            Held::Offered(lifecycle) => lifecycle.revision(),
+        }
     }
 
     pub(crate) fn length(&self) -> u64 {
-        self.0.metadata.length
+        match &self.0 {
+            Held::Stored(copy) => copy.metadata.length,
+            Held::Offered(lifecycle) => u64::try_from(lifecycle.snapshot().payload.len())
+                .verified("the length of a lifecycle held in memory fits u64"),
+        }
     }
 
-    /// What a receiver checks the copy against: its revision, length and digest, which the store
-    /// keeps beside it.
-    pub(crate) fn describe(&self) -> StateSnapshotEnvelope {
-        envelope_of(self.0.metadata)
+    /// What a receiver checks the copy against: its revision, length and digest. The store keeps
+    /// them beside a copy. A lifecycle held in memory is hashed in place in cooperative units, so a
+    /// large one never holds an async worker from its other tasks. Nothing is reserved: the bytes
+    /// are already held.
+    ///
+    /// Non-security BLAKE3: describes checkpoint consistency; the interconnect authenticates peers.
+    pub(crate) async fn describe(&self) -> StateSnapshotEnvelope {
+        let lifecycle = match &self.0 {
+            Held::Stored(copy) => return envelope_of(copy.metadata),
+            Held::Offered(lifecycle) => lifecycle,
+        };
+        let unit: usize = nervix_execution::COOPERATIVE_UNIT_BYTES.arch_into();
+        let mut hasher = blake3::Hasher::new();
+        for chunk in lifecycle.snapshot().payload.chunks(unit) {
+            hasher.update(chunk);
+            nervix_execution::yield_unit().await;
+        }
+        let revision = self.revision();
+        StateSnapshotEnvelope {
+            lineage: revision.lineage,
+            lsm: revision.lsm,
+            length: self.length(),
+            digest: *hasher.finalize().as_bytes(),
+        }
     }
 
-    /// Append the next `size` bytes of the copy to `buffer`, which the caller's charge covers. The
-    /// copy is read in order, each read as an ordinary blocking call.
+    /// Append the `size` bytes at `offset` to `buffer`, which the caller's charge covers. A stored
+    /// source is read as an ordinary blocking call, in order, so `offset` is where the previous
+    /// read ended.
     async fn read_appending(
         self,
         executor: &Executor,
+        offset: u64,
         size: usize,
         mut buffer: Vec<u8>,
     ) -> error_stack::Result<(Vec<u8>, Self), RuntimePersistenceError> {
-        let Self(mut copy) = self;
-        let (buffer, copy) = executor
-            .run_blocking(
-                executor.charge_nothing(MemoryClass::Bulk),
-                move |_charge, _cancellation| {
-                    let start = buffer.len();
-                    let end = start
-                        .checked_add(size)
-                        .verified("a read ends within the copy it reads");
-                    buffer.resize(end, 0);
-                    let tail = buffer
-                        .get_mut(start..end)
-                        .verified("the buffer was just extended to the read's end");
-                    copy.reader
-                        .read_exact(tail)
-                        .change_context(RuntimePersistenceError::InvalidCheckpointChunks)?;
-                    Ok::<_, Report<RuntimePersistenceError>>((buffer, copy))
-                },
-            )
-            .await
-            .change_context(RuntimePersistenceError::StorageExecution)??;
-        Ok((buffer, Self(copy)))
+        match self.0 {
+            Held::Stored(mut copy) => {
+                let (buffer, copy) = executor
+                    .run_blocking(
+                        executor.charge_nothing(MemoryClass::Bulk),
+                        move |_charge, _cancellation| {
+                            let start = buffer.len();
+                            let end = start
+                                .checked_add(size)
+                                .verified("a read ends within the copy it reads");
+                            buffer.resize(end, 0);
+                            let tail = buffer
+                                .get_mut(start..end)
+                                .verified("the buffer was just extended to the read's end");
+                            copy.reader
+                                .read_exact(tail)
+                                .change_context(RuntimePersistenceError::InvalidCheckpointChunks)?;
+                            Ok::<_, Report<RuntimePersistenceError>>((buffer, copy))
+                        },
+                    )
+                    .await
+                    .change_context(RuntimePersistenceError::StorageExecution)??;
+                Ok((buffer, Self(Held::Stored(copy))))
+            }
+            Held::Offered(lifecycle) => {
+                append_range(&mut buffer, &lifecycle.snapshot().payload, offset, size);
+                Ok((buffer, Self::offered(lifecycle)))
+            }
+        }
     }
 
-    /// Read the next `size` bytes of the copy into one chunk that `charge` covers.
+    /// Read the `size` bytes at `offset` into one chunk that `charge` covers.
     async fn read_chunk(
         self,
         executor: &Executor,
+        offset: u64,
         size: usize,
         charge: nervix_execution::Reservation,
     ) -> error_stack::Result<(ChargedBytes, Self), RuntimePersistenceError> {
         let (chunk, source) = self
-            .read_appending(executor, size, Vec::with_capacity(size))
+            .read_appending(executor, offset, size, Vec::with_capacity(size))
             .await?;
         Ok((ChargedBytes::from_owned(chunk, charge), source))
     }
+}
+
+/// Appends the `size` bytes at `offset` of `held`, a checkpoint this node holds in memory, to
+/// `buffer`.
+fn append_range(buffer: &mut Vec<u8>, held: &[u8], offset: u64, size: usize) {
+    let start = usize::try_from(offset).verified("an offset into bytes held in memory fits usize");
+    let end = start
+        .checked_add(size)
+        .verified("a read ends within the checkpoint it reads");
+    let bytes = held
+        .get(start..end)
+        .verified("a read lies within the checkpoint it reads");
+    buffer.extend_from_slice(bytes);
 }
 
 /// A source read from its start one chunk at a time, each into the same buffer.
@@ -183,7 +248,7 @@ impl ChunkedSource {
         buffer.clear();
         buffer.reserve_exact(size_in_memory);
         let (buffer, source) = source
-            .read_appending(executor, size_in_memory, buffer)
+            .read_appending(executor, offset, size_in_memory, buffer)
             .await?;
         Ok(Some(Self {
             source,
@@ -345,8 +410,8 @@ impl Runtime {
         Ok(source.filter(|source| source.revision() == revision))
     }
 
-    /// Send `source` in chunks of the bulk chunk size. Each chunk is read from the store only as the
-    /// transport asks for it, and is charged to `bulk` until the transport has sent it.
+    /// Send `source` in chunks of the bulk chunk size. Each chunk is read where it is held only as
+    /// the transport asks for it, and is charged to `bulk` until the transport has sent it.
     pub(crate) fn stream_checkpoint_source(&self, source: CheckpointSource) -> StreamingResponse {
         let length = source.length();
         let executor = self.inner.executor.clone();
@@ -369,6 +434,7 @@ impl Runtime {
                 let read = source
                     .read_chunk(
                         &executor,
+                        offset,
                         usize::try_from(size).verified("one chunk fits the address space"),
                         charge,
                     )
@@ -419,7 +485,7 @@ impl Runtime {
                 })
                 .change_context(failure())
             })?;
-        let described = source.describe();
+        let described = source.describe().await;
         if described.revision() != descriptor.revision()
             || described.length != descriptor.length
             || described.digest != descriptor.digest
@@ -703,7 +769,7 @@ impl Runtime {
         let failure = || StateReplicationError::Capture {
             placement: placement.clone(),
         };
-        let descriptor = source.describe();
+        let descriptor = source.describe().await;
         let store = self
             .inner
             .state_store
@@ -746,6 +812,7 @@ impl Runtime {
             let (read, next) = source
                 .read_appending(
                     &self.inner.executor,
+                    offset,
                     usize::try_from(size).verified("one chunk fits the address space"),
                     payload,
                 )
@@ -833,6 +900,7 @@ impl Runtime {
                 let (read, next) = source
                     .read_appending(
                         &self.inner.executor,
+                        offset,
                         usize::try_from(size).verified("one chunk fits the address space"),
                         payload,
                     )

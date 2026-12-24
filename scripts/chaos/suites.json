@@ -981,6 +981,13 @@
           "run": ["moved-branch", "--nodes", "3"]
         },
         {
+          "id": "moved-branch-holder-crash",
+          "shard": 4,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of the partitions that confirmed a forget before they saved it; budget estimated before the first CI measurement",
+          "run": ["moved-branch", "--nodes", "3", "--fault", "holder-crash"]
+        },
+        {
           "id": "replaced-state",
           "shard": 13,
           "budget_minutes": 12,
@@ -989,7 +996,7 @@
         },
         {
           "id": "wasm-replica-loss",
-          "shard": 4,
+          "shard": 1,
           "budget_minutes": 15,
           "note": "the chaos reproduction of State Replication 05",
           "run": ["wasm-replica-loss"]
