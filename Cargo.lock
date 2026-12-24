@@ -8096,6 +8096,7 @@ name = "nervix-jaq"
 version = "0.1.0-dev"
 dependencies = [
  "arch-into",
+ "bigdecimal",
  "bolero",
  "bytes",
  "ciborium",
@@ -8830,6 +8831,7 @@ dependencies = [
  "error-stack",
  "faster-hex",
  "fastrand",
+ "hifijson",
  "indexmap 2.14.2",
  "itoa",
  "jiff",
