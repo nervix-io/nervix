@@ -740,12 +740,12 @@ test-ingestor-interactions filter="runtime::ingestors::connector::" *args: build
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-server --features testing --lib {{ quote(filter) }} -- {{ quote(args) }}
 
-# Endpoint inspection/refusal cases use in-process nodes and the native session client.
+# Endpoint declarations and scrapes use in-process nodes and their public listeners.
 test-endpoint-heads *args: build-deps build-plexus-format build-test-cli build-deadlock-report
     #!/usr/bin/env bash
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
-    cargo test --package nervix-scenarios --test scenarios -- --input tests/features/runtime/kinded_endpoint_heads.feature {{ quote(args) }}
+    cargo test --package nervix-scenarios --test scenarios -- --input 'tests/features/runtime/{kinded_endpoint_heads,prometheus_exposition_endpoint}.feature' {{ quote(args) }}
 
 # Qualify live outward TLS policy without preparing unrelated paced client drivers.
 test-outward-tls-policy *args: build-deps build-plexus-format build-test-cli build-deadlock-report
@@ -761,12 +761,15 @@ test-outward-tls-policy *args: build-deps build-plexus-format build-test-cli bui
 test-kafka-sign-in build="ordinary" *args: build-deps build-plexus-format build-test-cli build-deadlock-report
     #!/usr/bin/env bash
     set -euo pipefail
-    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    ORT_DYLIB_PATH="$({{ scenario_onnxruntime_path_command(build) }})"
+    export ORT_DYLIB_PATH
     cargo test --package nervix-scenarios --test scenarios {{ server_build_features(build) }} -- \
         --input {{ quote(justfile_directory() / "tests/features/runtime/kafka_{authentication,tls_resource_mounts}.feature") }} \
         {{ quote(args) }}
 
 server_build_features(build) := if build == "ordinary" { "" } else if build == "fips" { "--features nervix-server/fips" } else { error("the AWS-LC build is ordinary or fips, not " + build) }
+
+scenario_onnxruntime_path_command(build) := if build == "fips" { "bash scripts/require_packaged_onnxruntime.sh" } else { "bash scripts/download_onnxruntime.sh --print-path" }
 
 # Guard Kafka OIDC sign-in when curl opens sockets above FD_SETSIZE.
 test-kafka-sign-in-high-fd: build-deps build-plexus-format build-test-cli build-deadlock-report
@@ -2632,7 +2635,8 @@ test-crypto-scenarios *args: build-deps build-plexus-format build-test-cli build
 test-password-scenarios build="ordinary" *args: build-deps build-plexus-format build-test-cli build-deadlock-report
     #!/usr/bin/env bash
     set -euo pipefail
-    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    ORT_DYLIB_PATH="$({{ scenario_onnxruntime_path_command(build) }})"
+    export ORT_DYLIB_PATH
     cargo test --package nervix-scenarios --test scenarios {{ server_build_features(build) }} -- \
         --input {{ quote(justfile_directory() / "tests/features/{cluster/password_credentials,cluster/password_profile,cluster/authentication,runtime/client_traffic}.feature") }} \
         {{ quote(args) }}
@@ -2645,7 +2649,8 @@ test-interconnect *args:
 test-interconnect-scenarios build="ordinary" *args: build-deps build-plexus-format build-test-cli build-deadlock-report
     #!/usr/bin/env bash
     set -euo pipefail
-    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    ORT_DYLIB_PATH="$({{ scenario_onnxruntime_path_command(build) }})"
+    export ORT_DYLIB_PATH
     cargo test --package nervix-scenarios --test scenarios {{ server_build_features(build) }} -- \
         --input {{ quote(justfile_directory() / "tests/features/cluster/internal_tls.feature") }} \
         --retry 0 {{ quote(args) }}

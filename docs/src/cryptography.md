@@ -1222,3 +1222,7 @@ Its evidence:
 
 These are algorithm, representation and behavior checks. None of them qualifies a FIPS build; the
 migration's qualification runs them on the FIPS module.
+
+The FIPS forms of the Kafka, password and interconnect scenario recipes require the packaged ONNX
+Runtime in the test environment. [FIPS Authentication Scenarios](developing-nervix.md#fips-authentication-scenarios)
+describes the required library and how to run the tests.

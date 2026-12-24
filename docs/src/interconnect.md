@@ -659,6 +659,7 @@ inferencer-description, state table page, listener-capability, licensing stop-ga
 transition (a quota reduction or a removed capability), node-record and inherited partition-topology
 contract; metadata-only edits preserve the execution and state identities those reports observe.
 
+The fingerprint includes the Prometheus endpoint kind in archived configuration Models.
 All nodes in a running cluster use one current wire contract. A fixed fingerprint covers the set of
 supported operations and their encoded shapes. It is one of the prerequisites every hello carries,
 so a node whose fingerprint differs is refused at join as a wire-contract mismatch, and a hello of

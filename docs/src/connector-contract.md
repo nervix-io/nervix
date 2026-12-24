@@ -1443,6 +1443,10 @@ keeps serving its other peers and the disconnected client owns any new connectio
 admission, TLS, parser storage, keepalive and post-refusal teardown belong to the shared
 [listener transport](node-settings.md#listener-bounds).
 
+Prometheus endpoints use the same host and path routing and listener transport. They serve their
+route's measurement collection to `GET` requests. The endpoint is a read surface for Prometheus,
+with no connector intake or request acknowledgement.
+
 A buffer is bounded by a capacity Nervix fixes, a statement clause or client key sets, a node setting
 an operator chooses when the node starts, or a driver default declares. When it is full, a protocol
 with flow control is held back: the connector stops
@@ -4833,6 +4837,16 @@ scheduled, so a capped hint reads shorter there.
   moves to another `aws-lc-sys` moves the fork in the same change, because `just ratchet` refuses a
   product that links two; [Cryptography](cryptography.md) owns that rule and lists what librdkafka
   and the libcurl of its OAUTHBEARER token requests implement themselves.
+
+  Nervix pins a commit of the fork's
+  [`nervix-integration` branch](https://github.com/nervix-io/rust-rdkafka/tree/nervix-integration),
+  which carries these changes and bundles librdkafka from the
+  [branch of the same name](https://github.com/nervix-io/librdkafka/tree/nervix-integration) in
+  Nervix's fork of librdkafka. A further change gets a branch and a pull request of its own in the
+  fork it belongs to. Merge the branch into `nervix-integration` and leave the pull request open. To
+  take an upstream release, merge it into librdkafka's `nervix-integration` first and then into
+  `rust-rdkafka`'s, and drop each change the release already has. Move the commit in `Cargo.toml` and
+  `Cargo.lock` together, and run the Kafka crate's tests and the Kafka scenarios on it.
 
 - **Pulsar client.** The Pulsar ingestor and emitter build on Nervix's fork of `pulsar-rs`,
   `nervix-io/pulsar-rs`, because the released crate discards delivered redelivery counts and
