@@ -34,6 +34,9 @@ use crate::{
     hostname_owners::vhosts_of, schedule_records::ScheduleRecords,
 };
 
+mod domain_records;
+pub use domain_records::DomainRecords;
+
 /// The generation of every record a captured schedule was read from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct CapturedGenerations {

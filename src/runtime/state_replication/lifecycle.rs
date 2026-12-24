@@ -42,18 +42,22 @@ impl Runtime {
                 continue;
             };
             let placement = route.placement();
-            let Some(published) = state.graph_state_revision() else {
-                continue;
-            };
-            // A former owner keeps its original placement history after a successor takes the
-            // unit. Compare with the history of these actual bytes, not the route's newly
-            // committed assignment. The store can replace a checkpoint independently of the
-            // live publication, so read its selected revision before retiring the copy.
-            let durable = store
-                .latest_checkpoint_revision(placement)
-                .is_ok_and(|stored| stored.is_some_and(|revision| revision >= published));
-            if !durable {
-                continue;
+            match state.graph_state_release() {
+                GraphStateRelease::Kept => continue,
+                GraphStateRelease::AtOnce => {}
+                GraphStateRelease::OnceStored(published) => {
+                    // A former owner keeps its original placement history after a successor takes
+                    // the unit. Compare with the history of these actual bytes, not the route's
+                    // newly committed assignment. The store can replace a checkpoint independently
+                    // of the live publication, so read its selected revision before retiring the
+                    // copy.
+                    let durable = store
+                        .latest_checkpoint_revision(placement)
+                        .is_ok_and(|stored| stored.is_some_and(|revision| revision >= published));
+                    if !durable {
+                        continue;
+                    }
+                }
             }
             routing.retire_unused_graph_state(&route);
             match state.as_ref() {
@@ -67,12 +71,36 @@ impl Runtime {
                         .replicated_materialized_stream_states
                         .remove_if(placement, |_, current| Arc::ptr_eq(current, expected));
                 }
+                ReplicatedState::WasmProcessor(expected) => {
+                    self.inner
+                        .replicated_wasm_processor_states
+                        .remove_if(placement, |_, current| Arc::ptr_eq(current, expected));
+                }
                 ReplicatedState::WindowProcessor(expected) => {
                     self.inner
                         .replicated_window_processor_states
                         .remove_if(placement, |_, current| Arc::ptr_eq(current, expected));
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// Drop the newest save of every guest state `ended` names. Its lifetime is over for good, as a
+    /// reset, another module or the end of its processor brings about, and nothing restores it.
+    ///
+    /// The last write of such a lifetime may still wait for the one before it. The write keeps the
+    /// state beyond [`Self::end_held_states`], and finds nothing to store then. A copy it stored
+    /// this late would lie on the disk after the purge of what the schedule no longer names, and a
+    /// processor created again under the same name would start from it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller names the placements whose lifetime has ended")
+    )]
+    pub(super) fn end_guest_lifetimes(&self, ended: impl Fn(&RuntimeStatePlacement) -> bool) {
+        for state in self.inner.replicated_wasm_processor_states.iter() {
+            if ended(state.key()) {
+                state.value().end_lifetime();
             }
         }
     }
@@ -143,7 +171,11 @@ impl Runtime {
     /// checkpoint catalog. The branch's task wrote an empty last checkpoint before it ended. That
     /// checkpoint stays, so a later appearance of the same key publishes after it, but a branch that
     /// left no longer occupies the owner's in-memory state map. An inferencer or reorderer branch has
-    /// no entry, and its task retired its route. Guest state stays for the branch key's return.
+    /// no entry, and its task retired its route.
+    ///
+    /// Guest state outlives its branch on this node, because a key that returns here continues it. Its
+    /// entry, route and registration stay for that return, while the save itself leaves memory once
+    /// this node's disk holds it.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -165,6 +197,12 @@ impl Runtime {
                     .remove(placement);
             }
             ModelKind::Inferencer | ModelKind::Reorderer => {}
+            ModelKind::WasmProcessor => {
+                if let Some(state) = self.inner.replicated_wasm_processor_states.get(placement) {
+                    state.leave_memory();
+                }
+                return;
+            }
             _ => return,
         }
         self.inner.state_replication_routing.retire(placement);
@@ -371,32 +409,45 @@ impl Runtime {
     }
 }
 
+/// When the memory of a state whose graph no longer runs here may be released.
+enum GraphStateRelease {
+    /// The state stays for as long as its entity does.
+    Kept,
+    /// Memory holds nothing of the state that could be lost.
+    AtOnce,
+    /// This node's disk has to hold this revision of the state first.
+    OnceStored(nervix_models::CheckpointRevision),
+}
+
 impl ReplicatedState {
-    fn graph_state_revision(&self) -> Option<nervix_models::CheckpointRevision> {
+    fn graph_state_release(&self) -> GraphStateRelease {
         let published = |state: &RuntimeStatePlacement, lsm| {
-            nervix_models::CheckpointRevision::new(state.checkpoint_lineage.current(), lsm)
+            GraphStateRelease::OnceStored(nervix_models::CheckpointRevision::new(
+                state.checkpoint_lineage.current(),
+                lsm,
+            ))
         };
         match self {
-            Self::Deduplicator(state) => Some(published(
-                &state.placement,
-                state.generations.load().revision,
-            )),
-            Self::Inferencer(state) => Some(published(
-                &state.placement,
-                state.generations.load().revision,
-            )),
-            Self::Reorderer(state) => Some(published(
-                &state.placement,
-                state.generations.load().revision,
-            )),
-            Self::WindowProcessor(state) => Some(published(
-                &state.placement,
-                state.generations.load().revision,
-            )),
+            Self::Deduplicator(state) => {
+                published(&state.placement, state.generations.load().revision)
+            }
+            Self::Inferencer(state) => {
+                published(&state.placement, state.generations.load().revision)
+            }
+            Self::Reorderer(state) => {
+                published(&state.placement, state.generations.load().revision)
+            }
+            Self::WindowProcessor(state) => {
+                published(&state.placement, state.generations.load().revision)
+            }
+            Self::WasmProcessor(state) => match state.held_revision() {
+                Some(held) => GraphStateRelease::OnceStored(held),
+                None => GraphStateRelease::AtOnce,
+            },
             Self::MaterializedRelay(state) => {
                 let read = ReplicatedMaterializedRelayState::read(state);
                 let installed = read.current_revision();
-                Some(nervix_models::CheckpointRevision::new(
+                GraphStateRelease::OnceStored(nervix_models::CheckpointRevision::new(
                     read.placement()
                         .checkpoint_lineage
                         .current()
@@ -404,10 +455,9 @@ impl ReplicatedState {
                     installed.lsm,
                 ))
             }
-            Self::BranchAggregated(_)
-            | Self::BranchLru(_)
-            | Self::KafkaOffset(_)
-            | Self::WasmProcessor(_) => None,
+            Self::BranchAggregated(_) | Self::BranchLru(_) | Self::KafkaOffset(_) => {
+                GraphStateRelease::Kept
+            }
         }
     }
 }

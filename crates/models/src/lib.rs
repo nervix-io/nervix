@@ -597,12 +597,12 @@ pub use wasm_state_generation::{
     WasmStateReset, WasmStateResetPhase, WasmStateResetReason, WasmStateResetScope,
 };
 pub use wasm_state_inspection::{
-    WasmBranchStateInspection, WasmCheckpointCounts, WasmCheckpointInspection, WasmCheckpointStage,
-    WasmCheckpointState, WasmGuestStateDescription, WasmGuestStateField, WasmGuestStateRender,
+    WasmBranchStateInspection, WasmCheckpointCounts, WasmCheckpointInspection, WasmCheckpointState,
+    WasmGuestStateDescription, WasmGuestStateField, WasmGuestStateRender,
     WasmGuestStateRenderStage, WasmGuestStateSection, WasmRecoveryCounts, WasmRecoveryInspection,
-    WasmStateBinding, WasmStateEntryKey, WasmStateInspectionError, WasmStateResetInspection,
-    WasmStateResetReadiness, WasmUnitGuests, WasmUnitStateInspection, WasmUnitStatePage,
-    WasmUnitStateSelection,
+    WasmReplicaProgress, WasmStateBinding, WasmStateEntryKey, WasmStateInspectionError,
+    WasmStateProgress, WasmStateResetInspection, WasmStateResetReadiness, WasmUnitDescription,
+    WasmUnitGuests, WasmUnitStateInspection, WasmUnitStatePage, WasmUnitStateSelection,
 };
 pub use window_model_digest::WindowModelDigest;
 pub use wire_schema_definition::{WireSchemaDefinition, WireSchemaRef};

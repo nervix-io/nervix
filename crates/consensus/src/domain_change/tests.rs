@@ -35,6 +35,8 @@ use crate::{
     apply_consensus_command, schedule_records::DomainWriteError,
 };
 
+mod domain_records;
+
 /// The nodes of the test cluster. The domain runs on the first two.
 const NODES: [&str; 4] = ["node-1", "node-2", "node-3", "node-4"];
 
