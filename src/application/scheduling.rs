@@ -1432,17 +1432,27 @@ impl SessionServiceImpl {
     }
 
     /// Moves this stopping node's scheduled work to other nodes within `deadline`, saves what did
-    /// not move, and releases the cordon the moves set, then reports what the moves came to.
+    /// not move, and releases the cordon the moves set. Then it tells the nodes that asked for
+    /// changes of state rows how far each one came, and reports what the moves came to.
     pub(in crate::application) async fn move_local_node_for_shutdown(
         &self,
         save: ShutdownSave,
         deadline: ShutdownDeadline,
     ) -> ShutdownMoveOutcome {
-        let local_node_id = self.inner.consensus.local_node_id().clone();
-        let ShutdownSave::MovesFirst = save else {
-            return ShutdownOwnershipMove::NoReplacement
-                .outcome(&local_node_id, deadline.timeout());
+        let ownership_move = match save {
+            ShutdownSave::MovesFirst => self.move_local_units_for_shutdown(deadline).await,
+            ShutdownSave::Saved => ShutdownOwnershipMove::NoReplacement,
         };
+        // Each unit has moved or is saved here, so none of its rows changes any more.
+        self.end_asked_state_changes(deadline).await;
+        ownership_move.outcome(self.inner.consensus.local_node_id(), deadline.timeout())
+    }
+
+    async fn move_local_units_for_shutdown(
+        &self,
+        deadline: ShutdownDeadline,
+    ) -> ShutdownOwnershipMove {
+        let local_node_id = self.inner.consensus.local_node_id().clone();
         info!(
             node_id = %local_node_id,
             shutdown_timeout = %humantime::format_duration(deadline.timeout()),
@@ -1472,7 +1482,7 @@ impl SessionServiceImpl {
             self.settle_shutdown_drain_cordon(&local_node_id, drain_cordon, &budget, &mut requests);
         let remainder = self.save_local_node_for_shutdown();
         futures_util::future::join(cordon_settlement, remainder).await;
-        ownership_move.outcome(&local_node_id, deadline.timeout())
+        ownership_move
     }
 
     /// Saves everything this stopping node holds, and reports what the save cut.

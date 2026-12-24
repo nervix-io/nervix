@@ -12,7 +12,7 @@
 
 use nervix_models::{
     BranchKeyFingerprint, ClusterNodeName, CommandExecutionReference, DomainName, DomainNodeRef,
-    ParametrizerName, RestoreStep, Unit,
+    DomainNodeUnitRef, ParametrizerName, RestoreStep, Unit,
 };
 
 use super::{DomainResumeBoundary, StandaloneTransactionBoundary, StartPlacementBoundary};
@@ -22,6 +22,8 @@ use super::{DomainResumeBoundary, StandaloneTransactionBoundary, StartPlacementB
 pub(super) enum CommandPausePoint {
     /// The owner's answer to a count read of one unit of an inspected entity.
     StateCountAnswer(DomainNodeRef, Unit),
+    /// The next page of a statement's change of one unit's state, before it takes the unit's turn.
+    StateChange(DomainNodeUnitRef),
     /// One owner's holdings answer to an operator's parametrizer description.
     ParametrizerHoldingsAnswer {
         domain: DomainName,

@@ -1557,6 +1557,16 @@ impl Runtime {
         }
     }
 
+    /// The history this node's own run of `unit` is in, whoever owns the unit by now. A unit that
+    /// has no committed owner is in none, and is run by this process alone.
+    pub(in crate::runtime) fn run_lineage_of_unit(
+        &self,
+        unit: &DomainNodeUnitRef,
+    ) -> CheckpointLineage {
+        self.checkpoint_lineage_for_unit(unit, UnitHistory::LocalRun, CheckpointLineage::new(0))
+            .current()
+    }
+
     /// The placement of runtime state of `state` for `branch_key` in `unit`, in the identity the
     /// committed schedule publishes for its node and in the history of the unit's committed owner.
     ///

@@ -865,17 +865,10 @@ fn shuttle_a_failed_engagement_wakes_every_waiter_with_its_failure() {
 
 /// Waits the way a branch task does: register for the next change, then read the freeze.
 ///
-/// A release that notified before it lifted the freeze would wake this loop into a reread that
+/// A release that notified before it lifted the freeze would wake this wait into a reread that
 /// still sees the entity frozen, and the wait it registers next has nothing left to wake it.
 async fn wait_until_thawed(watch: Arc<OwnershipHandoffFreezeWatch>) {
-    loop {
-        nervix_primitives::task::consume_budget().await;
-        let freeze = watch.observe();
-        if !freeze.is_frozen() {
-            return;
-        }
-        freeze.changed().await;
-    }
+    watch.thawed().await;
 }
 
 fn releasing_an_ownership_handoff_wakes_every_frozen_waiter(deadline: Instant) {
@@ -1578,7 +1571,7 @@ fn shuttle_a_held_gate_flushes_every_record_its_graph_node_takes_in_around_its_f
 }
 
 /// The question a coordinator asks about the hold of `targets` that `runtime` keeps for `purpose`.
-fn held_drain(
+pub(in crate::runtime) fn held_drain(
     runtime: &Runtime,
     domain: &DomainName,
     targets: EntityGateTargets,

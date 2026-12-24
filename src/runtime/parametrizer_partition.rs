@@ -28,6 +28,9 @@ mod paused_takeover_tests;
 mod planned_move;
 mod publication;
 mod requests;
+mod service_restore;
+#[cfg(test)]
+mod service_restore_tests;
 mod transition;
 #[cfg(all(test, feature = "shuttle"))]
 mod transition_shuttle_tests;
@@ -46,8 +49,9 @@ use nervix_interconnect::{
     ReleasedBranch, ReleasedKey, RemoteOperationFailure, RemoteOperationSubject, RuntimeStateKind,
 };
 use nervix_models::{
-    ClusterNodeName, DomainName, DomainNodeRef, DomainNodeUnitRef, ModelKind, ModelName, NodeRef,
-    ParametrizerName, PartitionEpochNumber, Timestamp, Unit, parse_duration_text,
+    ClusterNodeName, DomainName, DomainNodeRef, DomainNodeUnitRef, HolderStart, ModelKind,
+    ModelName, NodeRef, ParametrizerName, PartitionEpochNumber, Timestamp, Unit,
+    parse_duration_text,
 };
 use nervix_primitives::{
     publication::ArcSwap,
@@ -710,14 +714,18 @@ impl ParametrizerPartition {
     /// Gives the branch of `key` to the claimant that asks for it, and keeps it here, draining,
     /// until the claimant has it forgotten. A repeated release has the same answer.
     ///
-    /// Only a branch held outside its place is given away. Input may have confirmed an inherited
-    /// key here since the claimant found it. The branch is this partition's own by then, and the
-    /// claimant hears what it would have heard had it looked later: nothing is held for it. So a
-    /// draining branch always counts as one to move, and the transition waits until it is gone.
+    /// Only a branch held outside its place is given away, so an owner in no transition gives none.
+    /// Input may have confirmed an inherited key here since the claimant found it. The branch is this
+    /// partition's own by then, and the claimant hears what it would have heard had it looked later:
+    /// nothing is held for it. So a draining branch always counts as one to move, and the transition
+    /// waits until it is gone.
     fn release(
         &mut self,
         key: &BranchKey,
     ) -> (PartitionClaimOutcome, Option<BranchTablePublication>) {
+        let Some(start) = self.transition.as_ref().map(OwnerTransition::start) else {
+            return (PartitionClaimOutcome::NotHeld, None);
+        };
         let Some(entry) = self
             .registry
             .snapshot_entries()
@@ -737,11 +745,14 @@ impl ParametrizerPartition {
         if decision == BranchLifetimeDecision::Keep && !draining {
             return (PartitionClaimOutcome::NotHeld, None);
         }
-        let outcome = PartitionClaimOutcome::Released(ReleasedKey::Branch(ReleasedBranch {
-            incarnation: entry.incarnation,
-            last_activity: entry.last_ingestion,
-            checkpoints: Vec::new(),
-        }));
+        let outcome = PartitionClaimOutcome::Released {
+            key: ReleasedKey::Branch(ReleasedBranch {
+                incarnation: entry.incarnation,
+                last_activity: entry.last_ingestion,
+                checkpoints: Vec::new(),
+            }),
+            start,
+        };
         if decision == BranchLifetimeDecision::Keep {
             return (outcome, None);
         }
@@ -1492,7 +1503,7 @@ impl Runtime {
         &self,
         subject: &BranchPartitionSubject,
     ) -> error_stack::Result<Arc<ParametrizerPartitionService>, BranchOwnershipError> {
-        if let Some(service) = self.partition_service_in_place(subject) {
+        if let Some(service) = self.installed_service_of_epoch(subject) {
             return Ok(service);
         }
         // During cluster preparation, the previous epoch remains live on peers whose old
@@ -1508,10 +1519,29 @@ impl Runtime {
         {
             return Ok(service.value().clone());
         }
-        // A schedule that fails puts the previous epoch's service back in its place, which may
-        // have happened since the first look.
-        self.partition_service_in_place(subject)
+        // The rollback of a failed schedule puts the previous epoch's service back into its place,
+        // which may have happened since the first look.
+        self.installed_service_of_epoch(subject)
             .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))
+    }
+
+    /// This node's installed service of exactly the partition and epoch that `subject` names.
+    fn installed_service_of_epoch(
+        &self,
+        subject: &BranchPartitionSubject,
+    ) -> Option<Arc<ParametrizerPartitionService>> {
+        let service = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one short lookup reads the installed service for this exact partition and releases \
+             its guard before any owner request",
+            self.inner
+                .parametrizer_partitions
+                .get(&partition_key(subject)),
+        )?;
+        if service.subject != *subject {
+            return None;
+        }
+        Some(service.value().clone())
     }
 
     /// A follower can recover its view after it joins or misses a publication. This reads the
@@ -1524,9 +1554,28 @@ impl Runtime {
     ) -> error_stack::Result<(), BranchOwnershipError> {
         let subject = self.branch_partition_subject(domain, parametrizer, key)?;
         let service = self.branch_partition_service(&subject)?;
-        let owner = self.branch_partition_owner(&subject)?;
+        self.refresh_view_of(&service).await
+    }
+
+    /// [`Self::refresh_branch_partition_view`] for the installed partition `unit`, whatever keys
+    /// it holds.
+    pub(super) async fn refresh_unit_partition_view(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+    ) -> error_stack::Result<(), BranchOwnershipError> {
+        let service = self.installed_partition_service(domain, parametrizer, unit)?;
+        self.refresh_view_of(&service).await
+    }
+
+    async fn refresh_view_of(
+        &self,
+        service: &ParametrizerPartitionService,
+    ) -> error_stack::Result<(), BranchOwnershipError> {
+        let owner = self.branch_partition_owner(&service.subject)?;
         let view = self
-            .fetch_branch_partition_view(&subject, owner, None)
+            .fetch_branch_partition_view(&service.subject, owner, None)
             .await?;
         service.replace_view(view);
         Ok(())
@@ -1815,7 +1864,7 @@ impl Runtime {
             .await;
     }
 
-    /// Ends this node's partition services of `domain`, except `kept`, and stores nothing of them.
+    /// Ends this node's partition services of `domain`, and stores nothing of them.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1823,18 +1872,12 @@ impl Runtime {
             reason = "a failed schedule application clears its temporary partition services"
         )
     )]
-    pub(super) async fn clear_parametrizer_partitions(
-        &self,
-        domain: &DomainName,
-        kept: &BTreeSet<DomainNodeUnitRef>,
-    ) {
+    pub(super) async fn clear_parametrizer_partitions(&self, domain: &DomainName) {
         let keys = self
             .inner
             .parametrizer_partitions
             .iter()
-            .filter(|service| {
-                &service.key().entity.domain == domain && !kept.contains(service.key())
-            })
+            .filter(|service| &service.key().entity.domain == domain)
             .map(|service| service.key().clone())
             .collect::<Vec<_>>();
         for key in keys {
@@ -1867,80 +1910,6 @@ impl Runtime {
             if let Some((_, service)) = self.inner.previous_parametrizer_partitions.remove(&key) {
                 self.retire_parametrizer_partition_service_handle(service, false)
                     .await;
-            }
-        }
-    }
-
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "schedule rollback captures installed partition services once"
-        )
-    )]
-    pub(super) fn snapshot_parametrizer_partition_services(
-        &self,
-        domain: &DomainName,
-    ) -> Vec<(DomainNodeUnitRef, Arc<ParametrizerPartitionService>)> {
-        self.inner
-            .parametrizer_partitions
-            .iter()
-            .filter(|service| &service.key().entity.domain == domain)
-            .map(|service| (service.key().clone(), service.value().clone()))
-            .collect()
-    }
-
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "schedule rollback restores installed partition services once"
-        )
-    )]
-    pub(super) async fn restore_parametrizer_partition_services(
-        &self,
-        domain: &DomainName,
-        previous: Vec<(DomainNodeUnitRef, Arc<ParametrizerPartitionService>)>,
-    ) {
-        // A service that the failed schedule left in its place goes on as it is. Its partition can
-        // be claiming a key, and ending the service would wait for the node that holds the key.
-        let mut kept = BTreeSet::new();
-        for (key, service) in &previous {
-            if let Some(installed) = self.inner.parametrizer_partitions.get(key)
-                && Arc::ptr_eq(installed.value(), service)
-            {
-                kept.insert(key.clone());
-            }
-        }
-        self.clear_parametrizer_partitions(domain, &kept).await;
-        for (key, service) in previous {
-            if kept.contains(&key) {
-                continue;
-            }
-            let staged = (key, service.subject.epoch);
-            let was_staged = self
-                .inner
-                .previous_parametrizer_partitions
-                .contains_key(&staged);
-            if !was_staged && let Some(owner) = service.owner.lock().await.as_ref() {
-                self.register_branch_lifecycle_metrics(domain, Some(&owner.subject.parametrizer));
-                for entry in owner.registry.snapshot_entries() {
-                    self.observe_owned_branch_created(
-                        domain,
-                        &owner.subject.parametrizer,
-                        &entry.key,
-                    );
-                }
-            }
-            let has_owner = service.owner.lock().await.is_some();
-            // A staged service is back in its place before it leaves its epoch's, so it is never
-            // without one.
-            self.install_partition_service(&service);
-            if was_staged {
-                self.inner.previous_parametrizer_partitions.remove(&staged);
-            }
-            if has_owner && service.maintenance.lock().is_none() {
-                self.start_parametrizer_partition_maintenance(&service);
             }
         }
     }
@@ -2086,9 +2055,10 @@ impl Runtime {
             .map_err(failed)?;
         match outcome {
             PartitionClaimOutcome::NotHeld => Ok(None),
-            PartitionClaimOutcome::Released(ReleasedKey::Branch(branch))
-                if branch.checkpoints.is_empty() =>
-            {
+            PartitionClaimOutcome::Released {
+                key: ReleasedKey::Branch(branch),
+                ..
+            } if branch.checkpoints.is_empty() => {
                 Ok(Some(ReleasedFromPartition { holder, branch }))
             }
             _ => Err(RemoteOperationFailure::rejected(subject_failure(subject))),
@@ -2242,7 +2212,7 @@ impl Runtime {
         // A released branch is stored even when this release changes nothing, since the one that
         // did may have failed to store it.
         if change.is_some()
-            || matches!(outcome, PartitionClaimOutcome::Released(_))
+            || matches!(outcome, PartitionClaimOutcome::Released { .. })
             || !service.claim_steps_are_settled(owner, self)
         {
             self.settle_claim_step(&service, owner, change.as_ref())
@@ -2369,7 +2339,7 @@ impl TestBranchPartition {
 }
 
 #[cfg(test)]
-fn test_table_view(
+pub(super) fn test_table_view(
     owner: ClusterNodeName,
     version: u64,
     branches: impl IntoIterator<Item = (BranchKey, u64)>,

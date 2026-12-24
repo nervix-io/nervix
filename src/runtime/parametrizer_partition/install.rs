@@ -174,7 +174,11 @@ impl Runtime {
             reason = "a committed schedule moves stale partition services once per installation"
         )
     )]
-    fn move_stale_partition_services(&self, domain: &DomainName, expected: &[DomainNodeUnitRef]) {
+    pub(super) fn move_stale_partition_services(
+        &self,
+        domain: &DomainName,
+        expected: &[DomainNodeUnitRef],
+    ) {
         let stale = self
             .inner
             .parametrizer_partitions
@@ -187,25 +191,6 @@ impl Runtime {
         for key in stale {
             self.set_partition_service_aside(&key);
         }
-    }
-
-    /// This node's installed service of exactly the partition and epoch that `subject` names.
-    pub(super) fn partition_service_in_place(
-        &self,
-        subject: &BranchPartitionSubject,
-    ) -> Option<Arc<ParametrizerPartitionService>> {
-        let service = nervix_primitives::expect_lint!(
-            nervix::sync_acquisition,
-            "one short lookup reads the installed service for this exact partition and releases \
-             its guard before any owner request",
-            self.inner
-                .parametrizer_partitions
-                .get(&partition_key(subject)),
-        )?;
-        if service.subject != *subject {
-            return None;
-        }
-        Some(service.value().clone())
     }
 
     /// Makes `service` this node's service of its partition in place of any other, and wakes the
@@ -532,7 +517,7 @@ impl Runtime {
                     unit,
                     epoch,
                 };
-                if let Some(installed) = self.partition_service_in_place(&subject)
+                if let Some(installed) = self.installed_service_of_epoch(&subject)
                     && let Some(owner) = node.unit_execution_node(unit)
                     && installed.scheduled_owner != *owner
                 {

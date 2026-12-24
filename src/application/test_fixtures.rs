@@ -452,6 +452,7 @@ fn test_session_service(
             interconnect,
             drain_peers: Default::default(),
             hold_endings: Default::default(),
+            state_change_runs: Default::default(),
             completion_exchanges: super::completion::CompletionExchanges::new(),
             domain_clock_attachments: super::domain_clock::DomainClockAttachments::new(
                 application_progress.identity(),

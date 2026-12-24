@@ -63,9 +63,9 @@ use crate::{
         processor_branch_task::spawn_processor_node_runtime,
         test_fixtures::{
             FollowedRun, ReleaseQuestions, attach_loopback_cluster_over, connect_transports,
-            domain, junction_branch_template, named, nonzero_capacity, publish_state_identity,
-            scheduled_model, scheduled_statement, serve_handoff_releases, test_junction,
-            test_schema, unpaced_domain_state,
+            domain, holder_start, junction_branch_template, named, nonzero_capacity,
+            publish_state_identity, scheduled_model, scheduled_statement, serve_handoff_releases,
+            test_junction, test_schema, unpaced_domain_state,
         },
     },
     runtime_ack::{AckCompletion, AckOutcome, AckProgress, AckSet},
@@ -677,7 +677,7 @@ impl PlannedMove {
         let subject = &service.subject;
         let installed = self
             .runtime
-            .partition_service_in_place(subject)
+            .installed_service_of_epoch(subject)
             .expect("the node has a service of the partition");
         assert!(
             Arc::ptr_eq(&installed, service),
@@ -1039,7 +1039,10 @@ impl NextOwner {
                                 .expect("the test keeps node-2 for as long as it runs")
                                 .clone()
                                 .expect("the wait ends with a branch");
-                            PartitionClaimOutcome::Released(ReleasedKey::Branch(branch))
+                            PartitionClaimOutcome::Released {
+                                key: ReleasedKey::Branch(branch),
+                                start: holder_start(1),
+                            }
                         }
                         PartitionClaimStep::Forget => PartitionClaimOutcome::Forgotten,
                     };
@@ -2434,7 +2437,7 @@ async fn a_partition_releases_no_key_once_its_registry_was_copied_for_a_move() {
     planned.give_up().await;
     let released = planned.claim(&moved, PartitionClaimStep::Release).await;
     assert!(
-        matches!(released, Ok(PartitionClaimOutcome::Released(_))),
+        matches!(released, Ok(PartitionClaimOutcome::Released { .. })),
         "the owner that stays releases the key: {released:?}"
     );
 }

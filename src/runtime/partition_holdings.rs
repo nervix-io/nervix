@@ -37,8 +37,8 @@ use nervix_interconnect::{
     RemoteOperationSubject, UnitHoldingsRevision, UnitPartitionHoldings,
 };
 use nervix_models::{
-    BranchKeyFingerprint, DomainName, DomainNodeUnitRef, ModelKind, NodeUnitRef, ParametrizerName,
-    PartitionEpochNumber, RelayName, Unit, UnitPartitionCounts,
+    BranchKeyFingerprint, DomainName, DomainNodeUnitRef, HolderStart, ModelKind, NodeUnitRef,
+    ParametrizerName, PartitionEpochNumber, RelayName, Unit, UnitPartitionCounts,
 };
 use nervix_primitives::{
     collections::DashMap,
@@ -80,6 +80,8 @@ pub(super) struct MisplacedKey {
 pub(super) struct UnitHoldings {
     pub(super) parametrizer: ParametrizerName,
     pub(super) epoch: PartitionEpochNumber,
+    /// Which start of the unit's part in the transition publishes these holdings.
+    pub(super) start: HolderStart,
     /// Every key the unit holds, live or released and not yet forgotten, that the current count
     /// places in another unit.
     #[cfg_attr(
@@ -103,6 +105,22 @@ pub(super) struct UnitHoldings {
 }
 
 impl UnitHoldings {
+    /// The keys the unit holds outside their partition whose fingerprints follow `after`, in
+    /// fingerprint order.
+    pub(super) fn misplaced_after(
+        &self,
+        after: Option<BranchKeyFingerprint>,
+    ) -> impl Iterator<Item = (&BranchKeyFingerprint, &MisplacedKey)> {
+        let lower = match after {
+            Some(after) => std::ops::Bound::Excluded(after),
+            None => std::ops::Bound::Unbounded,
+        };
+        self.misplaced.range::<_, BranchKeyFingerprint>((
+            lower,
+            std::ops::Bound::<BranchKeyFingerprint>::Unbounded,
+        ))
+    }
+
     /// The keys this unit's part of the transition still has to move: those it holds outside
     /// their partition and those it is claiming.
     fn pending(&self) -> u64 {
@@ -131,6 +149,8 @@ pub(in crate::runtime) struct PartitionHoldingsRegistry {
     /// Advances after every registration, publication and withdrawal. A question that waits for
     /// what units publish marks it seen before it reads them, so a change after that read wakes it.
     changes: watch::Sender<()>,
+    /// The number the next start of a unit's part in a transition takes on this node.
+    starts: AtomicU64,
     /// The revision the last registration or publication took.
     revisions: AtomicU64,
 }
@@ -141,6 +161,7 @@ impl Default for PartitionHoldingsRegistry {
         Self {
             units: DashMap::default(),
             changes,
+            starts: AtomicU64::new(0),
             revisions: AtomicU64::new(0),
         }
     }
@@ -159,6 +180,13 @@ impl PartitionHoldingsRegistry {
         self.units.insert(unit, published.clone());
         self.changes.send_replace(());
         published
+    }
+
+    /// The number of a start of a unit's part in a transition that happens now. One unit's owner
+    /// ends before the next one begins, so the numbers of one unit's starts ascend, which is all
+    /// that anyone compares.
+    fn next_start(&self) -> u64 {
+        self.starts.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Replaces what `published`, a unit's registration, publishes with `holdings`.
@@ -253,6 +281,29 @@ impl PartitionHoldingsRegistry {
             changes.changed().await.verified(
                 "the waiting question borrows the registry, which keeps the sender it subscribed \
                  to",
+            );
+        }
+    }
+
+    /// What `unit` publishes in `epoch`, once an owner of it does on this node. Only the registry's
+    /// own changes wake the wait, and a wait that is dropped leaves nothing registered.
+    async fn published_in(
+        &self,
+        unit: &DomainNodeUnitRef,
+        epoch: PartitionEpochNumber,
+    ) -> StdArc<UnitHoldings> {
+        let mut changes = self.changes.subscribe();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            // Marked seen before the unit is read, so a change after the read wakes the wait.
+            changes.mark_unchanged();
+            if let Some(holdings) = self.get(unit)
+                && holdings.epoch == epoch
+            {
+                return holdings;
+            }
+            changes.changed().await.verified(
+                "the waiting reader borrows the registry, which keeps the sender it subscribed to",
             );
         }
     }
@@ -470,6 +521,7 @@ impl Runtime {
 pub(super) struct HoldingsTracker {
     parametrizer: ParametrizerName,
     epoch: PartitionEpochNumber,
+    start: HolderStart,
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -512,12 +564,14 @@ impl HoldingsTracker {
                 );
             }
         }
+        let start = runtime.next_holder_start(&unit);
         let publication = UnitHoldingsPublication::register(
             runtime,
             unit,
             UnitHoldings {
                 parametrizer: transition.parametrizer.clone(),
                 epoch: transition.epoch,
+                start,
                 misplaced: misplaced.clone(),
                 claimed: 0,
                 claiming: 0,
@@ -528,10 +582,17 @@ impl HoldingsTracker {
         Self {
             parametrizer: transition.parametrizer.clone(),
             epoch: transition.epoch,
+            start,
             misplaced,
             claimed: 0,
             publication,
         }
+    }
+
+    /// Which start of the unit's part in the transition this is. A key the unit releases carries
+    /// it, so its claimant knows which of the unit's owners gave the key's state away.
+    pub(super) fn start(&self) -> HolderStart {
+        self.start
     }
 
     pub(super) fn needs_confirmation(&self, key: &Option<BranchKey>) -> bool {
@@ -539,6 +600,18 @@ impl HoldingsTracker {
             Some(key) => self.misplaced.contains_key(&key.fingerprint()),
             None => false,
         }
+    }
+
+    /// Whether the state the unit has for `key` under `transition` is its own, whatever other units
+    /// have for the key. That takes a record: until one of a key that inherits its partition
+    /// arrives, a unit holds what it brought along from before its task began for a unit yet to be
+    /// found.
+    pub(super) fn owns(
+        &self,
+        transition: &UnitPartitionTransition,
+        key: &Option<BranchKey>,
+    ) -> bool {
+        transition.needs_key_lookup() && !self.needs_confirmation(key)
     }
 
     pub(super) fn confirmed_here(&mut self, key: &Option<BranchKey>) {
@@ -624,6 +697,7 @@ impl HoldingsTracker {
         self.publication.publish(UnitHoldings {
             parametrizer: self.parametrizer.clone(),
             epoch: self.epoch,
+            start: self.start,
             misplaced: self.misplaced.clone(),
             claimed: self.claimed,
             claiming,
@@ -634,6 +708,30 @@ impl HoldingsTracker {
 }
 
 impl Runtime {
+    /// Names a start of `unit`'s part in a transition that happens now on this node.
+    ///
+    /// The start belongs to this node's own run of the unit. A node that lost the unit and has not
+    /// stopped it yet may start its part once more, and that start must not pass for one of the
+    /// unit's next owner.
+    fn next_holder_start(&self, unit: &DomainNodeUnitRef) -> HolderStart {
+        HolderStart {
+            lineage: self.run_lineage_of_unit(unit),
+            sequence: self.inner.partition_holdings.next_start(),
+        }
+    }
+
+    /// What `unit` publishes in `epoch`, once an owner of it does on this node.
+    pub(super) async fn unit_holdings_in(
+        &self,
+        unit: &DomainNodeUnitRef,
+        epoch: PartitionEpochNumber,
+    ) -> StdArc<UnitHoldings> {
+        self.inner
+            .partition_holdings
+            .published_in(unit, epoch)
+            .await
+    }
+
     /// The holdings `units` publish for `parametrizer` in `epoch`, once every one of them holds,
     /// claims and parks nothing outside its partition: a leader's question about the units this node
     /// runs of a partition transition.
@@ -678,15 +776,7 @@ impl Runtime {
             std::mem::size_of::<PartitionCatalogKey>(),
         );
         let mut next = None;
-        let lower = match after {
-            Some(after) => std::ops::Bound::Excluded(after),
-            None => std::ops::Bound::Unbounded,
-        };
-        let range = published.misplaced.range::<_, BranchKeyFingerprint>((
-            lower,
-            std::ops::Bound::<BranchKeyFingerprint>::Unbounded,
-        ));
-        for (fingerprint, misplaced) in range {
+        for (fingerprint, misplaced) in published.misplaced_after(after) {
             if misplaced.target != KeyPartitionTarget::Known(claimant) {
                 continue;
             }
@@ -968,13 +1058,19 @@ impl Runtime {
 
 #[cfg(all(test, not(any(feature = "shuttle", feature = "turmoil"))))]
 mod tests {
+    use std::collections::BTreeMap;
+
     use meticulous::ResultExt as _;
     use nervix_models::{
-        DomainName, DomainNodeRef, DomainNodeUnitRef, ModelKind, ModelName, ParametrizerName,
-        PartitionEpochNumber, Unit,
+        CheckpointLineage, ClusterSchedule, DomainName, DomainNodeRef, DomainNodeUnitRef,
+        ModelKind, ModelName, ParametrizerName, PartitionEpochNumber, Unit,
     };
 
-    use super::{MisplacedKeys, Runtime, UnitHoldings, UnitHoldingsPublication};
+    use super::{HolderStart, MisplacedKeys, Runtime, UnitHoldings, UnitHoldingsPublication};
+    use crate::{
+        registry::PlannedClusterRevision,
+        runtime::test_fixtures::{named, scheduled_single_partition},
+    };
 
     /// A parametrizer partition's owner in transition keeps its unit's holdings publication in the
     /// node's own state, so the publication must not keep that state alive: the node's runtime, and
@@ -997,6 +1093,10 @@ mod tests {
                 parametrizer: ParametrizerName::parse("by_tenant")
                     .assured("the test parametrizer name is valid"),
                 epoch: PartitionEpochNumber::FIRST.next(),
+                start: HolderStart {
+                    lineage: CheckpointLineage::new(1),
+                    sequence: 0,
+                },
                 misplaced: MisplacedKeys::new(),
                 claimed: 0,
                 claiming: 1,
@@ -1011,5 +1111,54 @@ mod tests {
         );
         // Ending after its node's state, the publication finds nothing left to withdraw.
         drop(publication);
+    }
+
+    /// A node learns that another one owns its unit before it stops its own run of it. A part the
+    /// run takes up in between is older than every part of the unit's next owner.
+    #[test]
+    fn a_unit_its_node_lost_takes_up_its_part_in_its_own_history() {
+        const OWNED: CheckpointLineage = CheckpointLineage::new(10);
+        const LOST: CheckpointLineage = CheckpointLineage::new(11);
+        const RETURNED: CheckpointLineage = CheckpointLineage::new(12);
+        let runtime = Runtime::new();
+        let domain: DomainName = named("payments");
+        let unit = DomainNodeUnitRef::new(
+            DomainNodeRef::node_in(
+                domain.clone(),
+                ModelKind::Parametrizer,
+                named::<ModelName>("by_tenant"),
+            ),
+            Unit::SINGLE,
+        );
+        let learn_owner = |owner: &str, history: CheckpointLineage| {
+            let schedule = PlannedClusterRevision::of(&ClusterSchedule::from_iter([
+                scheduled_single_partition(&domain, owner),
+            ]))
+            .expect("the schedule of the parametrizer is complete");
+            runtime.install_checkpoint_lineages(
+                &BTreeMap::from([(unit.clone(), history)]),
+                &schedule,
+                &named("node-1"),
+            );
+        };
+
+        learn_owner("node-1", OWNED);
+        let first = runtime.next_holder_start(&unit);
+        assert_eq!(first.lineage, OWNED);
+
+        learn_owner("node-2", LOST);
+        let after_the_loss = runtime.next_holder_start(&unit);
+        assert_eq!(after_the_loss.lineage, OWNED);
+        assert!(first < after_the_loss);
+        let next_owner = HolderStart {
+            lineage: LOST,
+            sequence: 0,
+        };
+        assert!(after_the_loss < next_owner);
+
+        learn_owner("node-1", RETURNED);
+        let returned = runtime.next_holder_start(&unit);
+        assert_eq!(returned.lineage, RETURNED);
+        assert!(next_owner < returned);
     }
 }

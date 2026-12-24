@@ -22,7 +22,7 @@ use error_stack::ResultExt as _;
 use super::{
     emitter_supervision::EmitterInput, partition_claims::UnitPartitionTransition,
     relay_repartition::relay_transitions, runtime_lifecycle::ExecutionRoutes,
-    signaling_protocols::DomainSignalingProtocols, *,
+    signaling_protocols::DomainSignalingProtocols, state_change::StateChangeCounters, *,
 };
 use crate::emitter_execution_plan::EmitterInputUnits;
 
@@ -402,8 +402,7 @@ impl Runtime {
                 self.purge_deduplicator_state(domain, deduplicator);
             }
         }
-        self.clear_parametrizer_partitions(domain, &BTreeSet::new())
-            .await;
+        self.clear_parametrizer_partitions(domain).await;
         self.retire_previous_parametrizer_partitions(Some(domain))
             .await;
 
@@ -858,6 +857,7 @@ impl Runtime {
         .change_context(ExecutionBuildError::BindProcessorPlans)
         .change_context_lazy(build)?;
         let message_errors = MessageErrorCounters::resolve(&self.inner.metrics, domain, &revision);
+        let state_changes = StateChangeCounters::resolve(&self.inner.metrics, domain, &revision);
         let error_arms = Arc::new(
             BoundErrorArms::bind(
                 revision.message_errors.clone(),
@@ -1011,6 +1011,7 @@ impl Runtime {
                         passive_only: false,
                         error_arms,
                         message_errors,
+                        state_changes,
                         relay_schemas,
                         relay_services,
                         lookups: lookup_runtimes,
@@ -1185,6 +1186,7 @@ impl Runtime {
             })
             .collect::<HashMap<_, _>>();
         let message_errors = MessageErrorCounters::resolve(&self.inner.metrics, domain, &revision);
+        let state_changes = StateChangeCounters::resolve(&self.inner.metrics, domain, &revision);
         let error_arms = Arc::new(
             BoundErrorArms::bind(
                 revision.message_errors.clone(),
@@ -1218,6 +1220,7 @@ impl Runtime {
                     passive_only: true,
                     error_arms,
                     message_errors,
+                    state_changes,
                     relay_schemas,
                     relay_services,
                     lookups,
