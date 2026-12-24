@@ -302,8 +302,8 @@ new-keys  New customers after a change of a partition count ended and DRAIN NODE
           (three-node)
 grown-topic  A Kafka topic that gets more partitions, and then the orders of 64 customers from their
              former and their new partition side by side, judged strictly: Nervix still remembers the
-             first order of every customer, every new order is delivered exactly once and the change of
-             the partition count ends (one-node, three-node by default)
+             first order and the row of every customer, every new order is delivered exactly once and
+             the change of the partition count ends (one-node, three-node by default)
 backup-moving-keys  A backup with a pause while the partitions of a changed count take customers over
                     from each other, one node long before the others, and a copy restored from it,
                     judged strictly: the copy still knows every customer, both domains deliver every

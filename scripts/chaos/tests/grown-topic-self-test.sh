@@ -155,16 +155,19 @@ unit() {
     printf '%s %s partition %s: owner=node-1 held=%s claiming=%s waiting=%s claimed=%s\n' \
         "$1" "${1}_name" "$2" "$3" "$4" "$5" "$6"
 }
-# Every unit after round 1: the new partitions took their customers over, except in the deduplicator.
+# Every unit after round 1: the new partitions took their customers over, but not yet what the
+# deduplicator and the rows remember of them.
 after_round_one() {
     local partition
     for partition in 0 1 2 3; do
         unit parametrizer "${partition}" 0 0 0 0
         unit deduplicator "${partition}" 16 0 0 0
+        unit relay "${partition}" 16 0 0 0
     done
     for partition in 4 5 6 7; do
         unit parametrizer "${partition}" 0 0 0 8
         unit deduplicator "${partition}" 0 0 0 0
+        unit relay "${partition}" 0 0 0 0
     done
 }
 run_cli() {
@@ -194,7 +197,7 @@ grown_topic_followed "${file}" || fail 'a parametrizer with the new partitions d
 mapfile -t settled < <(after_round_one)
 answers 0 "${grown[@]}" "${settled[@]}"
 grown_topic_first_placed "${file}" || fail 'a parametrizer that placed every order of round 1 still places one'
-grown_topic_remembers_as_before "${file}" || fail 'a deduplicator that took nothing over changed its memory'
+grown_topic_remembers_as_before "${file}" || fail 'units that took nothing over changed their memory'
 answers 0 "${grown[@]}" "${settled[@]/parametrizer parametrizer_name partition 5: owner=node-1 held=0 claiming=0 waiting=0 claimed=8/parametrizer parametrizer_name partition 5: owner=node-1 held=0 claiming=1 waiting=1 claimed=7}"
 ! grown_topic_first_placed "${file}" || fail 'a customer whom the new partition still takes over is placed'
 answers 0 "${grown[@]}" "${settled[@]/parametrizer parametrizer_name partition 1: owner=node-1 held=0/parametrizer parametrizer_name partition 1: owner=node-1 held=1}"
@@ -204,6 +207,9 @@ answers 0 "${grown[@]}" "${settled[@]/parametrizer parametrizer_name partition 5
 answers 0 "${grown[@]}" "${settled[@]/deduplicator deduplicator_name partition 4: owner=node-1 held=0 claiming=0 waiting=0 claimed=0/deduplicator deduplicator_name partition 4: owner=node-1 held=0 claiming=0 waiting=0 claimed=1}"
 grown_topic_first_placed "${file}" || fail 'the deduplicator decides whether round 1 is placed'
 ! grown_topic_remembers_as_before "${file}" || fail 'a memory that was handed over counts as untouched'
+answers 0 "${grown[@]}" "${settled[@]/relay relay_name partition 6: owner=node-1 held=0 claiming=0/relay relay_name partition 6: owner=node-1 held=0 claiming=1}"
+grown_topic_first_placed "${file}" || fail 'the rows decide whether round 1 is placed'
+! grown_topic_remembers_as_before "${file}" || fail 'a row on its way to another partition counts as untouched'
 
 answers 0 "${grown[@]}"
 ! grown_topic_change_ended "${file}" || fail 'a change that still has previous partitions ended'
@@ -219,7 +225,7 @@ verdict() {
     local placed="$1"
     shift
     printf '%s\n' "$@" >"${tmp_dir}/steps.ndjson"
-    jq -c '.record' "${placed}" >"${tmp_dir}/delivered.ndjson"
+    jq -c '.record | del(.row_order)' "${placed}" >"${tmp_dir}/delivered.ndjson"
     jq -c '.record | select(.sequence != 3)' "${tmp_dir}/accepted.ndjson" >"${tmp_dir}/expected.ndjson"
     local status=0
     "${chaos_dir}/verify-strict-delivery.sh" --output "${tmp_dir}/delivered.ndjson" \
@@ -237,24 +243,40 @@ step() {
 }
 healthy=("$(step 'round 0' true null)" "$(step 'round 2' true null)" "$(step 'rounds 1 and 4' true null)" \
     "$(step 'the growth' null true)")
-jq -c 'select(.record.sequence != 3)' "${tmp_dir}/accepted.ndjson" >"${tmp_dir}/exact.ndjson"
+# Every order as it is delivered while the customer's row is kept: the rounds 1 and 4 find the row of
+# round 0. What the rounds that write a row find is left open, so they find none here.
+jq -c '.record.row_order = (if .record.sequence == 0 or .record.sequence == 2 then "forgotten"
+    else "order 0 of \(.record.branch_name | sub("-"; " "))" end)' \
+    "${tmp_dir}/accepted.ndjson" >"${tmp_dir}/passed.ndjson"
+jq -c 'select(.record.sequence != 3)' "${tmp_dir}/passed.ndjson" >"${tmp_dir}/exact.ndjson"
 
 verdict "${tmp_dir}/exact.ndjson" "${healthy[@]}" \
     | jq -e '.scenario == "grown-topic" and .verdict_file == "grown-topic/verdict.json"
         and .verdict == "pass" and .symptoms == []' >/dev/null || fail 'the exact ledger did not pass'
 
 # The defect: neither partition remembers a customer's first order, so all of them pass once more.
-verdict "${tmp_dir}/accepted.ndjson" "${healthy[@]}" \
+verdict "${tmp_dir}/passed.ndjson" "${healthy[@]}" \
     | jq -e '.verdict == "fail"
         and (.symptoms | map([.name, .placed_first, .customers]))
             == [["forgotten-orders", "newer", 32], ["forgotten-orders", "older", 32], ["unexpected-records", null, null]]' \
         >/dev/null || fail 'the customers Nervix forgot are not named by the order that came first'
 # Only one of the two ways round loses the memory.
-jq -c 'select(.record.sequence != 3 or .record.placed_first == "older")' "${tmp_dir}/accepted.ndjson" \
+jq -c 'select(.record.sequence != 3 or .record.placed_first == "older")' "${tmp_dir}/passed.ndjson" \
     >"${tmp_dir}/forgotten-older.ndjson"
 verdict "${tmp_dir}/forgotten-older.ndjson" "${healthy[@]}" \
     | jq -e '(.symptoms | map(select(.name == "forgotten-orders") | .placed_first)) == ["older"]' >/dev/null \
     || fail 'a memory lost one way round is blamed on both'
+
+# The same defect in the rows. A customer who moved finds no row, and one who stayed finds the row that
+# round 2 wrote in the other partition.
+jq -c 'if .record.sequence != 1 and .record.sequence != 4 then .
+    elif .record.placed_first == "newer" then .record.row_order = "forgotten"
+    else .record.row_order |= sub("^order 0"; "order 2") end' "${tmp_dir}/exact.ndjson" >"${tmp_dir}/rowless.ndjson"
+verdict "${tmp_dir}/rowless.ndjson" "${healthy[@]}" \
+    | jq -e '.verdict == "fail"
+        and (.symptoms | map([.name, .placed_first, .customers, .without_row]))
+            == [["forgotten-rows", "newer", 32, 32], ["forgotten-rows", "older", 32, 0]]' \
+        >/dev/null || fail 'the customers whose row is lost or replaced are not named'
 
 head -n 1 "${tmp_dir}/exact.ndjson" | cat "${tmp_dir}/exact.ndjson" - >"${tmp_dir}/repeated.ndjson"
 verdict "${tmp_dir}/repeated.ndjson" "${healthy[@]}" \

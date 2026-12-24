@@ -5,35 +5,38 @@
 # every customer, and by a strict delivery ledger.
 #
 # The domain chaos_grown installs fixtures/grown-topic.plexus. The parametrizer has the partitions of
-# the topic, and an instance of the ingestor reads each of them. A deduplicator remembers which orders
-# of each of the 64 customers it accepted and drops one that comes again. A junction in front of it
-# collects the orders of each customer until they fill a batch, so a short order waits there and a long
-# one leaves at once.
+# the topic, and an instance of the ingestor reads each of them. Nervix remembers two things of each of
+# the 64 customers. A deduplicator remembers which orders it accepted and drops one that comes again,
+# and a row of a materialized relay names the order that wrote it last. A junction in front of the
+# deduplicator collects the orders of each customer until they fill a batch, so a short order waits
+# there and a long one leaves at once. Every delivered order carries what the customer's row named.
 #
-#   round 0  the first order of every customer, in the four partitions the topic starts with
+#   round 0  the first order of every customer, in the four partitions the topic starts with. It
+#            writes the customer's row
 #   growth   the topic gets eight partitions
 #   round 1  a short order of every customer, which waits in the junction. Half of the customers send
 #            it to their new partition, which takes them over. The others send it to their former
 #            partition, which keeps them
 #   round 2  a long order of every customer in the other one of its two partitions. It passes the
-#            waiting order, so it reaches the deduplicator first
+#            waiting order, so it reaches the deduplicator first. It writes a row as well
 #   round 3  the first order of every customer once more, in the partition round 1 went to
 #   round 4  another order of every customer behind it
 #
 # While round 1 waits, the parametrizer has already decided which partition a customer lies in, but the
-# deduplicator still remembers every customer in the former one. Round 2 then begins the customer anew
-# in the other partition. What the deduplicator remembers belongs to the partition the customer lies
-# in, so it has to drop round 3. Where one of the two partitions throws the memory away instead, the
-# order passes a second time.
+# deduplicator and the row are still in the former one. Round 2 then begins the customer anew in the
+# other partition. What Nervix remembers belongs to the partition the customer lies in. So the
+# deduplicator has to drop round 3, and the orders of the rounds 1 and 4 have to find the row of round 0.
+# Where one of the two partitions throws the memory away instead, the order passes a second time, and
+# the later orders find no row or the one of round 2.
 #
 # A partition also offers the customers it holds for another one at every branch expiration scan, which
 # would hand the memory over before round 2 arrives. compose.grown-topic.yaml makes that a minute, and
 # a run whose round 2 took longer proves nothing, so it fails as an observation.
 #
 # The verdict is strict: every order of the rounds 0, 1, 2 and 4 delivered exactly once from the
-# partition it was read from, no order of round 3, no negative acknowledgement, all orders delivered
-# within their bound, and the change of the partition count ended. A round that does not arrive is the
-# last one the run sends.
+# partition it was read from, no order of round 3, the row of round 0 in the rounds 1 and 4, no negative
+# acknowledgement, all orders delivered within their bound, and the change of the partition count ended.
+# A round that does not arrive is the last one the run sends.
 
 # shellcheck source=recovery-scenario.sh
 source "${script_dir}/recovery-scenario.sh"
@@ -193,13 +196,13 @@ grown_topic_first_placed() {
     grown_topic_describe "$1" && grown_topic_customers_placed "$1"
 }
 
-# True when no partition of the deduplicator took over what another one remembers, by the description
-# in FILE.json. Round 2 has to find it like that.
+# True when no partition of the deduplicator or of the relay with the rows took over what another one
+# remembers, by the description in FILE.json. Round 2 has to find it like that.
 grown_topic_remembers_as_before() {
     local file="$1"
     jq -e --argjson count "${grown_topic_next_count}" '
-        [.units[] | select(.kind == "deduplicator")]
-        | length == $count and all(.claiming == 0 and .waiting == 0 and .claimed == 0)' "${file}.json" >/dev/null
+        [.units[] | select(.kind == "deduplicator" or .kind == "relay")]
+        | length == 2 * $count and all(.claiming == 0 and .waiting == 0 and .claimed == 0)' "${file}.json" >/dev/null
 }
 
 # Grows the topic, and lets the two orders of every customer arrive in the wrong order.
@@ -222,7 +225,7 @@ grown_topic_grow_and_overtake() {
         grown_topic_first_placed "${case_dir}/waiting" \
         || grown_topic_fail product 'the parametrizer never placed the orders of round 1; see grown-topic/waiting.txt'
     grown_topic_remembers_as_before "${case_dir}/waiting" \
-        || grown_topic_fail observation 'the deduplicator handed its memory over before round 2; see grown-topic/waiting.txt'
+        || grown_topic_fail observation 'a partition handed its memory over before round 2; see grown-topic/waiting.txt'
     grown_topic_produce 2 "${grown_topic_next_count}"
     grown_topic_settle "${case_dir}" 'round 2' 1
     local elapsed_ms=$(($(epoch_ms) - grown_topic_unchanged_ms))
@@ -260,7 +263,8 @@ grown_topic_verify() {
     burst_load_placed_read "${grown_topic_output}" "${grown_topic_next_count}" "${case_dir}/placed.ndjson" \
         || grown_topic_fail observation 'the delivered orders could not be read'
     jq -c '.record | select(.sequence != 3)' "${case_dir}/accepted.ndjson" >"${case_dir}/expected.ndjson"
-    jq -c '.record' "${case_dir}/placed.ndjson" >"${case_dir}/delivered.ndjson"
+    # What an order found in the row is not part of the order, and the verdict judges it on its own.
+    jq -c '.record | del(.row_order)' "${case_dir}/placed.ndjson" >"${case_dir}/delivered.ndjson"
     local status=0
     "${script_dir}/verify-strict-delivery.sh" --output "${case_dir}/delivered.ndjson" \
         --result "${case_dir}/delivery.json" --source "orders=${case_dir}/expected.ndjson" \
