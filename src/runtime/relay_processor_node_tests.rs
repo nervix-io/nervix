@@ -10,7 +10,10 @@ use nonzero_ext::nonzero;
 
 use super::*;
 use crate::{
-    runtime::RuntimeEvent,
+    runtime::{
+        RuntimeEvent,
+        test_fixtures::{WasmGuestBodies, compiled_wasm_guest, wasm_guest},
+    },
     runtime_ack::{AckOutcome, AckSet},
     runtime_schema::{RuntimeValue, test_runtime_row},
 };

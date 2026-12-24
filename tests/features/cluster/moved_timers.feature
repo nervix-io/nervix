@@ -563,3 +563,245 @@ Feature: A result that falls due while its graph node moves to another server le
       | nodes | server |
       | 1     | node-1 |
       | 3     | node-2 |
+
+  # The branches of the window live for eight seconds after their last record. The domain is built
+  # anew and then stays paused for ten seconds, so the lifetime of the branches runs out while the
+  # window rests, soon after the window itself. What a branch remembers holds its result, so the
+  # branch stays until the domain runs on.
+  @moved_timers_in_place
+  Scenario Outline: A window result that falls due in a pause leaves once although the pause outlasts its branch, on <nodes> nodes
+    Given branch expiration scan interval is configured as "100ms"
+    And the production sticky scheduler is configured
+    And a <nodes> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA rec ( tenant STRING, v I64 );
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE WIRE JSON SCHEMA rec_wire MODE STRICT ( tenant string, v integer );
+      CREATE WIRE JSON CODEC rec_codec FROM WIRE SCHEMA rec_wire TO SCHEMA rec;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 8s MAX BRANCHES 16 EVICT LRU;
+      CREATE RELAY incoming SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE RELAY result SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE RELAY refused SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE RELAY reviewed SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge http-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/records';
+      CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING rec_codec
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
+      CREATE WINDOW PROCESSOR totals FROM incoming
+        WIDTH 6s DURATION STEP 6s DURATION PARAMETRIZED BY by_tenant
+        TO result SET tenant = FIRST(input.tenant), v = SUM(input.v);
+      START;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      RELOCATE RELAY incoming, RELAY result, RELAY refused, RELAY reviewed, WINDOW PROCESSOR totals ONTO NODE <server> IGNORE PREFERENCES;
+      CREATE SUBSCRIPTION observed TO result;
+      """
+    Then the current leader node is saved as placeholder "leader"
+    Given domain resume on node "{{leader}}" pauses at its proposal boundary
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/records"
+      """
+      {"tenant":"acme","v":3}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/records"
+      """
+      {"tenant":"globex","v":100}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/records"
+      """
+      {"tenant":"acme","v":4}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/records"
+      """
+      {"tenant":"globex","v":200}
+      """
+    And these Plexus commands begin executing in the background
+      """
+      CREATE JUNCTION review FROM refused PARAMETRIZED BY by_tenant TO reviewed INHERIT ALL FLUSH IMMEDIATE;
+      """
+    Then domain resume on node "{{leader}}" reaches its proposal boundary
+    When physical time passes for "10s"
+    And domain resume on node "{{leader}}" leaves its proposal boundary
+    Then within "90s" the background Plexus execution reaches a successful outcome
+    And within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"acme","v":7
+      "tenant":"globex","v":300
+      """
+    And the relay subscription does not receive a payload within "8s"
+
+    Examples:
+      | nodes | server |
+      | 1     | node-1 |
+      | 3     | node-2 |
+
+  # The emitter waits for a setting that nobody sends. It holds the first record meanwhile, and the
+  # second one waits in its queue. The emitter is DETACHED, so no source waits for these records, and
+  # no change of the domain does either.
+  @moved_timers_in_place
+  Scenario Outline: A change beside a window goes through while a DETACHED emitter waits for a state that nobody sends, on <nodes> nodes
+    Given the production sticky scheduler is configured
+    And a <nodes> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA rec ( tenant STRING, v I64 );
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE WIRE JSON SCHEMA rec_wire MODE STRICT ( tenant string, v integer );
+      CREATE WIRE JSON CODEC rec_codec FROM WIRE SCHEMA rec_wire TO SCHEMA rec;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 16 EVICT LRU;
+      CREATE RELAY incoming SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE RELAY settings SCHEMA rec PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY result SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE RELAY refused SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE RELAY reviewed SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge http-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/records';
+      CREATE HTTP CLIENT archive_api CONFIG { 'endpoint' = 'http://127.0.0.1:1', 'timeout_ms' = 5000 };
+      CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING rec_codec
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
+      CREATE WINDOW PROCESSOR totals FROM incoming
+        WIDTH 6s DURATION STEP 6s DURATION PARAMETRIZED BY by_tenant
+        TO result SET tenant = FIRST(input.tenant), v = SUM(input.v);
+      CREATE HTTP REQUEST EMITTER archive FROM incoming DETACHED
+        USING MATERIALIZED STATE settings REQUIRED WAIT
+        TO archive_api METHOD 'POST' PATH '/records'
+          ON RESPONSE 2xx OK
+          ON RESPONSE ANY RETRY
+          MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
+        FLUSH IMMEDIATE;
+      START;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      RELOCATE RELAY incoming, RELAY settings, RELAY result, WINDOW PROCESSOR totals, EMITTER archive ONTO NODE <server> IGNORE PREFERENCES;
+      CREATE SUBSCRIPTION observed TO result;
+      """
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/records"
+      """
+      {"tenant":"acme","v":3}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/records"
+      """
+      {"tenant":"globex","v":100}
+      """
+    And these Plexus commands begin executing in the background
+      """
+      CREATE JUNCTION review FROM refused PARAMETRIZED BY by_tenant TO reviewed INHERIT ALL FLUSH IMMEDIATE;
+      """
+    Then within "90s" the background Plexus execution reaches a successful outcome
+    And within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"acme","v":3
+      "tenant":"globex","v":100
+      """
+    And the relay subscription does not receive a payload within "8s"
+
+    Examples:
+      | nodes | server |
+      | 1     | node-1 |
+      | 3     | node-2 |
+
+  # Every question waits for the sum of its tenant, which the window sends once its six seconds are
+  # over. A window rests before the domain is built anew, but not while a record needs what it holds:
+  # the change waits for the answers instead.
+  @moved_timers_in_place
+  Scenario Outline: A change waits for the window whose result a waiting record needs, and every record is answered once, on <nodes> nodes
+    Given the production sticky scheduler is configured
+    And a <nodes> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA rec ( tenant STRING, v I64 );
+      CREATE SCHEMA answer ( tenant STRING, question I64, total I64 );
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE WIRE JSON SCHEMA rec_wire MODE STRICT ( tenant string, v integer );
+      CREATE WIRE JSON CODEC rec_codec FROM WIRE SCHEMA rec_wire TO SCHEMA rec;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 16 EVICT LRU;
+      CREATE RELAY incoming SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE RELAY sums SCHEMA rec PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY questions SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE RELAY answers SCHEMA answer PARAMETRIZED BY by_tenant;
+      CREATE RELAY refused SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE RELAY reviewed SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge http-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/records';
+      CREATE HTTP ENDPOINT desk ON edge PATH '/questions';
+      CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING rec_codec
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
+      CREATE HTTP ENDPOINT INGESTOR asked FROM desk MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING rec_codec
+        TO questions INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
+      CREATE WINDOW PROCESSOR totals FROM incoming
+        WIDTH 6s DURATION STEP 6s DURATION PARAMETRIZED BY by_tenant
+        TO sums SET tenant = FIRST(input.tenant), v = SUM(input.v);
+      CREATE JUNCTION answering FROM questions PARAMETRIZED BY by_tenant
+        USING MATERIALIZED STATE sums REQUIRED WAIT
+        TO answers SET tenant = input.tenant, question = input.v, total = relay_state.sums.v FLUSH IMMEDIATE;
+      START;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      RELOCATE RELAY incoming, RELAY sums, WINDOW PROCESSOR totals ONTO NODE <server> IGNORE PREFERENCES;
+      CREATE SUBSCRIPTION observed TO answers;
+      """
+    Given junction "answering" takes "1ms" to read its materialized state
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/records"
+      """
+      {"tenant":"acme","v":3}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/records"
+      """
+      {"tenant":"globex","v":100}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/records"
+      """
+      {"tenant":"acme","v":4}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/records"
+      """
+      {"tenant":"globex","v":200}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/questions"
+      """
+      {"tenant":"acme","v":1}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/questions"
+      """
+      {"tenant":"globex","v":2}
+      """
+    Then junction "answering" has parked 2 messages on its materialized state
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/questions"
+      """
+      {"tenant":"acme","v":3}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/questions"
+      """
+      {"tenant":"globex","v":4}
+      """
+    And these Plexus commands begin executing in the background
+      """
+      CREATE JUNCTION review FROM refused PARAMETRIZED BY by_tenant TO reviewed INHERIT ALL FLUSH IMMEDIATE;
+      """
+    Then within "90s" the background Plexus execution reaches a successful outcome
+    And within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "question":1,"tenant":"acme","total":7
+      "question":2,"tenant":"globex","total":300
+      "question":3,"tenant":"acme","total":7
+      "question":4,"tenant":"globex","total":300
+      """
+    And the relay subscription does not receive a payload within "8s"
+
+    Examples:
+      | nodes | server |
+      | 1     | node-1 |
+      | 3     | node-2 |
