@@ -26,6 +26,7 @@ use nervix_primitives::{
 use super::*;
 use crate::{
     runtime::{
+        parametrizer_partition::TestBranchPartition,
         partition_claims::UnitPartitionTransition,
         processor_branch_task::stepped_unit::SteppedUnit,
         processor_partition_moves::{
@@ -34,7 +35,7 @@ use crate::{
         },
         test_fixtures::{
             held_branch::{HeldBranch, TestTenant, held_branch},
-            inherited_tenant_key,
+            holder_start, inherited_tenant_key,
             processor_feed::ProcessorFeed,
         },
     },
@@ -471,6 +472,7 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
             last_activity: long_ago(),
             incarnation: 1,
             checkpoints: Vec::new(),
+            start: holder_start(6),
         }),
     );
     instances.restored(
@@ -515,9 +517,13 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
     );
     let (request, answer) = holder.request(&released, PartitionClaimStep::Release);
     let released_again = holder.answer_at_once(&mut instances, &mut steps, request, answer);
-    assert!(
-        matches!(released_again, Ok(PartitionClaimOutcome::Released(_))),
-        "a released key answers with its released state again"
+    let Ok(PartitionClaimOutcome::Released { start, .. }) = released_again else {
+        panic!("a released key answers with its released state again");
+    };
+    assert_eq!(
+        start,
+        holder_start(6),
+        "the released state names the start that released it"
     );
     let (request, answer) = holder.request(&released, PartitionClaimStep::Forget);
     let forgotten = holder.answer_at_once(&mut instances, &mut steps, request, answer);

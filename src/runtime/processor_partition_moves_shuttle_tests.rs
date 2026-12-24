@@ -33,7 +33,7 @@ use crate::{
     runtime::{
         DomainRoutingSnapshot, RelayPartitioning, ScheduledStateAssignment, ScheduledStateIdentity,
         test_fixtures::{
-            domain, install_test_domain_revision, install_unpaced_test_domain,
+            domain, holder_start, install_test_domain_revision, install_unpaced_test_domain,
             junction_branch_template, named, place_test_units, processor_feed::ProcessorFeed,
             string_branch_key, test_execution_revision, valued_batch,
         },
@@ -270,7 +270,10 @@ fn claims_racing_the_saves_of_their_lifecycle() {
                         ClaimProgress::Claimed {
                             key,
                             result: Ok(ClaimedKey::Installed {
-                                holder: HOLDER,
+                                origin: ClaimOrigin {
+                                    holder: HOLDER,
+                                    start: holder_start(1),
+                                },
                                 incarnation,
                                 last_activity: Timestamp::from_unix_nanos(1_000),
                             }),

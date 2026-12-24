@@ -190,6 +190,15 @@ impl UnitSteps {
         }
     }
 
+    /// Whether a step instantiates the unit's part of the branches the partition created, so the
+    /// unit may gain a branch before the step ends.
+    pub(super) fn creates_branches(&self) -> bool {
+        match &self.unit {
+            Some(step) => matches!(step.reach, StepReach::Creating),
+            None => false,
+        }
+    }
+
     /// The scope of the WASM reset whose step runs, if one does.
     pub(super) fn reset_scope(&self) -> Option<WasmStateResetScope> {
         match &self.unit {
@@ -569,4 +578,4 @@ mod tests;
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 #[path = "deduplicator_branch_removal_tests.rs"]
-mod deduplicator_branch_removal_tests;
+pub(in crate::runtime) mod deduplicator_branch_removal_tests;

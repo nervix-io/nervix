@@ -230,6 +230,9 @@ async fn branch_task(
                 Some(ProcessorBranchCommand::Checkpoint { .. }) => {
                     panic!("the model never asks its branch for a checkpoint between batches");
                 }
+                Some(ProcessorBranchCommand::ChangeState(_)) => {
+                    panic!("no statement changes what a reorderer holds");
+                }
             },
             changed = held_rows.changed(), if watching_ordering => {
                 if changed.is_err() {

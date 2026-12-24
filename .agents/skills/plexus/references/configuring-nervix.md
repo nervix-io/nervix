@@ -68,6 +68,7 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Configuration backups, their archives, bounded waits and exact-reference recovery, `DESCRIBE BACKUP`, and `RESTORE` | `Backup And Restore`; cut timeout phases and their elapsed measurements: `Backup And Restore Architecture` → `Observability` |
 | Metrics and runtime inspection | `Metrics And Observability` |
 | Reading the state a running graph holds with `SHOW ... STATE`: selectors, paging, typed rows, sensitivity and refusals | `Relay` → `Inspect Materialized State`, then the inspected kind's `Runtime Nodes` section |
+| Making a deduplicator forget keys or a relay drop records while the graph runs, with `DELETE ... STATE` | `Runtime Nodes` → `Delete Remembered Keys`, `Relay` → `Delete Materialized Records` |
 | Transport attempts, endpoint outcomes, acknowledgements and retries in `/metrics` and `DESCRIBE` | [Connector Interaction Metrics](../../../../docs/src/metrics-and-observability.md#connector-interaction-metrics) |
 | Labels on Models, domains, logical resources and users: bounded metadata, staged inspection and execution continuity | `Entity Labels` |
 | Emitter record outcomes, retries, acquisition, pool waits, finish outcomes and current failure | `Metrics And Observability` → `Emitter outcomes and lifecycle` |
@@ -88,7 +89,7 @@ inspection, read [Transaction Quiescence And Impact Inspection](https://docs.ner
 directly. It is an architecture chapter and is outside the curated Plexus index.
 
 For how a `SHOW ... STATE` read is answered (owner routing, read origins, complete counts,
-continuation fences, refusals, bounds and sensitivity), read
+continuation fences, refusals, bounds and sensitivity) and how a `DELETE ... STATE` runs, read
 [State Inspection](https://docs.nervix.io/state-inspection.html) directly. It is an architecture
 chapter and is outside the curated Plexus index.
 
@@ -227,7 +228,7 @@ inputs. Keep placeholders obvious and list provisioning that must happen outside
 For deduplication, define the identifying fields in an internal schema. `INHERIT` copies matching
 fields and `SET` computes or renames them in written order. The remembered key is separate from
 the branch key that places the record. Use `SHOW DEDUPLICATOR ... STATE` to read the typed fields
-and first-seen time.
+and first-seen time, and `DELETE DEDUPLICATOR ... STATE` to let a record through again.
 
 Use materialized relay dependencies when a node needs the latest record from another compatible
 relay. Do not use them to scan across branches.
@@ -841,6 +842,10 @@ Choose checks relevant to the configured graph:
   and `state.<column>`, masking `SENSITIVE` payload fields and branch-key fields in returned rows.
   `FOR ALL BRANCHES`, `FOR UNPARAMETRIZED`, and `FOR BRANCH KEY` apply only to `SHOW WASM PROCESSOR`
   and `RESET WASM PROCESSOR`.
+- `DELETE DEDUPLICATOR <name> STATE keys [WHERE <condition>] [CANCEL AFTER <duration>];` and
+  `DELETE RELAY <name> MATERIALIZED STATE record [WHERE <condition>] [CANCEL AFTER <duration>];`
+  remove the rows the same condition lists in a `SHOW`. Check the reply per partition, and run the
+  `SHOW` again to see what a cancelled or failed statement left.
 - `SHOW WASM PROCESSOR <processor> STATE;` reads guest-state lifetimes, resets, recoveries and
   every selected branch's checkpoint at each unit's owner, with the same selection and paging
   clauses, and the guest's own description of each committed checkpoint: section names, fields,
@@ -986,7 +991,9 @@ Choose checks relevant to the configured graph:
   [Node Settings](https://docs.nervix.io/node-settings.html) directly for the rules, which is
   outside the curated Plexus index.
 - `SHOW OPERATIONS;` lists every operation that waits with no time limit, such as a `STOP`, with the
-  id `CANCEL '<id>';` and `ENFORCE '<id>';` end it by.
+  id `CANCEL '<id>';` and `ENFORCE '<id>';` end it by. A `DELETE ... STATE` that waits is not listed:
+  Ctrl-C in the CLI, the end of its session or its `CANCEL AFTER <duration>` ends it. Write one when
+  a host library or the web console sends the statement, which cannot end it otherwise.
 - `SHOW TRANSACTIONS;` checks open/committing progress and retained commit, revert, failure, or
   expiry outcomes.
 - Recover an interrupted command under its original execution reference. A transaction's state

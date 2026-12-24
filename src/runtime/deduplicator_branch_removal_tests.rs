@@ -40,13 +40,13 @@ const WAIT: Duration = Duration::from_secs(30);
 /// How long the test deduplicator drops repeats, far longer than any test runs.
 const MAX_TIME: Duration = Duration::from_secs(600);
 
-fn deduplicator() -> ModelName {
+pub(in crate::runtime) fn deduplicator() -> ModelName {
     named::<ModelName>("unique_users")
 }
 
 /// A deduplicator of `orders` by `input.user_id` without output routes, which asks nobody about its
 /// keyed records.
-fn unique_users() -> BranchTemplate {
+pub(in crate::runtime) fn unique_users() -> BranchTemplate {
     let processor = deduplicator();
     let mut template = junction_branch_template(processor.as_str(), "orders");
     template.owner = NodeUnitRef::new(
@@ -76,12 +76,12 @@ fn unique_users() -> BranchTemplate {
     template
 }
 
-fn user_schema() -> Arc<CompiledSchema> {
+pub(in crate::runtime) fn user_schema() -> Arc<CompiledSchema> {
     test_schema(&[("user_id", ParseAsType::I64)])
 }
 
 /// The users `keys` remembers, oldest first.
-fn users(published: &PublishedKeys) -> Vec<i64> {
+pub(in crate::runtime) fn users(published: &PublishedKeys) -> Vec<i64> {
     let mut users = Vec::with_capacity(published.keys.len());
     for published in &published.keys {
         let [ReorderKeyPart::Int64(user)] = published.key.parts() else {
@@ -93,7 +93,10 @@ fn users(published: &PublishedKeys) -> Vec<i64> {
 }
 
 /// One record of `user` in the branch of `key`, and the completion of its acknowledgement.
-fn record(key: &Option<BranchKey>, user: i64) -> (RelayRecordBatch, AckCompletion) {
+pub(in crate::runtime) fn record(
+    key: &Option<BranchKey>,
+    user: i64,
+) -> (RelayRecordBatch, AckCompletion) {
     let (acks, answer) = AckSet::root();
     let batch = RelayRecordBatch::single(
         user_schema(),
@@ -107,14 +110,14 @@ fn record(key: &Option<BranchKey>, user: i64) -> (RelayRecordBatch, AckCompletio
 
 /// One unit of the test deduplicator on this node, with the relay it reads and the state its
 /// branches publish.
-struct DeduplicatorUnit {
-    stepped: SteppedUnit,
-    orders: ProcessorFeed,
+pub(in crate::runtime) struct DeduplicatorUnit {
+    pub(in crate::runtime) stepped: SteppedUnit,
+    pub(in crate::runtime) orders: ProcessorFeed,
 }
 
 impl DeduplicatorUnit {
     /// A unit that asks nobody about its records, so the test alone decides when a branch ends.
-    fn new(runtime: Runtime) -> Self {
+    pub(in crate::runtime) fn new(runtime: Runtime) -> Self {
         let domain = domain("default");
         install_unpaced_test_domain(&runtime, &domain);
         let template = Arc::new(unique_users());
@@ -152,7 +155,7 @@ impl DeduplicatorUnit {
         }
     }
 
-    fn runtime(&self) -> &Runtime {
+    pub(in crate::runtime) fn runtime(&self) -> &Runtime {
         &self.stepped.context.runtime_handle
     }
 
@@ -170,7 +173,7 @@ impl DeduplicatorUnit {
     }
 
     /// Has the branch of `key` take one record of `user`, and waits until the branch answered it.
-    async fn take(&mut self, key: &Option<BranchKey>, user: i64) {
+    pub(in crate::runtime) async fn take(&mut self, key: &Option<BranchKey>, user: i64) {
         let (record, answer) = record(key, user);
         self.orders.publish(record).await;
         self.stepped.look_after_input().await;
@@ -181,7 +184,7 @@ impl DeduplicatorUnit {
     }
 
     /// Has the branch of `key` publish what it remembers, as a backup's cut does.
-    async fn checkpoint(&self, key: &Option<BranchKey>) {
+    pub(in crate::runtime) async fn checkpoint(&self, key: &Option<BranchKey>) {
         let slot = self
             .stepped
             .parts
@@ -203,7 +206,7 @@ impl DeduplicatorUnit {
     }
 
     /// Begins to remove the branch of `key`, as the unit does once its partition decided it.
-    fn begin_removal(&mut self, key: &Option<BranchKey>) {
+    pub(in crate::runtime) fn begin_removal(&mut self, key: &Option<BranchKey>) {
         begin_owner_removals(
             &self.stepped.context,
             &self.stepped.template,
@@ -214,7 +217,7 @@ impl DeduplicatorUnit {
     }
 
     /// Waits until the branches being removed have ended, and applies their removal to the unit.
-    async fn finish_removal(&mut self) {
+    pub(in crate::runtime) async fn finish_removal(&mut self) {
         let Some(StepDone::Stopped(stopped)) = self.stepped.steps.next_done().await else {
             panic!("a removal reports the branches it stopped");
         };
@@ -227,7 +230,11 @@ impl DeduplicatorUnit {
     }
 
     /// Ends the branch of `key` in `mode`, outside any removal.
-    async fn stop(&mut self, key: &Option<BranchKey>, mode: ProcessorBranchStopMode) {
+    pub(in crate::runtime) async fn stop(
+        &mut self,
+        key: &Option<BranchKey>,
+        mode: ProcessorBranchStopMode,
+    ) {
         let slot = self.stepped.parts.remove(key).assured("the branch runs");
         let task = slot.live().assured("the branch runs");
         stop_processor_branch_task(
@@ -270,7 +277,10 @@ impl DeduplicatorUnit {
     }
 
     /// The state this node holds in memory for the branch of `key`.
-    fn held(&self, key: &Option<BranchKey>) -> Option<Arc<ReplicatedDeduplicatorState>> {
+    pub(in crate::runtime) fn held(
+        &self,
+        key: &Option<BranchKey>,
+    ) -> Option<Arc<ReplicatedDeduplicatorState>> {
         let state = self
             .runtime()
             .inner
@@ -517,6 +527,7 @@ async fn a_released_branch_its_partition_removes_leaves_no_keys() {
             last_activity: handed_over.restored_at,
             incarnation: handed_over.incarnation,
             checkpoints: Vec::new(),
+            start: holder_start(1),
         }),
     );
     assert!(

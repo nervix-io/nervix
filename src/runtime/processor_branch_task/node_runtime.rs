@@ -70,29 +70,6 @@ impl FinalLifecycle {
     }
 }
 
-/// Run one processor unit, whose parts follow the partition its template names.
-pub(in crate::runtime) async fn run_processor_node_runtime(
-    context: ProcessorRuntimeContext,
-    template: BranchTemplate,
-    inputs: Vec<(RelayName, RelayBranchReaders)>,
-    shutdown_rx: watch::Receiver<bool>,
-    channels: ProcessorNodeChannels,
-    restored_handoffs: Vec<ProcessorBranchHandoff>,
-    expiration_scan_interval: Duration,
-) {
-    let parts = ProcessorParts::new(&context.runtime_handle, &context.domain, &template);
-    run_processor_unit(
-        context,
-        ProcessorUnitStart { template, parts },
-        inputs,
-        shutdown_rx,
-        channels,
-        restored_handoffs,
-        expiration_scan_interval,
-    )
-    .await;
-}
-
 /// What a processor unit starts from: its template, and the parts through which it reaches the
 /// parts of its branches.
 pub(in crate::runtime) struct ProcessorUnitStart {
@@ -235,6 +212,10 @@ pub(in crate::runtime) async fn run_processor_unit(
     // back: the unit ends that branch, and reports the rows its copy held as lost.
     let mut copies_await_list = false;
     let mut reads_open = true;
+    // The branches a statement looks for, kept while one of them is still being restored, built,
+    // claimed or changed. Only this loop ends such a phase, and each time it does it takes another
+    // turn.
+    let mut locating = None::<BranchLookup>;
     // The offers of the unit's lifecycle that its new branches ask for. A WASM branch is offered as
     // it is installed instead, because it acknowledges nothing before its replicas know it.
     let mut lifecycle_offers = LifecycleOffers::new();
@@ -280,6 +261,22 @@ pub(in crate::runtime) async fn run_processor_unit(
         };
         if looked_after && steps.is_idle() && waiting.is_none() {
             break;
+        }
+        // A unit that is ending finds no branch for a statement: its branches end with it, some of
+        // them before it does. The statement sees its lookup dropped and waits for the unit's end.
+        if let Some(lookup) = locating.take()
+            && ending.is_none()
+        {
+            locating = lookup.advance(&mut UnitBranches {
+                runtime: &runtime_handle,
+                domain: &domain,
+                template: &template,
+                parts: &parts,
+                restoring: pending_restore.is_some(),
+                creating: steps.creates_branches(),
+                opening: opening.as_ref().map(BranchOpening::key),
+                moves: moves.as_mut(),
+            });
         }
         let mut did_scheduled_work = false;
         if let Some(restore) = pending_restore.as_mut()
@@ -555,6 +552,7 @@ pub(in crate::runtime) async fn run_processor_unit(
         // since the last save for them ask for another, which a reset holds back as it does the
         // snapshots.
         if let Some(moves) = moves.as_mut() {
+            moves.observe_freeze(ownership_frozen);
             moves.observe_stored_lifecycle(last_persisted_lru_lsm);
             if snapshots_lifecycle && ending.is_none() {
                 moves.store_owed_lifecycle(
@@ -706,6 +704,10 @@ pub(in crate::runtime) async fn run_processor_unit(
                     selection,
                     pending_restore.is_some(),
                 );
+                continue;
+            }
+            UnitEvent::Read(Some(ProcessorUnitRead::LocateBranches(lookup))) => {
+                locating = Some(lookup);
                 continue;
             }
             UnitEvent::Read(None) => {
@@ -1019,6 +1021,24 @@ pub(in crate::runtime) async fn run_processor_unit(
                 ending = Some(UnitEnding::Discard(response));
                 continue;
             }
+            // The capture of a planned move goes through this loop, after the move published the
+            // freeze that this turn read. A forget that began before that has ended by the capture,
+            // which waits for every step.
+            ProcessorNodeCommand::PartitionKey(request)
+                if ownership_frozen && request.ends_copy() =>
+            {
+                nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "a frozen unit refuses a claimant's forget once per attempt",
+                    refuse_forget_while_frozen(
+                        &restore_context,
+                        &template,
+                        moves.as_mut(),
+                        request
+                    )
+                );
+                continue;
+            }
             ProcessorNodeCommand::PartitionKey(request) => {
                 let started = nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
@@ -1077,6 +1097,22 @@ pub(in crate::runtime) async fn run_processor_unit(
                     progress,
                     ProcessorNodeCommand::PartitionClaim(claim),
                 ));
+                continue;
+            }
+            // What a frozen unit holds is captured for its next owner, so a claimed branch waits for
+            // the freeze to end. A move that captures this unit asks it to through this loop, after
+            // it published the freeze that this turn read.
+            ProcessorNodeCommand::PartitionClaim(claim)
+                if ownership_frozen && claim.installs_claimed_key() =>
+            {
+                if let Some(moves) = moves.as_ref() {
+                    nervix_primitives::expect_lint!(
+                        nervix::lifecycle_call,
+                        "a claimed branch that arrives at a frozen unit waits once for the freeze \
+                         to end",
+                        moves.install_once_thawed(ownership_freeze.clone(), claim)
+                    );
+                }
                 continue;
             }
             ProcessorNodeCommand::PartitionClaim(claim) => {

@@ -722,9 +722,9 @@ expression-only SQS FIFO groups. A deduplicator Model carries its named key sche
 construction, an inferencer Model its state schema, `INITIALIZE` and `SAVE` records and the
 `INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` and a
 `JSON_VALUE` or `TRY_JSON_VALUE` read the result type it wrote, if any. The dedicated database
-owns exactly four current keyspaces: `raft_9f50c93a75541fb6_logs`,
-`raft_9f50c93a75541fb6_meta`, `raft_9f50c93a75541fb6_state` and
-`raft_9f50c93a75541fb6_snapshots`, named by the stored-shape marker `9f50c93a75541fb6` ([Keyspace
+owns exactly four current keyspaces: `raft_a92c6de599250130_logs`,
+`raft_a92c6de599250130_meta`, `raft_a92c6de599250130_state` and
+`raft_a92c6de599250130_snapshots`, named by the stored-shape marker `a92c6de599250130` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery

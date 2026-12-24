@@ -338,7 +338,7 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
     filled.release().await;
     let outcome = released.answer().await;
     assert!(
-        matches!(outcome, PartitionClaimOutcome::Released(_)),
+        matches!(outcome, PartitionClaimOutcome::Released { .. }),
         "the claimant receives beta's released state once beta has stopped, found {outcome:?}"
     );
     assert_eq!(
@@ -391,7 +391,7 @@ async fn a_release_that_comes_while_its_keys_branch_is_built_waits_for_that_bran
     filled.release();
     let outcome = released.answer().await;
     assert!(
-        matches!(outcome, PartitionClaimOutcome::Released(_)),
+        matches!(outcome, PartitionClaimOutcome::Released { .. }),
         "the claimant receives the state of the branch it waited for, found {outcome:?}"
     );
     assert_eq!(

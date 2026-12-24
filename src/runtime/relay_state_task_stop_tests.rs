@@ -38,6 +38,7 @@ fn state_task(
         unit: Unit::SINGLE,
         task: task(stopping),
         commands,
+        change_turn: ChangeTurn::default(),
     };
     (state, command_rx)
 }

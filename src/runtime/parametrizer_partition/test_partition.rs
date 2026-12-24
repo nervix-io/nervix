@@ -106,7 +106,7 @@ impl TestBranchPartition {
     }
 }
 
-pub(super) fn test_table_view(
+pub(in crate::runtime) fn test_table_view(
     owner: ClusterNodeName,
     version: u64,
     branches: impl IntoIterator<Item = (BranchKey, u64)>,

@@ -69,6 +69,7 @@ mod outcome;
 mod producer;
 mod schema;
 mod session;
+mod state_change;
 mod submission;
 mod suggestions;
 
@@ -95,6 +96,10 @@ pub use outcome::{Disposition, Outcome, RestoreSummary, UploadFailure};
 pub use producer::{Admission, Producer};
 pub use schema::{FieldType, Part, Schema, TypeKind, TypeLevels};
 pub use session::{Execution, Session};
+pub use state_change::{
+    FailedBranchChange, PartitionChangeOutcome, PartitionStateChange, StateChangeCancellation,
+    StateChangeFailure, StateChangeOperation, StateChangeReport,
+};
 pub use submission::{
     BatchDefect, ProcessingFailure, SubmissionOutcome, SubmissionRefusal, SubmissionResult,
     Uncertainty,

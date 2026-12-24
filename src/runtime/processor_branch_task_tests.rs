@@ -1519,7 +1519,8 @@ mod beside_a_waiting_batch {
     /// deduplicator does not support, is refused at once.
     #[nervix_primitives::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_deduplicator_checkpoint_waits_for_its_batch_while_inspections_are_answered() {
-        let (fixture, executor) = branch_on_one_permit(FixtureProcessor::Deduplicator).await;
+        let (fixture, executor) =
+            branch_on_one_permit(FixtureProcessor::Deduplicator { max_time: "1h" }).await;
         let filled = hand_a_batch_that_waits(
             &fixture,
             &executor,

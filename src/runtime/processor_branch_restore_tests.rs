@@ -1000,7 +1000,10 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
             ClaimProgress::Claimed {
                 key: beta_key,
                 result: Ok(ClaimedKey::Installed {
-                    holder: Unit::partition(1),
+                    origin: nervix_branches::ClaimOrigin {
+                        holder: Unit::partition(1),
+                        start: holder_start(1),
+                    },
                     incarnation: 4,
                     last_activity: Timestamp::from_unix_nanos(1_000),
                 }),
@@ -1132,6 +1135,7 @@ async fn a_resumed_branch_is_installed_only_while_its_released_slot_holds_its_li
                 last_activity: released_at,
                 incarnation: 4,
                 checkpoints: Vec::new(),
+                start: holder_start(1),
             }),
         );
         let mut moves = ProcessorPartitionMoves::begin(

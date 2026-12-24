@@ -91,6 +91,11 @@ pub(super) enum OpeningTurn {
 }
 
 impl BranchOpening {
+    /// The key of the branch that is being opened.
+    pub(super) fn key(&self) -> &Option<BranchKey> {
+        &self.found.key
+    }
+
     /// Waits for what the opening does now. Dropping the wait loses nothing.
     pub(super) async fn progress(&mut self) -> OpeningProgress {
         match &mut self.stage {
