@@ -1626,7 +1626,7 @@ selections = ["deloxide", "deloxide-order", "deloxide-stress"]
 test = "runtime::state_store::backup::tests::deloxide_restore_storage"
 
 [[workload]]
-coverage = "Materialized relay publications, eviction, rebinding and routing-epoch installation under tracked locks."
+coverage = "Materialized relay publications, eviction, rebinding and routing-epoch installation under tracked locks, and saves that take the staging room of a copy another relay keeps."
 id = "owner.materialized-publications"
 invariant = "One fresh diagnostic process runs the materialized publication lifetime regressions with its detector installed first, and records no finding."
 invocation = "owner-tests"
@@ -5047,6 +5047,32 @@ workloads = [
   "stress.restore-staging-quota",
   "scenario.wasm-large-handoff",
   "stress.wasm-large-handoff",
+]
+
+[[owner]]
+gap = "The tracked registry lock is taken for one lookup, take, return or removal, always under the store's installation barrier except when the end of a coordinator's run ends an upload, and nothing else is taken under it. An upload that ends while one of its steps writes is not forced by these workloads; the owner test an_upload_that_ends_while_a_step_writes_is_not_put_back drives that order."
+path = "src/runtime/state_store/restored_uploads.rs"
+workloads = [
+  "owner.restore-storage",
+  "scenario.restore-staging-quota",
+  "stress.restore-staging-quota",
+  "scenario.restore-generation",
+  "stress.restore-generation",
+  "scenario.materialized-cut",
+  "stress.materialized-cut",
+]
+
+[[owner]]
+gap = "The tracked lock of the staging area is taken for one change of its ledger, and that of a kept copy for one clone or take of its handle; no path holds both. A wait withdrawn as it is granted, copies given up from two sides at once and a promise called in beside new borrowers are not forced by these workloads; the Shuttle checks of nervix-staging-room cover them. The one-shot channels that wake a granted request are async primitives outside the detector."
+path = "crates/staging-room/src/room.rs"
+workloads = [
+  "owner.materialized-publications",
+  "scenario.materialized-cut",
+  "stress.materialized-cut",
+  "scenario.materialized-bulk-generations",
+  "stress.materialized-bulk-generations",
+  "scenario.backup-holder-download",
+  "stress.backup-holder-download",
 ]
 
 [[owner]]

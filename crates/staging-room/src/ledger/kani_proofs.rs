@@ -120,8 +120,6 @@ fn a_certain_file_fits_once_the_other_files_end() {
 fn a_kept_copy_is_given_up_exactly_while_its_room_is_needed() {
     let mut totals = any_totals();
     let blocks: u64 = kani::any();
-    let copy: u64 = kani::any();
-    kani::assume(copy > 0 && copy <= totals.kept);
     let before = totals;
     let needed = totals.needs_a_kept_copy(blocks);
     let soon = u128::from(before.area) - u128::from(before.held) + u128::from(before.leaving);
@@ -130,12 +128,15 @@ fn a_kept_copy_is_given_up_exactly_while_its_room_is_needed() {
         !needed && u128::from(blocks) == soon,
         "what leaves is enough"
     );
-    assert_eq!(needed, u128::from(blocks) > soon);
+    kani::cover!(!needed && u128::from(blocks) > soon, "no copy is left");
+    assert_eq!(needed, before.kept > 0 && u128::from(blocks) > soon);
     assert_eq!(
         totals.fits_without_kept(blocks),
         u128::from(blocks) <= soon + u128::from(before.kept)
     );
     if needed {
+        let copy: u64 = kani::any();
+        kani::assume(copy > 0 && copy <= before.kept);
         totals.gave_up(copy);
         assert_eq!(
             totals.held, before.held,

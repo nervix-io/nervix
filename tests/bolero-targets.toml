@@ -4421,6 +4421,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/staging-room/src/ledger/__fuzz__/ledger__tests__bolero_staging_room_never_stands_still_and_never_gives_more_than_it_has/corpus"
+domain_version = 1
+features = []
+id = "staging-room-decisions"
+invariant = "Whatever was asked, held, promised, called in, lent, kept and given back, a staging area never gives or promises more than it has, gives a claim the room it keeps free at once, and once everything that can end by itself has ended every request was given its room and the area is empty."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-staging-room"
+random_iterations = 256
+source = "crates/staging-room/src/ledger/tests.rs"
+test = "ledger::tests::bolero_staging_room_never_stands_still_and_never_gives_more_than_it_has"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/application/authentication/pacing/__fuzz__/application__authentication__pacing__tests__bolero_quota_reanchoring_preserves_governors_complete_state/corpus"
 domain_version = 1
 features = []

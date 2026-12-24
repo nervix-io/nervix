@@ -362,6 +362,7 @@ deterministic checks of their projections without introducing a second report sh
 | `typed-non-aws-lc-crypto` | `nervix-lint-report` complete authored cryptography site equality and source/site JSON round trips | bounded crate imports and renames, provider and entropy paths inside and outside the boundary, inactive, macro and tracing-argument source, nonempty BLAKE3 purposes and empty-purpose controls, look-alike paths and test exclusions with exact locations, v2 | 256 | 32 bytes |
 | `expiry-map-operations` | `nervix-expiry-map` operation sequences against an `IndexMap` reference: iteration order, lengths, oldest entry, lookups, renewal, shared key allocations and one drop per value | up to 480 weighted insert, shared insert, keyed and oldest removal, lookup, renewal, shared-key copy and clear steps over 96 keys, v2 | 256 | 1024 bytes |
 | `relay-channel-operations` | Standalone weighted channel against a FIFO admission and broadcast reference: send results, read order, exact charge, retained content and each reader's position after restoration | up to 64 sends, polls, cancellations, reads, membership changes, resizes, closes and round trips with up to four reader identities, v1 | 128 | 192 bytes |
+| `staging-room-decisions` | `nervix-staging-room` the ledger of a bounded staging area against an independent account of its files and promises: what is held and promised after every step, the room a claim keeps free, and that once everything that can end by itself has ended every request was given its room and the area is empty | up to 64 files, claims, holds, raised and lowered promises, call-ins, loans, shrunk files, kept copies and ends over an area of 1 to 47 blocks, v1 | 256 | 256 bytes |
 | `authentication-quota-clock` | `nervix-server` authentication bucket reanchoring against a persistent governor limiter: every decision, exact wait and complete theoretical arrival mark | rates 1–256 and up to 511 monotonic steps with repeated instants, nanosecond/refill boundaries and week-long idle advances, v1 | 256 | 512 bytes |
 | `rate-limit-quota-bounds` | `nervix-rate-limit` quota construction and replenishment against a wide-integer oracle | raw and bounded count, nanosecond period and burst, including zero, maximum burst and horizon overflow, v1 | 256 | 32 bytes |
 | `rate-limit-capacity` | `nervix-rate-limit` the unit capacity a read budget asks for agrees with admission at the same instant and with the instant it names | up to three direct clauses of bounded count, nanosecond period and burst, with forward clock steps and waits taken at their named instants, v1 | 256 | 64 bytes |
@@ -768,6 +769,10 @@ Registered properties also hold behavioral contracts against independent referen
   each read and the exact charge. Round trips compare every retained item and reader position,
   then continue on the rebuilt channel. The corpus includes a live shrink with queued requests
   and a round trip with readers at different positions.
+  `staging-room-decisions` runs the ledger that gives out a node's staging area beside its own
+  account of every file and promise. After each step both must agree, and at the end the property
+  lets files and operations end only as far as nothing they wait for is missing. If a request then
+  still waits with nothing left to end, the ledger has stood still and the property fails.
   `deduplicator-keyspace-admission` admits batches to a deduplicator's keyspace whose rows hold a
   key, null parts included, or none because a part could not be computed, and checks every
   decision against a reference of the deduplication contract and against a keyspace that never

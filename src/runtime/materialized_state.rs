@@ -985,6 +985,7 @@ impl MaterializedRelayStateRead {
             return Ok(PreparedSave::Current);
         };
         let Some(room) = staging.spare(rows.bound()) else {
+            self.end_offer_of_rows();
             return Ok(PreparedSave::Rows(rows));
         };
         let sealed = self.seal_captured(&rows, room, lineage, executor).await?;
@@ -1089,6 +1090,29 @@ impl MaterializedRelayStateRead {
         let previous = self.state.offered.lock().replace(generation);
         // The file of the previous one may end here, which no reader of the offer waits for.
         drop(previous);
+    }
+
+    /// Lets go of the rows offered without a file, once this state has a newer generation. They keep
+    /// every row alive that was replaced since. A node that still comes for them describes the state
+    /// anew, as it does once a newer file replaced the one it was described.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained materialized assignment serializes snapshot publication",
+            key = "materialized state assignment and sealed revision",
+            bound = "one assignment builds or installs one monotonically selected sealed \
+                     generation"
+        )
+    )]
+    fn end_offer_of_rows(&self) {
+        let current = self.state.current_lsm.current();
+        let ended = self.state.offered.lock().take_if(|offered| {
+            matches!(offered.contents, OfferedContents::Rows(_))
+                && offered.descriptor.revision != current
+        });
+        // The replaced rows are freed here, which no reader of the offer waits for.
+        drop(ended);
     }
 
     /// Describes a generation of this state that is newer than `after_revision` to another node, or

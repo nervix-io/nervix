@@ -569,6 +569,42 @@ async fn rows_saved_while_the_staging_area_is_full_are_the_bytes_of_their_file()
     }
 }
 
+/// Rows described to another node without a file stay at hand for it only until the relay saves
+/// newer ones, so they never keep replaced rows alive for longer than one save takes to come.
+#[nervix_primitives::test]
+async fn rows_described_without_a_file_are_kept_until_newer_ones_are_saved() {
+    let node = SavingNode::with_mebibytes(1);
+    let _held = node.fill().await;
+    let mut relay = relay_of_one_row(1);
+    let described = relay
+        .read()
+        .describe_after(&node.executor, &node.staging, None)
+        .await
+        .assured("one row is described")
+        .assured("the other node holds nothing yet");
+    let revision = CheckpointRevision::new(described.lineage, described.revision);
+
+    node.save(relay.read(), CopySelection::Newer).await;
+    let offered = relay
+        .read()
+        .offered_at(revision, &node.executor)
+        .await
+        .assured("the described rows are encoded again")
+        .assured("a save of the same rows leaves them to the node that was told of them");
+    assert_eq!(offered.length, described.length);
+    assert!(matches!(offered.source, OfferedSource::Rows(_)));
+    drop(offered);
+
+    relay
+        .update_last_by_timestamp(&None, row(2, 2, 2))
+        .assured("current assignment");
+    node.save(relay.read(), CopySelection::Newer).await;
+    assert!(
+        relay.read().state.offered.lock().is_none(),
+        "a save of newer rows lets go of the described ones"
+    );
+}
+
 /// A stored copy names the assignment its rows were captured under, and the next owner of a moved
 /// relay refuses the copy of an earlier one. A move's save therefore replaces the copy of the same
 /// revision, which a periodic save keeps.
@@ -667,10 +703,8 @@ async fn a_save_is_given_the_room_of_a_copy_another_relay_keeps() {
     .expect("nothing holds the first save back")
     .assured("the first save succeeds")
     .assured("the first relay holds an unsaved revision");
-    let revision = nervix_models::CheckpointRevision::new(
-        kept.descriptor.lineage,
-        kept.descriptor.revision,
-    );
+    let revision =
+        nervix_models::CheckpointRevision::new(kept.descriptor.lineage, kept.descriptor.revision);
     drop(kept);
     assert!(
         first.read().sealed_at(revision).is_some(),
@@ -865,6 +899,7 @@ fn deloxide_materialized_publications() {
     materialized_branch_eviction_withdraws_its_record_before_recreation();
     each_materialized_relay_installs_its_branch_owner_in_the_same_routing_epoch();
     bolero_materialized_sequences_preserve_selection_lifetimes_and_complete_snapshots();
+    a_save_is_given_the_room_of_a_copy_another_relay_keeps();
 }
 
 #[cfg(feature = "shuttle")]

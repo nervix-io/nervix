@@ -387,6 +387,7 @@ test: tests-deps build-client-jvm-tests build-client-ruby build-client-c-suites
         nervix-primitives
         nervix-rate-limit
         nervix-relay-channel
+        nervix-staging-room
         nervix-storage-keys
         nervix-tls
         nervix-scenarios
@@ -417,6 +418,7 @@ test: tests-deps build-client-jvm-tests build-client-ruby build-client-c-suites
         --package nervix-paced-simulation \
         --package nervix-rate-limit \
         --package nervix-relay-channel \
+        --package nervix-staging-room \
         --package nervix-storage-keys \
         --package nervix-tls \
         --package nervix-wasm
@@ -3295,6 +3297,7 @@ test-coverage-binaries-targets: tests-deps
         nervix-primitives
         nervix-rate-limit
         nervix-relay-channel
+        nervix-staging-room
         nervix-storage-keys
         nervix-tls
         nervix-scenarios
@@ -3345,6 +3348,7 @@ test-coverage-binaries-targets: tests-deps
         --package nervix-paced-simulation \
         --package nervix-rate-limit \
         --package nervix-relay-channel \
+        --package nervix-staging-room \
         --package nervix-storage-keys \
         --package nervix-tls \
         --package nervix-wasm
