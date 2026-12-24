@@ -66,7 +66,7 @@ use super::{
     BranchKey, BranchRegistry, BranchSnapshotEntry, CheckpointLineageHandle, NodeSave,
     PersistedRuntimeStateEntry, RelayPartitioning, Runtime,
     branch_lru_state::{BranchLruSnapshotError, encode_branch_lru_snapshot},
-    partition_claims::{ForgetPage, PartitionClaimError, UnitPartitionTransition},
+    partition_claims::{ForgetAwaitedBy, ForgetPage, PartitionClaimError, UnitPartitionTransition},
     partition_holdings::HoldingsTracker,
 };
 use crate::{
@@ -1951,7 +1951,8 @@ impl Runtime {
             return Ok(FormerPartitionForget::Withheld);
         }
         let claim = service.claim_from(holder);
-        self.request_partition_forget(&claim, &ForgetPage::of(key, holder))
+        let page = ForgetPage::of(key, holder);
+        self.request_partition_forget(&claim, &page, ForgetAwaitedBy::Transition)
             .await?;
         if let Some(owner) = service.owner.lock().await.as_mut()
             && let Some(entry) = owner.table.branches.get_mut(key)

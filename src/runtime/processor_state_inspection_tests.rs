@@ -493,6 +493,7 @@ fn selecting_unit(branch: ProcessorBranchTask, restore_pending: bool) -> Schedul
         commands,
         reads,
         change_turn: crate::runtime::state_change::ChangeTurn::default(),
+        claim_turn: crate::runtime::partition_holdings::ClaimStepTurn::default(),
         held_rows,
         task,
     }

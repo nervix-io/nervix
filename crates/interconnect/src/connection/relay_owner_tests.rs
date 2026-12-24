@@ -1416,14 +1416,17 @@ fn shuttle_a_requested_relay_rebind_waits_for_the_peer_to_return() {
                 let slot_retired = CancellationToken::new();
                 let admission_closed = CancellationToken::new();
                 let connection_closed = CancellationToken::new();
-                wait_for_outbound_connection_end(
+                let streams_refused = CancellationToken::new();
+                let end = wait_for_outbound_connection_end(
                     &binding_request,
                     observed_return.cancelled(),
                     &slot_retired,
                     &admission_closed,
                     &connection_closed,
+                    &streams_refused,
                 )
                 .await;
+                assert_eq!(end, OutboundConnectionEnd::Retired);
                 assert!(
                     binding_request.is_cancelled() && observed_return.is_cancelled(),
                     "the outbound wait ended before a rebind request and the peer's return"
