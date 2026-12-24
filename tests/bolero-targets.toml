@@ -4631,6 +4631,36 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/nervix-vm/src/__fuzz__/conversion__tests__decimal__bolero_decimal_casts_and_exact_text_match_a_digit_reference/corpus"
+domain_version = 1
+features = []
+id = "vm-conversion-decimal"
+invariant = "Valid decimal text and casts between either decimal storage width, every integer type, F32, F64 and STRING agree with independent digit and float references. Exact text and rescaling refuse excess nonzero digits, finite floats round at the target scale with halves away from zero, the closest float is checked bit for bit, and successful canonical text and failed or absent lanes preserve their shape."
+manifest = "Cargo.toml"
+max_input_bytes = 512
+package = "nervix-vm"
+random_iterations = 256
+source = "crates/nervix-vm/src/conversion_decimal_tests.rs"
+test = "conversion::tests::decimal::bolero_decimal_casts_and_exact_text_match_a_digit_reference"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/nervix-vm/src/__fuzz__/conversion__tests__decimal__bolero_malformed_decimal_text_is_refused/corpus"
+domain_version = 1
+features = []
+id = "vm-conversion-malformed-decimal-text"
+invariant = "Decimal PARSE refuses malformed text outside an independent pattern, including exponents, missing digits around the point, separators, whitespace and special float spellings. The failed row is null with an unreadable-text reason, and an input null does not fail."
+manifest = "Cargo.toml"
+max_input_bytes = 512
+package = "nervix-vm"
+random_iterations = 256
+source = "crates/nervix-vm/src/conversion_decimal_tests.rs"
+test = "conversion::tests::decimal::bolero_malformed_decimal_text_is_refused"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/nervix-vm/src/__fuzz__/conversion__tests__bolero_integer_text_reads_match_an_independent_reader/corpus"
 domain_version = 1
 features = []
