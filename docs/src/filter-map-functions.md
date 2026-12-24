@@ -222,6 +222,9 @@ the failed operation, and the message then takes its context's error handling:
   never holds it.
 - A failure in a session subscription's `WHERE` skips the record, and the session is told how many
   records the filter skipped.
+- A failure in the `WHERE` of `SHOW ... STATE` leaves the row out of the page. In the `WHERE` of
+  `DELETE ... STATE` it keeps every row of the row's branch: other branches go on, and the reply
+  names the branch by its fingerprint.
 - Inferencer `INPUTS` mappings fail before a route is selected and are offered to no error arm.
   Keep expressions that can fail out of them, or guard them with a conditional, a tolerant conversion, or
   `TRY_JSON_VALUE`.
