@@ -3,7 +3,8 @@
 //! Layer: test harness, outside the product layer order.
 //!
 //! - **Owns.** Retaining one armed accept failure until its selected listener acknowledges it.
-//! - **Depends on.** Execution-sensitive TCP listeners and watch channels.
+//! - **Depends on.** TCP listeners and watch channels from `nervix-primitives`, the listener's
+//!   accept error and `error-stack`.
 //! - **Must not know.** Product configuration, Plexus, graph ownership, or host runtime state.
 
 #![cfg_attr(
