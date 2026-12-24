@@ -15,6 +15,8 @@
 
 use std::{collections::BTreeSet, num::NonZeroUsize};
 
+#[cfg(test)]
+mod counted_ahead_tests;
 mod counted_view;
 mod expiry;
 #[cfg(test)]

@@ -24,6 +24,9 @@ use ahash::HashMap;
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::Schema as ArrowSchema;
+use nervix_interconnect::{
+    BranchOwnershipAnswer, BranchOwnershipResponse, BranchTableEntryWire, BranchTableStanding,
+};
 use nervix_models::{
     Assignment, AssignmentTarget, AssignmentTargetScope, ClusterNodeIdentity,
     ClusterNodeIncarnation, ClusterNodeName, CreateParametrizer, CreateSchema, DomainConfig,
@@ -527,7 +530,8 @@ pub(super) async fn attach_loopback_cluster_over(
 }
 
 /// The owner of a partition on another node, which takes every question about its branches and
-/// answers none, as an owner does that is itself held up while its connection stays alive.
+/// answers none, as an owner does that is itself held up while its connection stays alive. It
+/// answers the questions for its table once a test gives it one.
 pub(super) struct SilentOwner {
     pub(super) node: ClusterNodeName,
     /// The transport of the node beside the owner, which hears of the owner's departure.
@@ -535,6 +539,8 @@ pub(super) struct SilentOwner {
     /// Kept so that the owner's listener stays up for as long as the test runs.
     _transport: Transport,
     asked: watch::Receiver<bool>,
+    /// The whole table, as every question for it is answered.
+    table: watch::Sender<Option<BranchOwnershipAnswer>>,
 }
 
 impl SilentOwner {
@@ -554,11 +560,23 @@ impl SilentOwner {
                 },
             )
             .expect("the owner registers its handler for decisions once");
+        let (table, answers) = watch::channel(None::<BranchOwnershipAnswer>);
         transport
             .register_handler::<nervix_interconnect::BranchTablePageRequest, _, _>(
                 move |_context, _request| {
                     asking_for_table.send_replace(true);
-                    std::future::pending()
+                    let mut answers = answers.clone();
+                    async move {
+                        let table = match answers.wait_for(Option::is_some).await {
+                            Ok(table) => table.clone(),
+                            Err(_) => None,
+                        };
+                        match table {
+                            Some(table) => BranchOwnershipResponse { result: Ok(table) },
+                            // The test ended without a table.
+                            None => std::future::pending().await,
+                        }
+                    }
                 },
             )
             .expect("the owner registers its handler for its table once");
@@ -570,7 +588,31 @@ impl SilentOwner {
             local,
             _transport: transport,
             asked,
+            table,
         }
+    }
+
+    /// Has the owner answer every question for its table from now on, the ones it has taken already
+    /// included: its table is at `version` and holds `branches`.
+    pub(super) fn answer_with(
+        &self,
+        version: u64,
+        branches: impl IntoIterator<Item = (BranchKey, u64)>,
+    ) {
+        let mut entries = Vec::new();
+        for (key, incarnation) in branches {
+            entries.push(BranchTableEntryWire {
+                key: BranchKey::to_remote_key(&Some(key)),
+                incarnation,
+                standing: BranchTableStanding::Living,
+            });
+        }
+        let total = u64::try_from(entries.len()).expect("a test table has few branches");
+        self.table.send_replace(Some(BranchOwnershipAnswer::Table {
+            version,
+            total,
+            entries,
+        }));
     }
 
     /// Waits until this owner was asked about a branch.

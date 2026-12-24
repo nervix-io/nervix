@@ -1,10 +1,11 @@
-//! A processor unit that still holds records ends when it is told to stop, whether or not the
-//! owner of its partition can still be asked about their branches.
+//! A processor unit asks the owner of its partition about a branch that this node does not know,
+//! and ends when it is told to stop, whether or not that owner can still be asked.
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** Tests of the unit's supervisor loop with records in front of it whose domain's plan
-//!   left the node, or whose partition's owner does not answer.
+//! - **Owns.** Tests of the unit's supervisor loop with records in front of it whose branch no table
+//!   on the node has named, whose domain's plan left the node, or whose partition's owner does not
+//!   answer.
 //! - **Depends on.** The window fixture of the processor restore tests, the production supervisor
 //!   loop, the node's branch tables and a loopback interconnect.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
@@ -17,7 +18,7 @@
 use futures_util::FutureExt as _;
 
 use super::*;
-use crate::runtime::{RuntimeEvent, test_fixtures::SilentOwner};
+use crate::runtime::{RuntimeEvent, branch_work::WorkOrigin, test_fixtures::SilentOwner};
 
 /// Takes the execution of `domain` from the node, as a teardown does before it stops the domain's
 /// units: from then on the node no longer knows who owns the domain's partitions, and still holds
@@ -39,6 +40,27 @@ async fn queue_record(
     let (acks, completion) = AckSet::root();
     input
         .broadcast(fixture.input_batch(branch, latency, acks))
+        .await
+        .expect("the record queues in front of the unit");
+    completion
+}
+
+/// Queues one record that this node counts in `branch`'s lifetime `incarnation`, which no table on
+/// it has named yet, and returns what its source learns of it.
+async fn queue_record_ahead(
+    fixture: &OpenWindowFixture,
+    input: &RelayBroadcast<RelayRecordBatch>,
+    partition: &TestBranchPartition,
+    branch: &Option<BranchKey>,
+    incarnation: u64,
+) -> AckCompletion {
+    let (acks, completion) = AckSet::root();
+    let mut batch = fixture.input_batch(branch, 10, acks);
+    let key = branch.as_ref().expect("the fixture's branches have keys");
+    let count = partition.count_ahead(key, incarnation);
+    batch.acks.count_in(count.carry_on(WorkOrigin::Accepted));
+    input
+        .broadcast(batch)
         .await
         .expect("the record queues in front of the unit");
     completion
@@ -131,6 +153,88 @@ async fn a_unit_told_to_stop_while_its_partitions_owner_does_not_answer_ends() {
         AckOutcome::Ack,
         "a record whose branch the node's table names runs without its owner's answer"
     );
+    assert_refused(unnamed).await;
+    output
+        .stop(TaskStopWait::Finish { report_after: WAIT })
+        .await
+        .expect("the fixture relay owner stops");
+}
+
+/// Records can reach a unit before any table on its node names their branch, and only the owner of
+/// the partition knows then whether that branch still exists. The unit builds nothing for them until
+/// the owner has answered. Then the record of a branch that the owner's table names runs, and the
+/// record of one that is over goes back to its source.
+#[nervix_primitives::test]
+async fn a_unit_asks_about_a_branch_that_no_table_has_named_here() {
+    let fixture = OpenWindowFixture::promoted();
+    let directory = tempfile::tempdir().expect("the state directory opens");
+    let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
+    let mut owner = SilentOwner::beside(&runtime).await;
+    schedule_parametrizer(&runtime, &domain);
+    let partition = runtime.install_test_branch_partition(
+        &domain,
+        &named("by_tenant"),
+        Unit::SINGLE,
+        owner.node.clone(),
+        [],
+    );
+    let output = fixture.start_output(&runtime, &domain);
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = fixture.start(&runtime, &domain, &input, Vec::new());
+    processor.restored_lifecycle().await;
+
+    let acme = string_branch_key("tenant", "acme");
+    let globex = string_branch_key("tenant", "globex");
+    let mut created = queue_record_ahead(&fixture, &input, &partition, &acme, 7).await;
+    let over = queue_record_ahead(&fixture, &input, &partition, &globex, 6).await;
+    owner.until_asked().await;
+    let answered = created.wait_for_progress().now_or_never();
+    assert!(
+        !matches!(answered, Some(AckProgress::Complete(_))),
+        "the unit neither runs nor refuses a record before it knows about its branch, found \
+         {answered:?}"
+    );
+
+    owner.answer_with(7, [(acme.expect("the fixture's branches have keys"), 7)]);
+    assert_eq!(
+        ack_outcome(created).await,
+        AckOutcome::Ack,
+        "the record runs once the owner's table names its branch"
+    );
+    assert_refused(over).await;
+    processor.stop().await;
+    output
+        .stop(TaskStopWait::Finish { report_after: WAIT })
+        .await
+        .expect("the fixture relay owner stops");
+}
+
+/// A unit that is told to stop while it asks about such a branch does not wait for the answer. It
+/// refuses the record and ends.
+#[nervix_primitives::test]
+async fn a_unit_told_to_stop_refuses_a_record_of_a_branch_that_no_table_has_named_here() {
+    let fixture = OpenWindowFixture::promoted();
+    let directory = tempfile::tempdir().expect("the state directory opens");
+    let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
+    let mut owner = SilentOwner::beside(&runtime).await;
+    schedule_parametrizer(&runtime, &domain);
+    let partition = runtime.install_test_branch_partition(
+        &domain,
+        &named("by_tenant"),
+        Unit::SINGLE,
+        owner.node.clone(),
+        [],
+    );
+    let output = fixture.start_output(&runtime, &domain);
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = fixture.start(&runtime, &domain, &input, Vec::new());
+    processor.restored_lifecycle().await;
+
+    let acme = string_branch_key("tenant", "acme");
+    let unnamed = queue_record_ahead(&fixture, &input, &partition, &acme, 7).await;
+    owner.until_asked().await;
+    processor.stop().await;
+
     assert_refused(unnamed).await;
     output
         .stop(TaskStopWait::Finish { report_after: WAIT })

@@ -2554,19 +2554,44 @@ ordinary hand-over does.
   the relay a consumer meanwhile, and then the owner takes a hold for the batch again as it hands it
   on.
 
-So a message in motion is counted somewhere at every moment. A key that moves to another partition
-keeps its count: the view that takes the branch over takes the count over with it, and a late
-decision of the partition the key left changes nothing.
+So a message in motion is counted somewhere at every moment.
+
+**One count for several tables.** More than one table on a node can name a branch. While a key
+moves, the partition it leaves and the one that takes it over both can. So can a partition's next
+epoch, which a node prepares beside the current one until the cluster has activated it. The branch
+still has one count on the node: each view finds the one that another view has. The count keeps what
+each table says apart. The branch takes input while one of them says that it lives. It drains once
+none does and one says that it drains. It is over once no table that decides about it names it. A
+partition that released the branch decides nothing about it any more. Nor does a view that the node
+gave up because the partition has another owner or its epoch is retired. So a late decision of the
+partition the key left changes nothing. And a branch that the current epoch created after the next
+one began, with a copy of its registry, lives until the current one is retired.
 
 **Finding the count.** Only two places look for it: an entry point as it resolves a batch's key, and
 a node that takes in a batch from another node as it decodes the key the batch came with. Each reads
 two immutable publications, the node's table of [installed partitions](#publication-boundaries) and
 the partition's view. A batch between nodes names the partition it is addressed to and its branch's
-incarnation, so the receiving node does not work out where the key belongs. If its view does not
-know that incarnation yet, it reads the owner's table first. From there on the batch carries its
-hold. A branch's own parts keep the handle they took when they were created. A domain that starts
-creates the parts it restores before it publishes its schedule, so they find the partition of their
-key among the installed ones, each of which says how its parametrizer divides the keys.
+incarnation, so the receiving node does not work out where the key belongs. From there on the batch
+carries its hold.
+
+**Rows ahead of the table.** A batch can come from another node before the decision that creates its
+branch, or after the one that removes it, and the receiving node's view does not name the
+incarnation then. A partition numbers a branch by the revision of its table that creates it, and its
+owner tells every follower it reaches of a branch before anything of the branch is sent. So once the
+table has come as far as the number, the branch is over, as long as the owner reaches this node. The
+batch goes on without a hold then, and the processors ask the partition about its key. Otherwise the
+node reads the owner's table first. If the owner cannot be reached, the batch counts ahead of the
+table: the view keeps the count beside what the table says about the key, and the table that names
+the branch takes the count over. Only the owner knows whether such a branch still exists, so a
+processor takes the batch once the partition has named the branch, and not before. While the
+partition count changes, the key can still lie in another partition, which numbers its branches by
+its own table. What a table lacks says nothing then, and the owner is asked.
+
+A branch's own parts keep the handle they took when they were created. A part that is restored
+before the table that names its branch counts ahead of the table in the same way, and one whose
+branch is over starts nothing before its unit ends it. A domain that starts creates the parts it
+restores before it publishes its schedule, so they find the partition of their key among the
+installed ones, each of which says how its parametrizer divides the keys.
 
 A count hears a decision just before the view that carries it is stored. So an entry point can find
 a branch in the view whose count takes nothing new any more. It then waits for that one synchronous

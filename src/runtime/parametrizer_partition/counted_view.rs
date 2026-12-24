@@ -88,7 +88,7 @@ impl BranchViewEntry {
     }
 
     /// The key in a view installed after this one, which has no table yet.
-    fn awaiting_its_table(&self) -> Self {
+    pub(super) fn awaiting_its_table(&self) -> Self {
         let mut awaited = self.awaited.clone();
         if let Some(DecidedBranch { decision, work }) = &self.decided {
             awaited.insert(decision.incarnation, work.clone());

@@ -1989,9 +1989,10 @@ impl Runtime {
 
     /// The branch that has the rows of `remote`, received under `key`, as this node counts it.
     ///
-    /// `None` when no partition decides about the rows, or when the branch the sender knew is gone.
-    /// The first rows of a branch can arrive before the partition's decision to create it does, so
-    /// a branch this node does not know is looked up in the owner's table.
+    /// `None` when no partition decides about the rows, or when the branch the sender knew is over.
+    /// The first rows of a branch can arrive before the partition's decision to create it does. So
+    /// the owner's table is read for a branch this node does not know, and while the owner cannot
+    /// be reached, the rows count ahead of this node's table.
     async fn branch_of_received_rows(
         &self,
         remote: &RelayPayload,

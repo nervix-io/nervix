@@ -59,6 +59,14 @@ impl TestBranchPartition {
         );
     }
 
+    /// The count that rows of `key`'s branch of `incarnation` get, when they reach this node before
+    /// any table that names the branch and its owner cannot be asked.
+    pub(in crate::runtime) fn count_ahead(&self, key: &BranchKey, incarnation: u64) -> BranchWork {
+        self.service
+            .count_ahead(key, incarnation, &FormerViews::default())
+            .expect("the node goes by the view of the test partition")
+    }
+
     /// Places `key` in the partition this node owns, as its owner does for a first record of the
     /// key accepted at `at`, and publishes the decision to this node's view. Returns the branch's
     /// incarnation.
