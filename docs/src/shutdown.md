@@ -151,7 +151,9 @@ Every other wait of a shutdown has a bound of its own:
 - A publish on the wire ends when its destination answers or its client's own request deadline
   passes.
 - An acknowledgement on its way ends when the transport it is for answers or that confirmation's own
-  deadline passes, or when the node it is for took it or left the cluster.
+  deadline passes, or when the node it is for took it or left the cluster. For a Kafka position kept
+  with `OFFSET BY DOMAIN` the assigned state replicas answer. A replica that lost this node before it
+  could answer does so once the two can reach each other again.
 - Each emitter finishes what its client holds within the domain drain timeout, as a domain's stop
   gives it.
 - The release of the cordon the moves set waits for what remains of the shutdown timeout, and for
@@ -1392,8 +1394,11 @@ unanswered commit fails the acknowledgement and remains the instance's one nativ
 coordinator answers or its client gives it up; a later commit waits for that same outcome first.
 Cancelling the caller does not cancel or replace that native job. An ingestor whose process ends
 while its commit is unanswered, as a forced exit ends it, can leave the commit's outcome uncertain.
-`OFFSET BY DOMAIN` instead waits for Nervix's assigned state replicas; it commits no consumer-group
-offset on Kafka. Neither mode's commit confirmation waits for native client destruction, which runs
+`OFFSET BY DOMAIN` instead waits for Nervix's assigned state replicas, with no deadline of its own;
+it commits no consumer-group offset on Kafka. A `STOP` waits for such a commit as well. When a
+replica loses the ingestor's node before it could acknowledge the position, it acknowledges once the
+two can reach each other again, and the commit and the `STOP` go on. Neither mode's commit
+confirmation waits for native client destruction, which runs
 separately under the executor's connector semaphore.
 
 RabbitMQ `ACK PARALLEL` retains a separate admitted acknowledgement root for each delivery through
@@ -1728,6 +1733,11 @@ stream immediately. A partially received or cancelled conversion never publishes
 acknowledges its revision. Native conversion checks cancellation between entries and before
 publication; the replica's assignment token still fences installation if ownership changed.
 
+A replica that has to acknowledge a copy to an owner that left the cluster waits for the owner's
+return, whatever kind of state it copies. Telling its replica task to stop ends that wait at once,
+and so does the end of the task. An owner that never returns therefore holds up neither a `STOP` nor
+the node's own stop.
+
 Consensus stops Raft and then waits for its storage to reach an idle barrier, which proves every
 earlier durable write has returned and released the store, before its dedicated database handle is
 dropped. The runtime database is released separately after the services that hold its
@@ -1992,11 +2002,13 @@ execution runs, including a domain the failed attempt had already brought to the
 The background installation supervisor retries an application that failed on this node on the
 admission loop's half-second cadence without requiring another committed change. When this node did
 its part and another node did not, the supervisor retries nothing and
-[waits for the other node's part](./command-completion.md#waiting-for-another-nodes-part). Schedule
-and domain updates wake both waits immediately, and each attempt reads the current admitted state.
-This also recovers from a transient construction refusal after catch-up. A successful application
-waits for the next update; shutdown cancels a pending wait. The retry does not advance the domain's
-start generation or reissue its commands.
+[waits for the other node's part](./command-completion.md#waiting-for-another-nodes-part). It also
+retries no revision whose Models do not build into a graph, which
+[waits for the next change](./control-plane.md#the-registry-view). Schedule and domain updates end
+every such wait immediately, and each attempt reads the current admitted state. This also recovers
+from a transient construction refusal after catch-up. A successful application waits for the next
+update; shutdown cancels a pending wait. The retry does not advance the domain's start generation or
+reissue its commands.
 
 Until admission succeeds, the node is live but inert with respect to ownership. Its public listeners and
 its interconnect answer requests, which keeps configured listening entities available on every live
@@ -2364,7 +2376,8 @@ their roots resolved to. See
 [Metrics And Observability](./metrics-and-observability.md).
 
 The health endpoints do not describe shutdown. `/livez` answers while the process is alive, and
-`/readyz` reports whether the node currently knows a leader. Neither turns negative when the node
+`/readyz` reports whether the node has loaded the committed graphs since it started and currently
+knows a leader. Neither turns negative when the node
 starts terminating, so an orchestrator that removes endpoints on readiness failure will not remove a
 stopping node on that signal alone. Closing the public listeners in the stop-admission phase is what
 ends client traffic.

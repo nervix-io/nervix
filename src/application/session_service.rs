@@ -59,6 +59,7 @@ use super::{
     configured_choices::{ConfiguredChoices, ConfiguredQuery},
     describe_output::placement_runtime_node_ref_suggestions,
     model_mutation::command_error,
+    observability_http::ObservedNode,
     resource::{
         ResourceUploadExecutions, completed_resource_version_suggestions,
         resource_named_before_version, resource_ref_suggestions, resource_version_suggestions,
@@ -294,6 +295,18 @@ pub(in crate::application) struct SessionServiceInner {
     pub(in crate::application) restore_archives: ServerRestoreArchives,
     /// Seals the state inspection continuations this node issues.
     pub(in crate::application) continuations: crate::state_inspection_cursor::ContinuationSeal,
+}
+
+impl SessionServiceInner {
+    /// What the probes of this node are answered from.
+    pub(in crate::application) fn observed_node(&self) -> ObservedNode {
+        ObservedNode {
+            consensus: self.consensus.observer(),
+            initialization: self.initialization.clone(),
+            runtime_admission: self.runtime_admission.clone(),
+            runtime: self.runtime.clone(),
+        }
+    }
 }
 
 pub(in crate::application) fn error_response(

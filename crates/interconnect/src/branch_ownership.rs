@@ -15,6 +15,7 @@ use nervix_models::{
     RemoteBranchKey, Timestamp, Unit,
 };
 use rkyv::{Archive, Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::{InterconnectRequest, PoolClass, RemoteOperationFailure, RequestSubquota};
 
@@ -140,6 +141,27 @@ impl BranchPublicationRequest {
     }
 }
 
+/// Why a node answered a question about a partition, or its owner's news, with nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Error, Archive, Serialize, Deserialize)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "the fixed wire response classifies why a node took no part in a partition's \
+                  exchange"
+    )
+)]
+pub enum BranchExchangeRefusal {
+    /// The node could not build the committed graphs and runs none. It owns no partition and
+    /// follows none, whatever the schedule says, and asking again changes nothing until it loads
+    /// its graphs. So whoever asked goes on without it, as without a node that is down.
+    #[error("the node that answered runs no graph")]
+    RunsNoGraph,
+    /// The node runs graphs, and refused or failed this operation.
+    #[error("{0}")]
+    Operation(RemoteOperationFailure),
+}
+
 /// The table a follower holds once it took an owner's news. It names what the follower has rather
 /// than what it was sent, so an owner that reads another revision here knows what is missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, Serialize, Deserialize)]
@@ -150,7 +172,7 @@ pub struct HeldBranchTable {
 
 #[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
 pub struct BranchPublicationResponse {
-    pub result: Result<HeldBranchTable, RemoteOperationFailure>,
+    pub result: Result<HeldBranchTable, BranchExchangeRefusal>,
 }
 
 /// A follower reads one bounded page while it may hold a branch placement request open. Page
@@ -180,7 +202,7 @@ pub enum BranchOwnershipAnswer {
 
 #[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
 pub struct BranchOwnershipResponse {
-    pub result: Result<BranchOwnershipAnswer, RemoteOperationFailure>,
+    pub result: Result<BranchOwnershipAnswer, BranchExchangeRefusal>,
 }
 
 impl InterconnectRequest for BranchOwnershipRequest {
@@ -357,15 +379,32 @@ mod properties {
             ]
         }
 
-        fn refusal(&self) -> RemoteOperationFailure {
-            RemoteOperationFailure::not_ready(RemoteOperationSubject::Entity {
-                domain: self.subject().domain,
-                entity: self.unit().node,
-            })
+        fn refusals(&self) -> Vec<BranchExchangeRefusal> {
+            let owner = ClusterNodeName::parse("node-1").assured("valid node");
+            let subjects = [
+                RemoteOperationSubject::Entity {
+                    domain: self.subject().domain,
+                    entity: self.unit().node,
+                },
+                RemoteOperationSubject::moving_unit(&self.subject().domain, self.unit(), &owner),
+                RemoteOperationSubject::MovingUnit {
+                    domain: self.subject().domain,
+                    unit: self.unit(),
+                    node: owner,
+                    claimant: Some(ClusterNodeName::parse("node-2").assured("valid node")),
+                },
+            ];
+            let mut refusals = vec![BranchExchangeRefusal::RunsNoGraph];
+            for subject in subjects {
+                refusals.push(BranchExchangeRefusal::Operation(
+                    RemoteOperationFailure::not_ready(subject),
+                ));
+            }
+            refusals
         }
 
         fn held_tables(&self) -> Vec<BranchPublicationResponse> {
-            vec![
+            let mut answers = vec![
                 BranchPublicationResponse {
                     result: Ok(HeldBranchTable {
                         version: Some(self.revision),
@@ -374,14 +413,17 @@ mod properties {
                 BranchPublicationResponse {
                     result: Ok(HeldBranchTable { version: None }),
                 },
-                BranchPublicationResponse {
-                    result: Err(self.refusal()),
-                },
-            ]
+            ];
+            for refusal in self.refusals() {
+                answers.push(BranchPublicationResponse {
+                    result: Err(refusal),
+                });
+            }
+            answers
         }
 
         fn answers(&self) -> Vec<BranchOwnershipResponse> {
-            vec![
+            let mut answers = vec![
                 BranchOwnershipResponse {
                     result: Ok(BranchOwnershipAnswer::Placed {
                         incarnation: self.incarnation,
@@ -405,29 +447,13 @@ mod properties {
                         entries: self.entries(),
                     }),
                 },
-                BranchOwnershipResponse {
-                    result: Err(self.refusal()),
-                },
-                BranchOwnershipResponse {
-                    result: Err(RemoteOperationFailure::not_ready(
-                        RemoteOperationSubject::moving_unit(
-                            &self.subject().domain,
-                            self.unit(),
-                            &ClusterNodeName::parse("node-1").assured("valid node"),
-                        ),
-                    )),
-                },
-                BranchOwnershipResponse {
-                    result: Err(RemoteOperationFailure::not_ready(
-                        RemoteOperationSubject::MovingUnit {
-                            domain: self.subject().domain,
-                            unit: self.unit(),
-                            node: ClusterNodeName::parse("node-1").assured("valid node"),
-                            claimant: Some(ClusterNodeName::parse("node-2").assured("valid node")),
-                        },
-                    )),
-                },
-            ]
+            ];
+            for refusal in self.refusals() {
+                answers.push(BranchOwnershipResponse {
+                    result: Err(refusal),
+                });
+            }
+            answers
         }
     }
 

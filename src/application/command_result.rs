@@ -319,6 +319,8 @@ pub(in crate::application) struct CommandResult {
     /// What a change of a state table's rows did in each partition. A change that was cancelled
     /// or failed in some partitions reports what the others did as well.
     pub(in crate::application) state_change: Option<Box<StateChangeReport>>,
+    /// What a cluster status says of this node.
+    pub(in crate::application) cluster_status: Option<Box<nervix_models::ClusterStatus>>,
 }
 
 impl CommandResult {
@@ -341,6 +343,7 @@ impl CommandResult {
             drop_report: None,
             stop_report: None,
             state_change: None,
+            cluster_status: None,
         }
     }
 

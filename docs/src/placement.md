@@ -682,8 +682,10 @@ requirements need controls outside placement policies.
 ## Capacity At The Load Tier
 
 Only live eligible voters with a committed capability record for their current incarnation receive
-placements. Captured claims are part of the replicated schedule fence and transaction planning
-basis. A capacity change invalidates a plan captured before it.
+placements. A voter that [runs no graph](control-plane.md#a-node-that-runs-no-graph), because it
+could not build the committed ones, receives none while another voter runs graphs. Captured claims
+are part of the replicated schedule fence and transaction planning basis. A capacity change
+invalidates a plan captured before it.
 
 The sticky scheduler keeps placement policy and upstream-locality scores ahead of capacity. At its
 load tier it divides primary-unit counts and ordinary assignment load by relative capacity, then

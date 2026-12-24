@@ -141,7 +141,8 @@ Raft member removal uses the newest observed live or dead identity to fence the 
 dead identities alone never make a peer eligible for membership admission. Runtime availability can
 retain an already established health target while gossip liveness lapses, as described below.
 Placement reads neither: it counts on a member until the leader records its run lost, as
-[Judging A Run Lost](#judging-a-run-lost) describes.
+[Judging A Run Lost](#judging-a-run-lost) describes, or the member reports that it
+[runs no graph](./control-plane.md#a-node-that-runs-no-graph).
 Explicit member removal is checked against the mutation owner's effective availability, including
 that retained health target. Gossip absence can precede effective unavailability. Removal
 qualification establishes the target on both surviving voters and observes effective unavailability
@@ -1485,7 +1486,9 @@ a send that succeeds reads no link. The member leaving, the caller's stop and th
 stopping end a send under way as well as a wait between two sends, because a send waits for its
 connection for as long as that connection lives. An envelope its peer refuses with an HTTP status
 over a connection that stays goes again after the retry back-off, since nothing announces when the
-peer will take it.
+peer will take it. A replica's acknowledgement that ended because its owner left sets out again once
+the owner is back, as [Membership, Consensus, And Bulk
+Transfer](#membership-consensus-and-bulk-transfer) describes.
 
 | Failure on the way | Sent again | What clears it |
 | --- | --- | --- |
@@ -1528,17 +1531,19 @@ wait, body read, application handling, domain and relay lookup, memory wait for 
 tracking, batch decoding and admission reply. Runtime events name a branch by its fingerprint.
 
 Every relay payload names the unit of the relay its batch belongs to: the single unit of a relay
-with one owner, or the partition of a partitioned relay that owns the batch's key, as
-[Relay Partitions](relay.md#relay-partitions) describes. A producer resolves the partition once,
-when it binds the channel for a branch, and the owner routes of that relay are a table of
-one owner per unit that a schedule replaces whole. A schedule that moves one partition's owner
-retires only the channels of that partition's branches; the producers of every other partition keep
-delivering on the channels they hold, and each partition has its own routing generation that a
-forced recovery fences on its own. A node admits a routed payload only for a unit it owns: the
-receiver refuses one addressed to a unit it does not own as owned elsewhere, and once it has decoded
-the key it refuses, as `RemoteRelayDecodeError::Unit`, a payload whose key lands in a partition other
-than the one the payload names. A subscription or consumer payload carries the unit of the
-partition owner that fanned it out.
+with one owner, or the partition of a partitioned relay that owns the batch's key, as [Relay
+Partitions](relay.md#relay-partitions) describes. A producer resolves the partition once, when it
+binds the channel for a branch, and the owner routes of that relay are a table of one owner per unit
+that a schedule replaces whole. The table keeps the committed runtime revision that installed it,
+and every payload sent to a unit's owner along it names that revision; see [Cancellation And Branch
+Changes](#cancellation-and-branch-changes). A schedule that moves one partition's owner retires only
+the channels of that partition's branches; the producers of every other partition keep delivering on
+the channels they hold, and each partition has its own routing generation that a forced recovery
+fences on its own. A node admits a payload sent to a unit's owner only for a unit it owns. Once it
+has installed the route such a payload followed, the receiver refuses one for a unit another node
+owns. Once it has decoded the key it refuses, as `RemoteRelayDecodeError::Unit`, a payload whose key
+lands in a partition other than the one the payload names. A subscription or consumer payload
+carries the unit of the partition owner that fanned it out.
 
 For fan-out, the source encodes an Arrow batch once and shares those immutable encoded bytes across
 destinations and transport retries. Delivery metadata, admission state, and attached record
@@ -1854,9 +1859,9 @@ ingestor `ACK TIMEOUT` multiple chances to observe progress. Record storage wait
 delivery's body is encoded, as [Held Deliveries](#held-deliveries) describes; refusing it is typed
 and occurs before the delivery is sent. Cancellation before admission resolves every held share
 negatively and returns its position, except that a delivery a route change carries on to the
-unit's new owner before it reached its former one releases its held shares and leaves its rows'
-acknowledgements to that next delivery. Completion of the last record returns the delivery storage
-and its charge.
+unit's new owner, because its former one never admitted it, releases its held shares and leaves its
+rows' acknowledgements to that next delivery. Completion of the last record returns the delivery
+storage and its charge.
 
 The receiver charges a batch's watches in the grant's one charge, together with everything else the
 delivery needs of the relay budget, and takes that charge while the delivery holds nothing there.
@@ -2222,11 +2227,7 @@ waits until the installation retires its channel, until membership lists the for
 again, as a voter that returns within the failover grace keeps its work, or until its admission
 bound passes. Its producer then delivers the rows to the unit's owner on the current route, which is
 the returned owner when the route never changed, and only the admission bound or this node's own stop
-fails them. Each node installs the replacement route independently. When an ingress batch reaches
-the replacement before its installation and the local route still names a member the transport has
-removed, the receiver holds the batch under its existing grant while the replacement installs. It
-admits the batch once it owns the unit, within the delivery's admission bound and while the sender
-keeps the delivery open. A route that names a different live owner is refused.
+fails them.
 
 A node that stops awaits no such route: when every node stops, failover publishes none,
 and the node's save would wait for it without end. Once the
@@ -2245,10 +2246,38 @@ placement acts on for a run recorded lost. It gives its channel position and dis
 so the installer never waits for an owner the cluster replaced and this node cannot reach, and its
 cancellation guard goes on cancelling it on the former owner in the background. A former owner this
 node still reaches answers as before. An admitted result keeps the receiver's record-ACK
-obligation; an unconfirmed or cancelled delivery fails its held record ACKs for ingestor retry, with
-possible replay duplicates. No transport message or automatic replay contract changes. The installer
-publishes successor routes only after completing the local swap, so another dispatch cannot open a
-fresh channel toward a preceding consumer while that fence is held.
+obligation. A confirmed cancellation says that the former owner admitted none of the rows and no
+longer can, so it is not a failure of the rows: their producer delivers them again to the unit's
+owner on the published route, exactly as it does the rows of a delivery that never reached the
+former owner. A live owner that [runs no graph](./control-plane.md#a-node-that-runs-no-graph) gives
+back everything it was sent this way. Only an unconfirmed delivery fails its held record ACKs for
+ingestor retry, with possible replay duplicates. The automatic replay contract does not change. The
+installer publishes successor routes only after completing the local swap, so another dispatch
+cannot open a fresh channel toward a preceding consumer while that fence is held.
+
+Each node installs a route change independently, so an ingress batch can reach a unit's new owner
+before that node has installed the change. The batch's ingress route therefore names the committed
+runtime revision that installed the route its sender followed, and the receiver looks at the
+revision that installed its own owner table and at the newest one it has applied in full:
+
+- While neither reaches the sender's, the receiver is the node behind. It holds the batch under its
+  existing grant while the change installs, and admits it once it owns the unit, within the
+  delivery's admission bound and while the sender keeps the delivery open.
+- While its own route names a member the transport has removed, it holds the batch in the same way,
+  because the failover that replaces that member is still to come.
+- Otherwise a route that names a different live owner refuses the batch at once. The sender is the
+  node behind, and a batch held for it would keep it from installing the change that ends the
+  delivery.
+
+The first hold always waits for a node that has yet to install the revision the batch names, while
+every delivery that node still has on its way names an earlier one, so two such holds never wait for
+each other. Full buffers can still tie a hold to a longer wait, whichever rule holds the batch: the
+receiver's swap first waits for the deliveries that took their dispatch permits before it, and one
+of them can wait for room that only the held batch's sender frees. That swap then ends at
+`ENTITY_GATE_DEADLINE` and is tried again, and the hold ends with the delivery's admission bound.
+[Relay Capacity 02](https://app.clickup.com/t/86bd1z226) removes this wait, because no delivery then
+holds a dispatch permit while it waits. A route no committed revision installed names none, and its
+receiver has nothing to wait for.
 
 ### Consumers That Leave The Receiver
 
@@ -2320,6 +2349,15 @@ and stays behind, so it gets the table once it is back: with the owner's next an
 nothing else happens, with the owner's next expiry scan or snapshot, whichever comes first. A follower
 that fails does not keep the news from the others. An owner that restarted or took the partition over
 has a confirmation from nobody, so each follower gets the complete table before any single change.
+
+A live node may hold no part of the partition although the schedule names it, because it [could not
+build the committed graphs](control-plane.md#a-node-that-runs-no-graph) and runs none. It answers the
+owner's news, and every question about a partition, with a typed refusal that says so, for as long
+as its own progress record does. A refusal of any other node says nothing about the time to come, so
+whoever got it asks again. The owner waits for no follower that runs no graph, as for none out of
+reach. It goes on telling such a follower of every change, and looks with each expiry scan or
+snapshot whether the follower runs graphs by now. A follower that does gets the complete table then,
+unless it has read that table by itself and lacks only the change.
 
 The owner stores its registry before it sends a complete table, because a follower gives up the state
 of every branch the table no longer names. The follower then reads bounded pages from the owner's
@@ -2678,10 +2716,10 @@ while that node holds admitted work, and requests a separate confirming force-fl
 all nodes appear quiet. The leader sends a management-class capture request with its coordination
 identity and applied cut revision to the scheduled primary of every placement whose state the
 archive captures, and for a `WITHOUT PAUSE` capture, whose schedule may move, to every other live
-node too, then reads each node's management-class inventory of staged sections. A cut refuses
-before it sends a request when the cluster does not report one of those nodes live, or when the
-schedule places an entity whose state the archive captures on no node, so a scheduled owner is
-never silently left out of an archive. A capture request's deadline is the remaining
+node that runs graphs too, then reads each node's management-class inventory of staged sections. A
+cut refuses before it sends a request when the cluster does not report one of those nodes live, or
+when the schedule places an entity whose state the archive captures on no node, so a scheduled owner
+is never silently left out of an archive. A capture request's deadline is the remaining
 budget of the domain's cut rather than a fixed request deadline, because an owner stages its share of
 the domain's state before it answers; a `WITHOUT PAUSE` capture takes the default cut budget. A
 receiver waits for its state machine to apply that revision, with no bound of its own because the
@@ -2892,9 +2930,10 @@ unknown is reported as such rather than treated as newly confirmed.
 A replica acknowledges a branch-state checkpoint — WASM guest state, deduplicator and window state,
 and the branch lifecycle that names the branches — only after it has written the checkpoint to its
 own stable storage and synchronized it, never on receipt. A replica that already holds the announced
-revision, or a newer one, synchronizes and acknowledges what it holds again, so an acknowledgement
-lost in transit is replaced by the next announcement instead of stranding the owner. A node without
-stable storage acknowledges nothing. The owner of a WASM processor branch releases the ingestor
+revision, or a newer one, synchronizes and acknowledges what it holds again. An acknowledgement that
+ended because the owner left sets out again once the owner is back, so the owner learns of the copy
+without another announcement. A node without stable storage acknowledges nothing.
+The owner of a WASM processor branch releases the ingestor
 acknowledgements a guest checkpoint covers only once every replica the committed schedule assigns
 has acknowledged that checkpoint's revision; a replica that is unreachable, lagging, or failing to
 install stops those acknowledgements from being released rather than letting them through, until it
@@ -3030,6 +3069,16 @@ while the entity's branches change; a round it alone starts asks for the lifecyc
 catalog only when the replica lacks what the offer names. The branch states of an entity share the
 readiness of its lifecycle placement.
 
+A replica tells the owner which copy it holds in a `StateReplicationAck`, for every kind of state
+through `Runtime::acknowledge_replica_copy`. The dispatcher sends it until the owner takes it or
+membership drops the owner. An owner that was dropped still needs it: the owner offers a revision
+once, and a Kafka offset commit waits for this very answer before the owner has a newer revision to
+offer. So the replica acknowledges again once membership lists the owner as live, and names the
+newest revision it holds then instead of the one the owner missed. Membership wakes that wait, and no
+timer runs. It ends when the replica's task is told to stop or ends, as it does when the schedule
+gives the state another owner. An acknowledgement that arrives twice or late changes nothing, because
+the owner keeps the highest revision each replica reported.
+
 The owner publishes an empty final window checkpoint when it evicts a window branch, unless a later
 lifetime of the key published the checkpoint ([The lifetimes of a branch
 key](./data-plane-concurrency.md#the-lifetimes-of-a-branch-key)). A replica that installs that
@@ -3075,15 +3124,14 @@ The receiver stages bounded chunks, releases the response stream at EOF, verifie
 and digest, and decodes current archived entries directly into a new table under admitted CPU
 work. Cancellation is checked between file blocks and native entries. Only complete conversion
 reaches the replica's assignment-token installation barrier; a promoted or replaced assignment
-rejects a delayed transfer. The replica acknowledges its installed revision afterward. Kafka
-commit and reset waits use the native bulk operation's thirty-second budget. The owner
-therefore accepts a replica that completes this checkpoint after a small Commands response budget;
-an absent acknowledgement still ends the commit at the operation deadline. Transfer and admission
+rejects a delayed transfer. The replica acknowledges its installed revision afterward. A Kafka
+commit or reset waits for that acknowledgement without a deadline of its own, so a replica that
+needs long for a large checkpoint costs the commit latency, never failure. Transfer and admission
 failures preserve their typed causes in the replica diagnostic and retry on a later round.
-Every successful poll also repeats the replica's held revision when the checkpoint is unchanged,
-so a lost acknowledgement does not strand the owner's quorum wait or require another transfer.
+A round that finds the checkpoint unchanged acknowledges the held revision again without another
+transfer, and so does an acknowledgement that sets out again once the owner is back.
 The replica checks its installation assignment before reporting that revision; promotion or
-replacement fences a retained poll's acknowledgement as well as its delayed installation.
+replacement fences a retained task's acknowledgement as well as its delayed installation.
 Debug checkpoint events identify encoding, receive and installation boundaries by placement and
 revision, with declared byte length once known. Their timestamps distinguish encoding, transfer
 and conversion delays without logging checkpoint payloads or partition offsets.
@@ -3803,7 +3851,8 @@ that peer. Revision progress requests remain bound to the reported incarnation.
 Application progress is one record per process incarnation: the authoritative revision it applied,
 the runtime revisions it prepared and made ready, the runtime revision through which its
 domain clocks match the committed ones, the newest runtime revision it failed to prepare with
-the reason it rendered, and the latest installation of its HTTPS listener. A phase is absent until
+the reason it rendered, the latest installation of its HTTPS listener, and, until it prepares its
+first revision, the newest runtime revision whose graphs it could not build. A phase is absent until
 the incarnation reaches a revision in it and only advances, and a new incarnation starts with every
 phase absent and no installation. A failure holds until the incarnation prepares that revision or a
 later one, and a failure of an earlier revision never replaces a later one. An installation of a

@@ -2763,7 +2763,8 @@ node_listener_probe="
     wget -q -T 3 -O /dev/null \"http://\$1:47420/console/\"
 "
 
-# Requires every listener of HOSTNAME to answer and its /readyz to report a known leader.
+# Requires every listener of HOSTNAME to answer and its /readyz to report it ready: it knows a leader
+# and has loaded the committed graphs.
 probe_node() {
     local hostname="$1"
     helper_request probe sh -eu -c "${node_listener_probe}

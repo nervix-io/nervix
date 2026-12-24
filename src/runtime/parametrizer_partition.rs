@@ -42,11 +42,12 @@ use error_stack::{Report, ResultExt as _};
 use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
 use meticulous::OptionExt as _;
 use nervix_interconnect::{
-    BranchActivitySource, BranchDecisionChange, BranchDecisionKind, BranchOwnershipAnswer,
-    BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject, BranchPlaceMode,
-    BranchPublicationRequest, BranchTableEntryWire, BranchTablePageRequest, BranchTablePublication,
-    HeldBranchTable, PartitionClaimOutcome, PartitionClaimStep, PartitionClaimSubject, PoolClass,
-    ReleasedBranch, ReleasedKey, RemoteOperationFailure, RemoteOperationSubject, RuntimeStateKind,
+    BranchActivitySource, BranchDecisionChange, BranchDecisionKind, BranchExchangeRefusal,
+    BranchOwnershipAnswer, BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject,
+    BranchPlaceMode, BranchPublicationRequest, BranchTableEntryWire, BranchTablePageRequest,
+    BranchTablePublication, HeldBranchTable, PartitionClaimOutcome, PartitionClaimStep,
+    PartitionClaimSubject, PoolClass, ReleasedBranch, ReleasedKey, RemoteOperationFailure,
+    RemoteOperationSubject, RuntimeStateKind,
 };
 use nervix_models::{
     ClusterNodeName, DomainName, DomainNodeRef, DomainNodeUnitRef, HolderStart, ModelKind,
@@ -1061,12 +1062,26 @@ pub(super) enum BranchOwnershipError {
     Request,
     #[error("the partition owner refused the request: {0}")]
     Refused(RemoteOperationFailure),
+    /// The owner's node is alive, and could not build the committed graphs. It answers for no
+    /// partition until it loads its graphs, or the schedule names another owner.
+    #[error("the partition owner runs no graph")]
+    OwnerRunsNoGraph,
     #[error("the partition owner returned an unexpected answer")]
     UnexpectedAnswer,
     #[error("the move that asked for the partition's registry has ended")]
     MoveEnded,
     #[error("this node's table of the partition does not name the branch")]
     Unnamed,
+}
+
+impl From<BranchExchangeRefusal> for BranchOwnershipError {
+    /// What the refusal of a partition's owner means to the node that asked it.
+    fn from(refusal: BranchExchangeRefusal) -> Self {
+        match refusal {
+            BranchExchangeRefusal::RunsNoGraph => Self::OwnerRunsNoGraph,
+            BranchExchangeRefusal::Operation(failure) => Self::Refused(failure),
+        }
+    }
 }
 
 fn partition_key(subject: &BranchPartitionSubject) -> DomainNodeUnitRef {
@@ -1606,16 +1621,17 @@ impl Runtime {
                 .load_full()
                 .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))?;
             let result = if dispatcher.local_node_id() == &owner {
-                self.answer_branch_table_page(request).result
+                self.answer_branch_table_page(&request)
+                    .map_err(BranchOwnershipError::Refused)
             } else {
                 dispatcher
                     .request(&owner, request)
                     .await
                     .change_context(BranchOwnershipError::Request)?
                     .result
+                    .map_err(BranchOwnershipError::from)
             };
-            let answer =
-                result.map_err(|failure| Report::new(BranchOwnershipError::Refused(failure)))?;
+            let answer = result.map_err(Report::new)?;
             if self.branch_partition_owner(subject)? != owner {
                 return Err(Report::new(BranchOwnershipError::Unavailable));
             }
@@ -1687,14 +1703,16 @@ impl Runtime {
         let result = if owner_local {
             self.answer_branch_ownership(dispatcher.local_node_id(), request)
                 .await
+                .map_err(BranchOwnershipError::Refused)
         } else {
             dispatcher
                 .request(&owner, request)
                 .await
                 .change_context(BranchOwnershipError::Request)?
                 .result
+                .map_err(BranchOwnershipError::from)
         };
-        let answer = result.map_err(|failure| Report::new(BranchOwnershipError::Refused(failure)));
+        let answer = result.map_err(Report::new);
         if let (Some(started), Ok(_)) = (place_started, &answer) {
             tracing::debug!(
                 owner_local,

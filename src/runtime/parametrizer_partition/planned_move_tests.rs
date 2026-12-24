@@ -31,9 +31,10 @@ use std::{
 use futures_util::{future::join, poll};
 use nervix_execution::Executor;
 use nervix_interconnect::{
-    BranchActivitySource, BranchClaimRequest, BranchPlaceMode, BranchPublicationResponse,
-    EntityGatePurpose, HandoffRelease, OwnershipHandoffSelection, PartitionTransitionAnswer,
-    PartitionTransitionRequest, PartitionTransitionResponse, RequestError, Transport,
+    BranchActivitySource, BranchClaimRequest, BranchExchangeRefusal, BranchPlaceMode,
+    BranchPublicationResponse, EntityGatePurpose, HandoffRelease, OwnershipHandoffSelection,
+    PartitionTransitionAnswer, PartitionTransitionRequest, PartitionTransitionResponse,
+    RequestError, Transport,
 };
 use nervix_models::{
     AckMode, ClusterNodeIncarnation, ClusterSchedule, CoordinationIdentity, CreateParametrizer,
@@ -897,7 +898,9 @@ impl AskingNode {
                     if result.is_err() {
                         refusals.send_modify(|refused| *refused += 1);
                     }
-                    BranchOwnershipResponse { result }
+                    BranchOwnershipResponse {
+                        result: result.map_err(BranchExchangeRefusal::Operation),
+                    }
                 }
             })
             .expect("node-1 answers its partitions' askers once");
@@ -905,7 +908,12 @@ impl AskingNode {
         owner
             .register_handler::<BranchTablePageRequest, _, _>(move |_context, request| {
                 let deciding = deciding.clone();
-                async move { deciding.answer_branch_table_page(request) }
+                async move {
+                    let answer = deciding.answer_branch_table_page(&request);
+                    BranchOwnershipResponse {
+                        result: answer.map_err(BranchExchangeRefusal::Operation),
+                    }
+                }
             })
             .expect("node-1 serves its partitions' tables once");
         let run = ClusterNodeIncarnation::new(1);
@@ -924,8 +932,9 @@ impl AskingNode {
                 let following = following.clone();
                 let peer = context.peer_node_id().clone();
                 async move {
+                    let answer = following.answer_branch_publication(&peer, request).await;
                     BranchPublicationResponse {
-                        result: following.answer_branch_publication(&peer, request).await,
+                        result: answer.map_err(BranchExchangeRefusal::Operation),
                     }
                 }
             })

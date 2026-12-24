@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 
+use futures_util::FutureExt as _;
 use nervix_client_wire::CommandRequest;
 use nervix_models::{
     CommandExecutionReference, EntityLabels, LabelAssignment, LabelKey, ModelKind, NodeUnitRef,
@@ -247,6 +248,35 @@ async fn a_cluster_parameter_decides_and_a_resource_does_not() {
         assert_eq!(read.decide_as(&first), decides_as_before, "{command}");
     }
 
+    drop(service);
+    drop(registry);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+/// No plan counts on a node that runs no graph, so a publication refused with that node can succeed
+/// without it. No commit and no probe tells the leader about it, only the progress a node reports.
+#[nervix_primitives::test]
+async fn a_node_that_runs_no_graph_is_announced_as_a_changed_input() {
+    let TestService {
+        service,
+        registry,
+        path,
+    } = build_test_service(true).await;
+    let mut changes = ClusterInputChanges::subscribe(&service).await;
+    changes.mark_seen();
+    assert_eq!(changes.changed().now_or_never(), None);
+
+    service.inner.application_progress.refuse_graphs(7);
+    assert_eq!(changes.changed().now_or_never(), Some(()));
+
+    changes.mark_seen();
+    assert_eq!(
+        changes.changed().now_or_never(),
+        None,
+        "a change that was marked seen is not announced again"
+    );
+
+    drop(changes);
     drop(service);
     drop(registry);
     let _ = std::fs::remove_dir_all(path);

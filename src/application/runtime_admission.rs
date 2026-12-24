@@ -5,9 +5,9 @@
 //! - **Owns.** The process-local linearizable catch-up proof and ordering of coherent runtime-state
 //!   installation and activation after that proof and this run's committed capacity claim: the
 //!   one installation turn, the task each installation or activation runs to its end in, the order
-//!   of planning a revision and switching the hostnames an earlier plan held, and the staged build
-//!   and publication of the registry view of each admitted revision, with the wait of every reader
-//!   that needs one.
+//!   of planning a revision and switching the hostnames an earlier plan held, the staged build and
+//!   publication of the registry view of each admitted revision, with the wait of every reader that
+//!   needs one, and the record and log of the newest revision this node could not build.
 //! - **Depends on.** Consensus observation, the registry view, execution primitive
 //!   synchronization and shutdown, and the test harness's hold of a view build, which a node built
 //!   without the harness never takes.
@@ -23,21 +23,23 @@
 
 use std::time::Duration;
 
-use error_stack::ResultExt as _;
+use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
 use nervix_consensus::{ConsensusRuntimeState, Observer, RuntimeAdmissionReadError};
 use nervix_interconnect::Transport;
-use nervix_models::{ClusterNodeName, ClusterParameterRecord, DomainName};
+use nervix_models::{
+    ClusterNodeName, ClusterParameterRecord, DomainName, NodeGraphs, RefusedGraphs,
+};
 use nervix_primitives::sync::{
     Arc, CancellationToken, Mutex, OwnedMutexGuard, StdArc, blocking::OnceLock, watch,
 };
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::{
     cluster::ClusterHandle,
     registry::{
-        CommittedRevision, InstalledSchedule, Registry, RegistryError, RegistryRevision,
-        RegistryView, ViewPublication,
+        CommittedRevision, InstalledSchedule, RefusedDomain, Registry, RegistryError,
+        RegistryRevision, RegistryView, ViewPublication,
     },
     runtime::{
         CommittedRuntimeFacts, EndedSave, HostnameSwitch, LocalSave, LocalSaveReport, Runtime,
@@ -54,6 +56,17 @@ struct AppliedSchedule {
     /// The committed schedule each domain's execution runs, which that domain's next change is
     /// planned against.
     installed: InstalledSchedule,
+}
+
+/// An admitted revision whose registry view this node could not build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RefusedView {
+    revision: RegistryRevision,
+    /// The first domain, in name order, whose Models do not build.
+    domain: DomainName,
+    /// The validation failure with its whole chain. It names the domain's entities and no
+    /// revision, so the same cause reads the same at every revision that keeps it.
+    reason: String,
 }
 
 /// The process-start barrier and runtime-installation sequencer shared by every installation path.
@@ -81,9 +94,23 @@ pub(in crate::application) struct RuntimeAdmission {
     /// The revision of the registry view this node published last, none before its first. A
     /// reader that subscribed before it read the registry learns of every publication.
     registry_published: watch::Sender<Option<RegistryRevision>>,
+    /// The newest admitted revision this node could not build, until it publishes the view of that
+    /// revision or of a later one.
+    refused_view: watch::Sender<Option<RefusedView>>,
     /// The test harness's seams, which can hold a view build between two domains; a node built
     /// without the harness holds a marker that never does.
     fault_injection: crate::ConfiguredFaultInjection,
+}
+
+impl RefusedView {
+    /// The refusal as the node's cluster status names it.
+    fn into_status(self) -> RefusedGraphs {
+        RefusedGraphs {
+            revision: self.revision.runtime(),
+            domain: self.domain,
+            reason: self.reason,
+        }
+    }
 }
 
 impl RuntimeAdmission {
@@ -104,6 +131,7 @@ impl RuntimeAdmission {
             applied_schedule: Mutex::new(AppliedSchedule::default()),
             registry,
             registry_published: watch::channel(None).0,
+            refused_view: watch::channel(None).0,
             fault_injection,
         }
     }
@@ -112,6 +140,36 @@ impl RuntimeAdmission {
     /// first: a node that has not caught up with a majority since it started has no view.
     pub(in crate::application) fn registry_view(&self) -> Option<StdArc<RegistryView>> {
         self.registry.view()
+    }
+
+    /// Whether this node loaded the committed graphs of an admitted revision since it started. It
+    /// stays so: a node that cannot build a newer revision keeps the view, and runs the graphs, of
+    /// the last one it built.
+    pub(in crate::application) fn has_loaded_graphs(&self) -> bool {
+        self.registry.view().is_some()
+    }
+
+    /// The revision whose committed graphs this node loaded last, and the newer revision it could
+    /// not build.
+    pub(in crate::application) fn graphs(&self) -> NodeGraphs {
+        // The refusal is read first, so a view published between the two reads is seen with it, and
+        // a refusal that view covers is left out.
+        let refused = self.refused_view.borrow().clone();
+        let Some(view) = self.registry.view() else {
+            return NodeGraphs {
+                loaded_revision: None,
+                refused: refused.map(RefusedView::into_status),
+            };
+        };
+        let loaded = view.revision();
+        let refused = match refused {
+            Some(refused) if refused.revision.supersedes(loaded) => Some(refused.into_status()),
+            Some(_) | None => None,
+        };
+        NodeGraphs {
+            loaded_revision: Some(loaded.runtime()),
+            refused,
+        }
     }
 
     /// Subscribes to the registry views this node publishes. Subscribe before reading
@@ -140,7 +198,9 @@ impl RuntimeAdmission {
     /// Builds the registry view of the admitted `state` with its committed `parameters`, one domain
     /// per cooperative unit, and publishes it unless a view of the same or a newer revision is
     /// published already. A domain the published view holds with the same Models keeps its built
-    /// graph.
+    /// graph. A revision with a domain that does not build publishes nothing: the node keeps the
+    /// view it had, and [`Self::graphs`] names the domain and the reason until a later revision
+    /// builds.
     pub(in crate::application) async fn install_registry_view(
         &self,
         state: &ConsensusRuntimeState,
@@ -157,7 +217,10 @@ impl RuntimeAdmission {
         let mut stage = self
             .registry
             .stage(revision, &parameters.values, &state.schedule);
-        while stage.build_next()? {
+        while stage
+            .build_next()
+            .map_err(|refused| self.refuse_view(revision, refused))?
+        {
             nervix_primitives::task::consume_budget().await;
             // A recovery scenario can end the node here, with one domain of the revision built and
             // the view not yet published.
@@ -179,6 +242,13 @@ impl RuntimeAdmission {
         let publication = self.registry.publish(staged.view);
         match publication {
             ViewPublication::Published => {
+                self.refused_view.send_if_modified(|held| match held {
+                    Some(refused) if !refused.revision.supersedes(view_revision) => {
+                        *held = None;
+                        true
+                    }
+                    Some(_) | None => false,
+                });
                 self.registry_published.send_replace(Some(view_revision));
                 for (domain, description) in described {
                     info!(
@@ -208,6 +278,58 @@ impl RuntimeAdmission {
             }
         }
         Ok(publication)
+    }
+
+    /// Records that `refused` keeps this node from building the view of `revision`, and returns the
+    /// report of the failed installation. The cause is logged when it is not the one the node holds
+    /// already: a later revision that keeps the cause, and another attempt at the same revision,
+    /// log nothing.
+    fn refuse_view(
+        &self,
+        revision: RegistryRevision,
+        refused: RefusedDomain,
+    ) -> Report<RegistryError> {
+        let RefusedDomain { domain, cause } = refused;
+        let refused = RefusedView {
+            revision,
+            domain: domain.clone(),
+            reason: format!("{cause:#}"),
+        };
+        let report = cause.change_context(RegistryError::CommittedDomain {
+            domain,
+            revision: revision.runtime(),
+        });
+        let mut changed = false;
+        self.refused_view.send_if_modified(|held| {
+            match held {
+                Some(held) if !revision.supersedes(held.revision) => return false,
+                Some(held) => {
+                    changed = held.domain != refused.domain || held.reason != refused.reason;
+                }
+                None => changed = true,
+            }
+            *held = Some(refused);
+            true
+        });
+        if !changed {
+            return report;
+        }
+        match self.registry.view() {
+            Some(view) => warn!(
+                revision = revision.runtime(),
+                running = view.revision().runtime(),
+                error = %format_args!("{report:#}"),
+                "cannot load the committed graphs; this node keeps the ones it runs and tries \
+                 again when the next change commits"
+            ),
+            None => error!(
+                revision = revision.runtime(),
+                error = %format_args!("{report:#}"),
+                "cannot load the committed graphs; this node runs none, is not ready and tries \
+                 again when the next change commits"
+            ),
+        }
+        report
     }
 
     pub(in crate::application) fn retry_interval(&self) -> Duration {
@@ -244,6 +366,7 @@ impl RuntimeAdmission {
             return Ok(());
         }
         let committed = CommittedRevision {
+            runtime_revision: Some(state.revision),
             schedule: &state.schedule,
             domains: &state.domains,
         };
@@ -559,6 +682,63 @@ mod tests {
         }
     }
 
+    /// The admitted state of `revision` in which the domain `billing` holds one relay whose schema
+    /// `missing` does not exist, so its Models do not build, beside the domain of
+    /// [`admitted_state`].
+    fn state_that_does_not_build(
+        revision: u64,
+        missing: &str,
+    ) -> nervix_consensus::ConsensusRuntimeState {
+        let relay = NodeSchedule::new(
+            Model::Relay(CreateRelay {
+                labels: Default::default(),
+                name: nervix_models::RelayName::parse("invoices")
+                    .assured("the fixture relay name is valid"),
+                schema: nervix_models::SchemaName::parse(missing)
+                    .assured("the fixture schema name is valid"),
+                buffer: nonzero!(2usize),
+                parametrization: RelayParametrization::unparametrized(),
+                materialized_state: None,
+            }),
+            SchemaFingerprint::from_digest([1; 32]),
+        );
+        let billing = ScheduledDomain::new(
+            DomainName::parse("billing").assured("the fixture domain name is valid"),
+            vec![relay],
+            Vec::new(),
+        );
+        let orders = ScheduledDomain::new(
+            DomainName::parse("orders").assured("the fixture domain name is valid"),
+            revision_nodes(revision),
+            Vec::new(),
+        );
+        let mut state = admitted_state(revision);
+        state.schedule = ClusterSchedule::from_iter([billing, orders]);
+        state
+    }
+
+    /// Installs a state that does not build. The failed installation names the domain and the
+    /// revision.
+    async fn refuse(admission: &RuntimeAdmission, revision: u64, missing: &str) {
+        let outcome = admission
+            .install_registry_view(&state_that_does_not_build(revision, missing), &parameters())
+            .await;
+        let report = match outcome {
+            Ok(publication) => {
+                panic!("a revision whose relay names no schema was built: {publication:?}")
+            }
+            Err(report) => report,
+        };
+        let RegistryError::CommittedDomain {
+            domain,
+            revision: refused,
+        } = report.current_context()
+        else {
+            panic!("the failed installation names no committed domain: {report:#}");
+        };
+        assert_eq!((domain.as_str(), *refused), ("billing", revision));
+    }
+
     /// The scheduled Models of one domain at `revision`: a schema and one relay named after the
     /// revision.
     fn revision_nodes(revision: u64) -> impl Iterator<Item = nervix_models::NodeSchedule> {
@@ -659,6 +839,109 @@ mod tests {
             .assured("the first installation published a view");
         assert_eq!(view.revision().runtime(), 2);
         assert_eq!(revision_its_models_name(&view), 2);
+    }
+
+    /// A node that starts with a revision that does not build has loaded no graph, not even the
+    /// healthy domain's. It names the domain and the reason until a later revision builds.
+    #[nervix_primitives::test]
+    async fn a_revision_that_does_not_build_is_named_until_a_later_one_builds() {
+        let admission = admission();
+        assert_eq!(
+            admission.graphs(),
+            NodeGraphs {
+                loaded_revision: None,
+                refused: None,
+            }
+        );
+        refuse(&admission, 4, "absent").await;
+        assert!(!admission.has_loaded_graphs());
+        let graphs = admission.graphs();
+        assert_eq!(graphs.loaded_revision, None);
+        let refused = graphs.refused.assured("the installation refused a domain");
+        assert_eq!((refused.domain.as_str(), refused.revision), ("billing", 4));
+        assert!(
+            refused.reason.contains("absent"),
+            "the reason does not name the missing schema: {}",
+            refused.reason
+        );
+        admission
+            .install_registry_view(&admitted_state(5), &parameters())
+            .await
+            .assured("the fixture state builds");
+        assert!(admission.has_loaded_graphs());
+        assert_eq!(
+            admission.graphs(),
+            NodeGraphs {
+                loaded_revision: Some(5),
+                refused: None,
+            }
+        );
+    }
+
+    /// A node that runs graphs keeps them beside the newer revision it could not build, and an
+    /// older revision that ends later replaces neither.
+    #[nervix_primitives::test]
+    async fn a_node_keeps_its_graphs_beside_the_newest_revision_it_could_not_build() {
+        let admission = admission();
+        admission
+            .install_registry_view(&admitted_state(2), &parameters())
+            .await
+            .assured("the fixture state builds");
+        refuse(&admission, 6, "newer").await;
+        refuse(&admission, 5, "older").await;
+        assert!(admission.has_loaded_graphs());
+        let graphs = admission.graphs();
+        assert_eq!(graphs.loaded_revision, Some(2));
+        let refused = graphs.refused.assured("the newest revision did not build");
+        assert_eq!(refused.revision, 6);
+        assert!(
+            refused.reason.contains("newer"),
+            "the older revision's reason replaced the newer one's: {}",
+            refused.reason
+        );
+    }
+
+    /// The log states a cause once, whether the same revision is tried again or a later one keeps
+    /// it, and states it again when it changes or comes back.
+    #[nervix_primitives::test]
+    async fn a_cause_is_logged_once_and_again_when_it_changes() {
+        const REFUSED: &str = "cannot load the committed graphs; this node runs none, is not \
+                               ready and tries again when the next change commits";
+        const KEPT: &str = "cannot load the committed graphs; this node keeps the ones it runs \
+                            and tries again when the next change commits";
+        let admission = admission();
+        let mut logs = crate::runtime::report_observer::ReportLogObserver::new();
+        logs.observe(async {
+            refuse(&admission, 4, "absent").await;
+            refuse(&admission, 4, "absent").await;
+            refuse(&admission, 5, "absent").await;
+        })
+        .await;
+        let first = logs.drain(REFUSED);
+        assert_eq!(first.len(), 1, "one cause was logged as {first:?}");
+        assert!(
+            first[0].fields["error"].contains("absent"),
+            "the log does not name the missing schema: {first:?}"
+        );
+        logs.observe(async {
+            refuse(&admission, 6, "missing").await;
+        })
+        .await;
+        assert_eq!(logs.drain(REFUSED).len(), 1, "a new cause was not logged");
+        logs.observe(async {
+            admission
+                .install_registry_view(&admitted_state(7), &parameters())
+                .await
+                .assured("the fixture state builds");
+            refuse(&admission, 8, "missing").await;
+            refuse(&admission, 9, "missing").await;
+        })
+        .await;
+        assert_eq!(
+            logs.drain(KEPT).len(),
+            1,
+            "a cause that came back was not logged once"
+        );
     }
 
     /// A reader that waits for the node's first view reads the view published next.

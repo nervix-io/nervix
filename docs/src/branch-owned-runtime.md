@@ -73,19 +73,20 @@ decides as well.
 
 A route that ends in a change of a running domain keeps asking, and waits for a planned move of the
 partition to end, since such a change refuses nothing the domain accepted. It turns to the table
-only when the owner's node has left the cluster or its own node's transport has stopped: no answer
-can come then, and the change that waits for the route is what installs the owner's successor. That
-is also true when a move of the partition was committed after the change that ends the route, but
-then the former owner still answers, with a refusal, and the route goes on asking it until its node
-leaves the cluster. [Let a server finish dropping an ingestor after a partition moved
+only when the owner's node has left the cluster or [runs no
+graph](control-plane.md#a-node-that-runs-no-graph), or its own node's transport has stopped: no
+answer can come then, and the change that waits for the route is what installs the owner's
+successor. That is also true when a move of the partition was committed after the change that ends
+the route, but then the former owner still answers, with a refusal, and the route goes on asking it
+until its node leaves the cluster. [Let a server finish dropping an ingestor after a partition moved
 meanwhile](https://app.clickup.com/t/1k5v1m797r2) closes this gap.
 
 A processor unit that hands its work over to another node, or whose processor is dropped, keeps
 asking as well. But it waits for no planned move, because its node may install the partition's next
 owner only once the unit has ended. If the owner refuses the unit's report, because it rests or
-another owner took its place, or if the owner's node has left the cluster, the record runs in the
-branch the table names, and the branch's idle time runs on from the activity the owner recorded
-last.
+another owner took its place, or if the owner's node has left the cluster or runs no graph, the
+record runs in the branch the table names, and the branch's idle time runs on from the activity the
+owner recorded last.
 
 The
 [repository rule](https://github.com/nervix-io/nervix/blob/main/AGENTS.md#a-branch-owns-its-runtime)
