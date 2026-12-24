@@ -238,7 +238,7 @@ impl CountingUnit {
             .engage_entity_gate_operation(
                 &gate,
                 &self.unit.domain,
-                &[self.unit.fixture.input_relay.clone()],
+                std::slice::from_ref(&self.unit.fixture.input_relay),
                 &EntityGateTargets::Entities(vec![self.unit.fixture.template.owner.node.clone()]),
                 EntityGatePurpose::WasmStateReset(scope),
                 EntityGateLease {
