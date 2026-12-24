@@ -1361,10 +1361,12 @@ impl RuntimeIngestorHost {
     /// was taken in at `ingested_at`. `metadata` holds the metadata row of each payload, by its
     /// place in the batch. Answers whether any message entered the group.
     ///
-    /// From its first run on the batch is work in motion, and its `origin` says what the instance's
-    /// stop does to the rest of it. A group that reaches its row bound is executed and routed at
-    /// once. A payload its codec refused is consumed as a decode rejection after the messages before
-    /// the failure.
+    /// From its first run on the batch is work in motion, and the instance accepts all of it, also
+    /// once it is told to stop: no transport is sure to present the rest again, and the unit's next
+    /// copy could not tell what is missing. Only an enforced stop's cut ends it sooner. A group
+    /// that reaches its row bound is executed and routed at once, and `origin` says whether the
+    /// group leaves with the end of the batch too. A payload its codec refused is consumed as a
+    /// decode rejection after the messages before the failure.
     async fn finish_unacknowledged(
         &mut self,
         origin: BatchOrigin,
@@ -1391,22 +1393,11 @@ impl RuntimeIngestorHost {
                         status: &self.status,
                         retry: self.retry.clone(),
                     };
-                    let piece = match origin {
-                        BatchOrigin::Transport => {
-                            until_stopped(&mut self.delivery_stop, transport.serve(next)).await
-                        }
-                        BatchOrigin::PauseBuffer => Some(transport.serve(next).await),
-                    };
-                    match piece {
-                        Some(Ok(event)) => event,
-                        Some(Err(refusal)) => {
+                    match transport.serve(next).await {
+                        Ok(event) => event,
+                        Err(refusal) => {
                             self.collector.discard_unaccepted();
                             return Err(refusal.change_context(IngestorIntakeError::Stopped));
-                        }
-                        None => {
-                            self.collector.discard_unaccepted();
-                            self.report_stopped_delivery();
-                            return Err(Report::new(IngestorIntakeError::Stopped));
                         }
                     }
                 }
@@ -1610,21 +1601,19 @@ impl RuntimeIngestorHost {
     }
 }
 
-/// Where an unacknowledged batch comes from, which decides what its instance's stop does to the part
-/// of it that is not decoded yet.
+/// Where an unacknowledged batch comes from, which decides when its rows leave the open ingest
+/// group.
 #[derive(Debug, Clone, Copy)]
 enum BatchOrigin {
-    /// The transport handed it over. The stop drops that part and leaves the batch's positions
-    /// unconfirmed, so a transport that keeps them presents the batch again.
+    /// The transport handed it over, so its rows leave as the unit declares it for an intake.
     Transport,
-    /// The pause buffer kept it, and nothing else holds it any more. The stop waits until all of it
-    /// is delivered, and only an enforced stop's cut ends it sooner.
+    /// The pause buffer kept it, so its rows leave as the unit declares it for a replay.
     PauseBuffer,
 }
 
-/// Runs `delivery`, the rest of a batch already in motion, until it completes or `stop` turns
-/// true. A newer quiesce decision no longer decides the batch: what it accepted is work in motion,
-/// which finishes.
+/// Runs `delivery`, the rest of a batch that its source hands over again unless all of it is taken
+/// in, until it completes or `stop` turns true. A newer quiesce decision no longer decides the
+/// batch: what it accepted is work in motion, which finishes.
 pub(in crate::runtime) async fn until_stopped<T>(
     stop: &mut watch::Receiver<bool>,
     delivery: impl Future<Output = T>,

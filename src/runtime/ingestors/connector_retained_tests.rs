@@ -45,7 +45,12 @@ enum InHand {
 }
 
 impl InHand {
-    async fn take_in(self, host: &mut RuntimeIngestorHost) -> IngestorIntakeResult<()> {
+    /// Hands the rows to `host`, and answers with the acknowledgement their transport waits for, if
+    /// it waits for one.
+    async fn take_in(
+        self,
+        host: &mut RuntimeIngestorHost,
+    ) -> IngestorIntakeResult<Option<RuntimeBatchAcknowledgement>> {
         let payloads = [br#"{"user_id":3}"#, br#"{"user_id":4}"#];
         let batch = payloads
             .iter()
@@ -58,15 +63,8 @@ impl InHand {
             })
             .collect();
         match self {
-            Self::Unacknowledged => host.intake_unacknowledged(batch, None).await,
-            Self::Acknowledged => {
-                let mut acknowledgement = host.intake_acknowledged(batch, None).await?;
-                assert_eq!(
-                    acknowledgement.wait(SOON).await,
-                    IngestorAcknowledgementOutcome::Acknowledged
-                );
-                Ok(())
-            }
+            Self::Unacknowledged => host.intake_unacknowledged(batch, None).await?,
+            Self::Acknowledged => return host.intake_acknowledged(batch, None).await.map(Some),
             Self::Polled => {
                 let poll = IngestorPoll {
                     answer: IngestorPollAnswer::Messages(vec![
@@ -77,15 +75,27 @@ impl InHand {
                     dropped_header_values: 0,
                     observed_at: observed_at(),
                 };
-                host.intake_poll(poll, NonZeroUsize::MIN).await.map(drop)
+                host.intake_poll(poll, NonZeroUsize::MIN).await?;
             }
             Self::Arriving => {
                 let parts: [&'static [u8]; 2] = [b"{\"user_id\":3}\n", b"{\"user_id\":4}"];
                 host.intake_poll(arriving_poll(&parts, None), NonZeroUsize::MIN)
-                    .await
-                    .map(drop)
+                    .await?;
             }
         }
+        Ok(None)
+    }
+}
+
+/// Waits until everything of a batch is acknowledged, if its transport waits for that. The graph
+/// acknowledges the rows it was handed once its subscriber has taken them, and a pause that
+/// retained them did so at once.
+async fn acknowledged(acknowledgement: Option<RuntimeBatchAcknowledgement>) {
+    if let Some(mut acknowledgement) = acknowledgement {
+        assert_eq!(
+            acknowledgement.wait(SOON).await,
+            IngestorAcknowledgementOutcome::Acknowledged
+        );
     }
 }
 
@@ -144,7 +154,7 @@ async fn what_a_pause_retained_goes_ahead_of_input_in_hand_as_the_pause_ends() {
         let mut host = fixture.host(quiesce.clone(), shutdown, intake).await;
         retain_two_rows(&mut host, &quiesce).await;
 
-        input
+        let acknowledgement = input
             .take_in(&mut host)
             .await
             .expect("the graph takes the input");
@@ -155,6 +165,7 @@ async fn what_a_pause_retained_goes_ahead_of_input_in_hand_as_the_pause_ends() {
             user_ids(1..=4),
             "{input:?}"
         );
+        acknowledged(acknowledgement).await;
         assert_eq!(fixture.admitted_work(), 0, "{input:?}");
         fixture.finish().await;
     }
@@ -217,7 +228,9 @@ struct WaitingBehind {
     quiesce: Arc<IngestorQuiesceControl>,
     filled: FilledCpuPlace,
     stop: watch::Sender<bool>,
-    looped: nervix_primitives::task::JoinHandle<IngestorIntakeResult<()>>,
+    looped: nervix_primitives::task::JoinHandle<
+        IngestorIntakeResult<Option<RuntimeBatchAcknowledgement>>,
+    >,
 }
 
 impl WaitingBehind {
@@ -239,12 +252,15 @@ impl WaitingBehind {
         }
     }
 
-    /// How the intake ended, which it does while the permit is still held.
+    /// How the intake ended, which it does while the permit is still held. Input that a pause took
+    /// over is acknowledged by then.
     async fn intake_ends(&mut self) -> IngestorIntakeResult<()> {
-        nervix_primitives::time::timeout(SOON, &mut self.looped)
+        let taken = nervix_primitives::time::timeout(SOON, &mut self.looped)
             .await
             .expect("the intake ends while the data-path permit is still held")
-            .expect("the intake task does not panic")
+            .expect("the intake task does not panic");
+        acknowledged(taken?).await;
+        Ok(())
     }
 
     /// Frees the permit and starts the next copy of the unit, and checks that it delivers `rows`
@@ -325,6 +341,57 @@ async fn a_new_pause_retains_input_in_hand_behind_what_an_earlier_one_retained()
         assert_eq!(waiting.quiesce.counters().dropped_total, 0, "{input:?}");
         waiting.quiesce.release(IngestorQuiesceCause::EntityHold);
         waiting.the_next_copy_delivers(intake, 1..=4).await;
+    }
+}
+
+/// A codec can decode one payload in pieces, whose messages move on as they are decoded. A copy
+/// that stops between two pieces of unacknowledged input delivers the rest before it ends: no
+/// transport presents the input again, and the next copy could not tell what is missing. Input the
+/// copy had not begun to decode is left to the next one.
+#[cfg(feature = "testing")]
+#[nervix_primitives::test]
+async fn a_stop_waits_for_the_rest_of_unacknowledged_input_it_began_to_decode() {
+    for (input, intake) in [
+        (InHand::Unacknowledged, WAITING_INTAKE),
+        (InHand::Polled, PACED_INTAKE),
+    ] {
+        let mut fixture = UnfoldingDomain::start().await;
+        let quiesce = buffering(&fixture, "1MiB");
+        let (stop, shutdown) = watch::channel(false);
+        let mut host = fixture.host(quiesce.clone(), shutdown, intake).await;
+        let codec = host.codec.name.clone();
+        let faults = &fixture.runtime.inner.fault_injection;
+        faults.hold_payload_decoding(codec.clone(), 1);
+        let mut looped =
+            nervix_primitives::task::spawn(async move { input.take_in(&mut host).await });
+        nervix_primitives::time::timeout(SOON, faults.wait_for_payload_decoding_hold(&codec))
+            .await
+            .expect("the copy decodes the first message of the input");
+
+        stop.send_replace(true);
+        assert!(
+            nervix_primitives::time::timeout(Duration::from_millis(200), &mut looped)
+                .await
+                .is_err(),
+            "{input:?}: the copy ends only once it delivered what it began to decode"
+        );
+        faults.release_payload_decoding_hold(&codec);
+        let taken = nervix_primitives::time::timeout(SOON, looped)
+            .await
+            .expect("the intake ends once the rest is decoded")
+            .expect("the intake task does not panic");
+        assert!(matches!(taken, Ok(None)), "{input:?}: {:?}", taken.err());
+
+        let (_running, shutdown) = watch::channel(false);
+        let mut next = fixture.host(quiesce.clone(), shutdown, intake).await;
+        replay_everything(&mut next, &quiesce).await;
+        assert_eq!(
+            fixture.delivered_user_ids(2).await,
+            user_ids(3..=4),
+            "{input:?}"
+        );
+        assert_eq!(fixture.admitted_work(), 0, "{input:?}");
+        fixture.finish().await;
     }
 }
 

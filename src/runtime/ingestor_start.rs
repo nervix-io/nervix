@@ -982,6 +982,12 @@ mod tests {
     #[nervix_primitives::test]
     async fn an_instance_that_another_node_takes_over_ends_what_it_kept_and_the_node_reports_it() {
         let node = MqttIngestorNode::new().await;
+        // A node stops the units a schedule places elsewhere once a cluster gave it its own name.
+        attach_loopback_cluster(
+            &node.runtime,
+            &ClusterNodeName::parse("node-1").expect("valid name"),
+        )
+        .await;
         node.apply(node.scheduled(nonzero!(2u64), buffering()))
             .await;
         node.keep_a_payload_in_each([instance(0), instance(1)]);

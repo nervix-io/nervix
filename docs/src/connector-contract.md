@@ -2710,10 +2710,12 @@ hands the payload to the control as input that arrived under that decision: `BUF
 input bypasses the control waits on whatever the decision. A wait ends in a refusal only once the
 node's executor admits no more work, which the host treats as the ingestor's stop.
 
-A payload the pause buffer kept races them only until its first messages are decoded, and the
-buffer has it back when it loses. Then it leaves the buffer and nothing else holds it, so neither the
-stop nor a new decision ends it: the stop waits until the host has delivered all of it, in however
-many pieces the codec decodes it.
+A payload races them only until its first messages are decoded, and one that a pause kept returns to
+the front of the buffer when it loses. From then on no new decision ends it. Nothing else holds a
+payload then that was read in a mode that acknowledges nothing, or that was replayed from the
+buffer, so the stop does not end it either: the stop waits until the host has delivered all of it,
+in however many pieces the codec decodes it. An acknowledged batch still ends with the stop,
+unconfirmed.
 
 An enforced stop of the domain ends more than that wait, because the operator no longer lets the
 work finish. Right after the stop signal the host ends whatever its loop has under way for a

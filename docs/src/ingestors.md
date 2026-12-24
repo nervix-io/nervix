@@ -869,20 +869,25 @@ A wait never delays a stop or a new quiesce beyond their own limits. A graceful 
 drain and an ownership handoff wait for a payload that waits for a permit, as for any other work in
 motion, because the payload counts as work its ingestor admitted. In `MODE NO ACK` they also wait
 until the records decoded from it have left the ingestor for their routes, because its transport
-presents none of them again. When the ingestor stops while the payload waits, the rest of it is not
-delivered and its positions stay unconfirmed, so a transport that keeps positions presents it again:
-a Kafka offset is not committed, and a Pulsar or RabbitMQ acknowledgement is not sent. A transport
-that keeps no positions never presents it again, and an MQTT broker counts a message as delivered
-once a `MODE NO ACK` ingestor has read it. When a statement replaces the run of an ingestor whose
-mode is `BUFFER ... ON OVERFLOW ...`, such a payload therefore joins the pause buffer if none of its
-messages was decoded yet, within `MAX SIZE` and by its `ON OVERFLOW`, and the next run delivers it.
-In every other case it is lost with the rest of the ingestor's in-flight input; see [Shutdown And
-Recovery](shutdown.md#connector-contracts). A new quiesce decides on the payload again, as on input
-that arrives while quiesced: `BUFFER` retains it, `DROP` drops it and counts it in
-`nervix_ingestor_quiesce_dropped_total`, and a suspension, under which a payload the ingestor
-already handed over still dispatches, lets it wait until a permit and room in the relay class are
-available. With a `JAQ JSON` or `JAQ CBOR` codec that holds only until the batch's first messages
-are decoded: from then on they move on, and the batch is work in motion and finishes.
+presents none of them again. When the ingestor stops while the payload waits, it is not delivered
+and its positions stay unconfirmed, so a transport that keeps positions presents it again: a Kafka
+offset is not committed, and a Pulsar or RabbitMQ acknowledgement is not sent. A transport that
+keeps no positions never presents it again, and an MQTT broker counts a message as delivered once a
+`MODE NO ACK` ingestor has read it. When a statement replaces the run of an ingestor whose mode is
+`BUFFER ... ON OVERFLOW ...`, such a payload therefore joins the pause buffer, within `MAX SIZE` and
+by its `ON OVERFLOW`, and the next run delivers it. Under any other mode it is lost with the rest of
+the ingestor's in-flight input; see [Shutdown And Recovery](shutdown.md#connector-contracts). A new
+quiesce decides on the payload again, as on input that arrives while quiesced: `BUFFER` retains it,
+`DROP` drops it and counts it in `nervix_ingestor_quiesce_dropped_total`, and a suspension, under
+which a payload the ingestor already handed over still dispatches, lets it wait until a permit and
+room in the relay class are available.
+
+With a `JAQ JSON` or `JAQ CBOR` codec all of that holds only until the batch's first messages are
+decoded. From then on they move on, and the batch is work in motion, which a new quiesce lets
+finish. In `MODE NO ACK` a stop waits for the rest of it as well, however many pieces its codec
+decodes it in, and only a stop that is enforced cuts it. In a mode that acknowledges, a stop ends
+the batch there and leaves all of it unconfirmed, so its transport presents it again, the messages
+that had moved on included.
 
 ## Branch Semantics
 

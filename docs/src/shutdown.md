@@ -605,9 +605,9 @@ rest. A live payload an ingestor handed over, such as a batch it read, a paced p
 endpoint frame in `MODE NO ACK`, whose unfolding is still waiting for a data-path permit is work its
 ingestor admitted, so the save waits for it like work already admitted into the graph, and so is a
 client producer's batch from its admission until its rows are handed to the ingestor's routes. A
-payload the stop of its ingestor still finds waiting is not delivered and its positions stay
-unconfirmed: a transport that keeps positions presents it again, and one that keeps none loses it
-with the rest of its ingestor's in-flight input.
+payload the stop of its ingestor still finds waiting, with none of its messages decoded, is not
+delivered and its positions stay unconfirmed: a transport that keeps positions presents it again,
+and one that keeps none loses it with the rest of its ingestor's in-flight input.
 
 ## Saving What The Node Holds
 

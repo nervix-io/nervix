@@ -6220,10 +6220,11 @@ open group.
 A copy that stops can have input in hand that nothing acknowledges and that its transport therefore
 never presents again. The host hands it to the control as a pause would, behind everything retained
 and within the bound and the overflow policy of a `BUFFER ... ON OVERFLOW` mode, and the next copy
-delivers it. Input of which some messages were already decoded ends with the copy, as do a polled
-answer whose body is still arriving and input that meets any other mode, a stop of the domain, a
-shutdown or an ownership handoff. An acknowledged batch stays unconfirmed, and its transport
-presents it again.
+delivers it. Input of which some messages were already decoded is work in motion instead. The copy
+delivers the rest of it before it ends, as it does with a payload it replays, because the next copy
+could not tell which part is missing. What still ends with the copy is a polled answer whose body is
+arriving, and input not decoded yet that meets any other mode, a stop of the domain, a shutdown or
+an ownership handoff. An acknowledged batch stays unconfirmed, and its transport presents it again.
 
 The checks in `src/runtime/ingestors/kept_payload_shuttle_tests.rs` hold these rules over the
 production loop, host, control and hold release; see [Protocols and their
