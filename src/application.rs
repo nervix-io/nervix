@@ -34,10 +34,7 @@
     )
 )]
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    time::Duration,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use admitted_connection::AdmittingListener;
 use ahash::{HashMap, HashMapExt, HashSet, RandomState};
@@ -91,11 +88,8 @@ use nervix_interconnect::{
     DescribeRelayRequest as RemoteDescribeRelayRequest,
     DescribeRelayResponse as RemoteDescribeRelayResponse, DiscardForcedOwnershipRecoveryRequest,
     DiscardOwnershipHandoffStateRequest as RemoteDiscardOwnershipHandoffStateRequest,
-    DomainClockProgressRequest as RemoteDomainClockProgressRequest,
-    EntityGateReleaseRequest as RemoteEntityGateReleaseRequest,
-    EntityGateReleaseResponse as RemoteEntityGateReleaseResponse,
-    EntityGateRequest as RemoteEntityGateRequest, EntityGateResponse as RemoteEntityGateResponse,
-    Envelope, LookupRequest as RemoteLookupRequest, LookupResponse as RemoteLookupResponse,
+    DomainClockProgressRequest as RemoteDomainClockProgressRequest, Envelope,
+    LookupRequest as RemoteLookupRequest, LookupResponse as RemoteLookupResponse,
     OwnershipHandoffFailure, PeerResolver,
     PrepareForcedOwnershipRecoveryRequest as RemotePrepareForcedOwnershipRecoveryRequest,
     RemoteOperationFailure, RemoteOperationSubject, RuntimeErrorEvent as RemoteRuntimeErrorEvent,
@@ -127,7 +121,7 @@ use tls::{
 use web_console::{serve_web_console_http, serve_web_console_https, web_console_advertise_url};
 
 use crate::{
-    metrics::NodeObservations,
+    metrics::{MaintenanceLoop, NodeObservations},
     registry::Registry,
     resource_interconnect::{
         FetchResourceArchive, PublishResourceReplica, ResourceInterconnectError,
@@ -254,6 +248,7 @@ mod mqtt_session_retirement;
 mod session_service;
 mod shutdown;
 mod startup;
+mod state_change;
 mod state_replication_requests;
 mod statement_grammar;
 mod statement_routing;
@@ -301,8 +296,7 @@ use crate::{
     memory_pressure::MemoryPressureController,
     resource::ResourceStore,
     runtime::{
-        EntityGateLease, OwnershipHandoffError, OwnershipHandoffResult, Runtime,
-        RuntimeEnvironment, RuntimeEvent,
+        OwnershipHandoffError, OwnershipHandoffResult, Runtime, RuntimeEnvironment, RuntimeEvent,
     },
     task_shutdown::JoinShutdown as _,
 };
@@ -1116,6 +1110,7 @@ impl Application {
                 subscription_sampler: SubscriptionSampler::default(),
                 interconnect: interconnect.clone(),
                 drain_peers: Default::default(),
+                state_change_runs: Default::default(),
                 completion_exchanges: completion_exchanges.clone(),
                 application_progress: application_progress.clone(),
                 domain_clock_attachments,
@@ -1837,24 +1832,18 @@ impl Application {
         }));
 
         let parameter_events = events.clone();
-        let schedule_rx = consensus.observer().subscribe_schedule();
-        let domains_rx = consensus.observer().subscribe_domains();
-        let placement_rx = consensus.observer().subscribe_placement_inputs();
         let consensus_for_schedule = consensus.observer();
         let cluster_for_schedule = cluster.clone();
-        let schedule_shutdown = shutdown.clone();
         // The service holds this node's runtime, registry, certificates, transport, progress,
         // admission and drain-support token, the handles every application installs with.
         let schedule_service = service.clone();
+        let reconciliation = runtime_reconciliation::RuntimeReconciliation::new(
+            &consensus_for_schedule,
+            shutdown.clone(),
+            service.inner.runtime_admission.retry_interval(),
+        );
         background_tasks.push(nervix_primitives::task::spawn(async move {
-            runtime_reconciliation::RuntimeReconciliation::new(
-                schedule_rx,
-                domains_rx,
-                placement_rx,
-                schedule_shutdown,
-                schedule_service.inner.runtime_admission.retry_interval(),
-            )
-            .run(Some((&consensus_for_schedule, &cluster_for_schedule)), None, |mut announced_parameters| {
+            reconciliation.run(schedule_service.barrier_node(), None, |mut announced_parameters| {
                 let events = &parameter_events;
                 let cluster = &cluster_for_schedule;
                 let consensus = &consensus_for_schedule;
@@ -1862,6 +1851,11 @@ impl Application {
                 async move {
                     #[cfg(feature = "testing")]
                     service.hold_background_reconciliation_if_armed().await;
+                    service
+                        .inner
+                        .runtime
+                        .metrics()
+                        .record_maintenance_pass(MaintenanceLoop::RuntimeInstallation);
                     let outcome = service
                         .apply_current_cluster_state_within(ApplicationBound::ClusterBudget)
                         .await;
@@ -2048,41 +2042,7 @@ impl Application {
             })
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
 
-        let entity_gate_service = service.clone();
-        interconnect
-            .register_handler::<RemoteEntityGateRequest, _, _>(move |_context, request| {
-                let service = entity_gate_service.clone();
-                async move {
-                    let subject = RemoteOperationSubject::domain(&request.domain);
-                    let deadline = nervix_primitives::time::Instant::now()
-                        .checked_add(Duration::from_millis(request.deadline_millis));
-                    let result = match deadline {
-                        Some(deadline) => {
-                            service
-                                .engage_requested_entity_gate(
-                                    &request,
-                                    EntityGateLease {
-                                        deadline,
-                                        reason: &request.reason,
-                                    },
-                                )
-                                .await
-                        }
-                        None => Err(RemoteOperationFailure::failed(
-                            subject,
-                            "entity gate deadline exceeds the monotonic clock",
-                        )),
-                    };
-                    #[cfg(feature = "testing")]
-                    if result.is_ok() {
-                        service
-                            .pause_entity_gate_response_if_armed(&request.domain)
-                            .await;
-                    }
-                    RemoteEntityGateResponse { result }
-                }
-            })
-            .change_context(AppError::RegisterInterconnectRequestHandler)?;
+        service.register_entity_gate_handlers()?;
 
         service.register_wasm_state_reset_service(shutdown.clone())?;
         service.register_mqtt_session_retirement_service(shutdown.clone())?;
@@ -2090,34 +2050,12 @@ impl Application {
         service.register_partition_transition_handler()?;
         service.register_branch_ownership_handler()?;
         service.register_stopping_node_drain_handler()?;
+        service.register_state_change_handlers()?;
         service.register_wasm_state_recovery_coordinator(shutdown.clone());
         service.register_partition_transition_retirement(shutdown.clone());
 
         service
             .register_drain_handler()
-            .change_context(AppError::RegisterInterconnectRequestHandler)?;
-
-        let entity_gate_release_service = service.clone();
-        interconnect
-            .register_handler::<RemoteEntityGateReleaseRequest, _, _>(move |_context, request| {
-                let service = entity_gate_release_service.clone();
-                async move {
-                    RemoteEntityGateReleaseResponse {
-                        result: service
-                            .release_local_entity_gate(
-                                &request.coordination,
-                                &request.domain,
-                                request.settled_at,
-                            )
-                            .await
-                            .map_err(|error| {
-                                error.current_context().as_remote_failure(
-                                    RemoteOperationSubject::domain(&request.domain),
-                                )
-                            }),
-                    }
-                }
-            })
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
 
         service.register_wasm_state_inspection_interconnect_handlers()?;
@@ -2874,6 +2812,7 @@ impl Application {
         shutdown_coordinator.enter_teardown_step(TerminalTeardownStep::ServiceTasks);
         service.inner.service_tasks.wait_stopped().await;
         service.inner.drain_peers.finish().await;
+        service.inner.state_change_runs.finish().await;
         // An installation of the committed state that a background or service task, or a request
         // handler, began still runs in a task of the runtime admission, which holds the
         // installation turn until the installation ends. Taking the turn waits for the last one,

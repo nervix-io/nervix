@@ -36,7 +36,9 @@
  *   already admitted: a cancelled durable command keeps its execution reference, and executing
  *   the same `nx_execution` again recovers its outcome; a cancelled submission wait leaves the
  *   batch with its producer; a cancelled read leaves the read with its consumer; a cancelled
- *   settlement may still have settled its delivery.
+ *   settlement may still have settled its delivery. A DELETE ... STATE is no durable command: it
+ *   goes on after a cancelled wait until it is done, its CANCEL AFTER passes or its session ends,
+ *   and executing it again deletes again.
  *
  * Bulk data
  *   Row events keep the verified frame they were decoded from. `nx_event_frame` borrows those
@@ -74,6 +76,7 @@ typedef struct nx_entity_labels nx_entity_labels;
 typedef struct nx_node_inspection nx_node_inspection;
 typedef struct nx_drop_report nx_drop_report;
 typedef struct nx_stop_report nx_stop_report;
+typedef struct nx_state_change_report nx_state_change_report;
 typedef enum {
     NX_ENTITY_LABEL_VIEW_COMMITTED = 1,
     NX_ENTITY_LABEL_VIEW_STAGED = 2
@@ -445,8 +448,8 @@ typedef enum nx_open_refusal {
 /* Whether a producer or a consumer is attached. */
 typedef enum nx_endpoint_state {
     NX_ENDPOINT_ACTIVE = 1,
-    /* The session holding the attachment ended. The next call that needs the attachment opens a
-       session and restores it. */
+    /* The session holding the attachment ended. The next call that needs the attachment, or a
+       batch the producer has not sent yet, opens a session and restores it. */
     NX_ENDPOINT_INTERRUPTED = 2,
     /* A new session is opening the endpoint again. */
     NX_ENDPOINT_RESTORING = 3,
@@ -501,8 +504,9 @@ typedef enum nx_submission_result {
     NX_SUBMISSION_OUTCOME_UNKNOWN = 4
 } nx_submission_result;
 
-/* Why a batch was not admitted. A suspended or busy refusal is sent again by the library, after
-   the ingestor's backoff, before any of them is reported. */
+/* Why a batch was not admitted. The library keeps a batch refused as suspended, busy or draining,
+   or because its attachment ended, and sends it again, so a submission's outcome reports only an
+   invalid batch, an exceeded credit or an ended producer. */
 typedef enum nx_submission_refusal {
     /* The batch is not a canonical Arrow IPC batch of the producer's schema within its limits;
        nx_submission_outcome_defect says how. */
@@ -511,7 +515,8 @@ typedef enum nx_submission_refusal {
     NX_REFUSAL_BUSY = 3,
     /* The ingestor is stopping or moving; the producer's attachment ends. */
     NX_REFUSAL_DRAINING = 4,
-    /* The producer was closed, or its attachment ended, before the batch was admitted. */
+    /* Before the batch was admitted, the producer was closed or released or came to need a new
+       open, or its session ended and the library knows no server to open another on. */
     NX_REFUSAL_PRODUCER_ENDED = 5,
     /* The batch exceeded the producer's credit. */
     NX_REFUSAL_CREDIT_EXCEEDED = 6
@@ -621,6 +626,49 @@ typedef enum nx_stop_cut_reason {
     NX_STOP_CUT_REASON_SESSION_ENDED = 3
 } nx_stop_cut_reason;
 
+/* What a statement does with the rows it selects in a state table. */
+typedef enum nx_state_change_operation {
+    /* DELETE: the rows go. */
+    NX_STATE_CHANGE_DELETE = 1
+} nx_state_change_operation;
+
+/* How a statement's change of one partition ended. */
+typedef enum nx_partition_change_outcome {
+    /* Every branch of the partition was changed as the statement asks. */
+    NX_PARTITION_CHANGE_APPLIED = 1,
+    /* The statement ended before it reached every branch. The branches it changed stay changed. */
+    NX_PARTITION_CHANGE_CANCELLED = 2,
+    /* At least one branch could not be changed, and the statement reached all the others. With
+     * NX_STATE_CHANGE_FAILURE_REFUSED the partition's node refused the change instead, and the
+     * branches it had not reached stay as they were. */
+    NX_PARTITION_CHANGE_FAILED = 3
+} nx_partition_change_outcome;
+
+/* Why a statement did not finish its change of a partition. */
+typedef enum nx_state_change_cancellation {
+    /* The client cancelled the statement, or its session ended. */
+    NX_STATE_CHANGE_CANCELLATION_REQUESTED = 1,
+    /* The statement's CANCEL AFTER passed. */
+    NX_STATE_CHANGE_CANCELLATION_LIMIT_PASSED = 2,
+    /* A change of the domain redefined or removed the graph node, or gave its parametrizer other
+     * partitions. */
+    NX_STATE_CHANGE_CANCELLATION_TARGET_CHANGED = 3
+} nx_state_change_cancellation;
+
+/* Why a branch, or a partition as a whole, could not be changed. */
+typedef enum nx_state_change_failure {
+    /* The condition could not be evaluated on a row of the branch, so none of its rows changed. */
+    NX_STATE_CHANGE_FAILURE_CONDITION_FAILED = 1,
+    /* A row of the branch needs more memory for the condition than the node can ever give one
+     * evaluation, so none of the branch's rows changed. */
+    NX_STATE_CHANGE_FAILURE_ROWS_TOO_LARGE = 2,
+    /* The branch's task ended before the change was done, so whether its rows changed is not
+     * known. */
+    NX_STATE_CHANGE_FAILURE_INTERRUPTED = 3,
+    /* The node that runs the partition refused the change. */
+    NX_STATE_CHANGE_FAILURE_REFUSED = 4
+} nx_state_change_failure;
+
 /* ---- Errors ------------------------------------------------------------------------------- */
 
 nx_error_kind nx_error_kind_of(const nx_error *error);
@@ -700,7 +748,8 @@ void nx_execution_free(nx_execution *execution);
    A repeated CREATE, DELETE or ATTACH may be refused after the first succeeded; for example a
    repeated DELETE fails when the subscription is already absent. None recovers the earlier
    outcome under the execution reference. Inspect the session or its events to establish current
-   state. */
+   state. DELETE ... STATE has no durable outcome either: running it again deletes the rows that
+   match then, and a SHOW with the same condition lists the rows that are left. */
 nx_error *nx_session_execute(nx_session *session, const nx_execution *execution,
                              const nx_cancel *cancel, nx_outcome **out);
 
@@ -845,6 +894,57 @@ bool nx_stop_report_cut(const nx_stop_report *report, size_t node, size_t index,
                         const uint8_t **entity, size_t *entity_len, nx_stop_cut_kind *kind,
                         nx_stop_cut_reason *reason, uint64_t *items);
 void nx_stop_report_free(nx_stop_report *report);
+
+/* ---- State change reports ----------------------------------------------------------------- */
+
+/* Retain what a statement that changes a state table changed, independently of outcome. A DELETE of
+   state rows that began reports it, also when it was cancelled or failed on part of the table.
+   Every other outcome fails with NX_ERROR_INVALID_ARGUMENT. Free with
+   nx_state_change_report_free. */
+nx_error *nx_outcome_state_change(const nx_outcome *outcome, nx_state_change_report **out);
+/* The changed graph node: its kind as Plexus names it, such as DEDUPLICATOR, and its name. The bytes
+   borrow the report. */
+void nx_state_change_report_entity(const nx_state_change_report *report, const uint8_t **kind,
+                                   size_t *kind_len, const uint8_t **name, size_t *name_len);
+/* The state table by the name its statements use, such as keys. The bytes borrow the report. */
+void nx_state_change_report_table(const nx_state_change_report *report, const uint8_t **name,
+                                  size_t *name_len);
+nx_state_change_operation nx_state_change_report_operation(const nx_state_change_report *report);
+/* One entry for each partition of the graph node, in partition order. */
+size_t nx_state_change_report_partition_count(const nx_state_change_report *report);
+/* One partition's number and counts. A graph node that runs as one unit, because it has no branches
+   or its parametrizer declares one partition, has one entry that is not numbered, and its number is
+   written as zero. Branches examined are those the statement reached, whether or not it selected a
+   row of theirs, and branches changed those of which at least one row changed. Rows in flight are
+   selected rows the statement left alone because a message that brought them is still on its way.
+   Returns false when index is outside the list. */
+bool nx_state_change_report_partition(const nx_state_change_report *report, size_t index,
+                                      bool *numbered, uint32_t *partition,
+                                      uint64_t *branches_examined, uint64_t *branches_changed,
+                                      uint64_t *rows_changed, uint64_t *rows_in_flight);
+/* How the change of one partition ended. The cancellation is written only beside
+   NX_PARTITION_CHANGE_CANCELLED, and the failure only beside NX_PARTITION_CHANGE_FAILED. Returns
+   false when index is outside the list. */
+bool nx_state_change_report_partition_outcome(const nx_state_change_report *report, size_t index,
+                                              nx_partition_change_outcome *outcome,
+                                              nx_state_change_cancellation *cancellation,
+                                              nx_state_change_failure *failure);
+/* The first branches on which the change went wrong, at most a hundred, ordered by partition and
+   then by fingerprint. */
+size_t nx_state_change_report_failed_branch_count(const nx_state_change_report *report);
+/* The number of the partition that ran one failed branch, as nx_state_change_report_partition
+   writes it, and why the change went wrong there. Returns false when index is outside the list. */
+bool nx_state_change_report_failed_branch(const nx_state_change_report *report, size_t index,
+                                          bool *numbered, uint32_t *partition,
+                                          nx_state_change_failure *failure);
+/* One failed branch's opaque 32-byte fingerprint. Returns false for a graph node without branches
+   and when index is outside the list. The bytes borrow the report. */
+bool nx_state_change_report_failed_branch_fingerprint(const nx_state_change_report *report,
+                                                      size_t index, const uint8_t **fingerprint,
+                                                      size_t *fingerprint_len);
+/* How many more branches the change went wrong on. */
+uint64_t nx_state_change_report_failed_branches_not_shown(const nx_state_change_report *report);
+void nx_state_change_report_free(nx_state_change_report *report);
 
 /* ---- Outcomes ----------------------------------------------------------------------------- */
 
@@ -1195,9 +1295,10 @@ void nx_fields_free(nx_fields *fields);
    is left attached. A cancelled open that the server answers anyway releases what it opened.
 
    A producer follows its endpoint across sessions: after a session ends, the next call that needs
-   the attachment opens a session and attaches again, but only while the endpoint keeps the START
-   generation, schema, contract, policy and credit of this open. Otherwise the producer needs a
-   new open, and its calls fail with NX_ERROR_REOPEN_REQUIRED. */
+   the attachment, or a batch the producer has not sent yet, opens a session and attaches again,
+   but only while the endpoint keeps the START generation, schema, contract, policy and credit of
+   this open. Otherwise the producer needs a new open, and its calls fail with
+   NX_ERROR_REOPEN_REQUIRED. */
 nx_error *nx_session_open_ingestor(const nx_session *session, const uint8_t *domain,
                                    size_t domain_len, const uint8_t *ingestor,
                                    size_t ingestor_len, const nx_fields *fields, uint32_t batches,
@@ -1269,10 +1370,12 @@ void nx_producer_free(nx_producer *producer);
 
 /* ---- Submission outcomes ------------------------------------------------------------------ */
 
-/* The library sends a batch again only after a suspended or busy refusal. It never sends again a
-   batch whose outcome is a failure or unknown: replaying it is the host's decision, and it may
-   duplicate the batch's effects. A batch that was sent when its session ended is
-   NX_UNCERTAINTY_SESSION_LOST, and one that was waiting to be sent is NX_REFUSAL_PRODUCER_ENDED. */
+/* The library sends a batch again only when the server holds nothing of it: after a refusal for
+   the attachment's sake, or when the session ended before the batch was sent. Such a batch waits
+   with its producer, whose session the library opens again without another call. The library never
+   sends again a batch whose outcome is a failure or unknown: replaying it is the host's decision,
+   and it may duplicate the batch's effects. A batch that was sent and had no outcome when its
+   session ended is NX_UNCERTAINTY_SESSION_LOST. */
 nx_submission_result nx_submission_outcome_result(const nx_submission_outcome *outcome);
 /* The server's bounded, non-sensitive description of the outcome; empty for a completed batch. */
 void nx_submission_outcome_message(const nx_submission_outcome *outcome, const uint8_t **message,

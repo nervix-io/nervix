@@ -104,7 +104,10 @@ impl DrivenClaims<'_> {
         ClaimProgress::Claimed {
             key,
             result: Ok(ClaimedKey::Installed {
-                holder: HOLDER,
+                origin: ClaimOrigin {
+                    holder: HOLDER,
+                    start: holder_start(1),
+                },
                 incarnation: INCARNATION,
                 last_activity: Timestamp::from_unix_nanos(1_000),
             }),
@@ -226,6 +229,57 @@ async fn one_stored_lifecycle_settles_every_key_the_unit_took_over() {
     claims.store_owed();
     assert!(!claims.save.runs(), "the second key needs no save");
     assert_eq!(end_of(again).await, PartitionKeyOfferEnd::Forget);
+}
+
+/// The claimant, which took `key` over by an offer that ended, and the end of the next offer of it.
+/// This node's copy for a backup has begun, and the lifecycle that names the key is stored.
+async fn offered_again_during_a_copy<'unit>(
+    unit: &'unit RepartitionedUnit,
+    key: &BranchKey,
+) -> (DrivenClaims<'unit>, OfferEnd) {
+    let mut claims = DrivenClaims::begin(unit, ProcessorBranches::new());
+    let first = claims.offer(key);
+    claims.install_offered().await;
+    assert_eq!(end_of(first).await, PartitionKeyOfferEnd::Keep);
+    let again = claims.offer(key);
+    unit.begin_capture();
+    claims.store_owed();
+    claims.saved().await;
+    assert_eq!(unit.stored(), named_branches(&[key]));
+    (claims, again)
+}
+
+/// While this node copies its state for a backup, the holder of a key it took over keeps the key
+/// for its own copy: it may forget the key only once the domain runs again.
+#[nervix_primitives::test]
+async fn an_offered_key_stays_with_its_holder_during_a_copy_of_the_claimants_node() {
+    let beta = tenant("beta");
+    let (unit, _partition) = unit_using(&[&beta]);
+    let (_claims, mut again) = offered_again_during_a_copy(&unit, &beta).await;
+    assert!(
+        timeout(Duration::from_millis(100), &mut again)
+            .await
+            .is_err(),
+        "the holder may not forget the key while this node copies its state"
+    );
+    unit.resume();
+    assert_eq!(end_of(again).await, PartitionKeyOfferEnd::Forget);
+}
+
+/// A unit that ends during the copy tells the holder nothing, which then keeps the key.
+#[nervix_primitives::test]
+async fn a_unit_that_ends_during_a_copy_of_its_node_lets_no_holder_forget_an_offered_key() {
+    let beta = tenant("beta");
+    let (unit, _partition) = unit_using(&[&beta]);
+    let (claims, again) = offered_again_during_a_copy(&unit, &beta).await;
+    drop(claims);
+    assert!(
+        timeout(WAIT, again)
+            .await
+            .expect("the offer ends with the unit")
+            .is_err(),
+        "nobody told the holder to forget the key"
+    );
 }
 
 /// A record that arrives while the offered claim is in flight, before or after the claim installed

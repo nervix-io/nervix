@@ -255,7 +255,7 @@ impl OpenWindowFixture {
         branch: &Option<BranchKey>,
     ) -> RuntimeStatePlacement {
         runtime
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 domain,
                 RuntimeStateKind::WindowProcessor,
                 ModelKind::WindowProcessor,
@@ -974,7 +974,10 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
             ClaimProgress::Claimed {
                 key: beta_key,
                 result: Ok(ClaimedKey::Installed {
-                    holder: Unit::partition(1),
+                    origin: nervix_branches::ClaimOrigin {
+                        holder: Unit::partition(1),
+                        start: holder_start(1),
+                    },
                     incarnation: 4,
                     last_activity: Timestamp::from_unix_nanos(1_000),
                 }),
@@ -1112,6 +1115,7 @@ async fn a_resumed_branch_is_installed_only_while_its_released_slot_holds_its_li
                 last_activity: released_at,
                 incarnation: 4,
                 checkpoints: Vec::new(),
+                start: holder_start(1),
             }),
         );
         let mut moves = ProcessorPartitionMoves::begin(
@@ -2710,6 +2714,12 @@ async fn a_processor_restoring_its_branches_refuses_to_name_the_branches_an_insp
 )]
 #[path = "processor_claim_settlement_tests.rs"]
 mod claim_settlement;
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_owner_history_tests.rs"]
+mod owner_history;
 #[cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")

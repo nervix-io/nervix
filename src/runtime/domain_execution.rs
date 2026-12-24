@@ -27,7 +27,7 @@ use nervix_execution::{Executor, HeldBytes};
 
 #[cfg(test)]
 use super::domain_rebuild::ActivatedDomainSurfaces;
-use super::{signaling_protocols::DomainSignalingProtocols, *};
+use super::{signaling_protocols::DomainSignalingProtocols, state_change::StateChangeCounters, *};
 use crate::runtime_schema::{ArrowBackings, HeldArrowPool};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -57,6 +57,9 @@ pub(crate) struct DomainRoutingSnapshot {
     /// The error counters of every node of the revision, resolved when it was installed, which
     /// each binding of its error arms holds beside the arms.
     pub(super) message_errors: MessageErrorCounters,
+    /// The counters of the rows statements change in the state the revision's nodes keep, which
+    /// last as long as the nodes do here.
+    pub(super) state_changes: StateChangeCounters,
     pub(super) relay_schemas: HashMap<RelayName, Arc<CompiledSchema>>,
     pub(super) relay_services: HashMap<RelayName, Arc<RelayBoundaryServices>>,
     pub(super) lookups: HashMap<LookupName, Arc<LookupRuntime>>,
@@ -1084,6 +1087,7 @@ impl Runtime {
         .change_context(ExecutionBuildError::BindProcessorPlans)
         .change_context_lazy(build)?;
         let message_errors = MessageErrorCounters::resolve(&self.inner.metrics, domain, &revision);
+        let state_changes = StateChangeCounters::resolve(&self.inner.metrics, domain, &revision);
         let error_arms = Arc::new(
             BoundErrorArms::bind(
                 revision.message_errors.clone(),
@@ -1225,6 +1229,7 @@ impl Runtime {
                         passive_only: false,
                         error_arms,
                         message_errors,
+                        state_changes,
                         relay_schemas,
                         relay_services,
                         lookups: lookup_runtimes,

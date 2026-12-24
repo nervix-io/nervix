@@ -23,8 +23,13 @@ mod lifecycle_offers;
 mod maintenance;
 #[cfg(test)]
 mod named_branch_tests;
+#[cfg(test)]
+mod paused_takeover_tests;
 mod publication;
 mod requests;
+mod service_restore;
+#[cfg(test)]
+mod service_restore_tests;
 mod transition;
 #[cfg(all(test, feature = "shuttle"))]
 mod transition_shuttle_tests;
@@ -43,8 +48,9 @@ use nervix_interconnect::{
     ReleasedBranch, ReleasedKey, RemoteOperationFailure, RemoteOperationSubject, RuntimeStateKind,
 };
 use nervix_models::{
-    ClusterNodeName, DomainName, DomainNodeRef, DomainNodeUnitRef, ModelKind, ModelName, NodeRef,
-    ParametrizerName, PartitionEpochNumber, Timestamp, Unit, parse_duration_text,
+    ClusterNodeName, DomainName, DomainNodeRef, DomainNodeUnitRef, HolderStart, ModelKind,
+    ModelName, NodeRef, ParametrizerName, PartitionEpochNumber, Timestamp, Unit,
+    parse_duration_text,
 };
 use nervix_primitives::{
     publication::ArcSwap,
@@ -56,8 +62,9 @@ use nervix_recovery::Reported as _;
 
 use self::{followers::PartitionFollowers, transition::OwnerTransition};
 use super::{
-    BranchKey, BranchRegistry, BranchSnapshotEntry, NodeSave, PersistedRuntimeStateEntry,
-    RelayPartitioning, Runtime,
+    BranchKey, BranchRegistry, BranchSnapshotEntry, CheckpointLineageHandle, NodeSave,
+    PersistedRuntimeStateEntry, RelayPartitioning, Runtime,
+    branch_lru_state::{BranchLruSnapshotError, encode_branch_lru_snapshot},
     partition_claims::{PartitionClaimError, UnitPartitionTransition},
     partition_holdings::HoldingsTracker,
 };
@@ -204,12 +211,28 @@ pub(super) struct ParametrizerPartition {
     pub(super) limit: NonZeroUsize,
     pub(super) ttl: std::time::Duration,
     followers: PartitionFollowers,
+    /// The history this owner forms its registry in. It is the owner's own, because the owner of an
+    /// earlier partition epoch goes on here even after this node took the unit over anew.
+    checkpoint_lineage: CheckpointLineageHandle,
     pub(super) last_persisted_lsm: u64,
+    /// What became of the last save of this owner's registry.
+    last_save: RegistrySave,
     /// A changed share, a restored registry or a branch that could not leave yet needs one capacity
     /// pass before its next publication.
     pub(super) limit_needs_trim: bool,
     /// This owner's part in its parametrizer's partition transition, until the transition retires.
     transition: Option<OwnerTransition>,
+}
+
+/// What became of a save of a partition's registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "what a superseded registry holds is not stored"]
+enum RegistrySave {
+    /// The store holds the registry as it stands, or a later one of the same owner.
+    Stored,
+    /// The store keeps the registry of a later owner. This one still tells the nodes that follow it
+    /// what it decides, but no other partition may rely on what it took over, released or forgot.
+    Superseded,
 }
 
 pub(super) struct PlacedBranch {
@@ -221,6 +244,15 @@ pub(super) struct PlacedBranch {
 struct ReleasedFromPartition {
     holder: Unit,
     branch: ReleasedBranch,
+}
+
+/// What the partition a key was taken over from did about forgetting it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormerPartitionForget {
+    /// It forgot the key.
+    Confirmed,
+    /// It keeps the key for now and was not asked: this node's capture holds the domain.
+    Withheld,
 }
 
 impl ParametrizerPartition {
@@ -318,6 +350,7 @@ impl ParametrizerPartition {
         ttl: std::time::Duration,
         followers: Vec<ClusterNodeName>,
         registry: BranchRegistry<BranchKey, ()>,
+        checkpoint_lineage: CheckpointLineageHandle,
     ) -> Self {
         let mut table = BranchTable {
             version: registry.version(),
@@ -340,10 +373,35 @@ impl ParametrizerPartition {
             limit,
             ttl,
             followers: PartitionFollowers::new(followers),
+            checkpoint_lineage,
             last_persisted_lsm: 0,
+            last_save: RegistrySave::Stored,
             limit_needs_trim: false,
             transition: None,
         }
+    }
+
+    /// The registry as it stands, as a checkpoint of the history this owner forms it in.
+    fn registry_checkpoint(
+        &self,
+    ) -> error_stack::Result<PersistedRuntimeStateEntry, BranchOwnershipError> {
+        let entries = self
+            .registry
+            .snapshot_entries()
+            .into_iter()
+            .map(|entry| BranchSnapshotEntry {
+                key: Some(entry.key),
+                last_ingestion: entry.last_ingestion,
+                incarnation: entry.incarnation,
+            })
+            .collect::<Vec<_>>();
+        let payload =
+            encode_branch_lru_snapshot(&entries).change_context(BranchOwnershipError::Encode)?;
+        Ok(PersistedRuntimeStateEntry {
+            lineage: self.checkpoint_lineage.current(),
+            lsm: self.registry.version(),
+            payload,
+        })
     }
 
     /// Restore one lifetime directly into the partition owner's registry and published table.
@@ -659,14 +717,18 @@ impl ParametrizerPartition {
     /// Gives the branch of `key` to the claimant that asks for it, and keeps it here, draining,
     /// until the claimant has it forgotten. A repeated release has the same answer.
     ///
-    /// Only a branch held outside its place is given away. Input may have confirmed an inherited
-    /// key here since the claimant found it. The branch is this partition's own by then, and the
-    /// claimant hears what it would have heard had it looked later: nothing is held for it. So a
-    /// draining branch always counts as one to move, and the transition waits until it is gone.
+    /// Only a branch held outside its place is given away, so an owner in no transition gives none.
+    /// Input may have confirmed an inherited key here since the claimant found it. The branch is this
+    /// partition's own by then, and the claimant hears what it would have heard had it looked later:
+    /// nothing is held for it. So a draining branch always counts as one to move, and the transition
+    /// waits until it is gone.
     fn release(
         &mut self,
         key: &BranchKey,
     ) -> (PartitionClaimOutcome, Option<BranchTablePublication>) {
+        let Some(start) = self.transition.as_ref().map(OwnerTransition::start) else {
+            return (PartitionClaimOutcome::NotHeld, None);
+        };
         let Some(entry) = self
             .registry
             .snapshot_entries()
@@ -686,11 +748,14 @@ impl ParametrizerPartition {
         if decision == BranchLifetimeDecision::Keep && !draining {
             return (PartitionClaimOutcome::NotHeld, None);
         }
-        let outcome = PartitionClaimOutcome::Released(ReleasedKey::Branch(ReleasedBranch {
-            incarnation: entry.incarnation,
-            last_activity: entry.last_ingestion,
-            checkpoints: Vec::new(),
-        }));
+        let outcome = PartitionClaimOutcome::Released {
+            key: ReleasedKey::Branch(ReleasedBranch {
+                incarnation: entry.incarnation,
+                last_activity: entry.last_ingestion,
+                checkpoints: Vec::new(),
+            }),
+            start,
+        };
         if decision == BranchLifetimeDecision::Keep {
             return (outcome, None);
         }
@@ -1058,27 +1123,7 @@ impl Runtime {
         let owner = guard
             .as_ref()
             .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))?;
-        let entries = owner
-            .registry
-            .snapshot_entries()
-            .into_iter()
-            .map(|entry| BranchSnapshotEntry {
-                key: Some(entry.key),
-                last_ingestion: entry.last_ingestion,
-                incarnation: entry.incarnation,
-            })
-            .collect::<Vec<_>>();
-        let payload = super::branch_lru_state::encode_branch_lru_snapshot(&entries)
-            .change_context(BranchOwnershipError::Encode)?;
-        let lineage = match self.inner.checkpoint_lineages.get(&key) {
-            Some(lineage) => lineage.current(),
-            None => nervix_models::CheckpointLineage::new(0),
-        };
-        Ok(PersistedRuntimeStateEntry {
-            lineage,
-            lsm: owner.registry.version(),
-            payload,
-        })
+        owner.registry_checkpoint()
     }
 
     pub(super) fn branch_partition_changes(
@@ -1506,32 +1551,45 @@ impl Runtime {
         &self,
         subject: &BranchPartitionSubject,
     ) -> error_stack::Result<Arc<ParametrizerPartitionService>, BranchOwnershipError> {
-        let key = partition_key(subject);
-        if let Some(service) = nervix_primitives::expect_lint!(
-            nervix::sync_acquisition,
-            "one short lookup reads the installed service for this exact partition and releases \
-             its guard before any owner request",
-            self.inner.parametrizer_partitions.get(&key),
-        ) && service.subject == *subject
-        {
-            return Ok(service.value().clone());
+        if let Some(service) = self.installed_service_of_epoch(subject) {
+            return Ok(service);
         }
         // During cluster preparation, the previous epoch remains live on peers whose old
         // entry points have not switched yet. Its owner and table remain authoritative for
         // those old requests until activation retires them together.
-        let previous = nervix_primitives::expect_lint!(
+        if let Some(service) = nervix_primitives::expect_lint!(
             nervix::sync_acquisition,
             "one short lookup reads the previous installed epoch while preparation is in flight",
             self.inner
                 .previous_parametrizer_partitions
-                .get(&(key, subject.epoch)),
-        );
-        if let Some(service) = previous
-            && service.subject == *subject
+                .get(&(partition_key(subject), subject.epoch)),
+        ) && service.subject == *subject
         {
             return Ok(service.value().clone());
         }
-        Err(Report::new(BranchOwnershipError::Unavailable))
+        // The rollback of a failed schedule puts the previous epoch's service back into its place,
+        // which may have happened since the first look.
+        self.installed_service_of_epoch(subject)
+            .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))
+    }
+
+    /// This node's installed service of exactly the partition and epoch that `subject` names.
+    fn installed_service_of_epoch(
+        &self,
+        subject: &BranchPartitionSubject,
+    ) -> Option<Arc<ParametrizerPartitionService>> {
+        let service = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one short lookup reads the installed service for this exact partition and releases \
+             its guard before any owner request",
+            self.inner
+                .parametrizer_partitions
+                .get(&partition_key(subject)),
+        )?;
+        if service.subject != *subject {
+            return None;
+        }
+        Some(service.value().clone())
     }
 
     /// A follower can recover its view after it joins or misses a publication. This reads the
@@ -1544,9 +1602,28 @@ impl Runtime {
     ) -> error_stack::Result<(), BranchOwnershipError> {
         let subject = self.branch_partition_subject(domain, parametrizer, key)?;
         let service = self.branch_partition_service(&subject)?;
-        let owner = self.branch_partition_owner(&subject)?;
+        self.refresh_view_of(&service).await
+    }
+
+    /// [`Self::refresh_branch_partition_view`] for the installed partition `unit`, whatever keys
+    /// it holds.
+    pub(super) async fn refresh_unit_partition_view(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+    ) -> error_stack::Result<(), BranchOwnershipError> {
+        let service = self.installed_partition_service(domain, parametrizer, unit)?;
+        self.refresh_view_of(&service).await
+    }
+
+    async fn refresh_view_of(
+        &self,
+        service: &ParametrizerPartitionService,
+    ) -> error_stack::Result<(), BranchOwnershipError> {
+        let owner = self.branch_partition_owner(&service.subject)?;
         let view = self
-            .fetch_branch_partition_view(&subject, owner, None)
+            .fetch_branch_partition_view(&service.subject, owner, None)
             .await?;
         service.replace_view(view);
         Ok(())
@@ -1881,66 +1958,12 @@ impl Runtime {
         }
     }
 
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "schedule rollback captures installed partition services once"
-        )
-    )]
-    pub(super) fn snapshot_parametrizer_partition_services(
-        &self,
-        domain: &DomainName,
-    ) -> Vec<(DomainNodeUnitRef, Arc<ParametrizerPartitionService>)> {
-        self.inner
-            .parametrizer_partitions
-            .iter()
-            .filter(|service| &service.key().entity.domain == domain)
-            .map(|service| (service.key().clone(), service.value().clone()))
-            .collect()
-    }
-
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "schedule rollback restores installed partition services once"
-        )
-    )]
-    pub(super) async fn restore_parametrizer_partition_services(
-        &self,
-        domain: &DomainName,
-        previous: Vec<(DomainNodeUnitRef, Arc<ParametrizerPartitionService>)>,
-    ) {
-        self.clear_parametrizer_partitions(domain).await;
-        for (key, service) in previous {
-            let was_staged = self
-                .inner
-                .previous_parametrizer_partitions
-                .remove(&(key.clone(), service.subject.epoch))
-                .is_some();
-            if !was_staged && let Some(owner) = service.owner.lock().await.as_ref() {
-                self.register_branch_lifecycle_metrics(domain, Some(&owner.subject.parametrizer));
-                for entry in owner.registry.snapshot_entries() {
-                    self.observe_owned_branch_created(
-                        domain,
-                        &owner.subject.parametrizer,
-                        &entry.key,
-                    );
-                }
-            }
-            let has_owner = service.owner.lock().await.is_some();
-            self.inner
-                .parametrizer_partitions
-                .insert(key, service.clone());
-            if has_owner && service.maintenance.lock().is_none() {
-                self.start_parametrizer_partition_maintenance(&service);
-            }
-        }
-    }
-
     /// Asks `holder` to forget `key`, which this partition took over from it, and then withdraws
     /// the owner's mark that the holder still has to.
+    ///
+    /// While this node's capture holds the domain, the holder keeps the key for its own capture. It
+    /// is not asked then, and the owner keeps its mark, so its maintenance asks after the pause.
+    /// Nothing waits here for that: this node's capture of the partition needs the caller's `turn`.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1954,7 +1977,10 @@ impl Runtime {
         _turn: &MutexGuard<'_, ()>,
         key: &BranchKey,
         holder: Unit,
-    ) -> error_stack::Result<(), PartitionClaimError> {
+    ) -> error_stack::Result<FormerPartitionForget, PartitionClaimError> {
+        if self.is_domain_held_for_capture(&service.subject.domain) {
+            return Ok(FormerPartitionForget::Withheld);
+        }
         let claim = service.claim_from(holder);
         self.request_partition_step(&claim, key, PartitionClaimStep::Forget)
             .await?;
@@ -1964,7 +1990,7 @@ impl Runtime {
         {
             entry.pending_forget = None;
         }
-        Ok(())
+        Ok(FormerPartitionForget::Confirmed)
     }
 
     /// Takes `key` over from the partition that may still hold it outside its place, so that this
@@ -2008,9 +2034,10 @@ impl Runtime {
             let Some(transition) = owner.transition_to_claim(key).cloned() else {
                 return Ok(None);
             };
-            if !service.table_is_current(owner, self) {
+            if !service.claim_steps_are_settled(owner, self) {
                 // A branch taken over stays until it was forgotten, which waits for every follower.
-                // So this partition takes over no further one while its followers are behind.
+                // So this partition takes over no further one while its followers are behind, nor
+                // while a later owner's registry stays stored.
                 let _backup_publication = self.backup_publication(&service.subject.domain);
                 self.settle_claim_step(service, owner, None).await?;
             }
@@ -2079,9 +2106,10 @@ impl Runtime {
             .map_err(failed)?;
         match outcome {
             PartitionClaimOutcome::NotHeld => Ok(None),
-            PartitionClaimOutcome::Released(ReleasedKey::Branch(branch))
-                if branch.checkpoints.is_empty() =>
-            {
+            PartitionClaimOutcome::Released {
+                key: ReleasedKey::Branch(branch),
+                ..
+            } if branch.checkpoints.is_empty() => {
                 Ok(Some(ReleasedFromPartition { holder, branch }))
             }
             _ => Err(RemoteOperationFailure::rejected(subject_failure(subject))),
@@ -2148,6 +2176,9 @@ impl Runtime {
     /// That can fail on the way, or end early together with the request it belongs to, as when an
     /// entry point stops. A follower that has not confirmed the step by then stays behind, and the
     /// next step or the owner's maintenance sends it the complete table.
+    ///
+    /// Where the store keeps the registry of a later owner, the step is refused: the branch stays
+    /// with the partition that holds it, and the other side asks the later owner.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -2161,9 +2192,14 @@ impl Runtime {
         owner: &mut ParametrizerPartition,
         change: Option<&BranchTablePublication>,
     ) -> Result<(), RemoteOperationFailure> {
-        self.persist_partition_registry(owner).map_err(|error| {
+        let registry = self.persist_partition_registry(owner).map_err(|error| {
             RemoteOperationFailure::failed(subject_failure(&owner.subject), format!("{error:#}"))
         })?;
+        if registry == RegistrySave::Superseded {
+            return Err(RemoteOperationFailure::not_ready(subject_failure(
+                &owner.subject,
+            )));
+        }
         service.publish_table(owner, change, self).await
     }
 
@@ -2232,8 +2268,8 @@ impl Runtime {
         // A released branch is stored even when this release changes nothing, since the one that
         // did may have failed to store it.
         if change.is_some()
-            || matches!(outcome, PartitionClaimOutcome::Released(_))
-            || !service.table_is_current(owner, self)
+            || matches!(outcome, PartitionClaimOutcome::Released { .. })
+            || !service.claim_steps_are_settled(owner, self)
         {
             self.settle_claim_step(&service, owner, change.as_ref())
                 .await?;
@@ -2241,16 +2277,21 @@ impl Runtime {
         Ok(outcome)
     }
 
+    /// Store the registry of `owner` and offer it to the partition's replicas, unless it is stored as
+    /// it stands.
+    ///
+    /// The published schema identity places the registry, and `owner` itself says which history it
+    /// forms it in.
     fn persist_partition_registry(
         &self,
         owner: &mut ParametrizerPartition,
-    ) -> error_stack::Result<(), BranchOwnershipError> {
+    ) -> error_stack::Result<RegistrySave, BranchOwnershipError> {
         let lsm = owner.registry.version();
         if lsm <= owner.last_persisted_lsm {
-            return Ok(());
+            return Ok(RegistrySave::Stored);
         }
-        let placement = self
-            .state_placement_for_unit(
+        let mut placement = self
+            .owner_state_placement_for_unit(
                 &owner.subject.domain,
                 RuntimeStateKind::BranchLru,
                 ModelKind::Parametrizer,
@@ -2259,30 +2300,29 @@ impl Runtime {
                 None,
             )
             .change_context(BranchOwnershipError::StatePlacement)?;
-        let entries = owner
-            .registry
-            .snapshot_entries()
-            .into_iter()
-            .map(|entry| BranchSnapshotEntry {
-                key: Some(entry.key),
-                last_ingestion: entry.last_ingestion,
-                incarnation: entry.incarnation,
-            })
-            .collect::<Vec<_>>();
-        let payload = super::branch_lru_state::encode_branch_lru_snapshot(&entries)
-            .change_context(BranchOwnershipError::Encode)?;
-        let lineage = placement.checkpoint_lineage.current();
-        self.persist_branch_lru_snapshot(
-            placement,
-            PersistedRuntimeStateEntry {
-                lineage,
-                lsm,
-                payload,
-            },
-        )
-        .change_context(BranchOwnershipError::Persist)?;
-        owner.last_persisted_lsm = lsm;
-        Ok(())
+        placement.checkpoint_lineage = owner.checkpoint_lineage.clone();
+        let registry = owner.registry_checkpoint()?;
+        let saved = match self.persist_branch_lru_snapshot(placement, registry) {
+            Ok(()) => {
+                owner.last_persisted_lsm = lsm;
+                RegistrySave::Stored
+            }
+            Err(error) => {
+                let BranchLruSnapshotError::Superseded { .. } = error.current_context() else {
+                    return Err(error.change_context(BranchOwnershipError::Persist));
+                };
+                tracing::debug!(
+                    domain = owner.subject.domain.as_str(),
+                    parametrizer = owner.subject.parametrizer.as_str(),
+                    unit = ?owner.subject.unit,
+                    lsm,
+                    "the registry of a partition's later owner stays stored"
+                );
+                RegistrySave::Superseded
+            }
+        };
+        owner.last_save = saved;
+        Ok(saved)
     }
 }
 
@@ -2355,7 +2395,7 @@ impl TestBranchPartition {
 }
 
 #[cfg(test)]
-fn test_table_view(
+pub(super) fn test_table_view(
     owner: ClusterNodeName,
     version: u64,
     branches: impl IntoIterator<Item = (BranchKey, u64)>,
@@ -2415,6 +2455,7 @@ impl Runtime {
             std::time::Duration::from_secs(3600),
             Vec::new(),
             BranchRegistry::new(),
+            nervix_models::CheckpointLineage::new(1).into(),
         );
         let service = ParametrizerPartitionService::new(
             subject.clone(),
@@ -2477,6 +2518,13 @@ impl Runtime {
         TestBranchPartition { service }
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod owner_history_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2564,6 +2612,7 @@ mod tests {
             std::time::Duration::from_secs(60),
             Vec::new(),
             BranchRegistry::new(),
+            nervix_models::CheckpointLineage::new(1).into(),
         );
         let a = tenant("A");
         let b = tenant("B");
@@ -2601,6 +2650,7 @@ mod tests {
             std::time::Duration::from_secs(60),
             Vec::new(),
             BranchRegistry::new(),
+            nervix_models::CheckpointLineage::new(1).into(),
         );
         let a = tenant("A");
         let b = tenant("B");
@@ -2647,6 +2697,7 @@ mod tests {
             std::time::Duration::from_secs(60),
             Vec::new(),
             BranchRegistry::new(),
+            nervix_models::CheckpointLineage::new(1).into(),
         );
         let a = tenant("A");
         let b = tenant("B");
@@ -2679,6 +2730,7 @@ mod tests {
             std::time::Duration::from_secs(60),
             Vec::new(),
             BranchRegistry::new(),
+            nervix_models::CheckpointLineage::new(1).into(),
         );
         let a = tenant("A");
         let b = tenant("B");
@@ -2721,6 +2773,7 @@ mod tests {
             std::time::Duration::from_secs(60),
             Vec::new(),
             BranchRegistry::new(),
+            nervix_models::CheckpointLineage::new(1).into(),
         );
         let old = key(7, 1);
         let new = key(13, 2);
@@ -2761,6 +2814,7 @@ mod tests {
             std::time::Duration::from_secs(60),
             Vec::new(),
             BranchRegistry::new(),
+            nervix_models::CheckpointLineage::new(1).into(),
         );
         let a = tenant("A");
         let b = tenant("B");
@@ -2780,6 +2834,7 @@ mod tests {
             std::time::Duration::from_secs(60),
             Vec::new(),
             BranchRegistry::new(),
+            nervix_models::CheckpointLineage::new(1).into(),
         );
         let a = tenant("A");
         let b = tenant("B");
@@ -2901,6 +2956,7 @@ mod shuttle_tests {
                         std::time::Duration::from_secs(60),
                         Vec::new(),
                         BranchRegistry::new(),
+                        nervix_models::CheckpointLineage::new(1).into(),
                     );
                     let first = owner.place(a.clone(), at(1));
                     let old = first.incarnation;

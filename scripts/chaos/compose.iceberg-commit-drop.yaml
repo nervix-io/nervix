@@ -1,7 +1,7 @@
 # The overlay of the iceberg-commit-drop scenario.
 #
 # Every node keeps its temporary files, where an Iceberg emitter stages its rows, on a filesystem of
-# its own that storage-faults.sh prepared under CHAOS_STAGING_DIR before the nodes started: the
+# its own that storage-faults.sh prepared under CHAOS_STORAGE_DIR before the nodes started: the
 # node's `node` directory of it is the node's temporary directory. The run can then freeze one
 # node's staging and nothing else of the node.
 #
@@ -25,17 +25,17 @@ services:
   nervix-1:
     environment: *staging-environment
     volumes:
-      - ${CHAOS_STAGING_DIR:?CHAOS_STAGING_DIR is required}/nervix-1/node:/var/lib/nervix-staging
+      - ${CHAOS_STORAGE_DIR:?CHAOS_STORAGE_DIR is required}/nervix-1/node:/var/lib/nervix-staging
 
   nervix-2:
     environment: *staging-environment
     volumes:
-      - ${CHAOS_STAGING_DIR:?CHAOS_STAGING_DIR is required}/nervix-2/node:/var/lib/nervix-staging
+      - ${CHAOS_STORAGE_DIR:?CHAOS_STORAGE_DIR is required}/nervix-2/node:/var/lib/nervix-staging
 
   nervix-3:
     environment: *staging-environment
     volumes:
-      - ${CHAOS_STAGING_DIR:?CHAOS_STAGING_DIR is required}/nervix-3/node:/var/lib/nervix-staging
+      - ${CHAOS_STORAGE_DIR:?CHAOS_STORAGE_DIR is required}/nervix-3/node:/var/lib/nervix-staging
 
   object-store:
     image: ${CHAOS_OBJECT_STORE_IMAGE:?CHAOS_OBJECT_STORE_IMAGE is required}

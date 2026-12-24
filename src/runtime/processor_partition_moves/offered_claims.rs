@@ -5,8 +5,9 @@
 //! - **Owns.** Whether the unit takes an offered key, what the holder is told to do with its copy,
 //!   giving such a claim up without delaying any input, and settling the claims that no input
 //!   waited for.
-//! - **Depends on.** The unit's moves and their claim steps, the stored lifecycle they wait for, the
-//!   branch table the unit's partition publishes and the unit's quiesce accounting.
+//! - **Depends on.** The unit's moves and their claim steps, the stored lifecycle they wait for,
+//!   the end of a backup's copy of this node, the branch table the unit's partition publishes and
+//!   the unit's quiesce accounting.
 //! - **Must not know.** Why a holder offers a key, how it paces its offers, or how an offer travels.
 
 #![cfg_attr(
@@ -186,9 +187,10 @@ impl ProcessorPartitionMoves {
             // The holder may forget its copy once a stored lifecycle names the key. The unit saves
             // one for the first such offer, which covers every key it installed until then.
             let stored = self.lifecycle.await_stored(instances.version());
+            let forget = self.have_forgotten(context, end);
             nervix_primitives::task::spawn(async move {
                 if stored.reached().await {
-                    answer(end, PartitionKeyOfferEnd::Forget);
+                    forget.await;
                 }
             });
             return;
@@ -201,12 +203,11 @@ impl ProcessorPartitionMoves {
             let outdated = holder != self.transition.unit
                 && !self.may_owe_forgets
                 && self.runs_here(runtime, domain, instances, &key);
-            let told = if outdated {
-                PartitionKeyOfferEnd::Forget
+            if outdated {
+                nervix_primitives::task::spawn(self.have_forgotten(context, end));
             } else {
-                PartitionKeyOfferEnd::Keep
-            };
-            answer(end, told);
+                answer(end, PartitionKeyOfferEnd::Keep);
+            }
             return;
         }
         let offer = self.offers.take(end, work);
@@ -216,6 +217,28 @@ impl ProcessorPartitionMoves {
             self.spawn_locate(runtime, domain, key, Some(offer));
         } else {
             self.spawn_claim(runtime, domain, template, key, holder, Some(offer));
+        }
+    }
+
+    /// Tells the holder of the offer `end` answers to forget its copy, once no capture of this node
+    /// holds the domain: a key this node's part of a backup may miss has to be in its holder's part.
+    /// When these moves end during that wait, the holder is told nothing and keeps the key.
+    fn have_forgotten(
+        &self,
+        context: &ProcessorRuntimeContext,
+        end: oneshot::Sender<PartitionKeyOfferEnd>,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let runtime = context.runtime_handle.clone();
+        let domain = context.domain.clone();
+        let ended = self.builds.child_token();
+        async move {
+            if runtime
+                .until_holders_may_forget(&domain, &ended)
+                .await
+                .is_some()
+            {
+                answer(end, PartitionKeyOfferEnd::Forget);
+            }
         }
     }
 
@@ -340,7 +363,7 @@ impl ProcessorPartitionMoves {
             ClaimProgress::Built { install, .. } => {
                 let holder = match install.settlement {
                     InstallSettlement::Located { .. } => None,
-                    InstallSettlement::Claimed { holder } => Some(holder),
+                    InstallSettlement::Claimed { origin } => Some(origin.holder),
                 };
                 (install.key, holder, install.offer)
             }

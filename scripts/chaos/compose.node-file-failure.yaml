@@ -1,0 +1,93 @@
+# Isolate each server's resource store and snapshot staging on separate volumes. Uploads and
+# restores go to the elected leader, so the run can fill either filesystem on whichever node
+# currently leads. The holder shares the mounts so their contents survive a process exit.
+
+x-held-filesystem: &held-filesystem
+  driver: local
+  driver_opts: &held-tmpfs
+    type: tmpfs
+    device: tmpfs
+    o: size=32m,uid=10001,gid=10001,mode=0750
+  labels:
+    io.nervix.chaos.run: ${CHAOS_RUN_ID:?CHAOS_RUN_ID is required}
+
+# Backup capture reserves staging space before writing even a small snapshot. Leave room for
+# those reservations in the healthy control and exhaust the volume only for the chosen fault.
+x-held-staging: &held-staging
+  <<: *held-filesystem
+  driver_opts:
+    <<: *held-tmpfs
+    o: size=256m,uid=10001,gid=10001,mode=0750
+
+x-staging-directory: &staging-directory
+  NERVIX_NODE_TEMP_DIRECTORY: /var/lib/nervix-staging
+
+x-volume-dependency: &volume-dependency
+  volume-holder:
+    condition: service_healthy
+
+services:
+  nervix-1:
+    environment: *staging-directory
+    depends_on: *volume-dependency
+    volumes:
+      - node-1-resources:/var/lib/nervix/db/resources
+      - node-1-staging:/var/lib/nervix-staging
+
+  nervix-2:
+    environment: *staging-directory
+    depends_on: *volume-dependency
+    volumes:
+      - node-2-resources:/var/lib/nervix/db/resources
+      - node-2-staging:/var/lib/nervix-staging
+
+  nervix-3:
+    environment: *staging-directory
+    depends_on: *volume-dependency
+    volumes:
+      - node-3-resources:/var/lib/nervix/db/resources
+      - node-3-staging:/var/lib/nervix-staging
+
+  volume-holder:
+    image: ${CHAOS_PROBE_IMAGE:?CHAOS_PROBE_IMAGE is required}
+    init: true
+    restart: "no"
+    network_mode: none
+    labels:
+      io.nervix.chaos.run: ${CHAOS_RUN_ID:?CHAOS_RUN_ID is required}
+      io.nervix.chaos.role: volume-holder
+    # Docker creates the parent of a nested mount as root unless it already exists. Prepare the
+    # ordinary data directories for the server's user before starting any of the servers.
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        for directory in /node-data/node-1 /node-data/node-2 /node-data/node-3; do
+          mkdir -p "$${directory}/db"
+          chown 10001:10001 "$${directory}" "$${directory}/db"
+        done
+        touch /tmp/prepared
+        exec sleep 2147483647
+    healthcheck:
+      test: [CMD, test, -e, /tmp/prepared]
+      interval: 1s
+      timeout: 5s
+      retries: 30
+    volumes:
+      - node-1-data:/node-data/node-1
+      - node-2-data:/node-data/node-2
+      - node-3-data:/node-data/node-3
+      - node-1-resources:/held/node-1-resources
+      - node-1-staging:/held/node-1-staging
+      - node-2-resources:/held/node-2-resources
+      - node-2-staging:/held/node-2-staging
+      - node-3-resources:/held/node-3-resources
+      - node-3-staging:/held/node-3-staging
+
+volumes:
+  node-1-resources: *held-filesystem
+  node-1-staging: *held-staging
+  node-2-resources: *held-filesystem
+  node-2-staging: *held-staging
+  node-3-resources: *held-filesystem
+  node-3-staging: *held-staging

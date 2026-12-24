@@ -70,13 +70,14 @@ const JSON_TYPES: [JsonType; 5] = [
     JsonType::Boolean,
 ];
 
-const CBOR_TYPES: [CborType; 6] = [
+const CBOR_TYPES: [CborType; 7] = [
     CborType::Integer,
     CborType::Float,
     CborType::Boolean,
     CborType::Text,
     CborType::Bytes,
     CborType::Array,
+    CborType::Decimal,
 ];
 
 const AVRO_PRIMITIVE_TYPES: [AvroType; 7] = [
@@ -206,14 +207,11 @@ impl Arbitrary<'_> {
         self.wire_schema(|arbitrary| arbitrary.avro_type_within(AVRO_ARRAY_DEPTH))
     }
 
-    /// An AVRO wire type: a primitive type, or an array of an AVRO type nested at most `depth`
-    /// arrays deep.
+    /// An AVRO scalar or an AVRO array nested at most `depth` arrays deep.
     fn avro_type_within(&mut self, depth: u8) -> AvroType {
-        let Some(below) = depth.checked_sub(1) else {
-            return self.entropy.pick(AVRO_PRIMITIVE_TYPES);
-        };
-        match self.entropy.byte() % 3 {
-            0 => AvroType::array_of(self.avro_type_within(below)),
+        match (self.entropy.byte() % 3, depth.checked_sub(1)) {
+            (0, Some(below)) => AvroType::array_of(self.avro_type_within(below)),
+            (1, _) => AvroType::Decimal(self.decimal_type()),
             _ => self.entropy.pick(AVRO_PRIMITIVE_TYPES),
         }
     }

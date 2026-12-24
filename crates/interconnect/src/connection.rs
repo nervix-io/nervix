@@ -113,9 +113,9 @@ pub(crate) mod stream_slots;
 mod targets;
 
 use body::{
-    ReceivedBody, declared_length, exchange_reset, read_body, read_body_into, read_body_to_decode,
-    read_error_response, send_body, send_decode_refusal, send_response, send_static_error,
-    until_reset,
+    ReceivedBody, declared_bytes, declared_length, exchange_reset, read_body, read_body_into,
+    read_body_to_decode, read_error_response, send_body, send_decode_refusal, send_response,
+    send_static_error, until_reset,
 };
 use dial::{DialedStream, OutboundDial};
 pub(crate) use duplex::FrameReader;

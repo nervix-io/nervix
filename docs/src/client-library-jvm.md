@@ -87,6 +87,8 @@ UTF-8 byte offsets, so convert them before indexing a Java string containing non
 A cancelled or expired wait does not prove that the command had no effect. Keep its prepared
 `Execution` and execute that object again to recover the same operation. A new execution reference
 could apply the statement again. The exception's `executionReference()` identifies the operation.
+A `DELETE ... STATE` keeps no outcome, and executing it again deletes again: see [Read What A State
+Change Did](#read-what-a-state-change-did).
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:recover_execution}}
@@ -153,6 +155,31 @@ Reports](client-session-protocol.md#drop-and-stop-reports)).
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/CommandReportTests.java:stop_report}}
+```
+
+### Read What A State Change Did
+
+`outcome.stateChange()` returns a `StateChangeReport` record after a `DELETE ... STATE <table>` that
+began, also when it was cancelled or failed on part of the table, and `null` otherwise. The
+disposition is `COMPLETED` only when every partition was changed as asked; otherwise it is `FAILED`,
+and what the report counts as changed stays changed. Each `PartitionStateChange` has its
+`partition()`, or `null` for a graph node that runs as one unit, how many branches the statement
+examined and changed, how many rows it changed, how many it left alone because a message that brought
+them is still in flight, and its `outcome()` with the `cancellation()` or the `failure()` behind it.
+`failedBranches()` names at most a hundred branches by fingerprint, each with its
+`StateChangeFailure`, and `failedBranchesNotShown()` counts the others ([Changing
+State](state-inspection.md#changing-state)). The records are copies, so they outlive the outcome, and
+their counts keep unsigned bits. `FailedBranchChange` compares its fingerprint array by identity, as
+Java records do.
+
+A token or a deadline ends only your wait. The statement goes on, and the session's next command
+waits behind it, until it is done, its `CANCEL AFTER` passes or the session is closed. The cluster
+keeps no outcome of it: executing the same `Execution` again deletes the rows that match then, and a
+`SHOW` with the same condition lists what is left. A statement that meets a stopped domain or a
+partition whose node is gone waits for it, so write a `CANCEL AFTER <duration>` where that must end.
+
+```java
+{{#include ../../tests/client_conformance/java/suite/cluster/CommandReportTests.java:state_change}}
 ```
 
 ### Inspect Materialized State
@@ -424,7 +451,9 @@ cancelled before another identity is accepted.
 
 Admission can be suspended during quiescence. A session gap restores a producer only while its
 domain generation and contract match. `REOPEN_REQUIRED` requires an explicit new open; inspect
-`reopen()` for the reason. The client does not replay an unknown batch on its own.
+`reopen()` for the reason. The client does not replay an unknown batch on its own. A batch it had
+not sent when the session ended stays with its producer: the client reopens the session for it
+without another call and sends it there.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/RecoveryTests.java:reopen}}

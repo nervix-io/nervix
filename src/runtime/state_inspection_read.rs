@@ -30,7 +30,7 @@ use super::{
     materialized_snapshot::ResidentEncodingPlan,
     state_table_filter::{
         ChunkColumns, CompiledStateTableFilter, STATE_TABLE_FILTER_CHUNK_ROWS,
-        StateTableFilterError, project_runtime_rows_column, typed_array_from_arrow,
+        StateTableFilterError,
     },
 };
 use crate::runtime_schema::batch_payload_bytes;
@@ -71,9 +71,8 @@ pub(crate) enum StatePageReadError {
 pub(crate) struct MaterializedStateTableFilter {
     pub(crate) filter: CompiledStateTableFilter,
     pub(crate) partition: u32,
+    /// How many fields the relay's record has: the table's two watermark columns follow them.
     pub(crate) payload_columns: usize,
-    pub(crate) low_watermark_col: usize,
-    pub(crate) high_watermark_col: usize,
     pub(crate) now: Timestamp,
 }
 
@@ -232,7 +231,7 @@ impl Runtime {
         query: MaterializedPageQuery,
     ) -> Result<MaterializedStateCapture, Report<StatePageReadError>> {
         let placement = self
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 domain,
                 RuntimeStateKind::MaterializedRelay,
                 ModelKind::Relay,
@@ -1020,43 +1019,10 @@ async fn evaluate_materialized_chunk(
         .map_err(map_filter_error)?;
     let rows: Vec<&super::RuntimeRow> =
         chunk.iter().map(|&(pos, _, _)| &records[pos].row).collect();
-    let mut state_columns = Vec::with_capacity(where_filter.filter.state_columns().len());
-    for &col_idx in where_filter.filter.state_columns() {
-        let column = if col_idx < where_filter.payload_columns {
-            project_runtime_rows_column(&rows, col_idx).map_err(map_filter_error)?
-        } else if col_idx == where_filter.low_watermark_col {
-            let array: arrow_array::ArrayRef = nervix_primitives::sync::StdArc::new(
-                arrow_array::TimestampNanosecondArray::from_iter_values(chunk.iter().map(
-                    |&(pos, _, _)| {
-                        records[pos]
-                            .row
-                            .metadata()
-                            .ingested_at_low_watermark()
-                            .unix_nanos()
-                    },
-                ))
-                .with_timezone("+00:00"),
-            );
-            typed_array_from_arrow(array).map_err(map_filter_error)?
-        } else if col_idx == where_filter.high_watermark_col {
-            let array: arrow_array::ArrayRef = nervix_primitives::sync::StdArc::new(
-                arrow_array::TimestampNanosecondArray::from_iter_values(chunk.iter().map(
-                    |&(pos, _, _)| {
-                        records[pos]
-                            .row
-                            .metadata()
-                            .ingested_at_high_watermark()
-                            .unix_nanos()
-                    },
-                ))
-                .with_timezone("+00:00"),
-            );
-            typed_array_from_arrow(array).map_err(map_filter_error)?
-        } else {
-            return Err(Report::new(StatePageReadError::Filter));
-        };
-        state_columns.push(column);
-    }
+    let state_columns = where_filter
+        .filter
+        .project_materialized_rows(where_filter.payload_columns, &rows)
+        .map_err(map_filter_error)?;
     let matched = where_filter
         .filter
         .evaluate_chunk(

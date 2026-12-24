@@ -4,10 +4,12 @@
 //!
 //! - **Owns.** Waiting on `DESCRIBE PARAMETRIZER` until it reports a parametrizer's partition
 //!   epoch, the transition from its previous partition count and the keys that transition still
-//!   moves, while a running domain changes the parametrizer's partition count, and keeping keys in
-//!   use with records during such a wait.
+//!   moves, while a running domain changes the parametrizer's partition count; keeping keys in use
+//!   with records during such a wait; and holding back the units that take moved keys over, until
+//!   the scenario lets them go on.
 //! - **Depends on.** The public command path of the in-process cluster and of the real-process
-//!   cluster, and the HTTP and Kafka publishing of the in-process cluster.
+//!   cluster, the HTTP and Kafka publishing of the in-process cluster, and the scenario's fault
+//!   injector.
 //! - **Must not know.** How the runtime moves a key between partitions or decides that an epoch
 //!   retires.
 
@@ -434,6 +436,52 @@ async fn then_server_process_cluster_reports_no_partition_transition(
         DescribeParametrizerExpectation::NoTransition,
     )
     .await;
+}
+
+/// How long a unit may take to come to a takeover once keys moved to it. Units look for their moved
+/// keys in every maintenance pass and when a record asks for one.
+const TAKEOVER_BUDGET: Duration = Duration::from_secs(60);
+
+/// The parametrizer or relay of the scenario's domain whose units take moved keys over.
+fn claiming_entity(world: &ScenarioWorld, kind: &str, name: &str) -> nervix_models::DomainNodeRef {
+    let kind = match kind {
+        "parametrizer" => nervix_models::ModelKind::Parametrizer,
+        "relay" => nervix_models::ModelKind::Relay,
+        other => panic!("a parametrizer and a relay take moved keys over, not a '{other}'"),
+    };
+    let domain = world
+        .domain
+        .parse::<nervix_models::DomainName>()
+        .assured("the scenario creates a valid domain");
+    let name = expand_placeholders(world, name)
+        .parse::<nervix_models::ModelName>()
+        .assured("the scenario names a valid entity");
+    nervix_models::DomainNodeRef::node_in(domain, kind, name)
+}
+
+/// No unit of the entity asks another unit for a key that moved to it, until the scenario lets the
+/// takeovers go on.
+#[given(expr = "the takeovers of moved keys by {word} {string} are held back")]
+fn given_takeovers_are_held_back(world: &mut ScenarioWorld, kind: String, name: String) {
+    let entity = claiming_entity(world, &kind, &name);
+    world.fault_injection.hold_partition_takeovers(entity);
+}
+
+#[then(expr = "a takeover of moved keys by {word} {string} is held back")]
+async fn then_a_takeover_is_held_back(world: &mut ScenarioWorld, kind: String, name: String) {
+    let entity = claiming_entity(world, &kind, &name);
+    let held = world
+        .fault_injection
+        .wait_for_held_partition_takeover(&entity);
+    nervix_primitives::time::timeout(TAKEOVER_BUDGET, held)
+        .await
+        .unwrap_or_else(|_| panic!("no unit of {entity:?} came to a takeover of a moved key"));
+}
+
+#[when(expr = "the takeovers of moved keys by {word} {string} go on")]
+fn when_takeovers_go_on(world: &mut ScenarioWorld, kind: String, name: String) {
+    let entity = claiming_entity(world, &kind, &name);
+    world.fault_injection.release_partition_takeovers(&entity);
 }
 
 /// The partitions `SHOW CLUSTER STATUS` schedules for one processor or relay: while a
