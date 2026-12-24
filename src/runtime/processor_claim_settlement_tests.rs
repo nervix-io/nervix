@@ -2109,6 +2109,8 @@ async fn a_dropped_unit_releases_the_input_of_a_claim_that_waits_for_its_lifecyc
 #[path = "processor_key_offer_tests.rs"]
 mod key_offers;
 
+// These tests run their units on the runtime a node starts with, which a Shuttle build has none of.
+#[cfg(not(feature = "shuttle"))]
 #[cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")

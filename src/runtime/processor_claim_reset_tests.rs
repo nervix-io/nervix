@@ -7,8 +7,8 @@
 //!   waited runs once, or is refused where nobody goes on with the reset; what the unit answers the
 //!   claimants of its keys meanwhile; and what a unit leaves behind that ends first.
 //! - **Depends on.** The claimant unit of the claim settlement tests, the production supervisor
-//!   loop, a guest that counts its input, the runtime's entity gates and a loopback cluster in which
-//!   the unit's node owns the unit's partition.
+//!   loop, a guest that counts its input, the runtime's entity gates, a loopback cluster in which
+//!   the unit's node owns the unit's partition, and the threads a node runs its units on.
 //! - **Must not know.** How the control plane drives a reset on several nodes, or how a key's state
 //!   travels between them.
 
@@ -18,6 +18,7 @@
 )]
 
 use nervix_branches::BranchRegistry;
+use nervix_execution::{ExecutionConfig, RuntimeThreadOverrides, RuntimeThreadSettings};
 use nervix_interconnect::{ReleasedBranch, ReleasedCheckpoint, ReleasedKey, StateSnapshotEnvelope};
 use nervix_models::{
     CoordinationIdentity, EntityGateTargets, ResourceName, WasmProcessorLimits,
@@ -73,6 +74,22 @@ const ONE_HELD: UnitPartitionCounts = UnitPartitionCounts {
     waiting: 0,
     claimed: 0,
 };
+
+/// Runs `test` on the runtime a node starts with, with one worker. In a debug build the path of one
+/// batch through a guest fills nearly all of the 2 MiB of stack that a test's own thread has.
+fn on_a_nodes_runtime(test: impl Future<Output = ()>) {
+    RuntimeThreadSettings::resolve(
+        RuntimeThreadOverrides::default(),
+        None,
+        ExecutionConfig::default().permits,
+        None,
+        None,
+    )
+    .expect("the declared defaults of a node's threads fit together")
+    .build()
+    .expect("the node's runtime starts")
+    .block_on(test);
+}
 
 /// A reset of guest state as the control plane drives it on the unit's node, whose gate it holds
 /// from before the preparation until the reset ended.
@@ -162,10 +179,12 @@ impl CountingUnit {
     }
 
     /// Reports that the claim of `key` brought its state, which counted `batches` where it came
-    /// from. As the claim does, this stores the state under the generation this node runs under.
+    /// from, and waits until the unit took the report. As the claim does, this stores the state
+    /// under the generation this node runs under.
     async fn claim_brings(&self, key: &BranchKey, batches: u64) {
         self.unit.store_count(key, batches);
         report(&self.processor, installed_claim(key, 4)).await;
+        self.until_it_took_its_input().await;
     }
 
     /// How many batches the guest of `key` had counted when it saved last, in the generation this
@@ -366,9 +385,10 @@ impl CountingUnit {
         );
     }
 
-    /// Waits until the unit took every row that was queued before.
+    /// Waits until the unit took every row and every claim report that was queued before.
     async fn until_it_took_its_input(&self) {
-        // A checkpoint takes every queued input before it answers.
+        // A checkpoint takes every queued input before it answers, and the unit takes the commands
+        // ahead of it first.
         self.processor
             .checkpoint()
             .await
@@ -623,273 +643,291 @@ fn released_with(checkpoints: Vec<ReleasedCheckpoint>) -> PartitionClaimOutcome 
 /// A claim can bring a key's old state after its unit prepared a reset and before the reset is
 /// published. The reset covers the key wherever it was, so the key's guest starts from nothing: the
 /// row that waited for the claim is the first one it counts.
-#[nervix_primitives::test]
-async fn a_claim_that_reports_between_a_resets_preparation_and_its_commit_starts_its_key_afresh() {
-    let mut unit = CountingUnit::claimant().await;
-    let beta = tenant("beta");
-    let waiting = unit.claim(&beta).await;
-    let reset = unit.close_for_reset(WasmStateResetScope::AllBranches).await;
-    unit.prepare(&reset, None).await;
+#[test]
+fn a_claim_that_reports_between_a_resets_preparation_and_its_commit_starts_its_key_afresh() {
+    on_a_nodes_runtime(async {
+        let mut unit = CountingUnit::claimant().await;
+        let beta = tenant("beta");
+        let waiting = unit.claim(&beta).await;
+        let reset = unit.close_for_reset(WasmStateResetScope::AllBranches).await;
+        unit.prepare(&reset, None).await;
 
-    unit.claim_brings(&beta, 7).await;
-    unit.publish(&reset).await;
-    unit.complete(reset).await;
+        unit.claim_brings(&beta, 7).await;
+        unit.publish(&reset).await;
+        unit.complete(reset).await;
 
-    unit.until_counted(&beta, 1, &mut [waiting]).await;
-    unit.processor.stop().await;
+        unit.until_counted(&beta, 1, &mut [waiting]).await;
+        unit.processor.stop().await;
+    });
 }
 
 /// A claim can install its key's branch just before a reset, which then stops that branch, and the
 /// lifecycle that settles the claim can be stored while the reset is prepared. The row that waited
 /// for the claim then waits for the reset, and the key's fresh guest counts it.
 #[cfg(feature = "testing")]
-#[nervix_primitives::test]
-async fn a_claim_that_settles_while_a_reset_is_prepared_leaves_its_row_to_the_fresh_guest() {
-    let mut unit = CountingUnit::claimant().await;
-    let beta = tenant("beta");
-    let waiting = unit.claim(&beta).await;
-    let held = unit
-        .unit
-        .install_while_its_save_waits(&unit.processor, &beta)
-        .await;
-    let reset = unit.close_for_reset(WasmStateResetScope::AllBranches).await;
+#[test]
+fn a_claim_that_settles_while_a_reset_is_prepared_leaves_its_row_to_the_fresh_guest() {
+    on_a_nodes_runtime(async {
+        let mut unit = CountingUnit::claimant().await;
+        let beta = tenant("beta");
+        let waiting = unit.claim(&beta).await;
+        let held = unit
+            .unit
+            .install_while_its_save_waits(&unit.processor, &beta)
+            .await;
+        let reset = unit.close_for_reset(WasmStateResetScope::AllBranches).await;
 
-    unit.prepare_while(&reset, None, async {
-        held.release();
-        timeout(WAIT, async {
-            while unit.unit.stored() != named_branches(&[&beta]) {
-                sleep(Duration::from_millis(5)).await;
-            }
+        unit.prepare_while(&reset, None, async {
+            held.release();
+            timeout(WAIT, async {
+                while unit.unit.stored() != named_branches(&[&beta]) {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the claim's save stores the lifecycle that names its key");
         })
-        .await
-        .expect("the claim's save stores the lifecycle that names its key");
-    })
-    .await;
-    unit.publish(&reset).await;
-    unit.complete(reset).await;
+        .await;
+        unit.publish(&reset).await;
+        unit.complete(reset).await;
 
-    unit.until_counted(&beta, 1, &mut [waiting]).await;
-    unit.processor.stop().await;
+        unit.until_counted(&beta, 1, &mut [waiting]).await;
+        unit.processor.stop().await;
+    });
 }
 
 /// An aborted reset changes nothing. A branch the unit runs goes on from the count it had, with the
 /// row that waited for the reset. So does a key whose claim reported meanwhile, from the count its
 /// claim brought.
-#[nervix_primitives::test]
-async fn an_aborted_reset_leaves_every_key_its_state_and_its_rows() {
-    let mut unit = CountingUnit::claimant().await;
-    let [beta, zeta] = ["beta", "zeta"].map(tenant);
-    let _first = unit.send(&zeta).await;
-    let claimed = unit.claim(&beta).await;
-    unit.until_counted(&zeta, 1, &mut []).await;
-    let reset = unit.close_for_reset(WasmStateResetScope::AllBranches).await;
-    unit.prepare(&reset, None).await;
-    let waiting = unit.send(&zeta).await;
-    unit.claim_brings(&beta, 7).await;
+#[test]
+fn an_aborted_reset_leaves_every_key_its_state_and_its_rows() {
+    on_a_nodes_runtime(async {
+        let mut unit = CountingUnit::claimant().await;
+        let [beta, zeta] = ["beta", "zeta"].map(tenant);
+        let _first = unit.send(&zeta).await;
+        let claimed = unit.claim(&beta).await;
+        unit.until_counted(&zeta, 1, &mut []).await;
+        let reset = unit.close_for_reset(WasmStateResetScope::AllBranches).await;
+        unit.prepare(&reset, None).await;
+        let waiting = unit.send(&zeta).await;
+        unit.claim_brings(&beta, 7).await;
 
-    unit.abort(reset).await;
+        unit.abort(reset).await;
 
-    unit.until_counted(&zeta, 2, &mut [waiting]).await;
-    unit.until_counted(&beta, 8, &mut [claimed]).await;
-    unit.processor.stop().await;
+        unit.until_counted(&zeta, 2, &mut [waiting]).await;
+        unit.until_counted(&beta, 8, &mut [claimed]).await;
+        unit.processor.stop().await;
+    });
 }
 
 /// A reset can stop after it was published and before it is ready. Only the same request goes on
 /// with it, and nobody knows when that comes. So once the reset's gate opened, the unit refuses the
 /// rows that wait for it, and those that arrive later, and their sources send them again. The keys
 /// begin afresh once the request was repeated.
-#[nervix_primitives::test]
-async fn a_unit_refuses_the_rows_of_a_reset_that_stopped_before_it_was_ready() {
-    let mut unit = CountingUnit::claimant().await;
-    let [beta, zeta] = ["beta", "zeta"].map(tenant);
-    let _first = unit.send(&zeta).await;
-    let claimed = unit.claim(&beta).await;
-    unit.until_counted(&zeta, 1, &mut []).await;
-    let stopped = unit.close_for_reset(WasmStateResetScope::AllBranches).await;
-    unit.prepare(&stopped, None).await;
-    unit.publish(&stopped).await;
-    let mut rows = vec![claimed, unit.send(&zeta).await];
-    unit.until_it_took_its_input().await;
-    assert_eq!(
-        answer_among(&mut rows),
-        None,
-        "the rows wait while the reset goes on"
-    );
+#[test]
+fn a_unit_refuses_the_rows_of_a_reset_that_stopped_before_it_was_ready() {
+    on_a_nodes_runtime(async {
+        let mut unit = CountingUnit::claimant().await;
+        let [beta, zeta] = ["beta", "zeta"].map(tenant);
+        let _first = unit.send(&zeta).await;
+        let claimed = unit.claim(&beta).await;
+        unit.until_counted(&zeta, 1, &mut []).await;
+        let stopped = unit.close_for_reset(WasmStateResetScope::AllBranches).await;
+        unit.prepare(&stopped, None).await;
+        unit.publish(&stopped).await;
+        let mut rows = vec![claimed, unit.send(&zeta).await];
+        unit.until_it_took_its_input().await;
+        assert_eq!(
+            answer_among(&mut rows),
+            None,
+            "the rows wait while the reset goes on"
+        );
 
-    unit.open(&stopped).await;
+        unit.open(&stopped).await;
 
-    rows.push(unit.send(&zeta).await);
-    for row in rows {
-        assert_refused(row).await;
-    }
+        rows.push(unit.send(&zeta).await);
+        for row in rows {
+            assert_refused(row).await;
+        }
 
-    let repeated = unit.close_for_reset(WasmStateResetScope::AllBranches).await;
-    unit.prepare_published(&repeated).await;
-    unit.apply(repeated.reset.clone()).await;
-    let waiting = unit.send(&zeta).await;
-    let claimed = unit.send(&beta).await;
-    unit.complete(repeated).await;
-    report(&unit.processor, installed_claim(&beta, 4)).await;
+        let repeated = unit.close_for_reset(WasmStateResetScope::AllBranches).await;
+        unit.prepare_published(&repeated).await;
+        unit.apply(repeated.reset.clone()).await;
+        let waiting = unit.send(&zeta).await;
+        let claimed = unit.send(&beta).await;
+        unit.complete(repeated).await;
+        report(&unit.processor, installed_claim(&beta, 4)).await;
 
-    unit.until_counted(&zeta, 1, &mut [waiting]).await;
-    unit.until_counted(&beta, 1, &mut [claimed]).await;
-    unit.processor.stop().await;
+        unit.until_counted(&zeta, 1, &mut [waiting]).await;
+        unit.until_counted(&beta, 1, &mut [claimed]).await;
+        unit.processor.stop().await;
+    });
 }
 
 /// A reset of one branch leaves the unit's other branches alone. Their rows run while the reset is
 /// prepared, once it is prepared and once it is published. The rows of the branch itself wait all
 /// the while, and its fresh guest counts every one of them.
 #[cfg(feature = "testing")]
-#[nervix_primitives::test]
-async fn a_sibling_branch_takes_its_rows_in_every_phase_of_a_reset() {
-    let mut unit = CountingUnit::claimant().await;
-    let [beta, zeta] = ["beta", "zeta"].map(tenant);
-    unit.begin(&[&beta, &zeta]).await;
-    let scope = WasmStateResetScope::Branch(beta.fingerprint());
-    let reset = unit.close_for_reset(scope).await;
-    let mut waiting = Vec::new();
+#[test]
+fn a_sibling_branch_takes_its_rows_in_every_phase_of_a_reset() {
+    on_a_nodes_runtime(async {
+        let mut unit = CountingUnit::claimant().await;
+        let [beta, zeta] = ["beta", "zeta"].map(tenant);
+        unit.begin(&[&beta, &zeta]).await;
+        let scope = WasmStateResetScope::Branch(beta.fingerprint());
+        let reset = unit.close_for_reset(scope).await;
+        let mut waiting = Vec::new();
 
-    unit.prepare_while(&reset, Some(beta.clone()), async {
-        let sibling = unit.send(&zeta).await;
-        unit.until_counted(&zeta, 2, &mut [sibling]).await;
-        // One row that waits holds back all further input until the preparation has ended.
+        unit.prepare_while(&reset, Some(beta.clone()), async {
+            let sibling = unit.send(&zeta).await;
+            unit.until_counted(&zeta, 2, &mut [sibling]).await;
+            // One row that waits holds back all further input until the preparation has ended.
+            waiting.push(unit.send(&beta).await);
+        })
+        .await;
         waiting.push(unit.send(&beta).await);
-    })
-    .await;
-    waiting.push(unit.send(&beta).await);
-    let sibling = unit.send(&zeta).await;
-    unit.until_counted(&zeta, 3, &mut [sibling]).await;
-    unit.publish(&reset).await;
-    waiting.push(unit.send(&beta).await);
-    let sibling = unit.send(&zeta).await;
-    unit.until_counted(&zeta, 4, &mut [sibling]).await;
-    assert_eq!(
-        unit.counted(&beta),
-        Some(0),
-        "the branch's rows wait until the reset is ready"
-    );
-    unit.complete(reset).await;
+        let sibling = unit.send(&zeta).await;
+        unit.until_counted(&zeta, 3, &mut [sibling]).await;
+        unit.publish(&reset).await;
+        waiting.push(unit.send(&beta).await);
+        let sibling = unit.send(&zeta).await;
+        unit.until_counted(&zeta, 4, &mut [sibling]).await;
+        assert_eq!(
+            unit.counted(&beta),
+            Some(0),
+            "the branch's rows wait until the reset is ready"
+        );
+        unit.complete(reset).await;
 
-    unit.until_counted(&beta, 3, &mut waiting).await;
-    unit.processor.stop().await;
+        unit.until_counted(&beta, 3, &mut waiting).await;
+        unit.processor.stop().await;
+    });
 }
 
 /// The partition can end a branch while a reset replaces the branch's guest. The unit then still
 /// names the branch, so nothing takes it for a key that nobody holds, and ends it once it committed
 /// the reset.
-#[nervix_primitives::test]
-async fn a_branch_its_partition_ends_during_a_reset_ends_once_the_unit_committed_it() {
-    let mut unit = CountingUnit::claimant().await;
-    let zeta = tenant("zeta");
-    unit.begin(&[&zeta]).await;
-    let reset = unit.close_for_reset(WasmStateResetScope::AllBranches).await;
-    unit.prepare(&reset, None).await;
+#[test]
+fn a_branch_its_partition_ends_during_a_reset_ends_once_the_unit_committed_it() {
+    on_a_nodes_runtime(async {
+        let mut unit = CountingUnit::claimant().await;
+        let zeta = tenant("zeta");
+        unit.begin(&[&zeta]).await;
+        let reset = unit.close_for_reset(WasmStateResetScope::AllBranches).await;
+        unit.prepare(&reset, None).await;
 
-    unit.end_idle_branches().await;
+        unit.end_idle_branches().await;
 
-    let lifecycle = unit
-        .processor
-        .checkpoint()
-        .await
-        .expect("the unit checkpoints its branches");
-    assert_eq!(branch_lifetimes(&lifecycle), [(Some(zeta), 2)]);
-    unit.publish(&reset).await;
-    unit.processor.until_it_runs(&[]).await;
-    unit.complete(reset).await;
-    unit.processor.stop().await;
+        let lifecycle = unit
+            .processor
+            .checkpoint()
+            .await
+            .expect("the unit checkpoints its branches");
+        assert_eq!(branch_lifetimes(&lifecycle), [(Some(zeta), 2)]);
+        unit.publish(&reset).await;
+        unit.processor.until_it_runs(&[]).await;
+        unit.complete(reset).await;
+        unit.processor.stop().await;
+    });
 }
 
 /// A holder that prepared a reset keeps the moved keys it covers: it still names them, and refuses
 /// their claimants, who ask again. Once it committed the reset, it gives a key away in the lifetime
 /// the key had.
-#[nervix_primitives::test]
-async fn a_holder_gives_no_moved_key_away_between_a_resets_preparation_and_its_commit() {
-    let mut unit = CountingUnit::holder().await;
-    let beta = tenant("beta");
-    let release = |reply| HolderStep::Release {
-        time: PartitionReleaseTime::WorkFinished,
-        reply,
-    };
-    let reset = unit.close_for_reset(WasmStateResetScope::AllBranches).await;
-    unit.prepare(&reset, None).await;
+#[test]
+fn a_holder_gives_no_moved_key_away_between_a_resets_preparation_and_its_commit() {
+    on_a_nodes_runtime(async {
+        let mut unit = CountingUnit::holder().await;
+        let beta = tenant("beta");
+        let release = |reply| HolderStep::Release {
+            time: PartitionReleaseTime::WorkFinished,
+            reply,
+        };
+        let reset = unit.close_for_reset(WasmStateResetScope::AllBranches).await;
+        unit.prepare(&reset, None).await;
 
-    let refused = unit
-        .unit
-        .answer_claimant(&unit.processor, &beta, release)
-        .await;
+        let refused = unit
+            .unit
+            .answer_claimant(&unit.processor, &beta, release)
+            .await;
 
-    assert!(
-        matches!(refused, Err(RemoteOperationFailure::NotReady { .. })),
-        "the claimant has to ask again, found {refused:?}"
-    );
-    assert_eq!(unit.unit.counts(), Some(ONE_HELD));
-    unit.publish(&reset).await;
-    let released = unit
-        .unit
-        .answer_claimant(&unit.processor, &beta, release)
-        .await;
-    let Ok(PartitionClaimOutcome::Released {
-        key: ReleasedKey::Branch(branch),
-        ..
-    }) = released
-    else {
-        panic!("a unit that committed its reset gives the key away, found {released:?}");
-    };
-    assert_eq!(branch.incarnation, 3);
-    unit.complete(reset).await;
-    unit.processor.stop().await;
+        assert!(
+            matches!(refused, Err(RemoteOperationFailure::NotReady { .. })),
+            "the claimant has to ask again, found {refused:?}"
+        );
+        assert_eq!(unit.unit.counts(), Some(ONE_HELD));
+        unit.publish(&reset).await;
+        let released = unit
+            .unit
+            .answer_claimant(&unit.processor, &beta, release)
+            .await;
+        let Ok(PartitionClaimOutcome::Released {
+            key: ReleasedKey::Branch(branch),
+            ..
+        }) = released
+        else {
+            panic!("a unit that committed its reset gives the key away, found {released:?}");
+        };
+        assert_eq!(branch.incarnation, 3);
+        unit.complete(reset).await;
+        unit.processor.stop().await;
+    });
 }
 
 /// The holder can release a key before a reset, and the claimant can learn of it only once the reset
 /// ended. The state the holder kept is older than the reset, so it stays behind, and the row that
 /// waited for the key is the first one its guest counts.
-#[nervix_primitives::test]
-async fn a_key_released_before_a_reset_leaves_its_replaced_state_behind() {
-    let mut unit = CountingUnit::claimant().await;
-    let beta = tenant("beta");
-    let mut holder = PlayedHolder::beside(&unit);
-    let waiting = unit.claim(&beta).await;
-    let released = holder.asked_to_release(&beta).await;
-    let replaced = unit.released_under(&beta, &unit.generations);
-    unit.reset_every_branch().await;
+#[test]
+fn a_key_released_before_a_reset_leaves_its_replaced_state_behind() {
+    on_a_nodes_runtime(async {
+        let mut unit = CountingUnit::claimant().await;
+        let beta = tenant("beta");
+        let mut holder = PlayedHolder::beside(&unit);
+        let waiting = unit.claim(&beta).await;
+        let released = holder.asked_to_release(&beta).await;
+        let replaced = unit.released_under(&beta, &unit.generations);
+        unit.reset_every_branch().await;
 
-    released.answer(Ok(released_with(vec![replaced])));
+        released.answer(Ok(released_with(vec![replaced])));
 
-    unit.until_counted(&beta, 1, &mut [waiting]).await;
-    unit.processor.stop().await;
+        unit.until_counted(&beta, 1, &mut [waiting]).await;
+        unit.processor.stop().await;
+    });
 }
 
 /// The holder's node can apply a reset before the claimant's node does. What the holder releases then
 /// belongs to a generation the claimant's node does not know yet, so the claim waits until its node
 /// applied the reset too, and asks the holder again.
-#[nervix_primitives::test]
-async fn a_claim_waits_for_a_reset_that_only_its_holders_node_applied() {
-    let mut unit = CountingUnit::claimant().await;
-    let beta = tenant("beta");
-    let mut holder = PlayedHolder::beside(&unit);
-    let waiting = unit.claim(&beta).await;
-    let released = holder.asked_to_release(&beta).await;
-    let reset = unit.close_for_reset(WasmStateResetScope::AllBranches).await;
-    unit.prepare(&reset, None).await;
-    let mut published = unit.generations.clone();
-    published.begin_reset(reset.reset.scope());
+#[test]
+fn a_claim_waits_for_a_reset_that_only_its_holders_node_applied() {
+    on_a_nodes_runtime(async {
+        let mut unit = CountingUnit::claimant().await;
+        let beta = tenant("beta");
+        let mut holder = PlayedHolder::beside(&unit);
+        let waiting = unit.claim(&beta).await;
+        let released = holder.asked_to_release(&beta).await;
+        let reset = unit.close_for_reset(WasmStateResetScope::AllBranches).await;
+        unit.prepare(&reset, None).await;
+        let mut published = unit.generations.clone();
+        published.begin_reset(reset.reset.scope());
 
-    released.answer(Ok(released_with(vec![
-        unit.released_under(&beta, &published),
-    ])));
+        released.answer(Ok(released_with(vec![
+            unit.released_under(&beta, &published),
+        ])));
 
-    // A claim that waited for nothing would ask again within the pause.
-    sleep(Duration::from_millis(50)).await;
-    assert!(
-        holder.commands.try_recv().is_err(),
-        "the claim waits until its node applied the reset"
-    );
-    unit.publish(&reset).await;
-    let released = holder.asked_to_release(&beta).await;
-    released.answer(Ok(released_with(Vec::new())));
-    unit.complete(reset).await;
-    unit.until_counted(&beta, 1, &mut [waiting]).await;
-    unit.processor.stop().await;
+        // A claim that waited for nothing would ask again within the pause.
+        sleep(Duration::from_millis(50)).await;
+        assert!(
+            holder.commands.try_recv().is_err(),
+            "the claim waits until its node applied the reset"
+        );
+        unit.publish(&reset).await;
+        let released = holder.asked_to_release(&beta).await;
+        released.answer(Ok(released_with(Vec::new())));
+        unit.complete(reset).await;
+        unit.until_counted(&beta, 1, &mut [waiting]).await;
+        unit.processor.stop().await;
+    });
 }
 
 /// A unit whose branch of `zeta` a prepared reset stopped, and the row of that branch which waits
@@ -908,40 +946,46 @@ async fn unit_with_a_prepared_reset() -> (CountingUnit, AckCompletion) {
 /// A node can stop while one of its units has a reset prepared. The unit's last lifecycle still
 /// names the branch the reset stopped, so the unit comes back with it. The row that waited is
 /// refused, and its source sends it again.
-#[nervix_primitives::test]
-async fn a_unit_that_stops_during_a_reset_still_names_the_branches_it_covers() {
-    let (unit, waiting) = unit_with_a_prepared_reset().await;
+#[test]
+fn a_unit_that_stops_during_a_reset_still_names_the_branches_it_covers() {
+    on_a_nodes_runtime(async {
+        let (unit, waiting) = unit_with_a_prepared_reset().await;
 
-    unit.processor.stop().await;
+        unit.processor.stop().await;
 
-    assert_eq!(unit.unit.stored(), named_branches(&[&tenant("zeta")]));
-    assert_refused(waiting).await;
+        assert_eq!(unit.unit.stored(), named_branches(&[&tenant("zeta")]));
+        assert_refused(waiting).await;
+    });
 }
 
 /// A unit that is handed over while it has a reset prepared hands over the branch the reset stopped
 /// too, in the lifetime it had.
-#[nervix_primitives::test]
-async fn a_unit_handed_over_during_a_reset_hands_over_the_branches_it_covers() {
-    let (unit, waiting) = unit_with_a_prepared_reset().await;
+#[test]
+fn a_unit_handed_over_during_a_reset_hands_over_the_branches_it_covers() {
+    on_a_nodes_runtime(async {
+        let (unit, waiting) = unit_with_a_prepared_reset().await;
 
-    let mut lifetimes = Vec::new();
-    for branch in unit.processor.handoff().await {
-        lifetimes.push((branch.key, branch.incarnation));
-    }
+        let mut lifetimes = Vec::new();
+        for branch in unit.processor.handoff().await {
+            lifetimes.push((branch.key, branch.incarnation));
+        }
 
-    assert_eq!(lifetimes, [(Some(tenant("zeta")), 2)]);
-    assert_refused(waiting).await;
+        assert_eq!(lifetimes, [(Some(tenant("zeta")), 2)]);
+        assert_refused(waiting).await;
+    });
 }
 
 /// A drop destroys what its unit holds. A row that waits for a reset is released as done, like every
 /// other row of the unit.
-#[nervix_primitives::test]
-async fn a_unit_dropped_during_a_reset_releases_the_rows_that_wait_for_it() {
-    let (unit, waiting) = unit_with_a_prepared_reset().await;
+#[test]
+fn a_unit_dropped_during_a_reset_releases_the_rows_that_wait_for_it() {
+    on_a_nodes_runtime(async {
+        let (unit, waiting) = unit_with_a_prepared_reset().await;
 
-    drop_unit(unit.processor).await;
+        drop_unit(unit.processor).await;
 
-    assert_eq!(ack_outcome(waiting).await, AckOutcome::Ack);
+        assert_eq!(ack_outcome(waiting).await, AckOutcome::Ack);
+    });
 }
 
 impl DrivenClaims<'_> {
