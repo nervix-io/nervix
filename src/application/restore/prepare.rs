@@ -52,10 +52,7 @@ use thiserror::Error;
 
 use self::branch_keys::ArchivedKeyPlace;
 pub(in crate::application) use self::branch_keys::RestoredParametrizations;
-pub(super) use self::{
-    metadata::DescriptionCharge,
-    native::{ArchivedRecordConversion, RegroupedLifecycleConversion},
-};
+pub(super) use self::{metadata::DescriptionCharge, native::RegroupedLifecycleConversion};
 use super::{
     branch_state::{
         BranchStateRestoreError, ConversionRoom, KeyspaceConversion, WindowStateConversion,
@@ -110,8 +107,8 @@ pub(in crate::application) enum RestoreRefusal {
     #[error("the restore cannot be applied to this cluster")]
     Plan,
     #[error(
-        "the archive's {archive} bytes fill the leader's staging area of {area} bytes, which leaves \
-         no room to convert the state it holds"
+        "the archive's {archive} bytes fill the leader's staging area of {area} bytes, which \
+         leaves no room to convert the state it holds"
     )]
     NoRoomBesideArchive { archive: u64, area: u64 },
     #[error("RESUME cannot run the restored domains: licensing stopped processing: {reason}")]

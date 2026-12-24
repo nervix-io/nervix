@@ -31,6 +31,7 @@ mod archives;
 mod branch_state;
 mod conversions;
 mod inferencer;
+mod installation;
 mod materialized;
 #[cfg(all(test, feature = "testing"))]
 mod memory_tests;
@@ -284,9 +285,10 @@ impl SessionServiceImpl {
         // verified, planned and applied in a task of its own, which goes on when the caller
         // disconnects.
         let service = self.clone();
-        let command = self.inner.service_tasks.spawn(async move {
-            service.admit_and_run_restore(user, request, staged).await
-        });
+        let command = self
+            .inner
+            .service_tasks
+            .spawn(async move { service.admit_and_run_restore(user, request, staged).await });
         let response = match command.await {
             Ok(Some(response)) => response,
             Ok(None) => CommandResponse::executed(command_error(

@@ -49,6 +49,7 @@ pub(in crate::runtime) use keys::StoredPlacement;
 use keys::stored_placement;
 mod maintenance;
 mod preparation_records;
+pub(super) mod restored_uploads;
 mod saves;
 mod shared_snapshot;
 pub(super) mod staging_signals;
@@ -878,6 +879,8 @@ pub(crate) enum RuntimePersistenceError {
     },
     #[error("restore storage work was cancelled between bounded units")]
     Cancelled,
+    #[error("the upload of this restored checkpoint is not in progress on this node")]
+    RestoredUploadNotInProgress,
     #[error("failed to read the restore checkpoint stream")]
     RestoreRead,
     #[error("failed to open runtime state keyspace")]
@@ -1005,6 +1008,8 @@ pub(in crate::runtime) struct RuntimeStateStore {
     /// What the unpublished restore namespaces held when they were last measured, kept while that
     /// stays exact. Read and changed only under the installation barrier.
     restore_staging_usage: maintenance::StagedUsageMeasurement,
+    /// The checkpoint each domain's restore uploads into this store now.
+    restored_uploads: restored_uploads::RestoredUploads,
     handoff_preparations: Keyspace,
     handoff_activations: Keyspace,
     forced_recovery_preparations: Keyspace,
@@ -1696,6 +1701,7 @@ impl RuntimeStateStore {
             checkpoint_chunks,
             restore_staging_max_bytes,
             restore_staging_usage: maintenance::StagedUsageMeasurement::default(),
+            restored_uploads: restored_uploads::RestoredUploads::default(),
             handoff_preparations,
             handoff_activations,
             forced_recovery_preparations,

@@ -282,12 +282,6 @@ pub(in crate::application) struct SessionServiceInner {
     /// Changes after every capture, promised room or upload, so archive retention re-arms its
     /// earliest expiry and the coordinator runs it waits for.
     pub(in crate::application) backup_stage_additions: watch::Sender<u64>,
-    /// Quota-charged, partially received guest saves awaiting a verified restore install.
-    pub(in crate::application) restored_state_uploads: DashMap<
-        nervix_models::CoordinationIdentity,
-        crate::application::backup::interconnect::RestoreUploadEntry,
-        RandomState,
-    >,
     /// The verified archives this node's restores read, until each restore finishes or its retry
     /// validity ends.
     pub(in crate::application) restore_archives: ServerRestoreArchives,

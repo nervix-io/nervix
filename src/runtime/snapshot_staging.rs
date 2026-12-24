@@ -62,7 +62,7 @@ pub(crate) use self::{
         InOrder, LaidOutCheckpoint, LateParts, LatePartsOutput, MeasuredOutput, Measuring,
         OrderedOutput,
     },
-    piece::{PieceOutput, StagedPiece},
+    piece::PieceOutput,
     room::{StagingAttempt, StagingClaim, StagingNeed, StagingReservation},
     volume::{EncodedPart, StagedVolume, StagedVolumeWriter, VolumePart},
     writer::{

@@ -446,11 +446,11 @@ mod subscription_predicate;
 mod test_fixtures;
 
 pub(crate) use backup_state::{
-    BackupBranchLifecycleEntry, BackupCut, BackupKafkaPartitionOffset, CapturedBranchState,
-    CapturedBranchStateKind, CapturedDomainState, CapturedGuestSave, CapturedMaterializedRelay,
-    CapturedMaterializedState, CapturedNativeMetadata, CapturedStoredMaterializedRelay,
-    RESTORE_STATE_CHUNK_BYTES, RESTORE_STATE_WORKING_BYTES, RestoredRuntimeState,
-    write_restored_branch_lifecycle, write_restored_kafka_offsets,
+    BackupBranchLifecycleEntry, BackupCut, BackupKafkaPartitionOffset, BackupStateCaptureError,
+    CapturedBranchState, CapturedBranchStateKind, CapturedDomainState, CapturedGuestSave,
+    CapturedMaterializedRelay, CapturedMaterializedState, CapturedNativeMetadata,
+    CapturedStoredMaterializedRelay, RESTORE_STATE_CHUNK_BYTES, RESTORE_STATE_WORKING_BYTES,
+    RestoredRuntimeState, write_restored_branch_lifecycle, write_restored_kafka_offsets,
 };
 use branch_aggregated_state::{
     BranchAggregatedRuntimeStateSnapshot, ReplicatedBranchAggregatedState,
@@ -744,7 +744,6 @@ use scheduled_node::{
     ScheduledNodePlacement, ScheduledNodeTask,
 };
 pub(in crate::runtime) use shared_clients::SharedClientError;
-use snapshot_staging::{SnapshotStagingLimits, StagingAttempt};
 pub(crate) use snapshot_staging::{
     CountedOutput, EncodedPart, EncodingDestination, InOrder, LateParts, LatePartsOutput,
     MeasuredOutput, Measuring, PieceOutput, SnapshotStaging, SnapshotStagingError, StagedArtifact,
@@ -752,6 +751,7 @@ pub(crate) use snapshot_staging::{
     StagedSnapshotWriter, StagedVolume, StagedVolumeWriter, StagingClaim, StagingNeed,
     StagingReservation, VolumePart,
 };
+use snapshot_staging::{SnapshotStagingLimits, StagingAttempt};
 use state_replication::{
     ActivatedRuntimeStateHandoff, CheckpointWriter, PreparedForcedRuntimeStateRecovery,
     PreparedRuntimeStateHandoff, PreparedRuntimeStateSnapshot, PublishedBranchState,
@@ -1177,7 +1177,9 @@ pub(crate) use state_replication::StateSyncAck;
 pub(crate) use state_snapshot_transfer::{DescribeStateSnapshot, FetchStateSnapshot};
 pub(crate) use state_store::{
     CheckpointLineageHandle, PersistedRuntimeStateEntry, RuntimePersistenceError,
-    RuntimeStatePlacement, staging_signals::RestoreStagingWork,
+    RuntimeStatePlacement,
+    restored_uploads::{RestoredUploadIdentity, UploadStart},
+    staging_signals::RestoreStagingWork,
 };
 pub(crate) use subscription_interests::{
     AdvertisedSubscriptionInterest, SubscriptionInterestIndex,

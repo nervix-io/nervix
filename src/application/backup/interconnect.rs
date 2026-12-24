@@ -21,30 +21,29 @@ use error_stack::{FrameKind, Report, ResultExt as _};
 use futures_util::stream;
 use meticulous::OptionExt as _;
 use nervix_backup::{RecordKind, SectionContent, SectionPath};
-use nervix_execution::{ChargedBytes, Executor, MemoryClass};
+use nervix_execution::{Executor, MemoryClass};
 use nervix_interconnect::{
-    HandlerRegistrationError, RemoteOperationFailure, RemoteOperationSubject,
-    StatePlacementEnvelope, StreamHandlerError, StreamingResponse, Transport,
+    HandlerRegistrationError, RemoteOperationFailure, RemoteOperationSubject, StreamHandlerError,
+    StreamingResponse, Transport,
 };
 use nervix_models::{
     DomainName, DomainStatus, ModelKind, NodeUnitRef, RestoreStateAuthority, ScheduledDomain,
 };
 use nervix_primitives::{
-    sync::{Arc, Mutex as AsyncMutex, watch},
+    sync::{Arc, watch},
     time::Instant,
 };
 
 use super::{
     captured_sections::{CapturedShare, PlacedSection, SectionCapture},
     cut_progress::{CaptureContext, CutPhase, CutProgress},
-    restore_storage::RestoredStateSource,
 };
 use crate::{
     application::session_service::SessionServiceImpl,
     runtime::{
-        CapturedDomainState, CapturedMaterializedState, RESTORE_STATE_CHUNK_BYTES,
-        RestoredRuntimeState, SnapshotStaging, SnapshotStagingError, StagedAssemblyReader,
-        StagedSnapshotWriter, StagedVolumeWriter, StagingClaim, StagingNeed,
+        CapturedDomainState, CapturedMaterializedState, RestoredRuntimeState,
+        RestoredUploadIdentity, SnapshotStaging, SnapshotStagingError, StagedAssemblyReader,
+        StagedVolumeWriter, StagingClaim, StagingNeed,
     },
 };
 
@@ -93,36 +92,10 @@ impl CaptureSpace {
     }
 }
 
-/// A receiving node keeps one bounded install in its staging area until all chunks verify.
-pub(in crate::application) struct RestoreUploadEntry {
-    pub(in crate::application) stage: Arc<AsyncMutex<RestoreUploadStage>>,
-    pub(in crate::application) expires_at: Instant,
-}
-
-pub(in crate::application) struct RestoreUploadStage {
-    domain: DomainName,
-    authority: RestoreStateAuthority,
-    placement: StatePlacementEnvelope,
-    branch_fingerprint: Option<[u8; 32]>,
-    revision: u64,
-    length: u64,
-    digest: [u8; 32],
-    next_offset: u64,
-    writer: Option<StagedSnapshotWriter>,
-}
-
-impl RestoreUploadStage {
-    /// Whether a chunk has a length the stage accepts: it carries bytes, and no more than one
-    /// persisted checkpoint segment, the size the restoring leader cuts its chunks at.
-    fn accepts_chunk_length(payload: &[u8]) -> bool {
-        !payload.is_empty() && payload.len() <= RESTORE_STATE_CHUNK_BYTES
-    }
-}
-
 use nervix_interconnect::backup::CapturedStateSectionKind;
 pub(in crate::application) use nervix_interconnect::backup::{
-    BeginRestoredStateUpload, CaptureDomainStateRequest, CaptureInventoryRequest, CapturePurpose,
-    CapturedSectionInventory, DomainStateCapture, FetchCapturedSection, InstallRestoredStateAction,
+    CaptureDomainStateRequest, CaptureInventoryRequest, CapturePurpose, CapturedSectionInventory,
+    DomainStateCapture, FetchCapturedSection, InstallRestoredStateAction,
     InstallRestoredStateRequest, ReleaseCapturedSections, ReleasedCapture, ReserveCaptureRoom,
     RestoreStateInventory, StagingRoomRefusal,
 };
@@ -287,18 +260,6 @@ impl SessionServiceImpl {
                         }
                     });
                     Ok(StreamingResponse::new(length, chunks))
-                }
-            },
-        )?;
-        let begin = self.clone();
-        interconnect.register_handler::<BeginRestoredStateUpload, _, _>(
-            move |context, request| {
-                let service = begin.clone();
-                let peer = context.peer_node_id().clone();
-                async move {
-                    service
-                        .handle_restored_state_upload_request(&peer, request)
-                        .await
                 }
             },
         )?;
@@ -826,189 +787,74 @@ impl SessionServiceImpl {
             })
     }
 
-    /// Starts the upload of one restored checkpoint once this node's staging area has room for the
-    /// whole of it, so an upload that started never stops for room.
-    pub(crate) async fn handle_restored_state_upload_request(
-        &self,
-        peer: &nervix_models::ClusterNodeName,
-        request: BeginRestoredStateUpload,
-    ) -> Result<(), RemoteOperationFailure> {
-        let result: Result<_, Report<RemoteOperationFailure>> = async {
-            self.admit_restore_installation(peer, &request.domain, &request.authority)
-                .await?;
-            if request.placement.domain != request.domain {
-                return Err(failed(
-                    &request.domain,
-                    "restored placement belongs to another domain",
-                ));
-            }
-            let writer = self
-                .inner
-                .runtime
-                .snapshot_staging()
-                .stage(request.length)
-                .await
-                .change_context_lazy(|| {
-                    failure_context(&request.domain, "backup state section operation failed")
-                })?;
-            self.inner.restored_state_uploads.insert(
-                request.coordination,
-                RestoreUploadEntry {
-                    stage: Arc::new(AsyncMutex::new(RestoreUploadStage {
-                        domain: request.domain,
-                        authority: request.authority,
-                        placement: request.placement,
-                        branch_fingerprint: request.branch_fingerprint,
-                        revision: request.revision,
-                        length: request.length,
-                        digest: request.digest,
-                        next_offset: 0,
-                        writer: Some(writer),
-                    })),
-                    expires_at: self.capture_expiry(),
-                },
-            );
-            self.announce_backup_stage();
-            Ok(())
-        }
-        .await;
-        result.map_err(project_failure)
-    }
-
+    /// Takes one step of a restore's installation on this node: the upload of one checkpoint into its
+    /// state store, or the publication of all that was uploaded.
     pub(crate) async fn handle_restore_state_install_request(
         &self,
         peer: &nervix_models::ClusterNodeName,
         request: InstallRestoredStateRequest,
     ) -> Result<(), RemoteOperationFailure> {
-        let result: Result<_, Report<RemoteOperationFailure>> = async {
-            self.admit_restore_installation(peer, &request.domain, &request.authority)
-                .await?;
-            match request.action {
-                InstallRestoredStateAction::Publish { inventory } => {
-                    self.publish_restored_state_generation(
-                        &request.domain,
-                        &request.authority,
-                        inventory,
-                    )
+        let InstallRestoredStateRequest {
+            coordination,
+            domain,
+            authority,
+            action,
+        } = request;
+        let upload = RestoredUploadIdentity {
+            upload: coordination,
+            domain,
+            authority,
+        };
+        self.take_installation_step(peer, &upload, action)
+            .await
+            .map_err(project_failure)
+    }
+
+    async fn take_installation_step(
+        &self,
+        peer: &nervix_models::ClusterNodeName,
+        upload: &RestoredUploadIdentity,
+        action: InstallRestoredStateAction,
+    ) -> Result<(), Report<RemoteOperationFailure>> {
+        self.admit_restore_installation(peer, &upload.domain, &upload.authority)
+            .await?;
+        match action {
+            InstallRestoredStateAction::Publish { inventory } => {
+                self.publish_restored_state_generation(&upload.domain, &upload.authority, inventory)
                     .await
-                }
-                InstallRestoredStateAction::Chunk { offset, payload } => {
-                    if !RestoreUploadStage::accepts_chunk_length(&payload) {
-                        return Err(failed(
-                            &request.domain,
-                            "restored state chunk has an invalid length",
-                        ));
-                    }
-                    let entry = self
-                        .inner
-                        .restored_state_uploads
-                        .get(&request.coordination)
-                        .ok_or_else(|| {
-                            failed(&request.domain, "restored state upload was not started")
-                        })?;
-                    let stage = Arc::clone(&entry.stage);
-                    drop(entry);
-                    let mut stage = stage.lock().await;
-                    if stage.domain != request.domain
-                        || stage.authority != request.authority
-                        || stage.next_offset != offset
-                    {
-                        return Err(failed(
-                            &request.domain,
-                            "restored state upload offset differs",
-                        ));
-                    }
-                    let length = u64::try_from(payload.len()).map_err(|_| {
-                        failed(
-                            &request.domain,
-                            "restored state chunk length exceeds address space",
-                        )
-                    })?;
-                    if offset
-                        .checked_add(length)
-                        .is_none_or(|end| end > stage.length)
-                    {
-                        return Err(failed(
-                            &request.domain,
-                            "restored state chunk exceeds declared length",
-                        ));
-                    }
-                    let charge = self
-                        .inner
-                        .runtime
-                        .executor()
-                        .reserve(MemoryClass::Bulk, length)
-                        .await
-                        .change_context_lazy(|| {
-                            failure_context(
-                                &request.domain,
-                                "backup state section operation failed",
-                            )
-                        })?;
-                    let writer = stage.writer.as_mut().ok_or_else(|| {
-                        failed(&request.domain, "restored state upload is already sealed")
-                    })?;
-                    writer
-                        .write_chunk(ChargedBytes::from_owned(payload, charge))
-                        .await
-                        .change_context_lazy(|| {
-                            failure_context(
-                                &request.domain,
-                                "backup state section operation failed",
-                            )
-                        })?;
-                    stage.next_offset += length;
-                    Ok(())
-                }
-                InstallRestoredStateAction::Finish => {
-                    let (_, entry) = self
-                        .inner
-                        .restored_state_uploads
-                        .remove(&request.coordination)
-                        .ok_or_else(|| {
-                            failed(&request.domain, "restored state upload was not started")
-                        })?;
-                    let mut stage = entry.stage.lock().await;
-                    if stage.domain != request.domain
-                        || stage.authority != request.authority
-                        || stage.next_offset != stage.length
-                    {
-                        return Err(failed(
-                            &request.domain,
-                            "restored state upload is incomplete",
-                        ));
-                    }
-                    let writer = stage.writer.take().ok_or_else(|| {
-                        failed(&request.domain, "restored state upload is already sealed")
-                    })?;
-                    let artifact = writer.finish_artifact().await.change_context_lazy(|| {
-                        failure_context(&request.domain, "backup state section operation failed")
-                    })?;
-                    if artifact.length() != stage.length || artifact.digest() != stage.digest {
-                        return Err(failed(
-                            &request.domain,
-                            "restored state upload digest differs",
-                        ));
-                    }
-                    self.stage_restored_state_checkpoint(
-                        &request.authority,
-                        RestoredRuntimeState {
-                            placement: stage.placement.clone(),
-                            branch_fingerprint: stage
-                                .branch_fingerprint
-                                .map(nervix_models::BranchKeyFingerprint::new),
-                            revision: stage.revision,
-                            length: stage.length,
-                            digest: stage.digest,
-                        },
-                        RestoredStateSource::Upload(artifact),
-                    )
-                    .await
-                }
             }
+            InstallRestoredStateAction::Begin {
+                placement,
+                branch_fingerprint,
+                revision,
+                length,
+                digest,
+            } => {
+                if placement.domain != upload.domain {
+                    return Err(failed(
+                        &upload.domain,
+                        "restored placement belongs to another domain",
+                    ));
+                }
+                let checkpoint = RestoredRuntimeState {
+                    placement,
+                    branch_fingerprint: branch_fingerprint
+                        .map(nervix_models::BranchKeyFingerprint::new),
+                    revision,
+                    length,
+                    digest,
+                };
+                self.begin_restored_checkpoint(upload, checkpoint).await?;
+                // The upload ends with its coordinator's run, which the retention of what the node
+                // keeps has to learn.
+                self.announce_backup_stage();
+                Ok(())
+            }
+            InstallRestoredStateAction::Chunk { offset, payload } => {
+                self.append_restored_chunk(upload, offset, payload).await
+            }
+            InstallRestoredStateAction::Finish => self.finish_restored_checkpoint(upload).await,
         }
-        .await;
-        result.map_err(project_failure)
     }
 
     /// Waits until this node's Raft state machine applied `authority`'s generation, for as long as
@@ -1033,9 +879,9 @@ impl SessionServiceImpl {
     }
 
     /// Releases what nothing can take any more: the captures, promised room and uploads whose
-    /// coordinator's run ended, as membership and the interconnect decide, and those past their
-    /// command's retry validity. Returns what the stages that remain wait for: the earliest expiry
-    /// and every remote coordinator run whose end releases one of them.
+    /// coordinator's run ended, as membership and the interconnect decide, and the captures and
+    /// promised room past their command's retry validity. Returns what the stages that remain wait
+    /// for: the earliest expiry and every remote coordinator run whose end releases one of them.
     pub(in crate::application) fn sweep_captured_backup_sections(&self) -> StageRetention {
         let now = Instant::now();
         let local = self.inner.consensus.local_node_id();
@@ -1045,20 +891,20 @@ impl SessionServiceImpl {
             .retain(|coordination, expires_at| {
                 let keep = expires_at > now && self.coordinator_run_lives(coordination, local);
                 if keep {
-                    retention.keeps(expires_at, coordination, local);
+                    retention.waits_until(expires_at);
+                    retention.waits_for_run_of(coordination, local);
                 }
                 keep
             });
-        self.inner
-            .restored_state_uploads
-            .retain(|coordination, entry| {
-                let keep =
-                    entry.expires_at > now && self.coordinator_run_lives(coordination, local);
-                if keep {
-                    retention.keeps(entry.expires_at, coordination, local);
-                }
-                keep
-            });
+        // An upload ends sooner with its installation, whose generation the state store retains only
+        // for as long as the restore applies.
+        for upload in self.inner.runtime.restored_uploads_in_progress() {
+            if self.coordinator_run_lives(&upload.upload, local) {
+                retention.waits_for_run_of(&upload.upload, local);
+            } else {
+                self.inner.runtime.end_restored_upload(&upload);
+            }
+        }
         retention
     }
 
@@ -1109,16 +955,18 @@ pub(in crate::application) struct CoordinatorRun {
 }
 
 impl StageRetention {
-    fn keeps(
-        &mut self,
-        expires_at: Instant,
-        coordination: &nervix_models::CoordinationIdentity,
-        local: &nervix_models::ClusterNodeName,
-    ) {
+    fn waits_until(&mut self, expires_at: Instant) {
         self.next_expiry = Some(match self.next_expiry {
             Some(earlier) if earlier <= expires_at => earlier,
             _ => expires_at,
         });
+    }
+
+    fn waits_for_run_of(
+        &mut self,
+        coordination: &nervix_models::CoordinationIdentity,
+        local: &nervix_models::ClusterNodeName,
+    ) {
         let coordinator = coordination.coordinator();
         if coordinator != local {
             self.coordinators.insert(CoordinatorRun {
@@ -1186,15 +1034,6 @@ mod tests {
     use meticulous::ResultExt as _;
 
     use super::*;
-
-    #[test]
-    fn a_restored_state_chunk_one_byte_over_a_checkpoint_segment_is_refused() {
-        let one_segment = vec![1; RESTORE_STATE_CHUNK_BYTES];
-        let one_byte_over = vec![1; RESTORE_STATE_CHUNK_BYTES + 1];
-        assert!(RestoreUploadStage::accepts_chunk_length(&one_segment));
-        assert!(!RestoreUploadStage::accepts_chunk_length(&one_byte_over));
-        assert!(!RestoreUploadStage::accepts_chunk_length(&[]));
-    }
 
     #[test]
     fn a_capture_failure_keeps_its_typed_cause_until_the_wire_projection() {

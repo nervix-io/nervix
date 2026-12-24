@@ -27,8 +27,7 @@ use arch_into::ArchInto as _;
 use blake3::Hasher;
 use error_stack::{Report, ResultExt as _};
 use nervix_execution::{
-    COOPERATIVE_UNIT_BYTES, Cancellation, ChargedBytes, Executor, MemoryClass, Reservation,
-    yield_unit,
+    COOPERATIVE_UNIT_BYTES, Cancellation, ChargedBytes, Executor, Reservation, yield_unit,
 };
 use nervix_primitives::sync::Arc;
 
@@ -409,6 +408,7 @@ fn end_after(position: u64, length: u64) -> Result<u64, Report<SnapshotStagingEr
 )]
 mod tests {
     use meticulous::ResultExt as _;
+    use nervix_execution::MemoryClass;
 
     use super::*;
     use crate::runtime::snapshot_staging::test_area::{

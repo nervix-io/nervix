@@ -171,6 +171,11 @@ impl HeldCopy {
     pub(super) fn namespace(&self) -> StateNamespace {
         self.namespace
     }
+
+    /// The prefix its chunks are written under.
+    pub(super) fn chunk_prefix(&self) -> &[u8] {
+        &self.hold.address
+    }
 }
 
 /// Write `payload` as the chunks that follow `prefix`, one bounded write each, with `check` before
@@ -233,7 +238,8 @@ pub(super) fn copy_chunks(
     Ok(())
 }
 
-fn write_chunk(
+/// Write `chunk` as the bytes from `offset` on of the chunk set under `prefix`.
+pub(super) fn write_chunk(
     failures: &StoreFailures,
     chunks: &Keyspace,
     prefix: &[u8],

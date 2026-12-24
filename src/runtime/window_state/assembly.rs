@@ -12,6 +12,8 @@
     nervix::layer(data_plane, reason = "owns the assembly of native window checkpoints")
 )]
 
+use meticulous::ResultExt as _;
+
 use super::*;
 use crate::runtime::{
     materialized_snapshot::{ContainerPlan, SealedContainer},
@@ -100,13 +102,8 @@ struct CheckpointFrame<'w, D> {
 impl<D: StagedDestination> CheckpointFrame<'_, D> {
     /// Starts the next nested container behind what is written so far.
     fn container(&mut self) -> Result<SealedContainer, Report<WindowSnapshotError>> {
-        SealedContainer::start(
-            self.output,
-            self.header.revision,
-            0,
-            self.branch_generation,
-        )
-        .change_context(WindowSnapshotError::Execution)
+        SealedContainer::start(self.output, self.header.revision, 0, self.branch_generation)
+            .change_context(WindowSnapshotError::Execution)
     }
 
     /// `records` of `schema` as one nested generation of this checkpoint.
@@ -239,12 +236,11 @@ impl<'w, D: StagedDestination> WindowCheckpointRows<'w, D> {
         executor: &Executor,
     ) -> Result<WindowCheckpointArguments<'w, D>, Report<WindowSnapshotError>> {
         let Self { mut frame, input } = self;
-        frame.header.input_bytes = input
-            .finish(frame.output, executor)
-            .await
-            .change_context(WindowSnapshotError::Encode {
+        frame.header.input_bytes = input.finish(frame.output, executor).await.change_context(
+            WindowSnapshotError::Encode {
                 section: WindowSnapshotSection::Input,
-            })?;
+            },
+        )?;
         let arguments = frame.container()?;
         Ok(WindowCheckpointArguments { frame, arguments })
     }
@@ -377,16 +373,20 @@ impl<'w> LiveWindowCheckpoint<'w> {
         };
         let generations =
             WindowGenerations::of(&snapshot.entries, revision, head.branch_generation());
-        let input = generations.input.plan(executor).change_context(
-            WindowSnapshotError::Encode {
-                section: WindowSnapshotSection::Input,
-            },
-        )?;
-        let arguments = generations.arguments.plan(executor).change_context(
-            WindowSnapshotError::Encode {
-                section: WindowSnapshotSection::Arguments,
-            },
-        )?;
+        let input =
+            generations
+                .input
+                .plan(executor)
+                .change_context(WindowSnapshotError::Encode {
+                    section: WindowSnapshotSection::Input,
+                })?;
+        let arguments =
+            generations
+                .arguments
+                .plan(executor)
+                .change_context(WindowSnapshotError::Encode {
+                    section: WindowSnapshotSection::Arguments,
+                })?;
         let typed = WindowTypedSections::of(head.accumulators, executor)?;
         let header: u64 = head.header(&typed)?.framed(executor)?.len().arch_into();
         let bound = total_bytes([header, input.bound(), arguments.bound(), typed.bound()?])?;

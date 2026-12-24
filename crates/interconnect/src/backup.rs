@@ -280,36 +280,21 @@ pub struct InstallRestoredStateRequest {
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub enum InstallRestoredStateAction {
-    Publish { inventory: RestoreStateInventory },
-    Chunk { offset: u64, payload: Vec<u8> },
+    Publish {
+        inventory: RestoreStateInventory,
+    },
+    Begin {
+        placement: StatePlacementEnvelope,
+        branch_fingerprint: Option<[u8; 32]>,
+        revision: u64,
+        length: u64,
+        digest: [u8; 32],
+    },
+    Chunk {
+        offset: u64,
+        payload: Vec<u8>,
+    },
     Finish,
-}
-
-/// Starts the upload of one restored checkpoint, whose chunks follow under the same coordination.
-/// The node answers once its staging area has room for the whole checkpoint, so an upload that
-/// started never stops for room. The request waits among the shared commands rather than in the
-/// bulk pool, whose one Snapshot stream carries the state other nodes read meanwhile.
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
-pub struct BeginRestoredStateUpload {
-    pub coordination: CoordinationIdentity,
-    pub domain: DomainName,
-    pub authority: RestoreStateAuthority,
-    pub placement: StatePlacementEnvelope,
-    pub branch_fingerprint: Option<[u8; 32]>,
-    pub revision: u64,
-    pub length: u64,
-    pub digest: [u8; 32],
-}
-
-impl InterconnectRequest for BeginRestoredStateUpload {
-    type Response = Result<(), RemoteOperationFailure>;
-    const NAME: &'static str = "backup_begin_restored_state_upload";
-    const CLASS: PoolClass = PoolClass::Commands;
-    const ANSWER: RequestAnswer = RequestAnswer::Held;
-
-    fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
-        Some(&self.coordination)
-    }
 }
 
 impl InterconnectRequest for InstallRestoredStateRequest {
@@ -404,7 +389,7 @@ mod wire_properties {
                         RuntimeState::BranchLru { schema },
                         RuntimeState::Reorderer { schema },
                     ];
-                    let mut uploads = Vec::new();
+                    let mut actions = Vec::new();
                     for state in states {
                         nervix_primitives::task::consume_budget().await;
                         let kind = match state {
@@ -438,14 +423,7 @@ mod wire_properties {
                                 ),
                             };
                             for length in [0, u64::MAX, case.declared_length] {
-                                uploads.push(BeginRestoredStateUpload {
-                                    coordination: CoordinationIdentity::new(
-                                        leader.clone(),
-                                        case.term.max(1),
-                                        case.revision,
-                                    ),
-                                    domain: domain.clone(),
-                                    authority: authority.clone(),
+                                actions.push(InstallRestoredStateAction::Begin {
                                     placement: StatePlacementEnvelope {
                                         domain: domain.clone(),
                                         state,
@@ -465,11 +443,7 @@ mod wire_properties {
                             }
                         }
                     }
-                    for upload in uploads {
-                        nervix_primitives::task::consume_budget().await;
-                        assert_round_trip(&executor, BeginRestoredStateUpload::CLASS, upload).await;
-                    }
-                    let actions = [
+                    actions.extend([
                         InstallRestoredStateAction::Chunk {
                             offset: case.revision,
                             payload: vec![case.byte; usize::from(case.length)],
@@ -481,7 +455,7 @@ mod wire_properties {
                                 payload_bytes: u64::from(case.length),
                             },
                         },
-                    ];
+                    ]);
                     for action in actions {
                         nervix_primitives::task::consume_budget().await;
                         let request = InstallRestoredStateRequest {
@@ -497,25 +471,17 @@ mod wire_properties {
                         assert_round_trip(&executor, InstallRestoredStateRequest::CLASS, request)
                             .await;
                     }
-                    for class in [
-                        InstallRestoredStateRequest::CLASS,
-                        BeginRestoredStateUpload::CLASS,
+                    let class = InstallRestoredStateRequest::CLASS;
+                    assert_round_trip(&executor, class, Ok::<(), RemoteOperationFailure>(())).await;
+                    let subject = RemoteOperationSubject::domain(&domain);
+                    for failure in [
+                        RemoteOperationFailure::rejected(subject.clone()),
+                        RemoteOperationFailure::unavailable(subject.clone()),
+                        RemoteOperationFailure::not_ready(subject.clone()),
+                        RemoteOperationFailure::failed(subject, format!("restore-{}", case.value)),
                     ] {
                         nervix_primitives::task::consume_budget().await;
-                        let accepted = Ok::<(), RemoteOperationFailure>(());
-                        assert_round_trip(&executor, class, accepted).await;
-                        let subject = RemoteOperationSubject::domain(&domain);
-                        for failure in [
-                            RemoteOperationFailure::rejected(subject.clone()),
-                            RemoteOperationFailure::unavailable(subject.clone()),
-                            RemoteOperationFailure::not_ready(subject.clone()),
-                            RemoteOperationFailure::failed(
-                                subject,
-                                format!("restore-{}", case.value),
-                            ),
-                        ] {
-                            assert_round_trip(&executor, class, Err::<(), _>(failure)).await;
-                        }
+                        assert_round_trip(&executor, class, Err::<(), _>(failure)).await;
                     }
                 });
             });

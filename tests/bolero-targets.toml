@@ -2292,12 +2292,12 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 30
 corpus = "src/runtime/state_store/__fuzz__/runtime__state_store__maintenance__staged_usage_properties__bolero_a_kept_staging_measurement_equals_a_fresh_one_after_any_history/corpus"
-domain_version = 5
+domain_version = 6
 features = []
 id = "restore-staging-kept-measurement"
-invariant = "After any history of staging, staging that fails its digest or is cut short, retries, sweeps, publication and reopening over two domains and three generations, the measurement of unpublished restore staging a store kept equals the one a fresh read of every staged entry gives."
+invariant = "After any history of staging, staging that fails its digest or is cut short, retries, uploads whose steps alternate or that end early, reclamation, publication and reopening over two domains and three generations, the measurement of unpublished restore staging a store kept equals the one a fresh read of every staged entry gives, each domain has the upload in progress the history left it, everything the uploads completed publishes, and a sweep that retains nothing leaves no key."
 manifest = "Cargo.toml"
-max_input_bytes = 96
+max_input_bytes = 128
 package = "nervix-server"
 random_iterations = 96
 source = "src/runtime/state_store/staged_usage_properties_tests.rs"

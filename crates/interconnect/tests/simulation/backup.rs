@@ -13,8 +13,8 @@ use nervix_execution::ChargedBytes;
 use nervix_interconnect::{
     StreamHandlerError, StreamingResponse,
     backup::{
-        BeginRestoredStateUpload, CaptureDomainStateRequest, CaptureInventoryRequest,
-        CapturePurpose, CapturedSectionInventory, CapturedStateSectionKind, DomainStateCapture,
+        CaptureDomainStateRequest, CaptureInventoryRequest, CapturePurpose,
+        CapturedSectionInventory, CapturedStateSectionKind, DomainStateCapture,
         FetchCapturedSection, InstallRestoredStateAction, InstallRestoredStateRequest,
         RestoreStateInventory,
     },
@@ -110,8 +110,8 @@ impl SectionSet {
         }
     }
 
-    /// The upload of the native checkpoint the restore installs from the transferred sections.
-    fn upload(self, coordination: &CoordinationIdentity) -> BeginRestoredStateUpload {
+    /// The native checkpoint the restore installs from the transferred sections.
+    fn begin_install(self) -> InstallRestoredStateAction {
         let (placement, branch_fingerprint) = match self {
             Self::Materialized => (
                 StatePlacementEnvelope {
@@ -145,10 +145,7 @@ impl SectionSet {
                 Some(Self::WINDOW_BRANCH),
             ),
         };
-        BeginRestoredStateUpload {
-            coordination: coordination.clone(),
-            domain: domain(),
-            authority: install_authority(),
+        InstallRestoredStateAction::Begin {
             placement,
             branch_fingerprint,
             revision: 80,
@@ -181,17 +178,6 @@ fn section_digest(index: usize) -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
-fn install_authority() -> RestoreStateAuthority {
-    RestoreStateAuthority {
-        leader: ClusterNodeName::parse("client").assured("fixture node is valid"),
-        term: 1,
-        execution: CommandExecutionReference::parse("restore-materialized")
-            .assured("fixture execution is valid"),
-        mutation_revision: 13,
-        generation: 37,
-    }
-}
-
 fn install_request(
     coordination: CoordinationIdentity,
     action: InstallRestoredStateAction,
@@ -199,7 +185,14 @@ fn install_request(
     InstallRestoredStateRequest {
         coordination,
         domain: domain(),
-        authority: install_authority(),
+        authority: RestoreStateAuthority {
+            leader: ClusterNodeName::parse("client").assured("fixture node is valid"),
+            term: 1,
+            execution: CommandExecutionReference::parse("restore-materialized")
+                .assured("fixture execution is valid"),
+            mutation_revision: 13,
+            generation: 37,
+        },
         action,
     }
 }
@@ -221,15 +214,14 @@ impl InstallReceiver {
         }
     }
 
-    fn begin(&mut self, upload: BeginRestoredStateUpload) {
-        assert_eq!(upload, self.sections.upload(&upload.coordination));
-        self.incoming = Some((0, blake3::Hasher::new()));
-        self.finished = false;
-    }
-
     fn apply(&mut self, action: InstallRestoredStateAction) -> Result<(), RemoteOperationFailure> {
         let reject = || RemoteOperationFailure::rejected(RemoteOperationSubject::domain(&domain()));
         match action {
+            action @ InstallRestoredStateAction::Begin { .. } => {
+                assert_eq!(action, self.sections.begin_install());
+                self.incoming = Some((0, blake3::Hasher::new()));
+                self.finished = false;
+            }
             InstallRestoredStateAction::Chunk { offset, payload } => {
                 let (received, hash) = self.incoming.as_mut().ok_or_else(reject)?;
                 assert_eq!(offset, *received);
@@ -268,16 +260,6 @@ fn register_install_receiver(
     sections: SectionSet,
 ) -> StdArc<Mutex<InstallReceiver>> {
     let receiver = StdArc::new(Mutex::new(InstallReceiver::new(sections)));
-    let upload_receiver = receiver.clone();
-    server
-        .register_handler::<BeginRestoredStateUpload, _, _>(move |_, request| {
-            let receiver = upload_receiver.clone();
-            async move {
-                receiver.lock().begin(request);
-                Ok(())
-            }
-        })
-        .assured("the upload receiver registers");
     let handler_receiver = receiver.clone();
     server
         .register_handler::<InstallRestoredStateRequest, _, _>(move |_, request| {
@@ -286,19 +268,6 @@ fn register_install_receiver(
         })
         .assured("the install receiver registers");
     receiver
-}
-
-async fn begin_install(
-    client: &Transport,
-    peer: &ClusterNodeName,
-    coordination: &CoordinationIdentity,
-    sections: SectionSet,
-) {
-    client
-        .request(peer, sections.upload(coordination))
-        .await
-        .assured("the upload's opening arrives")
-        .assured("the receiver has room for the upload");
 }
 
 async fn install_action(
@@ -948,7 +917,7 @@ fn exercise_backup_section(run: ScenarioRun, sections: SectionSet) -> Result<(),
                     );
                     // Complete capture before installation begins, as the production archive
                     // staging boundary does.
-                    begin_install(&client, &peer, &coordination, sections).await;
+                    install_action(&client, &peer, &coordination, sections.begin_install()).await;
                     let mut offset = 0;
                     for index in 0..SECTION_COUNT {
                         for _ in 0..SECTION_BYTES / CHUNK_BYTES {
@@ -1132,7 +1101,13 @@ fn exercise_backup_restart(run: ScenarioRun) -> Result<(), SimulationError> {
                     let coordination = client
                         .next_coordination_identity()
                         .assured("fixture can allocate coordination identity");
-                    begin_install(&client, &peer, &coordination, SectionSet::Materialized).await;
+                    install_action(
+                        &client,
+                        &peer,
+                        &coordination,
+                        SectionSet::Materialized.begin_install(),
+                    )
+                    .await;
                     install_action(
                         &client,
                         &peer,
@@ -1201,7 +1176,13 @@ fn exercise_backup_restart(run: ScenarioRun) -> Result<(), SimulationError> {
                         "a replacement receiver cannot finish the preceding process's partial \
                          install"
                     );
-                    begin_install(&client, &peer, &coordination, SectionSet::Materialized).await;
+                    install_action(
+                        &client,
+                        &peer,
+                        &coordination,
+                        SectionSet::Materialized.begin_install(),
+                    )
+                    .await;
                     let mut offset = 0;
                     for index in 0..SECTION_COUNT {
                         for _ in 0..SECTION_BYTES / CHUNK_BYTES {

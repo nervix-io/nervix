@@ -1155,7 +1155,6 @@ impl Application {
                 retained_backups: Default::default(),
                 coordinated_captures: Default::default(),
                 backup_stage_additions: watch::channel(0).0,
-                restored_state_uploads: DashMap::with_hasher(RandomState::new()),
                 restore_archives: Default::default(),
                 continuations: crate::state_inspection_cursor::ContinuationSeal::new(
                     consensus.proposer().local_node_id().clone(),

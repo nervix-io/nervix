@@ -318,13 +318,7 @@ pub(super) mod tests {
         };
         let next = vec![17; 100];
         store
-            .stage_restored_checkpoint(
-                &authority,
-                &placement,
-                metadata(1, &next),
-                Cursor::new(&next),
-                || Ok(()),
-            )
+            .stage_restored_checkpoint(&authority, &placement, metadata(1, &next), &next, || Ok(()))
             .assured("a complete restore generation stages");
         store
             .publish_restored_state(
