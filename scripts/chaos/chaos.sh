@@ -49,6 +49,7 @@ Usage:
   just chaos run returning-branch --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-branch --image IMAGE [--nodes 1|3] [--fault cluster-restart|holder-crash]
       [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run missed-move --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run replaced-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run replaced-state --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run held-rows --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -275,6 +276,9 @@ moved-branch  Branches that a partition count change moves to new partitions, an
               node, or of the former partitions' node alone, before the partitions' next regular
               save, judged by an exact result ledger and by the branches every partition says it
               holds (one-node, three-node by default)
+missed-move  Branches that a partition count change moves while the node that keeps their windows is
+             cut off from the cluster, and that node's return, judged by an exact result ledger
+             (three-node)
 replaced-owner  A window whose node is paused until another one replaces it, which returns as the
                 replica of its successor and takes over again once that one is lost, judged by an
                 exact result ledger (three-node)
@@ -402,7 +406,7 @@ case "${command_name}" in
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal \
-                | held-rows | backup-moving-keys)
+                | held-rows | backup-moving-keys | missed-move)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             *)

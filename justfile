@@ -6137,6 +6137,12 @@ test-chaos-returning-branch:
 test-chaos-moved-branch:
     exec bash scripts/chaos/tests/moved-branch-self-test.sh
 
+# Run the missed-move option checks, its record generator, the parts it gives the nodes, the moves and
+# the outage it waits for, the order it requires after the outage, its expected results and its strict
+# verdict without the other external harness checks.
+test-chaos-missed-move:
+    exec bash scripts/chaos/tests/missed-move-self-test.sh
+
 # Run the replaced-owner option checks, its record generator, the parts it gives the nodes, the lead
 # it requires of the former owner, its expected results and its strict verdict without the other
 # external harness checks.
