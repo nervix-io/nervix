@@ -46,7 +46,6 @@ use nonzero_ext::nonzero;
 
 use super::{
     fixtures::{PATIENCE, TableNode, column, layout, read_to_end, tenant, tenant_of},
-    keys::NextBranch,
     *,
 };
 use crate::{
