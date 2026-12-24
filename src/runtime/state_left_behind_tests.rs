@@ -68,7 +68,7 @@ impl Reader {
             Self::DetachedWindow => window("DETACHED"),
             Self::Guest => "CREATE WASM PROCESSOR counts FROM incoming ATTACHED USING RESOURCE \
                             guest VERSION 1 FILE 'guest.wasm' MAX FUEL 1000000 MAX MEMORY 16MiB \
-                            MAX TABLE ELEMENTS 4096 UNPARAMETRIZED TO totals"
+                            MAX TABLE ELEMENTS 4096 UNPARAMETRIZED TO totals SET seq = seq"
                 .to_string(),
         }
     }

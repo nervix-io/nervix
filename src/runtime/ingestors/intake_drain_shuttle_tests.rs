@@ -42,7 +42,9 @@ use nervix_primitives::sync::blocking::{self, Mutex};
 use super::{
     super::*,
     composition::{BrokerLoop, IngestorComposition, PacedLoop},
-    composition_fixture::{ComposingNode, FakeMode, FakeStartPlan, HostedUnit, message, payload},
+    composition_fixture::{
+        ComposingNode, FakeMode, FakeStartPlan, HostedUnit, byte_allowance, message, payload,
+    },
     composition_shuttle_tests::unit_work,
     connector::RuntimeIngestorHost,
 };
@@ -714,6 +716,108 @@ fn acknowledging_broker_unit<E: FakeIngestorEntity>(
     connector: FakeIngestor,
 ) -> FakeStartPlan<E, BrokerLoop> {
     broker_unit(connector).in_mode(FakeMode::AckSequential)
+}
+
+/// The first payload spends most of the allowance. The operation then finds the second payload
+/// on its way out of the transport, where intake still owes it a decision and settlement.
+fn an_operation_finishes_a_read_that_exceeds_its_allowance(operation: Operation) {
+    shuttle::future::block_on(async move {
+        let mut node = ComposingNode::resolving().await;
+        let burst = payload(1)
+            .len()
+            .checked_add(1)
+            .assured("the fixture's one-digit payload plus a byte fits usize");
+        node.rate_limit = Some(byte_allowance(burst));
+        let clock = node.hold_clock();
+        let quiesce = node.quiesce(IngestQuiesceMode::Suspend);
+        node.register_quiesce(&quiesce);
+        let counters = node.runtime.inner.metrics.ingestor_rate_limit_counters(
+            &node.domain,
+            &node.ingestor().name,
+            node.ingestor().unit,
+            None,
+            nervix_models::IngestorEntityKind::Kafka(nervix_models::KafkaIngestorEntity::Topic),
+        );
+        let (transport, receiver) = mpsc::channel(1);
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let (end_decoding, decoding) = blocking::mpsc::channel();
+        let mut connector = FakeIngestor::new(receiver);
+        connector.decoding = Some(decoding);
+        let observations = connector.observations.clone();
+        let start = node
+            .compose(acknowledging_broker_unit::<FakeKafkaTopic>(connector))
+            .await;
+        node.run(&start);
+        let HostedUnit { instance, host } = node.host::<FakeStartPlan<FakeKafkaTopic, BrokerLoop>>(
+            start,
+            quiesce.clone(),
+            shutdown_rx.clone(),
+        );
+        let planned = PlannedOperation::on(&node, operation);
+        let running = nervix_primitives::task::spawn(instance.start(host, shutdown_rx).run);
+        let unit = Arc::new(ReadingUnit {
+            quiesce,
+            observations: observations.clone(),
+            transport,
+            decoding: Mutex::new(None),
+            route: Mutex::new(UnitRoute {
+                node,
+                clock,
+                delivered: Vec::new(),
+                delivered_at_drain_end: None,
+            }),
+        });
+        unit.transport.send(message(1)).await.assured(JOIN);
+        end_decoding.send(()).assured(JOIN);
+        unit.until("the broker confirmed the first payload", |_| {
+            observations.lock().acknowledged.len() == 1
+        })
+        .await;
+        unit.transport.send(message(2)).await.assured(JOIN);
+        unit.until("the transport took the second payload", |unit| {
+            unit.transport.capacity() == 1
+        })
+        .await;
+        *unit.decoding.lock() = Some(end_decoding);
+
+        let meeting = nervix_primitives::task::spawn({
+            let unit = unit.clone();
+            async move {
+                planned.begin().await;
+                planned.drain(&unit).await;
+            }
+        });
+        unit.until("the operation finishes its drain", |unit| {
+            unit.delivered_at_drain_end().is_some()
+        })
+        .await;
+        assert_eq!(
+            counters.throttled.get(),
+            1,
+            "{operation:?} missed a refusal from its last read"
+        );
+        unit.until("the broker confirmed the refused payload", |_| {
+            observations.lock().acknowledged.len() == 2
+        })
+        .await;
+        shutdown.send_replace(true);
+        running.await.assured(JOIN);
+        meeting.abort();
+        assert_eq!(unit.delivered(), [1]);
+        assert_eq!(observations.lock().acknowledged, [vec![1], vec![2]]);
+    });
+}
+
+/// Explore each planned operation while it meets a read whose payload cannot pay the allowance.
+#[test]
+fn shuttle_planned_operations_settle_an_excess_payload_once() {
+    for operation in Operation::ALL {
+        check_pct(
+            move || an_operation_finishes_a_read_that_exceeds_its_allowance(operation),
+            12,
+            3,
+        );
+    }
 }
 
 fn polled_unit<E>(connector: FakeIngestor) -> FakeStartPlan<E, PacedLoop> {

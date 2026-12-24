@@ -902,9 +902,13 @@ The concurrent map inventory records their lifecycle registration, observation a
 ### Server endpoint intake
 
 `EndpointIntakeRoutes` owns one immutable table. It holds the published routes by host and path,
-each with the definition of every domain that declares it and the seats of the ingestors it reaches.
-Beside them it holds every seat whose ingestor goes on, whether a route shows it or not, with the
-definition its connections opened under. Definitions and seats change apart. A revision publishes
+each with the one domain that owns it, that domain's definition and the seats of the ingestors it
+reaches, all of them that domain's. A hostname belongs to one domain, so a revision declares each
+host and path for one domain; where state from before that rule holds two, the first in name order
+owns the route, and a route that stays as it was keeps its owner. Beside the routes the table holds
+every seat whose ingestor goes on, whether a route shows it or not, with the definition its
+connections opened under. A seat goes on a route only once the route's owner is the ingestor's
+domain. Definitions and seats change apart. A revision publishes
 what all domains of the node declare in one step, at the end of the pass over them, and an
 ingestor's bind, hand-over or end changes the ingestor's own seats. The table derives from both
 what a route reaches. No route keeps a seat its definition no longer names, and no teardown, retry
@@ -936,7 +940,7 @@ a pass succeeds. All other routes follow the revision at once.
 
 Endpoint definitions carry `EndpointKind` through activation and route publication. Its WebSockets
 variant carries the optional prepared signaling protocol, and request classification derives from
-that same kind. A retained route therefore retains its selected kind and signaling allocation
+that same kind. A retained route therefore retains its owner's kind and signaling allocation
 alongside the seats of the ingestors it reaches. The route-table and acknowledgement Shuttle checks
 construct these typed definitions and exercise their publication and intake owners.
 
@@ -3187,10 +3191,8 @@ end the domain's clock, or replace the unit's graph, under a row still on its wa
 intake that opened the group stays with the group, so an open group counts as one item however many
 intakes filled it. What quiesces a unit makes its open group due at once, and the host flushes the
 group before it waits for input or for another attempt at its transport, so a drain waits for
-neither. A payload the unit's `RATE LIMIT` allowance still holds back is not admitted, and not
-counted. An operation that ends the unit meanwhile drops that payload, which loses it where the
-source counts it as delivered. [Deliver a record that a rate limit holds back when a STOP, a move or
-an alteration begins](https://app.clickup.com/t/1k5v1m796xp) records it.
+neither. The rate limiter judges each payload as part of intake. It consumes excess as a
+throttled refusal, leaving the admitted work to finish through the planned operation.
 
 A request an ingestor lets in is the ingestor's work until the last of its rows is handed to the
 ingestor's routes, however long its body takes to decode or a route takes to accept it. An endpoint
@@ -4479,10 +4481,10 @@ A read lasts until the host has taken in everything the read returned, and ends 
 returned nothing. The host counts what it takes in as its unit's work before the read ends, so a
 drain that looks at the reads first and at the work second misses neither. The read covers nothing
 that comes after the intake: no acknowledgement, no confirmation on the transport and no wait before
-another attempt. It does not cover the time a [`RATE LIMIT`
-allowance](#ingestor-rate-limit-allowances) holds a payload back either. So a drain waits for the
-answer to a read the loop has already [cancelled](./connector-contract.md#interrupted-reads) and for
-the intake of what it returned, and never for the source to send something.
+another attempt, including a pre-read [`RATE LIMIT` allowance](#ingestor-rate-limit-allowances)
+wait. A drain waits for the answer to a read the loop has already
+[cancelled](./connector-contract.md#interrupted-reads) and for the intake or refusal of what it
+returned.
 
 Every operation that waits for an ingestor asks this one question. A domain stop, a shutdown's save,
 a backup's cut and a paused domain's drain ask whether the ingestor has stopped admitting. An entity
@@ -6670,18 +6672,19 @@ borrow it exclusively, so the allowance takes no lock and publishes nothing; the
 program-rejection counters are children the unit resolves when it starts and withdraws with its
 other series. No shared map is reached by a read, a payload or a hold.
 
-A wait for the allowance is a deadline on the boundary's timer, after which its owner asks the
-allowance again. The broker loop holds before a read while the allowance admits nothing, and ends
-the hold at once for a quiesce change or a stop, servicing its ingest group's flush cadence
-meanwhile; an intake that holds a payload already read flushes its open group at once when the unit
-is quiesced and goes on holding the payload, while a stop ends it and leaves the batch's positions
-unconfirmed. The loop's read is not underway for the length of either hold, so no drain waits for an
-allowance to return. It counts again before an intake goes on after its hold.
+A source-holding broker loop may wait for allowance before starting a read. Its timer ends at the
+allowance deadline or an intake change, and the loop services its ingest group's flush cadence
+meanwhile. The read count starts only when the loop asks the transport. At intake an excess
+payload becomes a `THROTTLED` refusal, so the read and its batch settlement can finish without
+waiting for allowance. A client producer's worker applies the same immediate decision to each
+batch it takes.
+
 `shuttle_a_spent_allowance_holds_the_broker_loop_back_through_a_quiesce_until_it_returns_or_the_ingestor_stops`
-explores that protocol over the production loop. The allowance's own exclusive transactions keep
-the engine's Shuttle and Loom evidence, and `rate-limit-capacity` holds the read budget's capacity
-equal to what admission takes at the same instant. The host path is async and takes no tracked
-lock, so the Deloxide detector does not see it.
+exercises the pre-read wait. `shuttle_planned_operations_settle_an_excess_payload_once` covers
+a read that reaches its rate-limit decision while a planned operation drains the unit. The
+allowance's exclusive transactions keep the engine's Shuttle and Loom evidence.
+`rate-limit-capacity` holds the read budget's capacity equal to what admission takes at the same
+instant. The host path is async and takes no tracked lock.
 
 Kafka's allowance maintenance pauses the consumer's fetches in one job of the existing per-consumer
 connector control turn and then polls the driver's stream on the ingestor's own task, as a read does,
