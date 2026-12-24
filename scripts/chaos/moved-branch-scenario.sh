@@ -127,12 +127,6 @@ run_moved_branch() {
     branch_saves_hold
     branch_saves_set_interval "${case_dir}" "${branch_saves_raised_interval}"
     moved_branch_change_partitions "${case_dir}"
-    if [[ "${fault}" == follower-link ]]; then
-        # shellcheck source=moved-branch-follower.sh
-        source "${script_dir}/moved-branch-follower.sh"
-        run_moved_branch_follower "${case_dir}"
-        return
-    fi
     branch_saves_send "${case_dir}" move 0
     wait_for 'the moved branches in their new partitions' "${moved_branch_change_bound}" \
         moved_branch_taken_over "${case_dir}/taken-over.txt" \

@@ -29,8 +29,7 @@ expect_setup_rejection() {
 # --- Options -------------------------------------------------------------------------------------
 
 grep -Fq 'moved-branch' <<<"$("${chaos_dir}/chaos.sh" list)" || fail 'scenario list omits moved-branch'
-expect_setup_rejection 'moved-branch rejects other faults' \
-    '--fault for moved-branch must be none or follower-link' \
+expect_setup_rejection 'moved-branch takes no fault' '--fault applies only to' \
     "${chaos_dir}/run-baseline.sh" --scenario moved-branch --image fixture --fault owner-crash
 expect_setup_rejection 'an expected failure names a symptom of the scenario' \
     'moved-branch names no symptom returning-row-lost' \

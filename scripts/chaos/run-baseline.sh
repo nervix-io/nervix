@@ -841,12 +841,6 @@ case "${scenario}" in
         [[ "${fault}" != leader-crash || "${repartition_growth}" == sequential ]] \
             || setup_error '--fault leader-crash for repartition requires --growth sequential'
         ;;
-    moved-branch)
-        case "${fault}" in
-            none | follower-link) ;;
-            *) setup_error "--fault for moved-branch must be none or follower-link, not ${fault}" ;;
-        esac
-        ;;
     binding-endpoints)
         case "${fault}" in
             none | owner-crash | owner-stop | cluster-restart) ;;
@@ -1577,9 +1571,6 @@ elif [[ "${scenario}" == crowded-relays || "${scenario}" == many-rows ]]; then
     compose_args+=(--file "${script_dir}/compose.small-node.yaml")
 fi
 if [[ "${scenario}" == replaced-owner ]]; then
-    compose_args+=(--file "${script_dir}/compose.replaced-owner.yaml")
-fi
-if [[ "${scenario}" == moved-branch && "${fault}" == follower-link ]]; then
     compose_args+=(--file "${script_dir}/compose.replaced-owner.yaml")
 fi
 # A database-failure run isolates one of nervix-3's databases on a held, size-limited volume.
@@ -2996,7 +2987,7 @@ fi
 if [[ "${scenario}" == lifetimes ]]; then
     resolve_tool_image postgres "${CHAOS_POSTGRES_IMAGE}"
 fi
-if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || ( "${scenario}" == moved-branch && "${fault}" == follower-link ) || "${scenario}" == mixed-instability || "${scenario}" == backup-fault || "${scenario}" == restore-fault || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == relocated-chain || "${scenario}" == stopped-confirmations || "${scenario}" == hostname-handover || "${scenario}" == backup-moving-keys ]]; then
+if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == backup-fault || "${scenario}" == restore-fault || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == relocated-chain || "${scenario}" == stopped-confirmations || "${scenario}" == hostname-handover || "${scenario}" == backup-moving-keys ]]; then
     resolve_tool_image nettools "${CHAOS_NETTOOLS_IMAGE}"
 fi
 # A recorded tool image is the one its recorded image ID names in a store of the recording kind, or
