@@ -997,12 +997,8 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     DispatchedInput::Done => {}
                     DispatchedInput::Building(pending) => pending_build = Some(pending),
                     DispatchedInput::Held(held) => {
-                        let parked = nervix_primitives::expect_lint!(
-                            nervix::lifecycle_call,
-                            "a batch of a key's next lifetime ends the branch of the earlier one \
-                             once",
-                            held.park(&restore_context, &template, &mut instances, &mut steps)
-                        );
+                        let parked =
+                            held.park(&restore_context, &template, &mut instances, &mut steps);
                         waiting = Some(ParkedEvent {
                             at: progress,
                             event: WaitingEvent::Input(parked.input),
@@ -1386,11 +1382,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 eviction_due = true;
             }
             if let Some(held) = held {
-                let parked = nervix_primitives::expect_lint!(
-                    nervix::lifecycle_call,
-                    "a batch of a key's next lifetime ends the branch of the earlier one once",
-                    held.park(&restore_context, &template, &mut instances, &mut steps)
-                );
+                let parked = held.park(&restore_context, &template, &mut instances, &mut steps);
                 released.push_front(parked.input);
                 waiting = Some(ParkedEvent {
                     at: progress,

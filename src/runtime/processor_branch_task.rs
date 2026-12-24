@@ -819,7 +819,11 @@ impl HeldInput {
                 instances,
                 steps,
             );
-            report_lost_copies(context, template, lost_copies);
+            nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "a batch of a key's next lifetime ends the branch of the earlier one once",
+                report_lost_copies(context, template, lost_copies)
+            );
         }
         ParkedInput {
             input,
