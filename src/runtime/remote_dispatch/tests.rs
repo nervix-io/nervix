@@ -1023,16 +1023,7 @@ async fn one_sweep_counts_every_acknowledgement_it_fails_against_its_receiver() 
 #[nervix_primitives::test]
 async fn an_acknowledgement_admitted_by_a_live_run_survives_the_end_of_an_earlier_run() {
     let forwarded = ForwardedAck::registered();
-    let registration = RemoteAckRegistration {
-        ack_id: forwarded.ack_id,
-        registrar: ClusterNodeIdentity::new(
-            ClusterNodeName::parse("node-1").expect("the fixture node name is valid"),
-            ClusterNodeIncarnation::new(1),
-        ),
-    };
-    forwarded
-        .registry
-        .admit_acks(&[None, Some(registration)], RECEIVER_RUN);
+    forwarded.registry.admit_ack(forwarded.ack_id, RECEIVER_RUN);
     // An earlier run of the receiver ending says nothing about the run that admitted the record.
     forwarded
         .membership

@@ -240,6 +240,7 @@ impl ProcessorParts {
     }
 
     /// The record of the latest input the branch took here, which the branch's own task keeps.
+    #[cfg(test)]
     pub(super) fn activity(&self, key: &Option<BranchKey>) -> Option<Arc<BranchActivity>> {
         self.with_held(key, |_, part| part.activity.clone())
     }

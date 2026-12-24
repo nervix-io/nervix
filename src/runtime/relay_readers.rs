@@ -983,11 +983,6 @@ impl ReadersOnlyRelay {
         }
     }
 
-    /// The batches some reader has not taken, counted once for each such reader.
-    pub(super) fn unread(&self) -> usize {
-        self.unread.read()
-    }
-
     /// Ends the relay for its readers: each takes what it was handed and then sees the end. A reader
     /// that registers afterwards starts afresh, as one does that a node starts again.
     pub(super) fn end_readers(&self) {

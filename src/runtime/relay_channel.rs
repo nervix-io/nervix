@@ -193,9 +193,17 @@ impl RelayDispatchGate {
             .store(!state.engagements.is_empty(), Ordering::Release);
     }
 
+    /// Admits a dispatch once nothing holds the gate closed, as a sender passes it: it tries the
+    /// gate, and waits without a permit while the gate is closed.
+    #[cfg(test)]
     pub(in crate::runtime) async fn acquire_dispatch(&self) -> RelayDispatchPermit<'_> {
-        self.acquire().await;
-        RelayDispatchPermit { gate: self }
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if let Some(permit) = self.try_acquire_dispatch() {
+                return permit;
+            }
+            self.wait_open().await;
+        }
     }
 
     /// Admits a dispatch unless the gate is closed, and never waits. A dispatch that passes several
@@ -223,46 +231,6 @@ impl RelayDispatchGate {
             }
         }
         Some(OwnedRelayDispatchPermit { gate: gate.clone() })
-    }
-
-    async fn acquire(&self) {
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            if self.try_enter() {
-                return;
-            }
-
-            self.clear_if_expired();
-            let changed = self.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            let deadline = {
-                let state = self.state.lock();
-                if state.engagements.is_empty() {
-                    drop(state);
-                    continue;
-                }
-                state
-                    .engagements
-                    .values()
-                    .filter_map(RelayDispatchGateEngagement::fence_deadline)
-                    .min()
-            };
-            if let Some(deadline) = deadline {
-                if nervix_primitives::declare_timer!(
-                    deadline,
-                    "Bounds the wait by the operation's deadline",
-                    timeout_at(deadline, changed.as_mut())
-                )
-                .await
-                .is_err()
-                {
-                    self.clear_if_expired();
-                }
-            } else {
-                changed.await;
-            }
-        }
     }
 
     /// Counts a dispatch in, unless an engagement has closed the gate.

@@ -59,42 +59,42 @@ shared lock acquisition, publishes reconfigurable state, owns per-row mutation, 
 the ordering fences required by delivery and ownership contracts.
 
 Every relay has one scheduled owner, and a relay whose parametrizer declares several partitions has
-one owner per partition, each placed on its own; see [Relay
-Partitions](./relay.md#relay-partitions) and, for the execution units of every graph node,
-[Partitioned Branches](./partitioned-branches.md#execution-units). Producers on other cluster nodes use one fixed dispatch
-slot per relay, and per partition of a partitioned relay, and serialize each batch once for the
-owner of its key. An owner alone maintains the bounded relay buffer, branch presence, metrics,
-subscriptions, and fan-out for the keys it owns. It sends at most one serialized copy to each remote
-consuming cluster node, where all runtime consumers and any local subscription share that delivery.
-Only a relay's optional materialized records have scheduler-selected state replicas; the relay's
-hot-path runtime is never replicated.
+one owner per partition, each placed on its own; see [Relay Partitions](./relay.md#relay-partitions)
+and, for the execution units of every graph node, [Partitioned
+Branches](./partitioned-branches.md#execution-units). Every branch has its own part of the relay,
+with a bounded number of places, on the owner and on each other cluster node that sends into the
+relay or reads it. The producers of a branch on another cluster node send the owner one batch at a
+time. An owner alone reports the relay's metrics and serves its subscriptions for the keys it owns.
+It sends at most one copy of a batch to each other consuming cluster node, where all runtime
+consumers and any local subscription share that delivery. Only a relay's optional materialized
+records have scheduler-selected state replicas; the relay's hot-path runtime is never replicated.
 
-Subscription delivery observes relay fan-out, independently of the materialized state task that
-consumes its own queued batches. Receiving a row through a subscription does not establish that
-an inspection can already read that row or that a prior inspection continuation has become stale.
-A reader requiring a particular materialized publication observes that row through the owner-side
-inspection before relying on its changed cut.
+A subscription reads the relay on its own, independently of the materialized state task that reads
+the same batches. Receiving a row through a subscription does not establish that an inspection can
+already read that row or that a prior inspection continuation has become stale. A reader requiring a
+particular materialized publication observes that row through the owner-side inspection before
+relying on its changed cut.
 
 Nervix is not a durable event log for every in-flight row. If hot-path message or ACK state is lost, external systems and ingestors react according to their delivery mode, offsets, and retry policy.
 
 Parametrization is native runtime isolation based on explicit `CREATE PARAMETRIZER` declarations. A
-parametrizer declares the branch-key schema shape with `SCHEMA <schema>`, TTL, its partitions,
-and its required `MAX BRANCHES … EVICT LRU` limit. The parametrizer's name is part of the branch identity: branches of
-differently named parametrizers remain incompatible even when they reference the same schema. Ingestor and reingestor routes construct keys with
-`PARAMETRIZED BY <parametrizer> SET ...` or send records unparametrized. A reingestor's named destination must
-differ from the parametrizations of all its inputs. Relays and parametrization-preserving processors
-use their exact parametrizer or declare `UNPARAMETRIZED`. Relay presence, processor buffers,
-deduplicator state, window state, and materialized entries remain scoped to one branch; batches for
-those branches share the declared relay's owner buffer, or the buffer of the owner of their
-partition.
+parametrizer declares the branch-key schema shape with `SCHEMA <schema>`, TTL, its partitions, and
+its required `MAX BRANCHES … EVICT LRU` limit. The parametrizer's name is part of the branch
+identity: branches of differently named parametrizers remain incompatible even when they reference
+the same schema. Ingestor and reingestor routes construct keys with `PARAMETRIZED BY <parametrizer>
+SET ...` or send records unparametrized. A reingestor's named destination must differ from the
+parametrizations of all its inputs. Relays and parametrization-preserving processors use their exact
+parametrizer or declare `UNPARAMETRIZED`. A relay's buffered batches, processor buffers,
+deduplicator state, window state, and materialized entries are each scoped to one branch.
 
 A parametrized processor or generator has one supervisor per partition index, placed independently.
 Each supervisor reaches its parts, with their buffers and state, [through the branches of its
 partition](./branch-owned-runtime.md#where-a-branchs-parts-live), whose parametrizer partition alone
-holds the branch registry and the branch lifecycle metrics;
-prepared programs remain shared by the logical node. A processor receives only its input partition, while common
-consumers retain one queue across partitions. Materialized dependency reads resolve the requested
-key's unit owner, and generators enumerate only their own unit's materialized rows.
+holds the branch registry and the branch lifecycle metrics; prepared programs remain shared by the
+logical node. A processor receives only its input partition, and each of its branches reads the
+branch's own part of the input relays. An emitter or a reingestor reads every branch. Materialized
+dependency reads resolve the requested key's unit owner, and generators enumerate only their own
+unit's materialized rows.
 
 Structured Model expressions are compiled into typed VM programs. The leader validates them when a
 statement is applied, so invalid scopes, construction, types, nullability, sensitivity, or branch
@@ -107,10 +107,10 @@ row and batch errors, kernels, every function family, and branch-local window ag
 
 ## ACK Composition
 
-Relay fan-out gives each attached runtime consumer a descendant of the incoming ACK state.
-Detached consumers receive the batch without an upstream ACK dependency. The ingestor ACK succeeds
-only when all attached descendants succeed. Any attached failure fails the shared ingestor attempt,
-even when another descendant has already completed an external side effect.
+A relay gives each attached runtime consumer a descendant of the incoming ACK state. Detached
+consumers receive the batch without an upstream ACK dependency. The ingestor ACK succeeds only when
+all attached descendants succeed. Any attached failure fails the shared ingestor attempt, even when
+another descendant has already completed an external side effect.
 
 A descendant follows its rows through every pass-through node, which gives each output row shares
 of the input rows it came from. A terminal node ends it: a node that cannot say which input rows a
@@ -118,13 +118,11 @@ result came from, such as a window, answers each input row at its own completion
 its results starts an acknowledgement of its own. [Pass-through and terminal
 nodes](data-plane-concurrency.md#pass-through-and-terminal-nodes) classifies every node kind.
 
-The relay owner holds a dispatch permit while it selects and fans out to attached consumers. If a
-schedule swap has already closed that gate before a buffered batch begins fan-out, the batch waits
-for the swap and then fans out to the consumers the swap published. A sibling attached consumer on
-the old node therefore never completes the ingestor ACK while a moving consumer is absent from the
-owner's routes, and the swap refuses nothing the relay accepted. Only an owner that is itself
-stopping while a swap holds its batch fails the batch's ACKs, because it cannot wait for a swap
-that waits for it to stop.
+A batch enters a relay in one step that reads the attached consumers and gives each of them its
+share, and a schedule swap changes no consumer within that step. A batch that finds the relay's
+gates closed for a swap waits there with its place and then goes to the consumers the swap
+published. A sibling attached consumer on the old node therefore never completes the ingestor ACK
+while a moving consumer is absent from the owner's routes, and the swap refuses no batch.
 
 A batch that a relay owner routes to another node for its attached consumers carries record
 acknowledgements for them. If no attached consumer of the relay runs on that node when the batch

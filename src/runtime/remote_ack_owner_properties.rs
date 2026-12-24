@@ -14,9 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures_util::FutureExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_models::{
-    ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, RemoteAckRegistration,
-};
+use nervix_models::ClusterNodeName;
 use nervix_primitives::sync::{Arc, watch};
 
 use super::{
@@ -207,36 +205,20 @@ impl CorrelationCase {
         drop(self.admissions.remove(&id));
     }
 
-    fn registration(id: u64) -> RemoteAckRegistration {
-        RemoteAckRegistration {
-            ack_id: id,
-            registrar: ClusterNodeIdentity::new(Self::node(0), ClusterNodeIncarnation::new(1)),
-        }
-    }
-
     /// The process epoch of one of three receiver runs, chosen by `parameter`.
     fn receiver_run(parameter: u8) -> u64 {
         u64::from(parameter % 3)
     }
 
-    fn admit_batch(&mut self, selection: u8, parameter: u8) {
-        let first = self.model.select(selection, parameter);
-        let second = self.model.select(selection ^ 8, parameter);
-        // Keep both detached entries and non-record registrations in the same public bulk path.
-        let foreign = self.model.select(5, parameter);
-        let ids = [Some(first), None, Some(second), Some(foreign)];
+    /// One receiver run admits two records and an identity that may name none.
+    fn admit_several(&mut self, selection: u8, parameter: u8) {
         let run = Self::receiver_run(parameter);
-        let mut registrations = Vec::new();
-        for id in ids {
-            if let Some(id) = id {
-                self.model.admit(id, run);
-                self.probes.insert(id);
-                registrations.push(Some(Self::registration(id)));
-            } else {
-                registrations.push(None);
-            }
+        for selection in [selection, selection ^ 8, 5] {
+            let id = self.model.select(selection, parameter);
+            self.model.admit(id, run);
+            self.probes.insert(id);
+            self.owners.admit_ack(id, run);
         }
-        self.owners.admit_acks(&registrations, run);
     }
 
     /// A delivery takes a position and is given up before anything is stored in it, as one is that
@@ -325,7 +307,7 @@ impl CorrelationCase {
                 self.model.admit(id, run);
                 self.owners.admit_ack(id, run);
             }
-            6 => self.admit_batch(selection, parameter),
+            6 => self.admit_several(selection, parameter),
             7 => {
                 let expected = self.model.progress(id, None);
                 assert_eq!(self.owners.report_ack(id), expected);

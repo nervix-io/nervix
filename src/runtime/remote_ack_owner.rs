@@ -720,16 +720,6 @@ impl RemoteDispatchRegistry {
         }
     }
 
-    pub(super) fn admit_acks(
-        &self,
-        registrations: &[Option<RemoteAckRegistration>],
-        receiver_run: u64,
-    ) {
-        for registration in registrations.iter().flatten() {
-            self.admit_ack(registration.ack_id, receiver_run);
-        }
-    }
-
     pub(super) fn report_ack(&self, id: u64) -> bool {
         self.apply_progress(id, None)
     }

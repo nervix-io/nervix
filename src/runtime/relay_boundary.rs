@@ -875,26 +875,28 @@ impl RelayBoundaryFanout {
         }
     }
 
-    /// Withdraws `reader` from the relay. What it has not taken is refused, because no reader comes
-    /// after it here.
-    pub(super) fn withdraw_reader(&self, reader: &NodeRef) {
-        self.end_reader(reader, Unit::SINGLE, ReaderEnd::Gone);
-    }
-
-    /// As [`Self::withdraw_reader`], for one unit of the relay.
+    /// Withdraws `reader` from `unit` of the relay. What it has not taken is refused, because no
+    /// reader comes after it here.
     pub(super) fn withdraw_unit_reader(&self, reader: &NodeRef, unit: Unit) {
         self.end_reader(reader, unit, ReaderEnd::Gone);
     }
 
-    /// Withdraws `reader`, which a drop destroys, from the relay. What it has not taken counts as
-    /// done, and so does every batch another node still sends it.
-    pub(super) fn withdraw_dropped_reader(&self, reader: &NodeRef) {
-        self.end_reader(reader, Unit::SINGLE, ReaderEnd::Dropped);
-    }
-
-    /// As [`Self::withdraw_dropped_reader`], for one unit of the relay.
+    /// Withdraws `reader`, which a drop destroys, from `unit` of the relay. What it has not taken
+    /// counts as done, and so does every batch another node still sends it.
     pub(super) fn withdraw_dropped_unit_reader(&self, reader: &NodeRef, unit: Unit) {
         self.end_reader(reader, unit, ReaderEnd::Dropped);
+    }
+
+    /// As [`Self::withdraw_unit_reader`], for a reader of the whole relay.
+    #[cfg(test)]
+    pub(super) fn withdraw_reader(&self, reader: &NodeRef) {
+        self.withdraw_unit_reader(reader, Unit::SINGLE);
+    }
+
+    /// As [`Self::withdraw_dropped_unit_reader`], for a reader of the whole relay.
+    #[cfg(test)]
+    pub(super) fn withdraw_dropped_reader(&self, reader: &NodeRef) {
+        self.withdraw_dropped_unit_reader(reader, Unit::SINGLE);
     }
 
     /// Withdraws `reader` from `unit` as `end` says, and answers what it has not taken, in each of
