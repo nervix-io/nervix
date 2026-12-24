@@ -4,8 +4,9 @@
 //!
 //! - **Owns.** The dials to a peer whose address is announced while its name does not exist, leads
 //!   to an address the peer has left or to another server, or is asked of a name server that stays
-//!   silent, that a name is dialled alone when it leads to the peer or the peer is not live, and
-//!   which addresses a failed attempt names.
+//!   silent, those to an announced address where the peer does not serve yet or another server does,
+//!   that a name is dialled alone when it leads to the peer or the peer is not live, and which
+//!   addresses a failed attempt names.
 //! - **Depends on.** Bound production transports, their certificates, and a node resolver loaded
 //!   with the answers each test needs.
 //! - **Must not know.** Gossip and how membership is judged: a test announces the peer and says
@@ -266,6 +267,20 @@ fn no_such_name(query: &[u8]) -> Vec<u8> {
     answer
 }
 
+/// Ends every connection `listener` is given at once, until each slot has dialled it several times.
+async fn end_several_dials(listener: &TcpListener) {
+    let ended = async {
+        for _ in 0..20 {
+            nervix_primitives::task::consume_budget().await;
+            let dialled = listener.accept().await;
+            drop(dialled.assured("a bound listener accepts"));
+        }
+    };
+    timeout(REACH_CEILING, ended)
+        .await
+        .assured("the slots go on dialling the listener");
+}
+
 /// A resolver that sends the peer's name to `ips`, in this order.
 async fn peer_name_leads_to<const IPS: usize>(ips: [IpAddr; IPS]) -> PeerResolver {
     let mut hosts = String::new();
@@ -345,6 +360,77 @@ async fn a_peer_is_reached_although_its_name_leads_to_another_server_first() {
     fixture.shutdown().await;
 }
 
+/// The address of a peer can be announced before the peer sets connections up there.
+#[nervix_primitives::test]
+async fn an_announced_address_is_dialled_until_the_peer_is_reached_there() {
+    let resolver = peer_name_leads_to([OTHER_IP]).await;
+    let fixture = Fixture::new(TransportOptions::default(), resolver.clone()).await;
+    let announced = fixture.peer_at(EARLIER_IP).addr;
+    let early = TcpListener::bind(announced)
+        .await
+        .assured("the port is free at the test's own loopback address");
+
+    fixture.announce(EARLIER_IP);
+    end_several_dials(&early).await;
+    assert!(
+        !fixture
+            .dialler
+            .transport
+            .is_connected_to(&fixture.peer.name)
+    );
+
+    drop(early);
+    let serving = Node::bind(
+        &fixture.authority,
+        "node-b",
+        PEER_HOST,
+        announced,
+        TransportOptions::default(),
+        resolver,
+    )
+    .await;
+    assert_eq!(fixture.reached().await, BTreeSet::from([EARLIER_IP]));
+    serving.shutdown().await;
+    fixture.shutdown().await;
+}
+
+/// The address a peer announced last can belong to another server by now.
+#[nervix_primitives::test]
+async fn another_server_at_the_announced_address_is_never_taken_for_the_peer() {
+    let resolver = peer_name_leads_to([EARLIER_IP]).await;
+    let fixture = Fixture::new(TransportOptions::default(), resolver.clone()).await;
+    let announced = fixture.peer_at(OTHER_IP).addr;
+    let other = Node::bind(
+        &fixture.authority,
+        "node-c",
+        "node-c.test",
+        announced,
+        TransportOptions::default(),
+        resolver,
+    )
+    .await;
+    let state = &fixture.dialler.transport.inner;
+    let target = state.install_outbound_target(
+        fixture.peer.name.clone(),
+        fixture.peer_at(PEER_IP).endpoint(),
+        OutboundDial::Advertised,
+    );
+    let slot = &target.slots(PoolClass::Management)[0];
+
+    let mut attempt = DialAttempt::announced(announced);
+    let Err(refusal) = state.connect(&slot.key, &mut attempt, &slot.cancel).await else {
+        panic!("another server was taken for the peer");
+    };
+    let refusal = refusal.to_string();
+    assert!(
+        refusal.contains("certificate not valid for name"),
+        "the certificate at the address names another server: {refusal}"
+    );
+    assert_eq!(attempt.into_dialled(), BTreeSet::from([announced]));
+    other.shutdown().await;
+    fixture.shutdown().await;
+}
+
 #[nervix_primitives::test]
 async fn a_failed_attempt_names_every_address_it_tried() {
     let resolver = peer_name_leads_to([OTHER_IP, EARLIER_IP]).await;
@@ -389,25 +475,15 @@ async fn a_peer_its_name_leads_to_is_dialled_by_name_alone() {
 async fn a_member_that_is_not_live_is_dialled_by_name_alone() {
     let resolver = peer_name_leads_to([OTHER_IP]).await;
     let fixture = Fixture::new(TransportOptions::default(), resolver).await;
-    // Ends every connection at once, so each accepted one is another dial by name.
     let named = TcpListener::bind(fixture.peer_at(OTHER_IP).addr)
         .await
         .assured("the port is free at the test's own loopback address");
 
     fixture.peer_is_gone();
     fixture.announce(PEER_IP);
-    let dials_by_name = async {
-        // Several from every slot. A slot that had dialled the announced address would have reached
-        // the peer there and dialled the name no more.
-        for _ in 0..20 {
-            nervix_primitives::task::consume_budget().await;
-            let dialled = named.accept().await;
-            drop(dialled.assured("a bound listener accepts"));
-        }
-    };
-    timeout(REACH_CEILING, dials_by_name)
-        .await
-        .assured("the slots go on dialling the name");
+    // A slot that had dialled the announced address would have reached the peer there and dialled the
+    // name no more.
+    end_several_dials(&named).await;
     let transport = &fixture.dialler.transport;
     assert!(!transport.is_connected_to(&fixture.peer.name));
 
