@@ -297,8 +297,7 @@ Feature: A relay owner fails over while another node forwards to it
       {"tenant":"beta","sequence":2}
       """
     Then a relay payload for domain "{{domain}}" is waiting before its grant request
-    # The forwarder stops first, and its save waits for the forward. The save holds the
-    # forwarder's installation turn, so no route reaches the forwarder until the save ends.
+    # The forwarder stops first, and its save waits for the forward.
     When node "{{forwarder}}" begins stopping
     Then node "{{forwarder}}" is still saving or moving its units after "2s"
     When node "{{owner}}" is gracefully stopped

@@ -31,6 +31,14 @@ table of branches as soon as the owner can reach it. So no node goes on with a b
 removed. [Parametrizer Partition Decisions](interconnect.md#parametrizer-partition-decisions)
 describes how the news travels.
 
+A planned move gives a partition to another cluster node, as when a node is drained. The next owner
+starts from a copy of the partition's registry. From that copy to the end of the move the owner
+decides about no branch, so the next owner misses no decision. A key that first appears meanwhile
+waits with its record where the record came in. Its branch begins at the next owner, or at the same
+owner when the move is given up. Records of the partition's known keys wait as well. [Moving a
+parametrizer partition](data-plane-concurrency.md#moving-a-parametrizer-partition) describes who
+waits and what ends the wait.
+
 A replica promoted in place of a partition's owner keeps only the branches its copy of the
 partition's registry names, and the parts of every other branch end with their state. So the owner
 stores its registry and offers it to its replicas as it creates branches, at most once every
@@ -60,37 +68,25 @@ teardown. [Saving What The Node Holds](shutdown.md#saving-what-the-node-holds) t
 such a record.
 
 The routes of an ingestor end while the plan is still there. Such a route still asks the owner, but
-no more than once for each record: when that question fails, the table decides as well.
+it does not go on asking: when its question fails, or the owner rests for a planned move, the table
+decides as well.
 
-A route that ends in a change of a running domain keeps asking, since such a change refuses nothing
-the domain accepted. It turns to the table only when the owner's node has left the cluster or [runs
-no graph](control-plane.md#a-node-that-runs-no-graph), or its own node's transport has stopped: no
-answer can come then, and the change that waits for the route is what installs the owner's successor.
+A route that ends in a change of a running domain keeps asking, and waits for a planned move of the
+partition to end, since such a change refuses nothing the domain accepted. It turns to the table
+only when the owner's node has left the cluster or [runs no
+graph](control-plane.md#a-node-that-runs-no-graph), or its own node's transport has stopped: no
+answer can come then, and the change that waits for the route is what installs the owner's
+successor. That is also true when a move of the partition was committed after the change that ends
+the route, but then the former owner still answers, with a refusal, and the route goes on asking it
+until its node leaves the cluster. [Let a server finish dropping an ingestor after a partition moved
+meanwhile](https://app.clickup.com/t/1k5v1m797r2) closes this gap.
 
-A processor unit keeps asking in such a change as well, unless the change also gives the partition
-to another owner. The node turns to the next owner only after the parts the change stops have
-delivered what they hold, so until then a unit asks the former one. That owner may be gone, or it
-may have made the change already and no longer answer for the partition, while the change waits for
-the very record the unit asks about. The node therefore notes who keeps each partition next before
-it stops anything. Once the former owner fails to answer, the first of these that applies decides
-about the record:
-
-1. The copy of the branch table this node holds from the former owner names the branch. The record
-   runs in that branch.
-2. The next owner keeps the partition already. Its table decides: the record runs in the branch it
-   names, or is refused.
-3. The node's copy is complete and does not name the branch. The branch ended, since an owner tells
-   every node it reaches of a branch before the branch's first record travels, so the record is
-   refused.
-4. The node holds no copy and can read no table. A unit that leaves the node refuses the record,
-   because whatever could still answer comes only after the unit has ended. A unit that stays asks
-   again.
-
-A refused record is reported, never dropped, so its source sends it again. For a record that runs,
-the node tells the next owner once that the branch is active, since the next owner goes on with the
-branch's idle lifetime. An owner that does not keep the partition yet cannot note it, and the
-lifetime then goes on from what the former owner last heard. When the partition or its epoch ends
-with the change, nobody is told.
+A processor unit that hands its work over to another node, or whose processor is dropped, keeps
+asking as well. But it waits for no planned move, because its node may install the partition's next
+owner only once the unit has ended. If the owner refuses the unit's report, because it rests or
+another owner took its place, or if the owner's node has left the cluster or runs no graph, the
+record runs in the branch the table names, and the branch's idle time runs on from the activity the
+owner recorded last.
 
 The
 [repository rule](https://github.com/nervix-io/nervix/blob/main/AGENTS.md#a-branch-owns-its-runtime)

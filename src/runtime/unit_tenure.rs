@@ -59,6 +59,15 @@ impl UnitTenure {
         }
     }
 
+    /// Returns once the unit was told that it ends. A unit whose handle is gone is told nothing.
+    pub(in crate::runtime) async fn until_it_ends(unit: &watch::Receiver<Self>) {
+        let mut unit = unit.clone();
+        let told = unit.wait_for(|tenure| *tenure != Self::Stays).await.is_ok();
+        if !told {
+            std::future::pending::<()>().await;
+        }
+    }
+
     /// Whether a row the unit confirmed into its state now would be lost, asked for every batch and
     /// before each save of a guest.
     ///
@@ -118,6 +127,19 @@ mod tests {
         UnitTenure::leave(&handle);
         UnitTenure::keep_state(&handle);
         assert!(UnitTenure::ends(&unit), "the unit still ends");
+    }
+
+    /// Hearing of its end leaves the unit's per-batch question about its state as it was.
+    #[nervix_primitives::test]
+    async fn a_unit_that_waits_for_its_end_hears_of_it_and_still_knows_what_it_was_told() {
+        let (handle, unit) = watch::channel(UnitTenure::Stays);
+        let mut ends = std::pin::pin!(UnitTenure::until_it_ends(&unit));
+        assert!(futures_util::poll!(&mut ends).is_pending());
+        UnitTenure::leave_state_behind(&handle);
+        ends.await;
+        assert!(UnitTenure::loses_state(&unit));
+        drop(handle);
+        UnitTenure::until_it_ends(&unit).await;
     }
 
     #[nervix_primitives::test]

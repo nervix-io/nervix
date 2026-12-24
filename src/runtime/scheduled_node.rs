@@ -146,6 +146,14 @@ pub(super) struct ScheduledNodeTask {
 }
 
 impl ScheduledNodeTask {
+    /// Tells the unit that it ends, beside the command that ends it: the command reaches the unit
+    /// only after the input it holds, and that input may wait for the move of its partition, whose
+    /// next owner this node can install only once the unit has ended. A stop needs no such signal,
+    /// because the domain's shutdown reaches the wait of that input itself.
+    fn tell_to_end(&self) {
+        UnitTenure::leave(&self.tenure);
+    }
+
     /// Tells the unit that the key its branches' held rows were admitted under ends with it, so
     /// each branch releases those rows in that key's order as it stops, before the change that
     /// replaces the key takes effect.
@@ -171,6 +179,7 @@ impl ScheduledNodeTask {
     pub(super) async fn discard(
         mut self,
     ) -> error_stack::Result<entity_drop::DiscardedWorkCounts, ScheduledNodeHandoffError> {
+        self.tell_to_end();
         let (response, receiver) = oneshot::channel();
         if self
             .commands
@@ -204,7 +213,7 @@ impl ScheduledNodeTask {
     pub(super) async fn handoff(
         mut self,
     ) -> error_stack::Result<Vec<ProcessorBranchHandoff>, ScheduledNodeHandoffError> {
-        UnitTenure::leave(&self.tenure);
+        self.tell_to_end();
         let (response, receiver) = oneshot::channel();
         if self
             .commands

@@ -11,7 +11,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use super::*;
+use super::{scheduled_domains::tenant_key_schema, *};
 use crate::registry::ExecutionDelta;
 
 /// The runtime of the node `name`, attached to a cluster of its own, which runs `scheduled` as the
@@ -79,6 +79,17 @@ pub(in crate::runtime) async fn swap_running_domain(
     };
     let revision = ExecutionRevision::from_scheduled(desired)
         .assured("the fixture schedules a complete revision");
+    let local_node = runtime
+        .inner
+        .remote_dispatcher
+        .load_full()
+        .assured("the fixture attaches the node to a cluster")
+        .local_node_id()
+        .clone();
+    // As a node's pass does, before it changes anything else of the domain.
+    runtime
+        .install_moved_partitions(&revision, &local_node)
+        .await?;
     Box::pin(runtime.swap_scheduled_nodes(domain, revision, &swap)).await
 }
 

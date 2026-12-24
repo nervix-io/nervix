@@ -175,14 +175,15 @@ impl DeduplicatorUnit {
             stop: &stop,
             tenure: &staying_unit(),
         };
-        dispatch_processor_node_input(
+        let held = dispatch_processor_node_input(
             context,
             &mut self.instances,
             input.relay,
             input.batch,
             input.work,
         )
-        .await
+        .await?;
+        Some(held.input)
     }
 
     /// Hands the branch of `key` one record of `user`, and waits until the branch answered it.

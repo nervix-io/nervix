@@ -269,6 +269,7 @@ mod filter_map;
 mod force_flush;
 mod forced_recovery_decision;
 mod generator;
+mod handoff_releases;
 mod held_batches;
 mod held_rows_journal;
 #[cfg(test)]
@@ -622,6 +623,7 @@ use kafka_offset_state::{
 pub(crate) use local_drain::LocalDomainDrainStatus;
 use local_drain::LocalIntake;
 use local_save::NodeSave;
+pub(crate) use local_save::{EndedSave, LocalSave, LocalSaveReport};
 use lookup_hash_map::{
     LookupHashMapCall, LookupHashMapCallKey, collect_program_field_refs,
     compile_lookup_hash_map_calls, rewrite_lookup_hash_map_program,
@@ -780,7 +782,7 @@ use test_fixtures::{
     named, nonzero_capacity, offloaded_route_program, offloaded_vm_settings, paced_domain_state,
     parametrized_by, parametrizer_model, planned_entrypoints_for_test, processor_parametrized_by,
     publish_state_identity, publish_test_relay_routing, quiesce_test_batch, receiving_relay,
-    row_value, runtime_with_dns, scheduled_model, scheduled_statements,
+    row_value, runtime_with_dns, scheduled_model, scheduled_statement, scheduled_statements,
     scheduled_unit_without_reads, single_unit_base, single_unit_target, staying_unit,
     string_branch_key, tenant_parametrizer_schedule, test_domain_clock,
     test_domain_clock_authority, test_event_relays, test_execution_revision,
@@ -796,9 +798,9 @@ use test_fixtures::{
     with_inherit_all,
 };
 #[cfg(test)]
-pub(crate) use test_fixtures::{FilledCpuPlace, single_worker_executor};
+pub(crate) use test_fixtures::{FilledCpuPlace, RecordInMotion, single_worker_executor};
 #[cfg(all(test, feature = "shuttle"))]
-pub(crate) use test_fixtures::{RowHolder, picked};
+pub(crate) use test_fixtures::{RowHolder, let_the_raced_work_go_on, picked};
 use unit_tenure::UnitTenure;
 pub(in crate::runtime) use vm_compile::{
     CompiledEmitterFilterMapProgram, CompiledParametrizationProgram, EmitterHeaders, KeyPartErrors,
