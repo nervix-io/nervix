@@ -181,6 +181,64 @@ Feature: Work no caller waits on waits for the capacity it needs
       | 1            |
       | 3            |
 
+  # Between two periodic snapshots a guest's newest save is only in memory, and its branch's last
+  # write brings it to the disk. That write waits for the Bulk memory it takes, and STOP with it.
+  @full_queue_stop_checkpoint
+  Scenario Outline: A STOP waits for Bulk memory to write a guest's newest save on a <cluster_size> node cluster
+    Given runtime replication is configured with replica count 0 and snapshot interval "10m"
+    And the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
+    And a parametrized state-counting WASM reset graph is running
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status owner for scheduled "wasm_processor" "counting_guest" is saved as placeholder "guest_owner"
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":1}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":2}
+      """
+    Then within "30s" the relay subscription receives payloads containing all fragments
+      """
+      key={"tenant":"alpha"} | "tenant":"alpha" | "note":"even"
+      """
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":3}
+      """
+    Then within "10s" the 1 branches of WASM PROCESSOR "counting_guest" have published revision 3
+    When bulk memory on every node keeps only "1" bytes free
+    And these Plexus commands begin executing in the background
+      """
+      STOP;
+      """
+    Then within "30s" a charge waits for bulk memory on node "{{guest_owner}}"
+    And the background Plexus execution is still running after "1s"
+    When bulk memory on every node is released
+    Then the background Plexus execution succeeds
+    When these Plexus commands are executed on the leader node
+      """
+      START;
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":4}
+      """
+    Then within "30s" the relay subscription receives payloads containing all fragments
+      """
+      key={"tenant":"alpha"} | "tenant":"alpha" | "note":"even"
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   # A state inspection reads its page on the window's owner, which captures it behind the control
   # semaphore. With every control permit on the owner held, the inspection waits for one instead of
   # answering that the owner is unavailable, and answers with the window's rows once a permit frees.
