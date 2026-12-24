@@ -1443,6 +1443,10 @@ keeps serving its other peers and the disconnected client owns any new connectio
 admission, TLS, parser storage, keepalive and post-refusal teardown belong to the shared
 [listener transport](node-settings.md#listener-bounds).
 
+Prometheus endpoints use the same host and path routing and listener transport. They serve their
+route's measurement collection to `GET` requests. The endpoint is a read surface for Prometheus,
+with no connector intake or request acknowledgement.
+
 A buffer is bounded by a capacity Nervix fixes, a statement clause or client key sets, a node setting
 an operator chooses when the node starts, or a driver default declares. When it is full, a protocol
 with flow control is held back: the connector stops

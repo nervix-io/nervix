@@ -52,21 +52,21 @@ fn key(host_index: u8, path: u8) -> HttpRouteKey {
 }
 
 fn endpoint(endpoint_type: EndpointType) -> RoutedEndpoint {
-    let kind = match endpoint_type {
-        EndpointType::Http => nervix_models::EndpointKind::Http,
-        EndpointType::Websockets => nervix_models::EndpointKind::Websockets {
+    match endpoint_type {
+        EndpointType::Http => RoutedEndpoint::Http,
+        EndpointType::Websockets => RoutedEndpoint::Websockets {
             signaling_protocol: None,
         },
-    };
-    RoutedEndpoint { kind }
+        EndpointType::Prometheus => {
+            RoutedEndpoint::Prometheus(nervix_primitives::sync::StdArc::default())
+        }
+    }
 }
 
 /// A WebSocket endpoint that signals with `protocol`.
 fn signaling_endpoint(protocol: InstalledSignalingProtocol) -> RoutedEndpoint {
-    RoutedEndpoint {
-        kind: nervix_models::EndpointKind::Websockets {
-            signaling_protocol: Some(protocol),
-        },
+    RoutedEndpoint::Websockets {
+        signaling_protocol: Some(protocol),
     }
 }
 
@@ -241,6 +241,61 @@ fn answers(routes: &EndpointIntakeRoutes<usize>, key: &HttpRouteKey) -> Option<V
         EndpointResolution::Unrouted => None,
         EndpointResolution::Uninstalled => panic!("a revision installed the table"),
     }
+}
+
+#[test]
+fn prometheus_routes_share_a_registry_only_with_their_endpoints_other_hostnames() {
+    use nervix_models::{EndpointKind, EndpointName};
+
+    use crate::{
+        registry::PlannedEndpoint,
+        runtime::{endpoint::EndpointRoute, signaling_protocols::DomainSignalingProtocols},
+    };
+
+    let plan = PlannedEndpoint {
+        name: EndpointName::parse("orders").assured("a valid endpoint name"),
+        path: key(0, 0).path,
+        hostnames: vec![host(0), host(1)],
+        kind: EndpointKind::Prometheus,
+    };
+    let protocols = DomainSignalingProtocols::default();
+    let definition = EndpointRoute::declared(&plan, &protocols, None)
+        .assured("the Prometheus route needs no signaling protocol");
+    let first = key(0, 0);
+    let alias = key(1, 0);
+    let other = key(0, 1);
+    let mut definitions: HashMap<_, _> = definition.published().collect();
+    definitions.insert(other.clone(), endpoint(EndpointType::Prometheus));
+    let declarations = DomainRoutes {
+        visibility: RouteVisibility::Published,
+        definitions,
+    };
+    let owner = domain(0);
+    let routes = EndpointIntakeRoutes::default();
+    routes.install_revision(&revision([(&owner, declarations)]));
+    start(&routes, identity(&owner), 1, std::slice::from_ref(&first));
+
+    let first = resolved(&routes, &first);
+    let alias = resolved(&routes, &alias);
+    let other = resolved(&routes, &other);
+    assert!(first.seats().is_empty());
+    let first = first
+        .prometheus_registry()
+        .assured("Prometheus has a registry");
+    let alias = alias
+        .prometheus_registry()
+        .assured("its alias has a registry");
+    let other = other
+        .prometheus_registry()
+        .assured("the second endpoint has a registry");
+    let orders = prometheus::IntGauge::new("orders_current", "Orders waiting")
+        .assured("the test metric has a valid name");
+    first
+        .register(Box::new(orders))
+        .assured("a new registry accepts the metric");
+    assert!(std::ptr::eq(first, alias));
+    assert_eq!(alias.gather().len(), 1);
+    assert!(other.gather().is_empty());
 }
 
 #[test]
@@ -1020,7 +1075,7 @@ fn a_connection_goes_on_without_an_ended_ingestor_while_another_answers_its_fram
         routes.unbind(&answering);
         let left = match client {
             EndpointType::Http => vec![1],
-            EndpointType::Websockets => Vec::new(),
+            EndpointType::Websockets | EndpointType::Prometheus => Vec::new(),
         };
         assert_eq!(borrowed(&opened), left, "no ingestor answers any more");
         assert_eq!(
