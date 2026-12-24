@@ -298,9 +298,13 @@ Feature: A branch that begins while its parametrizer partition moves
   # and only the next leader can take the drain up again. The old owner decides again only once this
   # leader lifted its hold, and this leader's save waits for the payment, so it has to lift the hold
   # before it ends.
+  #
+  # The node that runs none of the domain's units leads. The cluster commits no other move of the
+  # domain while the drain runs, so a leader with units of its own could not hand them over.
   @ownership-state-handoff
   Scenario: A leader that stops while it moves a partition gives the move up and passes on the payment that waits
-    When leadership is transferred to node "{{kept}}"
+    Then a node other than placeholders "before" and "kept" is saved as placeholder "leading"
+    When leadership is transferred to node "{{leading}}"
     And these Plexus commands are executed on node "{{before}}"
       """
       CREATE SUBSCRIPTION seen_on_a_staying_node TO unique_payments;
@@ -311,18 +315,18 @@ Feature: A branch that begins while its parametrizer partition moves
       DRAIN NODE {{before}};
       """
     Then the ownership handoff commit pause for domain "{{domain}}" is reached
-    When http payload is posted to node "{{kept}}" with host "moving-{{test_id}}.example.com" path "/payments"
+    When http payload is posted to node "{{leading}}" with host "moving-{{test_id}}.example.com" path "/payments"
       """
       {"tenant":"acme","seq":1}
       """
     Then the relay subscription does not receive a payload within "5s"
-    When node "{{kept}}" begins stopping
+    When node "{{leading}}" begins stopping
     Then within "60s" the relay subscription receives exactly one payload for each fragment set
       """
       "tenant":"acme" | "seq":1
       """
-    When node "{{kept}}" is stopped
-    Then node "{{kept}}" reports that its last shutdown finished cleanly
+    When node "{{leading}}" is stopped
+    Then node "{{leading}}" reports that its last shutdown finished cleanly
     And the background Plexus execution is discarded
     When http payload is posted to node "{{before}}" with host "moving-{{test_id}}.example.com" path "/payments"
       """
