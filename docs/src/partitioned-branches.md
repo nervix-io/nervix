@@ -379,6 +379,13 @@ twelve partitions. Until 11:00 every rehearsal takes longer than 30 seconds, and
 paused. Once the disk is fast again, a rehearsal fits, and the next try publishes the sixteen
 partitions.
 
+On the leader, `DESCRIBE PARAMETRIZER` shows the committed layout. With `PARTITIONS INHERITED`
+in this example, it reports `partitions: 12` and `external partitions: 12` with the same
+`partition epoch` while publication waits. After the leader commits the new layout, both counts
+show `16` and the epoch advances. With `PARTITIONS n INHERITED`, `partitions` stays at the declared
+group count. Check `external partitions` and `partition epoch` to confirm that the new layout was
+committed.
+
 At most two tries therefore pause the readers for the same inputs, however long the failure lasts.
 Only another commit in the domain that overtakes a try can add one. A try ends with the leadership
 of the node that makes it, and the next leader starts with a first try of its own. Each failed try
