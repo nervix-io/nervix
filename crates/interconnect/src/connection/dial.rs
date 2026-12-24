@@ -145,19 +145,23 @@ impl TransportState {
         dial: OutboundDial,
         budget: &OperationBudget,
     ) -> Result<Vec<SocketAddr>, Report<TransportError>> {
-        match dial {
-            OutboundDial::Authenticated(addr) => Ok(vec![addr]),
-            OutboundDial::Advertised => self
-                .resolver
-                .resolve(key.endpoint.host(), key.endpoint.port(), budget.lookup())
-                .await
-                .map_err(|report| {
-                    let failure = report.current_context().failure();
-                    report.change_context(TransportError::Resolution {
-                        endpoint: key.endpoint.clone(),
-                        failure,
-                    })
-                }),
+        let resolved = match dial {
+            OutboundDial::Authenticated(addr) => return Ok(vec![addr]),
+            OutboundDial::Advertised => {
+                self.resolver
+                    .resolve(key.endpoint.host(), key.endpoint.port(), budget.lookup())
+                    .await
+            }
+        };
+        match resolved {
+            Ok(addresses) => Ok(addresses),
+            Err(report) => {
+                let failure = report.current_context().failure();
+                Err(report.change_context(TransportError::Resolution {
+                    endpoint: key.endpoint.clone(),
+                    failure,
+                }))
+            }
         }
     }
 
