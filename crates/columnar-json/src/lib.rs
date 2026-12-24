@@ -304,9 +304,13 @@ impl<'a> JsonColumns<'a> {
             if is_null {
                 write_json_bytes!(output.write_all(b"null"));
             } else {
-                field
-                    .column
-                    .write_value(row, row, field.spec, self.nested_nulls, output)?;
+                field.column.write_non_null_value(
+                    row,
+                    row,
+                    field.spec,
+                    self.nested_nulls,
+                    output,
+                )?;
             }
         }
         write_json_bytes!(output.write_all(b"}"));
@@ -409,9 +413,9 @@ impl<'a> JsonColumn<'a> {
         }
     }
 
-    /// Writes the value at `position` in this column: the row's own, or an element of one of its
-    /// lists. A failure names `row`, the row being written, wherever in it the value lies.
-    fn write_value<W: io::Write>(
+    /// Writes a present value after the row or list writer has checked for null.
+    /// A failure names the enclosing `row`, including for a nested list element.
+    fn write_non_null_value<W: io::Write>(
         &self,
         position: usize,
         row: usize,
@@ -419,19 +423,6 @@ impl<'a> JsonColumn<'a> {
         nested_nulls: NestedNulls,
         output: &mut W,
     ) -> error_stack::Result<(), JsonWriteError> {
-        if self.is_null(position) {
-            match nested_nulls {
-                NestedNulls::Write => write_json_bytes!(output.write_all(b"null")),
-                NestedNulls::Reject => {
-                    return Err(Report::new(JsonWriteError::RequiredNull {
-                        field: spec.name.clone(),
-                        row,
-                    }));
-                }
-            }
-            return Ok(());
-        }
-
         macro_rules! write_integer {
             ($values:expr) => {{
                 let mut buffer = itoa::Buffer::new();
@@ -602,7 +593,19 @@ impl<'a> JsonColumn<'a> {
             if index != 0 {
                 write_json_bytes!(output.write_all(b","));
             }
-            elements.write_value(position, row, spec, nested_nulls, output)?;
+            if elements.is_null(position) {
+                match nested_nulls {
+                    NestedNulls::Write => write_json_bytes!(output.write_all(b"null")),
+                    NestedNulls::Reject => {
+                        return Err(Report::new(JsonWriteError::RequiredNull {
+                            field: spec.name.clone(),
+                            row,
+                        }));
+                    }
+                }
+            } else {
+                elements.write_non_null_value(position, row, spec, nested_nulls, output)?;
+            }
         }
         write_json_bytes!(output.write_all(b"]"));
         Ok(())
@@ -725,6 +728,24 @@ mod tests {
             encode(&batch, &specs, 0, NestedNulls::Reject),
             br#"{"price":1234567890123456.78,"amount":999999999999999999999999999999999999.1234}"#,
         );
+    }
+
+    #[test]
+    fn decimal_columns_refuse_values_outside_the_declared_precision() {
+        let price = arrow_array::Decimal128Array::from(vec![0, 1_000])
+            .with_precision_and_scale(3, 2)
+            .assured("Arrow accepts the column metadata separately from its values");
+        let batch = batch(vec![("price", StdArc::new(price))]);
+        let specs = [JsonColumnSpec::new("price", FieldNulls::Reject)];
+        let columns = JsonColumns::new(&batch, &specs, NestedNulls::Reject)
+            .assured("the column has a supported decimal type");
+        let error = columns
+            .write_row(1, &mut Vec::new())
+            .expect_err("four digits do not fit a three-digit column");
+        assert!(matches!(
+            error.current_context(),
+            JsonWriteError::Decimal { field, row: 1 } if field == "price"
+        ));
     }
 
     #[test]
