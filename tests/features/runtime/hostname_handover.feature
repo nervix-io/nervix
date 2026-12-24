@@ -585,7 +585,7 @@ Feature: A hostname passes from one domain to the next as a whole
       | /idle    | missing     |
     When runtime preparation on node "node-3" is released
     Then within "120s" background Plexus execution "call-off" reaches a successful outcome
-    And within "120s" node "node-3" applied the authoritative revision node "node-1" applied
+    And within "120s" node "node-3" answers node "node-1" the revisions node "node-1" made ready
     And node "node-3" answers for host "shop-{{test_id}}.example.com" with this route set
       | path     | answer  |
       | /shared  | taker   |
@@ -754,7 +754,7 @@ Feature: A hostname passes from one domain to the next as a whole
       | /given   | missing |
       | /claimed | missing |
     When runtime installation on node "node-3" is released
-    Then within "120s" node "node-3" applied the authoritative revision node "node-1" applied
+    Then within "120s" node "node-3" answers node "node-1" the revisions node "node-1" made ready
     And node "node-3" answers for host "shop-{{test_id}}.example.com" with this route set
       | path     | answer     |
       | /shared  | shop-taker |
@@ -858,7 +858,7 @@ Feature: A hostname passes from one domain to the next as a whole
     When consensus connectivity for node "node-3" is restored
     Then within "60s" node "node-1" reports node "node-3" not lost
     And within "60s" node "node-3" holds every ingestor of domain "billing_{{test_id}}" committed on node "node-3"
-    And within "120s" node "node-3" applied the authoritative revision node "node-1" applied
+    And within "120s" node "node-3" answers node "node-1" the revisions node "node-1" made ready
     And node "node-3" answers for host "shop-{{test_id}}.example.com" with this route set
       | path     | answer  |
       | /shared  | taker   |
