@@ -412,6 +412,9 @@ enum Change {
     /// The last relay comes here from node-2, which is gone, and the first junction stops and
     /// starts again.
     TakesTheLastRelayAndReplacesTheFirstJunction,
+    /// The last relay comes here from node-2, which is gone, and the junction that writes into it
+    /// stops and starts again.
+    TakesTheLastRelayAndReplacesTheSecondJunction,
     /// The last relay comes here from node-2, which is gone, and the one between the junctions goes
     /// to node-3.
     TakesTheLastRelayAndGivesTheMiddleOneAway,
@@ -460,6 +463,11 @@ impl Change {
             },
             Self::TakesTheLastRelayAndReplacesTheFirstJunction => Layout {
                 first_reads_spare: true,
+                apart: const { &[Self::LAST_RELAY_TAKEN_OVER] },
+                ..running
+            },
+            Self::TakesTheLastRelayAndReplacesTheSecondJunction => Layout {
+                second_reads_spare: true,
                 apart: const { &[Self::LAST_RELAY_TAKEN_OVER] },
                 ..running
             },
@@ -1047,6 +1055,49 @@ async fn a_swap_that_fails_behind_a_lost_relay_owner_leaves_the_next_try_nothing
     assert_eq!(junctions.passed, passed);
     assert!(junctions.refused.is_empty());
     acknowledged(completions).await;
+}
+
+/// The owner of the last relay is gone, and the swap that gives the relay its next owner replaces
+/// the junction that writes into it. Before the swap ends that junction it has the junction send its
+/// row, which finds nobody. The swap fails and gives up the route to the lost owner. The row goes
+/// back to its source, and the next try goes through.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_junction_a_swap_replaces_gives_back_the_row_that_finds_no_relay_owner() {
+    let mut junctions = RunningJunctions::start_as(Layout {
+        apart: const { &[ApartRelay::on("node-2", "outgoing")] },
+        ..Layout::on_node_1(AckMode::Attached)
+    })
+    .await;
+    junctions.lose_every_other_node();
+    let finds_no_owner = junctions.send("between", 1).await;
+    junctions.until_the_junctions_hold_every_row().await;
+
+    let change = Change::TakesTheLastRelayAndReplacesTheSecondJunction;
+    let error = junctions
+        .swap(change)
+        .await
+        .expect_err("a delivery to a lost owner ends only with its route");
+    assert!(matches!(
+        what_kept(&error),
+        ExecutionBuildError::ProcessorHandOnStalled { node, relay }
+            if *node == junction("second") && relay.as_str() == "outgoing"
+    ));
+    let returned = timeout(PATIENCE, finds_no_owner.wait())
+        .await
+        .expect("the delivery ends with its route");
+    assert!(
+        matches!(returned, AckOutcome::NoAck(_)),
+        "the source of the row sends it again: {returned:?}"
+    );
+
+    junctions
+        .swap(change)
+        .await
+        .expect("nothing waits for the lost owner any more");
+    let reaches_the_next_owner = junctions.send("between", 2).await;
+    junctions.flush_until_empty().await;
+    assert_eq!(junctions.passed, [2]);
+    acknowledged(vec![reaches_the_next_owner]).await;
 }
 
 /// The first junction stops between two holds, and may read the state of a held relay for what it

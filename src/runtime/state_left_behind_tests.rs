@@ -355,8 +355,8 @@ impl RunningReader {
             .expect("a swap never waits for what it holds back itself")
     }
 
-    /// Starts every branch of the guest again without what it has saved, as an operator's reset
-    /// does with the two schedules it commits.
+    /// Starts the guest again without what it has saved, as an operator's reset does with the two
+    /// schedules it commits.
     async fn reset(&self) {
         let revision = self
             .runtime
@@ -369,7 +369,7 @@ impl RunningReader {
         let publishing = WasmStateReset::publishing(
             CommandExecutionReference::parse("reset-counts")
                 .assured("the reference is an identifier-shaped literal"),
-            WasmStateResetScope::AllBranches,
+            WasmStateResetScope::Unparametrized,
             WasmStateResetReason::Operator,
         );
         let mut ready = publishing.clone();
@@ -418,8 +418,7 @@ fn a_guest_passes_on_what_it_made_of_a_row_that_goes_back() {
     });
 }
 
-/// A reset ends every branch of the guest and starts it again, and the new one has to hear of the
-/// change as well.
+/// A reset ends the guest and starts it again, and the new one has to hear of the change as well.
 #[test]
 fn a_guest_that_was_reset_sends_rows_back_too() {
     on_a_node_worker_stack(async {
