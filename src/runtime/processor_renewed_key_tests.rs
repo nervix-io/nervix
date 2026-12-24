@@ -9,8 +9,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Tests of the former partition's unit from the moment its partition names the key
-//!   anew until the claimant has the branch that moved and the older record has run, and of the
-//!   claimant's unit whose own partition began the key anew.
+//!   anew until the claimant has the branch that moved, or that branch ended, and the older record
+//!   has run; and of the claimant's unit whose own partition began the key anew.
 //! - **Depends on.** The repartitioned unit of the claim settlement tests and the tables of the
 //!   parametrizer's partitions.
 //! - **Must not know.** How a partition takes a key over, or how state travels between nodes.
@@ -117,6 +117,8 @@ struct FormerUnit {
     unit: RepartitionedUnit,
     /// The former partition, which this node owns.
     former: TestBranchPartition,
+    /// The claimant's partition, which goes on with the branch.
+    claimants: TestBranchPartition,
     /// `beta` as an older record in the former external partition names it.
     beta: BranchKey,
     input: RelayBroadcast<RelayRecordBatch>,
@@ -128,10 +130,13 @@ impl FormerUnit {
         let mut unit = RepartitionedUnit::holder(SNAPSHOTS_LATER);
         unit.follow_grown_topic().await;
         let epoch = unit.transition.epoch;
-        for other in RepartitionedUnit::partitions().filter(|other| *other != HOLDER) {
-            let moved = (inherited_tenant_key("beta", 5, epoch), MOVED);
-            unit.install_partition(other, (other == CLAIMANT).then_some(moved));
+        for other in RepartitionedUnit::partitions() {
+            if other != HOLDER && other != CLAIMANT {
+                unit.install_partition(other, None);
+            }
         }
+        let moved = inherited_tenant_key("beta", 5, epoch);
+        let claimants = unit.install_partition(CLAIMANT, [(moved, MOVED)]);
         let former = unit.runtime.install_test_owned_branch_partition_of_epoch(
             &unit.domain,
             &unit.transition.parametrizer,
@@ -159,6 +164,7 @@ impl FormerUnit {
         Self {
             unit,
             former,
+            claimants,
             beta,
             input,
             processor,
@@ -290,6 +296,23 @@ async fn an_older_record_runs_in_its_own_branch_once_the_claimant_has_the_moved_
     let renewed = former.place_older_record().await;
     let done = former.hand_older_record(20).await;
     former.claim_moved_branch().await;
+    former.until_renewed_window_holds(renewed, &[20]).await;
+    drop(done);
+    former.processor.stop().await;
+}
+
+/// The branch that moved ends before the claimant has it, because it expired in its partition. No
+/// partition goes on with it any more, so the older record waits for nothing and runs in the branch
+/// it began.
+#[nervix_primitives::test]
+async fn an_older_record_waits_no_longer_once_the_branch_that_moved_ended() {
+    let former = FormerUnit::start().await;
+    let renewed = former.place_older_record().await;
+    let done = former.hand_older_record(20).await;
+    let moved = inherited_tenant_key("beta", 5, former.unit.transition.epoch);
+    former
+        .claimants
+        .publish(2, [(moved, MOVED, BranchDecisionKind::Remove)]);
     former.until_renewed_window_holds(renewed, &[20]).await;
     drop(done);
     former.processor.stop().await;

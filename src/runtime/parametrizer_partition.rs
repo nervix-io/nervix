@@ -2439,42 +2439,6 @@ impl Runtime {
         )
     }
 
-    /// The same for the partition `unit` of the count that `epoch` began.
-    pub(super) fn install_test_owned_branch_partition_of_epoch(
-        &self,
-        domain: &DomainName,
-        parametrizer: &ParametrizerName,
-        unit: Unit,
-        epoch: PartitionEpochNumber,
-        owner: ClusterNodeName,
-    ) -> TestBranchPartition {
-        let subject = BranchPartitionSubject {
-            domain: domain.clone(),
-            parametrizer: parametrizer.clone(),
-            unit,
-            epoch,
-        };
-        let registry = ParametrizerPartition::new(
-            subject.clone(),
-            NonZeroUsize::new(64).expect("64 is positive"),
-            std::time::Duration::from_secs(3600),
-            Vec::new(),
-            BranchRegistry::new(),
-            nervix_models::CheckpointLineage::new(1).into(),
-        );
-        let freeze = OwnershipHandoffFreezeState::of_unit(self, partition_key(&subject));
-        let service = ParametrizerPartitionService::new(
-            subject,
-            Some(registry),
-            owner,
-            RelayPartitioning::Whole,
-            1,
-            freeze,
-        );
-        self.install_partition_service(&service);
-        TestBranchPartition { service }
-    }
-
     /// Installs the service of `parametrizer`'s partition `unit` in `domain` on this node before
     /// any table of `owner` has reached it, as a follower node holds it until the owner's first
     /// complete publication arrives.

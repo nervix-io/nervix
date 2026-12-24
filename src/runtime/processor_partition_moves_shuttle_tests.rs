@@ -1,5 +1,6 @@
 //! A unit's installed claims, and another unit's forgets, racing the saves of the lifecycle they
-//! wait for, explored under Shuttle.
+//! wait for, and input that waits in a key's former unit until both are done, explored under
+//! Shuttle.
 //!
 //! Layer: test harness.
 //! - **Owns.** The crash invariants of a claim, one for each of its units. The claimant's: whenever
@@ -9,9 +10,14 @@
 //!   same holds for a key its holder offers: the holder is told to forget it only once a stored
 //!   lifecycle names it. The holder's: whenever it is asked to forget keys and whenever its
 //!   lifecycle is stored, a forget is confirmed, and its key leaves the published holdings, only
-//!   once the stored lifecycle no longer names the key. Every forget is confirmed.
+//!   once the stored lifecycle no longer names the key. Every forget is confirmed. And the invariant
+//!   of a branch that a topic's new partition took over while older input of its key still reaches
+//!   the former unit: at every moment one of the two stored lifecycles names the branch, and the
+//!   older input runs only once the new unit's does, or once the new partition ended the branch. It
+//!   always runs.
 //! - **Depends on.** The production partition moves, claim accounting, published holdings and
-//!   lifecycle save, the node's answer to a claimant's requests, and the server Shuttle runner.
+//!   lifecycle save, the wait for a key's hand-over, the node's answer to what one unit asks of
+//!   another, the branch tables, and the server Shuttle runner.
 //! - **Must not know.** How a holder stops a key's running branch or describes its state, or how
 //!   the state store writes.
 
@@ -26,14 +32,15 @@ use std::{
 };
 
 use meticulous::ResultExt as _;
+use nervix_branches::EpochLifetimes;
 use nervix_interconnect::{
-    PartitionCatalogKey, PartitionKeyOfferEnd, PartitionTransitionAnswer,
+    BranchDecisionKind, PartitionCatalogKey, PartitionKeyOfferEnd, PartitionTransitionAnswer,
     PartitionTransitionRequest,
 };
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_models::{
-    BranchKeyFingerprint, NodeUnitRef, ParametrizerName, ParseAsType, RelayName,
-    ResolvedParametrizerPartitions, SchemaFingerprint,
+    BranchKeyFingerprint, NodeUnitRef, ParametrizerName, ParametrizerPartitionEpoch, ParseAsType,
+    RelayName, ResolvedParametrizerPartitions, SchemaFingerprint,
 };
 use nervix_primitives::{
     sync::{Notify, blocking::Mutex, mpsc},
@@ -43,12 +50,14 @@ use nervix_primitives::{
 use super::*;
 use crate::{
     runtime::{
-        DomainRoutingSnapshot, NodeQuiesceWorkGuard, RelayPartitioning, RelayRecordBatch,
-        ScheduledStateAssignment, ScheduledStateIdentity,
+        DomainRoutingSnapshot, ExecutionRevision, NodeQuiesceWorkGuard, RelayPartitioning,
+        RelayRecordBatch, ScheduledStateAssignment, ScheduledStateIdentity,
+        parametrizer_partition::TestBranchPartition,
         test_fixtures::{
-            domain, holder_start, install_test_domain_revision, install_unpaced_test_domain,
-            junction_branch_template, named, place_test_units, scheduled_unit_without_reads,
-            string_branch_key, test_execution_revision, test_schema,
+            domain, holder_start, inherited_tenant_key, install_test_domain_revision,
+            install_unpaced_test_domain, junction_branch_template, named, place_test_units,
+            scheduled_unit_without_reads, string_branch_key, test_execution_revision,
+            test_repartitioning_revision, test_schema,
         },
     },
     runtime_ack::AckSet,
@@ -77,12 +86,61 @@ struct MovingUnit {
 }
 
 impl MovingUnit {
+    /// The unit of a parametrizer that declares its partitions itself. Every unit of the junction
+    /// runs on this node, so each claim task finds the owner of the unit it asks; with no
+    /// interconnect in the model, its request then fails at once.
     fn new(unit: Unit) -> Self {
-        let runtime = Runtime::default();
         let domain = domain("default");
+        let revision = test_execution_revision(&domain, Vec::new());
+        let node = Self::node(domain, revision, (0..8).map(Unit::partition));
+        Self::on(&node, ResolvedParametrizerPartitions::Direct, unit)
+    }
+
+    /// The units [`HOLDER`] and [`CLAIMANT`] of a parametrizer that follows a topic, on one node.
+    /// The junction has no other unit, so each one's requests reach the other.
+    fn of_a_topic() -> [Self; 2] {
+        let domain = domain("default");
+        let followed = |count| {
+            ResolvedParametrizerPartitions::Inherited(
+                NonZeroU16::new(count).assured("the model counts are positive"),
+            )
+        };
+        let epoch = ParametrizerPartitionEpoch::changed(None, followed(4), followed(8));
+        let revision = test_repartitioning_revision(&domain, &epoch, []);
+        let node = Self::node(domain, revision, [HOLDER, CLAIMANT]);
+        [HOLDER, CLAIMANT]
+            .map(|unit| Self::on(&node, ResolvedParametrizerPartitions::Inherited, unit))
+    }
+
+    /// A node on which `revision` runs, with `units` of the junction.
+    fn node(
+        domain: DomainName,
+        mut revision: Arc<ExecutionRevision>,
+        units: impl IntoIterator<Item = Unit>,
+    ) -> ProcessorRuntimeContext {
+        let runtime = Runtime::default();
         install_unpaced_test_domain(&runtime, &domain);
+        let junction = junction_branch_template("route_orders", "orders")
+            .owner
+            .node;
+        place_test_units(&mut revision, &junction, units, &named("node-1"));
+        install_test_domain_revision(
+            &runtime,
+            &domain,
+            revision,
+            DomainRoutingSnapshot::default(),
+        );
+        ProcessorRuntimeContext::new(runtime, domain)
+    }
+
+    /// `unit` on `node`, whose parametrizer has a count of the kind `counted`.
+    fn on(
+        node: &ProcessorRuntimeContext,
+        counted: fn(NonZeroU16) -> ResolvedParametrizerPartitions,
+        unit: Unit,
+    ) -> Self {
         let partitions = |count: u16| {
-            RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Direct(
+            RelayPartitioning::of_partitions(counted(
                 NonZeroU16::new(count).assured("the model counts are positive"),
             ))
         };
@@ -96,23 +154,8 @@ impl MovingUnit {
         let mut template = junction_branch_template("route_orders", "orders");
         template.owner = NodeUnitRef::new(template.owner.node.clone(), unit);
         template.partition_transition = Some(transition.clone());
-        // Every unit of the junction runs on this node, so each claim task finds the owner of the
-        // unit it asks; with no interconnect in the model, its request then fails at once.
-        let mut revision = test_execution_revision(&domain, Vec::new());
-        place_test_units(
-            &mut revision,
-            &template.owner.node,
-            (0..8).map(Unit::partition),
-            &named("node-1"),
-        );
-        install_test_domain_revision(
-            &runtime,
-            &domain,
-            revision,
-            DomainRoutingSnapshot::default(),
-        );
         let moving = Self {
-            context: ProcessorRuntimeContext::new(runtime, domain),
+            context: node.clone(),
             template: Arc::new(template),
             transition,
         };
@@ -135,6 +178,46 @@ impl MovingUnit {
     fn scheduled(&self) -> DomainNodeUnitRef {
         let owner = &self.template.owner;
         DomainNodeUnitRef::new(owner.node.in_domain(&self.context.domain), owner.unit)
+    }
+
+    /// Has the unit's node hand it what others ask of it over `commands`.
+    fn takes_requests_over(&self, commands: mpsc::Sender<ProcessorNodeCommand>) {
+        let unread = nervix_primitives::task::spawn(async {});
+        self.context
+            .runtime_handle
+            .inner
+            .executions
+            .get_mut(&self.context.domain)
+            .assured("the model installed the domain's execution with the unit")
+            .node_tasks
+            .insert(
+                self.template.owner.clone(),
+                scheduled_unit_without_reads(commands, unread),
+            );
+    }
+
+    /// The unit's input that brings one row of `key`, which holds `value`.
+    fn input(
+        context: &ProcessorRuntimeContext,
+        template: &BranchTemplate,
+        key: &BranchKey,
+        value: i64,
+    ) -> ProcessorBranchInput {
+        let batch = RelayRecordBatch::single(
+            test_schema(&[("value", ParseAsType::I64)]),
+            Some(key.clone()),
+            test_runtime_row([("value".to_string(), RuntimeValue::I64(value))]),
+            AckSet::empty(),
+        )
+        .assured("one model row forms a relay batch");
+        let counters = context
+            .runtime_handle
+            .unit_quiesce_counters(&context.domain, template.owner.clone());
+        ProcessorBranchInput {
+            relay: named::<RelayName>("orders"),
+            batch,
+            work: NodeQuiesceWorkGuard::begin(counters),
+        }
     }
 
     /// Begins the unit's moves with the branches `instances`, whose tasks report over `commands`.
@@ -173,7 +256,11 @@ struct ClaimantUnit {
 impl ClaimantUnit {
     /// The unit the current count places both keys in, whose claim tasks report over `commands`.
     fn new(commands: mpsc::Sender<ProcessorNodeCommand>) -> Self {
-        let moving = MovingUnit::new(CLAIMANT);
+        Self::of(MovingUnit::new(CLAIMANT), commands)
+    }
+
+    /// `moving` without a branch, whose claim tasks report over `commands`.
+    fn of(moving: MovingUnit, commands: mpsc::Sender<ProcessorNodeCommand>) -> Self {
         let instances = ProcessorBranches::new();
         let moves = moving.begin_moves(&instances, commands);
         let MovingUnit {
@@ -220,23 +307,9 @@ impl ClaimantUnit {
     }
 
     fn admits(&mut self, key: &BranchKey, value: i64) -> bool {
-        let runtime = &self.context.runtime_handle;
-        let batch = RelayRecordBatch::single(
-            test_schema(&[("value", ParseAsType::I64)]),
-            Some(key.clone()),
-            test_runtime_row([("value".to_string(), RuntimeValue::I64(value))]),
-            AckSet::empty(),
-        )
-        .assured("one model row forms a relay batch");
-        let counters =
-            runtime.unit_quiesce_counters(&self.context.domain, self.template.owner.clone());
-        let input = ProcessorBranchInput {
-            relay: named::<RelayName>("orders"),
-            batch,
-            work: NodeQuiesceWorkGuard::begin(counters),
-        };
+        let input = MovingUnit::input(&self.context, &self.template, key, value);
         let admitted = self.moves.admit(
-            runtime,
+            &self.context.runtime_handle,
             &self.context.domain,
             &self.template,
             &self.instances,
@@ -571,33 +644,32 @@ struct HoldingUnit {
 }
 
 impl HoldingUnit {
-    /// The unit the previous count placed both keys in. It has released them, its stored lifecycle
-    /// still names them, and its node hands it what claimants ask over `commands`.
+    /// The unit the previous count placed both keys in, whose node hands it what claimants ask over
+    /// `commands`.
     fn new(commands: mpsc::Sender<ProcessorNodeCommand>) -> Self {
-        let moving = MovingUnit::new(HOLDER);
-        let runtime = &moving.context.runtime_handle;
-        let domain = &moving.context.domain;
-        runtime
-            .inner
-            .executions
-            .get_mut(domain)
-            .assured("the model installed the domain's execution with the unit")
-            .node_tasks
-            .insert(
-                moving.template.owner.clone(),
-                scheduled_unit_without_reads(
-                    commands.clone(),
-                    nervix_primitives::task::spawn(async {}),
-                ),
-            );
-        let clock = runtime
-            .bind_domain_clock(domain)
+        let keys = ["beta", "zeta"].map(tenant);
+        Self::of(MovingUnit::new(HOLDER), keys, commands)
+    }
+
+    /// `moving` with a branch of each of `keys`, numbered in their order. It has released them, its
+    /// stored lifecycle still names them, and its node hands it what others ask over `commands`.
+    fn of(
+        moving: MovingUnit,
+        keys: impl IntoIterator<Item = BranchKey>,
+        commands: mpsc::Sender<ProcessorNodeCommand>,
+    ) -> Self {
+        moving.takes_requests_over(commands.clone());
+        let clock = moving
+            .context
+            .runtime_handle
+            .bind_domain_clock(&moving.context.domain)
             .assured("the model's domain runs");
         let last_activity = Timestamp::from_unix_nanos(1_000);
         let mut instances = ProcessorBranches::new();
-        for (name, incarnation) in [("beta", 1), ("zeta", 2)] {
+        let mut version = 0;
+        for (key, incarnation) in keys.into_iter().zip(1..) {
             instances.insert_restored(
-                Some(tenant(name)),
+                Some(key),
                 last_activity,
                 incarnation,
                 ProcessorBranchSlot::Released(ReleasedProcessorBranch {
@@ -607,8 +679,9 @@ impl HoldingUnit {
                     start: holder_start(1),
                 }),
             );
+            version = incarnation;
         }
-        instances.set_version(2);
+        instances.set_version(version);
         let moves = moving.begin_moves(&instances, commands);
         let restored = lifecycle_of(&instances);
         let snapshotted = restored.revision;
@@ -663,13 +736,33 @@ impl HoldingUnit {
         })
     }
 
-    /// The keys the unit still publishes as held, as a claimant that reads its catalog finds them.
+    /// The keys the unit still publishes as held, as a claimant finds them. It reads the unit's
+    /// catalog, or, where a topic decides which partition a key is in, looks each key up. The keys
+    /// looked up here are those the stored lifecycle names.
     async fn published(&self) -> BTreeSet<BranchKeyFingerprint> {
+        let runtime = &self.moving.context.runtime_handle;
+        if self.moving.transition.needs_key_lookup() {
+            let stored = self.stored.lock().keys.clone();
+            let mut published = BTreeSet::new();
+            for fingerprint in stored {
+                let request = PartitionTransitionRequest::Locate {
+                    subject: self.claim(),
+                    fingerprint,
+                };
+                let answer = runtime.answer_partition_transition(request).await;
+                let Ok(PartitionTransitionAnswer::Located(located)) = answer else {
+                    panic!("a unit whose moves run answers a lookup: {answer:?}");
+                };
+                if located.is_some() {
+                    published.insert(fingerprint);
+                }
+            }
+            return published;
+        }
         let request = PartitionTransitionRequest::CatalogShard {
             subject: self.claim(),
             after: None,
         };
-        let runtime = &self.moving.context.runtime_handle;
         let answer = runtime.answer_partition_transition(request).await;
         let Ok(PartitionTransitionAnswer::CatalogShard(shard)) = answer else {
             panic!("a unit whose moves run has a catalog: {answer:?}");
@@ -689,6 +782,44 @@ impl HoldingUnit {
         if lifecycle.revision > stored.revision {
             *stored = lifecycle;
         }
+    }
+
+    /// Hands the unit a record of `key`, and returns whether it runs now rather than waits.
+    fn admits(&mut self, key: &BranchKey) -> bool {
+        let MovingUnit {
+            context, template, ..
+        } = &self.moving;
+        let input = MovingUnit::input(context, template, key, 1);
+        let admitted = self.moves.admit(
+            &context.runtime_handle,
+            &context.domain,
+            template,
+            &self.instances,
+            input,
+        );
+        admitted.is_some()
+    }
+
+    /// Takes `progress`, and returns whether the record that waited runs now.
+    async fn progress(&mut self, progress: ClaimProgress) -> bool {
+        let MovingUnit {
+            context, template, ..
+        } = &self.moving;
+        let outcome = self
+            .moves
+            .progress(context, template, &mut self.instances, progress);
+        let mut released = outcome.released;
+        if let Some(install) = outcome.install {
+            let built = install.begin(context, template).outcome().await;
+            released.extend(self.moves.finish_install(
+                context,
+                template,
+                &mut self.instances,
+                install,
+                built,
+            ));
+        }
+        !released.is_empty()
     }
 
     /// What each pass of the unit's loop does before it waits.
@@ -806,4 +937,255 @@ fn forgets_racing_the_saves_of_their_lifecycle() {
 #[test]
 fn shuttle_a_forget_is_confirmed_only_once_the_stored_lifecycle_no_longer_names_its_key() {
     check_interleavings(forgets_racing_the_saves_of_their_lifecycle);
+}
+
+/// The lifetime of the branch that moves in the checks below.
+const MOVED: u64 = 1;
+
+/// Whether nobody needs the copy of the branch any more that the key's former unit has.
+type CopySpared = Arc<Mutex<bool>>;
+
+/// A key's two units after the topic that their parametrizer follows has grown. The claimant's
+/// partition took the key's branch over for a newer record. The holder's partition then began the
+/// key anew for an older one, while the holder still has the branch that moved.
+struct DividedKey {
+    holder: HoldingUnit,
+    /// What the holder is asked for, and what its own tasks report.
+    asked: mpsc::Receiver<ProcessorNodeCommand>,
+    claimant: ClaimantUnit,
+    /// What the claimant is asked for, and what its own tasks report.
+    reports: mpsc::Receiver<ProcessorNodeCommand>,
+    /// The table of the claimant's partition.
+    claimants: TestBranchPartition,
+    /// The key as a record names it that comes from the external partition the holder follows.
+    older: BranchKey,
+    /// The key as a record names it that comes from the external partition the claimant follows.
+    newer: BranchKey,
+}
+
+impl DividedKey {
+    fn new() -> Self {
+        let [holding, claiming] = MovingUnit::of_a_topic();
+        let epoch = holding.transition.epoch;
+        let [older, newer] = [1, 5].map(|partition| inherited_tenant_key("beta", partition, epoch));
+        let install = |partition: Unit, branch: Option<(BranchKey, u64)>| {
+            let table = holding
+                .context
+                .runtime_handle
+                .install_test_branch_partition_of_epoch(
+                    &holding.context.domain,
+                    &holding.transition.parametrizer,
+                    partition,
+                    epoch,
+                    named("node-1"),
+                );
+            table.replace(1, branch);
+            table
+        };
+        for partition in (0..8).map(Unit::partition) {
+            if partition != HOLDER && partition != CLAIMANT {
+                install(partition, None);
+            }
+        }
+        let begun_anew = EpochLifetimes::of(epoch).first();
+        install(HOLDER, Some((older.clone(), begun_anew)));
+        let claimants = install(CLAIMANT, Some((newer.clone(), MOVED)));
+
+        let (commands, reports) = mpsc::channel(4);
+        claiming.takes_requests_over(commands.clone());
+        let claimant = ClaimantUnit::of(claiming, commands);
+        let (commands, asked) = mpsc::channel(4);
+        let moved = inherited_tenant_key("beta", 1, PartitionEpochNumber::FIRST);
+        let holder = HoldingUnit::of(holding, [moved], commands);
+        Self {
+            holder,
+            asked,
+            claimant,
+            reports,
+            claimants,
+            older,
+            newer,
+        }
+    }
+}
+
+/// Has one record arrive at any moment.
+fn arriving_record() -> mpsc::Receiver<()> {
+    let (record, records) = mpsc::channel(1);
+    nervix_primitives::task::spawn(async move {
+        nervix_primitives::task::yield_now().await;
+        record.send(()).await.assured("the unit takes the record");
+    });
+    records
+}
+
+impl ClaimantUnit {
+    /// Runs the unit's loop until a record of `newer`, which arrives at any moment, has run and
+    /// `ended` is cancelled. The unit claims the key for that record or because its holder demands
+    /// it, whichever comes first. Its holder's copy is `spared` once the unit's node has stored the
+    /// key.
+    async fn until_newer_record_runs(
+        mut self,
+        mut reports: mpsc::Receiver<ProcessorNodeCommand>,
+        newer: BranchKey,
+        spared: CopySpared,
+        ended: CancellationToken,
+    ) {
+        let mut records = arriving_record();
+        let mut arrived = false;
+        let mut runs = false;
+        while !runs || !ended.is_cancelled() {
+            nervix_primitives::task::consume_budget().await;
+            self.store_owed();
+            nervix_primitives::select! {
+                biased;
+                saved = self.save.until_ended(), if self.save.runs() => {
+                    self.saved(saved);
+                    if self.stored.contains(&newer.fingerprint()) {
+                        *spared.lock() = true;
+                    }
+                }
+                Some(()) = records.recv(), if !arrived => {
+                    arrived = true;
+                    runs = self.admits_at_once(&newer);
+                    assert!(
+                        !runs || self.stored.contains(&newer.fingerprint()),
+                        "a moved key's record ran before a stored lifecycle named the key"
+                    );
+                }
+                command = reports.recv() => match command {
+                    Some(ProcessorNodeCommand::PartitionDemand(demanded)) => {
+                        self.moves.take_demand(
+                            &self.context,
+                            &self.template,
+                            &self.instances,
+                            demanded,
+                        );
+                    }
+                    Some(ProcessorNodeCommand::PartitionClaim(progress)) => {
+                        self.install(progress).await;
+                    }
+                    _ => panic!("the model sends the unit only demands and reports"),
+                },
+                () = ended.cancelled(), if !ended.is_cancelled() => {}
+            }
+            runs = runs || !self.ran.is_empty();
+        }
+    }
+}
+
+impl HoldingUnit {
+    /// Runs the unit's loop until a record of `older`, which arrives at any moment, runs. The
+    /// unit's node keeps the branch that moved, and the record waits, until that copy is `spared`.
+    async fn until_older_record_runs(
+        &mut self,
+        mut asked: mpsc::Receiver<ProcessorNodeCommand>,
+        older: &BranchKey,
+        spared: &CopySpared,
+    ) {
+        let mut records = arriving_record();
+        let mut arrived = false;
+        let mut runs = false;
+        // A wait that misses what ends it leaves the unit waiting, which Shuttle reports as a
+        // deadlock.
+        while !runs {
+            nervix_primitives::task::consume_budget().await;
+            let kept = self.stored.lock().keys.contains(&older.fingerprint());
+            assert!(
+                kept || *spared.lock(),
+                "a crash of both units would lose what the branch that moved remembered"
+            );
+            self.pass();
+            nervix_primitives::select! {
+                biased;
+                saved = self.save.until_ended(), if self.save.runs() => self.saved(saved).await,
+                Some(()) = records.recv(), if !arrived => {
+                    arrived = true;
+                    runs = self.admits(older);
+                }
+                command = asked.recv() => match command {
+                    Some(ProcessorNodeCommand::PartitionClaim(progress)) => {
+                        runs = self.progress(progress).await;
+                    }
+                    command => self.command(command),
+                },
+            }
+        }
+        assert!(
+            *spared.lock(),
+            "an older record ran while the branch that moved was still needed from its former unit"
+        );
+    }
+}
+
+/// An older record of the key reaches the former unit at any moment, and a newer one the new unit.
+/// Both units look the key up, claim it, demand it and store their lifecycles in every order.
+fn an_older_record_racing_the_hand_over_of_its_keys_branch() {
+    shuttle::future::block_on(async {
+        let DividedKey {
+            mut holder,
+            asked,
+            claimant,
+            reports,
+            claimants: _,
+            older,
+            newer,
+        } = DividedKey::new();
+        let spared = Arc::new(Mutex::new(false));
+        let ended = CancellationToken::new();
+        let claimed = nervix_primitives::task::spawn(claimant.until_newer_record_runs(
+            reports,
+            newer,
+            Arc::clone(&spared),
+            ended.clone(),
+        ));
+        holder.until_older_record_runs(asked, &older, &spared).await;
+        assert!(
+            !holder.instances.contains_key(&Some(older)),
+            "an older record ran while its unit still had the branch that moved"
+        );
+        ended.cancel();
+        claimed.await.assured(MODEL_TASK_JOINS);
+    });
+}
+
+/// The new partition ends the key's branch at any moment, before its unit has taken it over. The
+/// unit is asked to do so and does nothing, so only the partition's decision ends the wait.
+fn an_older_record_racing_the_end_of_the_branch_that_moved() {
+    shuttle::future::block_on(async {
+        let DividedKey {
+            mut holder,
+            asked,
+            claimant: _idle,
+            mut reports,
+            claimants,
+            older,
+            newer,
+        } = DividedKey::new();
+        nervix_primitives::task::spawn(async move {
+            while reports.recv().await.is_some() {
+                nervix_primitives::task::consume_budget().await;
+            }
+        });
+        let spared = Arc::new(Mutex::new(false));
+        nervix_primitives::task::spawn({
+            let spared = Arc::clone(&spared);
+            async move {
+                nervix_primitives::task::yield_now().await;
+                *spared.lock() = true;
+                claimants.publish(2, [(newer, MOVED, BranchDecisionKind::Remove)]);
+            }
+        });
+        holder.until_older_record_runs(asked, &older, &spared).await;
+    });
+}
+
+#[test]
+fn shuttle_an_older_record_waits_until_its_keys_branch_is_stored_where_it_went() {
+    check_interleavings(an_older_record_racing_the_hand_over_of_its_keys_branch);
+}
+
+#[test]
+fn shuttle_an_older_record_goes_on_once_the_branch_it_waits_for_ended() {
+    check_interleavings(an_older_record_racing_the_end_of_the_branch_that_moved);
 }

@@ -241,3 +241,43 @@ impl Runtime {
             .is_some_and(|owner| owner.transition.is_none())
     }
 }
+
+#[cfg(test)]
+impl Runtime {
+    /// Installs the service of `parametrizer`'s partition `unit` of the count that `epoch` began, as
+    /// this node, `owner`, owns it, with an empty registry of up to 64 branches.
+    pub(in crate::runtime) fn install_test_owned_branch_partition_of_epoch(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+        epoch: PartitionEpochNumber,
+        owner: ClusterNodeName,
+    ) -> TestBranchPartition {
+        let subject = BranchPartitionSubject {
+            domain: domain.clone(),
+            parametrizer: parametrizer.clone(),
+            unit,
+            epoch,
+        };
+        let registry = ParametrizerPartition::new(
+            subject.clone(),
+            NonZeroUsize::new(64).expect("64 is positive"),
+            std::time::Duration::from_secs(3600),
+            Vec::new(),
+            BranchRegistry::new(),
+            nervix_models::CheckpointLineage::new(1).into(),
+        );
+        let freeze = OwnershipHandoffFreezeState::of_unit(self, partition_key(&subject));
+        let service = ParametrizerPartitionService::new(
+            subject,
+            Some(registry),
+            owner,
+            RelayPartitioning::Whole,
+            1,
+            freeze,
+        );
+        self.install_partition_service(&service);
+        TestBranchPartition { service }
+    }
+}

@@ -1288,6 +1288,80 @@ async fn a_branch_its_own_partition_keeps_is_released_to_no_claimant() {
     }
 }
 
+/// A claimant asks for a branch that stays with this unit while input of its key waits here until
+/// the unit has looked the key up. The claimant gets nothing, and what waits runs before any input
+/// that comes later.
+#[nervix_primitives::test]
+async fn input_that_waits_runs_first_in_a_branch_a_claimant_did_not_get() {
+    let epoch = PartitionEpochNumber::FIRST.next();
+    let unit = Unit::partition(1);
+    let kept = inherited_tenant_key("kept", 1, epoch);
+    let mut instances = ProcessorBranches::new();
+    drop(instances.insert_restored(
+        Some(kept.clone()),
+        just_now(),
+        1,
+        ProcessorBranchSlot::Live(held_branch().task),
+    ));
+    let holder = Holder::of(unit, ResolvedParametrizerPartitions::Inherited);
+    let runtime = &holder.context.runtime_handle;
+    let domain = &holder.context.domain;
+    let partition = runtime.install_test_branch_partition_of_epoch(
+        domain,
+        &named("by_tenant"),
+        unit,
+        epoch,
+        named("node-1"),
+    );
+    partition.replace(1, [(kept.clone(), 1)]);
+    let mut moves = holder.moves_of(&instances);
+    let branch = Some(kept.clone());
+    let runs = |moves: &mut ProcessorPartitionMoves, instances: &ProcessorBranches| {
+        let input = batch_for(runtime, domain, &branch);
+        moves
+            .admit(runtime, domain, &holder.template, instances, input)
+            .is_some()
+    };
+
+    assert!(
+        !runs(&mut moves, &instances),
+        "the first input waits until the unit knows where its key lies"
+    );
+    let (request, answer) = holder.release(&branch);
+    let released = holder.answer_at_once(
+        &mut instances,
+        &mut UnitSteps::new(),
+        Some(&mut moves),
+        request,
+        answer,
+    );
+    assert!(
+        matches!(released, Ok(PartitionClaimOutcome::NotHeld)),
+        "the claimant's key is another branch, found {released:?}"
+    );
+    assert!(
+        !runs(&mut moves, &instances),
+        "a further input waits behind the first one"
+    );
+
+    let located = moves.progress(
+        &holder.context,
+        &holder.template,
+        &mut instances,
+        ClaimProgress::Located {
+            key: kept,
+            result: Ok(Some(unit)),
+            offer: None,
+        },
+    );
+    assert_eq!(located.released.len(), 2);
+    assert!(
+        runs(&mut moves, &instances),
+        "input runs at once in a branch that has settled here"
+    );
+    assert!(!moves.is_full(), "nothing waits in the unit any more");
+}
+
 #[cfg(feature = "shuttle")]
 mod shuttle_checks {
     use super::*;

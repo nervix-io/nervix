@@ -6255,12 +6255,13 @@ call, so the payloads wait in the broker together and the ingestor reads them at
 also arrive one payload after another, with a kcat call for each, when a scenario needs a steady
 flow of small batches. A line is one record, or a JSON array of records that the ingestor's codec
 unfolds. In a placed burst the producer chooses the partition of the topic for every record: a line
-holds that partition and the record, and each partition gets its records in the fixture's order. The topic's end offset must advance by exactly the fixture's lines, and a producer that
-failed fails the burst. Each burst appends its record to `traffic/<load>-bursts.ndjson`: how its
-payloads arrived, the payloads and records it held, the end offsets before and after it, the
-producer's exit status and its times. The load's first burst
-declares it in `manifest.json` under `loads` with `shape: "burst"`, beside the paced loads, which
-declare `shape: "paced"`. A burst has no interval, so it has no pacing verdict.
+holds that partition and the record, and each partition gets its records in the fixture's order. The
+topic's end offset must advance by exactly the fixture's lines, and a producer that failed fails the
+burst. Each burst appends its record to `traffic/<load>-bursts.ndjson`: how its payloads arrived, the
+payloads and records it held, the end offsets before and after it, the producer's exit status and its
+times. The load's first burst declares it in `manifest.json` under `loads` with `shape: "burst"`,
+beside the paced loads, which declare `shape: "paced"`. A burst has no interval, so it has no pacing
+verdict.
 
 `burst_load_committed GROUP TOPIC` reads the offset a consumer group committed on the topic: a
 source has confirmed everything it read once that reaches the topic's end offset. A group that

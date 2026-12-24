@@ -272,58 +272,6 @@ impl SaveProgress {
     }
 }
 
-/// What a unit waits to see saved of its materialized state, ahead of the regular saves, as
-/// revisions in the history that numbers the rows.
-#[derive(Debug, Clone, Copy)]
-struct RequestedRevisions {
-    /// The newest revision something waits to see stored on this node.
-    stored: CheckpointRevision,
-    /// The newest revision something waits to see offered to the state's replicas.
-    offered: CheckpointRevision,
-    /// The newest revision that removed a row the unit gave away, once one did. The state's
-    /// replicas hear of it with a regular save only: the copy they keep of such a row can be the
-    /// last one beside the row's new unit, whose own replicas may still be catching up.
-    gave_away: Option<CheckpointRevision>,
-}
-
-impl RequestedRevisions {
-    /// Nothing beyond `revision`, which the state begins with.
-    fn up_to(revision: CheckpointRevision) -> Self {
-        Self {
-            stored: revision,
-            offered: revision,
-            gave_away: None,
-        }
-    }
-
-    /// Whether something waits for more than `saved`, and a save ahead of the regular one can serve
-    /// it.
-    fn wants_save_beyond(self, saved: SaveProgress) -> bool {
-        !saved.stored.covers(self.stored) || self.wants_offer_beyond(saved)
-    }
-
-    /// Whether something waits for the replicas to be offered more than `saved` says they were, and
-    /// they would hear of no row the unit gave away with it.
-    fn wants_offer_beyond(self, saved: SaveProgress) -> bool {
-        if saved.offered.covers(self.offered) {
-            return false;
-        }
-        match self.gave_away {
-            Some(removed) => saved.offered.covers(removed),
-            None => true,
-        }
-    }
-}
-
-/// Raises `newest` to `revision` and returns whether that is newer than what it was.
-fn raise(newest: &mut CheckpointRevision, revision: CheckpointRevision) -> bool {
-    if revision <= *newest {
-        return false;
-    }
-    *newest = revision;
-    true
-}
-
 /// How a branch's row leaves its unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RowRemoval {
@@ -1614,6 +1562,58 @@ impl MaterializedRelayStatePersistence {
             .saves
             .send_modify(|saves| saves.offered = saves.stored);
     }
+}
+
+/// What a unit waits to see saved of its materialized state, ahead of the regular saves, as
+/// revisions in the history that numbers the rows.
+#[derive(Debug, Clone, Copy)]
+struct RequestedRevisions {
+    /// The newest revision something waits to see stored on this node.
+    stored: CheckpointRevision,
+    /// The newest revision something waits to see offered to the state's replicas.
+    offered: CheckpointRevision,
+    /// The newest revision that removed a row the unit gave away, once one did. The state's
+    /// replicas hear of it with a regular save only: the copy they keep of such a row can be the
+    /// last one beside the row's new unit, whose own replicas may still be catching up.
+    gave_away: Option<CheckpointRevision>,
+}
+
+impl RequestedRevisions {
+    /// Nothing beyond `revision`, which the state begins with.
+    fn up_to(revision: CheckpointRevision) -> Self {
+        Self {
+            stored: revision,
+            offered: revision,
+            gave_away: None,
+        }
+    }
+
+    /// Whether something waits for more than `saved`, and a save ahead of the regular one can serve
+    /// it.
+    fn wants_save_beyond(self, saved: SaveProgress) -> bool {
+        !saved.stored.covers(self.stored) || self.wants_offer_beyond(saved)
+    }
+
+    /// Whether something waits for the replicas to be offered more than `saved` says they were, and
+    /// they would hear of no row the unit gave away with it.
+    fn wants_offer_beyond(self, saved: SaveProgress) -> bool {
+        if saved.offered.covers(self.offered) {
+            return false;
+        }
+        match self.gave_away {
+            Some(removed) => saved.offered.covers(removed),
+            None => true,
+        }
+    }
+}
+
+/// Raises `newest` to `revision` and returns whether that is newer than what it was.
+fn raise(newest: &mut CheckpointRevision, revision: CheckpointRevision) -> bool {
+    if revision <= *newest {
+        return false;
+    }
+    *newest = revision;
+    true
 }
 
 /// The saves of one materialized state that something waits for, as its checkpoint writer takes

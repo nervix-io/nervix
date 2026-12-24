@@ -6,33 +6,36 @@
 //! - **Owns.** Tests of the wait for a key's hand-over: which unit it asks to take the key over and
 //!   when, when it asks again, and everything that ends it.
 //! - **Depends on.** The wait, the branch tables of a grown topic's partitions, the units' published
-//!   holdings and a scheduled unit that takes commands.
-//! - **Must not know.** What a unit does with a demand, or how one travels between nodes.
+//!   holdings, a scheduled unit that takes commands and a node beside this one that takes demands.
+//! - **Must not know.** What a unit does with a demand, or how a request is sent again.
 
 #![cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::{num::NonZeroU16, time::Duration};
+use std::{collections::BTreeSet, num::NonZeroU16, time::Duration};
 
 use futures_util::FutureExt as _;
-use meticulous::OptionExt as _;
-use nervix_interconnect::BranchDecisionKind;
+use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_interconnect::{BranchDecisionKind, PartitionKeyDemandResponse, Transport};
 use nervix_models::{
     ModelName, NodeUnitRef, ParametrizerPartitionEpoch, ResolvedParametrizerPartitions,
 };
 use nervix_primitives::{sync::mpsc, task::spawn, time::timeout};
 
 use super::*;
-use crate::runtime::{
-    DomainRoutingSnapshot, RelayPartitioning,
-    parametrizer_partition::TestBranchPartition,
-    partition_holdings::HoldingsTracker,
-    test_fixtures::{
-        attach_loopback_cluster, domain, inherited_tenant_key, install_test_domain_revision,
-        install_unpaced_test_domain, named, place_test_units, scheduled_unit_without_reads,
-        test_repartitioning_revision,
+use crate::{
+    application::test_fixtures::{TestCertificateAuthority, test_interconnect},
+    runtime::{
+        DomainRoutingSnapshot, RelayPartitioning,
+        parametrizer_partition::TestBranchPartition,
+        partition_holdings::HoldingsTracker,
+        test_fixtures::{
+            attach_loopback_cluster_over, domain, inherited_tenant_key,
+            install_test_domain_revision, install_unpaced_test_domain, named, place_test_units,
+            scheduled_unit_without_reads, test_repartitioning_revision,
+        },
     },
 };
 
@@ -47,6 +50,16 @@ const MOVED: u64 = 4;
 
 /// How long a test waits for something that is due at once.
 const AT_ONCE: Duration = Duration::from_secs(30);
+
+/// The node that runs the topic's partitions and the holder.
+fn holders_node() -> ClusterNodeName {
+    named("node-1")
+}
+
+/// The node beside it, where some tests place the claimant.
+fn node_beside() -> ClusterNodeName {
+    named("node-2")
+}
 
 /// A node that runs every partition of a topic which grew from four to eight, and both units of a
 /// deduplicator that `beta` concerns. The holder's part in the change has begun, the claimant's has
@@ -72,9 +85,26 @@ impl GrownTopic {
 
     /// The same, but this node has yet to see the table of the claimant's partition.
     async fn before_the_move_is_seen() -> Self {
-        let node = named::<ClusterNodeName>("node-1");
+        Self::over(test_interconnect("test", &holders_node()).await).await
+    }
+
+    /// The topic after its branch moved, with the claimant's unit on the node beside this one.
+    async fn with_the_claimant_beside() -> (Self, NodeBeside) {
+        let authority = TestCertificateAuthority::generate();
+        let interconnect = authority.interconnect("test", &holders_node()).await;
+        let beside = NodeBeside::start(&authority, interconnect.clone()).await;
+        let topic = Self::over(interconnect).await;
+        topic.show_claimant_table();
+        topic.install_revision(&node_beside());
+        (topic, beside)
+    }
+
+    /// The topic on a node with the transport `interconnect`, which has yet to see the table of the
+    /// claimant's partition.
+    async fn over(interconnect: Transport) -> Self {
+        let node = holders_node();
         let runtime = Runtime::default();
-        attach_loopback_cluster(&runtime, &node).await;
+        attach_loopback_cluster_over(&runtime, &node, interconnect).await;
         let domain = domain("default");
         install_unpaced_test_domain(&runtime, &domain);
         let inherited = |count: u16| {
@@ -124,19 +154,14 @@ impl GrownTopic {
             holder,
             claimant_table: claimant_table.assured("the loop installs every partition's table"),
         };
-        topic.install_revision();
+        topic.install_revision(&node);
         topic
     }
 
-    /// Installs a revision that places both units on this node, in place of the one before it.
-    fn install_revision(&self) {
+    /// Installs a revision that places the claimant's unit on `node`, in place of the one before it.
+    fn install_revision(&self, node: &ClusterNodeName) {
         let mut revision = test_repartitioning_revision(&self.domain, &self.grown, []);
-        place_test_units(
-            &mut revision,
-            &self.entity,
-            (0..8).map(Unit::partition),
-            &named("node-1"),
-        );
+        place_test_units(&mut revision, &self.entity, [CLAIMANT], node);
         install_test_domain_revision(
             &self.runtime,
             &self.domain,
@@ -168,6 +193,17 @@ impl GrownTopic {
             older_beta(),
             HeldCopy::Branch(MOVED),
         )
+    }
+
+    /// The claim that the holder demands from the claimant.
+    fn claim(&self) -> PartitionClaimSubject {
+        PartitionClaimSubject {
+            domain: self.domain.clone(),
+            entity: self.entity.clone(),
+            epoch: self.transition.epoch,
+            holder: HOLDER,
+            claimant: CLAIMANT,
+        }
     }
 
     /// Schedules the claimant's unit on this node, and returns what it is told.
@@ -208,6 +244,53 @@ impl GrownTopic {
             "the holder published the key until now"
         );
         self.holder.publish(0, 0);
+    }
+}
+
+/// The node beside the topic's one. It takes each demand for a unit of its own at once, as a node
+/// does whose unit takes part in the change.
+struct NodeBeside {
+    transport: Transport,
+    demands: mpsc::UnboundedReceiver<PartitionKeyDemandRequest>,
+    /// The transport of the topic's node, which hears of this node's departure and return.
+    interconnect: Transport,
+}
+
+impl NodeBeside {
+    /// Starts the node beside the one with the transport `interconnect`.
+    async fn start(authority: &TestCertificateAuthority, interconnect: Transport) -> Self {
+        let transport = authority.interconnect("test", &node_beside()).await;
+        let (taken, demands) = mpsc::unbounded_channel();
+        transport
+            .register_handler::<PartitionKeyDemandRequest, _, _>(move |_context, request| {
+                taken
+                    .send(request)
+                    .assured("the test reads the demands as long as the node runs");
+                std::future::ready(PartitionKeyDemandResponse { result: Ok(()) })
+            })
+            .assured("the fixture registers its one handler once");
+        let node = Self {
+            transport,
+            demands,
+            interconnect,
+        };
+        node.returns();
+        node
+    }
+
+    /// Membership no longer lists the node, as after its process ended.
+    fn leaves(&self) {
+        self.interconnect
+            .replace_live_nodes(&BTreeSet::from([holders_node()]));
+    }
+
+    /// Membership lists the node, as after its process started. A departure withdraws the node's
+    /// address as well, so the address comes back with it.
+    fn returns(&self) {
+        self.interconnect
+            .replace_live_nodes(&BTreeSet::from([holders_node(), node_beside()]));
+        self.interconnect
+            .register_outbound_target(node_beside(), self.transport.local_addr().into());
     }
 }
 
@@ -293,11 +376,69 @@ async fn a_key_is_demanded_again_after_the_schedule_changed() {
     assert!(wait.as_mut().now_or_never().is_none());
     next_demand(&mut before).await;
 
-    topic.install_revision();
+    topic.install_revision(&holders_node());
     let mut after = topic.schedule_claimant();
     assert!(wait.as_mut().now_or_never().is_none());
     let demanded = next_demand(&mut after).await;
     assert_eq!(demanded.key, topic.newer_beta());
+}
+
+/// A node forgets with its process which keys were demanded from its units. So a demand counts only
+/// as long as the run of the node that took it.
+#[nervix_primitives::test]
+async fn a_demand_is_lost_once_the_run_of_the_node_that_took_it_ended() {
+    let (topic, mut beside) = GrownTopic::with_the_claimant_beside().await;
+    let claim = topic.claim();
+    let demanded = topic.newer_beta();
+    let taken = timeout(
+        AT_ONCE,
+        topic.runtime.demand_partition_key(&claim, &demanded),
+    )
+    .await
+    .expect("a node within reach answers at once")
+    .assured("the node beside takes every demand");
+    let request = beside
+        .demands
+        .recv()
+        .await
+        .assured("the node that answered has the demand");
+    assert_eq!(request.subject, claim);
+    assert_eq!(request.key, BranchKey::to_remote_key(&Some(demanded)));
+
+    let mut lost = std::pin::pin!(topic.runtime.until_demand_is_lost(taken));
+    assert!(lost.as_mut().now_or_never().is_none());
+    beside.leaves();
+    timeout(AT_ONCE, lost)
+        .await
+        .expect("the demand is lost once the node that took it left");
+}
+
+/// The node that runs the claimant's unit can be away while an older record arrives at the holder,
+/// and return without a new revision, because nobody moved its units. Then the key is demanded from
+/// it.
+#[nervix_primitives::test]
+async fn a_key_is_demanded_once_the_node_of_the_unit_it_belongs_to_is_back() {
+    let (topic, mut beside) = GrownTopic::with_the_claimant_beside().await;
+    beside.leaves();
+    let mut wait = std::pin::pin!(topic.handover().finished());
+    assert!(wait.as_mut().now_or_never().is_none());
+    assert!(
+        beside.demands.try_recv().is_err(),
+        "nobody can ask a node that is away"
+    );
+
+    beside.returns();
+    let demanded = timeout(AT_ONCE, async {
+        nervix_primitives::select! {
+            biased;
+            demanded = beside.demands.recv() => demanded,
+            _ = wait => panic!("the holder still has a branch that goes on elsewhere"),
+        }
+    })
+    .await
+    .expect("the key is demanded once the node is back")
+    .assured("the node beside keeps its handler");
+    assert_eq!(demanded.subject, topic.claim());
 }
 
 /// This node may not have seen the table of every partition yet, one of which can name the held
