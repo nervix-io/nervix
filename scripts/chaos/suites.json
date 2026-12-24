@@ -941,7 +941,7 @@
         },
         {
           "id": "many-rows",
-          "shard": 13,
+          "shard": 9,
           "budget_minutes": 12,
           "note": "the chaos reproduction of Node Memory 38",
           "run": ["many-rows"]
