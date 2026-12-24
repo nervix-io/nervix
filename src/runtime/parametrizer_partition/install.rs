@@ -13,8 +13,16 @@
 
 use std::time::Duration;
 
-use super::*;
+use super::{transition::BranchStateKeepers, *};
 use crate::registry::ExecutionNode;
+
+/// The other nodes that a schedule has follow the partitions of one parametrizer.
+struct ScheduledFollowers<'schedule> {
+    /// Every node that runs a unit of the graph. Each gets the tables.
+    peers: &'schedule [ClusterNodeName],
+    /// Those that may keep state of the parametrizer's branches, while its partition count changes.
+    keepers: Arc<BranchStateKeepers>,
+}
 
 impl Runtime {
     /// Apply a changed share before a scheduled owner resumes. A new owner has no local view yet;
@@ -84,7 +92,7 @@ impl Runtime {
         subject: &BranchPartitionSubject,
         limit: NonZeroUsize,
         ttl: Duration,
-        peers: &[ClusterNodeName],
+        followers: &ScheduledFollowers<'_>,
         retained: Option<(Vec<BranchSnapshotEntry<BranchKey>>, u64)>,
     ) -> error_stack::Result<ParametrizerPartition, BranchOwnershipError> {
         let placement = self
@@ -101,7 +109,7 @@ impl Runtime {
             subject.clone(),
             limit,
             ttl,
-            peers.to_vec(),
+            followers.peers.to_vec(),
             BranchRegistry::new(),
             placement.checkpoint_lineage.clone(),
         );
@@ -141,7 +149,13 @@ impl Runtime {
             self.release_restored_branch_lru_snapshot(restored);
         }
         if let Some(unit) = UnitPartitionTransition::of(node, subject.unit) {
-            owner.transition = Some(OwnerTransition::begin(self, subject, unit, &owner.registry));
+            owner.transition = Some(OwnerTransition::begin(
+                self,
+                subject,
+                unit,
+                followers.keepers.clone(),
+                &owner.registry,
+            ));
         }
         self.enforce_installed_partition_limit(&mut owner, None)?;
         self.register_branch_lifecycle_metrics(&subject.domain, Some(&subject.parametrizer));
@@ -180,6 +194,7 @@ impl Runtime {
             .into_iter()
             .filter(|peer| peer != local_node_id)
             .collect::<Vec<_>>();
+        let mut keepers = BranchStateKeepers::scheduled_by(revision, local_node_id);
         let mut expected = Vec::new();
         for node in revision.nodes.values() {
             let Some(declaration) = &node.parametrizer else {
@@ -199,6 +214,10 @@ impl Runtime {
                 .partition_transition
                 .as_ref()
                 .map(|transition| RelayPartitioning::of_partitions(transition.previous));
+            let followers = ScheduledFollowers {
+                peers: &peers,
+                keepers: Arc::new(keepers.remove(&declaration.name).unwrap_or_default()),
+            };
             for unit in node.units.keys().copied() {
                 // The declaration is one total. Each scheduled owner enforces only its share,
                 // including a retiring unit that still holds keys from the previous layout.
@@ -240,7 +259,10 @@ impl Runtime {
                         // An ingress node can keep using an existing branch without another
                         // place request. Keep its publication subscription across a revision
                         // that leaves this owner in place.
-                        current.followers.reschedule(&peers);
+                        current.followers.reschedule(followers.peers);
+                        if let Some(transition) = current.transition.as_mut() {
+                            transition.reschedule(followers.keepers.clone());
+                        }
                         self.enforce_installed_partition_limit(current, Some(existing))?;
                         continue;
                     }
@@ -292,11 +314,14 @@ impl Runtime {
                         }
                     }
                 }
-                let owner = if node.unit_executes_on(unit, local_node_id) {
-                    Some(self.build_partition_owner(node, &subject, limit, ttl, &peers, retained)?)
-                } else {
-                    None
-                };
+                let owner =
+                    if node.unit_executes_on(unit, local_node_id) {
+                        Some(self.build_partition_owner(
+                            node, &subject, limit, ttl, &followers, retained,
+                        )?)
+                    } else {
+                        None
+                    };
                 let service = ParametrizerPartitionService::new(
                     subject.clone(),
                     owner,

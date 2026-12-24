@@ -58,6 +58,34 @@ impl ParametrizerPartitionService {
         owner.last_save == RegistrySave::Stored && self.table_is_current(owner, news)
     }
 
+    /// Whether the partition `holder` may forget the keys `owner` took over from it.
+    ///
+    /// A node hears from the two partitions in any order. If it heard first that `holder` lost a
+    /// key, it would find the key in no table and delete the key's state, which can be the only
+    /// one. So every node that may keep such state has to know first where the key is now, also a
+    /// node that is out of reach or runs no graph. Neither a record nor a claim waits for that.
+    pub(super) fn former_partition_may_forget(
+        &self,
+        owner: &ParametrizerPartition,
+        holder: Unit,
+        news: &impl FollowerNews,
+    ) -> bool {
+        if !self.claim_steps_are_settled(owner, news) {
+            return false;
+        }
+        let Some(keeper) = owner.keeper_without_table(holder) else {
+            return true;
+        };
+        tracing::debug!(
+            subject = ?owner.subject,
+            ?holder,
+            ?keeper,
+            "a former partition keeps the keys taken over from it until a node with state of them \
+             knows their new partition"
+        );
+        false
+    }
+
     /// Bring this node's view, and every follower `news` reaches, to the table of `owner`. `change`
     /// is the decision the caller just took, or nothing when it only repairs what somebody missed.
     ///

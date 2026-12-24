@@ -72,6 +72,7 @@ fn begin_transition(
             previous: RelayPartitioning::of_partitions(from),
             unit: subject.unit,
         },
+        Arc::default(),
         &owner.registry,
     ));
 }

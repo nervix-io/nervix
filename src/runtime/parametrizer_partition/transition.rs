@@ -4,11 +4,12 @@
 //!
 //! - **Owns.** An owner's part in one partition transition, as one value that ends as a whole: where
 //!   both counts place a key, the keys the owner holds outside their partition and publishes for
-//!   claimants, whether they may leave once they are idle, and whether it took over every key its
-//!   claim catalog named. How the partition services of a node leave a retired transition, and
-//!   whether an owner left the one a claimant still asks it about.
-//! - **Depends on.** The installed partition services, the transition a unit's plan carries and the
-//!   holdings a unit publishes.
+//!   claimants, whether they may leave once they are idle, whether it settled every key its claim
+//!   catalog named, and which nodes may keep state of the keys it takes over. How the partition
+//!   services of a node leave a retired transition, and whether an owner left the one a claimant
+//!   still asks it about.
+//! - **Depends on.** The installed partition services, the transition a unit's plan carries, the
+//!   nodes an execution revision runs each unit on and the holdings a unit publishes.
 //! - **Must not know.** How the leader finds a transition settled, how a claimed key's lifetime moves
 //!   between partitions, or Plexus text.
 
@@ -21,12 +22,62 @@ use std::collections::BTreeMap;
 
 use super::*;
 
+/// The nodes that may keep state of a parametrizer's branches while its partition count changes, by
+/// the unit they run. The owners of its partitions on one node share one value.
+///
+/// Such a node deletes its state of a key once it knows the tables of all partitions and none of
+/// them names the key. So a partition that took a key over has the former one forget it only after
+/// each of these nodes learned that the key is in its new partition.
+#[derive(Debug, Default)]
+pub(super) struct BranchStateKeepers {
+    by_unit: BTreeMap<Unit, BTreeSet<ClusterNodeName>>,
+}
+
+impl BranchStateKeepers {
+    /// The nodes other than `local` that `revision` has run units which keep state per key, for each
+    /// parametrizer whose partition count changes.
+    ///
+    /// A part without such state, and an entry point, only read the tables and have nothing to lose.
+    /// The parametrizer's own units keep a key's lifetime, which the claim itself moves. The node
+    /// `local` knows what its own owners decide before any other node does.
+    pub(super) fn scheduled_by(
+        revision: &ExecutionRevision,
+        local: &ClusterNodeName,
+    ) -> BTreeMap<ParametrizerName, Self> {
+        let mut keepers = BTreeMap::<ParametrizerName, Self>::new();
+        for node in revision.nodes.values() {
+            let Some(transition) = &node.partition_transition else {
+                continue;
+            };
+            if node.parametrizer.is_some() {
+                continue;
+            }
+            let of_parametrizer = keepers.entry(transition.parametrizer.clone()).or_default();
+            for (unit, keeper) in node.unit_execution_nodes() {
+                if keeper != *local {
+                    of_parametrizer.add(unit, keeper);
+                }
+            }
+        }
+        keepers
+    }
+
+    /// Adds `keeper`, which runs `unit`.
+    pub(super) fn add(&mut self, unit: Unit, keeper: ClusterNodeName) {
+        self.by_unit.entry(unit).or_default().insert(keeper);
+    }
+}
+
 /// An owner's part in its parametrizer's partition transition. Every field serves only the
 /// transition, so they begin together and end together.
 pub(super) struct OwnerTransition {
     pub(super) unit: UnitPartitionTransition,
+    /// Who may keep state of the keys this partition takes over, as the applied schedule has it.
+    keepers: Arc<BranchStateKeepers>,
     holdings: HoldingsTracker,
-    /// Whether this owner took over every key its claim catalog named, or has no catalog to read.
+    /// Whether this owner took over every key its claim catalog named, and noted for each one it
+    /// already had that the other partition has yet to forget it. Also where it has no catalog to
+    /// read.
     pub(super) catalog_done: bool,
     /// When this owner first scanned for idle branches in the transition.
     first_scan: Option<Timestamp>,
@@ -36,11 +87,13 @@ pub(super) struct OwnerTransition {
 
 impl OwnerTransition {
     /// Begins the part partition `subject` has in the transition of `unit`, and publishes which of
-    /// the branches in `registry` it holds outside their partition.
+    /// the branches in `registry` it holds outside their partition. `keepers` may keep state of the
+    /// parametrizer's branches.
     pub(super) fn begin(
         runtime: &Runtime,
         subject: &BranchPartitionSubject,
         unit: UnitPartitionTransition,
+        keepers: Arc<BranchStateKeepers>,
         registry: &BranchRegistry<BranchKey, ()>,
     ) -> Self {
         let holdings = HoldingsTracker::begin(
@@ -54,11 +107,24 @@ impl OwnerTransition {
         let catalog_done = !unit.is_current_unit() || unit.needs_key_lookup();
         Self {
             unit,
+            keepers,
             holdings,
             catalog_done,
             first_scan: None,
             gave_since_scan: false,
         }
+    }
+
+    /// Follows a newly applied schedule that keeps this owner. From now on `keepers` may keep state
+    /// of the branches, and nobody waits any longer for a node that runs none of their parts.
+    pub(super) fn reschedule(&mut self, keepers: Arc<BranchStateKeepers>) {
+        self.keepers = keepers;
+    }
+
+    /// The nodes that may keep state of the keys in partition `unit`, if there are any besides this
+    /// one.
+    pub(super) fn keepers_of(&self, unit: Unit) -> Option<&BTreeSet<ClusterNodeName>> {
+        self.keepers.by_unit.get(&unit)
     }
 
     /// Which start of the partition's part in the transition this is. Every key the partition gives

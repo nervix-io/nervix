@@ -425,6 +425,7 @@ async fn a_replaced_partition_answers_no_claim_of_its_keys() {
                 previous: RelayPartitioning::Whole,
                 unit: Unit::SINGLE,
             },
+            Arc::default(),
             &owner.registry,
         ));
     }

@@ -593,6 +593,18 @@ Keys then move one at a time, when they are needed:
   for. A holder that is itself being moved to another node forgets no key until that move is over.
   Release and forget can be repeated. A forget that comes late leaves a key that an older record
   has brought back to its former unit since.
+- A server deletes the state of a key that it finds in no partition any more. So the former
+  partition keeps a key until every server that may have such state has learned where the key is
+  now. These servers run the units of the key's former and new partition for the graph nodes that
+  keep state per key. While one of them is out of reach, only this last step of the claim waits: the
+  key and its records go on in the new partition, and so do all other keys. The step is taken once
+  the server is back, or once its units run on another server that knows where the key is. No time
+  limit ends the wait. Nobody waits for a server that only brings records in, runs graph nodes
+  without such state or keeps replicas.
+- Older records of a key can still be unread in the Kafka or Pulsar partition it came from. The
+  former partition takes them only after this last step, when they begin a new branch there. Until
+  then they wait, and so do the records behind them in that external partition. This usually takes a
+  moment, but lasts as long as a server that may have the key's state is out of reach.
 - A backup that pauses the domain can be made at any moment of the change and does not wait for it.
   From the moment a node copies its state for the backup until the domain runs again, the node begins
   to take over only keys that a record needs, and leaves every key it takes over in its former unit
@@ -638,6 +650,11 @@ gives the protocol and its bounds.
 - **Restarts while keys move.** A server that crashes and starts again on its node brings back every
   key its partitions have taken over, and none whose deletion they have confirmed. So the change
   still finishes once the remaining keys have moved.
+- **A server out of reach while keys move.** A server that missed that a key moved still has the
+  key's state when it comes back, and the key's new unit goes on with it. Until then the change
+  stays open. `DESCRIBE PARAMETRIZER` counts the key as `held` in the parametrizer's former
+  partition and names the units that do not answer with their servers. The key neither expires in
+  that time nor makes room for another one.
 - **Owner loss.** Failover moves only the lost node's units, each with its hard group. Every other
   unit keeps its owner, state and tasks. A unit's replicated state, such as materialized rows,
   processor state and domain-owned Kafka offsets, continues from its replicas. A relay owner's

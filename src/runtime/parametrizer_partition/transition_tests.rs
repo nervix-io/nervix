@@ -63,7 +63,7 @@ use crate::{
 const TTL: Duration = Duration::from_secs(300);
 
 /// `lifetimes` whole idle lifetimes after `instant`.
-fn lifetimes_after(instant: Timestamp, lifetimes: u32) -> Timestamp {
+pub(super) fn lifetimes_after(instant: Timestamp, lifetimes: u32) -> Timestamp {
     let idle = TTL
         .checked_mul(lifetimes)
         .assured("a test counts a handful of lifetimes");
@@ -444,7 +444,7 @@ impl TestNode {
 
     /// Reports a record of `key`, whose branch partition `unit` holds, as an entry point that
     /// already knows the branch does.
-    async fn report(&self, unit: Unit, key: &BranchKey, accepted_at: Timestamp) {
+    pub(super) async fn report(&self, unit: Unit, key: &BranchKey, accepted_at: Timestamp) {
         let incarnation = self
             .owner(unit, |owner| owner.registry.incarnation_of(key))
             .await
@@ -681,24 +681,30 @@ impl KeyToMove {
     /// Starts a node whose partition 1 holds the branch of `acme`, then grows the parametrizer's
     /// topic from four partitions to eight. The key's new records arrive in partition 5.
     pub(super) async fn start_inherited() -> (TestNode, Self) {
+        let node = TestNode::start().await;
+        let moving = Self::start_inherited_on(&node, scheduled).await;
+        (node, moving)
+    }
+
+    /// [`Self::start_inherited`] on `node`. `schedule` is the domain it runs in an epoch.
+    pub(super) async fn start_inherited_on(
+        node: &TestNode,
+        schedule: impl Fn(&ParametrizerPartitionEpoch) -> ScheduledDomain,
+    ) -> Self {
         let before = first_epoch(inherited(4));
         let epoch = changed_epoch(inherited(4), inherited(8));
-        let node = TestNode::start().await;
-        node.apply(&scheduled(&before)).await;
+        node.apply(&schedule(&before)).await;
         node.place(&inherited_tenant("acme", 1, &before), at(1))
             .await
             .assured("the partition places a key of its own");
-        node.apply(&scheduled(&epoch)).await;
+        node.apply(&schedule(&epoch)).await;
         node.activate().await;
-        (
-            node,
-            Self {
-                key: inherited_tenant("acme", 5, &epoch),
-                holder: Unit::partition(1),
-                claimant: Unit::partition(5),
-                epoch,
-            },
-        )
+        Self {
+            key: inherited_tenant("acme", 5, &epoch),
+            holder: Unit::partition(1),
+            claimant: Unit::partition(5),
+            epoch,
+        }
     }
 
     /// The key as an older record names it, which still arrives from the former partition of a

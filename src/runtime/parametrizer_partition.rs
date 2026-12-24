@@ -257,7 +257,8 @@ struct ReleasedFromPartition {
 enum FormerPartitionForget {
     /// It forgot the key.
     Confirmed,
-    /// It keeps the key for now and was not asked: this node's capture holds the domain.
+    /// It keeps the key for now and was not asked: this node's capture holds the domain, or a node
+    /// that may keep state of the key does not know its new partition yet.
     Withheld,
 }
 
@@ -1933,8 +1934,10 @@ impl Runtime {
     /// the owner's mark that the holder still has to.
     ///
     /// While this node's capture holds the domain, the holder keeps the key for its own capture. It
-    /// is not asked then, and the owner keeps its mark, so its maintenance asks after the pause.
-    /// Nothing waits here for that: this node's capture of the partition needs the caller's `turn`.
+    /// also keeps the key until every node that may have state of it knows where the key is now. It
+    /// is not asked until then, and the owner keeps its mark, so its maintenance asks later. Nothing
+    /// waits here for that: this node's capture of the partition needs the caller's `turn`, and so
+    /// does every other key this partition takes over.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1950,6 +1953,13 @@ impl Runtime {
         holder: Unit,
     ) -> error_stack::Result<FormerPartitionForget, PartitionClaimError> {
         if self.is_domain_held_for_capture(&service.subject.domain) {
+            return Ok(FormerPartitionForget::Withheld);
+        }
+        let may_forget = match service.owner.lock().await.as_ref() {
+            Some(owner) => service.former_partition_may_forget(owner, holder, self),
+            None => false,
+        };
+        if !may_forget {
             return Ok(FormerPartitionForget::Withheld);
         }
         let claim = service.claim_from(holder);
@@ -2006,9 +2016,9 @@ impl Runtime {
                 return Ok(None);
             };
             if !service.claim_steps_are_settled(owner, self) {
-                // A branch taken over stays until it was forgotten, which waits for every follower.
-                // So this partition takes over no further one while its followers are behind, nor
-                // while a later owner's registry stays stored.
+                // A branch taken over stays until it was forgotten, which waits until the followers
+                // have this owner's table. So this partition takes over no further one while one
+                // within reach is behind, nor while a later owner's registry stays stored.
                 let _backup_publication = self.backup_publication(&service.subject.domain);
                 self.settle_claim_step(service, owner, None).await?;
             }

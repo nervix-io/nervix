@@ -3,8 +3,9 @@
 //! Layer: test harness.
 //! - **Owns.** The claims that a former partition keeps a key until every node that runs a part
 //!   with state of the key confirmed a table that names the key in its new partition, whatever took
-//!   the key over; that such a node holds back nothing else, neither a record nor a takeover nor a
-//!   key it has no state of; that a node without state of the key holds nothing back; and that the
+//!   the key over; that a partition which starts again meanwhile keeps the key and still has it
+//!   forgotten; that such a node holds back nothing else, neither a record nor a takeover nor a key
+//!   it has no state of; that a node without state of the key holds nothing back; and that the
 //!   schedule which replaces such a node names whom the partition waits for from then on.
 //! - **Depends on.** The production schedule application and partition owner services of one node,
 //!   and the transports of two more.
@@ -25,7 +26,8 @@ use nervix_primitives::sync::atomic::{AtomicBool, Ordering};
 use super::{
     tests::at,
     transition_tests::{
-        KeyToMove, TestNode, local, scheduled_with, takes_the_table_of, tenant_relay,
+        KeyToMove, TestNode, lifetimes_after, local, scheduled_with, takes_the_table_of,
+        tenant_relay,
     },
     *,
 };
@@ -214,8 +216,39 @@ async fn a_node_out_of_reach_holds_back_the_forget_of_a_key_its_partition_finds(
     moving.moves_once_every_follower_knows_it(node).await;
 }
 
+/// The former unit of a stateful node has a key's state until its new unit claims it, and the new one
+/// can have a row of the key before the key itself moves. So the partition waits for a node that runs
+/// either of them.
+#[nervix_primitives::test]
+async fn a_node_out_of_reach_holds_back_the_forget_whichever_unit_of_the_key_it_runs() {
+    for away in [Unit::partition(1), Unit::partition(5)] {
+        let cluster = Cluster::start().await;
+        let node = &cluster.node;
+        cluster.reaches(&[&cluster.third]);
+        let [moving] = KeyToMove::start_on(node, [(1, 5)], |epoch| {
+            scheduled_with_rows(epoch, |unit| {
+                if unit == away {
+                    cluster.second.name.clone()
+                } else {
+                    cluster.third.name.clone()
+                }
+            })
+        })
+        .await;
+
+        node.place(&moving.key, at(2))
+            .await
+            .assured("a node out of reach holds back no record");
+        moving.stays_while_a_follower_may_not_know_it(node).await;
+
+        cluster.reaches(&[&cluster.second, &cluster.third]);
+        moving.moves_once_every_follower_knows_it(node).await;
+    }
+}
+
 /// A partition that starts again holds the key it took over, and no longer knows that the former
-/// partition has yet to forget it. It finds the key in the catalog, and waits all the same.
+/// partition has yet to forget it. It finds the key in the catalog, and waits all the same. Until
+/// then the branch does not end where it is now, or the former partition would give it back.
 #[nervix_primitives::test]
 async fn a_node_out_of_reach_holds_back_the_forget_of_a_key_a_restarted_partition_holds() {
     let cluster = Cluster::start().await;
@@ -232,12 +265,59 @@ async fn a_node_out_of_reach_holds_back_the_forget_of_a_key_a_restarted_partitio
         "the partition starts again with the key it took over"
     );
     moving.stays_while_a_follower_may_not_know_it(node).await;
+    let ended = node
+        .owner(moving.claimant, |owner| {
+            owner.expire(lifetimes_after(at(1), 2))
+        })
+        .await;
+    assert!(
+        ended.is_none(),
+        "the former partition still has the branch, and would give an ended one back"
+    );
 
     cluster.reaches(&[&cluster.second]);
     node.take_keys_over(moving.claimant).await;
     assert!(
         !node.holds(moving.holder, &moving.key).await,
         "the node that keeps the key's state knows where the key lies"
+    );
+}
+
+/// No catalog can name the partition an inherited key goes to before a record shows it. Once a
+/// partition gave the key to another one, its catalog does, and that one finds it there when it
+/// starts again before the key was forgotten. Nothing else would tell it, and the former branch,
+/// which never ends by itself, would hold the change open for ever.
+#[nervix_primitives::test]
+async fn a_restarted_partition_still_has_an_inherited_key_forgotten() {
+    let cluster = Cluster::start().await;
+    let node = &cluster.node;
+    let moving = KeyToMove::start_inherited_on(node, |epoch| {
+        scheduled_with_rows(epoch, |_| cluster.second.name.clone())
+    })
+    .await;
+    node.place(&moving.key, at(2))
+        .await
+        .assured("a node out of reach holds back no record");
+    moving.stays_while_a_follower_may_not_know_it(node).await;
+
+    node.restart_partition(moving.claimant).await;
+    assert!(
+        node.holds(moving.claimant, &moving.key).await,
+        "the partition starts again with the key it took over"
+    );
+    moving.stays_while_a_follower_may_not_know_it(node).await;
+
+    cluster.reaches(&[&cluster.second]);
+    node.take_keys_over(moving.claimant).await;
+    assert!(
+        !node.holds(moving.holder, &moving.key).await,
+        "the node that keeps the key's state knows where the key lies"
+    );
+    node.report(moving.claimant, &moving.key, at(3)).await;
+    assert_eq!(
+        node.pending(&moving.epoch),
+        0,
+        "no partition holds a key to move"
     );
 }
 

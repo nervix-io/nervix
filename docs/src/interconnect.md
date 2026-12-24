@@ -2346,13 +2346,15 @@ that fails does not keep the news from the others. An owner that restarted or to
 has a confirmation from nobody, so each follower gets the complete table before any single change.
 
 A live node may hold no part of the partition although the schedule names it, because it [could not
-build the committed graphs](control-plane.md#a-node-that-runs-no-graph) and runs none. It answers the
-owner's news, and every question about a partition, with a typed refusal that says so, for as long
-as its own progress record does. A refusal of any other node says nothing about the time to come, so
-whoever got it asks again. The owner waits for no follower that runs no graph, as for none out of
-reach. It goes on telling such a follower of every change, and looks with each expiry scan or
-snapshot whether the follower runs graphs by now. A follower that does gets the complete table then,
-unless it has read that table by itself and lacks only the change.
+build the committed graphs](control-plane.md#a-node-that-runs-no-graph) and runs none. It answers
+the owner's news, and every question about a partition, with a typed refusal that says so, for as
+long as its own progress record does. A refusal of any other node says nothing about the time to
+come, so whoever got it asks again. No answer of the owner waits for a follower that runs no graph,
+as none waits for one out of reach. Only [the forget of a moved
+key](data-plane-concurrency.md#partition-transitions-and-key-claims) waits for either of them, if it
+may keep state of the key. The owner goes on telling such a follower of every change, and looks with
+each expiry scan or snapshot whether the follower runs graphs by now. A follower that does gets the
+complete table then, unless it has read that table by itself and lacks only the change.
 
 The owner stores its registry before it sends a complete table, because a follower gives up the state
 of every branch the table no longer names. The follower then reads bounded pages from the owner's

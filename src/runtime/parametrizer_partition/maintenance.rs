@@ -111,9 +111,9 @@ impl Runtime {
                 service.owner.lock().await,
             );
             match owner.as_ref() {
-                // The old holder keeps a moved key until the new owner has stored it and its
-                // complete table is visible to every running follower. No key is taken over beside
-                // this turn, so what is visible now stays so for the whole pass.
+                // No key is taken over before the ones this owner has are stored and every follower
+                // within reach has its table. No key is taken over beside this turn, so that stays
+                // so for the whole pass.
                 Some(owner)
                     if owner.transition.is_some()
                         && service.claim_steps_are_settled(owner, self) =>
@@ -146,19 +146,27 @@ impl Runtime {
         turn: &MutexGuard<'_, ()>,
         table: &BranchTable,
     ) {
+        // What holds back the forget of one key holds back every key of the same former partition.
+        let mut withholding = BTreeSet::new();
         for (key, entry) in table.branches.iter() {
             nervix_primitives::task::consume_budget().await;
             let Some(holder) = entry.pending_forget else {
                 continue;
             };
-            nervix_primitives::expect_lint!(
+            if withholding.contains(&holder) {
+                continue;
+            }
+            let forgotten = nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "a moved key is forgotten only after its claimant has the branch lifetime; a \
                  failed attempt retries on the next maintenance tick",
                 self.forget_claimed_partition_key(service, turn, key, holder),
             )
-            .await
-            .reported("have a claimed key's former partition forget it again");
+            .await;
+            if matches!(forgotten, Ok(FormerPartitionForget::Withheld)) {
+                withholding.insert(holder);
+            }
+            forgotten.reported("have a claimed key's former partition forget it again");
         }
     }
 
@@ -450,8 +458,7 @@ impl Runtime {
                     runtime.events().report_error(format!(
                         "failed to resynchronize parametrizer partition followers: {error}"
                     ));
-                    // The old holder keeps a moved key until the new owner's complete
-                    // table is visible to every running follower.
+                    // This owner takes no key over while a follower within reach lacks its table.
                     continue;
                 }
                 if Instant::now() >= next_snapshot {
