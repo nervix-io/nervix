@@ -910,14 +910,16 @@ every kind of command that others wait for:
 
 | Use | Reserved slots | What its answer may wait for |
 | --- | ---: | --- |
+| Room for a backup in a node's [staging area](./backup-and-restore-architecture.md#staging-room) | 4 | Whoever holds that room now: saves, copies, restores and other backups, which may need any command below |
 | Claims on a processor's or a relay's state | 32 | The branch's last work: its activity reports, and room in the next relay for its output. For a forget also a save on the node that answers |
 | Shared commands, among them branch placements and activity reports | 32 | A claim of the partition's owner on another partition, and what the owner tells its followers |
 | Claims of one partition's owner on another partition | 32 | What the other partition's owner tells its followers |
 | What a partition's owner tells its followers | 32 | The pages of the owner's complete table |
 | Branch-table pages | 1 | Nothing |
 
-Apart from the two commands named below, a command waits only for commands further down this table,
-never for one of its own kind or above it. Their waits therefore cannot form a circle, however many
+Apart from the three commands named below, a command waits only for commands further down this
+table, never for one of its own kind or above it. Their waits therefore cannot form a circle,
+however many
 placements are in motion. The save a forget waits for takes part in no circle either: it waits for
 its node's own memory and store, never for a command. The order is what rules a circle out, not the
 number of slots. If placements shared their slots with what an owner tells its followers, two nodes
@@ -929,8 +931,12 @@ Units](#awaited-materialized-units) and [Awaited Partition Holdings](#awaited-pa
 send no command before they answer: their owners wait only for what their own node announces. So
 they take shared slots, at most one each per pair of nodes, and need no row of their own.
 
-Two commands wait for more than that:
+Three commands wait for more than that:
 
+- A request for a backup's staging room can wait for another backup, which waits for its own room on
+  a further node. Every backup asks the nodes in the order of their names, so each of them waits
+  only for a node behind those it already has room on, and no circle forms. Four of these requests
+  from one leader can wait on a node at once; a fifth backup waits for its slot.
 - A stopping node asks its leader to drain it. The answer comes once the drain has ended, and the
   drain can use every kind of command above. The node sends one such request at a time, so it holds
   one shared slot and leaves the others to the drain.
@@ -940,8 +946,9 @@ Two commands wait for more than that:
   a row fetch the state of their moved branches at the same
   time](https://app.clickup.com/t/1k5v1m796t7) closes this gap.
 
-Each reserved kind but the pages has as many slots as there are shared ones, so every placement a
-connection carries can have its own claim and its own news to followers in motion. Whoever owns a
+Each kind that a placement uses, the pages apart, has as many slots as there are shared ones, so
+every placement a connection carries can have its own claim and its own news to followers in
+motion. Whoever owns a
 table answers its pages from the view it published, without waiting for anything, so one slot is
 enough for them. A page keeps the Commands payload bound, so large tables retain the same page size.
 
@@ -1031,8 +1038,10 @@ Memory and CPU execution are isolated by class:
 
 The total interconnect memory budget is 272 MiB. Reservations cannot borrow from another class. The
 bulk receive windows are a class of their own because an open bulk stream charges the chunks its
-reader takes to Bulk. A stream waiting for a window therefore never holds the room an open stream's
-next chunk needs, and an open stream needs nothing more from the window class to finish. A full
+reader copies out of it to Bulk. A stream waiting for a window therefore never holds the room an
+open stream's next chunk needs, and an open stream needs nothing more from the window class to
+finish. A reader that only passes a chunk on, as one does that writes it to a file, takes it as it
+lies in the window and charges nothing for it. A full
 window class delays new bulk streams and never stalls one already running. Sixteen default windows
 fit, as many as the resource and snapshot transfers a node admits outbound at once. The
 relay budget holds two worst-case operations, each consisting of a 32 MiB encoded body, a 32 MiB
@@ -2714,7 +2723,8 @@ flight toward its receiver, backed by that stream's window reservation.
 [Resource Versions And Bindings](./resource-versions.md#publication-and-transfer) defines when a
 node fetches a resource archive and how it verifies and records the fetched version.
 
-Backup state capture uses typed drain, capture, inventory, and fetch operations.
+Backup state capture uses typed drain, staging room, capture, inventory, fetch and release
+operations.
 Inference backup capture uses the inferencer descriptor and tensor-value inventory kinds. Their
 archive paths are typed at assembly; the descriptor precedes its raw values and binds their exact
 length and digest. Restore uses the existing streamed installation inventory and authority for both
@@ -2736,23 +2746,33 @@ receiver waits for its state machine to apply that revision, with no bound of it
 cut's budget bounds the whole capture, installs its current runtime plan, and rechecks the sending
 leader before it captures. A closed applied-state authority refuses the capture; a follower that
 is still applying the cut does not produce an archive from earlier state.
+A capture request never waits for disk room, because the domain may be paused while it is answered.
+An owner that cannot stage its share within the room it promised the backup, or within what its
+staging area has free, answers that it has no room now and keeps nothing. The coordinator then gives
+back what every node keeps for the backup, and asks one node after another for the room it needs
+with `backup_reserve_capture_room`. That command alone waits for room, on slots of its own, before
+the next domain is paused. [How A Backup Takes
+Room](./backup-and-restore-architecture.md#how-a-backup-takes-room) owns the steps.
 A captured section is fetched over a
 bulk response on the pool's shared stream and admission: the inventory declares its path, length,
-content kind and digest, and the leader stages and verifies the stream before adding it to the
-archive. The owner keeps a staged section only for the coordinator process that requested it and
-serves it once in 1 MiB reads. When the coordinator's fetch of a domain's sections ends, whether or
-not it completed, the coordinator asks each owner whose inventory it read to release whatever its
-coordination still has staged there with `backup_release_captured_sections`, a Management-class
-request that waits for the owner for as long as the owner lives. A `WITHOUT PAUSE` capture sends it
-to every owner it asked before it asks them again, and when it fails. A stage that request does not
-reach, such as one an owner staged before another owner's quiesced capture failed, is released by
-the owner's [archive retention](./backup-and-restore-architecture.md#archive-retention) as soon as
-the coordinator's run ends, as membership and the interconnect decide, or at the instant the full
-`COMMAND_RETRY_VALIDITY` has passed since staging, after which no retry of the command could fetch
-it. One owner's inventory of a
+content kind and digest, and the leader writes the stream into the archive's files and verifies it.
+The leader takes the room of an owner's whole share before it opens the first of these streams, so
+no stream waits for disk room. The owner keeps a staged section only for the coordinator process
+that requested it and serves it in 1 MiB reads. When the coordinator's fetch of a domain's sections
+ends, whether or not it completed, the coordinator asks each owner whose inventory it read to
+release that domain's sections with `backup_release_captured_sections`, a Management-class request
+that waits for the owner for as long as the owner lives. A `WITHOUT PAUSE` capture sends it to every
+owner it asked before it asks them again. A backup that ends, or that has to ask for more room,
+sends it to every node it reached, and the node then gives back everything it keeps for that backup,
+its promised room included. A stage that request does not reach is released by the owner's [archive
+retention](./backup-and-restore-architecture.md#archive-retention) as soon as the coordinator's run
+ends, as membership and the interconnect decide, or at the instant the full `COMMAND_RETRY_VALIDITY`
+has passed since staging, after which no retry of the command could fetch it. One owner's inventory
+of a
 domain's capture is one management reply, at most 68 KiB.
-The fetch stream authenticates that process identity before its handler can consume the stage; a
-partitioned or cancelled fetch leaves any unconsumed stage available until expiry.
+The fetch stream authenticates that process identity before its handler reads the stage. A
+partitioned or cancelled fetch leaves the stage where it is, and a read under way keeps the owner's
+file until it ends, even when the coordinator releases it meanwhile.
 An owner streams each branch lifecycle and Kafka offset section from the cut's database snapshot
 into its staged file under a `restore_metadata` conversion charge and the staged writer's output
 buffer of one resolved bulk chunk, charged to `bulk`, so the
@@ -2777,14 +2797,8 @@ Materialized metadata and Arrow decoders refuse additional bulk scratch without 
 their encoded input holds a charge in that pool. Refusal releases the local input and preserves
 its typed admission cause; a generator retries a complete read on its next occurrence. No stream
 or request permit survives for that retry.
-Staging file creation, writes and finalization also refuse additional Bulk admission without
-queueing. A received chunk is released on a refused write, so a charge already waiting for those
-bytes can finish. Captured
-checkpoint readers apply the same rule while retaining their working set or a decoded identity
-group. These refusals preserve the underlying admission cause and publish no partial snapshot.
-
-The coordinator streams native lifecycle and Kafka metadata into quota-owned files before
-installation. It retains the verified description's separate `restore_metadata` preparation
+The coordinator converts native lifecycle and Kafka metadata within the restore's own staging room
+before installation. It retains the verified description's separate `restore_metadata` preparation
 charge through conversion, while buffered file I/O reserves 2 MiB of bulk memory. Complete
 encoded records are never copied into a local request or retained for remote transmission.
 Native checkpoints and guest saves share the file source and bounded chunk path. See [Restore
@@ -2795,14 +2809,17 @@ Restore state installation uses the snapshot bulk subquota after the stopped-dom
 published. The leader admits a replicated installation authority carrying its identity and term,
 the restore execution, mutation lease revision and installation generation. Every request carries
 that authority. A receiver waits for its generation to apply and authenticates the sending leader.
-A begin request declares placement, length and digest; chunks are ordered and at most 64 KiB;
-finish verifies the staged file, then reads it directly inside an ordinary blocking job that
-reserves 2 MiB and stages bounded checkpoint chunks into an invisible installation namespace.
-It retains the upload's disk-quota owner through that job. There is no full checkpoint buffer or nested
-staged-reader reservation. Incomplete transfers expire under the node's staging quota.
+A begin request declares placement, length and digest, and the receiver checks the length against
+its restore staging allowance before it takes a byte. Chunks are ordered and at most 64 KiB, and the
+receiver writes each one into an invisible installation namespace of its state store as it arrives.
+Finish checks the length and digest of what was written and records the checkpoint as staged. So a
+receiver holds one chunk at a time and takes no room in its staging area. A domain has at most one
+transfer in progress on a node: a newer begin ends the one before it. The end of the coordinator's
+run ends a transfer too, and the store then reclaims its chunks.
 Materialized restoration first converts archive-owned identities and exact-schema Arrow sections
-to a staged native sealed file. That file uses these same begin/chunk/finish requests, preserving
-its revision and branch generation and establishing its ownership fence in the new cluster.
+to a native sealed container, whole or in pieces. The container uses these same begin/chunk/finish
+requests, preserving its revision and branch generation and establishing its ownership fence in the
+new cluster.
 For a stopped domain, owner capture selects materialized checkpoint readers from the same database
 snapshot as the other captured state. Each reader retains its selected namespace and chunks until
 bounded identity conversion and raw Arrow staging finish. Running and paused domains use fresh generation
@@ -2857,8 +2874,7 @@ A restore's installation requests use the peer connection's one reserved snapsho
 backup's capture fetches use the bulk pool's shared slot instead: a quiesced cut publishes new
 checkpoint revisions, and a replica catching up one above the bulk budget holds the snapshot slot
 toward the owner for as long as its transfer takes, which on a loaded node outlasts the fetch's
-opening deadline. A completed fetch releases its stream before the coordinator verifies and stages
-what it received, and every installation action is one request that holds no stream while the
+opening deadline. Every installation action is one request that holds no stream while the
 installer awaits its next snapshot request to that peer.
 Staging and publication run on the blocking runtime. Authority is checked inside
 the storage job after admission, so waiting for a worker cannot preserve an expired installation
@@ -4152,8 +4168,9 @@ counts replaceable domain-clock delivery
 and application progress reports, so their request counts, outcomes and latency can
 be evaluated independently. Operation `branch_publication` counts what partition owners tell their
 followers, `branch_table` the pages followers read, `branch_claim` the claims of one partition's
-owner on another, and `state_claim` those on a processor's or a relay's state, each apart from the
-shared placements and activity reports. Only unary requests are counted there; a streamed
+owner on another, `state_claim` those on a processor's or a relay's state, and `staging_room` the
+requests for a backup's staging room, each apart from the shared placements and activity reports.
+Only unary requests are counted there; a streamed
 response, such as a backup section fetch, appears in the bulk-transfer byte series. A client
 producer link's opening, failure, silence, and the producers it ends or detaches are logged at
 `debug` on both ends; the owning node's client-ingestor metrics count forwarded producers apart

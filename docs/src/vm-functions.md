@@ -523,16 +523,20 @@ and their argument columns, behind a header that counts the rows and both contai
 window whose retained rows fit one 8 MiB snapshot section is encoded in memory under the window's
 complete-payload admission; replica synchronization and ownership handoff use that resident
 encoding, which refuses a window whose rows exceed the whole bulk budget before it encodes a
-section. A larger window persists through the same container sealed in bounded pieces: each group
-of rows is sealed and staged on quota-owned disk as soon as it is encoded, the header is placed
-first once the groups are counted, and the pieces are concatenated one 64 KiB chunk at a time and
-published as a segmented checkpoint. Each bounded typed section of delayed histogram removals is
-encoded, staged and released before the next, so the removals never hold more than one section of
-the bulk budget. The two encodings are byte-identical for the same window.
+section. A larger window persists through the same container, sealed one group of rows after another
+and published as a segmented checkpoint. Its header leads the container but counts the groups, so it
+is written into the place kept for it once every group is encoded. The container goes into one
+staged file, or straight into the chunks of the state store while the node's [staging
+area](backup-and-restore-architecture.md#staging-room) has no room for the file. The chunks are
+filed under the container's digest, and nothing can be written behind them, so that way encodes the
+window three times: for its header, for the digest and for the chunks. Each bounded typed section of
+delayed histogram removals is encoded, written and released before the next, so the removals never
+hold more than one section of the bulk budget. All these encodings are byte-identical for the same
+window.
 A backup restore seals an archived window the same way, one archived section at a time and a
 group's input rows before its argument columns, keeping each archived Arrow section whenever its
-rows' identities fit one identity record. A section whose sealing fails stages nothing and leaves
-the checkpoint as it was, so a restore the node refused only for room seals the same section again.
+rows' identities fit one identity record. A conversion takes room only from what its restore was
+promised before it read its archive, so it is never refused for want of room.
 
 Retained input keys may repeat, and argument rows are unparametrized. The relay restore boundary
 applies one-record-per-branch validation after this shared decoder; that relay invariant
@@ -542,7 +546,7 @@ independent `state_read` memory class, whose capacity equals the relay pool's, s
 more rows than that ceiling reopens after a restart or a restore. The branch reads in place what the
 rows of both sections keep and takes it as one charge before it opens either section, so windows
 that reopen beside each other wait for each other's room and never hold it while they wait. A window
-the whole class could not hold is refused at once. Relay snapshot transfers use quota-owned files
+the whole class could not hold is refused at once. Relay snapshot transfers use staged files
 independently of the window's encoding.
 
 ## Worked Example: `clamp`

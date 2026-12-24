@@ -472,7 +472,7 @@ or `bulk` — and the execution class on admission series — `management`, `com
 series use `operation` values `relay_encoded`, `relay_decoded`, `relay_scratch` and `bulk_chunk`.
 On transport series, `operation` is the reserved request subquota: `shared`, `append`, `resource`, `snapshot`,
 `discovery`, `liveness`, `progress`, `admission`, `cancellation`, `terminal`, `state_claim`,
-`branch_claim`, `branch_publication` or `branch_table`.
+`branch_claim`, `branch_publication`, `branch_table` or `staging_room`.
 
 Transport pools:
 
@@ -496,7 +496,9 @@ Transport pools:
 - `nervix_interconnect_held_requests_total` and `nervix_interconnect_held_request_seconds_total`:
   typed requests whose answer the answering node holds until it would change, by `operation` and,
   for the count, `outcome`: the [completion exchanges](./interconnect.md#application-progress) a
-  node keeps open for its waiting barriers. Their round trip includes the hold, so they never enter
+  node keeps open for its waiting barriers, and, as `staging_room`, a backup's waits for [staging
+  room](./backup-and-restore-architecture.md#how-a-backup-takes-room) on another node. Their round
+  trip includes the hold, so they never enter
   the latency series above; the seconds are how long the exchanges were open
 - `nervix_interconnect_bulk_bytes_total`: bytes carried by streamed bodies, by `class` and
   `direction`. This rises while a transfer is running, so it reads as bulk progress

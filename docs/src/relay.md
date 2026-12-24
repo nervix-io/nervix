@@ -706,6 +706,7 @@ This is still recovery-oriented state, not transactional exactly-once storage.
 
 Nervix resolves materialized row-view metadata against the relay memory budget at both capture and
 restore. The same bound applies to branch identity metadata; streamed record sections remain
-independently charged and bounded. Temporary snapshots use the node's validated staging quotas,
-and chunk readers and writers use the executor bulk chunk bound. Configure these capacities and
+independently charged and bounded. Temporary snapshots use the node's [staging
+area](backup-and-restore-architecture.md#staging-room), and chunk readers and writers use the
+executor bulk chunk bound. Configure these capacities and
 remote delivery timing through [Node Settings](node-settings.md#data-plane-runtime-policy-and-capacity).
