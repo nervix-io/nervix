@@ -55,7 +55,7 @@ async fn until_inspected(processor: &RunningProcessor, branches: &[Option<Branch
 async fn begin_branch(
     fixture: &OpenWindowFixture,
     processor: &RunningProcessor,
-    input: &ReadersOnlyRelay,
+    input: &ProcessorFeed,
     key: &Option<BranchKey>,
     expected: &[Option<BranchKey>],
 ) {
@@ -75,7 +75,7 @@ async fn a_checkpoint_waiting_for_a_busy_branch_leaves_its_unit_answering_reads(
     let executor = single_worker_executor();
     let (runtime, domain) = fixture.runtime(executor.clone(), &directory);
     let alpha = string_branch_key("tenant", "alpha");
-    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
+    let input = fixture.feed(&runtime, &domain);
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     processor.restored_lifecycle().await;
     begin_branch(
@@ -153,12 +153,14 @@ async fn a_checkpoint_waiting_for_a_busy_branch_leaves_its_unit_answering_reads(
 #[nervix_primitives::test]
 async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads() {
     let mut fixture = OpenWindowFixture::offloaded();
-    let unit = Unit::partition(5);
+    let unit = Unit::partition(1);
     let partitions = |count: u16| {
         nervix_models::ResolvedParametrizerPartitions::Direct(
             std::num::NonZeroU16::new(count).expect("the test counts are positive"),
         )
     };
+    // Unit 1 of a parametrizer growing from four partitions to eight: four placed `beta` and `gamma`
+    // in it, and eight place `beta` in unit 5, whose claim asks for it here.
     let transition = partition_claims::UnitPartitionTransition {
         parametrizer: named::<ParametrizerName>("by_tenant"),
         epoch: nervix_models::PartitionEpochNumber::FIRST.next(),
@@ -190,8 +192,8 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
             checkpoint_owners: None,
         },
     );
-    let alpha = string_branch_key("tenant", "alpha");
     let beta = string_branch_key("tenant", "beta");
+    let gamma = string_branch_key("tenant", "gamma");
     fixture
         .store_checkpoints(
             &runtime,
@@ -199,25 +201,33 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
             5,
             &[
                 OpenBranch {
-                    key: alpha.clone(),
+                    key: beta.clone(),
                     incarnation: 3,
                     latency: 10,
                 },
                 OpenBranch {
-                    key: beta.clone(),
+                    key: gamma.clone(),
                     incarnation: 4,
                     latency: 100,
                 },
             ],
         )
         .await;
-    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
+    // The relay still divides its input as before the count changed, so `beta`'s batch reaches the
+    // unit that holds the key.
+    let input = ProcessorFeed::divided(
+        &runtime,
+        &domain,
+        &fixture.input_relay,
+        4,
+        transition.previous,
+    );
     let processor = fixture.start_in_transition(&runtime, &domain, &input);
-    until_inspected(&processor, &[alpha.clone(), beta.clone()]).await;
+    until_inspected(&processor, &[beta.clone(), gamma.clone()]).await;
 
     let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
     input
-        .publish(fixture.input_batch(&alpha, 20, AckSet::empty()))
+        .publish(fixture.input_batch(&beta, 20, AckSet::empty()))
         .await;
     until_a_batch_waits_for_the_data_class(&executor).await;
     let (response, released) = oneshot::channel();
@@ -225,35 +235,35 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
         .commands
         .send(ProcessorNodeCommand::PartitionKey(HolderKeyRequest {
             epoch: transition.epoch,
-            key: alpha.clone(),
+            key: beta.clone(),
             step: PartitionClaimStep::Release,
             response,
         }))
         .await
         .expect("the processor takes the claimant's release");
-    // Alpha cannot stop while its batch waits, so a read that no longer names alpha is answered
-    // while the release waits for it.
-    until_inspected(&processor, std::slice::from_ref(&beta)).await;
+    // Beta cannot stop while its batch waits, so a read that no longer names beta is answered while
+    // the release waits for it.
+    until_inspected(&processor, std::slice::from_ref(&gamma)).await;
     assert!(
         executor.snapshot().data_path.waiting >= 1,
-        "alpha's batch still waits for the data class while its unit answers"
+        "beta's batch still waits for the data class while its unit answers"
     );
 
     filled.release().await;
     let outcome = timeout(WAIT, released)
         .await
-        .expect("the release is answered once alpha has stopped")
+        .expect("the release is answered once beta has stopped")
         .expect("the processor keeps the claimant's response");
     assert!(
         matches!(outcome, Ok(PartitionClaimOutcome::Released(_))),
-        "the claimant receives alpha's released state, found {outcome:?}"
+        "the claimant receives beta's released state, found {outcome:?}"
     );
     assert_eq!(
         processor
             .inspected_branches(Selection::All)
             .await
             .expect("the processor names its branches"),
-        vec![beta.clone()],
+        vec![gamma.clone()],
         "a released key is read where it is claimed, not here"
     );
     processor.stop().await;
@@ -290,11 +300,11 @@ fn wasm_unit_runtime(
     (runtime, domain)
 }
 
-/// Hands the unit one batch of `key` and returns how its acknowledgement ended.
+/// Puts one batch of `key` into the relay the unit reads and returns how its acknowledgement ended.
 #[cfg(feature = "testing")]
 async fn settle_batch(
     fixture: &OpenWindowFixture,
-    input: &ReadersOnlyRelay,
+    input: &ProcessorFeed,
     key: &Option<BranchKey>,
     latency: i64,
 ) -> AckOutcome {
@@ -304,10 +314,11 @@ async fn settle_batch(
 }
 
 /// A WASM reset's preparation stays held for longer than the unit's lifecycle snapshot interval,
-/// and a sibling branch's batch arrives meanwhile. The unit takes no lifecycle snapshot of its own
-/// while a reset holds it, so that snapshot sets no wake: a due wake comes before the unit's input,
-/// and one the unit could not act on kept it from taking any input until the reset ended. The unit
-/// takes the sibling's batch while the preparation is still held.
+/// and batches of other branches arrive meanwhile. The unit takes no lifecycle snapshot of its own
+/// while a reset holds it, so that snapshot sets no wake: a due wake comes before the unit's look
+/// at waiting input, and one the unit could not act on kept it from every branch it had to begin
+/// until the reset ended. While the preparation is still held, a sibling that runs already takes
+/// its batch, and the unit begins the branch of a key it met no input of before.
 #[cfg(feature = "testing")]
 #[nervix_primitives::test]
 async fn a_reset_held_past_the_lifecycle_snapshot_interval_leaves_its_unit_taking_sibling_input() {
@@ -327,15 +338,14 @@ async fn a_reset_held_past_the_lifecycle_snapshot_interval_leaves_its_unit_takin
     let snapshot_interval = Duration::from_millis(20);
     let directory = tempfile::tempdir().expect("the state directory opens");
     let (runtime, domain) = wasm_unit_runtime(&fixture, snapshot_interval, &directory);
-    // This isolated fixture feeds batches directly to the processor, without the scheduled
-    // parametrizer owner. Select its unparametrized instance for the reset and use a keyed
-    // sibling only to prove that a held reset does not block another branch's input.
-    let alpha = None;
-    let beta = string_branch_key("tenant", "beta");
-    let input = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
+    let partition = parametrize(&mut fixture, &runtime, &domain);
+    let [alpha, beta, gamma] =
+        ["alpha", "beta", "gamma"].map(|name| string_branch_key("tenant", name));
+    let input = fixture.feed(&runtime, &domain);
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     processor.restored_lifecycle().await;
     for key in [&alpha, &beta] {
+        place(&partition, key, 1).await;
         assert!(
             matches!(
                 settle_batch(&fixture, &input, key, 10).await,
@@ -357,7 +367,12 @@ async fn a_reset_held_past_the_lifecycle_snapshot_interval_leaves_its_unit_takin
             preparation: WasmStateResetPreparation {
                 request: CommandExecutionReference::parse("reset-alpha")
                     .expect("the reference is valid"),
-                scope: WasmStateResetScope::Unparametrized,
+                scope: WasmStateResetScope::Branch(
+                    alpha
+                        .as_ref()
+                        .expect("the fixture's branches have keys")
+                        .fingerprint(),
+                ),
                 branch_key: alpha.clone(),
                 published: false,
                 reason: WasmStateResetReason::Operator,
@@ -378,16 +393,19 @@ async fn a_reset_held_past_the_lifecycle_snapshot_interval_leaves_its_unit_takin
     // The unit's lifecycle snapshot falls due several times over while the reset holds it.
     sleep(snapshot_interval * 5).await;
 
-    assert!(
-        matches!(
-            settle_batch(&fixture, &input, &beta, 20).await,
-            AckOutcome::NoAck(_)
-        ),
-        "the unit takes beta's batch while alpha's reset is still preparing"
-    );
+    place(&partition, &gamma, 2).await;
+    for key in [&beta, &gamma] {
+        assert!(
+            matches!(
+                settle_batch(&fixture, &input, key, 20).await,
+                AckOutcome::NoAck(_)
+            ),
+            "the branches of other keys take their batches while alpha's reset is still preparing"
+        );
+    }
     assert!(
         prepared.try_recv().is_err(),
-        "the reset's preparation is still held when the unit takes beta's batch"
+        "the reset's preparation is still held when the other branches took their batches"
     );
 
     runtime
