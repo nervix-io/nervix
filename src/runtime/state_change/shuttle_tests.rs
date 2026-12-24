@@ -65,7 +65,7 @@ use crate::{
         processor_unit_steps::deduplicator_branch_removal_tests::{
             DeduplicatorUnit, deduplicator, unique_users, user_schema, users,
         },
-        relay_state_task::{RelayStateCommand, RelayStateTask, RelayStateTaskSpec},
+        relay_state_task::{RelayStateTask, RelayStateTaskSpec},
         scheduled_node::ScheduledNodeTask,
         state_memory,
         state_table_filter::{CompiledStateTableFilter, StateTableScopes},

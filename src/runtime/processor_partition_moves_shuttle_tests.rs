@@ -430,6 +430,7 @@ impl HoldingUnit {
                     last_activity,
                     incarnation,
                     checkpoints: Vec::new(),
+                    start: holder_start(1),
                 }),
             );
         }
