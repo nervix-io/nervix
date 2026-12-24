@@ -520,13 +520,8 @@ impl RepartitionedUnit {
         // Nothing was stored for the key, so its branch installs without room in the bulk class.
         let held = HeldBulkMemory::hold(&self.executor);
         report(processor, installed_claim(key, 4)).await;
-        timeout(WAIT, async {
-            while !held.has_waiter() {
-                sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the save of the lifecycle that names the claimed key waits for its room");
+        // The save of the lifecycle that names the claimed key waits for its room.
+        held.until_it_has_a_waiter().await;
         let branches = processor
             .inspected_branches(StateInspectionBranchSelection::All)
             .await

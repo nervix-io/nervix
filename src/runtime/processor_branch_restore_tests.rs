@@ -271,11 +271,6 @@ impl OpenWindowFixture {
         lsm: u64,
         branches: &[OpenBranch],
     ) {
-        let store = runtime
-            .inner
-            .state_store
-            .clone()
-            .expect("the runtime has a state store");
         let mut lifetimes = Vec::with_capacity(branches.len());
         for branch in branches {
             lifetimes.push(BranchSnapshotEntry {
@@ -283,22 +278,36 @@ impl OpenWindowFixture {
                 last_ingestion: Timestamp::from_unix_nanos(1_000),
                 incarnation: branch.incarnation,
             });
-            let window = self.open_window(runtime.executor(), branch).await;
-            store
-                .persist_latest_snapshot(
-                    &self.window_placement(runtime, domain, &branch.key),
-                    1,
-                    &window,
-                )
-                .expect("the open window checkpoint is stored");
+            self.store_window(runtime, domain, branch).await;
         }
         let lifecycle =
             encode_branch_lru_snapshot(&lifetimes).expect("a current branch lifecycle encodes");
         let placement = branch_lru_placement(runtime, domain, &self.template)
             .expect("the window processor's lifecycle is placed");
-        store
+        runtime
+            .inner
+            .state_store
+            .clone()
+            .expect("the runtime has a state store")
             .persist_latest_snapshot(&placement, lsm, &lifecycle)
             .expect("the branch lifecycle checkpoint is stored");
+    }
+
+    /// Store the window `branch` has open, which a branch that begins in that lifetime decodes as it
+    /// is built.
+    async fn store_window(&self, runtime: &Runtime, domain: &DomainName, branch: &OpenBranch) {
+        let window = self.open_window(runtime.executor(), branch).await;
+        runtime
+            .inner
+            .state_store
+            .clone()
+            .expect("the runtime has a state store")
+            .persist_latest_snapshot(
+                &self.window_placement(runtime, domain, &branch.key),
+                1,
+                &window,
+            )
+            .expect("the open window checkpoint is stored");
     }
 
     /// The checkpoint of the window `branch` has open: one row, opened by its lifetime.
@@ -699,6 +708,17 @@ impl HeldBulkMemory {
             == 0
     }
 
+    /// Wait until a charge waits for the room the hold keeps.
+    async fn until_it_has_a_waiter(&self) {
+        timeout(WAIT, async {
+            while !self.has_waiter() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a charge waits for room in the full bulk memory class");
+    }
+
     fn release(self) {}
 }
 
@@ -988,13 +1008,8 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
         ))
         .await
         .expect("the processor takes the claim's report");
-    timeout(WAIT, async {
-        while !filled.has_waiter() {
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the claimed branch's window waits for room in the full bulk memory class");
+    // The claimed branch's window waits for that room.
+    filled.until_it_has_a_waiter().await;
     let inspected = processor
         .inspected_branches(Selection::All)
         .await
@@ -1174,27 +1189,12 @@ async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_ins
     let (runtime, domain) = fixture.runtime(executor.clone(), &directory);
     let alpha = string_branch_key("tenant", "alpha");
     // A processor that never formed a lifecycle builds its first branch as lifetime 1.
-    let stored = fixture
-        .open_window(
-            runtime.executor(),
-            &OpenBranch {
-                key: alpha.clone(),
-                incarnation: 1,
-                latency: 10,
-            },
-        )
-        .await;
-    runtime
-        .inner
-        .state_store
-        .clone()
-        .expect("the runtime has a state store")
-        .persist_latest_snapshot(
-            &fixture.window_placement(&runtime, &domain, &alpha),
-            1,
-            &stored,
-        )
-        .expect("the window state is stored");
+    let stored = OpenBranch {
+        key: alpha.clone(),
+        incarnation: 1,
+        latency: 10,
+    };
+    fixture.store_window(&runtime, &domain, &stored).await;
     let input = fixture.feed(&runtime, &domain);
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     let restored = processor.restored_lifecycle().await;
@@ -1208,13 +1208,8 @@ async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_ins
     input
         .publish(fixture.input_batch(&alpha, 20, AckSet::empty()))
         .await;
-    timeout(WAIT, async {
-        while !filled.has_waiter() {
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the new branch's build waits for room in the full bulk memory class");
+    // The new branch's build waits for that room.
+    filled.until_it_has_a_waiter().await;
     assert_eq!(
         processor
             .inspected_branches(Selection::All)

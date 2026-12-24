@@ -1,9 +1,11 @@
-//! A processor unit keeps answering while a heavy step it started waits for a busy branch.
+//! A processor unit keeps answering while a heavy step it started waits for a busy branch, and keeps
+//! its commands behind a branch it is building.
 //!
 //! Layer: test harness.
 //!
 //! - **Owns.** Tests of the unit's supervisor loop with a checkpoint or a claimant's release held
-//!   by a branch whose batch waits for a place on a full data class, and with a WASM reset's
+//!   by a branch whose batch waits for a place on a full data class, with a release, a handoff or a
+//!   drop that comes while a new branch's build waits for memory, and with a WASM reset's
 //!   preparation held for longer than the unit's lifecycle snapshot interval.
 //! - **Depends on.** The window fixture of the processor restore tests, the production supervisor
 //!   loop, the runtime's executor fixtures and the reset preparation's scenario barrier.
@@ -15,21 +17,28 @@
 )]
 
 use nervix_interconnect::{PartitionClaimOutcome, PartitionClaimStep};
-use nervix_models::StateInspectionBranchSelection as Selection;
+use nervix_models::{DiscardedWorkKind, StateInspectionBranchSelection as Selection};
 
 use super::*;
-use crate::runtime::processor_partition_moves::HolderKeyRequest;
+use crate::runtime::{
+    entity_drop::DiscardedWorkCounts, processor_partition_moves::HolderKeyRequest,
+};
 
-/// Waits until a job waits for a data-path permit of the executor, as a branch whose batch found
-/// every permit held does.
+/// Whether a branch's batch waits for a data-path permit of `executor`, which a [`FilledCpuPlace`]
+/// holds. The fill keeps one job of its own waiting for that permit.
+fn a_batch_waits_for_the_data_class(executor: &Executor) -> bool {
+    executor.snapshot().data_path.waiting > 1
+}
+
+/// Waits until a branch's batch waits for the data-path permit a [`FilledCpuPlace`] holds.
 async fn until_a_batch_waits_for_the_data_class(executor: &Executor) {
     timeout(WAIT, async {
-        while executor.snapshot().data_path.waiting == 0 {
+        while !a_batch_waits_for_the_data_class(executor) {
             sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the branch's batch waits for a held data-path permit");
+    .expect("the branch's batch waits for the held data-path permit");
 }
 
 /// Waits until the processor's inspection names exactly `branches`, reading it again while it
@@ -123,7 +132,7 @@ async fn a_checkpoint_waiting_for_a_busy_branch_leaves_its_unit_answering_reads(
         "the unit answers its read while its checkpoint waits"
     );
     assert!(
-        executor.snapshot().data_path.waiting >= 1,
+        a_batch_waits_for_the_data_class(&executor),
         "alpha's batch still waits for the data class while its unit answers"
     );
 
@@ -146,58 +155,153 @@ async fn a_checkpoint_waiting_for_a_busy_branch_leaves_its_unit_answering_reads(
     processor.stop().await;
 }
 
+/// Unit 1 of a window processor whose parametrizer grows from four partitions to eight: four placed
+/// `beta` and `gamma` in it, and eight place `beta` in unit 5, whose claim asks for it here.
+struct GrowingUnit {
+    fixture: OpenWindowFixture,
+    transition: partition_claims::UnitPartitionTransition,
+    executor: Executor,
+    runtime: Runtime,
+    domain: DomainName,
+    _directory: tempfile::TempDir,
+}
+
+impl GrowingUnit {
+    fn of(mut fixture: OpenWindowFixture) -> Self {
+        let unit = Unit::partition(1);
+        let partitions = |count: u16| {
+            nervix_models::ResolvedParametrizerPartitions::Direct(
+                std::num::NonZeroU16::new(count).expect("the test counts are positive"),
+            )
+        };
+        let transition = partition_claims::UnitPartitionTransition {
+            parametrizer: named::<ParametrizerName>("by_tenant"),
+            epoch: nervix_models::PartitionEpochNumber::FIRST.next(),
+            current: RelayPartitioning::of_partitions(partitions(8)),
+            previous: RelayPartitioning::of_partitions(partitions(4)),
+            unit,
+        };
+        fixture.template.owner = NodeUnitRef::new(fixture.template.owner.node.clone(), unit);
+        fixture.template.partition_transition = Some(transition.clone());
+        let directory = tempfile::tempdir().expect("the state directory opens");
+        let executor = single_worker_executor();
+        let (runtime, domain) = fixture.runtime(executor.clone(), &directory);
+        runtime.publish_unit_state_assignment(
+            DomainNodeUnitRef::new(
+                DomainNodeRef::node_in(
+                    domain.clone(),
+                    ModelKind::WindowProcessor,
+                    fixture.processor.clone(),
+                ),
+                unit,
+            ),
+            ScheduledStateAssignment {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
+                identity: ScheduledStateIdentity {
+                    schema_fingerprint: nervix_models::SchemaFingerprint::from_digest([7; 32]),
+                    inferencer_model: None,
+                    wasm_state_generations: None,
+                },
+                checkpoint_owners: None,
+            },
+        );
+        Self {
+            fixture,
+            transition,
+            executor,
+            runtime,
+            domain,
+            _directory: directory,
+        }
+    }
+
+    /// The unit's input relay. It still divides its input as before the count changed, so a batch of
+    /// `beta` reaches the unit that holds the key.
+    fn feed(&self) -> ProcessorFeed {
+        ProcessorFeed::divided(
+            &self.runtime,
+            &self.domain,
+            &self.fixture.input_relay,
+            4,
+            self.transition.previous,
+        )
+    }
+
+    fn start(&self, input: &ProcessorFeed) -> RunningProcessor {
+        self.fixture
+            .start_in_transition(&self.runtime, &self.domain, input)
+    }
+
+    /// Asks `processor` to release `key`, as the unit that claims the key does. Returns once the
+    /// request is in the processor's commands, which hold one at a time.
+    async fn ask_release(
+        &self,
+        processor: &RunningProcessor,
+        key: &Option<BranchKey>,
+    ) -> AskedRelease {
+        let (response, released) = oneshot::channel();
+        timeout(
+            WAIT,
+            processor
+                .commands
+                .send(ProcessorNodeCommand::PartitionKey(HolderKeyRequest {
+                    epoch: self.transition.epoch,
+                    key: key.clone(),
+                    step: PartitionClaimStep::Release,
+                    response,
+                })),
+        )
+        .await
+        .expect("the processor takes the command before this one")
+        .expect("the processor runs");
+        AskedRelease(released)
+    }
+}
+
+/// A claimant's request to release a key, which its holder has yet to answer.
+struct AskedRelease(
+    oneshot::Receiver<Result<PartitionClaimOutcome, nervix_interconnect::RemoteOperationFailure>>,
+);
+
+impl AskedRelease {
+    /// Asserts that the holder keeps the request.
+    fn assert_waits(&mut self) {
+        let answer = self.0.try_recv();
+        assert!(
+            matches!(answer, Err(oneshot::error::TryRecvError::Empty)),
+            "the release waits for the key's branch, found {answer:?}"
+        );
+    }
+
+    async fn answer(self) -> PartitionClaimOutcome {
+        timeout(WAIT, self.0)
+            .await
+            .expect("the holder answers the release")
+            .expect("the processor keeps the claimant's response")
+            .expect("the holder is ready for the claimant's epoch")
+    }
+}
+
 /// A claimant asks a unit to release a key whose branch's batch waits for a held data-path
 /// permit. The release waits for that branch, while the unit keeps answering reads, which no
 /// longer name the key the release changes, and the claimant is answered once the branch has
 /// stopped.
 #[nervix_primitives::test]
 async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads() {
-    let mut fixture = OpenWindowFixture::offloaded();
-    let unit = Unit::partition(1);
-    let partitions = |count: u16| {
-        nervix_models::ResolvedParametrizerPartitions::Direct(
-            std::num::NonZeroU16::new(count).expect("the test counts are positive"),
-        )
-    };
-    // Unit 1 of a parametrizer growing from four partitions to eight: four placed `beta` and `gamma`
-    // in it, and eight place `beta` in unit 5, whose claim asks for it here.
-    let transition = partition_claims::UnitPartitionTransition {
-        parametrizer: named::<ParametrizerName>("by_tenant"),
-        epoch: nervix_models::PartitionEpochNumber::FIRST.next(),
-        current: RelayPartitioning::of_partitions(partitions(8)),
-        previous: RelayPartitioning::of_partitions(partitions(4)),
-        unit,
-    };
-    fixture.template.owner = NodeUnitRef::new(fixture.template.owner.node.clone(), unit);
-    fixture.template.partition_transition = Some(transition.clone());
-    let directory = tempfile::tempdir().expect("the state directory opens");
-    let executor = single_worker_executor();
-    let (runtime, domain) = fixture.runtime(executor.clone(), &directory);
-    runtime.publish_unit_state_assignment(
-        DomainNodeUnitRef::new(
-            DomainNodeRef::node_in(
-                domain.clone(),
-                ModelKind::WindowProcessor,
-                fixture.processor.clone(),
-            ),
-            unit,
-        ),
-        ScheduledStateAssignment {
-            checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
-            identity: ScheduledStateIdentity {
-                schema_fingerprint: nervix_models::SchemaFingerprint::from_digest([7; 32]),
-                inferencer_model: None,
-                wasm_state_generations: None,
-            },
-            checkpoint_owners: None,
-        },
-    );
+    let unit = GrowingUnit::of(OpenWindowFixture::offloaded());
+    let GrowingUnit {
+        fixture,
+        executor,
+        runtime,
+        domain,
+        ..
+    } = &unit;
     let beta = string_branch_key("tenant", "beta");
     let gamma = string_branch_key("tenant", "gamma");
     fixture
         .store_checkpoints(
-            &runtime,
-            &domain,
+            runtime,
+            domain,
             5,
             &[
                 OpenBranch {
@@ -213,50 +317,29 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
             ],
         )
         .await;
-    // The relay still divides its input as before the count changed, so `beta`'s batch reaches the
-    // unit that holds the key.
-    let input = ProcessorFeed::divided(
-        &runtime,
-        &domain,
-        &fixture.input_relay,
-        4,
-        transition.previous,
-    );
-    let processor = fixture.start_in_transition(&runtime, &domain, &input);
+    let input = unit.feed();
+    let processor = unit.start(&input);
     until_inspected(&processor, &[beta.clone(), gamma.clone()]).await;
 
-    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
+    let filled = FilledCpuPlace::fill(executor, nervix_execution::CpuSemaphore::DataPath).await;
     input
         .publish(fixture.input_batch(&beta, 20, AckSet::empty()))
         .await;
-    until_a_batch_waits_for_the_data_class(&executor).await;
-    let (response, released) = oneshot::channel();
-    processor
-        .commands
-        .send(ProcessorNodeCommand::PartitionKey(HolderKeyRequest {
-            epoch: transition.epoch,
-            key: beta.clone(),
-            step: PartitionClaimStep::Release,
-            response,
-        }))
-        .await
-        .expect("the processor takes the claimant's release");
+    until_a_batch_waits_for_the_data_class(executor).await;
+    let released = unit.ask_release(&processor, &beta).await;
     // Beta cannot stop while its batch waits, so a read that no longer names beta is answered while
     // the release waits for it.
     until_inspected(&processor, std::slice::from_ref(&gamma)).await;
     assert!(
-        executor.snapshot().data_path.waiting >= 1,
+        a_batch_waits_for_the_data_class(executor),
         "beta's batch still waits for the data class while its unit answers"
     );
 
     filled.release().await;
-    let outcome = timeout(WAIT, released)
-        .await
-        .expect("the release is answered once beta has stopped")
-        .expect("the processor keeps the claimant's response");
+    let outcome = released.answer().await;
     assert!(
-        matches!(outcome, Ok(PartitionClaimOutcome::Released(_))),
-        "the claimant receives beta's released state, found {outcome:?}"
+        matches!(outcome, PartitionClaimOutcome::Released(_)),
+        "the claimant receives beta's released state once beta has stopped, found {outcome:?}"
     );
     assert_eq!(
         processor
@@ -267,6 +350,171 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
         "a released key is read where it is claimed, not here"
     );
     processor.stop().await;
+}
+
+/// A claimant asks a unit to release a key whose first branch the unit is still building, because the
+/// build waits for room in a full memory class. The unit takes the request and keeps it until the
+/// branch is there: answered before, it would say that the unit does not hold the key, and the key
+/// would run in two units.
+#[nervix_primitives::test]
+async fn a_release_that_comes_while_its_keys_branch_is_built_waits_for_that_branch() {
+    let unit = GrowingUnit::of(OpenWindowFixture::new());
+    let gamma = string_branch_key("tenant", "gamma");
+    let stored = OpenBranch {
+        key: gamma.clone(),
+        incarnation: 1,
+        latency: 10,
+    };
+    unit.fixture
+        .store_window(&unit.runtime, &unit.domain, &stored)
+        .await;
+    let input = unit.feed();
+    let processor = unit.start(&input);
+    processor.restored_lifecycle().await;
+
+    let filled = HeldBulkMemory::hold(&unit.executor);
+    let (acks, completion) = AckSet::root();
+    input
+        .publish(unit.fixture.input_batch(&gamma, 20, acks))
+        .await;
+    filled.until_it_has_a_waiter().await;
+    let mut released = unit.ask_release(&processor, &gamma).await;
+    // A second request is taken into the processor's commands only once the unit took the first.
+    let beta = string_branch_key("tenant", "beta");
+    let not_held = unit.ask_release(&processor, &beta).await;
+    released.assert_waits();
+    assert!(
+        filled.has_waiter(),
+        "gamma's build still waits for room while the release follows it"
+    );
+
+    filled.release();
+    let outcome = released.answer().await;
+    assert!(
+        matches!(outcome, PartitionClaimOutcome::Released(_)),
+        "the claimant receives the state of the branch it waited for, found {outcome:?}"
+    );
+    assert_eq!(
+        ack_outcome(completion).await,
+        AckOutcome::Ack,
+        "gamma's branch ran the batch it was built for before it was released"
+    );
+    assert_eq!(not_held.answer().await, PartitionClaimOutcome::NotHeld);
+    processor.stop().await;
+}
+
+/// A window processor that builds the first branch of the key `alpha` for a batch, while the build
+/// waits for room in the full bulk memory class.
+struct BuildingUnit {
+    processor: RunningProcessor,
+    _input: ProcessorFeed,
+    filled: HeldBulkMemory,
+    alpha: Option<BranchKey>,
+    /// How the batch ends.
+    batch: AckCompletion,
+    _directory: tempfile::TempDir,
+}
+
+impl BuildingUnit {
+    async fn start() -> Self {
+        let fixture = OpenWindowFixture::new();
+        let directory = tempfile::tempdir().expect("the state directory opens");
+        let executor = single_worker_executor();
+        let (runtime, domain) = fixture.runtime(executor.clone(), &directory);
+        let alpha = string_branch_key("tenant", "alpha");
+        let stored = OpenBranch {
+            key: alpha.clone(),
+            incarnation: 1,
+            latency: 10,
+        };
+        fixture.store_window(&runtime, &domain, &stored).await;
+        let input = fixture.feed(&runtime, &domain);
+        let processor = fixture.start(&runtime, &domain, &input, Vec::new());
+        processor.restored_lifecycle().await;
+
+        let filled = HeldBulkMemory::hold(&executor);
+        let (acks, batch) = AckSet::root();
+        input.publish(fixture.input_batch(&alpha, 20, acks)).await;
+        filled.until_it_has_a_waiter().await;
+        Self {
+            processor,
+            _input: input,
+            filled,
+            alpha,
+            batch,
+            _directory: directory,
+        }
+    }
+}
+
+/// A handoff that comes while the unit builds a branch waits for the build. The branch runs the batch
+/// it was built for, and the unit hands it over with the rest.
+#[nervix_primitives::test]
+async fn a_handoff_that_comes_while_a_branch_is_built_hands_that_branch_over() {
+    let unit = BuildingUnit::start().await;
+    let commands = &unit.processor.commands;
+    let (response, mut handed_over) = oneshot::channel();
+    commands
+        .send(ProcessorNodeCommand::Handoff { response })
+        .await
+        .expect("the processor runs");
+    // The processor's commands hold one at a time, so there is room again once the unit took the
+    // handoff.
+    drop(
+        timeout(WAIT, commands.reserve())
+            .await
+            .expect("the unit takes the handoff while it builds a branch")
+            .expect("the unit ends only once the branch is built"),
+    );
+    let early = handed_over.try_recv();
+    assert!(
+        matches!(early, Err(oneshot::error::TryRecvError::Empty)),
+        "the handoff waits for the branch, found {early:?}"
+    );
+
+    unit.filled.release();
+    let handed_over = timeout(WAIT, handed_over)
+        .await
+        .expect("the unit hands over once the branch is built")
+        .expect("the processor keeps its response");
+    let mut branches = Vec::with_capacity(handed_over.len());
+    for handoff in &handed_over {
+        branches.push((handoff.key.clone(), handoff.incarnation));
+    }
+    assert_eq!(branches, vec![(unit.alpha, 1)]);
+    assert_eq!(ack_outcome(unit.batch).await, AckOutcome::Ack);
+    timeout(WAIT, unit.processor.task)
+        .await
+        .expect("the processor task stops")
+        .expect("the processor task joins");
+}
+
+/// The drop that destroys a processor waits for nothing its unit waits for. A unit that is building a
+/// branch ends at once: the branch never begins, and the batch it was built for is released as done.
+#[nervix_primitives::test]
+async fn a_drop_ends_a_unit_that_builds_a_branch_without_waiting_for_the_build() {
+    let unit = BuildingUnit::start().await;
+    let (response, released) = oneshot::channel();
+    unit.processor
+        .commands
+        .send(ProcessorNodeCommand::Discard { response })
+        .await
+        .expect("the processor runs");
+    let released = timeout(WAIT, released)
+        .await
+        .expect("the drop does not wait for the room the build waits for")
+        .expect("the processor keeps its response");
+
+    let mut waiting_batch = DiscardedWorkCounts::default();
+    waiting_batch.add(DiscardedWorkKind::UnprocessedMessages, 1);
+    assert_eq!(released, waiting_batch);
+    assert_eq!(ack_outcome(unit.batch).await, AckOutcome::Ack);
+    timeout(WAIT, unit.processor.task)
+        .await
+        .expect("the processor task stops")
+        .expect("the processor task joins");
+    // Nobody freed the room before the unit had ended.
+    unit.filled.release();
 }
 
 /// A runtime over a fresh state database whose processor units take their lifecycle snapshot every

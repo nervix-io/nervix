@@ -262,6 +262,7 @@ async fn a_branch_built_too_late_leaves_its_batch_to_the_keys_present_lifetime()
     )
     .await;
 
+    table.partition.replace(2, [(tenant("acme"), 2)]);
     let mut present = TestTenant::enter(&mut table.unit, "acme", 2, long_ago());
     let built = OpeningProgress::Built {
         incarnation: 1,

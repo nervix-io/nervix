@@ -675,9 +675,7 @@ pub(in crate::runtime) async fn run_processor_unit(
                     opened = until_opened(&mut opening), if opening.is_some() => {
                         UnitEvent::Opened(opened)
                     }
-                    command = commands.recv(), if takes_commands && opening.is_none() => {
-                        UnitEvent::Command(command)
-                    }
+                    command = commands.recv(), if takes_commands => UnitEvent::Command(command),
                     () = wait_for_shutdown(&mut shutdown_rx), if hears_stop => UnitEvent::Stop,
                     woke = wake.wait() => match woke {
                         Ok(()) => UnitEvent::Progressed,
@@ -924,13 +922,20 @@ pub(in crate::runtime) async fn run_processor_unit(
                 ending = Some(UnitEnding::Stopped(relays.cut()));
                 continue;
             }
-            UnitEvent::Command(Some(command))
-                if pending_restore.is_none() && command.follows_waiting_input() =>
-            {
-                waiting = Some(ParkedCommand::behind_input(relays.cut(), command));
-                continue;
-            }
-            UnitEvent::Command(Some(command)) => command,
+            UnitEvent::Command(Some(command)) => match command.turn() {
+                // A unit that has not restored its branches refuses such a command at once.
+                CommandTurn::BehindInput if pending_restore.is_none() => {
+                    waiting = Some(ParkedCommand::behind_input(relays.cut(), command));
+                    continue;
+                }
+                CommandTurn::BehindOpening if opening.is_some() => {
+                    waiting = Some(ParkedCommand::behind_opening(command));
+                    continue;
+                }
+                CommandTurn::BehindInput | CommandTurn::BehindOpening | CommandTurn::AtOnce => {
+                    command
+                }
+            },
             UnitEvent::Resumed(parked) => parked.command,
         };
         // The node's drain waits for a command the unit handles.

@@ -306,21 +306,32 @@ pub(super) enum ProcessorUnitRead {
 )]
 pub(super) const PROCESSOR_UNIT_READ_CAPACITY: usize = 1;
 
+/// What a command follows of the input its unit looks after.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommandTurn {
+    /// The batches that waited with the unit as the command arrived, so that their branches are
+    /// there for the command.
+    BehindInput,
+    /// The branch the unit is opening. The command reads or changes which branches the unit has, so
+    /// it finds that branch as it left the opening.
+    BehindOpening,
+    /// Nothing: the command ends the unit. A handoff looks after what waits as the unit ends, and a
+    /// drop releases it.
+    AtOnce,
+}
+
 impl ProcessorNodeCommand {
-    /// Whether the unit looks after the batches that waited with it as the command arrived before it
-    /// takes the command, so that the branches of those batches are there for the command.
-    fn follows_waiting_input(&self) -> bool {
+    fn turn(&self) -> CommandTurn {
         match self {
-            Self::Checkpoint { .. } | Self::PrepareWasmStateReset { .. } => true,
-            // A handoff ends the unit, which looks after those batches as it ends. A drop releases
-            // them, and the other commands depend on none of them.
-            Self::Handoff { .. }
-            | Self::Discard { .. }
-            | Self::AbortWasmStateReset { .. }
+            Self::Checkpoint { .. } | Self::PrepareWasmStateReset { .. } => {
+                CommandTurn::BehindInput
+            }
+            Self::AbortWasmStateReset { .. }
             | Self::ApplyWasmStateReset { .. }
             | Self::PartitionKey(_)
             | Self::PartitionClaim(_)
-            | Self::PartitionTransitionRetired => false,
+            | Self::PartitionTransitionRetired => CommandTurn::BehindOpening,
+            Self::Handoff { .. } | Self::Discard { .. } => CommandTurn::AtOnce,
         }
     }
 }
@@ -499,8 +510,8 @@ pub(super) use node_runtime::run_processor_node_runtime;
 pub(super) use node_runtime::{ProcessorUnitStart, run_processor_unit};
 use waiting_input::{Attention, BranchOpening, OpeningProgress, OpeningTurn, WaitingInput};
 
-/// A command that waits for what came before it. The unit takes no further command meanwhile, so
-/// nothing overtakes it.
+/// A command that waits for what came before it, the opening of a branch included. The unit takes no
+/// further command meanwhile, so nothing overtakes it.
 struct ParkedCommand {
     /// How many steps had ended when it began to wait for one to end.
     at: Option<u64>,
@@ -516,6 +527,15 @@ impl ParkedCommand {
         Self {
             at: None,
             follows: Some(cut),
+            command,
+        }
+    }
+
+    /// A command that waits for nothing but the branch the unit is opening.
+    fn behind_opening(command: ProcessorNodeCommand) -> Self {
+        Self {
+            at: None,
+            follows: None,
             command,
         }
     }

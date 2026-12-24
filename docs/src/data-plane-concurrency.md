@@ -1262,8 +1262,10 @@ Once it waits, the loop answers its commands beside it:
 - A new key's build that waits goes on on a task of its own too, and the batch that needs the branch
   stays in its relay until the branch takes it. Meanwhile the branches that read go on reading. The
   loop answers the unit's reads, applies what running steps report and runs its lifecycle snapshots
-  beside the build, and leaves its commands and every other waiting batch until the build has ended.
-  A stop or a handoff waits for the build as well.
+  beside the build, and leaves every other waiting batch until the build has ended. It takes one
+  command meanwhile and handles it once the branch is there: a claimant that asked for the key would
+  otherwise be told that the unit does not hold it. A stop or a handoff waits for the build as well.
+  The drop that destroys the processor does not. It ends the build and releases the batch as done.
 
 The save of the unit's lifecycle that an installed claim waits for ([Settling an installed
 claim](#settling-an-installed-claim)) runs on a task of its own from its start, and the loop takes
