@@ -115,7 +115,8 @@ families for ingestors and emitters. Nervix also records these raw metric famili
   `8192`, `16384`, `32768`, and `65536`, followed by `+Inf`. The rolling HDR histograms used by
   `DESCRIBE` track batch sizes through 65,536 messages.
 - `nervix_delivery_latency_seconds`: histogram of delivery latency between graph nodes
-- `nervix_relay_buffer_len`: histogram of runtime relay buffer occupancy in queued batches
+- `nervix_relay_buffer_len`: histogram of how many batches one branch's part of a relay holds on the
+  relay's owner
 - `nervix_branches`: live branches with at least one runtime part on the physical node
 - `nervix_branch_evictions_total`: total branches evicted on the physical node, split by
   `reason="lru"` or `reason="ttl"`
@@ -1093,12 +1094,11 @@ Histogram summaries include:
 
 Graph-edge histogram `DESCRIBE` lines do not include raw `count` / `sum` values or rates. For `messages_per_batch`, the raw observation count is the batch count and the raw sum is the message count; those are already reported clearly by `batches_total` and `messages_total`. The histogram answers distribution questions such as typical and tail batch size. Percentiles are rendered as decimal estimates interpolated within the configured histogram bucket range rather than as raw bucket boundary labels. The same rule applies to delivery latency: `messages_total` and `batches_total` answer throughput questions, while `delivery_latency_seconds` answers latency distribution questions. Connector-interaction durations use the separate `count` and `sum_seconds` summary described above.
 
-Relay buffer summaries use `relay_buffer_len`. The percentile values are queued batch slots
-observed in the single buffer on the relay owner, and `capacity=<n>` shows that buffer's declared
-bound. A parametrized relay can hold interleaved branches in the same owner buffer, so
-`DESCRIBE RELAY` reports observed lengths as percentiles instead of rendering a separate current
-depth per branch. The fixed one-batch producer and consumer-node dispatch slots are not additional
-relay-buffer metric series.
+Relay buffer summaries use `relay_buffer_len`. Each time a batch enters the relay, its owner
+observes how many batches the batch's branch holds there with it, and `capacity=<n>` shows how many
+places each branch has. `DESCRIBE RELAY` reports the observed lengths of all branches as percentiles
+instead of rendering a separate current depth per branch. Batches on their way between two nodes,
+and those that another node holds for its own consumers, are not part of the metric.
 
 A `-` value means the derived value is not available. This is common for domain-clock values when no domain timestamp has been observed or when the observed domain-time span is zero.
 

@@ -3179,14 +3179,14 @@ Each failure reports its owner's typed context above the cause it kept:
   report.
 - `RelayRefusal` beneath a refused forward, a correlator's included: a relay that does not take a
   batch hands back the rows it did not take with the reason, and the node keeps it beneath its own
-  context; a generator whose flush a relay refused renders it after its reported flush failure. The reason is the relay's producer, channel or service lifetime that ended, its owner or
-  owner buffer that is unavailable, a routing change before the owner's fan-out or a routed
-  delivery, an attached delivery no consumer can take, a batch whose relay partition cannot be
-  resolved, a domain time the relay cannot read, a branch that holds no part of the relay, or a
-  delivery to another node whose acknowledgements could not be stored, whose body could not be
-  encoded or that was not admitted, with that failure beneath. A refusal that answers the rows'
-  acknowledgements answers them with the same reason. A forward handed to a branch task or branch
-  sender that has already ended reaches no relay, so it keeps no reason beneath.
+  context; a generator whose flush a relay refused renders it after its reported flush failure. The
+  reason is the relay's producer, channel or service lifetime that ended, a reader that ended before
+  it took the batch, an owner that is unavailable, an attached delivery no consumer can take, a
+  batch whose relay partition or branch cannot be resolved, a branch that holds no part of the
+  relay, or a delivery to another node whose acknowledgements could not be stored, whose body could
+  not be encoded or that was not admitted, with that failure beneath. A refusal that answers the
+  rows' acknowledgements answers them with the same reason. A forward handed to a branch task or
+  branch sender that has already ended reaches no relay, so it keeps no reason beneath.
 - `RelayProcessorError` for a relay processor's input and its own operation: collected input that
   cannot be inspected or concatenated, an unprepared `FROM WHERE` or `FILTER WHERE` program, an
   execution time that cannot be read, a `DEDUPLICATE ON` or reorderer `BY` key program whose input

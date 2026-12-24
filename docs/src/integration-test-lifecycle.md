@@ -1728,24 +1728,23 @@ arrive exactly once from the new owner. The rows that follow the duplicate check
 nothing before them: a branch keeps its rows in order, so a repeated row that a slow host delivers
 after the check's five silent seconds still fails the scenario.
 
-The paced branch-buffering outline runs its domain at rate 1200 with one-minute logical input
-flush and collection, a six-second period and skew, and a five-hour branch TTL. Each of these is
-sixty times the physical time it takes, so the flush and the collection each still close 50 ms
-after they open, while a physical clock would hold each for a minute. The receive budget is ten
-seconds: six times shorter than the wrong clock's first window, and longer than relay delivery
-takes on a loaded runner. With one-second windows at rate 20, the budget had to stay below a
-one-second physical cadence, and its 800 ms then measured relay delivery as much as the clock. A
-relay owner fans out one batch at a time, across every branch of the relay, and waits
-for each remote receiver to admit the batch before it takes the next one. On three nodes the
+The paced branch-buffering outline runs its domain at rate 1200 with one-minute logical input flush
+and collection, a six-second period and skew, and a five-hour branch TTL. Each of these is sixty
+times the physical time it takes, so the flush and the collection each still close 50 ms after they
+open, while a physical clock would hold each for a minute. The receive budget is ten seconds: six
+times shorter than the wrong clock's first window, and longer than relay delivery takes on a loaded
+runner. With one-second windows at rate 20, the budget had to stay below a one-second physical
+cadence, and its 800 ms then measured relay delivery as much as the clock. A relay sends the next
+batch of a branch to another node only after that node admitted the one before. On three nodes the
 placement puts other nodes between a row's ingestor, both relay owners, the reingestor and the
-session, so each owner fan-out and each delivery to a remote owner waits for an admission between
-nodes; on one node every hop is local. In a loaded parallel run the first rows of the two tenants
-arrived 269 ms apart and both second rows missed the 800 ms deadline. A relay owner that spends
-that long on each batch produces exactly that pattern. A companion outline makes every relay owner
-wait 250 ms before each batch: at the 800 ms budget that wait failed the same way on one and three
-nodes, while the outline requires every row within the ten-second budget. A five-second budget
-held at 48 run slots on 16 runtime workers, with last receipts up to 3.4 seconds, but not in a
-full CI shard, where the first row took 3.6 seconds and the other three missed the deadline.
+session, so a tenant's second row can wait for an admission between nodes at each hop; on one node
+every hop is local. In a loaded parallel run, with relay owners that handed on one batch at a time
+for all branches together, the first rows of the two tenants arrived 269 ms apart and both second
+rows missed the 800 ms deadline. A companion outline makes every batch wait 250 ms before it enters
+a relay at its owner: at the 800 ms budget that wait failed the same way on one and three nodes,
+while the outline requires every row within the ten-second budget. A five-second budget held at 48
+run slots on 16 runtime workers, with last receipts up to 3.4 seconds, but not in a full CI shard,
+where the first row took 3.6 seconds and the other three missed the deadline.
 
 Each outline's bounded payload sample owns the raw session on a runtime task and records every
 receipt instant, while Cucumber only awaits the completed sample. Checking the deadline between

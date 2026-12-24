@@ -649,30 +649,29 @@ operator `PAUSE` or `RESUME` statement.
   models. [The `DYNAMIC` TLS Refresh](./resource-versions.md#the-dynamic-tls-refresh) defines what
   every listener presents and when.
 - `ENTITY_PAUSE` changes gate only the affected relays on every live node, force-flush affected
-  work, and wait for the owner buffers, fixed dispatch slots, and target-node work counters to
-  drain before commit.
-  Other domain traffic continues. A processor topology change then swaps only the affected node
-  tasks and hands pending materialized-state work to their replacements. Deduplicator key changes
-  also purge the old keyspace before the replacement starts; a reorderer key change releases the
-  rows each branch holds, in the order of the key that admitted them, as the old task hands over.
-  Relay materialized-state changes update membership in place. Emitter source-predicate, emitter, publishing-mode (including any confirmation window,
-  timeout, or retry-policy variable), client, codec, envelope, construction, input-collection,
-  attachment and error arm changes drain and replace only the affected emitter
-  task, whether `SET TO` restates the destination or an operation changes one part of it in place.
-  Every ingestor alteration quiesces and drains only the affected ingestor instances under their
-  declared ingestor mode, then starts their desired ingestor configuration from the published
-  schedule. A `SET QUIESCE` operation still uses this level; the mode active when the hold began
-  governs that hold. A client ingestor suspends admission for the hold, and its producers stay
-  attached across the swap unless the alteration changed their endpoint contract; see [Client
-  Ingestors](./ingestors.md#client-ingestors). Reingestor alterations replace their relay consumers
-  and branch-entrypoint wiring; generator alterations quiesce and replace their timed task after
-  flushing pending route output.
-  Correlator, window-processor, inferencer, and WASM-processor structural changes use this level
-  as well. A WASM processor participates like every other stateful node: the host gates its input
-  relays, asks the guest to release what it buffers, checkpoints it, and restores that checkpoint
-  into the replacement instance. A change of the module a processor binds instead starts a new
-  guest-state generation for every branch, so its replacement starts without guest state; see
-  [Resource Versions And Bindings](./resource-versions.md#classification-and-state-effects).
+  work, and wait until these relays, their deliveries between nodes and the target nodes' work have
+  drained before commit. Other domain traffic continues. A processor topology change then swaps only
+  the affected node tasks and hands pending materialized-state work to their replacements.
+  Deduplicator key changes also purge the old keyspace before the replacement starts; a reorderer
+  key change releases the rows each branch holds, in the order of the key that admitted them, as the
+  old task hands over. Relay materialized-state changes update membership in place. Emitter
+  source-predicate, emitter, publishing-mode (including any confirmation window, timeout, or
+  retry-policy variable), client, codec, envelope, construction, input-collection, attachment and
+  error arm changes drain and replace only the affected emitter task, whether `SET TO` restates the
+  destination or an operation changes one part of it in place. Every ingestor alteration quiesces
+  and drains only the affected ingestor instances under their declared ingestor mode, then starts
+  their desired ingestor configuration from the published schedule. A `SET QUIESCE` operation still
+  uses this level; the mode active when the hold began governs that hold. A client ingestor suspends
+  admission for the hold, and its producers stay attached across the swap unless the alteration
+  changed their endpoint contract; see [Client Ingestors](./ingestors.md#client-ingestors).
+  Reingestor alterations replace their relay consumers and branch-entrypoint wiring; generator
+  alterations quiesce and replace their timed task after flushing pending route output. Correlator,
+  window-processor, inferencer, and WASM-processor structural changes use this level as well. A WASM
+  processor participates like every other stateful node: the host gates its input relays, asks the
+  guest to release what it buffers, checkpoints it, and restores that checkpoint into the
+  replacement instance. A change of the module a processor binds instead starts a new guest-state
+  generation for every branch, so its replacement starts without guest state; see [Resource Versions
+  And Bindings](./resource-versions.md#classification-and-state-effects).
 - A schedule change that only adjusts replica roles is `DYNAMIC`. A planned primary-owner change
   uses `ENTITY_PAUSE`, even when no model changed. `RELOCATE` is classified this way: it reports
   `ENTITY_PAUSE` when it moves at least one runtime node in a running domain, and `DYNAMIC` when it

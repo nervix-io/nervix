@@ -104,7 +104,8 @@ protocol listeners remain available on every live node through elections and mem
 The runtime then instantiates that schedule:
 
 - ingestors attach to external systems or local endpoints
-- relay owners buffer and route records, including fan-out to remote consumer nodes and sessions
+- relays buffer each branch's records and hand them to consumers, to other consumer nodes and to
+  sessions
 - junctions, deduplicators, and reingestors transform or route records between relays
 - emitters encode records and publish them externally
 
@@ -147,9 +148,9 @@ authority fence, progress delivery, local installation, execution snapshots, adm
 and logical-deadline boundary in detail.
 
 Runtime execution has its own persistence boundary. Selected execution-node state is persisted
-through periodic snapshots and replication, but in-flight message batches and ACK state are
-hot-path memory only. Relay buffers, concrete presence, fan-out, and metrics are owner-local and
-unreplicated; optional materialized records use the relay's state replicas.
+through periodic snapshots and replication, but in-flight message batches and ACK state are hot-path
+memory only. A relay's buffered batches and metrics are not replicated; optional materialized
+records use the relay's state replicas.
 
 `RESOURCE` sits between the control plane and the runtime. The control plane numbers each uploaded
 version and completes it only after every live node has verified and installed the same archive.

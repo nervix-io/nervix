@@ -1311,14 +1311,15 @@ General notes:
   [Domain Clock Attachment](sessions.md#domain-clock-attachment)
 - session subscription names are unique within a connected session; one session may subscribe to relays from multiple domains, and `DELETE SUBSCRIPTION` uses the name rather than repeating subscription parameters
 - every `RELAY` is scheduled with one owner, or with one owner per partition when its parametrizer
-  declares `PARTITIONS <n>` of more than one. Only an owner instantiates its buffer, branch
-  presence, fan-out, subscriptions, and metrics for the keys it owns
-- relay `CAPACITY` bounds the owner buffer cluster-wide, once per partition of a partitioned
-  relay; each producer node and remote consumer node adds one fixed in-flight dispatch slot,
-  independent of branch count
+  declares `PARTITIONS <n>` of more than one. Every batch enters the relay on its owner, which alone
+  reports the relay's metrics and serves its subscriptions for the keys it owns
+- relay `CAPACITY` is how many batches each branch can hold in the relay, one when it is left out,
+  on the owner and on each other node that runs consumers of the relay. Beside them, one batch of
+  the branch can be on its way from each producer node to the owner and one from the owner to each
+  other node that reads the relay
 - materialized state adds scheduler-selected state replicas to the relay rather than a separate
   runtime-node kind; ordinary relays report no replicas
-- ingestors and reingestors construct branch keys, and the parametrizer partition applies branch
-  TTL and `MAX BRANCHES` once for every relay of its branches, each partition on its own keys within
-  its share; relay owners and materialized relays follow its decisions
+- ingestors and reingestors construct branch keys, and the parametrizer partition applies branch TTL
+  and `MAX BRANCHES` once for every relay of its branches, each partition on its own keys within its
+  share; relays follow its decisions
 - `DESCRIBE INGESTOR` exposes runtime-facing ingestor state, including memory-backpressure state and committed Kafka `OFFSET BY DOMAIN` partition assignment

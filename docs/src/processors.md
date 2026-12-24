@@ -301,11 +301,10 @@ update also forces an immediate convergence pass so buffered output is evaluated
 policy without waiting for another input.
 
 Input/route topology, attachment, parametrization, dependencies, and changed error-route targets are
-classified entity pause. Nervix gates their source relays across the cluster, drains affected
-relay owner buffers, dispatch slots, and node work, and swaps only the altered junction task. Pending materialized-state
-work and branch presence residue are handed to the replacement before it resumes. Other nodes in
-the domain continue to run; sibling consumers of a gated relay can experience bounded
-backpressure until the gate is released.
+classified entity pause. Nervix gates their source relays across the cluster, drains these relays
+and the node's work, and swaps only the altered junction task. Pending materialized-state work is
+handed to the replacement before it resumes. Other nodes in the domain continue to run; sibling
+consumers of a gated relay can experience bounded backpressure until the gate is released.
 
 ## Deduplicator
 

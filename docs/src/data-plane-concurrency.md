@@ -1641,10 +1641,10 @@ publication](#topology-publication-and-its-retry). Nothing is closed for it, so 
 unit may never fall to zero, and each part tells what was there first in its own way:
 
 - *Planned moves.* The node first waits until every planned move that holds one of those graph nodes
-  there let go of it. It takes the holds as they are registered when the question arrives, those
-  that still close or drain their gates included, and waits for the end of each. A cluster node of
-  the handoff is asked about every graph node handed over, also about one it runs no unit of yet,
-  because it takes no unit over while an earlier move holds the graph node there.
+  there let go of it. It takes the holds as they are registered when the question arrives, those that
+  still close or drain their gates included, and waits for the end of each. A cluster node of the
+  handoff is asked about every graph node handed over, also about one it runs no unit of yet, because
+  it takes no unit over while an earlier move holds the graph node there.
 - *Records the ingestors read.* It waits for the older roots of each ingestor unit ([Acknowledgement
   state](#acknowledgement-state)), which cover the records' rows on every node. Records read in
   `MODE NO ACK` begin no root, so only the parts below follow them.

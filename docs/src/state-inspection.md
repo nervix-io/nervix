@@ -548,11 +548,11 @@ A read does not provide:
   summaries are its observability;
 - state no statement reads yet: the lifecycle of a parametrizer's branches (which branches exist,
   their incarnations and activity order) and the messages a `REQUIRED WAIT` dependency parks;
-- the state of ingestors and emitters, such as Kafka domain offsets, lookup hash maps, and the keys,
-  claims and parked input of a unit while its partition count changes, which are outside state
-  inspection by decision (`DESCRIBE PARAMETRIZER` reports each unit's progress with them as counts,
-  as [Changing the partition count](./relay.md#changing-the-partition-count) describes), nor an
-  archived guest save, which `DESCRIBE BACKUP` owns.
+- the state of ingestors and emitters, such as Kafka domain offsets, lookup hash maps, and the keys
+  and claims of a unit and the input that waits for them while its partition count changes, which
+  are outside state inspection by decision (`DESCRIBE PARAMETRIZER` reports each unit's progress
+  with them as counts, as [Changing the partition count](./relay.md#changing-the-partition-count)
+  describes), nor an archived guest save, which `DESCRIBE BACKUP` owns.
 
 ## Clients
 

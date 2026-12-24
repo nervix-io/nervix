@@ -28,7 +28,8 @@ evolve, however, and focused breaking changes may still occur. See
 The core runtime model is a graph of connected nodes:
 
 - ingestors bring data into the system
-- relay owners route data, while processors, junctions, deduplicators, and reingestors transform it
+- relays carry data between nodes, while processors, junctions, deduplicators, and reingestors
+  transform it
 - emitters push results out to external systems
 
 Current built-in transport integrations include Kafka, Pulsar, HTTP, Prometheus,

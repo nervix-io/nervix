@@ -1694,12 +1694,19 @@ the batch's domain-time snapshot. The selector borrows that executor for the cal
   pseudo-random draw shared by every subscription on the node. A rate of 1 passes every row and a
   rate of 0 passes none.
 - **`BLOCKING`.** A frame waits for room on the session's subscription lane. While it waits, the
-  subscription stops taking batches, and the relay's fan-out waits for it: on the relay owner that
-  holds back the relay itself, including its runtime consumers, and on another node it holds back
-  that node's ordered delivery from the owner, which waits within its relay admission bounds.
+  subscription stops taking batches, and each batch it has not taken keeps its place in its branch's
+  part of the relay. Once all places of a branch are taken, the producers of that branch wait, and
+  so do its runtime consumers, while other branches go on. On another node than the relay's owner,
+  it holds back the owner's next delivery of the branch to that node, which waits within its relay
+  admission bounds.
 - **`DROPPING`.** A frame that finds the lane full is discarded, and its rows are counted. Before
   the subscription's next rows, the session sends `SubscriptionDeliveryLost` with the count, if that
   report itself finds room; otherwise the next rows are discarded too and counted with the rest.
+- **A branch that ended.** Nothing of a branch that its parametrizer removed waits for a client. The
+  rows a subscription had not taken are delivered as far as the lane has room at that moment,
+  whichever way the subscription delivers, and the rest is counted. A `BLOCKING` subscription sends
+  `SubscriptionDeliveryLost` with that count as soon as the lane has room, a `DROPPING` one before
+  its next rows.
 
 The subscription lane's capability-derived capacity is shared by every subscription of the
 session, 16 frames by default. One slow
@@ -1710,13 +1717,13 @@ makes its `DROPPING` ones drop, while replies and session events keep flowing on
 
 The relay owner is the only fan-out source. It delivers each admitted batch to its local
 subscriptions, to every node that advertises interest in the relay, one that has only been silent
-for a moment included, and to its runtime consumers. It
-encodes one Arrow body for the whole subscription fan-out and shares it across nodes; a node that
-also hosts a runtime consumer of the relay receives the batch once, for that consumer, and its
-subscriptions piggyback on that delivery. Each batch reaches a subscription at most once. Delivery
-to a node is ordered per branch; batches of different branches may arrive in a different order than
-the owner published them. The subscription copy carries no acknowledgements, so a subscriber never
-holds back an ingestor's acknowledgement beyond the time its `BLOCKING` backpressure takes.
+for a moment included, and to its runtime consumers. Nodes that it sends a batch to at the same time
+share one encoded Arrow body; a node that also hosts a runtime consumer of the relay receives the
+batch once, for that consumer, and its subscriptions piggyback on that delivery. Each batch reaches
+a subscription at most once. Delivery to a node is ordered per branch; batches of different branches
+may arrive in a different order than the owner published them. The subscription copy carries no
+acknowledgements, so a subscriber never holds back an ingestor's acknowledgement beyond the time its
+`BLOCKING` backpressure takes.
 
 ### Generations, Endings, And Cleanup
 
@@ -1749,6 +1756,7 @@ protocol reports the losses the server knows of and states which ones it cannot 
 | Loss | Reported to the client |
 | --- | --- |
 | Rows a `DROPPING` subscription discarded | `SubscriptionDeliveryLost` before its next rows. A count still outstanding when the generation ends, or when no further rows follow, is not reported. |
+| Rows of a branch that was removed before the subscription took them and the session had room | `SubscriptionDeliveryLost`, for a `BLOCKING` subscription as soon as the session has room, for a `DROPPING` one before its next rows |
 | Rows whose predicate failed | `SubscriptionRowsSkipped` with `FilterFailed` |
 | A batch without domain time | `SubscriptionRowsSkipped` with `DomainTimeUnavailable` |
 | A batch with a row too large for a frame | `SubscriptionRowsSkipped` with `EncodingFailed` for every selected row of the batch |

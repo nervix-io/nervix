@@ -361,12 +361,10 @@ Apache Arrow is used here for two practical reasons:
 Operationally that means:
 
 - ingestors and reingestors batch decoded rows before writing into a relay
-- deduplicators still apply row-level state semantics inside the node, while junctions stay
-  Arrow-native and concatenate compatible branch-local batches before forwarding
+- deduplicators still apply row-level state semantics inside the node, while junctions stay Arrow-native and concatenate compatible branch-local batches before forwarding
 - window processors keep branch-local online aggregate state and construct each route through
   aggregate expressions in ordered `SET` assignments
-- batches remain branch-local until a `REINGESTOR` or `EMITTER` boundary changes the routing
-  behavior
+- batches remain branch-local until a `REINGESTOR` or `EMITTER` boundary changes the routing behavior
 - a producer on another cluster node than the owner keeps its batch until the owner has admitted it
   into the branch's part there; the producers of one branch on a node send one batch at a time, in
   the order they came; when the relay's owner changes while the former one holds nothing of a batch,
@@ -378,17 +376,17 @@ Operationally that means:
 - a delivery that reaches a node after its attached consumer moved away fails its attached
   acknowledgements, so the ingestor redelivers the record along the owner's current routes; see
   [Consumers That Leave The Receiver](interconnect.md#consumers-that-leave-the-receiver)
-- when a node returns as a new run before membership removes it, a batch on its way there that no
-  run of the node can have admitted is delivered to the new run once, and the relay goes on with its
-  other batches; see [Bounded Correlation And Peer
-  Owners](interconnect.md#bounded-correlation-and-peer-owners)
+- when a node returns as a new run before membership removes it, a batch on its way there that no run
+  of the node can have admitted is delivered to the new run once, and the relay goes on with its
+  other batches; see
+  [Bounded Correlation And Peer Owners](interconnect.md#bounded-correlation-and-peer-owners)
 - a batch that meets a schedule swap at the relay's gates waits there with its place and then goes
   to the readers the swap published; a batch the relay had already taken stays in it for the readers
   it was stored for, or for those that replace them, and the swap refuses neither
 - an acknowledgement a receiver returns after the sending node restarted names that node's earlier
   run, so the restarted node rejects it and its own records stay pending until their own
-  acknowledgements resolve; see [Acknowledgement
-  Registrations](interconnect.md#acknowledgement-registrations)
+  acknowledgements resolve; see
+  [Acknowledgement Registrations](interconnect.md#acknowledgement-registrations)
 
 Lookup and state-replication control paths are separate from this relay payload model. The Arrow batch path applies to relay movement inside the data plane.
 
@@ -462,7 +460,8 @@ The parametrizer declares the branch TTL. An unparametrized relay has no branch 
 When a branch's TTL passes, its parametrizer partition removes the branch, and with it:
 
 - the branch's part of each relay, with its metric series and its delivery channels, once the
-  batches it held were delivered
+  batches it held were delivered. A session subscription keeps none of them: its session gets the
+  rows it has room for at that moment and is told how many it did not get
 - the branch's materialized row when the relay is materialized
 - downstream processor state for the same branch
 
@@ -473,9 +472,9 @@ Expiration semantics:
 
 - paced domains use domain logical time
 - unpaced domains use wall clock time
-- a branch's idle time is measured from the time at which its last input was accepted. An entry
-  point or processor that spends a long time waiting for input does not spend that wait out of the
-  branch's TTL. A generator's repeated output is not new input
+- a branch's idle time is measured from the time at which its last input was accepted. An
+  entry point or processor that spends a long time waiting for input does not spend that wait out
+  of the branch's TTL. A generator's repeated output is not new input
 - idle time counts every reason a branch receives no input. When a stalled ingestor or a stalled
   upstream delivery holds a branch's input back for longer than the TTL, the parametrizer partition
   removes the branch at its next scan, every relay and processor that holds a part of the branch
@@ -492,11 +491,11 @@ Expiration semantics:
   the branch
 - an emitter keeps no branch lifetime, so a slow or unavailable destination costs latency rather
   than rows (see [Emitters](emitters.md))
-- a parametrizer partition counts and evicts only its own keys. No other parametrizer partition's
-  keys use its share of `MAX BRANCHES` or enter its least-recently-used order
+- a parametrizer partition counts and evicts only its own keys. No other parametrizer
+  partition's keys use its share of `MAX BRANCHES` or enter its least-recently-used order
 - relay TTL and `MAX BRANCHES ... EVICT LRU` are enforced once, by the parametrizer partition, for
-  every producer and consumer in the cluster. The owners of a partitioned relay follow the partition
-  of their own keys, each partition within its share of `MAX BRANCHES`
+  every producer and consumer in the cluster. The owners of a partitioned relay follow the
+  partition of their own keys, each partition within its share of `MAX BRANCHES`
 
 TTL is the expiration boundary; releasing the expired branch is a separate maintenance scan of the
 parametrizer partition that runs on the physical clock. A branch is never released before its TTL has elapsed in the domain's

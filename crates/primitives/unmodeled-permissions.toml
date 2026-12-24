@@ -139,8 +139,8 @@ items = [
   "sync::atomic::AtomicUsize",
   "sync::atomic::Ordering",
 ]
-limit = "Records observe the relay gate and fan-out and never synchronize them; the relay's own atomics are modeled."
-owner = "The relay dispatch gate and fan-out Shuttle checks."
+limit = "Records observe the relay gate and never synchronize it; the gate's own atomics are modeled."
+owner = "The relay dispatch gate Shuttle checks."
 path = "src/runtime/relay_channel_shuttle_tests.rs"
 reason = "Each gate and wake record must change in the same scheduling step as the operation it records, so recording adds no scheduling point."
 

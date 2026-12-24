@@ -71,8 +71,8 @@ the origin can be admitted within the origin's tolerance while that position rem
 
 Paced time is also important for expiration:
 
-- branch TTL uses domain logical time in paced domains, including the relay owner's cluster-wide
-  branch-presence decision
+- branch TTL uses domain logical time in paced domains, where the parametrizer partition decides for
+  the whole cluster when a branch ends
 - materialized-state cleanup follows the same logical-time rule
 - deduplication expiry, reorder and correlation retention, window completion, and guest-requested
   WASM timeouts are logical deadlines on the same clock

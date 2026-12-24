@@ -1508,17 +1508,17 @@ wait, body read, application handling, domain and relay lookup, memory wait for 
 tracking, batch decoding and admission reply. Runtime events name a branch by its fingerprint.
 
 Every relay payload names the unit of the relay its batch belongs to: the single unit of a relay
-with one owner, or the partition of a partitioned relay that owns the batch's key, as
-[Relay Partitions](relay.md#relay-partitions) describes. A producer resolves the partition once,
-when it binds the channel for a branch, and the owner routes of that relay are a table of
-one owner per unit that a schedule replaces whole. A schedule that moves one partition's owner
-retires only the channels of that partition's branches; the producers of every other partition keep
-delivering on the channels they hold, and each partition has its own routing generation that a
-forced recovery fences on its own. A node admits a routed payload only for a unit it owns: the
-receiver refuses one addressed to a unit it does not own as owned elsewhere, and once it has decoded
-the key it refuses, as `RemoteRelayDecodeError::Unit`, a payload whose key lands in a partition other
-than the one the payload names. A subscription or consumer payload carries the unit of the
-partition owner that fanned it out.
+with one owner, or the partition of a partitioned relay that owns the batch's key, as [Relay
+Partitions](relay.md#relay-partitions) describes. A producer resolves the partition once, when it
+binds the channel for a branch, and the owner routes of that relay are a table of one owner per unit
+that a schedule replaces whole. A schedule that moves one partition's owner retires only the
+channels of that partition's branches; the producers of every other partition keep delivering on the
+channels they hold, and a forced recovery of one partition ends the routes of that partition alone.
+A node admits a routed payload only for a unit it owns: the receiver refuses one addressed to a unit
+it does not own as owned elsewhere, and once it has decoded the key it refuses, as
+`RemoteRelayDecodeError::Unit`, a payload whose key lands in a partition other than the one the
+payload names. A subscription or consumer payload carries the unit of the partition owner that
+fanned it out.
 
 An Arrow batch that goes to several nodes is encoded once for the deliveries that overlap: an ask
 that begins while another one still has the encoded batch shares those immutable bytes. They go with
@@ -1569,16 +1569,15 @@ A delivery proceeds as follows:
    body and the encoded request, as [Asking For A Batch](#asking-for-a-batch) describes.
 2. The sender leases a relay-body stream before requesting receiver capacity. This prevents a
    saturated body pool from holding a remote reservation that it cannot use.
-3. The sender requests a grant over the management connection's reserved admission streams. The
-   request identifies the delivery process, channel, sequence, encoded and logical decoded lengths,
-   branch, relay, and acknowledgement shape.
+3. The sender requests a grant over the management connection's reserved admission streams. The request identifies
+   the delivery process, channel, sequence, encoded and logical decoded lengths, branch, relay, and acknowledgement shape.
 4. The receiver verifies the sender process epoch and delivery order. Before issuing a grant, it
    reserves the encoded body, maximum decoded batch and scratch memory and the acknowledgement
-   watches of the rows the batch registers, all as one charge, an incoming queue item, and capacity
-   for the eventual terminal admission outcome. A grant it cannot issue is answered with a typed
-   refusal, never with an HTTP error, and the sender decides from the refusal's class alone: a
-   capacity refusal holds the delivery back, and a permanent one fails it, as [Held
-   Deliveries](#held-deliveries) describes.
+   watches of the rows the batch registers, all as one charge, an incoming queue item, and
+   capacity for the eventual terminal admission outcome. A grant it cannot issue is answered with a
+   typed refusal, never with an HTTP error, and the sender decides from the refusal's class alone:
+   a capacity refusal holds the delivery back, and a permanent one fails it, as
+   [Held Deliveries](#held-deliveries) describes.
 5. The grant remains valid until its body arrives, its sender cancels it, its sender's process ends,
    or the delivery's admission bound, the `REMOTE_RELAY_TOTAL_TIMEOUT` the delivery carries, passes:
    a sender that is slow to send the body keeps its grant. The sender transmits the exact Arrow IPC
@@ -1586,24 +1585,25 @@ A delivery proceeds as follows:
 6. The receiver reads exactly the granted length under the reservation, records body receipt, and
    places the work in its bounded application queue. A body that finds that queue full waits for a
    place in it, as a one-way control frame does, and its stream holds the sender back meanwhile; the
-   application drains the queue without waiting on the transport. The sender's cancellation or reset
-   ends the wait, and the body is then not admitted. Only a queue the application has closed, or a
-   node that stops admitting, refuses the body. The HTTP/2 body response confirms receipt by the
-   receiving process only.
-7. The application lane validates the body's Arrow IPC stream, which must hold a schema message of
-   the field types Nervix carries, one uncompressed record batch that declares the field nodes and
-   buffers that schema's fields take with every buffer inside its body, and the end-of-stream
+   application drains the queue without waiting on the transport. The sender's cancellation or
+   reset ends the wait, and the body is then not admitted. Only a queue the application has closed,
+   or a node that stops admitting, refuses the body. The HTTP/2 body response confirms receipt by
+   the receiving process only.
+7. The application lane validates the body's Arrow IPC stream, which must hold a schema message
+   of the field types Nervix carries, one uncompressed record batch that declares the field nodes
+   and buffers that schema's fields take with every buffer inside its body, and the end-of-stream
    marker, and then the exact schema, metadata, branch, and record-acknowledgement count, then
-   resolves the configured concrete runtime branch. Work for one channel remains ordered, while
-   other channels continue independently. A payload that fails this validation never reaches the
-   branch. The receiver keeps the failure as a report of `RuntimeError::DecodeRemoteRelay` with the
-   typed `RemoteRelayDecodeError` beneath it, which names what the payload got wrong and keeps the
-   decoder's own failure beneath that, and answers the payload's admission registration negatively
-   with the whole chain rendered as the reason. A payload that carries no admission registration is
-   refused the same way, with no registration to answer. Decoding uses the room the grant reserved
-   for it and asks the relay budget for nothing. Once the body is decoded, the delivery keeps only
-   its body, its decoded columns and its acknowledgement watches charged and returns the rest of its
-   grant's reservation, the decode room it did not need, before the runtime takes the batch in.
+   resolves the configured concrete runtime branch. Work for one channel remains ordered,
+   while other channels continue independently. A payload that fails this validation never reaches
+   the branch. The receiver keeps the failure as a report of `RuntimeError::DecodeRemoteRelay`
+   with the typed `RemoteRelayDecodeError` beneath it, which names what the payload got wrong and
+   keeps the decoder's own failure beneath that, and answers the payload's admission registration
+   negatively with the whole chain rendered as the reason. A payload that carries no admission
+   registration is refused the same way, with no registration to answer. Decoding uses the room the
+   grant reserved for it and asks the relay budget for nothing. Once the body is decoded, the
+   delivery keeps only its body, its decoded columns and its acknowledgement watches charged and
+   returns the rest of its grant's reservation, the decode room it did not need, before the runtime
+   takes the batch in.
 8. When the branch's part of the relay on the receiving node has taken the batch, the receiver sends
    a terminal admission outcome over the reserved management capacity. The sender can then release
    the channel for the next batch, whose grant can reach the receiver before the delivery of that
@@ -2193,27 +2193,27 @@ thousand new channels, and their grants each reserve a watermark's charge. While
 class has no room for them, their senders hold the deliveries back until the watermarks of the
 channels that ended expire or other relay work returns room.
 
-A committed forced ownership change also retires changing relay routes' preceding channel generation
-before the local graph installer waits for dispatch quiescence. The sender interrupts its admission
-wait. A delivery to the fenced former owner whose sends never started an exchange, typically because
-each was still waiting for a connection to a node that stopped, left nothing on that owner. It ends
-at once, releasing its channel position without a cancellation request, and its producer delivers
-the rows again to the unit's owner on the route the installer publishes, so they arrive there
-exactly once. A producer whose own branch ended meanwhile fails those rows instead, as it fails its
-other work still waiting for admission. Membership can also remove the former owner before this node
-installs the forced change, so that such a delivery learns its receiver left while the route that
-names it is still in force. Nothing of the delivery reached that owner then either, so it is not
-failed: it releases its channel position and its channel, holds no dispatch permit that the
-installer or any other change would wait for, and waits until the installation retires its channel,
-until membership lists the former owner live again, as a voter that returns within the failover
-grace keeps its work, or until its admission bound passes. Its producer then delivers the rows to
-the unit's owner on the current route, which is the returned owner when the route never changed, and
-only the admission bound or this node's own stop fails them. Each node installs the replacement
-route independently. When an ingress batch reaches the replacement before its installation and the
-local route still names a member the transport has removed, the receiver holds the batch under its
-existing grant while the replacement installs. It admits the batch once it owns the unit, within the
-delivery's admission bound and while the sender keeps the delivery open. A route that names a
-different live owner is refused.
+A committed forced ownership change also ends every channel along a relay route it replaces. The
+local graph installer installs the next route first, while it holds the relay's gates, and then ends
+the former one, which interrupts the admission wait of its senders. A delivery to the former owner
+whose sends never started an exchange, typically because each was still waiting for a connection to
+a node that stopped, left nothing on that owner. It ends at once, releasing its channel position
+without a cancellation request, and its producer delivers the rows again to the unit's owner on the
+route the installer put in place, so they arrive there exactly once. A producer whose own branch
+ended meanwhile fails those rows instead, as it fails its other work still waiting for admission.
+Membership can also remove the former owner before this node installs the forced change, so that
+such a delivery learns its receiver left while the route that names it is still in force. Nothing of
+the delivery reached that owner then either, so it is not failed: it releases its channel position
+and its channel, holds no dispatch permit that the installer or any other change would wait for, and
+waits until the installation replaces its route, until membership lists the former owner live again,
+as a voter that returns within the failover grace keeps its work, or until its admission bound
+passes. Its producer then delivers the rows to the unit's owner on the current route, which is the
+returned owner when the route never changed, and only the admission bound or this node's own stop
+fails them. Each node installs the replacement route independently. When an ingress batch reaches
+the replacement before its installation and the local route still names a member the transport has
+removed, the receiver holds the batch under its existing grant while the replacement installs. It
+admits the batch once it owns the unit, within the delivery's admission bound and while the sender
+keeps the delivery open. A route that names a different live owner is refused.
 
 A node that stops awaits no such route: when every node stops, failover publishes none, and the
 node's save holds its installation turn, so none would reach it while it saves. Once the node's
@@ -2225,17 +2225,16 @@ answers or membership removes it. Its admission bound does not end the asking, b
 live receiver admitted the rows decides whether anything is lost. The forced change follows the
 cluster's loss verdict on that owner, which membership need not share: while the packets this node
 sends the former owner are lost and every other link works, gossip still lists the owner live, and
-no answer comes. The installer therefore withdraws the route of each unit whose owner it moves
-before it retires that route, and a delivery whose route was withdrawn also ends, as indeterminate,
-once this node's own health probes of the former owner's run fail, the evidence placement acts on
-for a run recorded lost. It gives its channel position back, so the installer never waits for an
-owner the cluster replaced and this node cannot reach, and its cancellation guard goes on cancelling
-it on the former owner in the background. A former owner this node still reaches answers as before.
-An admitted result keeps the receiver's record-ACK obligation; an unconfirmed or cancelled delivery
+no answer comes. The installer therefore ends the route of each unit whose owner it moves as one
+whose node was given up, and a delivery along such a route also ends, as indeterminate, once this
+node's own health probes of the former owner's run fail, the evidence placement acts on for a run
+recorded lost. It gives its channel position back, so the installer never waits for an owner the
+cluster replaced and this node cannot reach, and its cancellation guard goes on cancelling it on the
+former owner in the background. A former owner this node still reaches answers as before. An
+admitted result keeps the receiver's record-ACK obligation; an unconfirmed or cancelled delivery
 fails its held record ACKs for ingestor retry, with possible replay duplicates. No transport message
-or automatic replay contract changes. The installer publishes successor routes only after completing
-the local swap, so another dispatch cannot open a fresh channel toward a preceding consumer while
-that fence is held.
+or automatic replay contract changes. The gates stay closed until the local swap is complete, so no
+sender opens a channel along a route the change replaces.
 
 ### Consumers That Leave The Receiver
 

@@ -26,16 +26,16 @@ One live branch can hold the following at each graph node that belongs to the br
 - open window state retained by `WIDTH` and advanced by `STEP`;
 - reorderer and correlator buffers retained within `MAX TIME`;
 - for WASM processors, an isolated store, the guest's linear memory and one pointer per slot of its
-  table, bounded by `MAX MEMORY` and `MAX TABLE ELEMENTS`, charged to the node's `state_read` pool
-  and counted in its held memory for as long as the branch's guest lives ([Guest Memory On A
-  Node](wasm-processor-guests.md#guest-memory-on-a-node));
+  table, bounded by `MAX MEMORY` and `MAX TABLE ELEMENTS`, charged to the node's `state_read`
+  pool and counted in its held memory for as long as the branch's guest lives
+  ([Guest Memory On A Node](wasm-processor-guests.md#guest-memory-on-a-node));
 - for inferencers, nothing of the model's own: a node loads one ONNX session of each model, which
   every branch on the node that runs the model runs, and holds it until the last of those branches
   ends. An inferencer declared `WORKING MEMORY RETAINED` keeps its runs' working memory in that
   session's pool, which every branch running the session shares, grows with what its runs at once
-  take and never shrinks; `WORKING MEMORY RELEASED` keeps none between runs. See [Working
-  memory](processors.md#working-memory) and [What A Model Session
-  Holds](#what-a-model-session-holds).
+  take and never shrinks; `WORKING MEMORY RELEASED` keeps none between runs. See
+  [Working memory](processors.md#working-memory) and
+  [What A Model Session Holds](#what-a-model-session-holds).
 
 `FLUSH EACH` has a configured byte boundary. `FLUSH IMMEDIATE` has no size boundary; its pending
 depth depends on arrivals during the system-owned 100 µs window. See the
@@ -326,22 +326,21 @@ options, and [Placement](placement.md#capacity-at-the-load-tier) defines their s
 The claim does not itself resize executor pools or memory budgets.
 
 - Branch `TTL` trades branch reuse against how long idle branch-local tasks, buffers, and state
-  remain live. Shorter TTL releases idle branches sooner. Idle time is measured from a branch's last
-  accepted input, and a physical maintenance scan releases expired branches, so peak branch
+  remain live. Shorter TTL releases idle branches sooner. Idle time is measured from a branch's
+  last accepted input, and a physical maintenance scan releases expired branches, so peak branch
   population reflects the TTL plus that scan latency. See [TTL](relay.md#ttl).
 - `MAX BRANCHES <n> EVICT LRU` trades branch coverage against a hard branch-population ceiling.
   Eviction drops the least recently used branch and its suspended or buffered branch-local work.
   Rows an emitter already holds are not branch-local work: they are delivered whatever happens to
   their branch. Nor are the batches an ingestor's or reingestor's entry point is still handing to
-  the branch's root relay: the entry point ends the branch once those deliveries complete. The
-  ceiling is the parametrizer's total: each partition owner applies its partition's share, so
+  the branch's root relay: the entry point ends the branch once those deliveries complete.
+  The ceiling is the parametrizer's total: each partition owner applies its partition's share, so
   `PARTITIONS 4 MAX BRANCHES 2000` holds at most 2000 live branches, 500 in each partition, and
   adding partitions divides the same total rather than raising it. Partitions start empty. A
   parametrizer whose observed inherited partitions outnumber its `MAX BRANCHES` holds one branch per
-  partition; see [Inherited
-  Partitions](partitioned-branches.md#the-branch-maximum-of-an-observed-count). Use the declared
-  maximum to plan placement and the live branch metric to see how much of that population is
-  present.
+  partition; see [Inherited Partitions](partitioned-branches.md#the-branch-maximum-of-an-observed-count). Use
+  the declared maximum to plan placement and the live branch metric to see how much of that
+  population is present.
 - Parametrizer `PARTITIONS <n>` trades relay-owner throughput against per-partition overhead. Each
   partition of a relay has its own owner, dispatch gates and metric series, and the scheduler
   spreads the partitions over the cluster, so a relay's records stop funnelling through one node.
@@ -360,43 +359,45 @@ The claim does not itself resize executor pools or memory budgets.
   sooner.
 - Route `FLUSH EACH` interval and `MAX BATCH SIZE` bound how long rows wait and how much a route
   buffers. `MAX BATCH SIZE` only clamps a batch and never grows one: the batch a route emits is
-  roughly arrival rate × interval, up to the byte cap. Larger batches reduce per-batch cost only at
-  boundaries that work per batch; see the [flush tuning guidance](plexus-overview.md) for which
+  roughly arrival rate × interval, up to the byte cap. Larger batches reduce per-batch cost only
+  at boundaries that work per batch; see the [flush tuning guidance](plexus-overview.md) for which
   emitters those are. `FLUSH IMMEDIATE` minimizes configured wait but still micro-batches.
-- Cluster interconnect carries each relay batch as one Arrow IPC body with a fixed 32 MiB limit. It
-  reserves one unadmitted batch and one terminal outcome per active logical channel. Channels are
-  branch local, so waiting work in one branch does not consume another branch's ordering slot. A
-  receiving node also keeps, for every peer, a watermark for each channel that peer used within the
-  channel's retention: twice the longest `REMOTE_RELAY_TOTAL_TIMEOUT` its deliveries captured, ten
-  minutes at the defaults. Each watermark is charged to the relay memory class while it is retained,
-  about 180 bytes plus the text of a rejection reason it keeps, and no count limits them; the
-  retired-channel floors that forgotten channels leave take 32 bytes for each budget they were kept
-  for. Branches that end and return open new channels, so size the relay memory class for the
-  channels two nodes use within that retention as well as for their batches: a thousand channels
-  take about 180 KiB. When the class has no room for a new channel's watermark, that delivery waits
-  as a held delivery until watermarks expire or other relay work returns room; nothing forgets a
-  watermark to make room, and the wait ends the delivery only once its own total admission budget
-  has passed. Lowering `REMOTE_RELAY_TOTAL_TIMEOUT` shortens the retention of the channels opened
-  afterwards, and `nervix_interconnect_relay_channel_watermarks` shows how many watermarks a node
-  keeps. Management subquotas independently reserve streams for discovery, liveness, replaceable
-  domain-clock progress, relay admission, cancellation, and terminal outcomes even when ordinary
-  management requests are full. Bulk subquotas independently reserve streams for resource transfer
-  and for runtime and Raft snapshot transfer. A runtime state snapshot is described before it is
-  fetched, so a node that already holds the current revision causes no scan and no encoding on the
-  node that owns it. Consensus replication uses one ordered append stream per follower, bounded at
-  16 outstanding batches and 16 MiB, and charges each batch against the shared command budget for as
-  long as it is unacknowledged. That stream reserves its own replication stream slot, so the
-  ownership handoff requests sharing the replication pool never wait behind it. A Raft snapshot is
-  sealed and moved one bounded section at a time, so neither construction nor transfer grows with
-  the size of the replicated state. Keep `MAX BATCH SIZE` well below 32 MiB on any route whose
-  consumer may be scheduled on another node, and on a route that feeds an Iceberg emitter, whose
-  commit reads a staged batch above the bulk budget only once the whole budget is free. Each node
-  publishes what its pools and budgets are actually holding; see the [interconnection
-  metrics](metrics-and-observability.md) for the series to size against.
+- Cluster interconnect carries each relay batch as one Arrow IPC body with a fixed 32 MiB limit.
+  It reserves one unadmitted batch and one terminal outcome per active logical channel. Channels
+  are branch local, so waiting work in one branch does not consume another branch's
+  ordering slot. A receiving node also keeps, for every peer, a watermark for each channel that
+  peer used within the channel's retention: twice the longest `REMOTE_RELAY_TOTAL_TIMEOUT` its
+  deliveries captured, ten minutes at the defaults. Each watermark is charged to the relay memory
+  class while it is retained, about 180 bytes plus the text of a rejection reason it keeps, and no
+  count limits them; the retired-channel floors that forgotten channels leave take 32 bytes for each
+  budget they were kept for. Branches that end and return open new channels, so size the relay
+  memory class for the channels two nodes use within that retention as well as for their batches: a
+  thousand channels take about 180 KiB. When the class has no room for a new channel's watermark,
+  that delivery waits as a held delivery until watermarks expire or other relay work returns room;
+  nothing forgets a watermark to make room, and the wait ends the delivery only once its own total
+  admission budget has passed. Lowering `REMOTE_RELAY_TOTAL_TIMEOUT` shortens the retention of the
+  channels opened afterwards, and `nervix_interconnect_relay_channel_watermarks`
+  shows how many watermarks a node keeps. Management subquotas independently reserve streams for discovery, liveness,
+  replaceable domain-clock progress, relay admission, cancellation, and terminal outcomes even when
+  ordinary management requests are full.
+  Bulk subquotas independently reserve streams for resource transfer and for runtime and Raft
+  snapshot transfer. A runtime state snapshot is described before it is fetched, so a node that
+  already holds the current revision causes no scan and no encoding on the node that owns it.
+  Consensus replication uses one ordered append stream per follower, bounded at 16 outstanding
+  batches and 16 MiB, and charges each batch against the shared command budget for as long as it
+  is unacknowledged. That stream reserves its own replication stream slot, so the ownership
+  handoff requests sharing the replication pool never wait behind it. A Raft snapshot is sealed
+  and moved one bounded section at a time, so neither construction nor transfer grows with the size
+  of the replicated state.
+  Keep `MAX BATCH SIZE` well below 32 MiB on any route whose consumer may be scheduled on another
+  node, and on a route that feeds an Iceberg emitter, whose commit reads a staged batch above the
+  bulk budget only once the whole budget is free. Each node publishes what its pools and budgets
+  are actually holding; see the [interconnection metrics](metrics-and-observability.md) for the
+  series to size against.
 - Stateful `MAX TIME`, `WIDTH`, and `STEP` trade history and aggregation coverage against retained
   entries, open windows, and buffered rows.
-- Ingestor `INSTANCES` trades ingestor parallelism against concurrent admission pressure. It does
-  not reduce the cost of any branch that becomes live.
+- Ingestor `INSTANCES` trades ingestor parallelism against concurrent admission pressure. It does not
+  reduce the cost of any branch that becomes live.
 - Connector driver buffers sit outside the node's held memory and are bounded by their client's
   configuration. Each entity's manual lists them with the key that sets each one, and most bounds
   apply per consumer, producer, connection or stream, so a node's worst case multiplies the bound by
@@ -408,8 +409,8 @@ The claim does not itself resize executor pools or memory budgets.
   runs many such entities.
 - Size a TCP or TLS Syslog listener's contribution to `ingest` using `max_connections` and
   `max_message_size` in the client's `INGESTOR` block. Each held connection can have an assembly
-  buffer and a completed frame, and the listener can hold more completed frames in its shared intake
-  queue.
+  buffer and a completed frame, and the listener can hold more completed frames in its shared
+  intake queue.
 
 See the existing [FLUSH tuning guidance](plexus-overview.md) instead of treating example values as
 defaults.
@@ -419,34 +420,34 @@ defaults.
 - `nervix_held_memory_bytes` is how much memory a node's graphs hold, in motion and at rest: the
   number the node's memory limit will apply to. `nervix_held_memory_by_holder_bytes` breaks it down
   by kind of holder, so a sustained `relays` or `waiting_for_room` line shows where data piles up,
-  and the `sessions`, `runs` and `guests` lines show what inferencers and WASM guests hold. The
-  lines overlap where holders share a batch and need not add up to the total. The `ingest` figure
-  includes owned Syslog frame storage, whole HTTP and Prometheus response bodies and the credits of
-  the batches client producers send. The `emitters` figure includes OTLP export request storage and
-  the deliveries client consumers have not settled. `DESCRIBE CLUSTER` and `SHOW NODES` show the
-  same figures for every live node, each read when the command asks that node. See [Bounds and
-  deadlines](connector-contract.md#bounds-and-deadlines).
-- `nervix_graph_node_private_state_bytes` and `nervix_graph_node_shared_state_input_bytes` show
-  which graph steps retain state on each server. Use these when the `state` line grows. Private
-  bytes identify the state structures and allocations each step owns. Shared bytes identify how much
-  input the step keeps alive.
+  and the `sessions`, `runs` and `guests` lines show what inferencers and WASM guests hold.
+  The lines overlap where holders share a batch and need not add up to the total.
+  The `ingest` figure includes owned Syslog frame storage, whole HTTP and Prometheus response
+  bodies and the credits of the batches client producers send. The `emitters` figure includes OTLP
+  export request storage and the deliveries client consumers have not settled.
+  `DESCRIBE CLUSTER` and `SHOW NODES` show the same figures for every live node, each read when the
+  command asks that node. See [Bounds and deadlines](connector-contract.md#bounds-and-deadlines).
+- `nervix_graph_node_private_state_bytes` and `nervix_graph_node_shared_state_input_bytes`
+  show which graph steps retain state on each server. Use these when the `state` line grows.
+  Private bytes identify the state structures and allocations each step owns. Shared bytes
+  identify how much input the step keeps alive.
 - `nervix_jemalloc_allocated_bytes`, `nervix_jemalloc_active_bytes`, and
   `nervix_jemalloc_resident_bytes` show process-memory pressure from every workload on the node. The
   server's C libraries allocate through the same allocator, so the models ONNX Runtime loads are in
   these figures, and the memory-pressure watermarks compare against a total that holds them. Memory
   the process maps itself, such as a WASM guest's linear memory and thread stacks, is not.
-- `nervix_inferencer_session_bytes`, `nervix_inferencer_run_bytes` and `nervix_inferencer_sessions`
-  show how much of that memory the sessions each inferencer's branches run and its runs in progress
-  take, and how many sessions they run. See [What A Model Session
-  Holds](#what-a-model-session-holds).
+- `nervix_inferencer_session_bytes`, `nervix_inferencer_run_bytes` and
+  `nervix_inferencer_sessions` show how much of that memory the sessions each inferencer's branches
+  run and its runs in progress take, and how many sessions they run. See
+  [What A Model Session Holds](#what-a-model-session-holds).
 - `nervix_branches` counts live branches per domain, parametrizer, and physical node.
 - `nervix_branch_evictions_total` shows LRU pressure and TTL churn through its `reason` label.
 - Sustained high `nervix_relay_buffer_len` percentiles show branches whose readers are behind: each
   observation is what one branch's part holds on the relay's owner. The `partition` label names the
   partition of a partitioned relay.
 - High `nervix_delivery_latency_seconds` percentiles show downstream lag between graph nodes.
-- `DESCRIBE RELAY <relay> WHERE (...)` confirms whether one branch-local relay exists and reports
-  its buffer metrics when available.
+- `DESCRIBE RELAY <relay> WHERE (...)` confirms whether one branch-local relay exists and
+  reports its buffer metrics when available.
 - `DESCRIBE INGESTOR <name>` reports `memory-backpressure: active|inactive`.
 
 Prometheus does not currently expose branch-creation counters, deduplication entry counts, or

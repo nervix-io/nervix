@@ -469,7 +469,7 @@ redelivered input does.
 | Authority boundary | Failure before it | Failure after it |
 | --- | --- | --- |
 | A reset's `Publishing` schedule is applied | The previous lifetime stays authoritative; the owner restores the branch tasks it stopped | The new generation is authoritative and cannot be rolled back; the scope stays fenced until the same request reaches `Ready` |
-| A reset's `Ready` schedule is applied | The reset is committed but not usable, and input of the scope is refused | The new lifetime is usable and the scope reopens |
+| A reset's `Ready` schedule is applied | The reset is committed but not usable, and input of the scope waits in its relays | The new lifetime is usable and the scope reopens |
 | A recovery attempt is recorded | Nothing is spent; the next refusal raises the lifetime again | The attempt is spent whatever the reset achieves |
 | A forced recovery schedule is published | Every checkpoint stays where it was, and the next recovery prepares again | The new owner continues in the new generation from the checkpoints it staged, or without state when its preparation failed |
 | A binding change is published | The previous binding and its checkpoints stay current | Every branch starts the new binding without guest state |
@@ -632,15 +632,16 @@ request reference with a different scope or reason is rejected.
    into such a relay owned by another node before that owner
    ([Data-Plane Concurrency](data-plane-concurrency.md#dispatch-gate-engagement)).
 2. **Prepare.** The owner stops each selected branch at its callback boundary through the
-   processor's command lane. Accepted input drains first, and completed callbacks with their
-   buffered output are finalized once through the ordinary output, checkpoint, and acknowledgement
-   paths. Work suspended on a materialized dependency is discarded and negatively acknowledged, and
-   the old timeout handles are cancelled. The owner then creates a fresh instance for every selected
-   branch, initializes it without `nervix_load_state`, and keeps its first save in memory. A failure
-   here restores the stopped branch tasks and releases the gate; nothing durable has changed. The
-   preparation runs on a task of its own beside the processor's unit, so the unit keeps taking the
-   input of the branches outside the scope and answering its other commands while it runs ([Control
-   Commands Beside Data Work](./data-plane-concurrency.md#control-commands-beside-data-work)).
+   processor's command lane. A selected branch first runs the input that already waits for it, and
+   completed callbacks with their buffered output are finalized once through the ordinary output,
+   checkpoint, and acknowledgement paths. Work suspended on a materialized dependency is discarded
+   and negatively acknowledged, and the old timeout handles are cancelled. The owner then creates a
+   fresh instance for every selected branch, initializes it without `nervix_load_state`, and keeps
+   its first save in memory. A failure here restores the stopped branch tasks and releases the gate;
+   nothing durable has changed. The preparation runs on a task of its own beside the processor's
+   unit, so the unit keeps taking the input of the branches outside the scope and answering its
+   other commands while it runs ([Control Commands Beside Data
+   Work](./data-plane-concurrency.md#control-commands-beside-data-work)).
 3. **Publishing.** The leader commits the schedule that advances the selected generation and records
    the reset with its request, scope, reason, and the `Publishing` phase. Only the runs that hold the
    gate can activate it, so the commit is refused once one of them ended or the record of a unit of
@@ -655,12 +656,12 @@ request reference with a different scope or reason is rejected.
 5. **Ready.** The leader commits the same reset as `Ready`, every live node applies it while the
    scope is still gated, and the gate is released.
 
-From `Publishing` until `Ready`, the owner negatively acknowledges every input of the selected
-scope, so an ingestor with acknowledgements redelivers it into the new lifetime; sibling branches run.
-A restart, a leader change, or an owner recovery reads the published phase and keeps the scope
-fenced. A reset does not touch the domain clock: it changes no lifecycle generation, mapping,
-authority, or frontier, and no deadline armed by the replaced instance fires in the new lifetime.
-See [Execution-Time Snapshots](./domain-clock.md#execution-time-snapshots).
+From `Publishing` until `Ready`, input of the selected scope waits in the processor's input relays,
+and the new lifetime runs it; sibling branches run. A restart, a leader change, or an owner recovery
+reads the published phase and keeps the scope fenced. A reset does not touch the domain clock: it
+changes no lifecycle generation, mapping, authority, or frontier, and no deadline armed by the
+replaced instance fires in the new lifetime. See [Execution-Time
+Snapshots](./domain-clock.md#execution-time-snapshots).
 
 ### Failure And Retry
 

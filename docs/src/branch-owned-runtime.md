@@ -17,15 +17,14 @@ scheduler can place the units that serve a partition on different cluster nodes.
 [Partitioned Branches](partitioned-branches.md) describes how keys are divided into partitions and
 how each partition runs.
 
-A change of a direct parametrizer's partition count keeps one partition holding each branch at
-every moment while keys move. A key the new count places elsewhere stays with the unit that held it
-until the unit of its new partition claims it, and the parametrizer's epoch keeps its transition
-while any unit still holds, claims or parks a key outside its partition. The leader retires the
-transition as soon as the nodes that run the parametrizer's keyed units answer that none does, as
-[Changing The Partition Count](relay.md#changing-the-partition-count) describes. The owner of each
-partition then drops everything it kept for the transition. [Partition
-transitions and key claims](data-plane-concurrency.md#partition-transitions-and-key-claims)
-describes how a key moves.
+A change of a direct parametrizer's partition count keeps one partition holding each branch at every
+moment while keys move. A key the new count places elsewhere stays with the unit that held it until
+the unit of its new partition claims it, and the parametrizer's epoch keeps its transition while any
+unit still holds or claims a key outside its partition or has input waiting for one. The leader
+retires the transition as soon as the nodes that run the parametrizer's keyed units answer that none
+does, as [Changing The Partition Count](relay.md#changing-the-partition-count) describes. The owner
+of each partition then drops everything it kept for the transition. [Partition transitions and key
+claims](data-plane-concurrency.md#partition-transitions-and-key-claims) describes how a key moves.
 
 The partition's owner tells every node that follows the partition about each branch it creates or
 removes, and it answers the request that caused the change only after that. A node that misses such
