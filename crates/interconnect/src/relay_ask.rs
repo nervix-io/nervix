@@ -21,7 +21,7 @@ use std::mem::size_of;
 use arch_into::ArchInto as _;
 use error_stack::Report;
 use meticulous::OptionExt as _;
-use nervix_execution::{Attempt, Cancellation, ChargedBytes, Reservation};
+use nervix_execution::{Attempt, BufferLimitExceeded, Cancellation, ChargedBytes, Reservation};
 use nervix_models::{
     ClusterNodeName, DomainName, RelayName, RemoteAckRegistration, RemoteAckTiming,
     RemoteRuntimeRecordMetadata,
@@ -97,6 +97,11 @@ impl RelayAskWriter {
     /// One attempt at writing the ask that `metadata` describes and `body` carries, with its
     /// request under `charge`. A request that outgrows the charge while its class has no room hands
     /// the description back with the charge it needs.
+    ///
+    /// The request describes every row of the batch: when it was ingested, and where its
+    /// acknowledgement goes. A batch of very many small rows therefore outgrows what this node
+    /// encodes for one relay operation long before its body does. Such a batch fails with
+    /// [`TransportError::RelayRowDescriptions`], and its sender asks for a part of it instead.
     pub fn write(
         self,
         delivery: RelayDelivery,
@@ -128,6 +133,10 @@ impl RelayAskWriter {
                 request,
                 body,
             })),
+            Attempt::Finished(Err(error)) if error.contains::<BufferLimitExceeded>() => {
+                let refusal = TransportError::RelayRowDescriptions { limit: self.limit };
+                Attempt::Finished(Err(error.change_context(refusal)))
+            }
             Attempt::Finished(Err(error)) => Attempt::Finished(Err(error)),
             Attempt::Short { input, needed } => Attempt::Short {
                 input: input.metadata,

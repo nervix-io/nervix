@@ -102,20 +102,31 @@ impl DeliveringNode {
         Self::start_with(Executor::default()).await
     }
 
-    /// The node over `executor`, which admits everything its deliveries hold.
+    /// The node over `executor`, which admits everything its deliveries hold. Its transport has an
+    /// executor of its own, so nothing but that memory bounds a delivery.
     pub(in crate::runtime) async fn start_with(executor: Executor) -> Self {
+        Self::start_over(executor, Executor::default(), TransportOptions::default()).await
+    }
+
+    /// The node over `executor` alone, as in production, whose transport runs under `options`.
+    pub(in crate::runtime) async fn start_under(
+        executor: Executor,
+        options: TransportOptions,
+    ) -> Self {
+        Self::start_over(executor.clone(), executor, options).await
+    }
+
+    async fn start_over(
+        deliveries: Executor,
+        transporting: Executor,
+        options: TransportOptions,
+    ) -> Self {
         let authority = TestCertificateAuthority::generate();
         let name = named::<ClusterNodeName>("node-1");
         let (transport, mut received) = authority
-            .interconnect_at(
-                "test",
-                &name,
-                loopback(),
-                TransportOptions::default(),
-                Executor::default(),
-            )
+            .interconnect_at("test", &name, loopback(), options, transporting)
             .await;
-        let runtime = Runtime::with_executor(executor);
+        let runtime = Runtime::with_executor(deliveries);
         attach_loopback_cluster_over(&runtime, &name, transport).await;
         let dispatcher = runtime
             .inner
@@ -146,10 +157,20 @@ impl DeliveringNode {
         receiver: &ClusterNodeName,
         options: TransportOptions,
     ) -> ReceivingRun {
+        self.run_over(receiver, Executor::default(), options).await
+    }
+
+    /// Starts a run of the node `receiver` as [`Self::run_of`] does, over `executor`.
+    pub(in crate::runtime) async fn run_over(
+        &self,
+        receiver: &ClusterNodeName,
+        executor: Executor,
+        options: TransportOptions,
+    ) -> ReceivingRun {
         let sending = &self.dispatcher.interconnect;
         let (transport, received) = self
             .authority
-            .interconnect_at("test", receiver, loopback(), options, Executor::default())
+            .interconnect_at("test", receiver, loopback(), options, executor)
             .await;
         transport.register_outbound_target(
             sending.node_id().clone(),
@@ -220,6 +241,14 @@ impl DeliveringNode {
                 self.relay_memory()
             )
         });
+    }
+}
+
+impl TakenBatch {
+    /// Decides to admit the batch without telling its sender, and says whether the batch was still
+    /// there to admit.
+    pub(in crate::runtime) fn decide(self) -> RelayAdmissionDecision {
+        self.admission.admit()
     }
 }
 

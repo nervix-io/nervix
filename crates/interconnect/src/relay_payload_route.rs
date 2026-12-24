@@ -68,7 +68,7 @@ pub enum RelayPayloadRoute {
 }
 
 impl RelayPayloadRoute {
-    /// The route of the slice that starts `rows` records into this payload. A slice keeps the
+    /// The route of the part that starts `rows` records into this payload. A part keeps the
     /// positions its records have in the whole batch. `None` when a position leaves its range.
     pub fn at_offset(&self, rows: u64) -> Option<Self> {
         match self {

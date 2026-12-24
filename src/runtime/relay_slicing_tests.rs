@@ -3,8 +3,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Focused tests of a delivery that its receiver takes in parts, holds back, leaves
-//!   undecided or never answers, of deliveries that compete for relay memory, and of a delivery that
-//!   is dropped in the middle of an ask.
+//!   undecided or never answers, of a batch its own node does not write at once, of deliveries that
+//!   compete for relay memory, and of a delivery that is dropped in the middle of an ask.
 //! - **Depends on.** Production transports between two nodes over loopback and the runtime's
 //!   fixtures.
 //! - **Must not know.** Relay graphs, placement or connector behavior.
@@ -17,7 +17,7 @@
 use std::{pin::pin, time::Duration};
 
 use futures_util::FutureExt as _;
-use nervix_execution::OperationLimits;
+use nervix_execution::{ExecutionConfig, Executor, OperationLimits};
 use nervix_interconnect::{
     ConnectionDirection, PeerReceiveSettings, RelayGrantRefusal, RelayPayload, TransportOptions,
 };
@@ -164,6 +164,81 @@ async fn a_delivery_above_the_whole_relay_memory_arrives_in_parts() {
         assert_eq!(answer.wait().await, AckOutcome::Ack);
     }
     assert_eq!(node.relay_memory(), 0);
+    run.stop().await;
+}
+
+/// A node that writes no more than 64 KiB for one relay operation.
+fn writing_little() -> Executor {
+    Executor::new(ExecutionConfig {
+        limits: OperationLimits {
+            relay_encoded_bytes: ByteUnit::Kibibyte(64),
+            ..OperationLimits::default()
+        },
+        ..ExecutionConfig::default()
+    })
+    .expect("a smaller relay operation fits the default budgets")
+}
+
+/// A batch that is longer encoded than its own node writes for one relay operation goes in parts
+/// the node writes, whatever its receiver would take at once.
+#[nervix_primitives::test]
+async fn a_batch_longer_than_its_node_writes_at_once_arrives_in_parts() {
+    let node = DeliveringNode::start_under(writing_little(), TransportOptions::default()).await;
+    let receiver = named("node-2");
+    let mut run = node.run_of(&receiver, TransportOptions::default()).await;
+    // Two rows of 24 KiB fit the limit together, and four of them do not.
+    let batch = LeavingBatch::unanswered(4, 24 * 1024);
+    let slot = RelayOutboundSlot::new();
+
+    let taking = async { [run.admit_next().await, run.admit_next().await] };
+    let (end, parts) = timeout(HANG_GUARD, async {
+        tokio::join!(node.deliver(&receiver, &slot, &batch), taking)
+    })
+    .await
+    .expect("the receiver takes both parts");
+    assert!(matches!(end, DeliveryEnd::Admitted), "{end:?}");
+    assert_eq!(
+        parts.map(|part| (part.delivery.sequence, part.metadata.len())),
+        [(0, 2), (1, 2)]
+    );
+    assert_eq!(node.relay_memory(), 0);
+    run.stop().await;
+}
+
+/// A single row that is longer encoded than its node writes at once has no smaller part, so its
+/// delivery fails. It asked the receiver for nothing, and the channel's next batch has its position.
+#[nervix_primitives::test]
+async fn a_row_longer_than_its_node_writes_at_once_fails_and_leaves_its_position() {
+    let node = DeliveringNode::start_under(writing_little(), TransportOptions::default()).await;
+    let receiver = named("node-2");
+    let mut run = node.run_of(&receiver, TransportOptions::default()).await;
+    let slot = RelayOutboundSlot::new();
+
+    let end = node
+        .deliver(&receiver, &slot, &LeavingBatch::unanswered(2, 96 * 1024))
+        .await;
+    let (admitted, error) = undelivered(end);
+    assert_eq!(admitted, 0);
+    assert!(
+        matches!(
+            error.current_context(),
+            RemoteDispatchError::ExceedsEncodedLimit { target } if *target == receiver
+        ),
+        "{error:?}"
+    );
+    assert_eq!(node.relay_memory(), 0);
+
+    let small = LeavingBatch::unanswered(1, 1024);
+    let (end, next) = timeout(HANG_GUARD, async {
+        tokio::join!(node.deliver(&receiver, &slot, &small), run.admit_next())
+    })
+    .await
+    .expect("the receiver takes the next batch");
+    assert!(matches!(end, DeliveryEnd::Admitted), "{end:?}");
+    assert_eq!(
+        next.delivery.sequence, 0,
+        "the refused row used no position"
+    );
     run.stop().await;
 }
 

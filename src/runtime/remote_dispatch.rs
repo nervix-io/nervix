@@ -106,12 +106,9 @@ pub(super) const REMOTE_RELAY_TOTAL_TIMEOUT: Duration =
 pub(super) enum AskEnd {
     /// The receiver admitted the rows.
     Admitted,
-    /// The receiver takes batches only within `bounds`, which these rows exceed. It holds nothing of
-    /// them, and the ask's position on the channel is unused.
-    Smaller {
-        bounds: nervix_models::PeerReceiveBounds,
-        error: Report<RemoteDispatchError>,
-    },
+    /// The ask is too large as a whole for its receiver, and the error says in what. The receiver
+    /// holds nothing of the rows, and the ask's position on the channel is unused.
+    Smaller(Report<RemoteDispatchError>),
     /// The receiver has no room, or nothing of the ask reached it. It holds nothing of the rows, and
     /// the ask's position on the channel is unused.
     HeldBack {
@@ -187,6 +184,26 @@ pub(super) enum RemoteDispatchError {
     },
     #[error("one relay row exceeds node '{target}' receive bounds")]
     RowAboveReceiveBounds { target: ClusterNodeName },
+    /// The request that asks the receiver for room describes every row of the batch, and it is one
+    /// message of the node `limited_by`, the sender or the receiver, whose limit it outgrew.
+    #[error(
+        "the rows of a relay batch for node '{target}' take more to describe than node \
+         '{limited_by}' allows in one message"
+    )]
+    DescriptionLimit {
+        target: ClusterNodeName,
+        limited_by: ClusterNodeName,
+    },
+    /// One row's request also names the batch, its branch key included, so a single row can outgrow
+    /// a node's limit.
+    #[error(
+        "one relay row for node '{target}' takes more to describe than node '{limited_by}' allows \
+         in one message"
+    )]
+    RowAboveDescriptionLimit {
+        target: ClusterNodeName,
+        limited_by: ClusterNodeName,
+    },
     #[error("remote correlation identity space is exhausted")]
     CorrelationIdentityExhausted,
     /// This node's runtime stopped, and with it the owner of what remote deliveries wait for.
@@ -194,6 +211,9 @@ pub(super) enum RemoteDispatchError {
     CorrelationOwnerEnded,
     #[error("failed to encode a relay batch for node '{target}'")]
     Encoding { target: ClusterNodeName },
+    /// The encoded batch outgrew what this node writes for one relay operation.
+    #[error("a relay batch for node '{target}' is longer encoded than this node writes at once")]
+    ExceedsEncodedLimit { target: ClusterNodeName },
     /// The records, the encoded batch and the encoded request of one ask exceed the node's whole
     /// relay memory, so no wait makes room for them.
     #[error("a relay batch for node '{target}' takes more relay memory than this node has")]
@@ -286,9 +306,12 @@ impl RemoteDispatchError {
             Self::Unreached { .. } | Self::Unadmitted { .. } | Self::BranchEvicted { .. } => true,
             Self::ReceiveBounds { .. }
             | Self::RowAboveReceiveBounds { .. }
+            | Self::DescriptionLimit { .. }
+            | Self::RowAboveDescriptionLimit { .. }
             | Self::CorrelationIdentityExhausted
             | Self::CorrelationOwnerEnded
             | Self::Encoding { .. }
+            | Self::ExceedsEncodedLimit { .. }
             | Self::ExceedsRelayMemory { .. }
             | Self::AdmissionRejected { .. }
             | Self::BodyInterrupted { .. }
@@ -306,6 +329,37 @@ impl RemoteDispatchError {
             | Self::Send { .. }
             | Self::RuntimeStopped { .. } => false,
         }
+    }
+
+    /// What `refusal`, the answer of `target` to an ask, says about the size of what it was asked
+    /// to take, or `None` when it refuses the ask for another reason.
+    fn too_large(refusal: &TransportError, target: &ClusterNodeName) -> Option<Self> {
+        match refusal {
+            TransportError::RelayBoundsRefused(bounds) => Some(Self::ReceiveBounds {
+                target: target.clone(),
+                bounds: *bounds,
+            }),
+            TransportError::RelayGrantRefused(RelayGrantRefusal::RowDescriptions) => {
+                Some(Self::DescriptionLimit {
+                    target: target.clone(),
+                    limited_by: target.clone(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether rows that an ask failed for can go in smaller parts: the ask as a whole was too large
+    /// for one of the two nodes, and the receiver holds nothing of it, so the first part takes its
+    /// position on the channel.
+    pub(super) fn asks_for_parts(&self) -> bool {
+        matches!(
+            self,
+            Self::ReceiveBounds { .. }
+                | Self::DescriptionLimit { .. }
+                | Self::ExceedsEncodedLimit { .. }
+                | Self::ExceedsRelayMemory { .. }
+        )
     }
 
     /// Whether membership removed the receiver of the delivery `report` describes before the
@@ -1243,19 +1297,17 @@ fn judge_failed_send(
 ) -> FailedSend {
     let target = node.clone();
     let sequence = position.sequence;
-    let failure = match error.current_context() {
-        TransportError::RelayBoundsRefused(bounds) => {
-            let bounds = *bounds;
-            if progress.may_be_held() {
-                let context = RemoteDispatchError::Send { target };
-                return FailedSend::Over(SendEnd::Failed(error.change_context(context)));
-            }
-            let context = RemoteDispatchError::ReceiveBounds { target, bounds };
-            return FailedSend::Over(SendEnd::NothingHeld(AskEnd::Smaller {
-                bounds,
-                error: error.change_context(context),
-            }));
+    if let Some(too_large) = RemoteDispatchError::too_large(error.current_context(), node) {
+        // The refusal answers for the send that met it. An earlier one that reached the receiver may
+        // still hold the position, so what became of that one is learned before a part is asked for.
+        if progress.may_be_held() {
+            let context = RemoteDispatchError::Send { target };
+            return FailedSend::Over(SendEnd::Failed(error.change_context(context)));
         }
+        let refusal = error.change_context(too_large);
+        return FailedSend::Over(SendEnd::NothingHeld(AskEnd::Smaller(refusal)));
+    }
+    let failure = match error.current_context() {
         TransportError::RelayBodyInterrupted | TransportError::RelayCancelled
             if progress.earlier_run_may_have_admitted() =>
         {

@@ -1018,10 +1018,20 @@ impl TransportState {
                 "the grant's declared wait overflows the clock".to_string(),
             ))
         })?;
-        let declared = declared_length(
-            request.headers(),
-            self.executor.limits().relay_encoded_bytes.as_u64(),
-        )?;
+        let declared = declared_bytes(request.headers())?;
+        let limit = self.executor.limits().relay_encoded_bytes.as_u64();
+        if declared > limit {
+            // The answer goes out before the rest of the request comes in, and the request is
+            // dropped unread. The delivery leaves no attempt here, so the batch's first part takes
+            // its position.
+            debug!(
+                declared,
+                limit, "relay grant refused: its request is too long to read"
+            );
+            return self
+                .refuse_relay_grant(respond, RelayGrantRefusal::RowDescriptions)
+                .await;
+        }
         let reading = nervix_primitives::declare_timer!(
             deadline,
             "Bounds the wait by the operation's deadline",

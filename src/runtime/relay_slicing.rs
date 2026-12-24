@@ -1,4 +1,4 @@
-//! Delivering one relay batch to one other node, whole or in as many parts as that node takes.
+//! Delivering one relay batch to one other node, whole or in as many parts as the two nodes take.
 //!
 //! Layer: data plane.
 //!
@@ -22,10 +22,11 @@
 
 use error_stack::Report;
 use meticulous::ResultExt as _;
-use nervix_interconnect::{RelayDelivery, RelaySliceCursor};
+use nervix_interconnect::RelayDelivery;
 use nervix_models::ClusterNodeName;
 use nervix_primitives::time::Instant;
 use nervix_recovery::Discarded as _;
+use nervix_relay_slicing::{RelayPartFit, RelaySliceCursor};
 
 use super::{
     relay_ask::{AskedRows, OutboundBatch, PreparedAsk},
@@ -102,9 +103,10 @@ impl OutboundDelivery<'_> {
 impl RemoteDispatcher {
     /// Delivers a batch to one other node. The caller has the turn on the delivery's channel.
     ///
-    /// The delivery asks for the whole batch first. A receiver that takes less at once gets the rows
-    /// in parts, each of which is an ask of its own with its own position on the channel, and the
-    /// rows it admitted stay admitted whatever becomes of the rest.
+    /// The delivery asks for the whole batch first. A batch that is too much at once goes in parts:
+    /// for the receiver, which takes, keeps and reads about so many rows, or for this node, which
+    /// writes and describes them. Each part is an ask of its own with its own position on the
+    /// channel, and the rows the receiver admitted stay admitted whatever becomes of the rest.
     pub(super) async fn deliver(&self, delivery: OutboundDelivery<'_>) -> DeliveryEnd {
         let mut under_way = DeliveryUnderWay::begin(self, delivery);
         #[cfg(feature = "testing")]
@@ -164,24 +166,26 @@ impl<'a> DeliveryUnderWay<'a> {
         let prepared = match self.prepare(&asked).await {
             Ok(prepared) => prepared,
             Err(error) => {
-                let too_large = matches!(
-                    error.current_context(),
-                    RemoteDispatchError::ExceedsRelayMemory { .. }
-                );
-                if too_large && self.cursor.shrink() {
-                    return Ok(Progress::GoesOn);
+                if !error.current_context().asks_for_parts() {
+                    return Err(error);
                 }
-                return Err(error);
+                self.ask_for_fewer(error)?;
+                return Ok(Progress::GoesOn);
             }
         };
         let body_bytes = prepared.body_bytes();
-        if let Some(bounds) = self.cursor.receive_bounds()
-            && u64::try_from(body_bytes).assured("the length of a body in memory fits in u64")
-                > bounds.relay_batch_bytes.get()
-        {
-            prepared.take_back();
-            self.cut()?;
-            return Ok(Progress::GoesOn);
+        let encoded =
+            u64::try_from(body_bytes).assured("the length of a body in memory fits in u64");
+        match self.cursor.fit_body(encoded) {
+            RelayPartFit::Fits => {}
+            RelayPartFit::Cut => {
+                prepared.take_back();
+                return Ok(Progress::GoesOn);
+            }
+            RelayPartFit::RowTooLarge => {
+                prepared.take_back();
+                return Err(Report::new(self.row_above_receive_bounds()));
+            }
         }
         // The ask has the position from here on.
         self.unused.disarm();
@@ -209,17 +213,10 @@ impl<'a> DeliveryUnderWay<'a> {
                     RelaySendAttempts::new(self.delivery.deadline, self.delivery.batch.timing);
                 Ok(Progress::GoesOn)
             }
-            AskEnd::Smaller { bounds, error } => {
+            AskEnd::Smaller(refusal) => {
                 self.unused.retain(self.position);
                 self.given_back = true;
-                if self.cursor.total_rows() == 0 {
-                    return Err(error);
-                }
-                self.cursor.refuse(bounds);
-                // The bounds describe the encoded batch and its rows once decoded. A receiver that
-                // refuses rows within both has no room for what it keeps beside them, so every
-                // refusal asks for fewer.
-                self.cut()?;
+                self.ask_for_fewer(refusal)?;
                 Ok(Progress::GoesOn)
             }
             AskEnd::HeldBack { failure, error } => {
@@ -269,22 +266,51 @@ impl<'a> DeliveryUnderWay<'a> {
                 self.cursor.admitted_rows(),
                 self.cursor.part_rows(),
             );
-            let Some(bounds) = self.cursor.receive_bounds() else {
-                return Ok(asked);
-            };
-            if asked.decoded_bytes() <= bounds.relay_decoded_bytes.get() {
-                return Ok(asked);
+            match self.cursor.fit_decoded(asked.decoded_bytes()) {
+                RelayPartFit::Fits => return Ok(asked),
+                RelayPartFit::Cut => {}
+                RelayPartFit::RowTooLarge => {
+                    return Err(Report::new(self.row_above_receive_bounds()));
+                }
             }
-            self.cut()?;
         }
     }
 
-    /// Names fewer rows from the next ask on. A single row that its receiver does not take cannot be
-    /// delivered.
-    fn cut(&mut self) -> Result<(), Report<RemoteDispatchError>> {
+    /// Names fewer rows from the next ask on, because the last one was too large as a whole, as
+    /// `refusal` says. A single row has no smaller part, so it cannot be delivered.
+    ///
+    /// The bounds that a receiver names judge every later part before it is asked for. They describe
+    /// the encoded batch and its rows once decoded. A receiver that refuses rows within both has no
+    /// room for what it keeps beside them, so every refusal asks for fewer.
+    fn ask_for_fewer(
+        &mut self,
+        refusal: Report<RemoteDispatchError>,
+    ) -> Result<(), Report<RemoteDispatchError>> {
+        if let RemoteDispatchError::ReceiveBounds { bounds, .. } = refusal.current_context() {
+            self.cursor.refuse(*bounds);
+        }
         if self.cursor.shrink() {
             return Ok(());
         }
+        if self.cursor.total_rows() == 0 {
+            return Err(refusal);
+        }
+        let row_too_large = match refusal.current_context() {
+            RemoteDispatchError::ReceiveBounds { .. } => self.row_above_receive_bounds(),
+            RemoteDispatchError::DescriptionLimit { target, limited_by } => {
+                RemoteDispatchError::RowAboveDescriptionLimit {
+                    target: target.clone(),
+                    limited_by: limited_by.clone(),
+                }
+            }
+            // What this node could not write or keep for the whole batch, it cannot for one row.
+            _ => return Err(refusal),
+        };
+        Err(refusal.change_context(row_too_large))
+    }
+
+    /// Why a delivery ends that came down to one row above what its receiver takes at once.
+    fn row_above_receive_bounds(&self) -> RemoteDispatchError {
         #[cfg(feature = "testing")]
         self.dispatcher
             .fault_injection
@@ -294,9 +320,9 @@ impl<'a> DeliveryUnderWay<'a> {
                 self.position,
                 self.cursor.total_rows(),
             );
-        Err(Report::new(RemoteDispatchError::RowAboveReceiveBounds {
+        RemoteDispatchError::RowAboveReceiveBounds {
             target: self.delivery.node.clone(),
-        }))
+        }
     }
 
     /// Prepares the ask for the rows `asked`, for as long as the delivery can go on.
@@ -394,3 +420,7 @@ impl<'a> DeliveryUnderWay<'a> {
 #[cfg(test)]
 #[path = "relay_slicing_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "relay_slicing_description_tests.rs"]
+mod description_tests;

@@ -3280,8 +3280,11 @@ positions have all used up their identities ends it, with `CorrelationIdentityEx
 that ended with its runtime, with `CorrelationOwnerEnded`. An ask waits for relay memory as one
 charge for its records, its encoded batch and its encoded request, because that lack of room is
 temporary. Rows that take more than the node's whole relay budget report `ExceedsRelayMemory`, with
-the budget's typed `AdmissionError` beneath it, and the delivery asks for fewer of them, so only a
-single row that large fails. A receiver that cannot issue a relay grant answers with a typed
+the budget's typed `AdmissionError` beneath it. Rows that are longer encoded than the node writes
+for one relay operation report `ExceedsEncodedLimit`, with the body's `EncodedPastLimit` beneath it.
+Rows that take more to describe than one of the two nodes allows one message report
+`DescriptionLimit`, which names that node. The delivery asks for fewer of them in each case, so only
+a single row that large fails. A receiver that cannot issue a relay grant answers with a typed
 `RelayGrantRefusal`, never an HTTP status, and the sender decides from the refusal's class, a method
 of the refusal, without reading any text. A grant request waits for the relay memory its reading,
 decoding and operation need, as one charge taken while the grant holds nothing of the budget, for as
@@ -3412,50 +3415,48 @@ the gate. An engagement that reaches a node whose runtime stopped, or that was s
 its relays when the runtime stopped, reports `EntityGateOperationError::RuntimeStopped` naming the
 domain; a peer receives it as a failed operation, not as a rejection of its identity or scope.
 
-A listing that arrives but names a
-branch key that does not decode is a failure of its own, distinct
+A listing that arrives but names a branch key that does not decode is a failure of its own, distinct
 from a failed request. A relay payload that does not decode is `RuntimeError::DecodeRemoteRelay`,
 naming the domain and relay, with the `RemoteRelayDecodeError` that says what the payload got wrong
 beneath it: no admission registration, a body that is not one Arrow section of the relay's schema,
 metadata or acknowledgement sidecars whose row count differs from the body's, acknowledgement
 registrations on a subscription fan-out, a branch key that does not decode, a key that lands in
 another partition than the one the payload names (`RemoteRelayDecodeError::Unit`, naming the
-addressed unit), or rows that do not assemble into a relay batch. A batch of a partitioned relay that
-names no concrete key has no partition: the producer refuses it with
-`RelayPartitionError::UnparametrizedBatchOfPartitionedRelay` and fails its record acknowledgements. The Arrow body, `BranchKeyError` or relay batch failure stays beneath
-that. An Arrow body that is not one canonical IPC stream framed within its own bytes is
-`ArrowBodyError::Framing`, naming the `IpcFramingDefect`: a message without its continuation
-marker, a stream cut inside a message, a negative length, metadata that is not an Arrow message, a
-column buffer outside its message's body, or bytes behind the end-of-stream marker. The decoder
-refuses it before it allocates or reads anything from a declared length, for a relay body and for
-an Arrow section of a sealed snapshot or a backup archive alike. A client batch names the same
-defects as the reason of its `Malformed` defect. A stream that is framed within its bytes and
-declares what Arrow's reader would panic on, a field type Nervix does not carry or a record batch
-at odds with its own schema, is refused by the same scan as `ArrowBodyError::Decode`, a defect of
-the body, before the reader reads it. Should the reader still panic on a body the scan admitted,
-that ends its decode job, and the decoder reports it as `ArrowBodyError::Decode` too rather than
-as work the node could not execute: decoding the same body again would panic again. On the
-encoding side, a writer whose output outgrows its carriage's limit before the body is complete is
-`ArrowBodyError::EncodedPastLimit`, carrying the bytes it reached and the limit, with Arrow's
-writer error beneath; any other writer failure stays `ArrowBodyError::Encode`. A processor state
-page owner decides on that variant alone to carry the rows in smaller bodies, and refuses a single
-row past the limit as `reply_too_large`. A decoded
-batch the local relay boundary refuses is the separate
-`RuntimeError::DispatchRemoteRelay`. Remote payload handling returns these as `error-stack`
-reports: the receiver logs the whole chain, and a payload it refused before admitting it is
-answered with the chain rendered as the reason.
-[Cluster Interconnect](./interconnect.md)
-defines the exchange forms, limits, deadlines, and relay acknowledgement boundaries. A receiver
-sends a record acknowledgement back until it is delivered, so none is lost between two live nodes.
-A record acknowledgement whose receiver leaves the cluster, or whose admitting receiver run ends,
-becomes an ordinary negative acknowledgement: the node that forwarded it fails it with a reason that
-names the receiver and which of the two ended it, and the ingestor retries the record as it retries
-any failed acknowledgement; see
-[Record Acknowledgements Follow The Receiver Run](./interconnect.md#record-acknowledgements-follow-the-receiver-run).
-Local interconnect transport, typed request, and streaming-handler failures carry reports through
-their callers. A layer that changes the failure's meaning adds context to the existing report, so
-the caller can still inspect the transport or producer cause. The HTTP/2 and rkyv boundary sends
-the classified remote result or its rejection text, rather than serializing the local cause chain.
+addressed unit), or rows that do not assemble into a relay batch. A batch of a partitioned relay
+that names no concrete key has no partition: the producer refuses it with
+`RelayPartitionError::UnparametrizedBatchOfPartitionedRelay` and fails its record acknowledgements.
+The Arrow body, `BranchKeyError` or relay batch failure stays beneath that. An Arrow body that is
+not one canonical IPC stream framed within its own bytes is `ArrowBodyError::Framing`, naming the
+`IpcFramingDefect`: a message without its continuation marker, a stream cut inside a message, a
+negative length, metadata that is not an Arrow message, a column buffer outside its message's body,
+or bytes behind the end-of-stream marker. The decoder refuses it before it allocates or reads
+anything from a declared length, for a relay body and for an Arrow section of a sealed snapshot or a
+backup archive alike. A client batch names the same defects as the reason of its `Malformed` defect.
+A stream that is framed within its bytes and declares what Arrow's reader would panic on, a field
+type Nervix does not carry or a record batch at odds with its own schema, is refused by the same
+scan as `ArrowBodyError::Decode`, a defect of the body, before the reader reads it. Should the
+reader still panic on a body the scan admitted, that ends its decode job, and the decoder reports it
+as `ArrowBodyError::Decode` too rather than as work the node could not execute: decoding the same
+body again would panic again. On the encoding side, a writer whose output outgrows its carriage's
+limit before the body is complete is `ArrowBodyError::EncodedPastLimit`, carrying the bytes it
+reached and the limit, with Arrow's writer error beneath; any other writer failure stays
+`ArrowBodyError::Encode`. A processor state page owner decides on that variant alone to carry the
+rows in smaller bodies, and refuses a single row past the limit as `reply_too_large`. A delivery to
+another node decides on it alone to ask for fewer rows. A decoded batch the local relay boundary
+refuses is the separate `RuntimeError::DispatchRemoteRelay`. Remote payload handling returns these
+as `error-stack` reports: the receiver logs the whole chain, and a payload it refused before
+admitting it is answered with the chain rendered as the reason. [Cluster
+Interconnect](./interconnect.md) defines the exchange forms, limits, deadlines, and relay
+acknowledgement boundaries. A receiver sends a record acknowledgement back until it is delivered, so
+none is lost between two live nodes. A record acknowledgement whose receiver leaves the cluster, or
+whose admitting receiver run ends, becomes an ordinary negative acknowledgement: the node that
+forwarded it fails it with a reason that names the receiver and which of the two ended it, and the
+ingestor retries the record as it retries any failed acknowledgement; see [Record Acknowledgements
+Follow The Receiver Run](./interconnect.md#record-acknowledgements-follow-the-receiver-run). Local
+interconnect transport, typed request, and streaming-handler failures carry reports through their
+callers. A layer that changes the failure's meaning adds context to the existing report, so the
+caller can still inspect the transport or producer cause. The HTTP/2 and rkyv boundary sends the
+classified remote result or its rejection text, rather than serializing the local cause chain.
 
 ```mermaid
 sequenceDiagram

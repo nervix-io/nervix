@@ -39,7 +39,7 @@ use nervix_execution::{
 };
 use nervix_interconnect::{
     RelayAsk, RelayAskWriter, RelayDelivery, RelayMetadata, RelayPayloadBranch, RelayPayloadRoute,
-    RelayTurn,
+    RelayTurn, TransportError,
 };
 use nervix_models::{RemoteAckTiming, RemoteRuntimeRecordMetadata};
 use nervix_primitives::sync::{Mutex, MutexGuard, StdWeak, blocking::OnceLock};
@@ -50,7 +50,7 @@ use super::{
     remote_dispatch::{RelayAdmissionUpdate, RemoteDispatchError},
     *,
 };
-use crate::runtime_schema::{RelayBodyWriter, batch_payload_bytes};
+use crate::runtime_schema::{ArrowBodyError, RelayBodyWriter, batch_payload_bytes};
 
 /// One batch on its way to one other node.
 #[derive(Clone, Copy)]
@@ -162,6 +162,8 @@ struct AskContent {
 
 /// What an ask is written from, beside its description.
 struct AskParts {
+    /// This node, whose limits the encoded batch and the request keep to.
+    asking: ClusterNodeName,
     target: ClusterNodeName,
     delivery: RelayDelivery,
     rows: Arc<RuntimeRecordBatch>,
@@ -450,6 +452,27 @@ impl AskParts {
             target: self.target.clone(),
         })
     }
+
+    /// The end of an ask whose batch was not encoded.
+    fn body_failed(&self, failure: Report<ArrowBodyError>) -> Report<RemoteDispatchError> {
+        let ArrowBodyError::EncodedPastLimit { .. } = failure.current_context() else {
+            return self.failed(failure);
+        };
+        failure.change_context(RemoteDispatchError::ExceedsEncodedLimit {
+            target: self.target.clone(),
+        })
+    }
+
+    /// The end of an ask whose request was not encoded.
+    fn request_failed(&self, failure: Report<TransportError>) -> Report<RemoteDispatchError> {
+        let TransportError::RelayRowDescriptions { .. } = failure.current_context() else {
+            return self.failed(failure);
+        };
+        failure.change_context(RemoteDispatchError::DescriptionLimit {
+            target: self.target.clone(),
+            limited_by: self.asking.clone(),
+        })
+    }
 }
 
 impl AskContent {
@@ -490,7 +513,7 @@ impl AskContent {
                         (request, StdArc::new(body.held_as(&parts.held)))
                     }
                     Attempt::Finished(Err(error)) => {
-                        return Attempt::Finished(Err(parts.failed(error)));
+                        return Attempt::Finished(Err(parts.body_failed(error)));
                     }
                     Attempt::Short { input: (), needed } => {
                         parts.need.body = needed;
@@ -520,7 +543,7 @@ impl AskContent {
                 drop(description);
                 Attempt::Finished(Ok(WrittenAsk { ask, body }))
             }
-            Attempt::Finished(Err(error)) => Attempt::Finished(Err(parts.failed(error))),
+            Attempt::Finished(Err(error)) => Attempt::Finished(Err(parts.request_failed(error))),
             Attempt::Short {
                 input: mut described,
                 needed,
@@ -632,9 +655,11 @@ impl RemoteDispatcher {
     /// last, in one charge for the records, the encoded batch and the encoded request, taken while
     /// the ask holds none.
     ///
-    /// Rows that take more relay memory than this node has altogether end the preparation as
-    /// [`RemoteDispatchError::ExceedsRelayMemory`]. Dropping the future gives everything back, and
-    /// the caller bounds the waits by that.
+    /// Rows whose ask is too large for this node end the preparation with an error that
+    /// [asks for parts](RemoteDispatchError::asks_for_parts): the ask takes more relay memory than
+    /// the node has altogether, or its encoded batch or its request outgrows what the node writes
+    /// for one relay operation. Dropping the future gives everything back, and the caller bounds the
+    /// waits by that.
     pub(super) async fn prepare_ask(
         &self,
         node: &ClusterNodeName,
@@ -815,6 +840,7 @@ impl RemoteDispatcher {
         Ok(AskContent {
             described: batch.described(asked, self.registration(admission.id())),
             parts: AskParts {
+                asking: self.local_node_id().clone(),
                 target: node.clone(),
                 delivery,
                 rows: asked.rows.clone(),
