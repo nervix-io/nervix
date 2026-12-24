@@ -2327,28 +2327,30 @@ mod tests {
             placement.clone(),
             timestamped_row(1).arrow_schema(),
         ));
-        let replica = ReplicatedMaterializedRelayState::bind(
-            &state,
-            StateReplicationRoles::new(Some(owner), vec![local.clone()], 0),
-            Some(&local),
-            2,
-        );
-        let installer = replica
-            .installer
-            .assured("a replica installs its owner's snapshots");
-        let persistence = replica.persistence;
+        let assign = |owner: &ClusterNodeName, replicas: Vec<ClusterNodeName>| {
+            ReplicatedMaterializedRelayState::bind(
+                &state,
+                StateReplicationRoles::new(Some(owner.clone()), replicas, 0),
+                Some(&local),
+                2,
+            )
+        };
+        let persistence = assign(&owner, vec![local.clone()]).persistence;
         let read = persistence.read().clone();
         let install = |lineage: CheckpointLineage, revision: u64| {
             let mut snapshot =
                 RestoredMaterializedSnapshot::from_captured_generation(&executor, read.capture());
             snapshot.lineage = lineage;
             snapshot.revision = revision;
-            installer
+            assign(&owner, vec![local.clone()])
+                .installer
+                .assured("a replica installs its owner's snapshots")
                 .install(snapshot)
                 .assured("a newer revision of the owner's rows is installed");
         };
         let first = CheckpointLineage::new(3);
         let later = CheckpointLineage::new(9);
+        let next_owner = CheckpointLineage::new(12);
         assert_eq!(read.persisted_lsm(), Some(0));
 
         install(first, 4);
@@ -2362,6 +2364,12 @@ mod tests {
         assert_eq!(persistence.unoffered_lsm(), None);
 
         placement.checkpoint_lineage.store(later);
+        assert!(
+            !persistence.is_dirty(),
+            "a replica's copy stays filed under the history it came from"
+        );
+        let originator = assign(&local, Vec::new()).originator;
+        assert!(originator.is_some(), "the node owns the rows from now on");
         assert_eq!(
             (read.persisted_lsm(), read.offered_lsm()),
             (Some(4), Some(4)),
@@ -2376,7 +2384,7 @@ mod tests {
         );
         persistence.record_offered();
 
-        install(later, 2);
+        install(next_owner, 2);
         assert_eq!(
             (read.persisted_lsm(), read.offered_lsm()),
             (None, None),
