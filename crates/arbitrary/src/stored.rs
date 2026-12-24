@@ -11,19 +11,19 @@ use std::convert::Infallible;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     BranchKeyFingerprint, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName,
-    CommandExecutionReference, DiscardedWork, DiscardedWorkKind, DomainClockAuthority,
-    DomainClockAuthorityRevision, DomainClockState, DomainConfig, DomainName, DomainPace,
-    DomainStartPoint, DomainState, DomainStatus, DomainStop, DomainStopCause, DomainStopEnding,
-    DomainStopReport, DomainStopping, DropReport, LicensingStopReason, Model, ModelName, NodeRef,
-    NodeSchedule, NodeStopReport, NodeUnitRef, OperatorStopRequest, OwnershipStateComponent,
-    OwnershipStateRecoveryOutcome, OwnershipStateReset, OwnershipStateResetCause,
-    OwnershipTransition, PlacementGroup, RecordGeneration, RequestedResourceVersion,
-    ResolvedParametrization, ResourceId, ResourceNodeState, ResourceNodeStatus, ResourceReplicaKey,
-    ResourceUpload, ResourceUploadIdentity, ResourceUploadKey, ResourceUploadState,
-    ResourceVersion, RestoreStateAuthority, ScheduledDomain, SchemaFingerprint, StopCutKind,
-    StopCuts, StopEnding, StopReport, StopRequestId, Timestamp, WaitLimit, WasmSavedStateRejection,
-    WasmStateRecoveryAdmission, WasmStateRecoveryOutcome, WasmStateResetPhase,
-    WasmStateResetReason, WasmStateResetScope,
+    ClusterStatus, CommandExecutionReference, DiscardedWork, DiscardedWorkKind,
+    DomainClockAuthority, DomainClockAuthorityRevision, DomainClockState, DomainConfig, DomainName,
+    DomainPace, DomainStartPoint, DomainState, DomainStatus, DomainStop, DomainStopCause,
+    DomainStopEnding, DomainStopReport, DomainStopping, DropReport, LicensingStopReason, Model,
+    ModelName, NodeGraphs, NodeRef, NodeSchedule, NodeStopReport, NodeUnitRef, OperatorStopRequest,
+    OwnershipStateComponent, OwnershipStateRecoveryOutcome, OwnershipStateReset,
+    OwnershipStateResetCause, OwnershipTransition, PlacementGroup, RecordGeneration, RefusedGraphs,
+    RequestedResourceVersion, ResolvedParametrization, ResourceId, ResourceNodeState,
+    ResourceNodeStatus, ResourceReplicaKey, ResourceUpload, ResourceUploadIdentity,
+    ResourceUploadKey, ResourceUploadState, ResourceVersion, RestoreStateAuthority,
+    ScheduledDomain, SchemaFingerprint, StopCutKind, StopCuts, StopEnding, StopReport,
+    StopRequestId, Timestamp, WaitLimit, WasmSavedStateRejection, WasmStateRecoveryAdmission,
+    WasmStateRecoveryOutcome, WasmStateResetPhase, WasmStateResetReason, WasmStateResetScope,
 };
 
 use crate::Arbitrary;
@@ -1097,6 +1097,33 @@ impl Arbitrary<'_> {
             DiscardedWorkKind::RelayMessages,
             DiscardedWorkKind::UnprocessedMessages,
         ])
+    }
+
+    /// What a cluster status says of any node: any revision loaded or none, and any newer revision
+    /// refused for any domain and reason, or none.
+    pub fn cluster_status(&mut self) -> ClusterStatus {
+        let node = self.cluster_node();
+        let loaded_revision = if self.entropy.flag() {
+            Some(self.entropy.any_u64())
+        } else {
+            None
+        };
+        let refused = if self.entropy.flag() {
+            Some(RefusedGraphs {
+                revision: self.entropy.any_u64(),
+                domain: self.name(),
+                reason: self.string(),
+            })
+        } else {
+            None
+        };
+        ClusterStatus {
+            node,
+            graphs: NodeGraphs {
+                loaded_revision,
+                refused,
+            },
+        }
     }
 
     /// How a stop of any domain ended, completed or enforced by any request, and what its teardown

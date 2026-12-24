@@ -11,14 +11,13 @@ use nervix_models::{
 use crate::{
     backup::{decode_backup_archive, encode_backup_archive},
     codec::{Decoder, EncodedUnion, Encoder, WireDecodeError, WireEncodeError, wire_enum},
+    command_reads::{decode_command_reads, encode_command_reads},
     command_reports::{decode_command_reports, encode_command_reports},
     common::{Diagnostic, LeaderRedirect, OutcomeOrigin},
-    resource::{decode_resource_description, encode_resource_description},
     restore::{decode_restore_report, encode_restore_report},
     transaction::{
-        decode_inspection, decode_operation_number, decode_preview_identity,
-        decode_transaction_status, encode_inspection, encode_operation_number,
-        encode_preview_identity, encode_transaction_status,
+        decode_operation_number, decode_preview_identity, decode_transaction_status,
+        encode_operation_number, encode_preview_identity, encode_transaction_status,
     },
     wire,
 };
@@ -358,6 +357,8 @@ pub struct CommandOutcome {
     pub stop_report: Option<Box<StopReport>>,
     /// What a statement that changes a state table changed, whether or not it finished.
     pub state_change: Option<Box<StateChangeReport>>,
+    /// What `SHOW CLUSTER STATUS` says of the node that answered it.
+    pub cluster_status: Option<Box<nervix_models::ClusterStatus>>,
 }
 
 impl CommandOutcome {
@@ -404,29 +405,7 @@ impl CommandOutcome {
             }
             None => None,
         };
-        let inspection = match &self.inspection {
-            Some(inspection) => Some(encode_inspection(encoder, inspection)?),
-            None => None,
-        };
-        let entity_labels = self
-            .entity_labels
-            .as_deref()
-            .map(|labels| crate::entity_labels::encode_entity_labels(labels, encoder))
-            .transpose()?;
-        let node_inspection = self
-            .node_inspection
-            .as_deref()
-            .map(|inspection| crate::node_inspection::encode(inspection, encoder))
-            .transpose()?;
-        let state = self
-            .state
-            .as_ref()
-            .map(|state| state.encode(encoder))
-            .transpose()?;
-        let resource = match &self.resource {
-            Some(description) => Some(encode_resource_description(encoder, description)?),
-            None => None,
-        };
+        let reads = encode_command_reads(encoder, self)?;
         let backup = match &self.backup {
             Some(archive) => Some(encode_backup_archive(encoder, archive)?),
             None => None,
@@ -448,16 +427,17 @@ impl CommandOutcome {
                 statements: Some(statements),
                 transaction,
                 transaction_admission,
-                inspection,
-                entity_labels,
-                node_inspection,
-                state,
-                resource,
+                inspection: reads.inspection,
+                entity_labels: reads.entity_labels,
+                node_inspection: reads.node_inspection,
+                state: reads.state,
+                resource: reads.resource,
                 backup,
                 restore,
                 drop_report: reports.drop_report,
                 stop_report: reports.stop_report,
                 state_change: reports.state_change,
+                cluster_status: reads.cluster_status,
             },
         ))
     }
@@ -506,28 +486,7 @@ impl CommandOutcome {
             }),
             None => None,
         };
-        let inspection = outcome
-            .inspection()
-            .map(|inspected| decode_inspection(decoder, inspected).map(Box::new))
-            .transpose()?;
-        let entity_labels = outcome
-            .entity_labels()
-            .map(|labels| crate::entity_labels::decode_entity_labels(decoder, labels).map(Box::new))
-            .transpose()?;
-        let node_inspection = outcome
-            .node_inspection()
-            .map(|inspection| crate::node_inspection::decode(decoder, inspection).map(Box::new))
-            .transpose()?;
-        let state = outcome
-            .state()
-            .map(|state| {
-                crate::StateInspection::decode(decoder, state, backing, limits).map(Box::new)
-            })
-            .transpose()?;
-        let resource = match outcome.resource() {
-            Some(description) => Some(Box::new(decode_resource_description(decoder, description)?)),
-            None => None,
-        };
+        let reads = decode_command_reads(decoder, outcome, backing, limits)?;
         let backup = match outcome.backup() {
             Some(archive) => Some(Box::new(decode_backup_archive(decoder, archive)?)),
             None => None,
@@ -546,16 +505,17 @@ impl CommandOutcome {
             statements,
             transaction,
             transaction_admission,
-            inspection,
-            entity_labels,
-            node_inspection,
-            state,
-            resource,
+            inspection: reads.inspection,
+            entity_labels: reads.entity_labels,
+            node_inspection: reads.node_inspection,
+            state: reads.state,
+            resource: reads.resource,
             backup,
             restore,
             drop_report: reports.drop_report,
             stop_report: reports.stop_report,
             state_change: reports.state_change,
+            cluster_status: reads.cluster_status,
         })
     }
 }
