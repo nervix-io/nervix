@@ -2063,6 +2063,13 @@ ingestor in `MODE NO ACK` loses its rows and an acknowledged ingestor delivers t
 [Ingestor loops while a delivery is held](./connector-contract.md#ingestor-loops-while-a-delivery-is-held)
 describes what a held delivery means for the ingestor that produced it.
 
+The parts of a batch share that one bound, because they go one after another within the batch's
+delivery. A receiver grants a part only while it has room for the watches of its rows, and the
+watches of earlier rows return their room as those rows are reported. A node with little relay
+memory therefore takes a batch of very many rows about as fast as it reports them, and the bound has
+to leave time for that. When it passes between two parts, the admitted ones stay delivered. Only
+the other rows fail, and an ingestor that reads the whole batch again repeats the admitted rows too.
+
 A receiver keeps a granted delivery's reservation until the runtime has taken the batch in, and a
 relay owner's runtime takes a batch in only once its buffer has room. Two relay owners that fan out
 to each other's consumers could therefore pin each other's relay memory: each owner's buffer waits

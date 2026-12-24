@@ -5445,7 +5445,7 @@ Docker.
 ```bash
 just chaos run many-rows --image nervix:al2023
 just chaos run many-rows --image <image of the base revision> \
-    --expect-failure missing-records,negative-acknowledgements
+    --expect-failure missing-records
 ```
 
 This is the chaos reproduction of [Node Memory 38](https://app.clickup.com/t/1k5v1m797f0). Before a
@@ -5472,12 +5472,10 @@ places every part with `RELOCATE` before `START`, and reads the owners from `SHO
 **The sequence.**
 
 1. The baseline emitter moves to node-2, so that node-3 carries nothing but the scenario.
-   `REMOTE_RELAY_TOTAL_TIMEOUT`, the longest a delivery may stay undecided, is lowered from five
-   minutes to 30 seconds, so a delivery that cannot succeed is given up while the run still watches.
 2. While the domain is stopped, each source gets a [burst](#burst-loads) of 260,000 records, a
    thousand in each Kafka message. `START` follows, and each source collects its whole burst into one
    batch of less than 10 MiB.
-3. Within 150 seconds the output must hold all 520,000 records and stand still for three
+3. Within 240 seconds the output must hold all 520,000 records and stand still for three
    observations about five seconds apart.
 
 **The verdict.** The [strict verdict](#the-strict-verdict) covers both sources and their
