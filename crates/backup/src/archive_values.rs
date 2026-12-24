@@ -470,7 +470,9 @@ impl<'a> Values<'a> {
             };
             let models = if self.0.entropy().flag() {
                 "CREATE SCHEMA synthetic ( first U64, second STRING OPTIONAL SENSITIVE );\nCREATE \
-                 RELAY synthetic_relay SCHEMA synthetic UNPARAMETRIZED;\n"
+                 RELAY synthetic_relay SCHEMA synthetic UNPARAMETRIZED;\nCREATE WIRE AVRO SCHEMA \
+                 avro_amounts MODE STRICT (amount DECIMAL<76, 4>);\nCREATE WIRE CBOR SCHEMA \
+                 cbor_amounts MODE STRICT (amount DECIMAL);\n"
                     .into()
             } else {
                 String::new()

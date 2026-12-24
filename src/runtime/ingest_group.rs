@@ -1615,11 +1615,11 @@ impl Runtime {
     /// says how it passes the relay's gates on either way: a producer's batch as a producer, and a
     /// batch another node delivered to the relay's owner here as what the relay already accepted.
     ///
-    /// A route change can move the unit while a delivery to its former owner has not reached that
-    /// owner. The rows no owner admitted then follow the unit to its owner on the new route once
-    /// that route is in force: the next delivery waits at the unit's dispatch gate, which the change
-    /// holds until it has installed the route. Each further delivery follows another such change,
-    /// so the rows go round at most once per route change that happens while they travel.
+    /// A route change can move the unit before its former owner admits a delivery to it. The rows
+    /// no owner admitted then follow the unit to its owner on the new route once that route is in
+    /// force: the next delivery waits at the unit's dispatch gate, which the change holds until it
+    /// has installed the route. Each further delivery follows another such change, so the rows go
+    /// round at most once per route change that happens while they travel.
     pub(in crate::runtime) async fn ingest_stream_boundary_message(
         &self,
         domain: &DomainName,

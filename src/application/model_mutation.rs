@@ -26,10 +26,10 @@ use nervix_consensus::{
 };
 use nervix_interconnect::EntityGatePurpose;
 use nervix_models::{
-    CanonicalPlexusError, ChangeDependencies, DomainName, DomainSchedule, DomainStatus, DropReport,
-    ExecutionStepImpactReport, ImpactDiagnosticKind, ModelKind, ModelName, NodeRef,
-    OperationImpactReason, OperationImpactReport, PauseRequirement, QuiesceLevel,
-    RequestedResourceVersion, ResourceBindingImpact, ScheduledDomain, Statement,
+    CanonicalPlexusError, ChangeDependencies, ClusterStatus, DomainName, DomainSchedule,
+    DomainStatus, DropReport, ExecutionStepImpactReport, ImpactDiagnosticKind, ModelKind,
+    ModelName, NodeRef, OperationImpactReason, OperationImpactReport, PauseRequirement,
+    QuiesceLevel, RequestedResourceVersion, ResourceBindingImpact, ScheduledDomain, Statement,
     TransactionOperation, TransactionOperationNumber, TransactionStatus,
 };
 use nervix_plexus::client_statement::ClientStatement;
@@ -49,6 +49,7 @@ use super::{
     },
     schedule_planning::DomainSchedulePlanningSnapshot,
     scheduling::ScheduleTransition,
+    session::admission::CallingOff,
     session_service::{SessionServiceImpl, create_registry_error_response, find_identifier_span},
     statement_routing::{
         requires_existing_domain, requires_leader, requires_request_domain, waits_for_admitted_view,
@@ -2142,6 +2143,7 @@ impl SessionServiceImpl {
         query: &str,
         request_domain: Option<&DomainName>,
         session: InspectingSession<'_>,
+        calling_off: CallingOff<'_>,
         output: &mut super::command_result::CommandRecordOutput<'_>,
     ) -> CommandResult {
         let statement = match client_statement {
@@ -2260,6 +2262,12 @@ impl SessionServiceImpl {
                  restore stream beside the session"
                     .to_string(),
             ),
+            Statement::DeleteState(delete) => {
+                let domain = domain
+                    .as_ref()
+                    .verified("this statement requires a request domain, which was resolved above");
+                Box::pin(self.delete_state(domain, delete, calling_off)).await
+            }
             Statement::StartDomain(_) => command_error(
                 "START runs only as an admitted command under its execution reference".to_string(),
             ),
@@ -2540,9 +2548,14 @@ impl SessionServiceImpl {
             Statement::ShowClusterStatus(_) => {
                 let stops = self.cluster_status_stop_lines().await;
                 let node_rules = self.node_rule_annotations().await;
-                let status = render_cluster_status(
+                let status = ClusterStatus {
+                    node: self.inner.consensus.local_node_id().clone(),
+                    graphs: self.inner.runtime_admission.graphs(),
+                };
+                let text = render_cluster_status(
                     &self.inner.cluster,
                     &self.inner.consensus,
+                    &status,
                     stops,
                     &node_rules,
                 )
@@ -2552,7 +2565,10 @@ impl SessionServiceImpl {
                 } else {
                     "initializing"
                 };
-                command_ok(format!("{status}\nnode.initialization={initialization}"))
+                let mut result =
+                    command_ok(format!("{text}\nnode.initialization={initialization}"));
+                result.cluster_status = Some(Box::new(status));
+                result
             }
             Statement::RefreshLicense(_) => match self.refresh_license().await {
                 Ok(()) => command_ok("License refreshed".to_owned()),

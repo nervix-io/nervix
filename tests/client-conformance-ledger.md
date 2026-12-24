@@ -362,6 +362,31 @@ with 512-byte inputs, `client-python-command-reports` and `client-jvm-command-re
 through pyo3 and JNI for 128 cases each, and the C and Ruby owner tests read every kind, reason and
 ending.
 
+## State change reports
+
+Every host suite's cluster tier has a deduplicator with two partitions remember one reading of each of
+four sensors, each in a branch of its own, and deletes keys under a condition that divides by the
+reading. The branch whose reading is zero fails: the test reads the failed disposition, the graph
+node, table and operation, the failed branch with its 32-byte fingerprint and `CONDITION_FAILED`, the
+failed partition beside the applied one, and the three deleted rows. It then runs the statement with
+`CANCEL AFTER 0s` and reads every partition cancelled with `LIMIT_PASSED` and nothing changed, deletes
+the rest and reads every partition applied with the one row the failed branch had kept, and reads no
+report from `SHOW NODES`. The tests are
+`test_a_state_change_report_says_what_each_partition_changed` (pytest and minitest),
+`aStateChangeReportSaysWhatEachPartitionChanged` (JUnit) and
+`test_state_change_report_says_what_each_partition_changed` (C and C++); the host guides include their
+`state_change` anchors, and each boundary tier checks the four enumerations.
+
+Go, Node.js and Bun read the report in the shared corpus: a deletion that applied, was cancelled for
+every cause and failed for every reason across eight partitions, one that applied in both of its
+partitions, one with a hundred named failed branches and more not shown, and one of a graph node
+without branches.
+
+`client-host-state-change` rebuilds the complete report from the shared host view for 256 cases with
+512-byte inputs, `client-python-state-change` and `client-jvm-state-change` read it back through pyo3
+and JNI for 128 cases each, and the C and Ruby owner tests read every operation, outcome, cause and
+reason.
+
 ## Batch buffers
 
 What the binding copies on the way from a host's buffers to the session and back:
@@ -403,6 +428,9 @@ ingestor's decode rejection and a record too large for an emitter's destination,
 print its class and the node's kind and name. The node inspection a `SHOW NODES` returns is covered
 by a node that reports its held memory, a node that gave no figures and a node that is lost; the
 report prints a line for every kind of holder, state included, by the holder's name.
+The cluster status is covered by a node that runs the graphs of one revision and refused a newer
+one, and by a node that has loaded no graph; the report prints an absent revision as `none`, so a
+reader that takes it for zero fails.
 
 Streamed `DESCRIBE` replies are covered by four exchanges, each under its own request identity and
 ending with its one terminal outcome, whose message is the complete description. A deduplicator's

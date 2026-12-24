@@ -200,22 +200,31 @@ impl NodeErrorCells {
                     ("node", self.key.node.identifier.as_str()),
                     ("node_kind", self.key.node.kind.as_str()),
                     ("operation", operation.as_ref()),
-                ]
-                .map(|(name, value)| {
-                    let mut label = LabelPair::default();
-                    label.set_name(name.to_owned());
-                    label.set_value(value.to_owned());
-                    label
-                });
-                let mut counter = Counter::default();
-                counter.set_value(total.approx_into());
-                let mut metric = Metric::default();
-                metric.set_label(labels.to_vec());
-                metric.set_counter(counter);
-                metrics.push(metric);
+                ];
+                metrics.push(counter_series(labels, total));
             }
         }
     }
+}
+
+/// One series of a counter family that renders its own cells: its labels, in the order the family
+/// names them, and its total.
+pub(super) fn counter_series<const LABELS: usize>(
+    labels: [(&str, &str); LABELS],
+    total: u64,
+) -> Metric {
+    let labels = labels.map(|(name, value)| {
+        let mut label = LabelPair::default();
+        label.set_name(name.to_owned());
+        label.set_value(value.to_owned());
+        label
+    });
+    let mut counter = Counter::default();
+    counter.set_value(total.approx_into());
+    let mut metric = Metric::default();
+    metric.set_label(labels.to_vec());
+    metric.set_counter(counter);
+    metric
 }
 
 impl Drop for NodeErrorCells {

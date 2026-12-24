@@ -137,6 +137,75 @@ Feature: Remote relay delivery while the relay memory budget is full
       reason="receive_bounds"
       """
 
+  Scenario Outline: A batch of <rows> rows whose description <node> has no room for arrives in parts from a source <name>
+    Given Kafka is running
+    And the production sticky scheduler is configured
+    And <node> starts with execution-relay-encoded-bytes = <limit>
+    And a 3 node nervix cluster is started
+    And Kafka topic "long_list_in_{{test_id}}" exists with 1 partitions
+    And Kafka topic "long_list_out_{{test_id}}" is observed
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA long_list_event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA long_list_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC long_list_codec
+        FROM WIRE SCHEMA long_list_wire TO SCHEMA long_list_event;
+      CREATE RELAY long_list_records SCHEMA long_list_event UNPARAMETRIZED;
+      CREATE KAFKA CLIENT long_list_kafka CONFIG {
+        'bootstrap.servers' = '{{kafka_addr}}'
+      };
+      CREATE KAFKA TOPIC INGESTOR long_list_ingestor
+        FROM long_list_kafka TOPIC 'long_list_in_{{test_id}}'
+          OFFSET BY CONSUMER GROUP 'long_list_group_{{test_id}}' START AT EARLIEST
+          INSTANCES 1
+          MODE <mode>
+          ON QUIESCE SUSPEND DECODE USING long_list_codec
+        TO long_list_records INHERIT ALL UNPARAMETRIZED
+          FLUSH EACH 3s MAX BATCH SIZE 1MiB;
+      CREATE KAFKA TOPIC EMITTER long_list_emitter
+        FROM long_list_records
+        TO long_list_kafka TOPIC 'long_list_out_{{test_id}}'
+          MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING long_list_codec
+        INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      RELOCATE INGESTOR long_list_ingestor ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE RELAY long_list_records ONTO NODE node-2 IGNORE PREFERENCES;
+      RELOCATE EMITTER long_list_emitter ONTO NODE node-2 IGNORE PREFERENCES;
+      SHOW CLUSTER STATUS;
+      """
+    Then the last command output contains
+      """
+      - domain={{domain}} kind=ingestor name=long_list_ingestor unit=instance:0 owner=node-1
+      """
+    And the last command output contains
+      """
+      - domain={{domain}} kind=relay name=long_list_records owner=node-2
+      """
+    And the last command output contains
+      """
+      - domain={{domain}} kind=emitter name=long_list_emitter owner=node-2
+      """
+    When <rows> Kafka messages with distinct tenants and sequence 1 are published to topic "long_list_in_{{test_id}}"
+    Then within "60s" the observed broker receives every generated payload exactly once
+
+    # A row takes 48 bytes to describe, more than it takes itself. The last example's description is
+    # longer than what a stream carries before the relay's owner reads it, so the owner answers while
+    # node-1 still sends.
+    Examples:
+      | node   | limit | rows | name                     | mode                                                                                    |
+      | node-1 | 48KiB | 1200 | without acknowledgements | NO ACK                                                                                  |
+      | node-1 | 48KiB | 1200 | with acknowledgements    | ACK PARALLEL MAX 2048 BATCH TIMEOUT 3s ACK TIMEOUT 1m RETRY POLICY BACKOFF 100ms MAX 1s |
+      | node-2 | 48KiB | 1200 | without acknowledgements | NO ACK                                                                                  |
+      | node-2 | 48KiB | 1200 | with acknowledgements    | ACK PARALLEL MAX 2048 BATCH TIMEOUT 3s ACK TIMEOUT 1m RETRY POLICY BACKOFF 100ms MAX 1s |
+      | node-2 | 72KiB | 2000 | without acknowledgements | NO ACK                                                                                  |
+
   @long_running
   Scenario: A grant asked while the relay owner's memory is entirely full is refused for capacity and delivered once room returns
     Given Kafka is running

@@ -140,7 +140,10 @@ available node incarnations and current Raft voters. Effective availability reta
 incarnation through a gossip loss while its latest application-health observation remains within
 the node-unavailability interval and has not marked it unavailable. If that observation becomes
 stale, the node follows gossip's liveness verdict. Duplicate observations for one node name
-collapse to the newest incarnation.
+collapse to the newest incarnation. A candidate that
+[runs no graph](control-plane.md#a-node-that-runs-no-graph) holds no domain whose clock it could
+produce, so it is left out while another candidate runs graphs, and the leader reconciles again when
+a node starts or stops running none.
 
 Changing the committed node-unavailability interval wakes existing authority-reconciliation and
 clock-installation waits. They reevaluate availability and their next health transition using the
@@ -339,13 +342,14 @@ handles bound to its domain and lifecycle generation. Control-plane synchronizat
 installation change into that allocation by atomically replacing the complete installation, then
 notifies logical waiters. This makes a lifecycle change visible to every existing handle and gives
 logical waiters one notification source to observe. The same immutable publication contains its
-pause state, lifecycle generation and last start point. Ingest groups read admission and time from
-one publication, and a pause refuses neither: each ingestor's quiesce holds its new intake. Kafka domain-offset polls and filtered subscriptions retain the lifecycle
-allocation; a subscription reads its current installed generation even when it opened before
-START. Generators, processors and materialized relay tasks retain their generation-bound clock. These
-reads do not resolve the runtime's domain or execution registry again. A paused paced domain keeps
-its installed mapping while publishing pause, and a later generation still invalidates a clock
-bound to its predecessor.
+pause state, lifecycle generation and last start point, and whether this node has begun to capture
+the paused domain for a backup. Ingest groups read admission and time from one publication, and a
+pause refuses neither: each ingestor's quiesce holds its new intake. Kafka domain-offset polls and
+filtered subscriptions retain the lifecycle allocation; a subscription reads its current installed
+generation even when it opened before START. Generators, processors and materialized relay tasks
+retain their generation-bound clock. These reads do not resolve the runtime's domain or execution
+registry again. A paused paced domain keeps its installed mapping while publishing pause, and a later
+generation still invalidates a clock bound to its predecessor.
 
 Kafka domain offsets retain the generation in which an explicit start was applied. Resuming an
 instance in that generation uses its recorded positions; a partition without one uses the original
@@ -356,6 +360,12 @@ state travels with native checkpoints and backups, independently of clock author
 A pause-only publication does not notify installation observers when it keeps the installed
 mapping unchanged; generators see pause through the lifecycle publication, and ingestors through
 their quiesce, while execution keeps its existing logical waiters and mapping.
+
+The mark of a backup's capture can be set only on a paused publication, and every other replacement
+keeps it as long as the pause state, the generation and the start point stay the same. So it ends
+with the pause. Its end has a notification of its own, for the units that [keep forgets
+back](./data-plane-concurrency.md#a-quiesced-backup-keeps-the-forgets-back) during the capture. The
+logical waiters and the installation observers are not woken by the mark or by its end.
 
 The local installation states have explicit meanings:
 

@@ -1,9 +1,9 @@
 //! How a node saves the lifecycle of a unit, which is the list of the unit's branches.
 //!
 //! Layer: data plane.
-//! - **Owns.** The order in which a lifecycle is stored, held for the unit's replicas and offered to
-//!   them, the owner history it is saved in, how it follows its owner into a later one, and which
-//!   answer of the store counts as stored.
+//! - **Owns.** The order in which a lifecycle is stored, held for the unit's replicas, announced to
+//!   what waits for one on this node and offered to the replicas, the owner history it is saved in,
+//!   how it follows its owner into a later one, and which answer of the store counts as stored.
 //! - **Depends on.** State placements and the history they carry, the state store, the lifecycle
 //!   this node holds and the offers of checkpoints to replicas.
 //! - **Must not know.** When a unit saves its lifecycle, how a lifecycle is encoded, branch tasks,
@@ -35,13 +35,13 @@ mod shuttle_tests;
 
 impl Runtime {
     /// Persist the branch lifecycle a run of a unit formed, hold it as the lifecycle replicas
-    /// synchronize, and offer it to them.
+    /// synchronize, wake the restores on this node that wait for one, and offer it to the replicas.
     ///
     /// The lifecycle is saved in the history `placement` carries, which is the history of the run
     /// that formed it ([`Self::run_state_placement_for_unit`]). A node learns that another node owns
     /// a unit before its own run of the unit has stopped, and what that run saves last must not pass
     /// for the new owner's. Once the store or the node keeps the new owner's lifecycle, that one
-    /// stays, and this save fails: nothing of it is held, offered or stored.
+    /// stays, and this save fails: nothing of it is held, announced, offered or stored.
     pub(in crate::runtime) fn persist_branch_lru_snapshot(
         &self,
         placement: RuntimeStatePlacement,

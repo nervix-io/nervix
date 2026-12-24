@@ -18,8 +18,9 @@ use std::{net::SocketAddr, time::Duration};
 
 #[cfg(not(feature = "testing"))]
 use nervix_models::{
-    ClusterNodeIncarnation, ClusterNodeName, DomainName, DomainNodeRef, EmitterName, IngestorName,
-    ModelKind, ModelName, NodeRef, RelayName, Unit,
+    ClusterNodeIncarnation, ClusterNodeName, DomainName, DomainNodeRef, DomainNodeUnitRef,
+    EmitterName, IngestorName, ModelKind, ModelName, NodeRef, RelayName, RemoteAckRegistration,
+    Unit,
 };
 
 #[cfg(not(feature = "testing"))]
@@ -48,6 +49,8 @@ impl ConfiguredFaultInjection {
         _processor: &NodeRef,
     ) {
     }
+
+    pub(in crate::runtime) async fn pause_state_change_if_armed(&self, _unit: &DomainNodeUnitRef) {}
 
     pub(in crate::runtime) async fn pause_processor_branch_restore_if_armed(
         &self,
@@ -285,6 +288,34 @@ impl ConfiguredFaultInjection {
         _registrar: &ClusterNodeName,
     ) -> bool {
         false
+    }
+
+    pub(in crate::runtime) async fn hold_unsent_remote_acknowledgement_if_armed(
+        &self,
+        _resolver: &ClusterNodeName,
+        _record: &RemoteAckRegistration,
+    ) {
+    }
+
+    pub(in crate::runtime) async fn hold_unapplied_remote_acknowledgement_if_armed(
+        &self,
+        _resolver: &ClusterNodeName,
+        _resolved: &RemoteAckRegistration,
+    ) {
+    }
+
+    pub(in crate::runtime) async fn hold_replica_acknowledgement_if_armed(
+        &self,
+        _replica: &ClusterNodeName,
+        _owner: &ClusterNodeName,
+    ) {
+    }
+
+    pub(in crate::runtime) fn observe_undelivered_replica_acknowledgement(
+        &self,
+        _replica: &ClusterNodeName,
+        _owner: &ClusterNodeName,
+    ) {
     }
 
     pub(in crate::runtime) fn registrar_live_view_override(

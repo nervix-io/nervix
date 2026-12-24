@@ -4,7 +4,8 @@
 //! Layer: test harness.
 //! - **Owns.** The ordering invariants of a save, of an offer and of a later history of the same
 //!   owner: the node ends up holding the saved lifecycle in the later history and offering it
-//!   there, and an offer made there finds the unit's assignment in it.
+//!   there, and an offer made there finds the unit's assignment in it. A restore that waits for a
+//!   lifecycle is woken by a save only once it can read what was saved.
 //! - **Depends on.** The production save, the production installation of owner histories and the
 //!   server Shuttle runner.
 //! - **Must not know.** What a lifecycle names, branch tasks, the interconnect or stable storage.
@@ -124,6 +125,14 @@ impl OwnedUnit {
             .expect("no other owner's lifecycle stands in the way of the save");
     }
 
+    /// The number of the lifecycle a restore of the unit reads on this node now, if there is one.
+    fn restorable(&self) -> Option<u64> {
+        self.runtime
+            .restorable_branch_lru_snapshot(&self.placement)
+            .expect("the node reads the lifecycles it holds")
+            .map(|lifecycle| lifecycle.lsm())
+    }
+
     fn lifecycle(&self) -> Arc<ReplicatedBranchLifecycle> {
         self.runtime
             .branch_lifecycle(&self.placement)
@@ -227,6 +236,38 @@ fn an_offer_made_as_a_later_owner_history_begins() {
     });
 }
 
+/// A restore that finds no lifecycle for the branches it took over waits for one, and nothing but
+/// the node's announcement wakes it. It subscribes before it reads, so it either reads the lifecycle
+/// the unit saves meanwhile, or is woken by the announcement and reads it then. Were the lifecycle
+/// announced before the node holds it, the restore could wake, read nothing and wait for good.
+fn a_lifecycle_saved_beside_a_restore_that_waits_for_one() {
+    shuttle::future::block_on(async {
+        let unit = OwnedUnit::new();
+        let saving = nervix_primitives::task::spawn({
+            let unit = unit.clone();
+            async move { unit.save(SAVED) }
+        });
+        let mut installs = unit.runtime.branch_lifecycle_installs();
+        let mut restorable = unit.restorable();
+        if restorable.is_none() {
+            installs
+                .changed()
+                .await
+                .expect("the runtime that announces lives as long as the model");
+            restorable = unit.restorable();
+        }
+        assert_eq!(
+            restorable,
+            Some(SAVED),
+            "a woken restore reads the lifecycle its unit saved"
+        );
+        saving
+            .await
+            .assured("a model task panic fails the whole execution");
+        unit.end_announcers().await;
+    });
+}
+
 #[test]
 fn shuttle_a_first_lifecycle_saved_as_a_later_owner_history_begins_is_held_and_offered_in_it() {
     check_interleavings(|| a_lifecycle_saved_as_a_later_owner_history_begins(HeldBefore::Nothing));
@@ -242,4 +283,9 @@ fn shuttle_a_lifecycle_saved_as_a_later_owner_history_begins_is_held_and_offered
 #[test]
 fn shuttle_an_offer_made_as_a_later_owner_history_begins_finds_its_assignment_in_it() {
     check_interleavings(an_offer_made_as_a_later_owner_history_begins);
+}
+
+#[test]
+fn shuttle_a_lifecycle_is_announced_to_a_waiting_restore_once_it_can_be_read() {
+    check_interleavings(a_lifecycle_saved_beside_a_restore_that_waits_for_one);
 }

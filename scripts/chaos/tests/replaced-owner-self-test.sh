@@ -50,6 +50,7 @@ env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \
     CHAOS_LOAD_INTERVAL_MS=1000 CHAOS_STATE_LOAD_FILE="${tmp_dir}/load" CHAOS_STATE_LOAD_INTERVAL_MS=1000 \
     CHAOS_PACED_LOAD_FILE="${tmp_dir}/load" CHAOS_PACED_LOAD_INTERVAL_MS=250 \
     CHAOS_LIFE_LOAD_FILE="${tmp_dir}/load" CHAOS_LIFE_LOAD_INTERVAL_MS=500 \
+    CHAOS_SUBSCRIBED_LOAD_FILE="${tmp_dir}/load" CHAOS_SUBSCRIBED_LOAD_INTERVAL_MS=200 \
     CHAOS_ENDPOINT_DIR="${tmp_dir}" CHAOS_ENDPOINT_INTERVAL_MS=250 CHAOS_ANSWERS_DIR="${tmp_dir}" \
     docker compose -f "${chaos_dir}/compose.yaml" -f "${chaos_dir}/compose.replaced-owner.yaml" \
     --profile three-node config --format json >"${tmp_dir}/deployment.json" \
@@ -135,9 +136,9 @@ done
         "${tmp_dir}/nodes.json" >/dev/null || fail 'the owner of the partition is not the former owner'
     [[ "${cli_host}" == nervix-3 ]] || fail 'the steady node does not answer the CLI'
     branches=()
-    replaced_owner_partition_owned "${tmp_dir}/metrics" && fail 'a partition nobody owns passes for an owned one'
+    branch_saves_partition_owned "${tmp_dir}/metrics" && fail 'a partition nobody owns passes for an owned one'
     branches=([nervix-1]=1 [nervix-3]=1)
-    replaced_owner_partition_owned "${tmp_dir}/metrics" && fail 'a partition two nodes own passes for an owned one'
+    branch_saves_partition_owned "${tmp_dir}/metrics" && fail 'a partition two nodes own passes for an owned one'
 
     # --- The window's nodes ----------------------------------------------------------------------
 
@@ -214,12 +215,13 @@ verdict() {
     ((status <= 1)) || fail "verify-ledger could not judge ${observed}: $(cat "${tmp_dir}/ledger.txt")"
     jq -nc --slurpfile accepted "${tmp_dir}/accepted.ndjson" --slurpfile totals "${observed}" \
         -f "${chaos_dir}/window-readings-lost.jq" >"${tmp_dir}/lost.json"
-    jq -n --slurpfile totals "${tmp_dir}/ledger.json" --slurpfile lost "${tmp_dir}/lost.json" \
-        -f "${chaos_dir}/verify-replaced-owner.jq"
+    jq -n -L "${chaos_dir}" --arg scenario replaced-owner --slurpfile totals "${tmp_dir}/ledger.json" \
+        --slurpfile lost "${tmp_dir}/lost.json" -f "${chaos_dir}/verify-window-readings.jq"
 }
 
-verdict "${tmp_dir}/expected.ndjson" | jq -e '.verdict == "pass" and .symptoms == []' >/dev/null \
-    || fail 'the exact ledger did not pass'
+verdict "${tmp_dir}/expected.ndjson" | jq -e '
+    . == {scenario: "replaced-owner", verdict_file: "replaced-owner/verdict.json", verdict: "pass", symptoms: []}
+' >/dev/null || fail 'the exact ledger did not pass'
 
 # The former owner took over without beta's window and went on without its first two readings.
 jq -c 'select(.event_id | test("^run-replaced-beta-[12]$") | not)' "${tmp_dir}/accepted.ndjson" \

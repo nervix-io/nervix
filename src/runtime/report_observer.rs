@@ -78,6 +78,21 @@ impl ReportLogObserver {
         }
         panic!("the observed boundary did not emit {message:?}")
     }
+
+    /// Every record emitted so far whose message is `message`, in the order they were emitted.
+    pub(crate) fn drain(&mut self, message: &str) -> Vec<ReportLogRecord> {
+        let mut records = Vec::new();
+        while let Ok(record) = self.records.try_recv() {
+            if record
+                .fields
+                .get("message")
+                .is_some_and(|value| value == message)
+            {
+                records.push(record);
+            }
+        }
+        records
+    }
 }
 
 mod tests {

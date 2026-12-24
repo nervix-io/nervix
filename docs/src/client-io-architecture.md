@@ -412,7 +412,7 @@ terminal outcome:
 
 | Outcome | Established fact | Application action |
 | --- | --- | --- |
-| `NotAdmitted` | No row of this attempt entered the graph | Only `Suspended` and `Busy` retry automatically on declared physical backoff; other causes require an application decision |
+| `NotAdmitted` | No row of the batch entered the graph | The producer itself sends again a batch refused as `Suspended`, `Busy`, `Draining` or `ProducerEnded`, on declared physical backoff or on its next attachment; `InvalidBatch`, `CreditExceeded` and the end of the producer handle require an application decision |
 | `Completed` | Its ingestor root resolved successfully under the configured graph policies | Retire input according to those policies and the application's durability requirements |
 | `ProcessingFailed` | Admitted ACK work failed as rejected or timed out; some effects may have happened | Retain input and reconcile or deliberately replay with idempotent effects |
 | `OutcomeUnknown` | A terminal processing result cannot be established after possible admission/interruption | Preserve the event identity and input; never infer non-admission or silently resend |
@@ -431,8 +431,8 @@ allows effects and ACKs to complete out of order. Attaching more workers multipl
 window. Separate emitters from the same relay provide independent fan-out, each with its own ACK
 share. There is no total order across sources or branches, or worker affinity.
 
-Producers share the ingestor's single acknowledgement window. A temporarily refused batch is sent again
-after backoff behind batches sent in the meantime.
+Producers share the ingestor's single acknowledgement window. A batch refused for now is sent again
+after backoff, or on the producer's next attachment, behind batches sent in the meantime.
 Several outstanding submissions can therefore produce output in a different order from their
 first sends. Keep one producer batch outstanding when that order is required.
 
@@ -602,8 +602,8 @@ buffered `FLUSH EACH 100ms` input route.
 | Planned relocation | Stop moved intake, force-flush/drain, commit handoff and end prior bindings as relocated; matching desired handles restore with fresh attachments |
 | Consumer disconnect or forwarding-stream loss | Revoke attempts; surviving owner retains unresolved bytes for reassignment after physical backoff |
 | Producer disconnect | Detach; queued uncleared work is unadmitted, while admitted work may finish without a connected caller |
-| Owner loss | Lose its volatile payload/ACK state; preserve truthful not-admitted versus unknown classification and rely on upstream/application replay |
-| Serving-node or session loss | Interrupt handles; every sent unresolved submission is `SessionLost`; restore connectivity without resending |
+| Owner loss | Lose its volatile payload/ACK state; preserve truthful not-admitted versus unknown classification; producers send what was not admitted on their next attachment, and unknown work relies on upstream/application replay |
+| Serving-node or session loss | Interrupt handles; every sent unresolved submission is `SessionLost`; restore connectivity without resending it, and send what was never sent |
 | Native leader change with healthy execution/session | Continue data attachments; command recovery follows its existing leader routing |
 | STOP / new START | End data attachments under the ended generation; new opens require explicit acceptance of the new generation |
 | Endpoint or domain removal | End affected handles; fresh opens refuse absent targets |
@@ -614,9 +614,10 @@ The client recovery owner retains desired producers and consumers. It can restor
 with a new wire attachment only while generation, endpoint contract, fields, policies and granted
 behavior still match. Temporary owner/capacity refusals retry on bounded physical backoff.
 Consumer reads expose interruption before restored output; previous delivery handles never send
-ACKs through the replacement exchange. Unresolved sent submissions remain unknown, and definitely
-unsent submissions retain their not-admitted boundary. Changed contracts/generations require a
-new application open. Clock restoration proceeds independently.
+ACKs through the replacement exchange. Unresolved sent submissions remain unknown. A submission the
+server holds nothing of stays with its producer, which restores its session for it and sends it on
+the new attachment; it ends not admitted only with the producer handle. Changed contracts/generations
+require a new application open. Clock restoration proceeds independently.
 
 | State | Persisted or retained across an owner/process loss? |
 | --- | --- |

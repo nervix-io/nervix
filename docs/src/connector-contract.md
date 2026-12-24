@@ -2360,12 +2360,17 @@ at the top level and as a list element, `EmitterDeclaration::STORE_ENCODINGS` na
 representation and the values that fit, or declares a refusal.
 The generated per-entity tables show the declaration.
 
-The registry refuses a mapping whose type the store cannot hold at `CREATE` or `ALTER`, such as
-`DURATION` or `DECIMAL` in a row store or `U64` in Iceberg. The host checks the actual values in its
-row projection before a write. A value that falls outside its representation, such as a NaN in a
-JSON array or a `DATETIME` finer than a BSON Date, rejects that row with a `validation` error naming
-the field. Other rows keep their own outcomes. Operators can request an explicit conversion in
-`VALUES`. The store then holds the converted value exactly.
+The registry refuses a mapping whose type exceeds the declaration at `CREATE` or `ALTER`. Decimal
+type limits apply to the declared precision, including the innermost element of a list. The host
+checks fixed value domains in its row projection, such as the whole milliseconds a BSON Date
+holds. ClickHouse checks decimal values in its encoder because the destination column declares the
+precision and scale. A value outside its destination's representation rejects its row before the
+write with a `validation` error naming the field. Other rows keep their own outcomes.
+
+MongoDB encodes the declared decimal scale in BSON `Decimal128`. Iceberg checks the exact precision
+and scale against its catalog table when the emitter opens. The staged Arrow schema, table
+projection and Parquet writer carry the decimal through to the file and its column bounds. The
+public [decimal column rules](emitters.md#decimal-columns) specify each store's limits.
 
 ## Ingestor boundary
 
@@ -2832,9 +2837,9 @@ hold that outlasts the five-minute bound fails the delivery and loses its rows. 
 consumer-group member whose loop is held longer than its `max.poll.interval.ms` leaves its group,
 as under any other backpressure that holds its loop. librdkafka's default for that interval is five
 minutes, the same as the bound, so a consumer that keeps the default leaves its group only when a
-hold comes close to the bound. In an acknowledged mode the held rows' shares stay pending without
-keepalives, so a hold longer than the ingestor's `ACK TIMEOUT` rejects their positions and the ingestor
-delivers them again, possibly after the held delivery was admitted.
+hold comes close to the bound. In an acknowledged mode the sending node reports the held rows alive
+for as long as their delivery waits, so a hold does not use up the ingestor's `ACK TIMEOUT`. Only a
+hold that outlasts the five-minute bound fails the rows, and the ingestor delivers them again.
 
 ### Read budgets and rate-limit holds
 
@@ -3428,8 +3433,10 @@ transient status stays as it was, and the batch's work stays outstanding: the la
 acknowledgement roots to resolve keeps counting against its domain and ingestor until the ingestor
 loop drops the batch acknowledgement after `acknowledge` or `reject` returns. A drain or an
 ownership handoff that waits for admitted acknowledgement roots therefore also waits for the
-ingestor's confirmation, and a node's graceful stop completes outstanding acknowledgements before
-the ingestor closes, during its save, which has no limit of its own. A root that waits only on what
+ingestor's confirmation. A domain's graceful `STOP` and a node's save, neither of which has a limit
+of its own, wait for it as well before the ingestor closes: they count a batch the graph
+acknowledged, on whichever node it was delivered, as an [acknowledgement on its
+way](./data-plane-concurrency.md#acknowledgements-on-their-way). A root that waits only on what
 a drain does not wait for, such as a `REQUIRED WAIT` dependency or a window that retains its row,
 still does not hold the drain, and neither do the resolved roots of the batch it belongs to, because
 the batch cannot be acknowledged until it resolves.
@@ -4166,10 +4173,11 @@ task drains successfully.
 Forced ownership recovery treats the unavailable former owner separately: after closing local
 dispatch gates, the host retires changing relay routes' preceding delivery generation before
 waiting for quiescence. An unresolved admission to the former owner uses the existing bounded
-cancellation path and fails unconfirmed record ACKs, allowing an acknowledged ingestor to retry on
-the replacement route. Already admitted work keeps its ACK obligations and can replay after an
-uncertain outcome. The connector receives the same ingestor and emitter plans and retains its external
-commit boundary; a successful planned handoff still completes its drain before replacement.
+cancellation path. Rows that owner confirms it never admitted go to the replacement route without
+the connector's help, and unconfirmed record ACKs fail, allowing an acknowledged ingestor to retry
+there. Already admitted work keeps its ACK obligations and can replay after an uncertain outcome.
+The connector receives the same ingestor and emitter plans and retains its external commit boundary;
+a successful planned handoff still completes its drain before replacement.
 
 ### Error arms over emitter records
 

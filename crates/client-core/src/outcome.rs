@@ -18,9 +18,10 @@ use nervix_client_wire::{
     UploadFailure, UploadReply,
 };
 use nervix_models::{
-    BackupArchiveSummary, CommandExecutionReference, DropReport, ResourceDescription,
-    ResourceUploadIdentity, RestoreReport, StopReport, TransactionInspection,
-    TransactionOperationAdmission, TransactionPreviewIdentity, TransactionStatus,
+    BackupArchiveSummary, ClusterStatus, CommandExecutionReference, DropReport,
+    ResourceDescription, ResourceUploadIdentity, RestoreReport, StateChangeReport, StopReport,
+    TransactionInspection, TransactionOperationAdmission, TransactionPreviewIdentity,
+    TransactionStatus,
 };
 use url::Url;
 
@@ -70,6 +71,13 @@ pub struct CommandOutcome {
     pub drop_report: Option<Box<DropReport>>,
     /// How the stop a `STOP` requested ended and what its teardown cut.
     pub stop_report: Option<Box<StopReport>>,
+    /// What a statement that changes a state table, such as `DELETE … STATE`, changed in each
+    /// partition. Present also when the statement was cancelled or failed on part of the table, so
+    /// the caller learns what stays changed.
+    pub state_change: Option<Box<StateChangeReport>>,
+    /// What `SHOW CLUSTER STATUS` says of the node that answered it: the committed graphs it
+    /// loaded, and why it could not load newer ones.
+    pub cluster_status: Option<Box<ClusterStatus>>,
 }
 
 /// What became of a resource upload.
@@ -127,6 +135,8 @@ impl CommandOutcome {
             restore: None,
             drop_report: None,
             stop_report: None,
+            state_change: None,
+            cluster_status: None,
         }
     }
 
@@ -271,6 +281,8 @@ impl From<wire::CommandOutcome> for CommandOutcome {
             restore: outcome.restore,
             drop_report: outcome.drop_report,
             stop_report: outcome.stop_report,
+            state_change: outcome.state_change,
+            cluster_status: outcome.cluster_status,
         }
     }
 }
