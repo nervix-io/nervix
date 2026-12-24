@@ -279,6 +279,10 @@ impl ReplicaBranchCheckpoints {
     /// the lifecycle does not name is dropped: a checkpoint of it would be refused, and the
     /// lifecycle that names it brings it back. A step for a state this node has recorded nothing of
     /// reads its own copy first, whatever it holds of the branch's state before that one.
+    ///
+    /// The steps are in the order of the branches' keys, unparametrized work first. The round asks
+    /// the owner for their checkpoints in that order, so its requests never follow the order of
+    /// the maps above, which every process draws anew.
     pub(super) fn plan(&mut self, named: &NamedBranches) -> Vec<BranchStep> {
         // Every waiting branch is looked at again, so the steps planned here say anew whether one
         // of them waits for a schedule.
@@ -323,6 +327,9 @@ impl ReplicaBranchCheckpoints {
                 acknowledge,
             });
         }
+        steps.sort_unstable_by(|left, right| {
+            BranchKey::canonical_order(&left.branch, &right.branch)
+        });
         steps
     }
 

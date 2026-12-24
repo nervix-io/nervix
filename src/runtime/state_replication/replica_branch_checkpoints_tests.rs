@@ -130,6 +130,42 @@ fn a_round_plans_a_step_only_for_branches_that_changed() {
     );
 }
 
+/// Eight tenants: their hash order matches the order of their keys only by a one-in-40,320
+/// accident, so steps in hash order fail the test in practice whatever the process's hash seed
+/// is.
+const TENANTS: [&str; 8] = [
+    "acme", "beta", "coral", "delta", "ember", "fjord", "grove", "harbor",
+];
+
+#[test]
+fn a_round_takes_its_branches_in_the_order_of_their_keys() {
+    let mut in_key_order = vec![None];
+    for name in TENANTS {
+        in_key_order.push(tenant(name));
+    }
+    let lifecycle = named(&in_key_order);
+    let catalog = BranchCheckpointCatalog::with_epoch(1);
+    // The owner's catalog lists the branches in the order they started, the reverse of their
+    // keys' order.
+    let mut entries = Vec::new();
+    for branch in in_key_order.iter().rev() {
+        entries.push(catalog.register(branch.clone(), state(), 1));
+    }
+    let mut replica = ReplicaBranchCheckpoints::default();
+    read_catalog(&mut replica, &catalog);
+
+    // The first round learns the branches from the catalog, and the second looks again at every
+    // branch whose step failed.
+    for _ in 0..2 {
+        let mut planned = Vec::new();
+        for step in replica.plan(&lifecycle) {
+            planned.push(step.branch.clone());
+            replica.settle(step, StepOutcome::Failed(None));
+        }
+        assert_eq!(planned, in_key_order);
+    }
+}
+
 #[test]
 fn a_branch_the_lifecycle_does_not_name_waits_for_the_lifecycle_that_names_it() {
     let catalog = BranchCheckpointCatalog::with_epoch(1);
@@ -920,6 +956,12 @@ impl CatchUpProperty {
         self.replica.take_announced(announcements);
         let lifecycle = self.named(&self.replica_lifecycle);
         let steps = self.replica.plan(&lifecycle);
+        assert!(
+            steps.is_sorted_by(|left, right| {
+                BranchKey::canonical_order(&left.branch, &right.branch).is_lt()
+            }),
+            "a round takes each of its branches once, in the order of their keys"
+        );
         for (position, planned) in steps.into_iter().enumerate() {
             let fails = position < 8 && failures & (1 << position) != 0;
             let outcome = self.execute(&planned, fails);

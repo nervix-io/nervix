@@ -2511,7 +2511,8 @@ catch-up replaces them with the current owner's.
 A round runs when the task starts and when the owner offers a checkpoint or what changed among the
 entity's branches. It synchronizes the lifecycle, reads the catalog's changes, and looks only at the
 branches that changed, that the lifecycle names for the first time, that the owner announced, or
-whose earlier step failed.
+whose earlier step failed. It takes those branches in the order of their keys, unparametrized work
+first, so its requests never follow the order of a hash map, which every process draws anew.
 A request of the round whose owner leaves the live set waits for the owner's return, which
 membership announces, and is sent again, so the round still reaches everything the owner holds. The
 task's stop ends that wait and with it the round.
