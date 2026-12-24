@@ -1403,12 +1403,15 @@ impl BranchExecutionRuntime {
     /// `lanes` still delivers it. Ending a branch whose delivery is in hand would refuse that batch,
     /// and an acknowledging source would send it again. Such a branch ends when its last dispatch
     /// completes (`finish_dispatch`), or a batch for its key replaces it then.
+    ///
+    /// The lanes are only read. Borrowing them mutably keeps the supervisor's task sendable: the
+    /// dispatches in hand can move between threads, but no two threads can share them.
     async fn remove_branches_absent_from_owner(
         runtime: &Runtime,
         domain: &DomainName,
         template: &BranchTemplate,
         instances: &mut EntrypointBranches,
-        lanes: &BranchDispatchLanes,
+        lanes: &mut BranchDispatchLanes,
     ) {
         let Some(parametrizer) = template.parametrizer.as_ref() else {
             return;
@@ -2183,7 +2186,7 @@ impl BranchExecutionRuntime {
                     biased;
                     () = wait_for_entrypoint_branch_table_change(&mut branch_changes) => {
                         Self::remove_branches_absent_from_owner(
-                            &runtime_handle, &domain, &template, &mut instances, &lanes,
+                            &runtime_handle, &domain, &template, &mut instances, &mut lanes,
                         ).await;
                     }
                     checkpoint = checkpoint_requests.recv(), if checkpoint_requests_open && !lanes.holds_checkpoint() => {
