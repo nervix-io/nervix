@@ -572,13 +572,16 @@ prints the complete report in its continuation notice and reads again. A termina
 keeps the client's report beneath `ClockEventRead`.
 
 Forced ownership installation retires changing relay channels before its dispatch fence waits.
-The remote delivery owner maps a cancelled or unconfirmed admission through its existing typed
-delivery failure and fails the record ACKs it retained, rather than reporting successful processing
-or a codec/message error. The acknowledged ingestor can then retry through the newly published route.
-An already admitted result keeps its record-ACK obligations; uncertainty can produce replay
-duplicates. Cancellation reconciliation asks the former owner again until it answers, membership
-removes it, or the delivery's admission bound passes, independently of the entity gate deadline. [Cluster Interconnect](./interconnect.md#cancellation-and-branch-changes)
-owns the admission verdict and [Execution Plans](./execution-plans.md#incremental-changes-and-rebuilds) owns
+The remote delivery owner maps an unconfirmed admission through its existing typed delivery failure
+and fails the record ACKs it retained, rather than reporting successful processing or a
+codec/message error. The acknowledged ingestor can then retry through the newly published route. An
+admission the former owner confirms as cancelled is the typed outcome that no owner admitted the
+rows and none can any more: it fails nothing, and the producer delivers the rows through the newly
+published route itself. An already admitted result keeps its record-ACK obligations; uncertainty can
+produce replay duplicates. Cancellation reconciliation asks the former owner again until it answers,
+membership removes it, or the delivery's admission bound passes, independently of the entity gate
+deadline. [Cluster Interconnect](./interconnect.md#cancellation-and-branch-changes) owns the
+admission verdict and [Execution Plans](./execution-plans.md#incremental-changes-and-rebuilds) owns
 installation and publication.
 
 ### Cluster Availability Reports
@@ -2268,12 +2271,14 @@ domain context and never selects a fallback configuration.
 The background runtime-installation supervisor logs a failed application's complete typed report and
 retries on the admission loop's half-second cadence, or sooner when the committed schedule or domain
 state changes. It reads current admitted state on each attempt and retains the last successful
-schedule as its predecessor. A repeated failure remains visible; retry does not turn it into a
-successful command outcome, change its classification, or require a new configuration command.
-Successful installation ends the retry cadence, and shutdown ends a pending retry wait. An
-application that failed because another node did not do its part is logged once and not retried on
-this cadence: the supervisor
-[waits for the other node's part](./command-completion.md#waiting-for-another-nodes-part).
+schedule as its predecessor. A repeated failure is logged again only when its text changes; retry
+does not turn it into a successful command outcome, change its classification, or require a new
+configuration command. Successful installation ends the retry cadence, and shutdown ends a pending
+retry wait. Two failures are not retried on this cadence. An application that failed because another
+node did not do its part is logged once, and the supervisor
+[waits for the other node's part](./command-completion.md#waiting-for-another-nodes-part). A
+revision whose Models do not build into a graph
+[waits for the next change](./control-plane.md#the-registry-view).
 
 Resource planning checks the committed lookup key and codec, generator materialized source,
 output parametrization and route construction, and WASM guest-state generation before runtime
@@ -2605,7 +2610,9 @@ installation publishes the registry view of one admitted revision; a revision wh
 build into a graph fails that installation as `RuntimeError::InstallRegistryView`, naming the
 runtime revision, with `RegistryError::CommittedDomain`, naming the domain, and the validation
 failure beneath it. The node keeps no view of a revision it could not build and tries again when
-the next change commits, so the failure never leaves a partly built view behind.
+the next change commits, so the failure never leaves a partly built view behind. It logs the failure
+when the domain or the reason changes, at `error` while it runs no graph and at `warn` while it
+keeps an earlier view, and `SHOW CLUSTER STATUS` on that node shows both.
 
 Emitter inspection reads its Model and referenced codec from one registry view, the view of one
 admitted revision; a missing codec is `MissingReference`. Inspection never substitutes a default

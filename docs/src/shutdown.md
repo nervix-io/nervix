@@ -1958,11 +1958,13 @@ execution runs, including a domain the failed attempt had already brought to the
 The background installation supervisor retries an application that failed on this node on the
 admission loop's half-second cadence without requiring another committed change. When this node did
 its part and another node did not, the supervisor retries nothing and
-[waits for the other node's part](./command-completion.md#waiting-for-another-nodes-part). Schedule
-and domain updates wake both waits immediately, and each attempt reads the current admitted state.
-This also recovers from a transient construction refusal after catch-up. A successful application
-waits for the next update; shutdown cancels a pending wait. The retry does not advance the domain's
-start generation or reissue its commands.
+[waits for the other node's part](./command-completion.md#waiting-for-another-nodes-part). It also
+retries no revision whose Models do not build into a graph, which
+[waits for the next change](./control-plane.md#the-registry-view). Schedule and domain updates end
+every such wait immediately, and each attempt reads the current admitted state. This also recovers
+from a transient construction refusal after catch-up. A successful application waits for the next
+update; shutdown cancels a pending wait. The retry does not advance the domain's start generation or
+reissue its commands.
 
 Until admission succeeds, the node is live but inert with respect to ownership. Its public listeners and
 its interconnect answer requests, which keeps configured listening entities available on every live
@@ -2330,7 +2332,8 @@ their roots resolved to. See
 [Metrics And Observability](./metrics-and-observability.md).
 
 The health endpoints do not describe shutdown. `/livez` answers while the process is alive, and
-`/readyz` reports whether the node currently knows a leader. Neither turns negative when the node
+`/readyz` reports whether the node has loaded the committed graphs since it started and currently
+knows a leader. Neither turns negative when the node
 starts terminating, so an orchestrator that removes endpoints on readiness failure will not remove a
 stopping node on that signal alone. Closing the public listeners in the stop-admission phase is what
 ends client traffic.

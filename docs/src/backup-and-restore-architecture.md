@@ -448,10 +448,12 @@ their acknowledgements. Each owner stages what its own applied schedule assigns 
 revision or, for a [live cut](#the-live-cut), at a later one. A cut whose scheduled state owner the
 cluster does not report live fails, naming the domain, the entity and the node, and so does a cut
 whose schedule places such an entity on no node, naming the domain and the entity; neither assembles
-an archive without that state. A remote request's deadline is what remains of the cut's budget,
-because staging a domain's state takes as long as that state is large. The coordinator's own share
-of a stopped or live capture is not cut off at the budget, but a cut whose share ends after it
-fails.
+an archive without that state. A node that [runs no
+graph](./control-plane.md#a-node-that-runs-no-graph) has applied no schedule, so a cut that needs
+state from it fails with its refusal. A remote request's deadline is what remains of the cut's
+budget, because staging a domain's state takes as long as that state is large. The coordinator's
+own share of a stopped or live capture is not cut off at the budget, but a cut whose share ends
+after it fails.
 
 An owner accepts a capture only from the current leader. It waits to apply the cut revision, with
 no bound of its own because the cut's budget bounds the whole capture, brings its runtime plan

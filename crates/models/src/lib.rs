@@ -29,6 +29,7 @@ mod client_consumer;
 mod client_producer;
 mod cluster_node;
 mod cluster_parameters;
+mod cluster_status;
 mod command;
 mod completion;
 mod connector;
@@ -150,6 +151,7 @@ pub use client_producer::{
 };
 pub use cluster_node::{ClusterNodeIdentity, ClusterNodeIncarnation, CoordinationIdentity};
 pub use cluster_parameters::*;
+pub use cluster_status::{ClusterStatus, NodeGraphs, RefusedGraphs};
 pub use command::{
     CommandExecutionReference, CommandExecutionReferenceError,
     CommandExecutionReferenceTimestampError,
