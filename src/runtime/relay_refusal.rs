@@ -15,9 +15,11 @@
 )]
 
 use error_stack::Report;
+use meticulous::OptionExt as _;
 use thiserror::Error;
 
 use super::RelayRecordBatch;
+use crate::runtime_ack::AckSet;
 
 /// The outcome of handing a batch to a relay: every row taken, or the rows the relay did not take
 /// and why.
@@ -111,5 +113,21 @@ impl RelayRejection {
         refusal: RelayRefusal,
     ) -> RelayDispatchResult {
         Err(Self::refused(batch, refusal))
+    }
+
+    /// Answers the dispatcher's shares of the rows the relay took before it refused the rest, and
+    /// returns its shares of the refused rows, which the dispatcher answers as it reports the
+    /// refusal. `dispatched` are its shares of the whole batch. Whoever took the first rows holds
+    /// shares of its own, so the dispatcher's say nothing more about them.
+    pub(in crate::runtime) fn release_taken<'a>(&self, dispatched: &'a [AckSet]) -> &'a [AckSet] {
+        let taken = dispatched
+            .len()
+            .checked_sub(self.rows.acks.len())
+            .assured("a relay refuses the whole batch or the suffix it left");
+        let (taken, refused) = dispatched.split_at(taken);
+        for ack in taken {
+            ack.ack_success();
+        }
+        refused
     }
 }

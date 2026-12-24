@@ -19,7 +19,7 @@ use std::time::Duration;
 use nervix_models::{AckMode, ClusterNodeName, ParseAsType, RelayName};
 use nervix_primitives::time::timeout;
 
-use super::*;
+use super::{hand_on::PartHandOn, *};
 use crate::{
     runtime::test_fixtures::string_branch_key,
     runtime_ack::AckSet,
@@ -75,16 +75,17 @@ async fn a_hand_on_leaves_its_delivery_to_the_caller_and_keeps_each_branch_in_or
     let (_owner_runs, owner_stop) = watch::channel(false);
 
     let first_of_a = branch_batch("a");
-    let OwnerHandOn::Remote(first) = services
+    let PartHandOn::Remote(first) = services
         .hand_owner_batch_on(
             &domain,
             &relay,
             Unit::SINGLE,
-            &first_of_a,
+            first_of_a,
             &faults,
             &owner_stop,
         )
         .await
+        .part
     else {
         panic!("a batch with a consumer on another node leaves its delivery to the caller");
     };
@@ -96,21 +97,21 @@ async fn a_hand_on_leaves_its_delivery_to_the_caller_and_keeps_each_branch_in_or
             &domain,
             &relay,
             Unit::SINGLE,
-            &first_of_b,
+            first_of_b,
             &faults,
             &owner_stop,
         ),
     )
     .await
     .expect("a batch of another branch is handed on while the first waits for its consumer");
-    assert!(matches!(other_branch, OwnerHandOn::Remote(_)));
+    assert!(matches!(other_branch.part, PartHandOn::Remote(_)));
 
     let second_of_a = branch_batch("a");
     let same_branch = services.hand_owner_batch_on(
         &domain,
         &relay,
         Unit::SINGLE,
-        &second_of_a,
+        second_of_a,
         &faults,
         &owner_stop,
     );
@@ -126,5 +127,5 @@ async fn a_hand_on_leaves_its_delivery_to_the_caller_and_keeps_each_branch_in_or
     let same_branch = timeout(Duration::from_secs(1), same_branch)
         .await
         .expect("the next batch of the branch takes the channel once the first's delivery ended");
-    assert!(matches!(same_branch, OwnerHandOn::Remote(_)));
+    assert!(matches!(same_branch.part, PartHandOn::Remote(_)));
 }

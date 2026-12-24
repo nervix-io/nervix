@@ -170,6 +170,31 @@ impl RelayMessageHold {
         self.span.first()
     }
 
+    /// Divides this hold between `first`, the first rows of the batch it holds, and `rest`, the
+    /// rows after them, so the relay lets go of each on its own. Each half's hold is published
+    /// before this one ends, so a DROP finds every row held at any moment, and counts one it finds
+    /// under two holds once. A relay that a DROP discarded meanwhile holds neither half: the DROP
+    /// took in all their rows.
+    pub(super) fn divide_between(&self, first: &mut RelayRecordBatch, rest: &mut RelayRecordBatch) {
+        let first_rows = first.message_count();
+        let start = self.span.first();
+        let first_span = start
+            .span(first_rows)
+            .verified("the first rows lie within the range this hold covers");
+        let rest_span = start
+            .offset(first_rows)
+            .and_then(|start| start.span(rest.message_count()))
+            .verified("the rows after them end where the range this hold covers ends");
+        first.relay_hold = self.publish_half(first_span, first.held_bytes());
+        rest.relay_hold = self.publish_half(rest_span, rest.held_bytes());
+    }
+
+    /// Publishes a hold of `span`, one half of this hold's own range, whose rows carry `bytes`.
+    fn publish_half(&self, span: RelayMessageSpan, bytes: u64) -> Option<Arc<Self>> {
+        let ticket = self.owner.reserve(1);
+        RelayHeldMessages::publish(&self.owner, ticket, span, bytes)
+    }
+
     pub(super) fn record_departure(&self) {
         self.owner.departures.rcu(|current| {
             let departed = current.as_ref()?;

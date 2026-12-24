@@ -544,6 +544,24 @@ pub(super) async fn attach_loopback_cluster_over(
     incarnation
 }
 
+/// Tells the node of `sender` that the committed record of `receiver`'s node takes no relay batch
+/// whose body is longer than `relay_batch_bytes`.
+pub(super) fn commit_relay_batch_bound(
+    sender: &Transport,
+    receiver: &Transport,
+    relay_batch_bytes: u64,
+) {
+    let node = receiver.node_id().clone();
+    let mut bounds = receiver.local_receive_bounds();
+    bounds.relay_batch_bytes =
+        std::num::NonZeroU64::new(relay_batch_bytes).expect("a committed bound is not zero");
+    let mut record = nervix_arbitrary::Arbitrary::new(&[], nervix_arbitrary::Domain::Vocabulary)
+        .node_capability_record();
+    record.identity = ClusterNodeIdentity::new(node.clone(), ClusterNodeIncarnation::new(1));
+    record.capabilities.receive = bounds;
+    sender.publish_peer_capabilities(&BTreeMap::from([(node, record)]));
+}
+
 /// The owner of a partition on another node, which takes every question about its branches and
 /// answers none, as an owner does that is itself held up while its connection stays alive.
 pub(super) struct SilentOwner {

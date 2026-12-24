@@ -14,6 +14,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use arch_into::ArchInto as _;
 use arrow_array::RecordBatch;
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::Schema as ArrowSchema;
@@ -24,9 +25,9 @@ use nervix_primitives::sync::StdArc;
 use rstest::rstest;
 use ubyte::ByteUnit;
 
-use super::{ArrowBodyError, granted_relay_body};
+use super::{ArrowBodyError, RelayBodyWrite, RelayRoom, granted_relay_body};
 use crate::runtime_schema::{
-    RuntimeRecordBatch,
+    RuntimeRecordBatch, batch_payload_bytes,
     crafted_streams::{StreamDefect, receiver_schema},
     generated_batches::{
         Damage, GeneratedDomain, GeneratedSchema, assert_rewritten_batch, assert_same_batch,
@@ -99,10 +100,56 @@ fn repeated(rows: &RecordBatch, sections: usize) -> RecordBatch {
         .assured("copies of one batch share its schema")
 }
 
+/// What the validity bits of `batch` take when each of its arrays has them, the arrays its lists
+/// hold included. A view has them wherever the batch it was cut from does, and a body leaves them
+/// out for an array none of whose own values is null.
+fn validity_bytes(batch: &RecordBatch) -> u64 {
+    let mut arrays = Vec::new();
+    for column in batch.columns() {
+        arrays.push(column.to_data());
+    }
+    let mut bytes = 0_u64;
+    while let Some(array) = arrays.pop() {
+        bytes = bytes
+            .checked_add(array.len().div_ceil(8).arch_into())
+            .assured("the validity bits of a bounded batch fit u64");
+        arrays.extend_from_slice(array.child_data());
+    }
+    bytes
+}
+
+/// Writes `batch` as one relay body into room of exactly the bytes counted for it, while the rest
+/// of the relay class is taken and the room cannot grow.
+async fn encode_in_counted_room(executor: &Executor, batch: &RuntimeRecordBatch) -> ChargedBytes {
+    let counted = batch
+        .arrow_ipc_bound(executor)
+        .assured("the rows of a generated batch are counted");
+    let room = executor
+        .try_reserve(MemoryClass::Relay, counted)
+        .assured("a bounded test body fits the relay budget");
+    let free = executor.memory(MemoryClass::Relay).available_bytes();
+    let _others = executor
+        .try_reserve(MemoryClass::Relay, free)
+        .assured("other work takes what is free");
+    let written = batch
+        .encode_arrow_ipc_within(executor, room, RelayRoom::Exact)
+        .await
+        .assured("a bounded batch encodes");
+    match written {
+        RelayBodyWrite::Written { body, .. } => body,
+        RelayBodyWrite::Short { needed } => {
+            panic!("a body needs {needed} bytes, more than the {counted} counted from its rows")
+        }
+    }
+}
+
 /// Every relay body and snapshot section decodes to the batch it was encoded from: the exact
 /// schema, every row, and every value and null, floats by their bits, through a view whose columns
 /// start inside a larger batch. A body of several sections is refused by the decoders that accept
-/// exactly one and concatenated by the one that accepts any number. Nothing stays charged.
+/// exactly one and concatenated by the one that accepts any number. The bytes counted from a
+/// batch's rows hold its whole relay body. What a sender states its rows carry is what their
+/// receiver measures once they are decoded, beside validity bits the body leaves out, however much
+/// larger the batch they were cut from is. Nothing stays charged.
 #[test]
 fn bolero_arrow_bodies_restore_every_column_value_and_null() {
     let runtime = property_runtime();
@@ -126,6 +173,11 @@ fn bolero_arrow_bodies_restore_every_column_value_and_null() {
                     .encode_arrow_ipc(&executor)
                     .await
                     .assured("a bounded batch encodes");
+                assert_eq!(
+                    encode_in_counted_room(&executor, &batch).await.to_vec(),
+                    body.to_vec(),
+                    "the room a body is written into changes none of its bytes"
+                );
                 let exact = case
                     .schema
                     .compiled
@@ -137,6 +189,14 @@ fn bolero_arrow_bodies_restore_every_column_value_and_null() {
                     .await
                     .assured("the encoded body decodes against its schema");
                 assert_same_batch(exact.batch(), &case.rows);
+                let stated = batch_payload_bytes(batch.batch());
+                let measured = batch_payload_bytes(exact.batch());
+                let left_out = validity_bytes(exact.batch());
+                assert!(
+                    (measured..=measured + left_out).contains(&stated),
+                    "a sender states {stated} bytes for rows that carry {measured}, beside at \
+                     most {left_out} bytes of validity"
+                );
                 let any = RuntimeRecordBatch::decode_arrow_ipc(&executor, body)
                     .await
                     .assured("the encoded body decodes without a known schema");
@@ -378,7 +438,7 @@ async fn sections_that_decode_past_the_decoded_limit_stop_at_the_section_that_cr
         )
         .await
         .assured("one section decodes under the default limits");
-    let one = super::batch_payload_bytes(measured.batch());
+    let one = batch_payload_bytes(measured.batch());
     assert!(one > 0, "a section of rows holds bytes");
     let executor = executor_with(OperationLimits {
         relay_decoded_bytes: ByteUnit::Byte(one),

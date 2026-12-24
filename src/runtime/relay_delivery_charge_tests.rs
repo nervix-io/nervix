@@ -12,7 +12,9 @@
 
 use std::{net::SocketAddr, time::Duration};
 
-use nervix_execution::{AdmissionError, Executor, MemoryClass};
+use nervix_execution::{
+    AdmissionError, ExecutionConfig, Executor, MemoryBudgets, MemoryClass, OperationLimits,
+};
 use nervix_interconnect::{
     ConnectionDirection, RelayDelivery, RelayGrantRefusal, RelayMessagePosition, RelayPayloadRoute,
     TransportOptions,
@@ -24,6 +26,7 @@ use nervix_primitives::{
     sync::StdArc,
     time::{Instant, timeout},
 };
+use ubyte::ByteUnit;
 
 use super::*;
 use crate::{
@@ -129,7 +132,10 @@ struct LoopbackDispatcher {
 
 impl LoopbackDispatcher {
     async fn attached() -> Self {
-        let runtime = Runtime::default();
+        Self::attached_to(Runtime::default()).await
+    }
+
+    async fn attached_to(runtime: Runtime) -> Self {
         let local = ClusterNodeName::parse("sender").expect("node name");
         attach_loopback_cluster(&runtime, &local).await;
         let dispatcher = runtime
@@ -314,6 +320,7 @@ async fn a_delivery_takes_its_body_records_and_question_in_one_charge_while_it_h
             "a prepared delivery that ends unsent fails each row it stored"
         );
     }
+    drop(second_body);
     drop(others);
     assert_eq!(fixture.reserved(), 0);
     fixture.shutdown().await;
@@ -525,14 +532,11 @@ async fn a_held_back_delivery_asks_again_once_its_receiver_has_room_while_anothe
     // The receiver has all its room again.
     drop(busy);
     let arrived = timeout(HANG_GUARD, async {
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            nervix_primitives::select! {
-                biased;
-                part = received.recv() => return part.is_some(),
-                _ = sending_whole.as_mut() => panic!("the delivery ends only once it arrived"),
-                _ = next.as_mut() => panic!("the next delivery finds no room meanwhile"),
-            }
+        nervix_primitives::select! {
+            biased;
+            part = received.recv() => part.is_some(),
+            _ = sending_whole.as_mut() => panic!("the delivery ends only once it arrived"),
+            _ = next.as_mut() => panic!("the next delivery finds no room meanwhile"),
         }
     })
     .await
@@ -712,4 +716,132 @@ async fn a_delivery_without_acknowledgements_takes_no_room_for_records() {
     drop(outbound);
     assert_eq!(fixture.reserved(), before);
     fixture.shutdown().await;
+}
+
+/// The longest message a node of [`a_batch_goes_whole_up_to_the_last_byte_its_node_has_room_for`]
+/// writes: longer than the question about the test's rows, and shorter than their records.
+const LONGEST_MESSAGE: ByteUnit = ByteUnit::Kibibyte(24);
+
+/// A node whose relay memory holds `relay` bytes and which writes no longer message than
+/// [`LONGEST_MESSAGE`].
+fn node_with_relay_memory(relay: u64) -> Runtime {
+    let executor = Executor::new(ExecutionConfig {
+        budgets: MemoryBudgets {
+            relay: ByteUnit::Byte(relay),
+            ..MemoryBudgets::default()
+        },
+        limits: OperationLimits {
+            relay_encoded_bytes: LONGEST_MESSAGE,
+            relay_decoded_bytes: ByteUnit::Kibibyte(1),
+            relay_scratch_bytes: ByteUnit::Kibibyte(1),
+            ..OperationLimits::default()
+        },
+        ..ExecutionConfig::default()
+    })
+    .expect("the relay memory holds two operations of the smaller limits");
+    Runtime::with_executor(executor)
+}
+
+/// A batch goes to its receiver whole as long as its node's relay memory holds everything the
+/// delivery takes, down to the last byte. With one byte less, only as many rows go as the node can
+/// follow whatever they carry, and those always find room. The node knows it before it asks its
+/// memory for any of it, so nothing counts as refused.
+#[nervix_primitives::test]
+async fn a_batch_goes_whole_up_to_the_last_byte_its_node_has_room_for() {
+    const ROWS: usize = 400;
+    let receiver = named::<ClusterNodeName>("receiver");
+    let rows = short_rows(ROWS);
+    let acks = shares(ROWS);
+    let payload_of = fixture_payload(ROWS, RemoteAckTiming::default());
+    let roomy = node_with_relay_memory(ByteUnit::Mebibyte(1).as_u64());
+    let counting = LoopbackDispatcher::attached_to(roomy).await;
+    let whole = OutboundRelayBody::new(&rows);
+    let parts = ChargeParts {
+        body: whole
+            .bound(counting.executor())
+            .expect("the fixture's rows are counted"),
+        records: RemoteDispatchRegistry::record_storage_bytes(&receiver, &acks)
+            .expect("one delivery numbers the fixture's rows")
+            .expect("every row waits for its acknowledgement"),
+        question: counting
+            .dispatcher
+            .question_len(&whole, &acks, &payload_of)
+            .await
+            .expect("the fixture's question is counted"),
+    };
+    counting.shutdown().await;
+    let everything = parts.total().expect("the fixture's charge fits u64");
+    let without_its_body = parts.rest().expect("the fixture's charge fits u64");
+
+    for (relay, goes_whole) in [
+        (everything, true),
+        (everything - 1, false),
+        (without_its_body, false),
+        (without_its_body - 1, false),
+    ] {
+        nervix_primitives::task::consume_budget().await;
+        let node = LoopbackDispatcher::attached_to(node_with_relay_memory(relay)).await;
+        let followed = node.dispatcher.rows_followed_at_once([&receiver]);
+        assert!((1..ROWS).contains(&followed), "{followed} rows");
+        let delivered = node
+            .dispatcher
+            .rows_delivered_at_once(&receiver, &whole, &acks, &payload_of)
+            .await;
+        assert_eq!(
+            delivered,
+            if goes_whole { ROWS } else { followed },
+            "a node with {relay} bytes for a charge of {everything}"
+        );
+
+        let slot = RelayOutboundSlot::new();
+        let _gate = slot
+            .lock_for_delivery()
+            .await
+            .expect("the channel stays open");
+        let first = rows
+            .slice(0, delivered)
+            .expect("the first rows lie within the batch");
+        let mut first_body = OutboundRelayBody::new(&first);
+        let prepared = prepare(
+            &node.dispatcher,
+            course(&node.dispatcher, &receiver, &slot),
+            &mut first_body,
+            Some(shares(delivered)),
+        )
+        .await;
+        drop(prepared);
+        drop(first_body);
+
+        if !goes_whole {
+            // Asked for in one delivery all the same, the rows come back at once.
+            let mut body = OutboundRelayBody::new(&rows);
+            let ended = preparation(
+                &node.dispatcher,
+                course(&node.dispatcher, &receiver, &slot),
+                &mut body,
+                Some(shares(ROWS)),
+            )
+            .await;
+            let DeliveryPreparation::Failed {
+                unstored,
+                failure,
+                step: PreparationStep::Charge,
+            } = ended
+            else {
+                panic!("no node takes a charge above its whole relay memory");
+            };
+            assert_eq!(unstored.len(), ROWS);
+            assert!(matches!(
+                failure.downcast_ref::<AdmissionError>(),
+                Some(AdmissionError::ExceedsBudget { capacity, .. }) if *capacity == relay
+            ));
+        }
+        let memory = node.executor().memory(MemoryClass::Relay);
+        assert_eq!(
+            memory.refused, 0,
+            "the node asked for nothing it cannot have"
+        );
+        assert_eq!(memory.reserved_bytes, 0);
+        node.shutdown().await;
+    }
 }

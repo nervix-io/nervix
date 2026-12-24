@@ -20,6 +20,8 @@
     )
 )]
 
+use std::{convert::Infallible, num::NonZeroU64};
+
 #[cfg(test)]
 use error_stack::ResultExt as _;
 use nervix_execution::Reservation;
@@ -34,6 +36,7 @@ use nervix_primitives::{
         blocking::Mutex,
     },
 };
+use nervix_relay_slicing::RecordSizes;
 
 use super::{
     remote_dispatch::{RelayAdmissionUpdate, RemoteDispatchError},
@@ -122,7 +125,14 @@ struct DeliveryAcks {
 /// retain no timing state, and each row keeps its existing width and allocation count.
 struct DeliveryRows(Vec<DeliveryRow>);
 enum DeliveryRow {
-    Policy { timing: SweepPolicy, next: Instant },
+    Policy {
+        timing: SweepPolicy,
+        next: Instant,
+        /// Held for the delivery that waits for these records to return, when one does. The rows
+        /// end with their delivery's last record, and dropping this tells that delivery, however
+        /// the record ended: by its outcome, by a sweep or by the registry's shutdown.
+        returned: Option<oneshot::Sender<Infallible>>,
+    },
     Record(Option<PendingRemoteAck>),
 }
 /// The rows a delivery keeps ahead of its records: its sweep-policy cohort.
@@ -135,8 +145,32 @@ enum DeliveryRow {
     )
 )]
 const COHORT_ROWS: usize = 1;
+/// What a delivery's records take beside one row for each of them.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the rows a delivery keeps ahead of its records, each as wide as its type"
+    )
+)]
+const COHORT_BYTES: usize = COHORT_ROWS * std::mem::size_of::<DeliveryRow>();
 const _: () =
     assert!(std::mem::size_of::<DeliveryRow>() <= std::mem::size_of::<Option<PendingRemoteAck>>());
+
+/// The return of one delivery's records: its resolution says that every one of them ended, so the
+/// relay memory they were stored in goes back to its class, all of it at once.
+///
+/// Whoever waits for it holds nothing of the class and has no place in the class's queue. A charge
+/// at the head of that queue keeps back everything behind it, the answers these records wait for
+/// included, so a delivery that needs the memory of its own earlier records waits here first.
+pub(super) struct RecordsReturn(oneshot::Receiver<Infallible>);
+
+impl RecordsReturn {
+    pub(super) async fn returned(self) {
+        // Nothing is ever sent: the sender ends with the records.
+        let Err(_) = self.0.await;
+    }
+}
 
 #[derive(Clone, Copy)]
 struct SweepPolicy {
@@ -260,6 +294,7 @@ impl DeliveryRows {
         rows.push(DeliveryRow::Policy {
             timing: SweepPolicy::new(timing),
             next: sweep_tick_after(epoch, now(), timing.remote_ack_sweep_interval),
+            returned: None,
         });
         Self(rows)
     }
@@ -274,9 +309,18 @@ impl DeliveryRows {
     }
     fn policy(&mut self) -> (&SweepPolicy, &mut Instant) {
         match &mut self.0[0] {
-            DeliveryRow::Policy { timing, next } => (timing, next),
+            DeliveryRow::Policy { timing, next, .. } => (timing, next),
             DeliveryRow::Record(_) => unreachable!("a delivery starts with its cohort"),
         }
+    }
+    /// The return of these rows, for the one delivery that waits for it.
+    fn records_return(&mut self) -> RecordsReturn {
+        let (sender, receiver) = oneshot::channel();
+        match &mut self.0[0] {
+            DeliveryRow::Policy { returned, .. } => *returned = Some(sender),
+            DeliveryRow::Record(_) => unreachable!("a delivery starts with its cohort"),
+        }
+        RecordsReturn(receiver)
     }
     fn iter_mut(&mut self) -> impl Iterator<Item = &mut Option<PendingRemoteAck>> {
         self.0
@@ -602,17 +646,54 @@ impl RemoteDispatchRegistry {
         if acks.iter().all(AckSet::is_empty) {
             return Ok(None);
         }
-        let bytes_per_row = std::mem::size_of::<DeliveryRow>()
+        let bytes = Self::record_sizes(receiver)
+            .of_rows(row_count)
+            .assured("the records of the rows one delivery numbers fit in u64");
+        Ok(Some(bytes))
+    }
+
+    /// What following the rows of one delivery to `receiver` takes: for each row its record and the
+    /// receiver's name, and beside them the row that holds the delivery's sweep policy.
+    fn record_sizes(receiver: &ClusterNodeName) -> RecordSizes {
+        let row = std::mem::size_of::<DeliveryRow>()
             .checked_add(receiver.as_str().len())
             .assured("a node name and a record owner fit in usize");
-        let bytes = acks
-            .len()
-            .checked_mul(bytes_per_row)
-            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<DeliveryRow>()))
-            .assured("a valid relay frame's record owners fit in usize");
-        Ok(Some(
-            u64::try_from(bytes).assured("a record owner allocation fits in u64"),
-        ))
+        RecordSizes {
+            row: NonZeroU64::new(row.arch_into()).assured("a record owner has fields"),
+            beside_rows: COHORT_BYTES.arch_into(),
+        }
+    }
+
+    /// The most rows whose records for every one of `receivers` fit in `room` bytes together, each
+    /// receiver's as [`Self::record_storage_bytes`] sizes them when every row carries an
+    /// acknowledgement, and no more than one delivery numbers.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller supplies iteration over the nodes that get the same rows"
+        )
+    )]
+    pub(super) fn rows_recorded_within<'n>(
+        receivers: impl IntoIterator<Item = &'n ClusterNodeName>,
+        room: u64,
+    ) -> usize {
+        let mut together: Option<RecordSizes> = None;
+        for receiver in receivers {
+            let records = Self::record_sizes(receiver);
+            let all = match together {
+                Some(others) => others
+                    .and(records)
+                    .assured("the records of one row for every node a relay goes to fit in u64"),
+                None => records,
+            };
+            together = Some(all);
+        }
+        let rows = match together {
+            Some(records) => records.rows_within(room).min(ROW_POSITIONS),
+            // Nothing is stored for nobody, and only the positions bound a delivery.
+            None => ROW_POSITIONS,
+        };
+        usize::try_from(rows).assured("a row position fits in usize")
     }
 
     /// Stores the records of `acks`, to be resolved by `receiver`, in `memory`: the records' share
@@ -741,6 +822,27 @@ impl RemoteDispatchRegistry {
         };
         let row = usize::try_from(id % ROW_POSITIONS).assured("a wire row fits in usize");
         records.rows.get_mut(row)?.as_mut()
+    }
+
+    /// The return of all the records the delivery of the record `id` stored, or `None` when they
+    /// have returned already: every one of them ended. The record `id` itself may have ended before
+    /// the others. One delivery waits for its own records, so the last call is the one told.
+    pub(super) fn records_return(&self, id: u64) -> Option<RecordsReturn> {
+        let mut slot = self.slots[self.position(id)].lock();
+        let CorrelationSlot::Open {
+            correlation: Some(correlation),
+            ..
+        } = &mut *slot
+        else {
+            return None;
+        };
+        if correlation.route != id / ROW_POSITIONS {
+            return None;
+        }
+        match &mut correlation.state {
+            RemoteCorrelationState::Records(records) => Some(records.rows.records_return()),
+            RemoteCorrelationState::Admission(_) => None,
+        }
     }
 
     /// Records that the receiver run with process epoch `receiver_run` admitted the record `id`.
@@ -1235,6 +1337,10 @@ mod model;
 #[cfg(all(test, not(any(feature = "loom", feature = "shuttle"))))]
 #[path = "remote_ack_owner_properties.rs"]
 mod properties;
+
+#[cfg(all(test, not(any(feature = "loom", feature = "shuttle"))))]
+#[path = "remote_ack_owner_part_properties.rs"]
+pub(super) mod part_properties;
 
 #[cfg(all(test, not(any(feature = "loom", feature = "shuttle"))))]
 #[path = "remote_ack_owner_tests.rs"]

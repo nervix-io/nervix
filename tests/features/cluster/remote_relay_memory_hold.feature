@@ -206,6 +206,163 @@ Feature: Remote relay delivery while the relay memory budget is full
       | node-2 | 48KiB | 1200 | with acknowledgements    | ACK PARALLEL MAX 2048 BATCH TIMEOUT 3s ACK TIMEOUT 1m RETRY POLICY BACKOFF 100ms MAX 1s |
       | node-2 | 72KiB | 2000 | without acknowledgements | NO ACK                                                                                  |
 
+  Scenario Outline: A batch of <rows> rows whose records the sending node has no room for arrives in parts from a source <name>
+    Given Kafka is running
+    And the production sticky scheduler is configured
+    And node-1 starts with execution-relay-memory-bytes = 1MiB
+    And node-1 starts with execution-relay-encoded-bytes = 384KiB
+    And node-1 starts with execution-relay-decoded-bytes = 64KiB
+    And node-1 starts with execution-relay-scratch-bytes = 64KiB
+    And a 3 node nervix cluster is started
+    And Kafka topic "many_records_in_{{test_id}}" exists with 1 partitions
+    And Kafka topic "many_records_out_{{test_id}}" is observed
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA many_records_event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA many_records_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC many_records_codec
+        FROM WIRE SCHEMA many_records_wire TO SCHEMA many_records_event;
+      CREATE RELAY many_records_relay SCHEMA many_records_event UNPARAMETRIZED;
+      CREATE KAFKA CLIENT many_records_kafka CONFIG {
+        'bootstrap.servers' = '{{kafka_addr}}'
+      };
+      CREATE KAFKA TOPIC INGESTOR many_records_ingestor
+        FROM many_records_kafka TOPIC 'many_records_in_{{test_id}}'
+          OFFSET BY CONSUMER GROUP 'many_records_group_{{test_id}}' START AT EARLIEST
+          INSTANCES 1
+          MODE <mode>
+          ON QUIESCE SUSPEND DECODE USING many_records_codec
+        TO many_records_relay INHERIT ALL UNPARAMETRIZED
+          FLUSH EACH 10s MAX BATCH SIZE 1MiB;
+      CREATE KAFKA TOPIC EMITTER many_records_emitter
+        FROM many_records_relay
+        TO many_records_kafka TOPIC 'many_records_out_{{test_id}}'
+          MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING many_records_codec
+        INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      RELOCATE INGESTOR many_records_ingestor ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE RELAY many_records_relay ONTO NODE node-2 IGNORE PREFERENCES;
+      RELOCATE EMITTER many_records_emitter ONTO NODE node-2 IGNORE PREFERENCES;
+      SHOW CLUSTER STATUS;
+      """
+    Then the last command output contains
+      """
+      - domain={{domain}} kind=ingestor name=many_records_ingestor unit=instance:0 owner=node-1
+      """
+    And the last command output contains
+      """
+      - domain={{domain}} kind=relay name=many_records_relay owner=node-2
+      """
+    And the last command output contains
+      """
+      - domain={{domain}} kind=emitter name=many_records_emitter owner=node-2
+      """
+    When <rows> Kafka messages with distinct tenants and sequence 1 are published to topic "many_records_in_{{test_id}}"
+    Then within "120s" the observed broker receives every generated payload exactly once
+    And node "node-1" observability metric "nervix_execution_memory_rejections_total" with labels eventually equals 0
+      """
+      class="relay"
+      """
+
+    # node-1 keeps about 100 bytes about each row until the row is answered, for a source without
+    # acknowledgements too, so its 1 MiB of relay memory never holds the records of all these rows.
+    Examples:
+      | rows  | name                     | mode                                                                                      |
+      | 12000 | without acknowledgements | NO ACK                                                                                    |
+      | 12000 | with acknowledgements    | ACK PARALLEL MAX 16384 BATCH TIMEOUT 10s ACK TIMEOUT 1m RETRY POLICY BACKOFF 100ms MAX 1s |
+
+  Scenario Outline: A batch whose lists the relay's owner cannot decode at once arrives in parts from a source <name>
+    Given Kafka is running
+    And the production sticky scheduler is configured
+    And node-2 starts with interconnect-relay-decoded-bytes = 512B
+    And a 3 node nervix cluster is started
+    And Kafka topic "long_lists_in_{{test_id}}" exists with 1 partitions
+    And Kafka topic "long_lists_out_{{test_id}}" is observed
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA long_lists_event ( event_id STRING, history <list_type> );
+      CREATE WIRE JSON SCHEMA long_lists_wire MODE STRICT ( event_id string, history array );
+      CREATE WIRE JSON CODEC long_lists_codec
+        FROM WIRE SCHEMA long_lists_wire TO SCHEMA long_lists_event;
+      CREATE RELAY long_lists_records SCHEMA long_lists_event UNPARAMETRIZED;
+      CREATE KAFKA CLIENT long_lists_kafka CONFIG {
+        'bootstrap.servers' = '{{kafka_addr}}'
+      };
+      CREATE KAFKA TOPIC INGESTOR long_lists_ingestor
+        FROM long_lists_kafka TOPIC 'long_lists_in_{{test_id}}'
+          OFFSET BY CONSUMER GROUP 'long_lists_group_{{test_id}}' START AT EARLIEST
+          INSTANCES 1
+          MODE <mode>
+          ON QUIESCE SUSPEND DECODE USING long_lists_codec
+        TO long_lists_records INHERIT ALL UNPARAMETRIZED
+          FLUSH EACH 3s MAX BATCH SIZE 1MiB;
+      CREATE KAFKA TOPIC EMITTER long_lists_emitter
+        FROM long_lists_records
+        TO long_lists_kafka TOPIC 'long_lists_out_{{test_id}}'
+          MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING long_lists_codec
+        INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      RELOCATE INGESTOR long_lists_ingestor ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE RELAY long_lists_records ONTO NODE node-2 IGNORE PREFERENCES;
+      RELOCATE EMITTER long_lists_emitter ONTO NODE node-2 IGNORE PREFERENCES;
+      SHOW CLUSTER STATUS;
+      """
+    Then the last command output contains
+      """
+      - domain={{domain}} kind=ingestor name=long_lists_ingestor unit=instance:0 owner=node-1
+      """
+    And the last command output contains
+      """
+      - domain={{domain}} kind=relay name=long_lists_records owner=node-2
+      """
+    And the last command output contains
+      """
+      - domain={{domain}} kind=emitter name=long_lists_emitter owner=node-2
+      """
+    When these Kafka messages are rapidly published to topic "long_lists_in_{{test_id}}"
+      """
+      {"event_id":"listed-1","history":[101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116]}
+      {"event_id":"listed-2","history":[201,202,203,204,205,206,207,208,209,210,211,212,213,214,215,216]}
+      {"event_id":"listed-3","history":[301,302,303,304,305,306,307,308,309,310,311,312,313,314,315,316]}
+      {"event_id":"listed-4","history":[401,402,403,404,405,406,407,408,409,410,411,412,413,414,415,416]}
+      {"event_id":"listed-5","history":[501,502,503,504,505,506,507,508,509,510,511,512,513,514,515,516]}
+      {"event_id":"listed-6","history":[601,602,603,604,605,606,607,608,609,610,611,612,613,614,615,616]}
+      {"event_id":"listed-7","history":[701,702,703,704,705,706,707,708,709,710,711,712,713,714,715,716]}
+      {"event_id":"listed-8","history":[801,802,803,804,805,806,807,808,809,810,811,812,813,814,815,816]}
+      """
+    Then within "60s" the observed broker receives exactly these payloads
+      """
+      {"event_id":"listed-1","history":[101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116]}
+      {"event_id":"listed-2","history":[201,202,203,204,205,206,207,208,209,210,211,212,213,214,215,216]}
+      {"event_id":"listed-3","history":[301,302,303,304,305,306,307,308,309,310,311,312,313,314,315,316]}
+      {"event_id":"listed-4","history":[401,402,403,404,405,406,407,408,409,410,411,412,413,414,415,416]}
+      {"event_id":"listed-5","history":[501,502,503,504,505,506,507,508,509,510,511,512,513,514,515,516]}
+      {"event_id":"listed-6","history":[601,602,603,604,605,606,607,608,609,610,611,612,613,614,615,616]}
+      {"event_id":"listed-7","history":[701,702,703,704,705,706,707,708,709,710,711,712,713,714,715,716]}
+      {"event_id":"listed-8","history":[801,802,803,804,805,806,807,808,809,810,811,812,813,814,815,816]}
+      """
+
+    # A row takes 144 bytes, 132 of them for its list, so node-2 decodes three rows at once. All the
+    # lists together take twice what it decodes, so no part arrives that is measured with them all.
+    Examples:
+      | list_type | name                     | mode                                                                                    |
+      | VEC<I64>  | without acknowledgements | NO ACK                                                                                  |
+      | VEC<I64>  | with acknowledgements    | ACK PARALLEL MAX 2048 BATCH TIMEOUT 3s ACK TIMEOUT 1m RETRY POLICY BACKOFF 100ms MAX 1s |
+
   @long_running
   Scenario: A grant asked while the relay owner's memory is entirely full is refused for capacity and delivered once room returns
     Given Kafka is running

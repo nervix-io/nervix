@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Self-test of the many-rows scenario: its option checks, its record generator and how small its rows
-# are, the graph it installs and where each part runs, how it reads what each source handed on, when
+# Self-test of the many-rows scenario: its option checks, its record generator and the size of its
+# rows, the graph it installs and where each part runs, how it reads what each source handed on, when
 # the output counts as settled, and its strict verdict over synthetic ledgers. Every check runs
 # without Docker or a product image.
 
@@ -59,42 +59,64 @@ load_records="$("${chaos_dir}/run-baseline.sh" --scenario many-rows --help \
 
 # --- The bursts ----------------------------------------------------------------------------------
 
-((many_rows_records > many_rows_describable)) \
-    || fail "the small server can describe ${many_rows_describable} rows at once, so a burst of ${many_rows_records} exercises nothing"
-# A row holds its four values and the offsets of three texts. All rows of a burst together stay below
-# the limits on the batch itself: the size its source collects, and a sixth of the delivery memory.
-last_event_id="u-$((many_rows_records - 1))"
-burst_bytes=$(((${#last_event_id} + 1 + 1 + 8 + 3 * 4) * many_rows_records))
-collected_bytes=$((10 * 1024 * 1024))
-[[ "$(grep -c 'MAX BATCH SIZE 10MiB' "${chaos_dir}/fixtures/many-rows.plexus")" == 2 ]] \
-    || fail 'the two sources do not collect the size this check expects'
-((burst_bytes < collected_bytes && burst_bytes < many_rows_most_memory / 6)) \
-    || fail "a burst takes ${burst_bytes} bytes, so the batch itself is too large before its description is"
+# One space between any two words, so the paths read the same however the graph is laid out.
+graph_words="$(tr -s '[:space:]' ' ' <"${chaos_dir}/fixtures/many-rows.plexus")"
+# The most bytes a source collects into one batch.
+collected_bytes() {
+    local mebibytes
+    mebibytes="$(grep -oE "INGESTOR many_rows_$1 [^;]* MAX BATCH SIZE [0-9]+MiB;" <<<"${graph_words}" \
+        | sed -E 's/.* ([0-9]+)MiB;$/\1/')"
+    printf '%s\n' "$((${mebibytes:-0} * 1024 * 1024))"
+}
+# A row of the acknowledged burst holds its four values and the offsets of three texts, a row of the
+# longest burst one number, and a row of the last burst one list.
+last_event_id="a-$((${many_rows_records[acked]} - 1))"
+declare -A row_bytes=([acked]="$((${#last_event_id} + 1 + 1 + 8 + 3 * 4))" [unacked]=8
+    [lists]="${many_rows_list_bytes}")
+declare -A burst_bytes=()
+for source in "${many_rows_sources[@]}"; do
+    records="${many_rows_records[${source}]}"
+    ((records > ${many_rows_at_once[${source}]})) \
+        || fail "the small server can handle ${many_rows_at_once[${source}]} rows of the ${source} source at once, so a burst of ${records} exercises nothing"
+    burst_bytes[${source}]=$((${row_bytes[${source}]} * records))
+    ((${burst_bytes[${source}]} < $(collected_bytes "${source}"))) \
+        || fail "the ${source} burst takes ${burst_bytes[${source}]} bytes, more than its source collects into one batch"
+done
+# The first two bursts have too many rows, not too many bytes: each is below the size of a batch that
+# the small server sends or takes at once, a sixth of its delivery memory. The lists are above it, and
+# a half of them is below it.
+at_once_bytes=$((many_rows_most_memory / 6))
+for source in acked unacked; do
+    ((${burst_bytes[${source}]} < at_once_bytes)) \
+        || fail "the ${source} burst takes ${burst_bytes[${source}]} bytes, so the batch itself is too large before its rows are too many"
+done
+((${burst_bytes[lists]} > at_once_bytes && ${burst_bytes[lists]} / 2 < at_once_bytes)) \
+    || fail "the lists take ${burst_bytes[lists]} bytes, where the small server has to take them in halves of at most ${at_once_bytes}"
 
-# The generator is checked, and the ledgers below are judged, over a burst of two and a half payloads.
-many_rows_records=2500
+# The generator is checked, and the ledgers below are judged, over short bursts of different lengths,
+# whose last payload is half full.
+many_rows_records=([acked]=1500 [unacked]=2500 [lists]=500)
 for source in "${many_rows_sources[@]}"; do
     many_rows_fixture "${source}"
-    jq -e -s --arg source "${source:0:1}" '
-        map(length) == [1000, 1000, 500]
-        and (add | map(.sequence)) == [range(2500)]
+    jq -e -s --arg source "${source:0:1}" --argjson records "${many_rows_records[${source}]}" '
+        map(length) == [range(0; $records; 1000) as $first | [1000, $records - $first] | min]
+        and (add | map(.sequence)) == [range($records)]
         and all(add[]; .event_id == "\($source)-\(.sequence)" and .branch_name == $source and .content == "r")' \
         "${artifact_dir}/fixtures/many-rows-${source}.ndjson" >/dev/null \
         || fail "the ${source} burst does not hold its records in payloads of 1,000"
     jq -c '.[]' "${artifact_dir}/fixtures/many-rows-${source}.ndjson" >"${tmp_dir}/accepted-${source}.ndjson"
 done
-cat "${tmp_dir}/accepted-acked.ndjson" "${tmp_dir}/accepted-unacked.ndjson" >"${tmp_dir}/accepted.ndjson"
+cat "${tmp_dir}/accepted-acked.ndjson" "${tmp_dir}/accepted-unacked.ndjson" \
+    "${tmp_dir}/accepted-lists.ndjson" >"${tmp_dir}/accepted.ndjson"
 
 # --- The graph and its placement ------------------------------------------------------------------
 
 grep -Fq 'NERVIX_NODE_MEMORY_LIMIT: 1GiB' "${chaos_dir}/compose.small-node.yaml" \
     || fail 'the deployment does not make node-3 small'
-# One space between any two words, so the paths read the same however the graph is laid out.
-graph_words="$(tr -s '[:space:]' ' ' <"${chaos_dir}/fixtures/many-rows.plexus")"
 planned_node() {
     many_rows_plan | awk -v kind="$1" -v name="$2" '$1 == kind && $2 == name { print $3 }'
 }
-for path in unacked:many_rows_from_small acked:many_rows_to_small; do
+for path in unacked:many_rows_from_small acked:many_rows_to_small lists:many_rows_lists_to_small; do
     source="${path%%:*}"
     relay="${path#*:}"
     grep -Eq "INGESTOR many_rows_${source} [^;]* TO ${relay} INHERIT ALL UNPARAMETRIZED FLUSH EACH" <<<"${graph_words}" \
@@ -108,8 +130,25 @@ for path in unacked:many_rows_from_small acked:many_rows_to_small; do
     [[ "$(planned_node EMITTER "${relay}_writer")" == "${relay_node}" ]] \
         || fail "the emitter of ${relay} does not run beside it"
 done
-[[ "$(planned_node INGESTOR many_rows_unacked)" == node-3 && "$(planned_node RELAY many_rows_to_small)" == node-3 ]] \
-    || fail 'the small server does not hand on one batch and take the other'
+[[ "$(planned_node INGESTOR many_rows_unacked)" == node-3 && "$(planned_node RELAY many_rows_to_small)" == node-3 \
+    && "$(planned_node RELAY many_rows_lists_to_small)" == node-3 ]] \
+    || fail 'the small server does not hand on one batch and take the others'
+((${many_rows_at_once[unacked]} == many_rows_followable && ${many_rows_at_once[acked]} == many_rows_describable \
+    && ${many_rows_at_once[lists]} == many_rows_takeable)) \
+    || fail 'the small server has to follow the rows it hands on, and to take the description of some rows and the lists of others'
+# The batch the small server hands on holds numbers, and its emitter writes the records its source took.
+grep -Fq "CODEC many_rows_unfold_numbers TO SCHEMA many_rows_number WITH JAQ TRANSFORMATIONS ON INGESTION '.[] | {sequence}'" <<<"${graph_words}" \
+    && grep -Eq 'INGESTOR many_rows_unacked [^;]* DECODE USING many_rows_unfold_numbers ' <<<"${graph_words}" \
+    || fail 'the small server collects more of its records than their numbers'
+grep -Eq "EMITTER many_rows_from_small_writer [^;]* INHERIT ALL SET event_id = concat\('u-', CAST::<STRING>\(input\.sequence\)\), branch_name = 'u', content = 'r' FLUSH IMMEDIATE;" <<<"${graph_words}" \
+    || fail 'the emitter of many_rows_from_small does not write the records its source took'
+# A row with a list holds nothing else, and its emitter writes the record from both ends of the list.
+grep -Fq "CREATE SCHEMA many_rows_list ( numbers VEC<I64> );" <<<"${graph_words}" \
+    && grep -Fq "CODEC many_rows_unfold_lists TO SCHEMA many_rows_list WITH JAQ TRANSFORMATIONS ON INGESTION '.[] | {numbers: [range(.sequence; .sequence + 128)]}'" <<<"${graph_words}" \
+    && grep -Eq 'INGESTOR many_rows_lists [^;]* MODE NO ACK [^;]* DECODE USING many_rows_unfold_lists ' <<<"${graph_words}" \
+    || fail 'the rows with lists do not hold the 128 numbers their size is reckoned from'
+grep -Eq "EMITTER many_rows_lists_to_small_writer [^;]* SET event_id = concat\('l-', CAST::<STRING>\(coalesce\(first\(input\.numbers\), 0\)\)\), branch_name = 'l', sequence = coalesce\(last\(input\.numbers\), 0\) - 127, content = 'r' FLUSH IMMEDIATE;" <<<"${graph_words}" \
+    || fail 'the emitter of many_rows_lists_to_small does not write the records from both ends of their lists'
 
 case_dir="${tmp_dir}/case"
 mkdir -p "${case_dir}"
@@ -136,24 +175,38 @@ sent() {
     printf 'nervix_%s_total{domain="%s",target_kind="INGESTOR",target="many_rows_%s",direction="%s",relay="r"} %s\n' "$@"
 }
 {
-    sent messages chaos_many_rows unacked sent 260000
+    sent messages chaos_many_rows unacked sent 800000
     sent batches chaos_many_rows unacked sent 1
-    sent batches chaos_many_rows unacked received 260
+    sent batches chaos_many_rows unacked received 800
     sent messages chaos_baseline unacked sent 7
 } >"${tmp_dir}/metrics/metrics-nervix-3.txt"
 : >"${tmp_dir}/metrics/metrics-nervix-1.txt"
 handed_on="$(many_rows_handed_on "${tmp_dir}/metrics")"
-jq -e '. == {acked: {records: 0, batches: 0}, unacked: {records: 260000, batches: 1}}' <<<"${handed_on}" >/dev/null \
+jq -e '. == {acked: {records: 0, batches: 0}, unacked: {records: 800000, batches: 1}, lists: {records: 0, batches: 0}}' \
+    <<<"${handed_on}" >/dev/null \
     || fail "what the sources handed on is misread as ${handed_on}"
 ! many_rows_too_long "${handed_on}" || fail 'a source that handed nothing on counts as exercised'
 {
     sent messages chaos_many_rows acked sent 260000
     sent batches chaos_many_rows acked sent 1
+    sent messages chaos_many_rows lists sent 16000
+    sent batches chaos_many_rows lists sent 1
 } >"${tmp_dir}/metrics/metrics-nervix-2.txt"
 many_rows_too_long "$(many_rows_handed_on "${tmp_dir}/metrics")" \
-    || fail 'one batch of all 260,000 records of each source does not count as exercised'
-! many_rows_too_long '{"acked": {"records": 260000, "batches": 2}, "unacked": {"records": 260000, "batches": 1}}' \
-    || fail 'a source whose batches a server can describe at once counts as exercised'
+    || fail 'one batch of all records of each source does not count as exercised'
+# What the sources handed on when each did so in one batch, but SOURCE in two.
+halved() {
+    jq -nc --arg source "$1" '{acked: {records: 260000, batches: 1}, unacked: {records: 800000, batches: 1},
+        lists: {records: 16000, batches: 1}} | .[$source].batches = 2'
+}
+! many_rows_too_long "$(halved acked)" \
+    || fail 'a source whose batches the small server can describe at once counts as exercised'
+! many_rows_too_long "$(halved unacked)" \
+    || fail 'a source whose rows the small server can follow at once counts as exercised'
+! many_rows_too_long "$(halved lists)" \
+    || fail 'a source whose lists the small server can take at once counts as exercised'
+! many_rows_too_long "$(halved acked | jq -c '.acked.batches = 1 | del(.lists)')" \
+    || fail 'a missing source counts as exercised'
 ! many_rows_too_long '{}' || fail 'no reading at all counts as exercised'
 
 # --- When the output has settled -------------------------------------------------------------------
@@ -173,12 +226,12 @@ settled_after() {
     done
     return "${settled}"
 }
-settled_after 5000 5000 5000 || fail 'a complete output that stands still has not settled'
-jq -e -s 'length == 3 and all(.[]; .output_end == 5000)' "${case_dir}/settle.ndjson" >/dev/null \
+settled_after 4500 4500 4500 || fail 'a complete output that stands still has not settled'
+jq -e -s 'length == 3 and all(.[]; .output_end == 4500)' "${case_dir}/settle.ndjson" >/dev/null \
     || fail 'the observations of the output are not kept'
-! settled_after 5000 5000 || fail 'two observations settle the output'
-! settled_after 4999 4999 4999 || fail 'an output with a record missing has settled'
-! settled_after 5000 5000 5001 || fail 'an output that still grows has settled'
+! settled_after 4500 4500 || fail 'two observations settle the output'
+! settled_after 4499 4499 4499 || fail 'an output with a record missing has settled'
+! settled_after 4500 4500 4501 || fail 'an output that still grows has settled'
 unset -f topic_end_offset epoch_ms sleep
 
 # --- The verdict ---------------------------------------------------------------------------------
@@ -188,9 +241,11 @@ negative_outcomes() {
     jq -n --argjson count "$1" '
         {domain: "chaos_many_rows", metrics: [],
          ingestors: {many_rows_acked: {ack_failed: {value: $count, series: 1}},
-                     many_rows_unacked: {ack_failed: {value: 0, series: 1}}},
+                     many_rows_unacked: {ack_failed: {value: 0, series: 1}},
+                     many_rows_lists: {ack_failed: {value: 0, series: 1}}},
          emitters: {many_rows_from_small_writer: {records_failed: {value: 0, series: 1}},
-                    many_rows_to_small_writer: {records_failed: {value: 0, series: 1}}}}'
+                    many_rows_to_small_writer: {records_failed: {value: 0, series: 1}},
+                    many_rows_lists_to_small_writer: {records_failed: {value: 0, series: 1}}}}'
 }
 negative_outcomes 0 >"${tmp_dir}/negative-before.json"
 verdict() {
@@ -200,6 +255,7 @@ verdict() {
     local status=0
     "${chaos_dir}/verify-strict-delivery.sh" --output "${observed}" --result "${tmp_dir}/delivery.json" \
         --source "acked=${tmp_dir}/accepted-acked.ndjson" --source "unacked=${tmp_dir}/accepted-unacked.ndjson" \
+        --source "lists=${tmp_dir}/accepted-lists.ndjson" \
         --negative-outcomes "${tmp_dir}/negative-before.json" "${tmp_dir}/negative-after.json" \
         >"${tmp_dir}/delivery.txt" 2>&1 || status=$?
     ((status <= 1)) || fail "the strict verdict could not judge ${observed}: $(cat "${tmp_dir}/delivery.txt")"
@@ -209,13 +265,32 @@ verdict() {
 verdict "${tmp_dir}/accepted.ndjson" 0 | jq -e '.verdict == "pass" and .symptoms == []' >/dev/null \
     || fail 'every record delivered exactly once did not pass'
 
-# The defect: neither batch reaches its relay, and the acknowledged source is told that its records
-# failed.
+# A server that cannot follow all rows of its batch at once gives the whole batch up, and so does one
+# that cannot make the lists of a batch fit its receiver. Their sources cannot send the records again.
+cat "${tmp_dir}/accepted-acked.ndjson" "${tmp_dir}/accepted-lists.ndjson" >"${tmp_dir}/without-unacked.ndjson"
+verdict "${tmp_dir}/without-unacked.ndjson" 0 \
+    | jq -e '.verdict == "fail" and .symptoms == [{name: "missing-records", sources: [{source: "unacked", count: 2500}]}]' \
+        >/dev/null || fail 'the lost burst of the small server is not named as missing records of its source'
+verdict "${tmp_dir}/accepted-acked.ndjson" 0 \
+    | jq -e '.verdict == "fail"
+             and .symptoms == [{name: "missing-records", sources: [{source: "unacked", count: 2500}, {source: "lists", count: 500}]}]' \
+        >/dev/null || fail 'the lost lists are not named as missing records of their own source'
+
+# A list that went to another row, or that lost its end, gives its record another sequence.
+sed -E 's/^(\{"event_id":"l-7",.*"sequence":)7,/\18,/' "${tmp_dir}/accepted.ndjson" >"${tmp_dir}/moved-list.ndjson"
+! cmp -s "${tmp_dir}/accepted.ndjson" "${tmp_dir}/moved-list.ndjson" || fail 'the ledger with a moved list is unchanged'
+verdict "${tmp_dir}/moved-list.ndjson" 0 \
+    | jq -e '.verdict == "fail" and (.symptoms | map(.name)) == ["changed-records"]
+             and .symptoms[0].sources == [{source: "lists", count: 1}]' \
+        >/dev/null || fail 'a list of another row is not named as a changed record of its source'
+
+# A batch whose rows cannot be described at once reaches its relay from neither source, and the
+# acknowledged source is told that its records failed.
 : >"${tmp_dir}/none.ndjson"
 verdict "${tmp_dir}/none.ndjson" 260 \
     | jq -e '.verdict == "fail" and (.symptoms | map(.name)) == ["missing-records", "negative-acknowledgements"]
-             and .symptoms[0].sources == [{source: "acked", count: 2500}, {source: "unacked", count: 2500}]' \
-        >/dev/null || fail 'two lost bursts and the failed deliveries are not named as their own symptoms'
+             and .symptoms[0].sources == [{source: "acked", count: 1500}, {source: "unacked", count: 2500}, {source: "lists", count: 500}]' \
+        >/dev/null || fail 'the lost bursts and the failed deliveries are not named as their own symptoms'
 
 # A part sent twice when a batch is cut is a duplicate of all its rows.
 { cat "${tmp_dir}/accepted.ndjson"; head -n 1250 "${tmp_dir}/accepted-unacked.ndjson"; } >"${tmp_dir}/repeated.ndjson"

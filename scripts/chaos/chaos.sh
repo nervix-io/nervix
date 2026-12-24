@@ -331,10 +331,11 @@ kept-connections  WebSocket and HTTP clients that send through every node while 
 crowded-relays  A small server that owns sixteen relays takes a burst for all of them at once from an
                 acknowledged and an unacknowledged Kafka source on two other nodes, judged strictly:
                 every record exactly once and no negative acknowledgement (three-node)
-many-rows  A small server hands on a batch of 260,000 small records and takes another one, both longer
-           to describe than it can write or read at once, from an unacknowledged and an acknowledged
-           Kafka source, judged strictly: every record exactly once and no negative acknowledgement
-           (three-node)
+many-rows  A small server hands on a batch of 800,000 small records, more than it can follow at once,
+           and takes one of 260,000, longer to describe than it can read at once, and one of 16,000
+           records with lists, larger than it can take at once, from an unacknowledged, an
+           acknowledged and another unacknowledged Kafka source, judged strictly: every record
+           exactly once and no negative acknowledgement (three-node)
 crowded-sender  A small server sends a large batch to each of sixteen relays on another small server
                 at once, from an acknowledged and an unacknowledged Kafka source, more than its memory
                 for deliveries holds while the receiver takes two at a time, judged strictly: every

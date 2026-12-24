@@ -405,13 +405,14 @@ The claim does not itself resize executor pools or memory budgets.
   holds 1 KiB for every row until it has reported the row's outcome, so one with little relay memory
   takes the parts only as fast as it reports their rows. Leave time for that when you lower the
   parameter.
-- The node that sends a batch also limits its rows. It keeps a record of about 100 bytes for each
-  row until the receiver has reported the row's outcome, and the records of one whole batch must fit
-  its relay memory, one sixteenth of the node's memory by default. With 1 GiB that is about 600,000
-  rows. The rows of an ingestor in `MODE NO ACK` need a record too; rows handed to a `DETACHED`
-  consumer, and those it passes on, need none. A batch with more rows than that never leaves the
-  node: an ingestor in `MODE NO ACK` loses it, and an acknowledged source sends it again in vain.
-  Give a route that can collect so many rows a smaller `MAX BATCH SIZE`.
+- The node that sends a batch keeps a record of about 100 bytes for each row until the receiver has
+  reported the row's outcome. The rows of an ingestor in `MODE NO ACK` need a record too; rows
+  handed to a `DETACHED` consumer, and those it passes on, need none. A batch whose records do not
+  fit the node's relay memory, one sixteenth of the node's memory by default, also goes in parts.
+  With 1 GiB a node follows about 460,000 rows at once, and with 3 GiB about 1.4 million. It sends
+  the next part once the receiver has reported every row of the one before, so such a batch takes as
+  long as its parts take one after another. More relay memory, `--execution-relay-memory-bytes`,
+  lets a node follow more rows at once.
 - Stateful `MAX TIME`, `WIDTH`, and `STEP` trade history and aggregation coverage against retained
   entries, open windows, and buffered rows.
 - Ingestor `INSTANCES` trades ingestor parallelism against concurrent admission pressure. It does not

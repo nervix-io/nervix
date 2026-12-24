@@ -56,8 +56,6 @@ mod owner_delivery;
 pub(super) use owner_delivery::{OwnerDelivery, OwnerEntry};
 #[path = "relay_boundary_hand_on.rs"]
 mod hand_on;
-#[cfg(test)]
-use hand_on::OwnerHandOn;
 use hand_on::{RelayOwnerDelivery, RelayOwnerHandOn};
 
 #[cfg(all(test, feature = "shuttle"))]
@@ -2182,8 +2180,8 @@ impl RelayBoundaryServices {
     /// delivery. A stopping owner cannot wait for a swap that waits for the owner to stop, so it
     /// fails the batch's acknowledgements and its source delivers it again; carrying what a
     /// stopping owner holds is the work of a relay that saves its content through a stop.
-    /// Hands `batch` on to every audience and waits until its remote consumers admitted it: the
-    /// whole fan-out of one batch, which the owner's own loop splits at the remote delivery.
+    /// Hands `batch` on to every audience and waits until its remote consumers admitted all of it:
+    /// the whole fan-out of one batch, which the owner's own loop splits at the remote delivery.
     #[cfg(test)]
     pub(super) async fn fanout_owner_batch(
         &self,
@@ -2194,13 +2192,12 @@ impl RelayBoundaryServices {
         fault_injection: &ConfiguredFaultInjection,
         owner_stop: &watch::Receiver<bool>,
     ) -> RelayDispatchResult {
+        let batch = batch.clone();
         let hand_on = self
             .hand_owner_batch_on(domain, relay, unit, batch, fault_injection, owner_stop)
             .await;
-        match hand_on {
-            OwnerHandOn::Done(result) => result,
-            OwnerHandOn::Remote(remote) => remote.deliver(self, batch).await,
-        }
+        self.finish_owner_hand_on(domain, relay, unit, hand_on, fault_injection, owner_stop)
+            .await
     }
 
     /// Hands a batch another node's relay owner routed here to the runtime consumers this node runs
@@ -2493,14 +2490,14 @@ impl Runtime {
         unit: Unit,
         services: &RelayBoundaryServices,
         branches: &mut RelayOwnerBranchState,
-        batch: &RelayRecordBatch,
+        batch: RelayRecordBatch,
     ) -> RelayDispatchResult {
         let hand_on = self
             .hand_relay_owner_batch_on(domain, relay, unit, services, branches, batch)
             .await;
         match hand_on {
             RelayOwnerHandOn::Done(result) => result,
-            RelayOwnerHandOn::Remote(remote) => remote.deliver(self, services, batch).await,
+            RelayOwnerHandOn::Remote(remote) => remote.deliver(self, services).await,
         }
     }
 
@@ -2725,7 +2722,7 @@ impl Runtime {
                                 unit,
                                 &services,
                                 &mut branches,
-                                &batch,
+                                batch,
                             )
                             .await;
                         match hand_on {
@@ -2738,7 +2735,6 @@ impl Runtime {
                                     remote,
                                     runtime.clone(),
                                     services.clone(),
-                                    batch,
                                     completion,
                                 ));
                             }
@@ -2775,7 +2771,7 @@ impl Runtime {
                         unit,
                         &services,
                         &mut branches,
-                        &batch,
+                        batch,
                     )
                     .await
                     .discarded(
@@ -2944,6 +2940,10 @@ mod keepalive_tests;
 #[cfg(test)]
 #[path = "relay_task_stop_tests.rs"]
 mod task_stop_tests;
+
+#[cfg(all(test, feature = "testing"))]
+#[path = "relay_boundary_parts_tests.rs"]
+mod parts_tests;
 
 #[cfg(all(test, feature = "testing"))]
 #[path = "relay_boundary_reroute_tests.rs"]

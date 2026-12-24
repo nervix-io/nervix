@@ -75,6 +75,11 @@ impl<'a> OutboundRelayBody<'a> {
         self.rows.arrow_ipc_estimate(executor)
     }
 
+    /// The most relay memory encoding the rows takes, however little of it the batch needs.
+    pub(super) fn bound(&self, executor: &Executor) -> Result<u64, Report<ArrowBodyError>> {
+        self.rows.arrow_ipc_bound(executor)
+    }
+
     /// The body this holds for the rows' destinations, when one is held.
     pub(super) fn held(&self) -> Option<EncodedRelayBody> {
         self.held.as_ref().map(|held| held.body.clone())

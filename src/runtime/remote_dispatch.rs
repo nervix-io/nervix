@@ -36,6 +36,7 @@ use super::{
     relay_held_messages::RelayHeldMessages,
     relay_send_attempts::{RelaySendAttempts, RelaySendEnd, RelaySendFailure, RelaySendStep},
     relay_slicing::{EncodedRelayBody, OutboundRelayBody},
+    remote_ack_owner::RecordsReturn,
     remote_ack_registrar::{RegistrarLook, RegistrarPresence},
     *,
 };
@@ -582,6 +583,13 @@ impl PendingRemoteAckDelivery {
         self.registry
             .admit_acks(&self.registrations[self.admitted_rows..rows], receiver_run);
         self.admitted_rows = rows;
+    }
+
+    /// The return of the records this delivery stored, once every one of them ended, or `None` when
+    /// they have returned already or no row had one to store.
+    pub(super) fn records_return(&self) -> Option<RecordsReturn> {
+        let stored = self.registrations.iter().flatten().next()?;
+        self.registry.records_return(stored.ack_id)
     }
 
     /// Hands the records of the rows no receiver admitted, or can still admit, back to the delivery
@@ -2364,14 +2372,16 @@ impl Runtime {
             )
             .await
         };
-        if dispatch.is_ok() {
+        let Err(rejected) = dispatch else {
             for ack in &batch.acks {
                 ack.ack_success();
             }
             drop(received);
             return Ok(());
-        }
-        for ack in &batch.acks {
+        };
+        // A route change can move the relay's owner before this node's buffer took the rows, and
+        // the new owner on another node can take the first of them before the rest fails.
+        for ack in rejected.release_taken(&batch.acks) {
             ack.no_ack("failed to dispatch remote relay message through local runtime");
         }
         drop(received);
