@@ -2458,6 +2458,7 @@ pub(crate) fn scalar_to_typed_array(value: &ScalarValue) -> TypedArray {
         ScalarValue::Duration(value) => {
             TypedArray::Duration(DurationNanosecondArray::from_value(*value, 1))
         }
+        ScalarValue::Decimal(value) => conversion::decimal_literal(**value),
     }
 }
 

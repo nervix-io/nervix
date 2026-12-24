@@ -10,11 +10,12 @@ set -euo pipefail
 #   node-kept-running          the node was still running when the exit bound expired
 #   durable-progress-stalled   the source advanced while the node's durable progress did not: for
 #                              --fault node-volume neither the stateful group's committed offset nor
-#                              any committed checkpoint revision, for --fault consensus-volume
+#                              any persisted checkpoint revision, for --fault consensus-volume
 #                              neither its Raft log nor its applied index, while the other nodes'
 #                              log advanced
-#   acknowledged-after-failure the committed offset advanced while no committed checkpoint
-#                              revision did, so acknowledgements outran saves
+#   acknowledged-after-failure the committed offset advanced while no persisted checkpoint
+#                              revision did, so the node went on answering inputs whose changes
+#                              its disk never took
 #   fatal-exit-unreported      the node ended by itself, but not with status 1 or without the fatal
 #                              report naming its database
 #
@@ -77,7 +78,7 @@ fi
 
 judged="$(jq -c --argjson report_found "${report_found}" '
     def number: if type == "string" then tonumber else . end;
-    def revisions: map({key: (.branch // "-"), value: (.committed_revision | if . == null then null else number end)})
+    def revisions: map({key: (.branch // "-"), value: (.persisted_revision | if . == null then null else number end)})
                    | from_entries;
     . as $o
     | if $o.ended_by_itself then
@@ -120,23 +121,23 @@ judged="$(jq -c --argjson report_found "${report_found}" '
                 {problems: [], symptoms: $running,
                  note: "the stateful work left \($o.node) during the stall window, so its durable progress there was not judged"}
               elif $revisions_advanced then
-                {problems: ["\($o.node) kept committing checkpoint revisions on a full volume, so the fill did not stop its writes"],
+                {problems: ["\($o.node) kept writing checkpoint revisions on a full volume, so the fill did not stop its writes"],
                  symptoms: $running}
               elif $committed_advanced and ($revisions_known | not) then
-                {problems: ["the stateful group committed \($start.committed_offset) to \($end.committed_offset) while the checkpoints of \($o.node) could not be read, so whether it saved what it acknowledged is unknown"],
+                {problems: ["the stateful group committed \($start.committed_offset) to \($end.committed_offset) while the checkpoints of \($o.node) could not be read, so whether its disk took what it acknowledged is unknown"],
                  symptoms: $running}
               elif $committed_advanced then
                 {problems: [],
                  symptoms: ($running + [{name: "acknowledged-after-failure",
-                    detail: "the stateful group committed \($start.committed_offset) to \($end.committed_offset) in \($o.stall_seconds)s while no committed checkpoint revision of \($o.node) advanced",
+                    detail: "the stateful group committed \($start.committed_offset) to \($end.committed_offset) in \($o.stall_seconds)s while no persisted checkpoint revision of \($o.node) advanced",
                     committed_offsets: [$start.committed_offset, $end.committed_offset]}])}
               else
                 {problems: [],
                  symptoms: ($running + [{name: "durable-progress-stalled",
-                    detail: "the stateful source advanced from \($start.source_end) to \($end.source_end) records in \($o.stall_seconds)s while the committed offset stayed at \($end.committed_offset) and \(if $revisions_known then "no committed checkpoint revision of \($o.node) advanced" else "the checkpoints of \($o.node) could not be read" end)",
+                    detail: "the stateful source advanced from \($start.source_end) to \($end.source_end) records in \($o.stall_seconds)s while the committed offset stayed at \($end.committed_offset) and \(if $revisions_known then "no persisted checkpoint revision of \($o.node) advanced" else "the checkpoints of \($o.node) could not be read" end)",
                     source_ends: [$start.source_end, $end.source_end],
                     committed_offset: $end.committed_offset,
-                    failed_checkpoints: [$start.failed_checkpoints, $end.failed_checkpoints]}])}
+                    checkpoints_awaiting_storage: [$start.checkpoints_awaiting_storage, $end.checkpoints_awaiting_storage]}])}
               end
           else
             ($stall.start) as $start | ($stall.end) as $end
