@@ -397,7 +397,7 @@ impl UploadArchive {
                     header.set_cksum();
                     let file = UploadFile::open(full_path).await?;
                     builder
-                        .append_data(&mut header, &relative, file.into_reader())
+                        .append_data(&mut header, &relative, file.into_reader(size))
                         .await?;
                 }
             }
@@ -489,6 +489,12 @@ struct UploadFileRead {
     filled: usize,
 }
 
+/// A file's next bytes, at most one archive buffer of them, and the file when more may follow.
+struct UploadFilePiece {
+    bytes: Bytes,
+    rest: Option<UploadFile>,
+}
+
 impl UploadFile {
     async fn open(path: PathBuf) -> std::io::Result<Self> {
         let file = Self::job(move || std::fs::File::open(path)).await?;
@@ -528,16 +534,40 @@ impl UploadFile {
         })
     }
 
-    /// The rest of the file, read one buffer at a time.
-    fn into_reader(self) -> impl AsyncRead + Unpin + Send + Sync {
-        let pieces = stream::try_unfold(self, |file| async {
-            let read = file.read(vec![0_u8; ARCHIVE_BUFFER_BYTES]).await?;
-            if read.filled == 0 {
-                return Ok::<_, std::io::Error>(None);
+    /// Reads the file's next archive buffer into an allocation that starts at `capacity` bytes. A
+    /// read that leaves the buffer short met the file's end, so no further job has to find it.
+    async fn read_piece(self, capacity: usize) -> std::io::Result<UploadFilePiece> {
+        Self::job(move || {
+            let Self { mut file } = self;
+            let mut bytes = Vec::with_capacity(capacity);
+            (&mut file)
+                .take(ARCHIVE_BUFFER_BYTES.arch_into())
+                .read_to_end(&mut bytes)?;
+            let mut rest = None;
+            if bytes.len() == ARCHIVE_BUFFER_BYTES {
+                rest = Some(Self { file });
             }
-            let mut piece = read.buffer;
-            piece.truncate(read.filled);
-            Ok(Some((Bytes::from(piece), read.file)))
+            Ok(UploadFilePiece {
+                bytes: Bytes::from(bytes),
+                rest,
+            })
+        })
+        .await
+    }
+
+    /// The file from here to its end, read one archive buffer at a time. The `listed` size only
+    /// sizes the buffers: a file that has changed since its directory was listed is read as it is.
+    fn into_reader(self, listed: u64) -> impl AsyncRead + Unpin + Send + Sync {
+        let capacity = match usize::try_from(listed) {
+            Ok(listed) => listed.min(ARCHIVE_BUFFER_BYTES),
+            Err(_) => ARCHIVE_BUFFER_BYTES,
+        };
+        let pieces = stream::try_unfold(Some(self), move |rest| async move {
+            let Some(file) = rest else {
+                return Ok::<_, std::io::Error>(None);
+            };
+            let piece = file.read_piece(capacity).await?;
+            Ok(Some((piece.bytes, piece.rest)))
         });
         StreamReader::new(Box::pin(pieces))
     }
