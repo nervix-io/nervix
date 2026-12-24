@@ -83,7 +83,9 @@ use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     ser::{SerializeMap, SerializeSeq},
 };
-use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
+#[cfg(test)]
+use serde_json::Map as JsonMap;
+use serde_json::{Number as JsonNumber, Value as JsonValue};
 use simd_json::{BorrowedValue, KnownKey, prelude::*};
 use thiserror::Error;
 
@@ -103,13 +105,16 @@ mod decimal_digits;
 mod duration;
 #[cfg(test)]
 mod duration_codec_properties;
+mod exact_json;
 #[cfg(test)]
 pub(crate) mod generated_batches;
 mod held_claims;
 mod ipc_stream;
 mod payload_decoding;
+mod protobuf_decimal;
 mod representation_memory;
 mod syslog;
+mod transformation;
 #[cfg(test)]
 mod transforming_codec_properties;
 
@@ -142,6 +147,7 @@ pub(crate) use representation_memory::{
 pub struct CompiledSchema {
     fields: Vec<CompiledSchemaField>,
     arrow_schema: StdArc<ArrowSchema>,
+    has_decimals: bool,
 }
 
 impl nervix_vm::AssignmentTypes for CompiledSchema {
@@ -539,6 +545,8 @@ pub enum CodecError {
         #[source]
         source: simd_json::Error,
     },
+    #[error("failed to parse json payload for codec '{codec}'")]
+    JsonSyntax { codec: String },
     #[error("failed to encode json payload for codec '{codec}'")]
     JsonEncode {
         codec: String,
@@ -666,6 +674,7 @@ impl CodecError {
             | Self::EncodeField { field, .. } => Some(field),
             Self::InvalidCodec { .. }
             | Self::JsonDecode { .. }
+            | Self::JsonSyntax { .. }
             | Self::JsonEncode { .. }
             | Self::ColumnarJsonEncode { .. }
             | Self::CborDecode { .. }
@@ -1301,10 +1310,8 @@ impl CompiledCodecBatchEncoder<'_> {
                         .codec
                         .contract_violation(CodecContractError::JaqNativeOnEmittingRequired));
                 };
-                let value = run_jaq_transformation(self.codec, program, row.to_json_value()?)?;
-                native
-                    .format
-                    .write_value_into(&value, output)
+                row.transform(program)?
+                    .write(native.format, output)
                     .change_context_lazy(|| CodecError::JaqNativeEncode {
                         codec: codec.to_string(),
                     })?;
@@ -1315,8 +1322,9 @@ impl CompiledCodecBatchEncoder<'_> {
                         .codec
                         .contract_violation(CodecContractError::ProtobufOnEmittingRequired));
                 };
-                let value = run_jaq_transformation(self.codec, program, row.to_json_value()?)?;
-                let encoded = encode_protobuf_payload(&protobuf.message, &value)
+                let encoded = row
+                    .transform(program)?
+                    .protobuf(&protobuf.message)
                     .change_context_lazy(|| CodecError::ProtobufEncode {
                         codec: codec.to_string(),
                     })?;
@@ -1888,9 +1896,12 @@ impl RuntimeRecordBatch {
                 rows: self.batch.num_rows(),
             }));
         }
-        let mut json = JsonMap::new();
         let mut fields = self.schema_ref().fields().iter().collect::<Vec<_>>();
         fields.sort_by(|left, right| left.name().cmp(right.name()));
+        let mut bytes = Vec::new();
+        let mut serializer = serde_json::Serializer::new(&mut bytes);
+        let encode_error = |source| Report::new(RuntimeSchemaError::JsonRowEncode { source });
+        let mut json = serializer.serialize_map(None).map_err(encode_error)?;
         for field in fields {
             let column = self
                 .batch
@@ -1900,16 +1911,19 @@ impl RuntimeRecordBatch {
                 continue;
             }
             let ty = parse_as_type_from_arrow(field.data_type())?;
-            let value = if ty.contains_bytes() {
-                json_value_from_binary_arrow(column.as_ref(), &ty, row, field.name())?
+            let written = if ty.contains_bytes() {
+                let value = json_value_from_binary_arrow(column.as_ref(), &ty, row, field.name())?;
+                json.serialize_entry(field.name(), &value)
             } else {
-                self.value(row, field.name())?
-                    .verified("the checked field is not null")
-                    .to_json_value()
+                let value = self
+                    .value(row, field.name())?
+                    .verified("the checked field is not null");
+                json.serialize_entry(field.name(), &JsonRowValue(&value))
             };
-            json.insert(field.name().clone(), value);
+            written.map_err(encode_error)?;
         }
-        Ok(JsonValue::Object(json).to_string())
+        SerializeMap::end(json).map_err(encode_error)?;
+        Ok(String::from_utf8(bytes).verified("the JSON writer emits valid UTF-8"))
     }
 
     pub(crate) fn slice(
@@ -3002,6 +3016,11 @@ pub enum RuntimeSchemaError {
     /// digits; the refusal lies beneath.
     #[error("runtime DECIMAL is not a value of its digits")]
     InvalidRuntimeDecimal,
+    #[error("the row could not be written as JSON")]
+    JsonRowEncode {
+        #[source]
+        source: serde_json::Error,
+    },
     #[error("failed to decode protobuf message '{message}'")]
     ProtobufDecode {
         message: String,
@@ -3021,6 +3040,8 @@ pub enum RuntimeSchemaError {
         #[source]
         source: serde_json::Error,
     },
+    #[error("protobuf field '{field}' cannot carry this number exactly")]
+    ProtobufInexactNumber { field: String },
     #[error("invalid SYSLOG header at byte {position}: {issue}")]
     InvalidSyslogHeader {
         position: usize,
@@ -3372,7 +3393,14 @@ impl RuntimeValue {
             Self::String(v) => v.clone(),
             Self::Datetime(v) => v.to_rfc3339(),
             Self::Duration(v) => v.to_string(),
-            Self::Decimal(v) => v.to_string(),
+            Self::Decimal(v) => {
+                let text = v.to_string();
+                if text.contains('.') {
+                    text.trim_end_matches('0').trim_end_matches('.').to_string()
+                } else {
+                    text
+                }
+            }
             other => other.to_json_value().to_string(),
         }
     }
@@ -3441,6 +3469,34 @@ impl RuntimeValue {
             }
         }
     }
+}
+
+/// The JSON of a row cell, including decimals as numbers at every list depth.
+struct JsonRowValue<'a>(&'a RuntimeValue);
+
+impl Serialize for JsonRowValue<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            RuntimeValue::Decimal(value) => serialize_json_decimal(value, serializer),
+            RuntimeValue::Array(values) | RuntimeValue::Vec(values) => {
+                let mut sequence = serializer.serialize_seq(Some(values.len()))?;
+                for value in values {
+                    sequence.serialize_element(&Self(value))?;
+                }
+                sequence.end()
+            }
+            value => value.to_json_value().serialize(serializer),
+        }
+    }
+}
+
+fn serialize_json_decimal<S: Serializer>(
+    decimal: &DecimalValue,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let number = serde_json::value::RawValue::from_string(decimal.to_string())
+        .map_err(serde::ser::Error::custom)?;
+    number.serialize(serializer)
 }
 
 impl Serialize for RuntimeValue {
@@ -3566,9 +3622,11 @@ pub fn compile_schema<'a>(schema: impl Into<nervix_models::SchemaRef<'a>>) -> Co
         .iter()
         .map(|field| ArrowField::new(&field.name, field.ty.arrow_data_type(), field.optional))
         .collect::<Vec<_>>();
+    let has_decimals = fields.iter().any(|field| field.ty.holds_decimal());
     CompiledSchema {
         fields,
         arrow_schema: StdArc::new(ArrowSchema::new(arrow_fields)),
+        has_decimals,
     }
 }
 
@@ -4243,11 +4301,25 @@ impl Serialize for ArrowCodecValue<'_> {
                     .map_err(serde::ser::Error::custom)?;
                 serializer.collect_str(&Iso8601(array.value(self.row_index)))
             }
-            // The registry refuses a JAQ or protobuf view of a schema that holds a DECIMAL.
-            ParseAsType::Decimal(_) => Err(serde::ser::Error::custom(format!(
-                "field '{}' is a DECIMAL, which has no JSON codec representation",
-                self.field
-            ))),
+            ParseAsType::Decimal(digits) => {
+                let decimal = self
+                    .decimal_value(*digits)
+                    .map_err(serde::ser::Error::custom)?;
+                serialize_json_decimal(&decimal, serializer)
+            }
+            ParseAsType::F32 if self.codec.schema.has_decimals => {
+                let array = self
+                    .typed::<Float32Array>()
+                    .map_err(serde::ser::Error::custom)?;
+                nervix_jaq::ExactJsonFloat(f64::from(array.value(self.row_index)))
+                    .serialize(serializer)
+            }
+            ParseAsType::F64 if self.codec.schema.has_decimals => {
+                let array = self
+                    .typed::<Float64Array>()
+                    .map_err(serde::ser::Error::custom)?;
+                nervix_jaq::ExactJsonFloat(array.value(self.row_index)).serialize(serializer)
+            }
             ParseAsType::F32 => serialize_primitive!(Float32Array, serialize_f32),
             ParseAsType::F64 => serialize_primitive!(Float64Array, serialize_f64),
             ParseAsType::Array { .. } | ParseAsType::Vec { .. } => self
@@ -4314,6 +4386,9 @@ fn decode_json(
     decoder: &mut JsonDecoder,
     builder: &mut RuntimeRecordBatchBuilder,
 ) -> error_stack::Result<(), CodecError> {
+    if codec.schema.has_decimals {
+        return exact_json::decode_wire(codec, wire_schema, payload, decoder, builder);
+    }
     decoder.input.clear();
     decoder.input.extend_from_slice(payload);
     let value = simd_json::to_borrowed_value_with_buffers(
@@ -4393,14 +4468,21 @@ pub(crate) fn decode_protobuf_payload(
     message: &MessageDescriptor,
     payload: &[u8],
 ) -> error_stack::Result<JsonValue, RuntimeSchemaError> {
+    let decoded = decode_protobuf_message(message, payload)?;
+    protobuf_message_to_json(message.full_name(), &decoded)
+}
+
+fn decode_protobuf_message(
+    message: &MessageDescriptor,
+    payload: &[u8],
+) -> error_stack::Result<DynamicMessage, RuntimeSchemaError> {
     let message_name = message.full_name().to_string();
-    let message = DynamicMessage::decode(message.clone(), payload).map_err(|source| {
+    DynamicMessage::decode(message.clone(), payload).map_err(|source| {
         Report::new(RuntimeSchemaError::ProtobufDecode {
-            message: message_name.clone(),
+            message: message_name,
             source,
         })
-    })?;
-    protobuf_message_to_json(&message_name, &message)
+    })
 }
 
 /// Encode a JSON value as protobuf bytes for `message`.
@@ -4416,28 +4498,44 @@ pub(crate) fn encode_protobuf_payload(
             source,
         })
     })?;
-    let mut deserializer = serde_json::Deserializer::from_slice(&encoded_json);
+    let decoded = parse_protobuf_json(message, &encoded_json)?;
+    encode_protobuf_message(&decoded, &message_name)
+}
+
+fn parse_protobuf_json(
+    descriptor: &MessageDescriptor,
+    input: &[u8],
+) -> error_stack::Result<DynamicMessage, RuntimeSchemaError> {
+    let message_name = descriptor.full_name();
+    let mut deserializer = serde_json::Deserializer::from_slice(input);
     let options = ProtobufDeserializeOptions::new().deny_unknown_fields(true);
     let message =
-        DynamicMessage::deserialize_with_options(message.clone(), &mut deserializer, &options)
+        DynamicMessage::deserialize_with_options(descriptor.clone(), &mut deserializer, &options)
             .map_err(|source| {
-                Report::new(RuntimeSchemaError::ProtobufJson {
-                    message: message_name.clone(),
-                    operation: ProtobufJsonOperation::DeserializeMessage,
-                    source,
-                })
-            })?;
+            Report::new(RuntimeSchemaError::ProtobufJson {
+                message: message_name.to_string(),
+                operation: ProtobufJsonOperation::DeserializeMessage,
+                source,
+            })
+        })?;
     deserializer.end().map_err(|source| {
         Report::new(RuntimeSchemaError::ProtobufJson {
-            message: message_name.clone(),
+            message: message_name.to_string(),
             operation: ProtobufJsonOperation::FinishMessage,
             source,
         })
     })?;
+    Ok(message)
+}
+
+fn encode_protobuf_message(
+    message: &DynamicMessage,
+    message_name: &str,
+) -> error_stack::Result<Vec<u8>, RuntimeSchemaError> {
     let mut encoded = Vec::new();
     message.encode(&mut encoded).map_err(|source| {
         Report::new(RuntimeSchemaError::ProtobufEncode {
-            message: message_name,
+            message: message_name.to_string(),
             source,
         })
     })?;
@@ -4508,18 +4606,6 @@ fn decode_json_value(
             .change_context_lazy(|| codec.parse_field(&field.name))?;
     }
     Ok(())
-}
-
-fn run_jaq_transformation(
-    codec: &CompiledCodec,
-    program: &CompiledJaqProgram,
-    input: JsonValue,
-) -> error_stack::Result<JsonValue, CodecError> {
-    program
-        .run_single(input)
-        .change_context_lazy(|| CodecError::JaqTransform {
-            codec: codec.name.as_str().to_string(),
-        })
 }
 
 fn decode_avro(

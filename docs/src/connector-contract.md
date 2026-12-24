@@ -496,7 +496,7 @@ Every ingestor entity declares how the host runs all of its ingestors, and the g
 | --- | --- |
 | Execution | Whether the node a unit is scheduled on runs it, or every live node, because each binds a listener of its own: `HTTP ENDPOINT`, `WEBSOCKETS ENDPOINT` and `SYSLOG LISTENER`. |
 | Drive | Which host loop drives the connector: the broker loop reads one batch after another, the paced loop polls on the statement's `EVERY`, this node's listeners hand each request over on its own path, or application sessions submit batches. |
-| Flush of a read intake | When an intake the graph acknowledges nothing for leaves its ingest group: with the group, once it is full or idle, after every intake, as for `WEBSOCKETS CONNECTION`, or after every intake of a mode that acknowledges, as for `MQTT TOPIC`. An acknowledged batch dispatched as it is read is always a group of its own. A request is one too, and so is each intake batch of a poll. |
+| Flush of a read intake | When an intake the graph acknowledges nothing for leaves its ingest group: with the group, once it is full or idle, after every intake, as for `WEBSOCKETS CONNECTION`, or after every intake of a mode that acknowledges, as for `MQTT TOPIC`. An acknowledged batch dispatched as it is read is always a group of its own. A request is one too, and so is each intake batch of a poll. What a pause retained leaves its group as an intake nothing is acknowledged for does once it is replayed, and at the latest before the next acknowledged batch; each intake batch retained from a poll is a group of its own again. |
 | First poll and intake batch | Whether a polled entity's first poll is due as soon as its cadence binds (`HTTP REQUEST`) or one period later (`PROMETHEUS QUERY`), and the most messages of one poll that enter the graph together, which the host lowers to the rows one ingest group holds on its node. |
 | Node resolver | Whether the connector resolves every host it dials through its node's resolver. A node that runs without one refuses the start before anything of such a connector runs. |
 
@@ -2640,13 +2640,17 @@ whose configuration their node renders once for all of them, as
 [MQTT's](#shared-instance-configuration) are, each take a plan of their own that shares the rendered
 entries.
 
-The broker, paced and request-scoped loops each drain what their instance's quiesce buffer
-retained once the ingestor resumes, oldest first. A retained payload stays in its buffer, counted
-with its bytes, until its messages enter their ingest group, and the buffer hands out nothing
-behind it until then. The host waits for a data-path permit to unfold retained work. A shutdown or a
-new quiesce interrupts unfolding and returns the payload to the front. Once it leaves the buffer,
-the payload counts as work its execution unit admitted, as a live one does. A payload its codec
-refuses leaves the buffer as a decode rejection.
+The broker, paced and request-scoped loops each drain what their unit's quiesce buffer retained once
+the ingestor resumes, oldest first and before they read on. The buffer lasts as long as the node
+runs the unit, so the loop of the next instance drains what the one before it left; see [What a
+pause keeps for the next copy](./data-plane-concurrency.md#what-a-pause-keeps-for-the-next-copy). A
+retained payload stays in its buffer, counted with its bytes, until its messages enter their ingest
+group, and the buffer hands out nothing behind it until then. The host waits for a data-path permit
+to unfold retained work. A stop or a new quiesce interrupts unfolding and returns the payload to the
+front. Once it leaves the buffer, the payload counts as work its execution unit admitted, as a live
+one does. A payload its codec refuses leaves the buffer as a decode rejection. Input a loop had
+already read when a pause ended goes behind everything the buffer retained, and the host services
+the transport's `IngestorReadHold` while that input waits.
 
 HTTP and WebSocket endpoint declarations list their pause-buffer response timings per delivery
 mode. `RESPOND IMMEDIATE` completes admission while retaining the body. `RESPOND AFTER RESUME`
@@ -2693,19 +2697,25 @@ meanwhile:
 | Redis Pub/Sub | Nothing is read and no idle probe is sent: unread messages wait in the connection, where TCP holds Redis back. Redis closes the subscriber once its unsent messages pass its `client-output-buffer-limit`, and the ingestor subscribes again after its next read finds the connection closed. |
 | WebSocket client | The hold hook keeps reading, answering the server's pings and writing the client's own, and parks one data frame in a declared read-ahead that the next read hands over first. Once a frame is parked nothing further is read: unread frames stay with the transport, and a server that pings with a deadline can close the connection. The idle window restarts when reading resumes, so the held time is not counted as the peer's silence. |
 
-A waiting payload races the ingestor's stop and every new quiesce decision. The stop ends the
-intake as stopped: the payload never entered its ingest group, and the loop leaves its positions
-unconfirmed, so a transport that keeps positions presents it again by its own redelivery contract.
-A new decision, for an ingestor whose input passes through the quiesce control, hands the payload
-to the control as input that arrived under that decision: `BUFFER` retains it, `DROP` drops and
-counts it, and a suspension lets it dispatch, so it waits on. An ingestor whose input bypasses the
-control waits on whatever the decision. A wait ends in a refusal only once the node's executor
-admits no more work, which the host treats as the ingestor's stop.
+A waiting payload races the ingestor's stop and every new quiesce decision. The stop ends the intake
+as stopped: the payload never entered its ingest group, and the loop leaves its positions
+unconfirmed, so a transport that keeps positions presents it again by its own redelivery contract. A
+payload read in a mode that acknowledges nothing would not come again, so the host hands it to the
+quiesce control as a pause would: `BUFFER` retains it for the unit's next instance, within `MAX
+SIZE` and by its `ON OVERFLOW`, and the intake ends as taken in. Under any other mode, and while the
+domain stops, the node shuts down or the ingestor moves, the intake ends as stopped and the payload
+is lost with it. A new decision, for an ingestor whose input passes through the quiesce control,
+hands the payload to the control as input that arrived under that decision: `BUFFER` retains it,
+`DROP` drops and counts it, and a suspension lets it dispatch, so it waits on. An ingestor whose
+input bypasses the control waits on whatever the decision. A wait ends in a refusal only once the
+node's executor admits no more work, which the host treats as the ingestor's stop.
 
-A payload the pause buffer kept races them only until its first messages are decoded, and the
-buffer has it back when it loses. Then it leaves the buffer and nothing else holds it, so neither the
-stop nor a new decision ends it: the stop waits until the host has delivered all of it, in however
-many pieces the codec decodes it.
+A payload races them only until its first messages are decoded, and one that a pause kept returns to
+the front of the buffer when it loses. From then on no new decision ends it. Nothing else holds a
+payload then that was read in a mode that acknowledges nothing, or that was replayed from the
+buffer, so the stop does not end it either: the stop waits until the host has delivered all of it,
+in however many pieces the codec decodes it. An acknowledged batch still ends with the stop,
+unconfirmed.
 
 An enforced stop of the domain ends more than that wait, because the operator no longer lets the
 work finish. Right after the stop signal the host ends whatever its loop has under way for a
@@ -2928,7 +2938,8 @@ error. Admission happens inside `intake_unacknowledged` and `intake_acknowledged
 host includes an acknowledged refusal in the same settlement as the admitted part of the batch.
 The batch's `ACK TIMEOUT` begins after dispatch. A planned operation drains work already in hand,
 including the handling of a refusal. The only allowance wait is before a read, with unread
-payloads at their source.
+payloads at their source. A quiesce can keep a payload only after the allowance admits it, and
+the unit delivers that retained payload without charging it again.
 
 ### Interrupted reads
 

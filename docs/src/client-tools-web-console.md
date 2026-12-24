@@ -271,7 +271,9 @@ fixed arrays; each fixed array needs a positive length. Choosing `DECIMAL` asks 
 scale, and the form is refused until both are within
 [their bounds](schemas-and-codecs.md#decimals). Optional and sensitive flags are separate
 controls. Wire fields select the types of their chosen format and an explicit `STRICT` or `LOOSE`
-mode. JSON offers `string`, `number`, `integer`, `boolean`, and `array`. CBOR offers `integer`,
+mode. JSON offers `string`, `number`, `integer`, `boolean`, and `array`. Choose `number` for
+a decimal field and `array` for a list of decimals. The internal field sets the precision and
+scale. CBOR offers `integer`,
 `float`, `boolean`, `text`, `bytes`, `decimal`, and `array`. Its `decimal` choice uses the native
 decimal fraction. AVRO offers the item types `boolean`, `int`, `long`, `float`, `double`,
 `string`, `bytes`, and `decimal`. AVRO decimal fields take precision and scale in the same bounds
