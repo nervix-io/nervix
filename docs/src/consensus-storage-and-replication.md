@@ -722,16 +722,16 @@ expression-only SQS FIFO groups. A deduplicator Model carries its named key sche
 construction, an inferencer Model its state schema, `INITIALIZE` and `SAVE` records and the
 `INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` and a
 `JSON_VALUE` or `TRY_JSON_VALUE` read the result type it wrote, if any. The dedicated database
-owns exactly four current keyspaces: `raft_523bf76f0004386d_logs`,
-`raft_523bf76f0004386d_meta`, `raft_523bf76f0004386d_state` and
-`raft_523bf76f0004386d_snapshots`, named by the stored-shape marker `523bf76f0004386d` ([Keyspace
+owns exactly four current keyspaces: `raft_f301bd6c869b5ac2_logs`,
+`raft_f301bd6c869b5ac2_meta`, `raft_f301bd6c869b5ac2_state` and
+`raft_f301bd6c869b5ac2_snapshots`, named by the stored-shape marker `f301bd6c869b5ac2` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
 validates their complete pair before returning the record. The parameters also carry the coherent remote acknowledgement
 group, payload unfold policy and UDF compile budget. Their durations use validated, lossless seconds
 and nanoseconds projections so ordinary Raft records keep their inline footprint bound. Admitted node
-capabilities carry runtime capacities, the local relay and replica cadences and the threshold at
+capabilities carry runtime capacities, the local branch and replica cadences and the threshold at
 which a stop still under way is reported. They also carry the control-plane cadences and the UDF watchdog among the engine capabilities, local shutdown budgets, listener bounds and the
 size of the volume that holds the node's database directory.
 This namespace also includes durable cluster identity rotation and activation release operations.

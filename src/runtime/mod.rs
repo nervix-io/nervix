@@ -372,6 +372,7 @@ mod published_generation;
 mod reconnect_backoff;
 mod record_metadata;
 mod reingestor;
+mod relay_ask;
 mod relay_batch;
 mod relay_binding;
 mod relay_boundary;
@@ -383,9 +384,7 @@ mod relay_interaction;
 #[cfg(feature = "benchmarks")]
 #[doc(hidden)]
 pub mod relay_interaction_benchmark;
-mod relay_memory_hold;
 mod relay_part;
-mod relay_payload;
 mod relay_processor_node;
 mod relay_readers;
 mod relay_receiving;
@@ -744,7 +743,7 @@ use relay_state_task::{RelayStateTask, RelayStateTaskSpec};
 use relay_transit::{RelayAdmissions, RelayTransit};
 use relay_unit::{RelayHold, RouteChange};
 use remote_ack_owner::RemoteDispatchRegistry;
-use remote_dispatch::{RemoteAckStorage, RemoteDispatcher, SharedRemoteAckTiming};
+use remote_dispatch::{RemoteDispatcher, SharedRemoteAckTiming};
 use reorderer::{
     HeldRowsCopy, ReordererFlushContext, ResumedRowTarget, RowKey, flush_branch_reorderer_output,
 };

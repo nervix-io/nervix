@@ -2,10 +2,11 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Relay wire encoding and decoding, epoch-scoped admission reconciliation,
-//!   cancellation, progress handling, and remote acknowledgement correlation.
-//! - **Depends on.** Branch-local relay boundaries, execution admission, cluster membership, and
-//!   the authenticated interconnect.
+//! - **Owns.** Asking a receiver to take a prepared batch until it is known what became of the
+//!   batch, epoch-scoped admission reconciliation, cancellation, relay wire decoding, progress
+//!   handling, and remote acknowledgement correlation.
+//! - **Depends on.** Branch-local relay boundaries, prepared asks, execution admission, cluster
+//!   membership, and the authenticated interconnect.
 //! - **Must not know.** Plexus text, transactions, scheduling policy, or connector internals.
 
 #![cfg_attr(
@@ -27,9 +28,10 @@ use nervix_interconnect::{
 };
 
 use super::{
-    relay_boundary::{RelayDeliveryChannel, UnusedRelayPosition},
+    relay_ask::{PreparedAsk, UndecidedAsk, WaitingRecords},
+    relay_boundary::RelayDeliveryChannel,
     relay_send_attempts::{RelaySendAttempts, RelaySendEnd, RelaySendFailure, RelaySendStep},
-    remote_ack_owner::RecordStorage,
+    relay_slicing::OutboundDelivery,
     remote_ack_registrar::{RegistrarLook, RegistrarPresence},
     *,
 };
@@ -99,12 +101,65 @@ pub(super) const REMOTE_ACK_SWEEP_INTERVAL: Duration =
 pub(super) const REMOTE_RELAY_TOTAL_TIMEOUT: Duration =
     nervix_models::RemoteRelayTotalTimeout::DEFAULT;
 
-/// The run of a delivery's receiver that admitted it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct RelayAdmitted {
-    /// The process epoch of the receiver run that admitted the delivery, and that holds the
-    /// acknowledgement watches of its rows.
-    pub(super) receiver_run: u64,
+/// How one ask of a delivery's receiver to take some rows ended.
+#[derive(Debug)]
+pub(super) enum AskEnd {
+    /// The receiver admitted the rows.
+    Admitted,
+    /// The receiver takes batches only within `bounds`, which these rows exceed. It holds nothing of
+    /// them, and the ask's position on the channel is unused.
+    Smaller {
+        bounds: nervix_models::PeerReceiveBounds,
+        error: Report<RemoteDispatchError>,
+    },
+    /// The receiver has no room, or nothing of the ask reached it. It holds nothing of the rows, and
+    /// the ask's position on the channel is unused.
+    HeldBack {
+        failure: RelaySendFailure,
+        error: Report<RemoteDispatchError>,
+    },
+    /// The delivery cannot go on, and nothing of this ask was sent. The ask's position on the channel
+    /// is unused.
+    Unsent(Report<RemoteDispatchError>),
+    /// The receiver gave the ask's position up before it admitted the rows, so they go on under the
+    /// channel's next position.
+    PositionEnded(Report<RemoteDispatchError>),
+    /// The receiver's run never opened the channel, and no earlier run can have admitted the rows.
+    ChannelUnopened(Report<RemoteDispatchError>),
+    /// The delivery cannot go on.
+    Ended(Report<RemoteDispatchError>),
+}
+
+/// How sending one ask ended.
+enum SendEnd {
+    /// The receiver has the whole ask and decides it.
+    Taken,
+    /// The receiver answered, or nothing reached it. It holds nothing of the ask.
+    NothingHeld(AskEnd),
+    /// Nobody can tell any more whether an earlier run of the receiver admitted the rows.
+    Undecidable(Report<RemoteDispatchError>),
+    /// The sending failed while the receiver may hold the ask.
+    Failed(Report<RemoteDispatchError>),
+}
+
+/// What follows from one failed send of an ask.
+enum FailedSend {
+    /// The sending is over.
+    Over(SendEnd),
+    /// The receiver may hold something of the ask, which only the same ask finds.
+    SameAgain {
+        failure: RelaySendFailure,
+        error: Report<TransportError>,
+    },
+}
+
+/// What ended the wait before a receiver is asked again.
+pub(super) enum HeldBackEnd {
+    AskAgain,
+    /// Membership no longer lists the receiver as live.
+    ReceiverLeft,
+    /// The delivery's channel or its producer ended.
+    ChannelEnded,
 }
 
 enum FailedRelayAdmissionResolution {
@@ -132,12 +187,20 @@ pub(super) enum RemoteDispatchError {
     },
     #[error("one relay row exceeds node '{target}' receive bounds")]
     RowAboveReceiveBounds { target: ClusterNodeName },
-    #[error("remote correlation capacity ({capacity}) is exhausted")]
-    CorrelationCapacity { capacity: usize },
     #[error("remote correlation identity space is exhausted")]
     CorrelationIdentityExhausted,
+    /// This node's runtime stopped, and with it the owner of what remote deliveries wait for.
+    #[error("the owner of this node's remote correlations ended")]
+    CorrelationOwnerEnded,
+    #[cfg(test)]
     #[error("remote acknowledgement owner could not reserve relay memory")]
     CorrelationMemory,
+    #[error("failed to encode a relay batch for node '{target}'")]
+    Encoding { target: ClusterNodeName },
+    /// The records, the encoded batch and the encoded request of one ask exceed the node's whole
+    /// relay memory, so no wait makes room for them.
+    #[error("a relay batch for node '{target}' takes more relay memory than this node has")]
+    ExceedsRelayMemory { target: ClusterNodeName },
     #[error("relay branch delivery {sequence} to node '{target}' was evicted before admission")]
     BranchEvicted {
         target: ClusterNodeName,
@@ -199,6 +262,13 @@ pub(super) enum RemoteDispatchError {
         target: ClusterNodeName,
         sequence: u64,
     },
+    /// The receiver refused or gave back every ask of the delivery that reached it, so it holds
+    /// nothing of its rows.
+    #[error("node '{target}' took nothing of relay delivery {sequence}")]
+    Unadmitted {
+        target: ClusterNodeName,
+        sequence: u64,
+    },
     #[error("relay delivery {sequence} on node '{target}' returned a non-terminal admission state")]
     AdmissionNonTerminal {
         target: ClusterNodeName,
@@ -216,12 +286,15 @@ impl RemoteDispatchError {
     /// them reached the receiver, or it confirmed that it gave them back.
     pub(super) fn nothing_admitted(&self) -> bool {
         match self {
-            Self::Unreached { .. } | Self::BranchEvicted { .. } => true,
+            Self::Unreached { .. } | Self::Unadmitted { .. } | Self::BranchEvicted { .. } => true,
+            #[cfg(test)]
+            Self::CorrelationMemory => false,
             Self::ReceiveBounds { .. }
             | Self::RowAboveReceiveBounds { .. }
-            | Self::CorrelationCapacity { .. }
             | Self::CorrelationIdentityExhausted
-            | Self::CorrelationMemory
+            | Self::CorrelationOwnerEnded
+            | Self::Encoding { .. }
+            | Self::ExceedsRelayMemory { .. }
             | Self::AdmissionRejected { .. }
             | Self::BodyInterrupted { .. }
             | Self::AdmissionCancelled { .. }
@@ -400,27 +473,9 @@ pub(super) struct RemoteDispatcher {
     pub(super) run_probes: cluster::RunProbesWatch,
 }
 
-/// An outbound delivery retains every registration until admission, or resolves its held shares
-/// negatively when the delivery future is cancelled. Accepted rows pass to their delivery owner.
-pub(super) struct PendingRemoteAckDelivery {
-    registry: Arc<RemoteDispatchRegistry>,
-    registrations: Vec<Option<RemoteAckRegistration>>,
-    admitted_rows: usize,
-    timing: nervix_models::RemoteAckTiming,
-}
-
-/// How storing the acknowledgement records of an outbound delivery ended.
-pub(super) enum RemoteAckStorage {
-    /// The records are stored and travel with the delivery under these registrations.
-    Stored(PendingRemoteAckDelivery),
-    /// The delivery's producer or channel ended while it waited for room to store them. Nothing
-    /// was stored, and the shares it handed over come back unresolved: whatever ends the delivery
-    /// resolves them, so that a delivery its batch carries on elsewhere leaves no share pending.
-    Cancelled { unstored: Vec<AckSet> },
-}
-
-/// The producer can be aborted while admission is unresolved, so its shared channel must start
-/// a fresh sequence before another producer can use the gate again.
+/// A delivery can be dropped while its receiver has an ask of it undecided: its producer is aborted,
+/// or the sessions it was for are gone. The channel then starts a fresh sequence, so that the next
+/// delivery on it meets nothing of this one.
 struct InterruptedRelayDelivery<'a>(Option<&'a RelayOutboundSlot>);
 
 impl Drop for InterruptedRelayDelivery<'_> {
@@ -429,63 +484,6 @@ impl Drop for InterruptedRelayDelivery<'_> {
             && !slot.cancellation().is_cancelled()
         {
             slot.reopen_delivery_channel();
-        }
-    }
-}
-
-impl PendingRemoteAckDelivery {
-    pub(super) fn timing(&self) -> nervix_models::RemoteAckTiming {
-        self.timing
-    }
-    pub(super) fn registrations(&self) -> &[Option<RemoteAckRegistration>] {
-        &self.registrations
-    }
-
-    /// Records that the receiver run with process epoch `receiver_run` admitted every row.
-    pub(super) fn admit(&mut self, receiver_run: u64) {
-        self.admit_prefix(self.registrations.len(), receiver_run);
-    }
-
-    pub(super) fn admitted_rows(&self) -> usize {
-        self.admitted_rows
-    }
-
-    /// Records that the receiver run with process epoch `receiver_run` admitted the rows up to
-    /// `rows`: their acknowledgements now wait for that run, while it lasts.
-    pub(super) fn admit_prefix(&mut self, rows: usize, receiver_run: u64) {
-        assert!(rows >= self.admitted_rows && rows <= self.registrations.len());
-        self.registry
-            .admit_acks(&self.registrations[self.admitted_rows..rows], receiver_run);
-        self.admitted_rows = rows;
-    }
-
-    /// Hands the records no receiver admitted back to the delivery that carries them next, when
-    /// this delivery never reached its receiver: their forwarded shares end, and the records stay
-    /// undecided rather than failing as a delivery that ended before admission fails them.
-    pub(super) fn release_unadmitted(mut self) {
-        for registration in self.registrations[self.admitted_rows..].iter().flatten() {
-            self.registry.release_ack(registration.ack_id);
-        }
-        self.admitted_rows = self.registrations.len();
-    }
-
-    /// Forgets the records no receiver admitted, without an answer: the delivery handed over its
-    /// batch's own shares, and they stay with the batch, which the receiver certainly did not take.
-    pub(super) fn withdraw_unadmitted(mut self) {
-        for registration in self.registrations[self.admitted_rows..].iter().flatten() {
-            self.registry.clear_ack(registration.ack_id);
-        }
-        self.admitted_rows = self.registrations.len();
-    }
-}
-
-impl Drop for PendingRemoteAckDelivery {
-    fn drop(&mut self) {
-        for registration in self.registrations[self.admitted_rows..].iter().flatten() {
-            self.registry.resolve_ack(
-                registration.ack_id,
-                AckOutcome::NoAck("remote delivery ended before admission".to_string()),
-            );
         }
     }
 }
@@ -520,15 +518,17 @@ impl RemoteDispatcher {
         self.cluster.live_node_incarnation(identity.node_id()) == Some(identity.incarnation())
     }
 
+    /// This run of the node, which the answers to its registrations come back to.
+    pub(super) fn local_identity(&self) -> ClusterNodeIdentity {
+        ClusterNodeIdentity::new(self.local_node_id().clone(), self.local_node_incarnation())
+    }
+
     /// A registration numbered in this process that names this run of the node, so its resolution
     /// can only ever resolve the entry registered under it here.
-    fn registration(&self, ack_id: u64) -> RemoteAckRegistration {
+    pub(super) fn registration(&self, ack_id: u64) -> RemoteAckRegistration {
         RemoteAckRegistration {
             ack_id,
-            registrar: ClusterNodeIdentity::new(
-                self.local_node_id().clone(),
-                self.local_node_incarnation(),
-            ),
+            registrar: self.local_identity(),
         }
     }
 
@@ -551,67 +551,17 @@ impl RemoteDispatcher {
         Ok(self.registration(id))
     }
 
-    /// The instant a delivery starting now must be admitted by: one bound covers storing its
-    /// records, holding its grant and waiting for its admission.
+    /// The instant a delivery starting now must be admitted by: one bound covers everything its
+    /// asks wait for, and its admission.
     pub(super) fn delivery_deadline(&self, timing: nervix_models::RemoteAckTiming) -> Instant {
         Instant::now()
             .checked_add(timing.remote_relay_total_timeout)
             .assured("the fixed relay admission bound fits the monotonic clock")
     }
 
-    /// Stores the records of `acks` to be resolved by `receiver`, the node the returned
-    /// registrations are sent to, holding the delivery back while this node's relay budget has no
-    /// room for them, until `deadline` or until `cancelled` resolves.
-    pub(super) async fn store_pending_acks(
-        &self,
-        receiver: &ClusterNodeName,
-        acks: Vec<AckSet>,
-        deadline: Instant,
-        timing: nervix_models::RemoteAckTiming,
-        cancelled: impl std::future::Future<Output = ()>,
-    ) -> error_stack::Result<RemoteAckStorage, RemoteDispatchError> {
-        if acks.iter().any(|acks| !acks.is_empty()) {
-            self.fault_injection
-                .fill_relay_memory_before_record_storage_if_armed(
-                    self.local_node_id(),
-                    &self.executor,
-                );
-        }
-        let storage = self
-            .registry
-            .store_acks(receiver.clone(), acks, deadline, timing, cancelled)
-            .await?;
-        let (ids, timing) = match storage {
-            RecordStorage::Stored {
-                registrations,
-                timing,
-            } => (registrations, timing),
-            RecordStorage::Cancelled { acks } => {
-                return Ok(RemoteAckStorage::Cancelled { unstored: acks });
-            }
-        };
-        let registrations = ids
-            .into_iter()
-            .map(|id| id.map(|id| self.registration(id)))
-            .collect();
-        Ok(RemoteAckStorage::Stored(PendingRemoteAckDelivery {
-            registry: self.registry.clone(),
-            registrations,
-            admitted_rows: 0,
-            timing,
-        }))
-    }
-
-    pub(super) fn forwarded_ack(acks: &AckSet) -> AckSet {
-        acks.attached()
-    }
-
-    pub(super) fn clear_pending_ack(&self, registration: &RemoteAckRegistration) {
-        self.registry.clear_ack(registration.ack_id);
-    }
-
     /// Registers a relay admission to be resolved by the node the returned registration is sent
     /// to, and returns the updates its resolutions publish.
+    #[cfg(test)]
     pub(super) fn register_pending_relay_admission(
         &self,
     ) -> error_stack::Result<
@@ -620,10 +570,6 @@ impl RemoteDispatcher {
     > {
         let (id, receiver) = self.registry.register_admission()?;
         Ok((self.registration(id), receiver))
-    }
-
-    pub(super) fn clear_pending_relay_admission(&self, registration: &RemoteAckRegistration) {
-        self.registry.clear_ack(registration.ack_id);
     }
 
     /// Send one typed request and wait for its answer for as long as the target and its
@@ -712,257 +658,268 @@ impl RemoteDispatcher {
         self.interconnect.request_stream(node_id, message).await
     }
 
-    /// Send `payload` to `node_id` and wait for its runtime admission there, and return the
-    /// receiver run that admitted it.
+    /// Asks the receiver of `delivery` to take the rows that `prepared` carries under the channel
+    /// position `position`, and waits until it is known what became of them.
     ///
-    /// Nothing but the delivery's own outcome ends it: its receiver admitting or refusing it, its
-    /// receiver leaving the cluster or its run ending, its route changing, or `deadline`, the
-    /// delivery's admission bound, passing. A receiver that is slow or applies backpressure holds
-    /// the delivery back for as long as that takes.
-    pub(super) async fn dispatch_admitted_relay_payload(
+    /// Nothing but the ask's own outcome ends it: its receiver admitting or refusing the rows, its
+    /// receiver leaving the cluster or its run ending, the route changing, or the delivery's
+    /// admission bound passing. A receiver that is slow holds the ask back for as long as that takes.
+    ///
+    /// The ask keeps everything it prepared for as long as the same ask may have to be sent again.
+    /// Once the receiver has all of it, the encoded bytes and the turn go back, and only the rows'
+    /// records wait for the decision. An ask whose receiver holds nothing of it goes back whole.
+    pub(super) async fn ask_receiver(
         &self,
-        node_id: &ClusterNodeName,
-        payload: &mut RelayPayload,
-        channel: RelayDeliveryChannel<'_>,
-        deadline: Instant,
-    ) -> error_stack::Result<RelayAdmitted, RemoteDispatchError> {
-        let mut interrupted =
-            InterruptedRelayDelivery(channel.has_producer().then_some(channel.slot));
-        let mut waits = RuntimeReconnectBackoff {
-            initial: payload.ack_timing.retry_interval(),
-            next: payload.ack_timing.retry_interval(),
-            max: payload.ack_timing.retry_ceiling(),
-            settings: nervix_connector::RetryBackoffSettings::default(),
-        };
-        let mut reopened_unopened = false;
-        let result = loop {
-            nervix_primitives::task::consume_budget().await;
-            let error = match self
-                .dispatch_admitted_relay_attempt(node_id, payload, channel, deadline)
-                .await
-            {
-                Ok(admitted) => break Ok(admitted),
-                Err(error) => error,
-            };
-            match error.current_context() {
-                RemoteDispatchError::BodyInterrupted { .. }
-                | RemoteDispatchError::AdmissionCancelled { .. } => {
-                    if Instant::now() >= deadline {
-                        break Err(error.change_context(
-                            RemoteDispatchError::AdmissionTotalTimeout {
-                                target: node_id.clone(),
-                                timeout: payload.ack_timing.remote_relay_total_timeout,
-                            },
-                        ));
-                    }
-                    // The receiver has made this position terminal before admission. Keep the
-                    // batch and its ACKs under the same channel gate, but use the next position.
-                    let retry_at = Instant::now()
-                        .checked_add(waits.take_next_delay())
-                        .assured("a wait bounded by the retry ceiling fits the monotonic clock")
-                        .min(deadline);
-                    nervix_primitives::select! {
-                        biased;
-                        () = channel.cancelled() => {
-                            break Err(error.change_context(RemoteDispatchError::BranchEvicted {
-                                target: node_id.clone(),
-                                sequence: payload.delivery.sequence,
-                            }));
-                        }
-                        () = nervix_primitives::expect_lint!(nervix::undeclared_timer, "The next delivery position waits on the resend delay after an interrupted body. https://app.clickup.com/t/86bd8220c", sleep_until(retry_at)) => {}
-                    }
-                    if Instant::now() >= deadline {
-                        break Err(error.change_context(
-                            RemoteDispatchError::AdmissionTotalTimeout {
-                                target: node_id.clone(),
-                                timeout: payload.ack_timing.remote_relay_total_timeout,
-                            },
-                        ));
-                    }
-                    payload.delivery = channel.slot.next_delivery_with_policy(payload.ack_timing);
-                    reopened_unopened = false;
-                }
-                RemoteDispatchError::GrantRefused {
-                    refusal: RelayGrantRefusal::ChannelUnopened,
-                    ..
-                } if payload.delivery.sequence != 0 && !reopened_unopened => {
-                    if Instant::now() >= deadline {
-                        break Err(error.change_context(
-                            RemoteDispatchError::AdmissionTotalTimeout {
-                                target: node_id.clone(),
-                                timeout: payload.ack_timing.remote_relay_total_timeout,
-                            },
-                        ));
-                    }
-                    // No run admitted the batch: none took its body without refusing it. A fresh
-                    // channel starts at zero, so it needs no further reopening attempt.
-                    Err::<RelayAdmitted, _>(error).discarded(
-                        "the unopened channel admitted no body; its one fresh-channel attempt \
-                         supplies the outcome",
-                    );
-                    channel.slot.reopen_delivery_channel();
-                    payload.delivery = channel.slot.next_delivery_with_policy(payload.ack_timing);
-                    reopened_unopened = true;
-                }
-                _ => break Err(error),
-            }
-        };
-        interrupted.0 = None;
-        result
-    }
-
-    async fn dispatch_admitted_relay_attempt(
-        &self,
-        node_id: &ClusterNodeName,
-        payload: &mut RelayPayload,
-        channel: RelayDeliveryChannel<'_>,
-        deadline: Instant,
-    ) -> error_stack::Result<RelayAdmitted, RemoteDispatchError> {
-        if channel.slot.cancellation().is_cancelled() {
-            // Nothing of this delivery was sent, so its receiver holds no attempt of it, and the
-            // channel's next delivery takes its unused position.
-            drop(UnusedRelayPosition::new(channel.slot, payload.delivery));
-            return Err(Report::new(RemoteDispatchError::BranchEvicted {
-                target: node_id.clone(),
-                sequence: payload.delivery.sequence,
-            })
-            .change_context(RemoteDispatchError::Unreached {
-                target: node_id.clone(),
-                sequence: payload.delivery.sequence,
-            }));
+        delivery: &OutboundDelivery<'_>,
+        position: RelayDelivery,
+        prepared: PreparedAsk,
+        attempts: &mut RelaySendAttempts,
+    ) -> AskEnd {
+        let node = delivery.node;
+        let slot = delivery.channel.slot;
+        if delivery.channel.is_cancelled() {
+            prepared.take_back();
+            return AskEnd::Unsent(delivery.evicted(position));
         }
-        let delivery = payload.delivery;
         #[cfg(feature = "testing")]
         if self
             .fault_injection
-            .take_relay_body_interruption(self.local_node_id(), &payload.domain)
+            .take_relay_body_interruption(self.local_node_id(), delivery.batch.domain)
         {
             self.interconnect
-                .interrupt_next_relay_body_for_test(payload.domain.clone());
+                .interrupt_next_relay_body_for_test(delivery.batch.domain.clone());
         }
-        let mut cancellation_guard = self.interconnect.relay_cancellation_guard(
-            node_id.clone(),
-            delivery,
-            payload.ack_timing,
-        );
-        let (registration, admission) = self.register_pending_relay_admission()?;
-        payload.admission = Some(registration.clone());
-        let progress = RelaySendProgress::default();
-        let dispatch_result = {
-            let dispatch = self.dispatch_relay_payload(node_id, payload, deadline, &progress);
-            tokio::pin!(dispatch);
+        let timing = delivery.batch.timing;
+        let mut interrupted = InterruptedRelayDelivery(Some(slot));
+        let mut ask = OpenAsk {
+            attempt: FailedRelayAttempt {
+                receiver: node,
+                delivery: position,
+                route: slot,
+            },
+            timing,
+            progress: RelaySendProgress::default(),
+            cancellation: self.interconnect.relay_cancellation_guard(
+                node.clone(),
+                position,
+                timing,
+            ),
+        };
+        let sent = {
+            let sending = self.send_ask(delivery, position, &prepared, attempts, &ask.progress);
+            tokio::pin!(sending);
             nervix_primitives::select! {
                 biased;
-                result = &mut dispatch => result,
-                () = channel.cancelled() => {
-                    Err(Report::new(RemoteDispatchError::BranchEvicted {
-                        target: node_id.clone(),
-                        sequence: delivery.sequence,
-                    }))
-                },
+                sent = &mut sending => sent,
+                () = delivery.channel.cancelled() => {
+                    SendEnd::Failed(delivery.evicted(position))
+                }
             }
         };
-        if let Err(error) = dispatch_result {
-            self.clear_pending_relay_admission(&registration);
-            match error.current_context() {
-                // The receiver holds nothing of the delivery to cancel or reconcile.
-                RemoteDispatchError::ReceiveBounds { .. }
-                | RemoteDispatchError::GrantRefused {
-                    refusal: RelayGrantRefusal::ChannelUnopened,
-                    ..
-                } => {
-                    cancellation_guard.disarm();
-                    return Err(error);
-                }
-                // The receiver's run never opened the channel, so it has nothing to cancel either,
-                // and no run that could decide the delivery answers for it any more.
-                RemoteDispatchError::AdmissionIndeterminate { .. } => {
-                    cancellation_guard.disarm();
-                    channel.slot.reopen_delivery_channel();
-                    return Err(error);
-                }
-                _ => {}
+        let end = match sent {
+            SendEnd::Taken => {
+                self.await_decision(delivery, &mut ask, prepared.taken())
+                    .await
             }
-            let Some(receiver_run) = progress.receiver_run() else {
-                // No send started an exchange, so the receiver holds no attempt of this delivery
-                // and there is nothing to cancel or reconcile there. The delivery's position on
-                // its channel was never used, so the channel's next delivery takes it.
-                cancellation_guard.disarm();
-                drop(UnusedRelayPosition::new(channel.slot, delivery));
-                return Err(error.change_context(RemoteDispatchError::Unreached {
-                    target: node_id.clone(),
-                    sequence: delivery.sequence,
-                }));
+            SendEnd::NothingHeld(end) => {
+                // The receiver holds nothing of the ask to cancel or reconcile.
+                ask.cancellation.disarm();
+                prepared.take_back();
+                end
+            }
+            SendEnd::Undecidable(error) => {
+                // The receiver's run never opened the channel, so it has nothing to cancel either,
+                // and no run that could decide the ask answers for it any more.
+                ask.cancellation.disarm();
+                prepared.take_back();
+                slot.reopen_delivery_channel();
+                AskEnd::Ended(error)
+            }
+            SendEnd::Failed(error) => {
+                let UndecidedAsk { records, admission } = prepared.taken();
+                drop(admission);
+                self.settle_failed_ask(&mut ask, records, error).await
+            }
+        };
+        interrupted.0 = None;
+        end
+    }
+
+    /// Sends a prepared ask until its receiver has the whole of it.
+    ///
+    /// An attempt that may have left something at the receiver is followed by the same ask, under
+    /// the retry policy of [`RelaySendAttempts`]. One that left nothing there ends the sending, so
+    /// that the ask can go back while the delivery is held back.
+    async fn send_ask(
+        &self,
+        delivery: &OutboundDelivery<'_>,
+        position: RelayDelivery,
+        prepared: &PreparedAsk,
+        attempts: &mut RelaySendAttempts,
+        progress: &RelaySendProgress,
+    ) -> SendEnd {
+        let node = delivery.node;
+        let timing = delivery.batch.timing;
+        let target_left = self.interconnect.target_left(node);
+        tokio::pin!(target_left);
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let sent = nervix_primitives::select! {
+                biased;
+                () = &mut target_left => {
+                    return SendEnd::Failed(Report::new(RemoteDispatchError::TargetLeft {
+                        target: node.clone(),
+                    }));
+                }
+                sent = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", nervix_primitives::time::timeout_at(
+                    attempts.admission_deadline(),
+                    self.interconnect.send_relay(node, prepared.ask(), progress),
+                )) => sent,
             };
-            let resolution = self
-                .resolve_failed_relay_admission(
-                    FailedRelayAttempt {
-                        receiver: node_id,
-                        delivery,
-                        route: channel.slot,
-                    },
-                    error,
-                    &mut cancellation_guard,
-                    payload.ack_timing,
-                    progress.earlier_run_may_have_admitted(),
-                )
-                .await;
-            return match resolution {
-                FailedRelayAdmissionResolution::Admitted => Ok(RelayAdmitted { receiver_run }),
-                FailedRelayAdmissionResolution::Failed(error) => Err(error),
-                FailedRelayAdmissionResolution::Indeterminate(error) => {
-                    channel.slot.reopen_delivery_channel();
-                    Err(error)
+            let error = match sent {
+                Ok(Ok(())) => return SendEnd::Taken,
+                Ok(Err(error)) => error,
+                Err(_) => {
+                    return SendEnd::Failed(Report::new(
+                        RelaySendEnd::AdmissionBound.dispatch_error(node, timing),
+                    ));
                 }
             };
+            let (failure, error) = match judge_failed_send(node, position, error, progress) {
+                FailedSend::Over(end) => return end,
+                FailedSend::SameAgain { failure, error } => (failure, error),
+            };
+            let retry_at = match attempts.after_failure(failure, Instant::now()) {
+                RelaySendStep::RetryAt(retry_at) => retry_at,
+                RelaySendStep::End(end) => {
+                    return SendEnd::Failed(error.change_context(end.dispatch_error(node, timing)));
+                }
+            };
+            match self.hold_back(node, delivery.channel, retry_at).await {
+                HeldBackEnd::AskAgain => {}
+                HeldBackEnd::ReceiverLeft => {
+                    return SendEnd::Failed(error.change_context(
+                        RemoteDispatchError::TargetLeft {
+                            target: node.clone(),
+                        },
+                    ));
+                }
+                HeldBackEnd::ChannelEnded => {
+                    return SendEnd::Failed(error.change_context(
+                        RemoteDispatchError::BranchEvicted {
+                            target: node.clone(),
+                            sequence: position.sequence,
+                        },
+                    ));
+                }
+            }
         }
-        let receiver_run = progress
+    }
+
+    /// Waits until `retry_at` before `node` is asked again, for as long as the delivery on `channel`
+    /// can go on.
+    pub(super) async fn hold_back(
+        &self,
+        node: &ClusterNodeName,
+        channel: RelayDeliveryChannel<'_>,
+        retry_at: Instant,
+    ) -> HeldBackEnd {
+        nervix_primitives::select! {
+            biased;
+            () = channel.cancelled() => HeldBackEnd::ChannelEnded,
+            () = self.interconnect.target_left(node) => HeldBackEnd::ReceiverLeft,
+            () = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Resend after a capacity refusal or a failed send. https://app.clickup.com/t/86bd8220c", sleep_until(retry_at)) => HeldBackEnd::AskAgain,
+        }
+    }
+
+    /// Waits until the receiver, which has the whole ask, decided it.
+    async fn await_decision(
+        &self,
+        delivery: &OutboundDelivery<'_>,
+        ask: &mut OpenAsk<'_>,
+        undecided: UndecidedAsk,
+    ) -> AskEnd {
+        let UndecidedAsk { records, admission } = undecided;
+        let node = delivery.node;
+        let receiver_run = ask
+            .progress
             .receiver_run()
             .verified("a send that ended without failing started an exchange with its receiver");
-        let admitted = Self::await_relay_admission(
-            node_id,
-            admission,
-            self.receiver_gone(node_id, receiver_run),
-            deadline,
-            payload.ack_timing.remote_relay_total_timeout,
-        );
-        tokio::pin!(admitted);
-        let result = nervix_primitives::select! {
-            biased;
-            result = &mut admitted => result,
-            () = channel.cancelled() => {
-                Err(Report::new(RemoteDispatchError::BranchEvicted {
-                    target: node_id.clone(),
-                    sequence: delivery.sequence,
-                }))
-            },
-        };
-        if let Err(error) = result {
-            self.clear_pending_relay_admission(&registration);
-            let resolution = self
-                .resolve_failed_relay_admission(
-                    FailedRelayAttempt {
-                        receiver: node_id,
-                        delivery,
-                        route: channel.slot,
-                    },
-                    error,
-                    &mut cancellation_guard,
-                    payload.ack_timing,
-                    progress.earlier_run_may_have_admitted(),
-                )
-                .await;
-            return match resolution {
-                FailedRelayAdmissionResolution::Admitted => Ok(RelayAdmitted { receiver_run }),
-                FailedRelayAdmissionResolution::Failed(error) => Err(error),
-                FailedRelayAdmissionResolution::Indeterminate(error) => {
-                    channel.slot.reopen_delivery_channel();
-                    Err(error)
+        let decided = {
+            let admitted = Self::await_relay_admission(
+                node,
+                admission.updates(),
+                self.receiver_gone(node, receiver_run),
+                delivery.deadline,
+                ask.timing.remote_relay_total_timeout,
+            );
+            tokio::pin!(admitted);
+            nervix_primitives::select! {
+                biased;
+                decided = &mut admitted => decided,
+                () = delivery.channel.cancelled() => {
+                    Err(delivery.evicted(ask.attempt.delivery))
                 }
-            };
+            }
+        };
+        drop(admission);
+        let Err(error) = decided else {
+            ask.cancellation.disarm();
+            if let Some(records) = records {
+                records.admitted(receiver_run);
+            }
+            return AskEnd::Admitted;
+        };
+        self.settle_failed_ask(ask, records, error).await
+    }
+
+    /// Learns what became of an ask that failed with `error`, and settles the records of its rows
+    /// by that.
+    async fn settle_failed_ask(
+        &self,
+        ask: &mut OpenAsk<'_>,
+        records: Option<WaitingRecords>,
+        error: Report<RemoteDispatchError>,
+    ) -> AskEnd {
+        let Some(receiver_run) = ask.progress.receiver_run() else {
+            // No send started an exchange, so the receiver holds no attempt of this ask and there
+            // is nothing to cancel or reconcile there.
+            ask.cancellation.disarm();
+            if let Some(records) = records {
+                records.take_back();
+            }
+            return AskEnd::Unsent(error);
+        };
+        let resolution = self
+            .resolve_failed_relay_admission(
+                ask.attempt,
+                error,
+                &mut ask.cancellation,
+                ask.timing,
+                ask.progress.earlier_run_may_have_admitted(),
+            )
+            .await;
+        let error = match resolution {
+            FailedRelayAdmissionResolution::Admitted => {
+                if let Some(records) = records {
+                    records.admitted(receiver_run);
+                }
+                return AskEnd::Admitted;
+            }
+            FailedRelayAdmissionResolution::Failed(error) => error,
+            FailedRelayAdmissionResolution::Indeterminate(error) => {
+                ask.attempt.route.reopen_delivery_channel();
+                error
+            }
+        };
+        if let Some(records) = records {
+            records.take_back();
         }
-        cancellation_guard.disarm();
-        Ok(RelayAdmitted { receiver_run })
+        match error.current_context() {
+            RemoteDispatchError::BodyInterrupted { .. }
+            | RemoteDispatchError::AdmissionCancelled { .. } => AskEnd::PositionEnded(error),
+            _ => AskEnd::Ended(error),
+        }
     }
 
     /// Learn what became of a delivery whose send or admission wait failed, by cancelling it on
@@ -1208,134 +1165,6 @@ impl RemoteDispatcher {
         }
     }
 
-    /// Send `payload` to `node_id` until its receiver takes it in, under the retry policy of
-    /// [`RelaySendAttempts`]: a capacity refusal or a failed send holds the delivery back and asks
-    /// again, until a permanent refusal, the receiver leaving the cluster, or `deadline`, the
-    /// delivery's admission bound. A definitive sizing refusal returns to the slice owner;
-    /// uncertain attempts still reconcile. A receiver that never opened the delivery's channel ends
-    /// it as indeterminate when an earlier run took the body without deciding it, and leaves it to
-    /// its channel's owner to open another one when no run can have admitted it.
-    async fn dispatch_relay_payload(
-        &self,
-        node_id: &ClusterNodeName,
-        payload: &RelayPayload,
-        deadline: Instant,
-        progress: &RelaySendProgress,
-    ) -> error_stack::Result<(), RemoteDispatchError> {
-        let mut attempts = RelaySendAttempts::new(deadline, payload.ack_timing);
-        let mut unresolved_attempt = false;
-        let target_left = self.interconnect.target_left(node_id);
-        tokio::pin!(target_left);
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let sent = nervix_primitives::select! {
-                biased;
-                () = &mut target_left => {
-                    return Err(Report::new(RemoteDispatchError::TargetLeft {
-                        target: node_id.clone(),
-                    }));
-                }
-                sent = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", nervix_primitives::time::timeout_at(
-                    attempts.admission_deadline(),
-                    self.interconnect.send_relay(node_id, payload.clone(), progress),
-                )) => sent,
-            };
-            let error = match sent {
-                Ok(Ok(())) => return Ok(()),
-                Ok(Err(error)) => error,
-                Err(_) => {
-                    return Err(Report::new(
-                        RelaySendEnd::AdmissionBound.dispatch_error(node_id, payload.ack_timing),
-                    ));
-                }
-            };
-            let failure = match error.current_context() {
-                TransportError::RelayBoundsRefused(bounds) => {
-                    if unresolved_attempt {
-                        return Err(error.change_context(RemoteDispatchError::Send {
-                            target: node_id.clone(),
-                        }));
-                    }
-                    let bounds = *bounds;
-                    return Err(error.change_context(RemoteDispatchError::ReceiveBounds {
-                        target: node_id.clone(),
-                        bounds,
-                    }));
-                }
-                TransportError::RelayBodyInterrupted => {
-                    if progress.earlier_run_may_have_admitted() {
-                        return Err(error.change_context(
-                            RemoteDispatchError::AdmissionIndeterminate {
-                                target: node_id.clone(),
-                                sequence: payload.delivery.sequence,
-                            },
-                        ));
-                    }
-                    return Err(error.change_context(RemoteDispatchError::BodyInterrupted {
-                        target: node_id.clone(),
-                        sequence: payload.delivery.sequence,
-                    }));
-                }
-                TransportError::RelayCancelled => {
-                    if progress.earlier_run_may_have_admitted() {
-                        return Err(error.change_context(
-                            RemoteDispatchError::AdmissionIndeterminate {
-                                target: node_id.clone(),
-                                sequence: payload.delivery.sequence,
-                            },
-                        ));
-                    }
-                    return Err(
-                        error.change_context(RemoteDispatchError::AdmissionCancelled {
-                            target: node_id.clone(),
-                            sequence: payload.delivery.sequence,
-                        }),
-                    );
-                }
-                TransportError::RelayGrantRefused(RelayGrantRefusal::ChannelUnopened)
-                    if progress.undecided_run().is_some() =>
-                {
-                    // The run that took the batch's body no longer answers for the channel, and this
-                    // one never opened it, so no receiver can tell whether the batch was admitted.
-                    return Err(error.change_context(
-                        RemoteDispatchError::AdmissionIndeterminate {
-                            target: node_id.clone(),
-                            sequence: payload.delivery.sequence,
-                        },
-                    ));
-                }
-                TransportError::RelayGrantRefused(refusal) => RelaySendFailure::Refused(*refusal),
-                transport => {
-                    if !transport.is_transient() {
-                        return Err(error.change_context(RemoteDispatchError::Send {
-                            target: node_id.clone(),
-                        }));
-                    }
-                    unresolved_attempt = true;
-                    RelaySendFailure::Transport
-                }
-            };
-            match attempts.after_failure(failure, Instant::now()) {
-                RelaySendStep::RetryAt(retry_at) => {
-                    nervix_primitives::select! {
-                        biased;
-                        () = &mut target_left => {
-                            return Err(error.change_context(RemoteDispatchError::TargetLeft {
-                                target: node_id.clone(),
-                            }));
-                        }
-                        () = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Resend after a capacity refusal or a failed send. https://app.clickup.com/t/86bd8220c", sleep_until(retry_at)) => {}
-                    }
-                }
-                RelaySendStep::End(end) => {
-                    return Err(
-                        error.change_context(end.dispatch_error(node_id, payload.ack_timing))
-                    );
-                }
-            }
-        }
-    }
-
     /// Send `envelope` to `node_id` until it is delivered: an admission outcome, a record
     /// acknowledgement or a report another node waits for.
     ///
@@ -1397,6 +1226,100 @@ impl RemoteDispatcher {
             None => Err(Report::new(context)),
         }
     }
+}
+
+/// An ask that was sent, or may have been, until it is known what became of it.
+struct OpenAsk<'a> {
+    attempt: FailedRelayAttempt<'a>,
+    /// The policy the ask's delivery captured.
+    timing: nervix_models::RemoteAckTiming,
+    progress: RelaySendProgress,
+    /// Asks the receiver to cancel the ask when its delivery is dropped.
+    cancellation: RelayCancellationGuard,
+}
+
+/// Decides what follows from the failed send of one ask under `position`, by what `error` and
+/// `progress` say about what the receiver holds of it.
+fn judge_failed_send(
+    node: &ClusterNodeName,
+    position: RelayDelivery,
+    error: Report<TransportError>,
+    progress: &RelaySendProgress,
+) -> FailedSend {
+    let target = node.clone();
+    let sequence = position.sequence;
+    let failure = match error.current_context() {
+        TransportError::RelayBoundsRefused(bounds) => {
+            let bounds = *bounds;
+            if progress.may_be_held() {
+                let context = RemoteDispatchError::Send { target };
+                return FailedSend::Over(SendEnd::Failed(error.change_context(context)));
+            }
+            let context = RemoteDispatchError::ReceiveBounds { target, bounds };
+            return FailedSend::Over(SendEnd::NothingHeld(AskEnd::Smaller {
+                bounds,
+                error: error.change_context(context),
+            }));
+        }
+        TransportError::RelayBodyInterrupted | TransportError::RelayCancelled
+            if progress.earlier_run_may_have_admitted() =>
+        {
+            let context = RemoteDispatchError::AdmissionIndeterminate { target, sequence };
+            return FailedSend::Over(SendEnd::Undecidable(error.change_context(context)));
+        }
+        TransportError::RelayBodyInterrupted => {
+            let context = RemoteDispatchError::BodyInterrupted { target, sequence };
+            return FailedSend::Over(SendEnd::Failed(error.change_context(context)));
+        }
+        TransportError::RelayCancelled => {
+            let context = RemoteDispatchError::AdmissionCancelled { target, sequence };
+            return FailedSend::Over(SendEnd::Failed(error.change_context(context)));
+        }
+        TransportError::RelayGrantRefused(RelayGrantRefusal::ChannelUnopened)
+            if progress.undecided_run().is_some() =>
+        {
+            // The run that took the batch's body no longer answers for the channel, and this one
+            // never opened it, so no receiver can tell whether the batch was admitted.
+            let context = RemoteDispatchError::AdmissionIndeterminate { target, sequence };
+            return FailedSend::Over(SendEnd::Undecidable(error.change_context(context)));
+        }
+        TransportError::RelayGrantRefused(RelayGrantRefusal::ChannelUnopened) => {
+            let context = RemoteDispatchError::GrantRefused {
+                target,
+                refusal: RelayGrantRefusal::ChannelUnopened,
+            };
+            return FailedSend::Over(SendEnd::NothingHeld(AskEnd::ChannelUnopened(
+                error.change_context(context),
+            )));
+        }
+        TransportError::RelayGrantRefused(refusal) => {
+            let refusal = *refusal;
+            let failure = RelaySendFailure::Refused(refusal);
+            if refusal.is_capacity() && !progress.may_be_held() {
+                let context = RemoteDispatchError::GrantRefused { target, refusal };
+                return FailedSend::Over(SendEnd::NothingHeld(AskEnd::HeldBack {
+                    failure,
+                    error: error.change_context(context),
+                }));
+            }
+            failure
+        }
+        transport => {
+            if !transport.is_transient() {
+                let context = RemoteDispatchError::Send { target };
+                return FailedSend::Over(SendEnd::Failed(error.change_context(context)));
+            }
+            if !progress.may_be_held() {
+                let context = RemoteDispatchError::Send { target };
+                return FailedSend::Over(SendEnd::NothingHeld(AskEnd::HeldBack {
+                    failure: RelaySendFailure::Transport,
+                    error: error.change_context(context),
+                }));
+            }
+            RelaySendFailure::Transport
+        }
+    };
+    FailedSend::SameAgain { failure, error }
 }
 
 /// The instantiated relay a remote payload is delivered into: the boundary services that own it,

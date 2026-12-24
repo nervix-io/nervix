@@ -392,7 +392,9 @@ impl RelayBoundaryServices {
             }
             if !route.is_local(self.local_node()) {
                 let sending = Sending { batch, ..sending };
-                match self.deliver_to_owner(sending, &route).await {
+                // A delivery to another node is one allocation of its own, so that a batch that stays
+                // here does not carry its size through every step that sends it.
+                match Box::pin(self.deliver_to_owner(sending, &route)).await {
                     OwnerDelivery::Admitted => return Ok(()),
                     OwnerDelivery::Failed(rejection) => return Err(rejection),
                     OwnerDelivery::Rerouted(rows) => left = Some(rows),

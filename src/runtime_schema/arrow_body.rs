@@ -10,9 +10,9 @@
 //! - **Must not know.** Who sends the body, how many destinations it has, or what happens to the
 //!   batch afterwards.
 //!
-//! There is deliberately no synchronous alternative beside these entry points. A body is encoded
-//! once and shared: every destination and every retry sends the same allocation, charged once, and
-//! reserves its own outstanding-delivery bytes separately.
+//! There is deliberately no synchronous entry point that admits its own work. [`RelayBodyWriter`]
+//! writes a relay body inside a job that its owner already admitted and charged, for a delivery that
+//! takes one charge for the body and for everything it sends and keeps beside it.
 
 #![cfg_attr(
     nervix_lint,
@@ -31,7 +31,7 @@ use arrow_schema::{
     ArrowError, DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
 };
 use error_stack::{Report, ResultExt as _};
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{
     Attempt, BudgetedBuffer, BufferLimitExceeded, ChargedBytes, CpuForm, CpuSemaphore,
     ExecutionError, ExecutionFailure, Executor, MemoryClass, Reservation,
@@ -277,6 +277,69 @@ impl ArrowBodyCarriage {
         match self {
             Self::Relay => executor.limits().relay_decoded_bytes.as_u64(),
             Self::SnapshotSection => executor.limits().snapshot_section_bytes.as_u64(),
+        }
+    }
+}
+
+/// Writes relay bodies inside jobs that other owners admitted, each under a charge its owner took
+/// for the body.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RelayBodyWriter {
+    /// The most bytes one encoded body may take.
+    limit: u64,
+}
+
+impl RelayBodyWriter {
+    /// The writer of the relay bodies whose jobs `executor` admits.
+    pub(crate) fn new(executor: &Executor) -> Self {
+        Self {
+            limit: ArrowBodyCarriage::Relay.encoded_limit(executor),
+        }
+    }
+
+    /// The room the body of `batch` is expected to take: what its columns already occupy.
+    pub(crate) fn estimate(self, batch: &RuntimeRecordBatch) -> u64 {
+        let occupied: u64 = batch.batch.get_array_memory_size().arch_into();
+        occupied.min(self.limit)
+    }
+
+    /// The room the body of `part`, some rows of a larger batch, takes at most. The part's columns
+    /// share the buffers of the whole batch, so what they occupy says nothing about the part. Its
+    /// own rows hold `payload` bytes, and the writer adds its framing to them.
+    pub(crate) fn estimate_part(
+        self,
+        part: &RuntimeRecordBatch,
+        payload: u64,
+    ) -> Result<u64, Report<ArrowBodyError>> {
+        let empty = RuntimeRecordBatch::empty_snapshot_section_length(part.batch.schema_ref())?;
+        let mut added = SectionEncoding::encoded_bound(0, empty);
+        for column in part.batch.columns() {
+            added = match added {
+                Some(added) => added.checked_add(written_beside_values(&column.to_data())),
+                None => None,
+            };
+        }
+        let written = match added {
+            Some(added) => payload.checked_add(added),
+            None => None,
+        };
+        // A part whose size does not fit the integer is past every limit.
+        Ok(match written {
+            Some(written) => written.min(self.limit),
+            None => self.limit,
+        })
+    }
+
+    /// One attempt at writing the body of `batch` under `charge`, which ends up as large as the
+    /// body. An attempt that needs more than its class has room for says how much the body needs.
+    pub(crate) fn write(
+        self,
+        batch: &RuntimeRecordBatch,
+        charge: Reservation,
+    ) -> Attempt<Result<ChargedBytes, Report<ArrowBodyError>>, ()> {
+        match write_admitted_body(&batch.batch, charge, self.limit) {
+            BodyWrite::Written(body) => Attempt::Finished(body),
+            BodyWrite::Short { needed } => Attempt::Short { input: (), needed },
         }
     }
 }
@@ -748,6 +811,32 @@ pub(crate) fn decoded_array_bytes() -> Option<usize> {
     std::mem::size_of::<usize>()
         .checked_mul(2)?
         .checked_add(largest)
+}
+
+/// What the IPC writer writes for the array `data` holds, and for the arrays it nests, beside their
+/// values: the validity of an array without a null, and the padding behind each buffer.
+fn written_beside_values(data: &arrow_data::ArrayData) -> u64 {
+    let validity: u64 = match data.nulls() {
+        // The values an array holds count its validity already.
+        Some(_) => 0,
+        None => arrow_buffer::bit_util::ceil(data.len(), 8).arch_into(),
+    };
+    let buffers: u64 = data
+        .buffers()
+        .len()
+        .checked_add(1)
+        .assured("an array lists a handful of buffers beside its validity")
+        .arch_into();
+    let mut bytes = buffers
+        .checked_mul(ARROW_BUFFER_ALIGNMENT)
+        .and_then(|padding| padding.checked_add(validity))
+        .assured("the validity and the padding of an array in memory fit in u64");
+    for nested in data.child_data() {
+        bytes = bytes
+            .checked_add(written_beside_values(nested))
+            .assured("the validity and the padding of the arrays of one batch fit in u64");
+    }
+    bytes
 }
 
 /// How one attempt at writing an Arrow IPC body ended: with the body or its failure, or short of

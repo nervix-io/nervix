@@ -52,10 +52,6 @@ pub(in crate::runtime) enum RelayRefusal {
     OwnerDispatcherUnavailable,
     #[error("remote dispatcher unavailable for attached delivery")]
     RemoteDispatcherUnavailable,
-    #[error("could not store the acknowledgements of a delivery to another node")]
-    RemoteAcknowledgements,
-    #[error("could not encode a delivery to another node")]
-    RemoteEncoding,
     #[error("a delivery to another node was not admitted")]
     RemoteAdmission,
     #[error("this branch holds no part of the relay")]

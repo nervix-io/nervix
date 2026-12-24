@@ -1,300 +1,389 @@
-//! Ordered relay re-slicing after a definitive pre-admission receive-bound refusal.
+//! Delivering one relay batch to one other node, whole or in as many parts as that node takes.
 //!
 //! Layer: data plane.
-//! - **Owns.** The one encoded body a batch's deliveries share, contiguous row ranges, unchanged
-//!   delivery identities on refusal and admitted prefixes.
-//! - **Depends on.** Runtime batch slicing, retained channels and remote admission ownership.
-//! - **Must not know.** Models, placement decisions or connector protocols.
+//!
+//! - **Owns.** One delivery of a batch from its first ask until its receiver admitted every row or
+//!   the delivery ended: which rows the next ask names, the position on the branch's channel that
+//!   each ask uses, when a delivery that was held back asks again, and how many of the batch's
+//!   leading rows the receiver admitted.
+//! - **Depends on.** Prepared asks and what became of each, the cursor over the batch's rows, the
+//!   channel's positions and the resend policy.
+//! - **Must not know.** Models, placement decisions, connector protocols, how an ask is encoded or
+//!   what becomes of rows that nobody took.
+//!
+//! A delivery that is held back keeps its rows and its turn on the branch's channel, which is what
+//! keeps the batches of a branch in order. Everything else it holds belongs to one ask, and goes back
+//! as soon as the receiver holds nothing of that ask.
 
 #![cfg_attr(
     nervix_lint,
     nervix::layer(data_plane, reason = "owns bounded relay re-slicing")
 )]
 
-use arch_into::ArchInto as _;
-use error_stack::{Report, ResultExt as _};
+use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::ChargedBytes;
-use nervix_interconnect::{RelayPayload, RelaySliceCursor};
+use nervix_interconnect::{RelayDelivery, RelaySliceCursor};
 use nervix_models::ClusterNodeName;
-use nervix_primitives::{
-    publication::ArcSwap,
-    sync::{OnceCell, StdArc},
-    time::Instant,
-};
+use nervix_primitives::time::Instant;
+use nervix_recovery::Discarded as _;
 
 use super::{
+    relay_ask::{AskedRows, OutboundBatch, PreparedAsk},
     relay_boundary::{RelayDeliveryChannel, UnusedRelayPosition},
-    remote_dispatch::{PendingRemoteAckDelivery, RemoteDispatchError, RemoteDispatcher},
+    relay_send_attempts::{RelaySendAttempts, RelaySendEnd, RelaySendFailure, RelaySendStep},
+    remote_dispatch::{AskEnd, HeldBackEnd, RemoteDispatchError, RemoteDispatcher},
 };
-use crate::runtime_schema::{ArrowBodyError, RuntimeRecordBatch, batch_payload_bytes};
 
-/// The one encoded body that every delivery of a batch taking its rows whole carries.
-///
-/// The first delivery that needs the body encodes it within its own turn on its channel, which is
-/// what keeps the batches of a branch in order. The others wait for that and carry the same
-/// allocation.
+/// One batch, the node it goes to and the way it takes there.
+#[derive(Clone, Copy)]
+pub(super) struct OutboundDelivery<'a> {
+    pub(super) node: &'a ClusterNodeName,
+    pub(super) batch: OutboundBatch<'a>,
+    /// The branch's channel to the node. The delivery has the turn on it.
+    pub(super) channel: RelayDeliveryChannel<'a>,
+    /// The instant by which the node must have admitted the batch, whatever its asks wait for.
+    pub(super) deadline: Instant,
+}
+
+/// How a delivery ended.
 #[derive(Debug)]
-pub(super) struct SharedRelayBody(ArcSwap<OnceCell<EncodedRelayBody>>);
-
-impl Default for SharedRelayBody {
-    fn default() -> Self {
-        Self(ArcSwap::from_pointee(OnceCell::new()))
-    }
+#[must_use = "the rows a delivery left have to be answered or moved on"]
+pub(super) enum DeliveryEnd {
+    /// The receiver admitted every row.
+    Admitted,
+    /// The receiver admitted the first `admitted_rows` rows and none of the others.
+    Undelivered {
+        admitted_rows: usize,
+        error: Report<RemoteDispatchError>,
+    },
 }
 
-/// The encoded body of a whole batch, beside what its rows decode into.
-#[derive(Debug, Clone)]
-pub(super) struct EncodedRelayBody {
-    pub(super) batch_ipc: ChargedBytes,
-    pub(super) decoded_bytes: u64,
+/// A delivery between two of its asks.
+struct DeliveryUnderWay<'a> {
+    dispatcher: &'a RemoteDispatcher,
+    delivery: OutboundDelivery<'a>,
+    cursor: RelaySliceCursor,
+    /// The channel position of the next ask.
+    position: RelayDelivery,
+    /// Gives that position back to the channel when the delivery ends without using it.
+    unused: UnusedRelayPosition<'a>,
+    /// Whether an ask under that position reached the receiver, which then gave it back.
+    given_back: bool,
+    attempts: RelaySendAttempts,
 }
 
-/// One batch on its way to one other node: its rows, and the encoded body it shares with the batch's
-/// other deliveries.
-///
-/// A delivery whose receiver asks for the batch in parts gives the body back first: a part waits for
-/// relay memory of its own, and deliveries that kept whole bodies through that wait could keep the
-/// memory from one another for good. The batch's next delivery encodes the body again.
-pub(super) struct OutboundRelayBody<'a> {
-    rows: &'a RuntimeRecordBatch,
-    shared: &'a SharedRelayBody,
-    /// The encoding this delivery carries.
-    carried: Option<StdArc<OnceCell<EncodedRelayBody>>>,
+/// Whether a delivery goes on after an ask.
+enum Progress {
+    GoesOn,
+    Delivered,
 }
 
-impl<'a> OutboundRelayBody<'a> {
-    pub(super) fn new(rows: &'a RuntimeRecordBatch, shared: &'a SharedRelayBody) -> Self {
-        Self {
-            rows,
-            shared,
-            carried: None,
-        }
+impl OutboundDelivery<'_> {
+    /// The error of a delivery whose channel or producer ended while it used `position`.
+    pub(super) fn evicted(&self, position: RelayDelivery) -> Report<RemoteDispatchError> {
+        Report::new(RemoteDispatchError::BranchEvicted {
+            target: self.node.clone(),
+            sequence: position.sequence,
+        })
     }
 
-    /// The batch's one encoded body, which the node of `dispatcher` shows among the deliveries it
-    /// holds.
-    ///
-    /// A relay delivery answers no waiting caller, so a full memory class or a held permit holds
-    /// the encoding back rather than failing the delivery.
-    pub(super) async fn encoded(
-        &mut self,
-        dispatcher: &RemoteDispatcher,
-    ) -> Result<EncodedRelayBody, Report<ArrowBodyError>> {
-        let encoding = self.shared.0.load_full();
-        let encoded = encoding
-            .get_or_try_init(|| async {
-                let batch_ipc = self.rows.encode_arrow_ipc(dispatcher.executor()).await?;
-                Ok::<_, Report<ArrowBodyError>>(EncodedRelayBody {
-                    batch_ipc: batch_ipc.held_as(&dispatcher.held_deliveries),
-                    decoded_bytes: batch_payload_bytes(self.rows.batch()),
-                })
-            })
-            .await?
-            .clone();
-        self.carried = Some(encoding);
-        Ok(encoded)
+    /// The error of a delivery whose admission bound passed.
+    fn bound_passed(&self) -> RemoteDispatchError {
+        RelaySendEnd::AdmissionBound.dispatch_error(self.node, self.batch.timing)
     }
 
-    /// Give back the encoded body the batch's next delivery would have shared. Another delivery that
-    /// carries it already keeps it until it ends, and one that encoded the batch anew keeps that.
-    pub(super) fn give_back(&mut self) {
-        if let Some(encoding) = self.carried.take() {
-            self.shared
-                .0
-                .compare_and_swap(&encoding, StdArc::new(OnceCell::new()));
+    fn receiver_left(&self) -> RemoteDispatchError {
+        RemoteDispatchError::TargetLeft {
+            target: self.node.clone(),
         }
     }
 }
 
 impl RemoteDispatcher {
-    /// The ordinary path sends the original shared body once. A refusal creates no receiver
-    /// attempt, so its sequence can carry a smaller prefix; accepted prefixes keep their ACKs. The
-    /// delivery holds no whole body once its receiver asked for the batch in parts.
-    pub(super) async fn dispatch_sliced_relay_payload(
-        &self,
-        node: &ClusterNodeName,
-        mut payload: RelayPayload,
-        outbound: &mut OutboundRelayBody<'_>,
-        channel: RelayDeliveryChannel<'_>,
-        deadline: Instant,
-        mut acknowledgements: Option<&mut PendingRemoteAckDelivery>,
-    ) -> Result<(), Report<RemoteDispatchError>> {
-        let batch = outbound.rows;
-        let mut unused_position = UnusedRelayPosition::new(channel.slot, payload.delivery);
+    /// Delivers a batch to one other node. The caller has the turn on the delivery's channel.
+    ///
+    /// The delivery asks for the whole batch first. A receiver that takes less at once gets the rows
+    /// in parts, each of which is an ask of its own with its own position on the channel, and the
+    /// rows it admitted stay admitted whatever becomes of the rest.
+    pub(super) async fn deliver(&self, delivery: OutboundDelivery<'_>) -> DeliveryEnd {
+        let mut under_way = DeliveryUnderWay::begin(self, delivery);
         #[cfg(feature = "testing")]
-        let _ = channel
+        delivery
+            .channel
             .while_producer_lives(
                 self.fault_injection
-                    .pause_relay_before_grant_if_armed(&payload.domain),
+                    .pause_relay_before_grant_if_armed(delivery.batch.domain),
             )
-            .await;
-        if channel.producer_ended() {
-            return Err(producer_evicted(node, payload.delivery.sequence));
-        }
-        unused_position.disarm();
-        match self
-            .dispatch_admitted_relay_payload(node, &mut payload, channel, deadline)
             .await
-        {
-            Ok(admitted) => {
-                #[cfg(feature = "testing")]
-                self.fault_injection.observe_capability_relay_admission(
-                    &payload.domain,
-                    node,
-                    batch.batch().num_rows(),
-                    payload.batch_ipc.len(),
-                );
-                if let Some(owner) = acknowledgements {
-                    owner.admit(admitted.receiver_run);
-                }
-                Ok(())
-            }
-            Err(error) => {
-                let RemoteDispatchError::ReceiveBounds { bounds, .. } = error.current_context()
-                else {
-                    return Err(error);
-                };
-                let mut cursor = RelaySliceCursor::new(batch.batch().num_rows());
-                cursor.refuse(*bounds);
-                let mut delivery = payload.delivery;
-                unused_position.retain(delivery);
-                if cursor.total_rows() == 0 {
-                    return Err(error);
-                }
-                drop(payload.batch_ipc);
-                outbound.give_back();
-                while cursor.admitted_rows() < cursor.total_rows() {
-                    nervix_primitives::task::consume_budget().await;
-                    if channel.producer_ended() {
-                        return Err(producer_evicted(node, delivery.sequence));
-                    }
-                    if Instant::now() >= deadline {
-                        return Err(Report::new(RemoteDispatchError::AdmissionTotalTimeout {
-                            target: node.clone(),
-                            timeout: payload.ack_timing.remote_relay_total_timeout,
-                        }));
-                    }
-                    let selected = batch
-                        .slice(cursor.admitted_rows(), cursor.part_rows())
-                        .change_context(RemoteDispatchError::Send {
-                            target: node.clone(),
-                        })?;
-                    let decoded = batch_payload_bytes(selected.batch());
-                    let bounds = cursor
-                        .receive_bounds()
-                        .assured("a sizing refusal supplied receive bounds");
-                    if decoded > bounds.relay_decoded_bytes.get() {
-                        if cursor.shrink() {
-                            continue;
-                        }
-                        #[cfg(feature = "testing")]
-                        self.fault_injection.observe_capability_relay_refusal(
-                            &payload.domain,
-                            node,
-                            delivery,
-                            batch.batch().num_rows(),
-                        );
-                        return Err(Report::new(RemoteDispatchError::RowAboveReceiveBounds {
-                            target: node.clone(),
-                        }));
-                    }
-                    // A relay delivery answers no waiting caller, so a full queue holds the
-                    // delivery back rather than failing it.
-                    let encoding = selected.encode_arrow_ipc(self.executor());
-                    let encoded = channel
-                        .while_producer_lives(encoding)
-                        .await
-                        .ok_or_else(|| producer_evicted(node, delivery.sequence))?
-                        .change_context(RemoteDispatchError::Send {
-                            target: node.clone(),
-                        })?
-                        .held_as(&self.held_deliveries);
-                    if u64::try_from(encoded.len()).assured("body length fits u64")
-                        > bounds.relay_batch_bytes.get()
-                    {
-                        if cursor.shrink() {
-                            continue;
-                        }
-                        #[cfg(feature = "testing")]
-                        self.fault_injection.observe_capability_relay_refusal(
-                            &payload.domain,
-                            node,
-                            delivery,
-                            batch.batch().num_rows(),
-                        );
-                        return Err(Report::new(RemoteDispatchError::RowAboveReceiveBounds {
-                            target: node.clone(),
-                        }));
-                    }
-                    let end = cursor
-                        .admitted_rows()
-                        .checked_add(cursor.part_rows())
-                        .assured("the selected range fits the batch");
-                    let mut part = RelayPayload {
-                        ack_timing: payload.ack_timing,
-                        delivery,
-                        decoded_bytes: decoded,
-                        route: payload
-                            .route
-                            .at_offset(cursor.admitted_rows().arch_into())
-                            .verified("the original relay position covers the whole batch"),
-                        domain: payload.domain.clone(),
-                        relay: payload.relay.clone(),
-                        unit: payload.unit,
-                        branch: payload.branch.clone(),
-                        batch_ipc: encoded,
-                        metadata: payload.metadata[cursor.admitted_rows()..end].to_vec(),
-                        acks: payload.acks[cursor.admitted_rows()..end].to_vec(),
-                        admission: None,
+            .discarded("the first ask finds a producer that ended meanwhile");
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            match under_way.ask_next().await {
+                Ok(Progress::GoesOn) => {}
+                Ok(Progress::Delivered) => return DeliveryEnd::Admitted,
+                Err(error) => {
+                    return DeliveryEnd::Undelivered {
+                        admitted_rows: under_way.cursor.admitted_rows(),
+                        error,
                     };
-                    unused_position.disarm();
-                    match self
-                        .dispatch_admitted_relay_payload(node, &mut part, channel, deadline)
-                        .await
-                    {
-                        Ok(admitted) => {
-                            #[cfg(feature = "testing")]
-                            self.fault_injection.observe_capability_relay_admission(
-                                &payload.domain,
-                                node,
-                                cursor.part_rows(),
-                                part.batch_ipc.len(),
-                            );
-                            cursor.admit();
-                            if let Some(owner) = acknowledgements.as_mut() {
-                                owner.admit_prefix(cursor.admitted_rows(), admitted.receiver_run);
-                            }
-                            if cursor.admitted_rows() < cursor.total_rows() {
-                                delivery =
-                                    channel.slot.next_delivery_with_policy(payload.ack_timing);
-                                unused_position.retain(delivery);
-                            }
-                        }
-                        Err(error) => {
-                            if let RemoteDispatchError::ReceiveBounds { bounds, .. } =
-                                error.current_context()
-                            {
-                                delivery = part.delivery;
-                                unused_position.retain(delivery);
-                                cursor.refuse(*bounds);
-                            } else {
-                                return Err(error);
-                            }
-                        }
-                    }
                 }
-                Ok(())
             }
         }
     }
 }
 
-fn producer_evicted(node: &ClusterNodeName, sequence: u64) -> Report<RemoteDispatchError> {
-    Report::new(RemoteDispatchError::BranchEvicted {
-        target: node.clone(),
-        sequence,
-    })
+impl<'a> DeliveryUnderWay<'a> {
+    fn begin(dispatcher: &'a RemoteDispatcher, delivery: OutboundDelivery<'a>) -> Self {
+        let OutboundDelivery {
+            batch,
+            channel,
+            deadline,
+            ..
+        } = delivery;
+        let position = channel.slot.next_delivery_with_policy(batch.timing);
+        Self {
+            dispatcher,
+            delivery,
+            cursor: RelaySliceCursor::new(batch.records.batch.batch().num_rows()),
+            position,
+            unused: UnusedRelayPosition::new(channel.slot, position),
+            given_back: false,
+            attempts: RelaySendAttempts::new(deadline, batch.timing),
+        }
+    }
+
+    /// Asks the receiver to take the next rows, and settles what the delivery does after that.
+    async fn ask_next(&mut self) -> Result<Progress, Report<RemoteDispatchError>> {
+        if self.delivery.channel.is_cancelled() {
+            return Err(self.delivery.evicted(self.position));
+        }
+        if Instant::now() >= self.delivery.deadline {
+            return Err(Report::new(self.delivery.bound_passed()));
+        }
+        let asked = self.select()?;
+        let prepared = match self.prepare(&asked).await {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let too_large = matches!(
+                    error.current_context(),
+                    RemoteDispatchError::ExceedsRelayMemory { .. }
+                );
+                if too_large && self.cursor.shrink() {
+                    return Ok(Progress::GoesOn);
+                }
+                return Err(error);
+            }
+        };
+        let body_bytes = prepared.body_bytes();
+        if let Some(bounds) = self.cursor.receive_bounds()
+            && u64::try_from(body_bytes).assured("the length of a body in memory fits in u64")
+                > bounds.relay_batch_bytes.get()
+        {
+            prepared.take_back();
+            self.cut()?;
+            return Ok(Progress::GoesOn);
+        }
+        // The ask has the position from here on.
+        self.unused.disarm();
+        let end = self
+            .dispatcher
+            .ask_receiver(&self.delivery, self.position, prepared, &mut self.attempts)
+            .await;
+        match end {
+            AskEnd::Admitted => {
+                #[cfg(feature = "testing")]
+                self.dispatcher
+                    .fault_injection
+                    .observe_capability_relay_admission(
+                        self.delivery.batch.domain,
+                        self.delivery.node,
+                        asked.count(),
+                        body_bytes,
+                    );
+                self.cursor.admit();
+                if self.cursor.admitted_rows() == self.cursor.total_rows() {
+                    return Ok(Progress::Delivered);
+                }
+                self.next_position();
+                self.attempts =
+                    RelaySendAttempts::new(self.delivery.deadline, self.delivery.batch.timing);
+                Ok(Progress::GoesOn)
+            }
+            AskEnd::Smaller { bounds, error } => {
+                self.unused.retain(self.position);
+                self.given_back = true;
+                if self.cursor.total_rows() == 0 {
+                    return Err(error);
+                }
+                self.cursor.refuse(bounds);
+                // The bounds describe the encoded batch and its rows once decoded. A receiver that
+                // refuses rows within both has no room for what it keeps beside them, so every
+                // refusal asks for fewer.
+                self.cut()?;
+                Ok(Progress::GoesOn)
+            }
+            AskEnd::HeldBack { failure, error } => {
+                self.unused.retain(self.position);
+                if let RelaySendFailure::Refused(_) = failure {
+                    self.given_back = true;
+                }
+                self.wait_to_ask_again(failure, error).await?;
+                Ok(Progress::GoesOn)
+            }
+            AskEnd::PositionEnded(error) => {
+                // The receiver made this position terminal before it admitted the rows. They go on
+                // under the same turn on the channel, at its next position.
+                self.given_back = true;
+                self.wait_to_ask_again(RelaySendFailure::Transport, error)
+                    .await?;
+                self.next_position();
+                Ok(Progress::GoesOn)
+            }
+            AskEnd::ChannelUnopened(error) => {
+                if self.position.sequence == 0 {
+                    return Err(error);
+                }
+                // No run admitted the rows: none took their body without refusing it. A fresh
+                // channel starts at zero, which every run opens.
+                Err::<(), _>(error).discarded(
+                    "the channel its receiver never opened admitted nothing, and the ask on a \
+                     fresh channel supplies the outcome",
+                );
+                self.delivery.channel.slot.reopen_delivery_channel();
+                self.next_position();
+                Ok(Progress::GoesOn)
+            }
+            AskEnd::Unsent(error) => {
+                self.unused.retain(self.position);
+                Err(self.nothing_taken(error))
+            }
+            AskEnd::Ended(error) => Err(error),
+        }
+    }
+
+    /// The rows the next ask names, as many as the receiver is known to take at once.
+    fn select(&mut self) -> Result<AskedRows, Report<RemoteDispatchError>> {
+        loop {
+            let asked = AskedRows::of(
+                &self.delivery.batch,
+                self.cursor.admitted_rows(),
+                self.cursor.part_rows(),
+            );
+            let Some(bounds) = self.cursor.receive_bounds() else {
+                return Ok(asked);
+            };
+            if asked.decoded_bytes() <= bounds.relay_decoded_bytes.get() {
+                return Ok(asked);
+            }
+            self.cut()?;
+        }
+    }
+
+    /// Names fewer rows from the next ask on. A single row that its receiver does not take cannot be
+    /// delivered.
+    fn cut(&mut self) -> Result<(), Report<RemoteDispatchError>> {
+        if self.cursor.shrink() {
+            return Ok(());
+        }
+        #[cfg(feature = "testing")]
+        self.dispatcher
+            .fault_injection
+            .observe_capability_relay_refusal(
+                self.delivery.batch.domain,
+                self.delivery.node,
+                self.position,
+                self.cursor.total_rows(),
+            );
+        Err(Report::new(RemoteDispatchError::RowAboveReceiveBounds {
+            target: self.delivery.node.clone(),
+        }))
+    }
+
+    /// Prepares the ask for the rows `asked`, for as long as the delivery can go on.
+    async fn prepare(&self, asked: &AskedRows) -> Result<PreparedAsk, Report<RemoteDispatchError>> {
+        let OutboundDelivery {
+            node,
+            batch,
+            channel,
+            deadline,
+        } = &self.delivery;
+        nervix_primitives::select! {
+            biased;
+            () = channel.cancelled() => Err(self.delivery.evicted(self.position)),
+            () = self.dispatcher.interconnect.target_left(node) => {
+                Err(self.nothing_taken(Report::new(self.delivery.receiver_left())))
+            }
+            prepared = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", nervix_primitives::time::timeout_at(
+                *deadline,
+                self.dispatcher.prepare_ask(node, batch, asked, self.position),
+            )) => match prepared {
+                Ok(prepared) => prepared,
+                Err(_) => Err(Report::new(self.delivery.bound_passed())),
+            },
+        }
+    }
+
+    /// Waits before the receiver is asked again after an ask that ended with `error`. It fails when
+    /// the delivery cannot go on.
+    async fn wait_to_ask_again(
+        &mut self,
+        failure: RelaySendFailure,
+        error: Report<RemoteDispatchError>,
+    ) -> Result<(), Report<RemoteDispatchError>> {
+        let OutboundDelivery {
+            node,
+            batch,
+            channel,
+            ..
+        } = self.delivery;
+        let retry_at = match self.attempts.after_failure(failure, Instant::now()) {
+            RelaySendStep::RetryAt(retry_at) => retry_at,
+            RelaySendStep::End(end) => {
+                return Err(error.change_context(end.dispatch_error(node, batch.timing)));
+            }
+        };
+        match self.dispatcher.hold_back(node, channel, retry_at).await {
+            HeldBackEnd::AskAgain => Ok(()),
+            HeldBackEnd::ReceiverLeft => {
+                Err(self.nothing_taken(error.change_context(self.delivery.receiver_left())))
+            }
+            HeldBackEnd::ChannelEnded => {
+                Err(error.change_context(RemoteDispatchError::BranchEvicted {
+                    target: node.clone(),
+                    sequence: self.position.sequence,
+                }))
+            }
+        }
+    }
+
+    /// The delivery goes on at the channel's next position.
+    fn next_position(&mut self) {
+        self.position = self
+            .delivery
+            .channel
+            .slot
+            .next_delivery_with_policy(self.delivery.batch.timing);
+        self.unused.retain(self.position);
+        self.given_back = false;
+    }
+
+    /// The error of a delivery that ended with `error` while its receiver held nothing of the rows
+    /// still to be admitted. An eviction says so itself, and a bound that passed ends the delivery
+    /// wherever it was, so each stays the reason.
+    fn nothing_taken(&self, error: Report<RemoteDispatchError>) -> Report<RemoteDispatchError> {
+        if let RemoteDispatchError::BranchEvicted { .. }
+        | RemoteDispatchError::AdmissionTotalTimeout { .. } = error.current_context()
+        {
+            return error;
+        }
+        let target = self.delivery.node.clone();
+        let sequence = self.position.sequence;
+        error.change_context(if self.given_back {
+            RemoteDispatchError::Unadmitted { target, sequence }
+        } else {
+            RemoteDispatchError::Unreached { target, sequence }
+        })
+    }
 }
 
 #[cfg(test)]

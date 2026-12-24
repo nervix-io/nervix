@@ -5,8 +5,8 @@
 //! - **Owns.** The run that delivers one branch's batches to one other node, one after another, and
 //!   what becomes of the rows the other node did not take.
 //! - **Depends on.** The relay's part, which queues the batches and moves them on when their readers
-//!   move, the encoded body that a batch's deliveries share, and the remote dispatcher, which says
-//!   whether a delivery reached its receiver.
+//!   move, and the remote dispatcher, which delivers a batch and says how many of its rows the other
+//!   node admitted.
 //! - **Must not know.** How a batch got into the relay, who reads it on the other node, or placement
 //!   policy.
 //!
@@ -26,17 +26,16 @@
     )
 )]
 
-use error_stack::ResultExt as _;
 use nervix_interconnect::{RelayPayloadRoute, RoutedReader, RoutedRelayBatch, SessionHandOver};
 
 use super::{
+    relay_ask::{OutboundBatch, OutboundShares},
     relay_boundary::{DepartedReceiverWait, RelayDeliveryChannel},
     relay_part::{
         Forward, ForwardedBatch, NextForward, PartUse, Recipients, RelayEnd, RelayPart, RunsToStart,
     },
-    relay_payload::OutboundBatch,
-    relay_slicing::OutboundRelayBody,
-    remote_dispatch::{RemoteAckStorage, RemoteDispatchError},
+    relay_slicing::{DeliveryEnd, OutboundDelivery},
+    remote_dispatch::RemoteDispatchError,
     *,
 };
 
@@ -200,78 +199,37 @@ impl ForwardRun {
         let Some(_turn) = slot.lock_for_delivery().await else {
             return Some(batch);
         };
-        // The records are stored before the body is encoded, so a delivery that waits for room to
-        // store them holds no encoded body meanwhile.
         let timing = self.dispatcher.registry.timing();
         let deadline = self.dispatcher.delivery_deadline(timing);
         let shares = match batch.recipients.mode() {
-            AckMode::Attached => records.acks.clone(),
-            AckMode::Detached => vec![AckSet::empty(); records.acks.len()],
+            AckMode::Attached => OutboundShares::Own(&records.acks),
+            AckMode::Detached => OutboundShares::Unanswered,
         };
-        let storage = self
+        let end = self
             .dispatcher
-            .store_pending_acks(&self.target, shares, deadline, timing, channel.cancelled())
-            .await;
-        let mut remote_acks = match storage {
-            Ok(RemoteAckStorage::Stored(remote_acks)) => remote_acks,
-            // The shares the delivery handed over are the batch's own, which goes back with them.
-            Ok(RemoteAckStorage::Cancelled { .. }) => return Some(batch),
-            Err(error) => {
-                self.fail(&batch, 0, &error);
-                return None;
-            }
-        };
-        let mut outbound = OutboundRelayBody::new(&records.batch, &batch.body);
-        let encoded = nervix_primitives::select! {
-            biased;
-            () = channel.cancelled() => None,
-            encoded = outbound.encoded(&self.dispatcher) => Some(encoded),
-        };
-        let encoded = match encoded {
-            Some(Ok(encoded)) => encoded,
-            Some(Err(error)) => {
-                remote_acks.withdraw_unadmitted();
-                let error = error.change_context(RelayRefusal::RemoteEncoding);
-                self.fail(&batch, 0, &error);
-                return None;
-            }
-            None => {
-                remote_acks.withdraw_unadmitted();
-                return Some(batch);
-            }
-        };
-        let payload = OutboundBatch {
-            domain: &self.domain,
-            relay: &self.relay,
-            part: self.part.part(),
-            batch: records,
-            batch_ipc: encoded.batch_ipc,
-            decoded_bytes: encoded.decoded_bytes,
-            route,
-            delivery: slot.next_delivery_with_policy(remote_acks.timing()),
-            ack_timing: remote_acks.timing(),
-            acks: remote_acks.registrations().to_vec(),
-        }
-        .into_payload();
-        let sent = self
-            .dispatcher
-            .dispatch_sliced_relay_payload(
-                &self.target,
-                payload,
-                &mut outbound,
+            .deliver(OutboundDelivery {
+                node: &self.target,
+                batch: OutboundBatch {
+                    domain: &self.domain,
+                    relay: &self.relay,
+                    part: self.part.part(),
+                    records,
+                    route: &route,
+                    shares,
+                    body: &batch.body,
+                    timing,
+                },
                 channel,
                 deadline,
-                Some(&mut remote_acks),
-            )
+            })
             .await;
-        let Err(error) = sent else {
+        let DeliveryEnd::Undelivered {
+            admitted_rows: admitted,
+            error,
+        } = end
+        else {
             return None;
         };
-        // What the other node did not take waits for its next delivery or for that node's return,
-        // and holds no encoded body meanwhile.
-        outbound.give_back();
-        let admitted = remote_acks.admitted_rows();
-        remote_acks.withdraw_unadmitted();
         match self
             .left_over(&batch.recipients, error, channel, deadline)
             .await
@@ -312,8 +270,8 @@ impl ForwardRun {
         if !RemoteDispatchError::receiver_left(&error) {
             return LeftOver::Fails(error);
         }
-        // The other node left the cluster before anything of the delivery reached it. The routes
-        // that name another node for its readers are on their way, or it comes back.
+        // The other node left the cluster and holds nothing of these rows. The routes that name
+        // another node for its readers are on their way, or it comes back.
         match self
             .dispatcher
             .wait_for_departed_receiver(&self.target, channel, deadline)
@@ -341,7 +299,7 @@ impl ForwardRun {
 
     /// Answers the rows after the first `admitted` as not processed, because their delivery failed
     /// with `error`.
-    fn fail<C>(&self, batch: &ForwardedBatch, admitted: usize, error: &Report<C>) {
+    fn fail(&self, batch: &ForwardedBatch, admitted: usize, error: &Report<RemoteDispatchError>) {
         let records = batch.stored.batch();
         warn!(
             domain = self.domain.as_str(),

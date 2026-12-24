@@ -43,11 +43,11 @@ use nervix_relay_channel::{Place, Places, PlacesClosed, PlacesUsage, Reserved, T
 
 use super::{
     parametrizer_partition::BranchStanding,
+    relay_ask::SharedRelayBody,
     relay_boundary::RELAY_BUFFER_DIRECTION_CONCRETE,
     relay_held_messages::RelayMessageHold,
     relay_readers::{SessionInbox, SessionShare, StoredBatch, UnreadBatch},
     relay_sending::{NotEntered, Sender},
-    relay_slicing::SharedRelayBody,
     relay_transit::RelayTransitStay,
     relay_unit::{OwnedUnitMetrics, OwnerRoute, RelayUnit, RemoteReaders, RemoteRoute},
     *,

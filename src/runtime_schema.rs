@@ -113,7 +113,8 @@ mod syslog;
 mod transforming_codec_properties;
 
 pub(crate) use arrow_body::{
-    ArrowBodyError, SNAPSHOT_SECTION_KEPT_BYTES_PER_ENCODED_BYTE, SectionDecoding, SectionEncoding,
+    ArrowBodyError, RelayBodyWriter, SNAPSHOT_SECTION_KEPT_BYTES_PER_ENCODED_BYTE, SectionDecoding,
+    SectionEncoding,
 };
 #[cfg(test)]
 pub(crate) use arrow_body::{granted_relay_body, write_ipc_stream};

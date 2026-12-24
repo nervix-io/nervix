@@ -1,0 +1,797 @@
+//! One question to another node whether it takes some rows of a relay batch, prepared whole.
+//!
+//! Layer: data plane.
+//!
+//! - **Owns.** Everything that one ask holds until its receiver decided it, the order in which the
+//!   ask takes it, and that it goes back whole: the places its answers come back to, its turn
+//!   towards the receiver, and the relay memory of its records, its encoded batch and its encoded
+//!   request. How a batch is described on its way between nodes, which is the same on its way to the
+//!   relay's owner and to the relay's readers. The encoded batch that asks of one batch share.
+//! - **Depends on.** The registry of remote acknowledgements, the transport's turns and its encoded
+//!   asks, the writer of relay bodies, execution admission, and the part of the relay that the batch
+//!   belongs to.
+//! - **Must not know.** What the receiver answered, how many rows it takes at once, when a delivery
+//!   asks again, or what becomes of rows that nobody took.
+//!
+//! An ask takes relay memory in one charge, as the last thing it waits for, and holds none while it
+//! waits. Whoever holds relay memory for a delivery therefore waits only for the receiver's streams
+//! and its answer, and never for memory, a place or a turn that another delivery holds.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
+)]
+#![cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "every batch that goes to another node is asked for at least once"
+    )
+)]
+
+use std::mem::size_of;
+
+use arrow_buffer::BooleanBuffer;
+use error_stack::ResultExt as _;
+use nervix_execution::{
+    AdmissionError, Attempt, Cancellation, CpuForm, CpuSemaphore, GrownBeside, HeldLine,
+    MemoryClass, Reservation,
+};
+use nervix_interconnect::{
+    RelayAsk, RelayAskWriter, RelayDelivery, RelayMetadata, RelayPayloadBranch, RelayPayloadRoute,
+    RelayTurn,
+};
+use nervix_models::RemoteAckTiming;
+use nervix_primitives::sync::{Mutex, MutexGuard, StdWeak, blocking::OnceLock};
+
+use super::{
+    relay_part::RelayPart,
+    remote_ack_owner::ReservedPosition,
+    remote_dispatch::{RelayAdmissionUpdate, RemoteDispatchError},
+    *,
+};
+use crate::runtime_schema::{RelayBodyWriter, batch_payload_bytes};
+
+/// One batch on its way to one other node.
+#[derive(Clone, Copy)]
+pub(super) struct OutboundBatch<'a> {
+    pub(super) domain: &'a DomainName,
+    pub(super) relay: &'a RelayName,
+    /// The part of this node that the batch belongs to.
+    pub(super) part: &'a RelayPart,
+    pub(super) records: &'a RelayRecordBatch,
+    pub(super) route: &'a RelayPayloadRoute,
+    pub(super) shares: OutboundShares<'a>,
+    /// What the batch's deliveries to several nodes share.
+    pub(super) body: &'a SharedRelayBody,
+    /// The policy the delivery captured as it started.
+    pub(super) timing: RemoteAckTiming,
+}
+
+/// Who waits for an answer to the rows of a batch, and what stands for that in this node's registry
+/// while a receiver has the rows.
+#[derive(Clone, Copy)]
+pub(super) enum OutboundShares<'a> {
+    /// The batch's own shares. The receiver's answer resolves them.
+    Own(&'a [AckSet]),
+    /// One further share of each row. The batch's sender keeps the batch's own.
+    Forwarded(&'a [AckSet]),
+    /// Nobody waits for an answer.
+    Unanswered,
+}
+
+/// The rows of a batch that one ask names.
+pub(super) struct AskedRows {
+    /// The first of them in the batch.
+    first: usize,
+    rows: Arc<RuntimeRecordBatch>,
+    /// What the rows take once they are decoded.
+    decoded_bytes: u64,
+    /// Whether these are all rows of the batch, whose encoded form its deliveries share.
+    whole: bool,
+}
+
+/// What the deliveries of one batch share while they take its rows whole.
+///
+/// The encoded batch lives as long as an ask has it, so deliveries that overlap carry one
+/// allocation. A delivery that asks after the others ended encodes the batch again: a batch that
+/// waits in the queue of a slow node holds its rows there and nothing beside them.
+#[derive(Debug)]
+pub(super) struct SharedRelayBody {
+    /// An ask that is being prepared holds this, so the next one finds what it wrote.
+    encoded: Mutex<StdWeak<ChargedBytes>>,
+    decoded_bytes: OnceLock<u64>,
+}
+
+/// An ask that can be sent, with everything that is its own until its receiver decided it.
+#[must_use = "a prepared ask holds its receiver's turn and relay memory"]
+pub(super) struct PreparedAsk {
+    ask: RelayAsk,
+    /// Keeps the encoded batch where the batch's other deliveries find it.
+    body: StdArc<ChargedBytes>,
+    _turn: RelayTurn,
+    undecided: UndecidedAsk,
+}
+
+/// What an ask keeps on this node once its receiver has the rows, until the receiver decided it.
+#[must_use = "an undecided ask ends with its receiver's decision"]
+pub(super) struct UndecidedAsk {
+    /// `None` when nobody waits for an answer to the rows.
+    pub(super) records: Option<WaitingRecords>,
+    pub(super) admission: PendingAdmission,
+}
+
+/// The records of an ask's rows, which wait in this node's registry for the receiver's answers.
+///
+/// They are the ask's until its receiver decided it. An ask that ends without a decision, as its
+/// delivery is dropped in the middle of it, answers them as not processed.
+pub(super) struct WaitingRecords {
+    registry: Arc<RemoteDispatchRegistry>,
+    /// The identities of the ask's rows, in their order. A row nobody waits for holds nothing under
+    /// its own.
+    rows: std::ops::Range<u64>,
+    /// Whether the records hold shares beside the batch's own.
+    forwarded: bool,
+    decided: bool,
+}
+
+/// Where the receiver's decision about an ask arrives, for as long as somebody waits for it.
+pub(super) struct PendingAdmission {
+    registry: Arc<RemoteDispatchRegistry>,
+    id: u64,
+    updates: watch::Receiver<RelayAdmissionUpdate>,
+}
+
+/// The relay memory an ask takes while it is written, by what takes it.
+#[derive(Debug, Clone, Copy)]
+struct AskNeed {
+    /// The description of the rows before it is encoded.
+    description: u64,
+    /// The encoded request.
+    request: u64,
+    /// The encoded batch, unless another ask has it already.
+    body: u64,
+}
+
+/// An ask before it is written.
+struct AskContent {
+    /// The description of the batch. Its rows are described only while an attempt writes them.
+    described: RelayMetadata,
+    parts: AskParts,
+}
+
+/// What an ask is written from, beside its description.
+struct AskParts {
+    target: ClusterNodeName,
+    delivery: RelayDelivery,
+    rows: Arc<RuntimeRecordBatch>,
+    watermarks: RecordMetadataColumns,
+    /// `None` when nobody waits for an answer to the rows.
+    answers: Option<AwaitedAnswers>,
+    /// The encoded batch, if another ask of it still has it by the time this one is written.
+    encoded: StdWeak<ChargedBytes>,
+    bodies: RelayBodyWriter,
+    requests: RelayAskWriter,
+    /// The node's line for deliveries between nodes, in which an encoded batch shows.
+    held: HeldLine,
+    need: AskNeed,
+}
+
+/// Which rows of an ask wait for an answer, and where the answers go.
+struct AwaitedAnswers {
+    /// The identity of the ask's first row. The others follow it in their order.
+    first: u64,
+    /// One bit for each row.
+    waiting: BooleanBuffer,
+    registrar: ClusterNodeIdentity,
+}
+
+/// Rows whose answers somebody waits for.
+#[derive(Clone, Copy)]
+struct AnsweredRows<'a> {
+    /// The share of each row.
+    shares: &'a [AckSet],
+    /// Whether the registry holds a further share of each row, because the batch's sender keeps the
+    /// batch's own.
+    forwarded: bool,
+}
+
+/// The place in which the records of an ask's rows are going to wait.
+struct RecordsPlace<'a> {
+    rows: AnsweredRows<'a>,
+    position: ReservedPosition<'a>,
+    /// The relay memory the records take.
+    bytes: u64,
+}
+
+/// A written ask.
+struct WrittenAsk {
+    ask: RelayAsk,
+    body: StdArc<ChargedBytes>,
+}
+
+impl<'a> OutboundShares<'a> {
+    /// The rows `rows` of the batch with what waits for their answers, unless nobody does.
+    fn answered(self, rows: std::ops::Range<usize>) -> Option<AnsweredRows<'a>> {
+        match self {
+            Self::Own(shares) => Some(AnsweredRows {
+                shares: &shares[rows],
+                forwarded: false,
+            }),
+            Self::Forwarded(shares) => Some(AnsweredRows {
+                shares: &shares[rows],
+                forwarded: true,
+            }),
+            Self::Unanswered => None,
+        }
+    }
+}
+
+impl RecordsPlace<'_> {
+    /// Which rows wait for an answer, and where `registrar` waits for it.
+    fn awaited(&self, registrar: ClusterNodeIdentity) -> AwaitedAnswers {
+        let shares = self.rows.shares;
+        AwaitedAnswers {
+            first: self.position.id(),
+            waiting: BooleanBuffer::collect_bool(shares.len(), |row| !shares[row].is_empty()),
+            registrar,
+        }
+    }
+
+    /// Stores the records of the rows, whose answers `receiver` sends, under the charge `memory`
+    /// that was taken for them.
+    fn store(
+        self,
+        registry: &Arc<RemoteDispatchRegistry>,
+        receiver: &ClusterNodeName,
+        memory: Reservation,
+        timing: RemoteAckTiming,
+    ) -> error_stack::Result<WaitingRecords, RemoteDispatchError> {
+        let Self { rows, position, .. } = self;
+        let AnsweredRows { shares, forwarded } = rows;
+        let identities = position.id()..position.row_id(shares.len());
+        if forwarded {
+            let shares = shares.iter().map(AckSet::attached);
+            position.store_records(receiver, shares, memory, timing, Instant::now)?;
+        } else {
+            let shares = shares.iter().cloned();
+            position.store_records(receiver, shares, memory, timing, Instant::now)?;
+        }
+        Ok(WaitingRecords {
+            registry: registry.clone(),
+            rows: identities,
+            forwarded,
+            decided: false,
+        })
+    }
+}
+
+impl AskedRows {
+    /// The `count` rows of `batch` from `first` on.
+    pub(super) fn of(batch: &OutboundBatch<'_>, first: usize, count: usize) -> Self {
+        let all = &batch.records.batch;
+        if count == all.batch().num_rows() {
+            return Self {
+                first,
+                rows: all.clone(),
+                decoded_bytes: batch.body.decoded_bytes(all),
+                whole: true,
+            };
+        }
+        let rows = all
+            .slice(first, count)
+            .verified("the caller names rows of this batch");
+        let decoded_bytes = batch_payload_bytes(rows.batch());
+        Self {
+            first,
+            rows: Arc::new(rows),
+            decoded_bytes,
+            whole: false,
+        }
+    }
+
+    /// What the rows take once they are decoded.
+    pub(super) fn decoded_bytes(&self) -> u64 {
+        self.decoded_bytes
+    }
+
+    pub(super) fn count(&self) -> usize {
+        self.rows.batch().num_rows()
+    }
+
+    fn range(&self) -> std::ops::Range<usize> {
+        let end = self
+            .first
+            .checked_add(self.count())
+            .verified("the rows were taken from their batch");
+        self.first..end
+    }
+}
+
+impl Default for SharedRelayBody {
+    fn default() -> Self {
+        Self {
+            encoded: Mutex::new(StdWeak::new()),
+            decoded_bytes: OnceLock::new(),
+        }
+    }
+}
+
+impl SharedRelayBody {
+    /// What all rows of `batch`, the batch this belongs to, take once they are decoded. The first
+    /// delivery measures it for all of them.
+    fn decoded_bytes(&self, batch: &RuntimeRecordBatch) -> u64 {
+        *self
+            .decoded_bytes
+            .get_or_init(|| batch_payload_bytes(batch.batch()))
+    }
+
+    /// The encoded batch as the last ask left it, for the ask that is prepared next.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "deliveries of one batch that overlap encode it once",
+            key = "one batch on its way to other nodes",
+            bound = "the admission bound of the delivery that prepares its ask, which writes the \
+                     batch once and then lets go"
+        )
+    )]
+    async fn for_next_ask(&self) -> MutexGuard<'_, StdWeak<ChargedBytes>> {
+        self.encoded.lock().await
+    }
+}
+
+impl AskNeed {
+    /// Everything the ask takes at once, when another ask `has_body` or when this one writes it.
+    fn charge(self, has_body: bool) -> u64 {
+        let written = if has_body { 0 } else { self.body };
+        self.description
+            .checked_add(self.request)
+            .and_then(|described| described.checked_add(written))
+            .assured("the description and the encoded form of one batch in memory fit in u64")
+    }
+}
+
+impl AwaitedAnswers {
+    /// Where each row's answer goes, in the order of the rows.
+    fn registrations(&self) -> Vec<Option<RemoteAckRegistration>> {
+        let mut registrations = Vec::with_capacity(self.waiting.len());
+        for (row, waits) in self.waiting.iter().enumerate() {
+            if !waits {
+                registrations.push(None);
+                continue;
+            }
+            let row: u64 = row.arch_into();
+            registrations.push(Some(RemoteAckRegistration {
+                ack_id: self
+                    .first
+                    .checked_add(row)
+                    .assured("the identity of a delivery leaves room for its rows"),
+                registrar: self.registrar.clone(),
+            }));
+        }
+        registrations
+    }
+}
+
+impl AskParts {
+    fn failed<C>(&self, failure: Report<C>) -> Report<RemoteDispatchError> {
+        failure.change_context(RemoteDispatchError::Encoding {
+            target: self.target.clone(),
+        })
+    }
+}
+
+impl AskContent {
+    /// One attempt at writing the ask under `charge`. An attempt without room for it lets go of
+    /// everything it wrote and says how much the whole ask needs.
+    fn write(
+        self,
+        charge: Reservation,
+        cancellation: &Cancellation,
+    ) -> Attempt<Result<WrittenAsk, Report<RemoteDispatchError>>, Self> {
+        let Self {
+            mut described,
+            mut parts,
+        } = self;
+        if let Err(cancelled) = cancellation.check() {
+            return Attempt::Finished(Err(parts.failed(Report::new(cancelled))));
+        }
+        let shared = parts.encoded.upgrade();
+        let needed = parts.need.charge(shared.is_some());
+        if charge.bytes() < needed {
+            // The ask that had the encoded batch is over by now, so this one writes it.
+            return Attempt::Short {
+                input: Self { described, parts },
+                needed,
+            };
+        }
+        let (description, charge) = charge
+            .split(parts.need.description)
+            .verified("the charge was compared with everything the ask needs");
+        let (request, body) = match shared {
+            Some(body) => (charge, body),
+            None => {
+                let (request, charge) = charge
+                    .split(parts.need.request)
+                    .verified("the charge was compared with everything the ask needs");
+                match parts.bodies.write(&parts.rows, charge) {
+                    Attempt::Finished(Ok(body)) => {
+                        (request, StdArc::new(body.held_as(&parts.held)))
+                    }
+                    Attempt::Finished(Err(error)) => {
+                        return Attempt::Finished(Err(parts.failed(error)));
+                    }
+                    Attempt::Short { input: (), needed } => {
+                        parts.need.body = needed;
+                        let needed = parts.need.charge(false);
+                        return Attempt::Short {
+                            input: Self { described, parts },
+                            needed,
+                        };
+                    }
+                }
+            }
+        };
+        if let Err(cancelled) = cancellation.check() {
+            return Attempt::Finished(Err(parts.failed(Report::new(cancelled))));
+        }
+        described.metadata = parts.watermarks.to_remote();
+        described.acks = match &parts.answers {
+            Some(answers) => answers.registrations(),
+            None => vec![None; parts.rows.batch().num_rows()],
+        };
+        let written = parts.requests.write(
+            parts.delivery,
+            described,
+            (*body).clone(),
+            request,
+            cancellation,
+        );
+        // The description of the rows is encoded by now, or goes with this attempt.
+        match written {
+            Attempt::Finished(Ok(ask)) => {
+                drop(description);
+                Attempt::Finished(Ok(WrittenAsk { ask, body }))
+            }
+            Attempt::Finished(Err(error)) => Attempt::Finished(Err(parts.failed(error))),
+            Attempt::Short {
+                input: mut described,
+                needed,
+            } => {
+                described.metadata = Vec::new();
+                described.acks = Vec::new();
+                drop(description);
+                parts.need.request = needed;
+                // Another ask may have the encoded batch by the time this one is written again.
+                let needed = parts.need.charge(false);
+                Attempt::Short {
+                    input: Self { described, parts },
+                    needed,
+                }
+            }
+        }
+    }
+}
+
+impl WaitingRecords {
+    /// The receiver's run with process epoch `receiver_run` admitted the rows, which wait for that
+    /// run's answers from now on.
+    pub(super) fn admitted(mut self, receiver_run: u64) {
+        for row in self.rows.clone() {
+            self.registry.admit_ack(row, receiver_run);
+        }
+        self.decided = true;
+    }
+
+    /// Takes the records back without an answer, because the receiver did not take their rows. The
+    /// batch's own shares stay with whoever has the batch.
+    pub(super) fn take_back(mut self) {
+        for row in self.rows.clone() {
+            if self.forwarded {
+                self.registry.release_ack(row);
+            } else {
+                self.registry.clear_ack(row);
+            }
+        }
+        self.decided = true;
+    }
+}
+
+impl Drop for WaitingRecords {
+    fn drop(&mut self) {
+        if self.decided {
+            return;
+        }
+        for row in self.rows.clone() {
+            self.registry.resolve_ack(
+                row,
+                AckOutcome::NoAck("remote delivery ended before admission".to_string()),
+            );
+        }
+    }
+}
+
+impl PendingAdmission {
+    pub(super) fn updates(&self) -> watch::Receiver<RelayAdmissionUpdate> {
+        self.updates.clone()
+    }
+}
+
+impl Drop for PendingAdmission {
+    fn drop(&mut self) {
+        self.registry.clear_ack(self.id);
+    }
+}
+
+impl UndecidedAsk {
+    fn take_back(self) {
+        if let Some(records) = self.records {
+            records.take_back();
+        }
+    }
+}
+
+impl PreparedAsk {
+    pub(super) fn ask(&self) -> &RelayAsk {
+        &self.ask
+    }
+
+    /// How long the encoded batch is.
+    pub(super) fn body_bytes(&self) -> usize {
+        self.body.len()
+    }
+
+    /// The receiver has the whole ask. What only the sending needed goes back.
+    pub(super) fn taken(self) -> UndecidedAsk {
+        self.undecided
+    }
+
+    /// The receiver holds nothing of the ask, so everything goes back, and the rows are as they were
+    /// before it.
+    pub(super) fn take_back(self) {
+        self.undecided.take_back();
+    }
+}
+
+impl RemoteDispatcher {
+    /// Prepares the ask for `node` to take the rows `asked` of `batch` under the channel position
+    /// `delivery`.
+    ///
+    /// The ask waits for what it needs in one order. First comes the place its records will wait
+    /// in, because the answers to them can take as long as their graph does: deliveries that wait
+    /// for such a place then hold no turn that a delivery without acknowledgements could use. Next
+    /// comes the turn towards the receiver, so a receiver that takes nothing ties up no more on this
+    /// node than its own turns. The place for the receiver's decision follows. Relay memory is the
+    /// last, in one charge for the records, the encoded batch and the encoded request, taken while
+    /// the ask holds none.
+    ///
+    /// Rows that take more relay memory than this node has altogether end the preparation as
+    /// [`RemoteDispatchError::ExceedsRelayMemory`]. Dropping the future gives everything back, and
+    /// the caller bounds the waits by that.
+    pub(super) async fn prepare_ask(
+        &self,
+        node: &ClusterNodeName,
+        batch: &OutboundBatch<'_>,
+        asked: &AskedRows,
+        delivery: RelayDelivery,
+    ) -> error_stack::Result<PreparedAsk, RemoteDispatchError> {
+        let records = self.place_for_records(node, batch, asked).await?;
+        let turn = self
+            .interconnect
+            .relay_turn(node)
+            .await
+            .change_context_lazy(|| RemoteDispatchError::Send {
+                target: node.clone(),
+            })
+            .change_context_lazy(|| RemoteDispatchError::Unreached {
+                target: node.clone(),
+                sequence: delivery.sequence,
+            })?;
+        let admission = self.registry.reserve_admission().await?;
+        let mut encoded = if asked.whole {
+            Some(batch.body.for_next_ask().await)
+        } else {
+            None
+        };
+        if records.is_some() {
+            self.fault_injection
+                .fill_relay_memory_before_record_storage_if_armed(
+                    self.local_node_id(),
+                    &self.executor,
+                );
+        }
+        let content = self.content_of(
+            node,
+            batch,
+            asked,
+            AskIdentities {
+                delivery,
+                records: records.as_ref(),
+                admission: &admission,
+            },
+            match &encoded {
+                Some(encoded) => StdWeak::clone(encoded),
+                None => StdWeak::new(),
+            },
+        )?;
+        let charge = content
+            .parts
+            .need
+            .charge(content.parts.encoded.strong_count() > 0);
+        let written = self
+            .executor
+            .run_growing_beside(
+                CpuForm::BySize(CpuSemaphore::DataPath),
+                MemoryClass::Relay,
+                match &records {
+                    Some(place) => place.bytes,
+                    None => 0,
+                },
+                charge,
+                content,
+                AskContent::write,
+            )
+            .await;
+        let GrownBeside { outcome, kept } = match written {
+            Ok(written) => written,
+            Err(failure) => {
+                let target = node.clone();
+                let context = match failure.downcast_ref::<AdmissionError>() {
+                    Some(AdmissionError::ExceedsBudget { .. }) => {
+                        RemoteDispatchError::ExceedsRelayMemory { target }
+                    }
+                    _ => RemoteDispatchError::Encoding { target },
+                };
+                return Err(failure.change_context(context));
+            }
+        };
+        let WrittenAsk { ask, body } = outcome?;
+        if let Some(encoded) = &mut encoded {
+            **encoded = StdArc::downgrade(&body);
+        }
+        drop(encoded);
+        let records = match records {
+            Some(place) => Some(place.store(&self.registry, node, kept, batch.timing)?),
+            None => None,
+        };
+        let id = admission.id();
+        let updates = match admission.store_admission() {
+            Ok(updates) => updates,
+            Err(error) => {
+                if let Some(records) = records {
+                    records.take_back();
+                }
+                return Err(error);
+            }
+        };
+        Ok(PreparedAsk {
+            ask,
+            body,
+            _turn: turn,
+            undecided: UndecidedAsk {
+                records,
+                admission: PendingAdmission {
+                    registry: self.registry.clone(),
+                    id,
+                    updates,
+                },
+            },
+        })
+    }
+
+    /// Waits for the place in which the records of the rows `asked` are going to wait for the
+    /// answers of `node`. Rows that nobody waits for take none.
+    async fn place_for_records<'a>(
+        &'a self,
+        node: &ClusterNodeName,
+        batch: &OutboundBatch<'a>,
+        asked: &AskedRows,
+    ) -> error_stack::Result<Option<RecordsPlace<'a>>, RemoteDispatchError> {
+        let Some(rows) = batch.shares.answered(asked.range()) else {
+            return Ok(None);
+        };
+        let Some(bytes) = RemoteDispatchRegistry::record_storage_bytes(node, rows.shares)? else {
+            return Ok(None);
+        };
+        let position = self.registry.reserve_records().await?;
+        Ok(Some(RecordsPlace {
+            rows,
+            position,
+            bytes,
+        }))
+    }
+
+    /// Describes one ask, with everything a job needs to write it.
+    fn content_of(
+        &self,
+        node: &ClusterNodeName,
+        batch: &OutboundBatch<'_>,
+        asked: &AskedRows,
+        identities: AskIdentities<'_>,
+        encoded: StdWeak<ChargedBytes>,
+    ) -> error_stack::Result<AskContent, RemoteDispatchError> {
+        let AskIdentities {
+            delivery,
+            records,
+            admission,
+        } = identities;
+        let count = asked.count();
+        let (answers, registrar) = match records {
+            Some(place) => (
+                Some(place.awaited(self.local_identity())),
+                Some(self.local_node_id()),
+            ),
+            None => (None, None),
+        };
+        let bodies = RelayBodyWriter::new(&self.executor);
+        let requests = self.interconnect.relay_ask_writer();
+        let body = if asked.whole {
+            bodies.estimate(&asked.rows)
+        } else {
+            bodies
+                .estimate_part(&asked.rows, asked.decoded_bytes)
+                .change_context_lazy(|| RemoteDispatchError::Encoding {
+                    target: node.clone(),
+                })?
+        };
+        let described_row = size_of::<RemoteRuntimeRecordMetadata>()
+            .checked_add(size_of::<Option<RemoteAckRegistration>>())
+            .assured("the description of one row fits in usize");
+        let need = AskNeed {
+            description: count
+                .checked_mul(described_row)
+                .assured("the rows of one batch are held in memory, and so is what describes them")
+                .arch_into(),
+            request: requests.estimate(count, registrar),
+            body,
+        };
+        let first: u64 = asked.first.arch_into();
+        let route = batch
+            .route
+            .at_offset(first)
+            .verified("the relay gave every row of the batch its position");
+        Ok(AskContent {
+            described: RelayMetadata {
+                ack_timing: batch.timing,
+                decoded_bytes: asked.decoded_bytes,
+                route,
+                domain: batch.domain.clone(),
+                relay: batch.relay.clone(),
+                unit: batch.part.unit().unit(),
+                branch: RelayPayloadBranch::new(
+                    BranchKey::to_remote_key(&batch.records.key),
+                    batch.part.incarnation(),
+                ),
+                metadata: Vec::new(),
+                acks: Vec::new(),
+                admission: Some(self.registration(admission.id())),
+            },
+            parts: AskParts {
+                target: node.clone(),
+                delivery,
+                rows: asked.rows.clone(),
+                watermarks: batch.records.metadata.slice(asked.first, count),
+                answers,
+                encoded,
+                bodies,
+                requests,
+                held: self.held_deliveries.clone(),
+                need,
+            },
+        })
+    }
+}
+
+/// The identities one ask travels under and its answers come back to.
+struct AskIdentities<'a> {
+    delivery: RelayDelivery,
+    /// `None` when nobody waits for an answer to the rows.
+    records: Option<&'a RecordsPlace<'a>>,
+    admission: &'a ReservedPosition<'a>,
+}
+
+#[cfg(test)]
+#[path = "relay_ask_tests.rs"]
+mod tests;

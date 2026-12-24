@@ -1504,21 +1504,9 @@ impl<'a> RelayDeliveryChannel<'a> {
             .is_some_and(|token| token.is_cancelled())
     }
 
-    pub(super) fn has_producer(self) -> bool {
-        self.producer_lifetime.is_some()
-    }
-
     /// Whether the channel or its sender ended, so that nothing more is sent on it.
     pub(super) fn is_cancelled(self) -> bool {
         self.producer_ended() || self.slot.cancellation().is_cancelled()
-    }
-
-    fn cancellation_refusal(self) -> RelayRefusal {
-        if self.producer_ended() {
-            RelayRefusal::ProducerLifetimeEnded
-        } else {
-            RelayRefusal::ChannelRetired
-        }
     }
 
     pub(super) async fn while_producer_lives<T>(
