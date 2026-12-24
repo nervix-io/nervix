@@ -284,7 +284,7 @@ impl RunningEmitter {
         let relay = named::<RelayName>("settings");
         let placement = self
             .runtime
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 &self.domain,
                 RuntimeStateKind::MaterializedRelay,
                 ModelKind::Relay,
