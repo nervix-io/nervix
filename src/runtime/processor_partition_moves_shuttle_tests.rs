@@ -43,6 +43,7 @@ use crate::{
     runtime::{
         DomainRoutingSnapshot, NodeQuiesceWorkGuard, RelayPartitioning, RelayRecordBatch,
         ScheduledStateAssignment, ScheduledStateIdentity,
+        processor_branch_task::shutdown_all_processor_branches,
         test_fixtures::{
             domain, holder_start, install_test_domain_revision, install_unpaced_test_domain,
             junction_branch_template, named, place_test_units, scheduled_unit_without_reads,
@@ -365,6 +366,20 @@ fn claims_racing_the_saves_of_their_lifecycle() {
                 "a claimed key's input did not run once and in arrival order"
             );
         }
+
+        if unit.save.runs() {
+            let saved = unit.save.until_ended().await;
+            unit.saved(saved);
+        }
+        // Join the branches while Shuttle can still schedule the tasks that share their locks.
+        shutdown_all_processor_branches(
+            &unit.context.runtime_handle,
+            &unit.context.domain,
+            &unit.template.owner.node.identifier,
+            unit.template.parametrizer.as_ref(),
+            &mut unit.instances,
+        )
+        .await;
     });
 }
 

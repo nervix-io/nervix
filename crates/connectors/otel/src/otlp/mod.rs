@@ -794,7 +794,7 @@ impl OtlpEncoder {
                     connector: Self::connector_name(),
                 },
             )?;
-            let value = HeaderValue::from_str(pair.value()).change_context(
+            let value = HeaderValue::from_bytes(pair.value().as_bytes()).change_context(
                 EmitterOpenError::InvalidConfiguration {
                     connector: Self::connector_name(),
                 },
@@ -2205,6 +2205,16 @@ mod tests {
                 value: (*value).to_string(),
             })
             .collect()
+    }
+
+    #[test]
+    fn http_transport_preserves_utf8_application_header_bytes() {
+        let declared = PercentEncodedHeaders::parse("x-tenant=Z%C3%BCrich%20%E2%9C%93")
+            .assured("the HTTP setting contains a percent-encoded header");
+        let headers = OtlpEncoder::http_headers(&declared.into_pairs())
+            .assured("the decoded UTF-8 is a valid HTTP header value");
+
+        assert_eq!(headers["x-tenant"].as_bytes(), "Zürich ✓".as_bytes());
     }
 
     #[test]
