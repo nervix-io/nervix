@@ -168,6 +168,7 @@ async fn a_copy_waits_for_no_owner_that_left() {
 /// A plan installs the partition anew on this node, and then waits until the unit has handed its
 /// branches over. The unit first takes the input it still has, and that waits for the unit's copy.
 /// So the copy waits no longer for the owner this node followed before the plan.
+#[cfg(feature = "testing")]
 #[nervix_primitives::test]
 async fn a_handover_waits_for_no_owner_the_node_no_longer_follows() {
     let mut claimant = RestartedClaimant::knowing([]).await;

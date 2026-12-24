@@ -15,12 +15,13 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use meticulous::ResultExt as _;
+use nervix_execution::Executor;
 use nervix_interconnect::{BranchPublicationResponse, Transport};
 use nervix_models::{
-    ClusterSchedule, CreateParametrizer, CreateRelay, CreateSchema, Model, NodeEndpoint,
-    NodeSchedule, ParametrizerPartitions, ParseAsType, RelayParametrization,
-    ResolvedParametrization, ResolvedParametrizerPartitions, ScheduledDomain, SchemaField,
-    SchemaFingerprint,
+    ClusterSchedule, CreateParametrizer, CreateRelay, CreateSchema, DataPlaneSettingOverrides,
+    DataPlaneSettings, Model, NodeEndpoint, NodeSchedule, ParametrizerPartitions, ParseAsType,
+    RelayParametrization, ResolvedParametrization, ResolvedParametrizerPartitions, ScheduledDomain,
+    SchemaField, SchemaFingerprint,
 };
 use nervix_primitives::{
     sync::{
@@ -37,8 +38,11 @@ use super::{
 };
 use crate::{
     application::test_fixtures::TestCertificateAuthority,
-    runtime::test_fixtures::{
-        attach_loopback_cluster_over, domain, named, test_event_relays, unpaced_domain_state,
+    runtime::{
+        RuntimeEnvironment, RuntimeSettings,
+        test_fixtures::{
+            attach_loopback_cluster_over, domain, named, test_event_relays, unpaced_domain_state,
+        },
     },
 };
 
@@ -156,15 +160,24 @@ pub(in crate::runtime) struct TestNode {
 impl TestNode {
     /// The node `name` with the test schedule applied as the control plane applies it. Its
     /// partition service does nothing by itself, so that a test decides what a follower hears. An
-    /// owner whose maintenance the test starts looks at its partition every `maintenance_interval`.
+    /// owner whose maintenance the test starts looks at its partition every `maintenance_interval`,
+    /// and never for expired branches.
     async fn start(
         name: &ClusterNodeName,
         authority: &TestCertificateAuthority,
         maintenance_interval: Duration,
     ) -> Self {
         let transport = authority.interconnect("test", name).await;
-        let runtime = Runtime::with_persistence(None, maintenance_interval)
-            .assured("a runtime without persistence takes any positive snapshot interval");
+        let mut settings = RuntimeSettings::resolve(Some(maintenance_interval), None)
+            .assured("any positive interval is a valid snapshot interval");
+        settings.data_plane = DataPlaneSettings::resolve(DataPlaneSettingOverrides {
+            branch_expiration_scan: Some(NO_MAINTENANCE_TICK),
+            ..Default::default()
+        })
+        .assured("any positive interval is a valid scan interval");
+        let runtime =
+            Runtime::with_environment(RuntimeEnvironment::transient(Executor::default()), settings)
+                .assured("a runtime without a state store opens nothing that can fail");
         attach_loopback_cluster_over(&runtime, name, transport.clone()).await;
         runtime.sync_domains(&BTreeMap::from([(
             domain("default"),

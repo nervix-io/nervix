@@ -308,6 +308,7 @@ impl Runtime {
 
     /// Installs `partition` anew with the table of its owner that names `branches`, as a node does
     /// once one plan gave the partition to another owner and the next one gave it back.
+    #[cfg(feature = "testing")]
     pub(in crate::runtime) fn install_test_branch_partition_anew(
         &self,
         partition: &TestBranchPartition,
