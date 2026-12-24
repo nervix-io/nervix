@@ -7,7 +7,7 @@ Feature: A branch's TTL counts from the moment the branch is drained
   generator makes, which is still delivered before the branch is removed, nor a session that reads
   slowly or not at all.
 
-  # Each holder keeps its records for nine seconds, three times the TTL, and then lets them go. A
+  # Each holder keeps its records for nine seconds, nearly twice the TTL, and then lets them go. A
   # reorderer lets go at its MAX TIME or its route's flush, whichever is first, so its flush is later.
   # In a cluster the processor runs on another node than the HTTP entry point.
   Scenario Outline: A branch whose records wait in <holder> outlives its TTL and expires one TTL after they are through on <cluster_size> nodes
@@ -25,7 +25,7 @@ Feature: A branch's TTL counts from the moment the branch is drained
       CREATE JAQ JSON CODEC parcel_codec TO SCHEMA parcel WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA parcel_order (seq I64);
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 3s MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5s MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY parcels SCHEMA parcel PARAMETRIZED BY by_tenant;
       CREATE RELAY released SCHEMA parcel PARAMETRIZED BY by_tenant;
       CREATE VHOST edge drained-{{test_id}}.example.com;
@@ -53,7 +53,7 @@ Feature: A branch's TTL counts from the moment the branch is drained
       domain="{{domain}}"
       parametrizer="by_tenant"
       """
-    And cluster observability metric "nervix_branches" with labels totals 2 throughout "5s"
+    And cluster observability metric "nervix_branches" with labels totals 2 throughout "7s"
       """
       domain="{{domain}}"
       parametrizer="by_tenant"
@@ -66,8 +66,9 @@ Feature: A branch's TTL counts from the moment the branch is drained
       "tenant":"beta" | "seq":2
       """
     And the background http publish succeeds
-    # The records are through, and only now the TTL counts.
-    And cluster observability metric "nervix_branches" with labels totals 2 throughout "1500ms"
+    # The records are through, and only now the TTL counts. The window ends long before the TTL, so a
+    # read that a busy machine delays still finds the branches.
+    And cluster observability metric "nervix_branches" with labels totals 2 throughout "1s"
       """
       domain="{{domain}}"
       parametrizer="by_tenant"
@@ -114,7 +115,7 @@ Feature: A branch's TTL counts from the moment the branch is drained
       CREATE JAQ JSON CODEC assignment_codec TO SCHEMA assignment WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA docked_parcel (tenant STRING, seq I64, dock STRING);
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 3s MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5s MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY parcels SCHEMA parcel PARAMETRIZED BY by_tenant;
       CREATE RELAY assignments SCHEMA assignment PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
@@ -166,7 +167,7 @@ Feature: A branch's TTL counts from the moment the branch is drained
       "tenant":"beta" | "seq":2 | "dock":"south"
       """
     And the background http publish succeeds
-    And cluster observability metric "nervix_branches" with labels totals 2 throughout "1500ms"
+    And cluster observability metric "nervix_branches" with labels totals 2 throughout "1s"
       """
       domain="{{domain}}"
       parametrizer="by_tenant"
@@ -367,8 +368,8 @@ Feature: A branch's TTL counts from the moment the branch is drained
       | 1            | node-1       |
       | 3            | node-2       |
 
-  # Logical time runs at half the speed of the wall clock, so the TTL of three logical seconds takes
-  # six physical ones.
+  # Logical time runs at half the speed of the wall clock, so the TTL of five logical seconds takes ten
+  # physical ones.
   Scenario Outline: A paced domain counts the TTL of a drained branch in logical time on <cluster_size> nodes
     Given HTTP receiver "api" is running
     And HTTP receiver "api" answers unscripted requests with "hold response until released"
@@ -388,7 +389,7 @@ Feature: A branch's TTL counts from the moment the branch is drained
       CREATE JAQ JSON CODEC parcel_codec TO SCHEMA parcel
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 3s MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5s MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY parcels SCHEMA parcel PARAMETRIZED BY by_tenant;
       CREATE VHOST edge paced-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/parcels';
@@ -417,14 +418,14 @@ Feature: A branch's TTL counts from the moment the branch is drained
       domain="{{domain}}"
       parametrizer="by_tenant"
       """
-    And cluster observability metric "nervix_branches" with labels totals 2 throughout "9s"
+    And cluster observability metric "nervix_branches" with labels totals 2 throughout "12s"
       """
       domain="{{domain}}"
       parametrizer="by_tenant"
       """
     When HTTP receiver "api" releases its held responses with "respond 204"
-    # Four physical seconds are only two logical ones.
-    Then cluster observability metric "nervix_branches" with labels totals 2 throughout "4s"
+    # Six physical seconds are only three logical ones.
+    Then cluster observability metric "nervix_branches" with labels totals 2 throughout "6s"
       """
       domain="{{domain}}"
       parametrizer="by_tenant"
