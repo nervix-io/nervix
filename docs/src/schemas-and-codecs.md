@@ -175,8 +175,8 @@ in total`.
   CBOR wire schema. See [Decimal Wire Fields](#decimal-wire-fields). A value whose unscaled integer
   holds more digits than the precision is refused with the batch, before any row is read, wherever such
   a column enters a node: a client's batch, a peer's stream, a stored checkpoint or a restored
-  archive. A route copies, compares and selects decimals; no expression writes a decimal literal,
-  so a subscription's `WHERE` predicate compares a decimal only with another decimal.
+  archive. A route copies, compares and selects decimals. Write an exact constant in an expression
+  as `PARSE::<DECIMAL<10, 2>>('19.99')`, including in a subscription's `WHERE` predicate.
   [`DESCRIBE RELAY`](sessions.md) names the branch of a decimal key field with its text, read
   exactly as the field's digits hold it, `WHERE (price = '19.9')`, which names the same branch as
   `'19.90'`; text with more digits than the field holds is refused rather than rounded. A state
@@ -191,9 +191,11 @@ in total`.
   kind are refused: `input.price > input.amount` with an `F64` `amount` does not compile.
 - **Lists.** An `ARRAY` or `VEC` of decimals takes the list functions that take any element type,
   `contains`, `min`, `max`, `first`, `last` and `count` among them.
-- **Not yet.** A decimal takes no arithmetic operator or numeric function, no conversion to or from
-  another type or other digits, no aggregate and no list arithmetic: each is refused when its
-  statement is created, naming the decimal.
+- **Converting.** `PARSE` reads decimal text exactly. `CAST` changes the scale and precision when
+  the value fits exactly, and converts between decimals, integers and floats by the rules in
+  [Conversions](filter-map-functions.md#conversions). The same rules apply to list elements.
+- **Arithmetic.** Statement validation refuses arithmetic operators, numeric functions, aggregates
+  and list arithmetic on decimals, with a diagnostic that names the type.
 - **Keys and state.** A decimal may be a branch key field, a deduplication or reordering key, a
   value a correlator's condition compares, and an element of an `ARRAY` or `VEC`. One number of one
   decimal type has one stored form, so equal decimals are equal keys, and decimal keys of one type

@@ -897,9 +897,17 @@ never cited as durability evidence.
 | `whole_nodes_answer_a_returning_node_from_one_committed_revision_after_snapshot_catch_up` | 41 | 300 s / 30,000 / 45 s | The same with every node sealing a snapshot after 8 entries and keeping 2, so the leader purges the log the follower needs while it is down. The follower answers both domains from the newest revision only after installing a snapshot past its old log |
 | `whole_nodes_trust_a_leader_that_reloaded_renewed_credentials` | 41 | 300 s / 30,000 / 45 s | A follower asked to reload its unchanged files changes nothing. The leader's interconnect files are renewed from the same authority and it presents its earlier certificate until it is asked to reload them, then presents the renewed one to every new connection. A commit replicates through the connections the leader opened again with its renewed credentials. A follower restarts, so every connection between it and the leader is dialled afresh, and with the other follower cut off a commit needs both of them to trust each other's certificates |
 | `whole_nodes_hand_a_hostname_over_whole_on_a_node_that_returns` | 41 | 300 s / 30,000 / 45 s per plan | Two plans cut a follower off while one domain gives a hostname up and another domain with other paths takes it over. A client asks the follower for every path of the hostname, round after round. It finds the first domain's routes until every node has prepared both changes, and from one answer on only the second domain's. No answer is a refusal, and the first domain never answers again. In one plan the other follower's progress reports and replies arrive late. In the other, leadership moves to that follower while its reports are still held, and the returned node learns from the new leader itself that every node is prepared |
+| `whole_nodes_commit_a_transaction_again_after_a_failover_changed_its_plan` | 41 | 300 s / 30,000 / 45 s | The deduplicator's owner is cut off and recorded lost while the leader's new schedule is held back. A client opens a transaction and creates a relay in it. The leader then publishes the new schedule, so the server refuses the commit as planned from a stale preview, applies nothing and keeps the transaction open. The client inspects the transaction and commits it again, and the relay exists |
 
 Each test's semantic trace records the actual leader, placement, command outcomes and fault
 steps. The runner compares two fresh processes for each committed seed.
+
+A leader reacts to a lost node, a restart or its own election in its own time, so it can publish a
+domain's next schedule between a transaction's last statement and its commit. A plan that commits
+after one of these uses the fixture's `commit`, which does what the contract asks of a client: it
+inspects the transaction whose preview went stale and commits it again, and it fails on every other
+refusal. A plan that commits only before its first fault sends a plain `COMMIT`, so an unexpected
+schedule change in a quiet cluster still fails its run.
 
 ## Adding A Bounded Scenario
 

@@ -808,10 +808,11 @@ own contract.
   list/scalar arithmetic. New list functions start with `list_` and have names distinct from
   window aggregates.
 - `CAST` converts a typed value and `PARSE` reads one from text, for scalars, list elements and list
-  containers alike. A `TRY_` form gives a typed null for the failure of its own conversion only. A
-  conversion succeeds only when nothing is lost. Only a conversion into a float gives the closest
-  value the type holds, and it fails for a number beyond the type's range and for a nonzero number
-  that would become zero.
+  containers alike. A `TRY_` form gives a typed null for the failure of its own conversion only.
+  Conversions are exact except when converting to a float or casting a float to a decimal. A
+  conversion into a float gives the closest value the type holds and fails beyond its range or
+  when a nonzero value would become zero. A cast from a float to a decimal rounds its shortest
+  round-tripping text to the target scale, with halves away from zero.
 - The expression VM's conversion module owns every conversion rule, and no conversion uses Arrow's
   cast. Never give a rule a second copy in a function, a compile-time path, a host or a connector. A
   new internal type decides its `CAST` and `PARSE` in the change that adds it. [Conversions And

@@ -15,6 +15,8 @@ mod node_detection;
 mod presented_certificate;
 #[path = "whole_nodes_turmoil/ready_replica.rs"]
 mod ready_replica;
+#[path = "whole_nodes_turmoil/replanned_commit.rs"]
+mod replanned_commit;
 #[path = "whole_nodes_turmoil/required_wait.rs"]
 mod required_wait;
 #[path = "whole_nodes_turmoil/returned_owner.rs"]
@@ -40,8 +42,8 @@ use arrow_array::{Int64Array, RecordBatch, StringArray};
 use hostname_handover::HandoverFault;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_core::{
-    Client, ClientError, CommandOutcome, ConnectOptions, DomainClockEvent, EmitterConsumer,
-    Producer, ProducerOutcome, SubmissionId,
+    Client, ClientError, CommandDisposition, CommandOutcome, ConnectOptions, DomainClockEvent,
+    EmitterConsumer, Producer, ProducerOutcome, SubmissionId,
 };
 use nervix_client_wire::{
     CellView, Leadership, StateInspectionResult, StateTableColumnScope, StateTablePage,
@@ -636,6 +638,22 @@ fn whole_nodes_commit_statements_when_a_moved_emitter_cannot_answer_its_relay() 
 }
 
 #[test]
+fn whole_nodes_commit_a_transaction_again_after_a_failover_changed_its_plan() {
+    Scenario {
+        name: "a client commits a transaction again after a failover changed its plan",
+        fault_plan: "cut the deduplicator's owner off, hold the leader's new schedule back until \
+                     a transaction's statement is accepted, then let the leader publish it before \
+                     the commit",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::ReplannedCommit)
+    });
+}
+
+#[test]
 fn whole_nodes_keep_a_branch_on_another_node_until_its_delayed_removal_arrives() {
     Scenario {
         name: "a materialized relay on another node follows a delayed branch removal",
@@ -884,6 +902,7 @@ enum Check {
     ClockAttachment(AttachmentFault),
     Registry(RegistryFault),
     Handover(HandoverFault),
+    ReplannedCommit,
 }
 
 /// How a follower that crashed catches up again while a read through it waits.
@@ -1192,7 +1211,8 @@ impl Fixture {
             | Check::Listener(_)
             | Check::ClockAttachment(_)
             | Check::Registry(_)
-            | Check::Handover(_) => run.simulate_with_control(setup, move |simulation| {
+            | Check::Handover(_)
+            | Check::ReplannedCommit => run.simulate_with_control(setup, move |simulation| {
                 if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
                     fault.apply(simulation, &controls);
                     applied
@@ -1556,6 +1576,16 @@ async fn exercise(
         Check::Handover(fault) => {
             return hostname_handover::hostname_handover_plan(trace, faults, pauses, leader, fault)
                 .await;
+        }
+        Check::ReplannedCommit => {
+            return replanned_commit::replanned_commit_plan(
+                trace,
+                [&first, &second, &third],
+                faults,
+                pauses,
+                leader,
+            )
+            .await;
         }
         Check::ClockAttachment(fault) => {
             return clock_attachment_plan(
@@ -6038,4 +6068,34 @@ async fn command(client: &Client, query: &str) -> io::Result<CommandOutcome> {
         )));
     }
     Ok(outcome)
+}
+
+/// Commits the transaction that is open on `client`, for a plan that commits after a loss, a
+/// restart or a change of leader.
+///
+/// The leader reacts to these in its own time, so it can publish another schedule of the domain
+/// between the last statement and the commit. The server then refuses the commit, applies nothing
+/// and keeps the transaction open. The client inspects the plan that stands now and commits again,
+/// as the contract asks of every client. Every other refusal fails the run.
+async fn commit(client: &Client) -> io::Result<()> {
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            let outcome = client
+                .execute("COMMIT;")
+                .await
+                .map_err(|report| io::Error::other(report.into_error()))?;
+            if outcome.succeeded() {
+                return Ok(());
+            }
+            let CommandDisposition::PreviewStale { .. } = outcome.disposition else {
+                return Err(io::Error::other(format!("'COMMIT;': {}", outcome.message)));
+            };
+            command(client, "DESCRIBE TRANSACTION;").await?;
+        }
+    })
+    .await
+    .map_err(|_| {
+        io::Error::other("every preview of the transaction went stale before its commit")
+    })?
 }
