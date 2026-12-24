@@ -1031,6 +1031,51 @@ async fn a_claim_cut_short_while_it_tells_followers_leaves_the_branch_with_its_f
     moving.moves_once_every_follower_knows_it(&node).await;
 }
 
+#[nervix_primitives::test]
+async fn a_record_can_place_a_moved_key_while_an_unreachable_follower_keeps_the_forget_pending() {
+    let (node, moving) = KeyToMove::start().await;
+    node.owner(moving.claimant, |owner| {
+        owner.followers.reschedule(&[elsewhere()]);
+    })
+    .await;
+
+    node.place(&moving.key, at(2))
+        .await
+        .assured("the missing follower holds back only the forget");
+    assert!(node.holds(moving.claimant, &moving.key).await);
+    assert!(
+        node.holds(moving.holder, &moving.key).await,
+        "the former partition must keep the key while a scheduled follower has missed the claim"
+    );
+
+    node.take_keys_over(moving.claimant).await;
+    assert!(
+        node.holds(moving.holder, &moving.key).await,
+        "maintenance must also wait for the scheduled follower"
+    );
+
+    node.owner(moving.claimant, |owner| owner.followers.reschedule(&[]))
+        .await;
+    moving.moves_once_every_follower_knows_it(&node).await;
+}
+
+#[nervix_primitives::test]
+async fn a_catalog_claim_keeps_the_former_copy_while_its_scheduled_follower_is_unreachable() {
+    let (node, moving) = KeyToMove::start().await;
+    node.owner(moving.claimant, |owner| {
+        owner.followers.reschedule(&[elsewhere()]);
+    })
+    .await;
+
+    node.take_keys_over(moving.claimant).await;
+
+    assert!(node.holds(moving.claimant, &moving.key).await);
+    assert!(
+        node.holds(moving.holder, &moving.key).await,
+        "a catalog claim must keep both copies while a scheduled follower has missed the claim"
+    );
+}
+
 /// The former partition tells its followers that a branch left before it answers the claimant. When
 /// that request ends too early the claimant asks again, and the followers hear of it again: one that
 /// never did would keep the branch's state after the branch itself is gone. The branch stops

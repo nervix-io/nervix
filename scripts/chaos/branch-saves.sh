@@ -74,6 +74,12 @@ branch_saves_install() {
 branch_saves_fixture() {
     jq -nc --arg run_id "${run_id}" --arg step "$1" \
         -f "${script_dir}/fixtures/generate-${branch_saves_scenario}.jq" >"$2"
+    if [[ "${branch_saves_scenario}" == moved-branch && "${fault}" == follower-link ]]; then
+        # The link fault tests moving keys. A stationary branch has no part in the disputed
+        # publication and can add an unrelated missing result to this strict ledger.
+        jq -c 'select(.branch_name != "acme")' "$2" >"$2.filtered"
+        mv "$2.filtered" "$2"
+    fi
 }
 
 # Produces the records of STEP.
