@@ -45,15 +45,11 @@ enum InHand {
 }
 
 impl InHand {
-    /// Hands the rows to `host`, and answers with the acknowledgement their transport waits for, if
-    /// it waits for one.
-    async fn take_in(
-        self,
-        host: &mut RuntimeIngestorHost,
-    ) -> IngestorIntakeResult<Option<RuntimeBatchAcknowledgement>> {
+    /// The rows as one batch of a transport.
+    fn batch() -> Vec<IngestorIntakeMessage<'static>> {
         let payloads = [br#"{"user_id":3}"#, br#"{"user_id":4}"#];
-        let batch = payloads
-            .iter()
+        payloads
+            .into_iter()
             .map(|payload| IngestorIntakeMessage {
                 payload: payload.as_slice(),
                 metadata: IngestMetadataRow::headers(
@@ -61,10 +57,23 @@ impl InHand {
                     &nervix_connector::NoIngestMetadata(0),
                 ),
             })
-            .collect();
+            .collect()
+    }
+
+    /// Hands the rows to `host`, and answers with the acknowledgement their transport waits for, if
+    /// it waits for one.
+    async fn take_in(
+        self,
+        host: &mut RuntimeIngestorHost,
+    ) -> IngestorIntakeResult<Option<RuntimeBatchAcknowledgement>> {
         match self {
-            Self::Unacknowledged => host.intake_unacknowledged(batch, None).await?,
-            Self::Acknowledged => return host.intake_acknowledged(batch, None).await.map(Some),
+            Self::Unacknowledged => host.intake_unacknowledged(Self::batch(), None).await?,
+            Self::Acknowledged => {
+                return host
+                    .intake_acknowledged(Self::batch(), None)
+                    .await
+                    .map(Some);
+            }
             Self::Polled => {
                 let poll = IngestorPoll {
                     answer: IngestorPollAnswer::Messages(vec![
@@ -169,6 +178,32 @@ async fn what_a_pause_retained_goes_ahead_of_input_in_hand_as_the_pause_ends() {
         assert_eq!(fixture.admitted_work(), 0, "{input:?}");
         fixture.finish().await;
     }
+}
+
+/// A pause can end while the host decides on the messages of an acknowledged batch one after the
+/// other. One decision takes in all of them, so that none passes a message the pause retained
+/// before it.
+#[nervix_primitives::test]
+async fn one_decision_takes_in_the_whole_of_an_acknowledged_batch() {
+    let mut fixture = UnfoldingDomain::start().await;
+    let quiesce = buffering(&fixture, "1MiB");
+    let (_running, shutdown) = watch::channel(false);
+    let mut host = fixture
+        .host(quiesce.clone(), shutdown, WAITING_INTAKE)
+        .await;
+    quiesce.engage(IngestorQuiesceCause::EntityHold);
+    let decided = quiesce.observation();
+    quiesce.release(IngestorQuiesceCause::EntityHold);
+
+    let admitted = host.admit_acknowledged(InHand::batch(), &decided).await;
+    assert!(
+        admitted.is_empty(),
+        "every message follows the one decision"
+    );
+    assert_eq!(quiesce.counters().buffered_records, 2);
+    replay_everything(&mut host, &quiesce).await;
+    assert_eq!(fixture.delivered_user_ids(2).await, user_ids(3..=4));
+    fixture.finish().await;
 }
 
 /// What a unit has replayed waits in its open ingest group where the unit does not flush each
