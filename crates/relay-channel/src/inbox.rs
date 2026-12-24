@@ -1,13 +1,18 @@
 //! One reader's unread items, in the order they were handed to it.
 //!
 //! Layer: primitives.
-//! - **Owns.** The order of the unread items, the withdrawal of one of them, the way to the newest
-//!   of them, the reader's wake-up and the end of the hand-over.
+//! - **Owns.** The order of the unread items, the withdrawal of one or of several that belong
+//!   together, the way back of items another inbox had, the reader's look through what it has not
+//!   taken, its wake-up and the end of the hand-over.
 //! - **Depends on.** The selected blocking lock.
 //! - **Must not know.** What an item is, or who hands items over.
 //!
 //! An inbox sets no bound of its own. Whoever hands an item over holds a place for it, and the
 //! places bound what waits here.
+//!
+//! A reader takes its items from the front. One that sorts them instead looks through them, from any
+//! item on, and takes out those it has a use for. What a caller's function decides about an item, it
+//! decides while the inbox is locked, so it neither waits nor touches the inbox.
 
 #![cfg_attr(
     nervix_lint,
@@ -103,6 +108,48 @@ impl<T> Unread<T> {
         Some(item)
     }
 
+    /// Takes every item that `matches`, in order.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller supplies one synchronous decision about an unread item; local \
+                      callback bodies remain checked"
+        )
+    )]
+    fn take_matching(&mut self, mut matches: impl FnMut(&T) -> bool) -> Vec<T> {
+        let mut taken = Vec::new();
+        for slot in &mut self.slots {
+            taken.extend(slot.item.take_if(|item| matches(item)));
+        }
+        self.items = self
+            .items
+            .checked_sub(taken.len())
+            .assured("every item that leaves was counted when it was handed over");
+        self.drop_empty_slots();
+        taken
+    }
+
+    /// The oldest item handed over after the one `seen` names, or the oldest of all.
+    fn first_after(&self, seen: Option<Ticket>) -> Option<(Ticket, &T)> {
+        let from = match seen {
+            Some(seen) => self.slots.partition_point(|slot| slot.number <= seen.0),
+            None => 0,
+        };
+        for slot in self.slots.range(from..) {
+            if let Some(item) = &slot.item {
+                return Some((Ticket(slot.number), item));
+            }
+        }
+        None
+    }
+
+    fn wake_later(&mut self, cx: &Context<'_>) {
+        match &mut self.reader {
+            Some(reader) => reader.clone_from(cx.waker()),
+            None => self.reader = Some(cx.waker().clone()),
+        }
+    }
+
     fn count_one_out(&mut self) {
         self.items = self
             .items
@@ -159,10 +206,7 @@ impl<T> Inbox<T> {
         if unread.ended {
             return Poll::Ready(None);
         }
-        match &mut unread.reader {
-            Some(reader) => reader.clone_from(cx.waker()),
-            None => unread.reader = Some(cx.waker().clone()),
-        }
+        unread.wake_later(cx);
         Poll::Pending
     }
 
@@ -183,6 +227,90 @@ impl<T> Inbox<T> {
         self.0.lock().withdraw(ticket)
     }
 
+    /// Lets `look` see the oldest unread item that was handed over after the one `seen` names, or
+    /// the oldest of all, and leaves it where it is. A reader that keeps the ticket which comes back
+    /// goes through its items that way. It sees the end once the hand-over has ended and no unread
+    /// item is left after `seen`.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller supplies one synchronous look at an unread item; local callback \
+                      bodies remain checked"
+        )
+    )]
+    pub fn poll_look<R>(
+        &self,
+        seen: Option<Ticket>,
+        cx: &Context<'_>,
+        look: impl FnOnce(&T) -> R,
+    ) -> Poll<Option<(Ticket, R)>> {
+        let mut unread = self.0.lock();
+        if let Some((ticket, item)) = unread.first_after(seen) {
+            return Poll::Ready(Some((ticket, look(item))));
+        }
+        if unread.ended {
+            return Poll::Ready(None);
+        }
+        unread.wake_later(cx);
+        Poll::Pending
+    }
+
+    /// Whether an item that `matches` is unread.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller supplies one synchronous decision about an unread item; local \
+                      callback bodies remain checked"
+        )
+    )]
+    pub fn contains(&self, mut matches: impl FnMut(&T) -> bool) -> bool {
+        let unread = self.0.lock();
+        unread.slots.iter().any(|slot| match &slot.item {
+            Some(item) => matches(item),
+            None => false,
+        })
+    }
+
+    /// Takes every unread item that `matches`, in order, and leaves the others.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller supplies one synchronous decision about an unread item; local \
+                      callback bodies remain checked"
+        )
+    )]
+    pub fn take_matching(&self, matches: impl FnMut(&T) -> bool) -> Vec<T> {
+        self.0.lock().take_matching(matches)
+    }
+
+    /// Hands the reader `items`, which came before every unread item that `follows` them. Those move
+    /// behind `items` in the same step, in order, so nobody sees one ahead of them. Gives `items`
+    /// back when the hand-over has ended.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller supplies one synchronous decision about an unread item; local \
+                      callback bodies remain checked"
+        )
+    )]
+    pub fn push_ahead(&self, items: Vec<T>, follows: impl FnMut(&T) -> bool) -> Result<(), Vec<T>> {
+        let reader = {
+            let mut unread = self.0.lock();
+            if unread.ended {
+                return Err(items);
+            }
+            let following = unread.take_matching(follows);
+            for item in items.into_iter().chain(following) {
+                unread.push(item);
+            }
+            unread.reader.take()
+        };
+        if let Some(reader) = reader {
+            reader.wake();
+        }
+        Ok(())
+    }
+
     /// How many items the reader has not taken yet.
     pub fn len(&self) -> usize {
         self.0.lock().items
@@ -192,21 +320,17 @@ impl<T> Inbox<T> {
         self.len() == 0
     }
 
-    /// Lets `visit` change the newest item that is unread, if there is one. The reader takes every
-    /// other item before it.
-    ///
-    /// `visit` runs while the inbox is locked, so it neither waits nor touches the inbox.
+    /// Lets `visit` change every item that is unread, oldest first.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(reason = "the caller supplies one synchronous change of an unread \
                                    item; local callback bodies remain checked")
     )]
-    pub fn visit_last_unread(&self, visit: impl FnOnce(&mut T)) {
+    pub fn visit_unread(&self, mut visit: impl FnMut(&mut T)) {
         let mut unread = self.0.lock();
-        for slot in unread.slots.iter_mut().rev() {
+        for slot in &mut unread.slots {
             if let Some(item) = &mut slot.item {
                 visit(item);
-                return;
             }
         }
     }
@@ -258,9 +382,29 @@ impl<T> fmt::Debug for Inbox<T> {
 #[cfg(test)]
 #[cfg(not(any(feature = "loom", feature = "shuttle")))]
 mod tests {
-    use std::task::{Context, Poll, Waker};
+    use std::task::{Context, Poll, Wake, Waker};
 
-    use super::{Inbox, Next};
+    use nervix_primitives::sync::{
+        StdArc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use super::{Inbox, Next, Ticket};
+
+    #[derive(Default)]
+    struct CountedWakes(AtomicUsize);
+
+    impl CountedWakes {
+        fn count(&self) -> usize {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Wake for CountedWakes {
+        fn wake(self: StdArc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 
     #[test]
     fn a_reader_takes_every_item_in_order_and_then_sees_the_end() {
@@ -314,22 +458,144 @@ mod tests {
         assert_eq!(inbox.try_next(), Next::Empty);
     }
 
-    #[test]
-    fn the_last_unread_item_is_the_newest_that_nobody_took_or_withdrew() {
+    /// Hands over `items` in order.
+    fn handed(items: impl IntoIterator<Item = u32>) -> (Inbox<u32>, Vec<Ticket>) {
         let inbox = Inbox::new();
-        inbox.visit_last_unread(|item| panic!("the empty inbox has no last item, not {item}"));
-        assert!(inbox.push(1).is_ok());
-        assert!(inbox.push(2).is_ok());
-        let Ok(withdrawn) = inbox.push(3) else {
-            panic!("the open inbox takes every item");
-        };
-        assert_eq!(inbox.withdraw(withdrawn), Some(3));
-        inbox.visit_last_unread(|item| *item = 20);
+        let mut tickets = Vec::new();
+        for item in items {
+            let Ok(ticket) = inbox.push(item) else {
+                panic!("the open inbox takes every item");
+            };
+            tickets.push(ticket);
+        }
+        (inbox, tickets)
+    }
+
+    fn unread(inbox: &Inbox<u32>) -> Vec<u32> {
+        let mut unread = Vec::new();
+        inbox.visit_unread(|item| unread.push(*item));
+        assert_eq!(unread.len(), inbox.len());
+        unread
+    }
+
+    #[test]
+    fn a_visit_reaches_every_item_that_nobody_took_or_withdrew() {
+        let (inbox, tickets) = handed([1, 2, 3, 4]);
+        assert_eq!(inbox.withdraw(tickets[2]), Some(3));
         assert_eq!(inbox.try_next(), Next::Item(1));
-        inbox.visit_last_unread(|item| *item = 21);
-        assert_eq!(inbox.try_next(), Next::Item(21));
-        inbox.visit_last_unread(|item| panic!("the reader took every item, {item} included"));
-        assert_eq!(inbox.len(), 0);
+        inbox.visit_unread(|item| *item *= 10);
+        assert_eq!(inbox.try_next(), Next::Item(20));
+        assert_eq!(inbox.try_next(), Next::Item(40));
+        inbox.visit_unread(|item| panic!("the reader took every item, {item} included"));
+    }
+
+    #[test]
+    fn a_reader_looks_through_its_items_and_leaves_them_where_they_are() {
+        let (inbox, tickets) = handed([1, 2, 3, 4]);
+        let cx = Context::from_waker(Waker::noop());
+        assert_eq!(inbox.withdraw(tickets[1]), Some(2));
+        let mut seen = None;
+        for expected in [(tickets[0], 1), (tickets[2], 3), (tickets[3], 4)] {
+            let Poll::Ready(Some((ticket, item))) = inbox.poll_look(seen, &cx, |item| *item) else {
+                panic!("item {} waits after {seen:?}", expected.1);
+            };
+            assert_eq!((ticket, item), expected);
+            seen = Some(ticket);
+        }
+        assert!(
+            inbox.poll_look(seen, &cx, |item| *item).is_pending(),
+            "the reader saw every item, and more may come"
+        );
+        assert_eq!(unread(&inbox), [1, 3, 4]);
+        assert_eq!(
+            inbox.poll_look(Some(tickets[1]), &cx, |item| *item),
+            Poll::Ready(Some((tickets[2], 3))),
+            "the ticket of an item that is gone still says where to go on"
+        );
+        inbox.end();
+        assert_eq!(inbox.poll_look(seen, &cx, |item| *item), Poll::Ready(None));
+        assert_eq!(
+            inbox.poll_look(None, &cx, |item| *item),
+            Poll::Ready(Some((tickets[0], 1))),
+            "an item that is unread is found past the end of the hand-over"
+        );
+    }
+
+    #[test]
+    fn a_reader_that_looked_at_everything_hears_of_the_next_item_and_of_the_end() {
+        let woken = StdArc::new(CountedWakes::default());
+        let waker = Waker::from(woken.clone());
+        let cx = Context::from_waker(&waker);
+        let (inbox, tickets) = handed([1]);
+        let seen = Some(tickets[0]);
+        assert!(inbox.poll_look(seen, &cx, |item| *item).is_pending());
+        assert!(inbox.push(2).is_ok());
+        assert_eq!(woken.count(), 1);
+        assert!(inbox.push(3).is_ok());
+        assert_eq!(
+            woken.count(),
+            1,
+            "nobody waits until the reader looks again"
+        );
+        let Poll::Ready(Some((seen, 2))) = inbox.poll_look(seen, &cx, |item| *item) else {
+            panic!("the item that woke the reader is the next one");
+        };
+        let Poll::Ready(Some((seen, 3))) = inbox.poll_look(Some(seen), &cx, |item| *item) else {
+            panic!("the item that came after it is the next one");
+        };
+        assert!(inbox.poll_look(Some(seen), &cx, |item| *item).is_pending());
+        assert_eq!(inbox.push_ahead(vec![4], |_| false), Ok(()));
+        assert_eq!(woken.count(), 2, "items that come back wake the reader too");
+        let Poll::Ready(Some((seen, 4))) = inbox.poll_look(Some(seen), &cx, |item| *item) else {
+            panic!("the item that came back is the next one");
+        };
+        assert!(inbox.poll_look(Some(seen), &cx, |item| *item).is_pending());
+        inbox.end();
+        assert_eq!(woken.count(), 3);
+    }
+
+    #[test]
+    fn the_items_that_belong_together_leave_in_order_and_the_others_stay() {
+        let (inbox, tickets) = handed(0..8);
+        assert_eq!(inbox.withdraw(tickets[4]), Some(4));
+        assert!(inbox.contains(|item| *item == 6));
+        assert!(
+            !inbox.contains(|item| *item == 4),
+            "nobody finds an item that is gone"
+        );
+        assert_eq!(inbox.take_matching(|item| item % 2 == 0), [0, 2, 6]);
+        assert!(!inbox.contains(|item| *item == 6));
+        assert_eq!(inbox.take_matching(|item| item % 2 == 0), []);
+        assert_eq!(unread(&inbox), [1, 3, 5, 7]);
+        assert_eq!(
+            inbox.withdraw(tickets[5]),
+            Some(5),
+            "the others keep their tickets"
+        );
+        assert_eq!(unread(&inbox), [1, 3, 7]);
+    }
+
+    #[test]
+    fn items_that_come_back_go_ahead_of_those_that_follow_them() {
+        let (inbox, tickets) = handed([11, 21, 12, 22]);
+        // Items 1 to 9 of the first ten came before the items 11 to 19, which follow them.
+        assert_eq!(inbox.push_ahead(vec![1, 2], |item| *item < 20), Ok(()));
+        assert_eq!(unread(&inbox), [21, 22, 1, 2, 11, 12]);
+        assert_eq!(
+            inbox.withdraw(tickets[0]),
+            None,
+            "an item that moved is new to a reader that looked past it"
+        );
+        let cx = Context::from_waker(Waker::noop());
+        let after_the_others = inbox.poll_look(Some(tickets[3]), &cx, |item| *item);
+        let Poll::Ready(Some((_, 1))) = after_the_others else {
+            panic!(
+                "what came back is unread after everything the reader saw: {after_the_others:?}"
+            );
+        };
+        inbox.end();
+        assert_eq!(inbox.push_ahead(vec![3, 4], |_| true), Err(vec![3, 4]));
+        assert_eq!(unread(&inbox), [21, 22, 1, 2, 11, 12]);
     }
 
     #[test]
@@ -341,6 +607,12 @@ mod tests {
                 panic!("the open inbox takes every item");
             };
             assert_eq!(inbox.withdraw(ticket), Some(item));
+            assert!(inbox.0.lock().slots.len() <= 2);
+        }
+        for item in 1..100 {
+            assert!(inbox.push(item).is_ok());
+            assert!(inbox.push(item).is_ok());
+            assert_eq!(inbox.take_matching(|unread| *unread == item), [item, item]);
             assert!(inbox.0.lock().slots.len() <= 2);
         }
         assert_eq!(inbox.try_next(), Next::Item(0));

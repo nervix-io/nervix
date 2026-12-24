@@ -35,10 +35,10 @@ use nervix_primitives::{
     sync::blocking::OnceLock,
     task::{TaskTracker, TaskTrackerToken},
 };
-use nervix_relay_channel::{Inbox, Next, Place};
+use nervix_relay_channel::{Inbox, Next, Place, Ticket};
 
 use super::{
-    relay_branch_readers::{ReaderBranches, UnattendedBranches},
+    relay_branch_readers::{ReaderBranches, WaitingBatch},
     *,
 };
 use crate::runtime_drain_count::DrainCount;
@@ -197,6 +197,8 @@ struct UnreadShare {
     /// The waits that last until the reader took the batch or gave it up. They hear of it last, so
     /// whoever waited finds the batch counted where it went.
     held_up: Vec<TaskTrackerToken>,
+    /// Which branch takes the batch, for a reader whose branches each read for themselves.
+    branch: Option<BranchKeyFingerprint>,
 }
 
 /// What a reader's share of a batch tells its records' sources when the reader never takes the
@@ -228,6 +230,7 @@ impl UnreadShare {
             place,
             counted,
             held_up,
+            branch: _,
         } = self;
         match (mode, answer) {
             (AckMode::Attached, ShareAnswer::Done) => stored.batch.ack_success(),
@@ -287,6 +290,18 @@ impl UnreadBatch {
             share.held_up.push(wait.token());
         }
     }
+
+    /// Whether `branch` takes the batch, or the one execution of a reader that is not parametrized.
+    fn is_of(&self, branch: Option<BranchKeyFingerprint>) -> bool {
+        match &self.0 {
+            Some(share) => share.branch == branch,
+            None => false,
+        }
+    }
+
+    fn key(&self) -> Option<BranchKey> {
+        self.0.as_ref()?.stored.batch.key.clone()
+    }
 }
 
 impl Drop for UnreadBatch {
@@ -314,8 +329,39 @@ impl UnreadBatches {
         self.0.len()
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+    /// Finds the oldest unread batch that came after the one `seen` names, or the oldest of all, and
+    /// leaves it unread. There is none any more once the hand-over ended and nothing is left after
+    /// `seen`.
+    pub(super) fn poll_look(
+        &self,
+        seen: Option<Ticket>,
+        cx: &std::task::Context<'_>,
+    ) -> std::task::Poll<Option<WaitingBatch>> {
+        self.0
+            .poll_look(seen, cx, UnreadBatch::key)
+            .map(|found| found.map(|(ticket, key)| WaitingBatch { ticket, key }))
+    }
+
+    /// Whether a batch of `branch` is unread.
+    fn has_of(&self, branch: Option<BranchKeyFingerprint>) -> bool {
+        self.0.contains(|unread| unread.is_of(branch))
+    }
+
+    /// Takes every unread batch of `branch`, in order, still unread and in its place.
+    fn take_of(&self, branch: Option<BranchKeyFingerprint>) -> Vec<UnreadBatch> {
+        self.0.take_matching(|unread| unread.is_of(branch))
+    }
+
+    /// Takes the batch `ticket` names while keeping quiesce accounting continuous across the take,
+    /// unless the batch is not unread here any more.
+    pub(super) fn take_with_quiesce(
+        &self,
+        ticket: Ticket,
+        counters: &Arc<NodeQuiesceCounters>,
+    ) -> Option<(RelayRecordBatch, NodeQuiesceWorkGuard)> {
+        let work = NodeQuiesceWorkGuard::begin(counters.clone());
+        let batch = self.0.withdraw(ticket)?.take();
+        Some((batch, work.for_taken_in_batch()))
     }
 
     pub(super) fn poll_take(
@@ -370,10 +416,9 @@ impl UnreadBatches {
     }
 
     /// Keeps `wait` from ending until what is unread now was taken or given up, however much comes
-    /// after it. The reader takes its batches in order, so the last of them is all there is to wait
-    /// for.
+    /// after it.
     pub(super) fn hold_up(&self, wait: &TaskTracker) {
-        self.0.visit_last_unread(|last| last.hold_up(wait));
+        self.0.visit_unread(|unread| unread.hold_up(wait));
     }
 
     /// Ends the hand-over. The reader still takes what is unread, and sees the end after it.
@@ -416,8 +461,8 @@ impl ReaderEnd {
 /// more, nobody would ever read, so the registration ends and holds back no sender.
 ///
 /// The batches wait here for a reader with one task for all branches. When each branch of a reader
-/// reads for itself, its batches wait in its own part of the relay, and count here with the others.
-/// Only those of branches this node knows nothing of any more come here then.
+/// reads for itself, a task takes its branch's batches from the branch's own part of the relay, and
+/// they count here with the others. Only the batches of a branch without such a task wait here then.
 #[derive(Debug)]
 pub(super) struct ReaderRegistration {
     unread: UnreadBatches,
@@ -427,18 +472,17 @@ pub(super) struct ReaderRegistration {
     /// How the registration ended, recorded before anybody answers for what it leaves. The first
     /// end stands.
     end: OnceLock<ReaderEnd>,
-    /// The branches that have batches and no task, when each branch reads for itself.
-    unattended: UnattendedBranches,
 }
 
 impl ReaderRegistration {
     /// The reader's share of `stored`, which occupies `place` until the reader took it. It counts as
-    /// unread from here on.
+    /// unread from here on. `branch` says which branch takes it, when each reads for itself.
     pub(super) fn share(
         &self,
         stored: Arc<StoredBatch>,
         mode: AckMode,
         place: Option<Place>,
+        branch: Option<BranchKeyFingerprint>,
     ) -> UnreadBatch {
         UnreadBatch(Some(UnreadShare {
             stored,
@@ -446,14 +490,51 @@ impl ReaderRegistration {
             place,
             counted: Some(self.backlog.enter()),
             held_up: Vec::new(),
+            branch,
         }))
     }
 
-    /// Hands the reader its share of `stored` here. The share of a reader whose registration ended
-    /// is answered as that end says.
-    pub(super) fn hand_over(&self, stored: Arc<StoredBatch>, mode: AckMode, place: Option<Place>) {
-        if let Err(unread) = self.unread.push(self.share(stored, mode, place)) {
+    /// Hands the reader its share `unread` here. The share of a reader whose registration ended is
+    /// answered as that end says.
+    pub(super) fn keep(&self, unread: UnreadBatch) {
+        if let Err(unread) = self.unread.push(unread) {
             self.give_up(unread);
+        }
+    }
+
+    /// The batches that wait here.
+    pub(super) fn unread(&self) -> &UnreadBatches {
+        &self.unread
+    }
+
+    /// Whether a batch of `branch` waits here for a task of the branch.
+    pub(super) fn has_of(&self, branch: Option<BranchKeyFingerprint>) -> bool {
+        self.unread.has_of(branch)
+    }
+
+    /// Takes every batch of `branch` that waits here, in order, for a task of the branch.
+    pub(super) fn take_of(&self, branch: Option<BranchKeyFingerprint>) -> Vec<UnreadBatch> {
+        self.unread.take_of(branch)
+    }
+
+    /// Lets `unread`, which a task of `branch` leaves, wait here for the branch's next task, ahead of
+    /// what waits here for the branch already. Gives back what a registration that ended does not
+    /// take.
+    pub(super) fn take_back(
+        &self,
+        unread: Vec<UnreadBatch>,
+        branch: Option<BranchKeyFingerprint>,
+    ) -> Vec<UnreadBatch> {
+        if unread.is_empty() {
+            return unread;
+        }
+        match self
+            .unread
+            .0
+            .push_ahead(unread, |later| later.is_of(branch))
+        {
+            Ok(()) => Vec::new(),
+            Err(unread) => unread,
         }
     }
 
@@ -497,11 +578,6 @@ impl ReaderRegistration {
     pub(super) fn hold_up(&self, wait: &TaskTracker) {
         self.unread.hold_up(wait);
     }
-
-    /// The branches that have batches and no task that takes them.
-    pub(super) fn unattended(&self) -> &UnattendedBranches {
-        &self.unattended
-    }
 }
 
 /// One end of a reader's registration. The registration ends with the last of them, and what the
@@ -527,7 +603,6 @@ impl ReaderHold {
                 backlog: ReaderBacklog::new(relay),
                 holders: AtomicUsize::new(1),
                 end: OnceLock::new(),
-                unattended: UnattendedBranches::new(),
             }),
             branches,
         }
@@ -705,6 +780,7 @@ impl SessionInbox {
             place,
             counted: None,
             held_up: Vec::new(),
+            branch: None,
         }));
         match inbox.unread.push(unread) {
             Ok(ticket) => Some(SessionShare {
@@ -892,7 +968,8 @@ impl ReadersOnlyRelay {
             .occupy();
         let stored = StoredBatch::new(batch, None);
         for reader in self.readers.lock().iter() {
-            reader.hand_over(stored.clone(), AckMode::Attached, Some(place.clone()));
+            let place = Some(place.clone());
+            reader.keep(reader.share(stored.clone(), AckMode::Attached, place, None));
         }
     }
 

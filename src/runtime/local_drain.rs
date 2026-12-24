@@ -453,9 +453,8 @@ impl OneRelayAndNode {
     fn hand_to_readers(&self) {
         let stored = StoredBatch::new(Self::batch(), None);
         for (_, reader) in self.fanout.shared().readers().load().readers() {
-            reader
-                .registration
-                .hand_over(stored.clone(), reader.mode, None);
+            let registration = &reader.registration;
+            registration.keep(registration.share(stored.clone(), reader.mode, None, None));
         }
     }
 }

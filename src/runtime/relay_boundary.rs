@@ -711,16 +711,27 @@ impl RelayBoundaryFanout {
         )
     )]
     pub(super) async fn finishes_what_it_holds(&self) {
-        let shared = &self.0.shared;
-        shared.transit().hands_on_what_it_holds().await;
+        self.0.shared.transit().hands_on_what_it_holds().await;
         let unread = TaskTracker::new();
-        shared.readers().hold_up_until_read(&unread);
+        // A batch moves from a reader's registration to its branch when a task comes to read the
+        // branch, and back when that task goes. So the registrations are asked on both sides of the
+        // branches.
+        self.hold_up_until_readers_took(&unread);
         for unit in self.units() {
-            unit.readers().hold_up_until_read(&unread);
             self.visit_parts(&unit, |part| part.hold_up_until_read(&unread));
         }
+        self.hold_up_until_readers_took(&unread);
         unread.close();
         unread.wait().await;
+    }
+
+    /// Keeps `wait` from ending until what waits with the relay's readers here now was taken or given
+    /// up.
+    fn hold_up_until_readers_took(&self, wait: &TaskTracker) {
+        self.0.shared.readers().hold_up_until_read(wait);
+        for unit in self.units() {
+            unit.readers().hold_up_until_read(wait);
+        }
     }
 
     /// Closes this node's gates before the whole relay, or before `unit` alone, for what `hold`

@@ -2106,3 +2106,6 @@ mod channel_tests;
 
 #[path = "relay_boundary_following_tests.rs"]
 pub(super) mod following_tests;
+
+#[path = "relay_branch_readers_tests.rs"]
+mod branch_readers_tests;

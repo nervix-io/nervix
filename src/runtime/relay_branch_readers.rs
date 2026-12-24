@@ -1,10 +1,10 @@
-//! What each branch of a reader has yet to take of a relay.
+//! The batches each branch of a reader has yet to take of a relay.
 //!
 //! Layer: data plane.
 //!
 //! - **Owns.** The batches one branch has yet to take for a reader whose branches each read for
-//!   themselves, the end of a relay a branch's task reads through, and which branches have batches
-//!   and no task.
+//!   themselves, and the two ends of a relay read that way: the one a branch's task takes its own
+//!   batches through, and the one its unit finds every other batch through.
 //! - **Depends on.** A reader's registration with its unread batches, and the branches' parts of the
 //!   relay.
 //! - **Must not know.** How a batch got into the relay, who decides that a branch exists, or what a
@@ -15,8 +15,9 @@
 //! and nobody else. The one registration of the processor's unit stands for all of its branches: what
 //! they have not taken counts there, and its end ends them all.
 //!
-//! A batch may come before its branch has a task, and a task may end with batches left. They wait
-//! in the branch's part, and the unit hears that some branch needs a task.
+//! A batch may come before its branch has a task, and a task may end with batches left. Such a batch
+//! waits with the unit, still in its place, and the unit finds there which branch needs a task. The
+//! task takes over what waits for its branch as it attaches.
 
 #![cfg_attr(
     nervix_lint,
@@ -30,7 +31,8 @@
     )
 )]
 
-use nervix_primitives::{sync::Notify, task::TaskTracker};
+use nervix_primitives::task::TaskTracker;
+use nervix_relay_channel::Ticket;
 
 use super::{
     relay_part::{PartUse, RelayEnd},
@@ -60,7 +62,7 @@ impl ReaderBranches {
     /// Hands every batch that the branches of `registration` have not taken to `answer`.
     ///
     /// The end of the registration is recorded before. A part that enters its branch meanwhile may
-    /// be missed here, and nothing waits in it: whoever stores a batch there finds the registration
+    /// be missed here, and nothing waits in it: a task that attaches there finds the registration
     /// ended.
     #[cfg_attr(
         nervix_lint,
@@ -86,7 +88,7 @@ impl ReaderBranches {
     }
 }
 
-/// The batches one branch has yet to take for one reader.
+/// The batches one branch has yet to take for one reader, while a task of the branch reads them.
 #[derive(Debug)]
 pub(super) struct BranchInbox {
     reader: NodeRef,
@@ -108,148 +110,74 @@ impl BranchInbox {
         Arc::ptr_eq(&self.registration, registration)
     }
 
-    /// Gives back what the branch has not taken, for whoever ended its reader's registration.
+    /// Hands the branch `unread` while the inbox is in the branch's part, whose lock the caller
+    /// holds.
+    fn hand_over(&self, unread: UnreadBatch) {
+        self.unread
+            .push(unread)
+            .verified("an inbox takes batches until it has left its branch's part");
+    }
+
+    /// Gives back what the branch has not taken, and takes nothing more.
     pub(super) fn give_back(&self) -> Vec<UnreadBatch> {
         self.unread.end_and_give_back()
     }
 
-    /// Answers what the branch has not taken as the end of its reader's registration says.
-    pub(super) fn give_up(&self) {
-        for unread in self.give_back() {
+    /// Answers `unread`, batches the branch never takes, as the end of its reader's registration
+    /// says.
+    pub(super) fn give_up(&self, unread: Vec<UnreadBatch>) {
+        for unread in unread {
             self.registration.give_up(unread);
         }
     }
 }
 
-/// How many branches of one reader have batches and no task that takes them, and word of each that
-/// comes to be one. It names none of them: whoever gives the branches their tasks goes over the
-/// partition's branches, and only while there is one to find.
-#[derive(Debug)]
-pub(super) struct UnattendedBranches {
-    count: AtomicUsize,
-    appeared: Notify,
-}
-
-impl UnattendedBranches {
-    pub(super) fn new() -> Self {
-        Self {
-            count: AtomicUsize::new(0),
-            appeared: Notify::new(),
-        }
-    }
-
-    /// Resolves once a branch came to be unattended since the last time this resolved. It says so
-    /// once, however many did.
-    async fn appeared(&self) {
-        self.appeared.notified().await;
-    }
-
-    fn exist(&self) -> bool {
-        self.count.load(Ordering::Acquire) > 0
-    }
-}
-
-/// Counts one branch as unattended, from the batch that finds no task until a task comes or nothing
-/// waits for one any more.
-#[derive(Debug)]
-struct UnattendedBranch(Arc<ReaderRegistration>);
-
-impl UnattendedBranch {
-    fn of(registration: &Arc<ReaderRegistration>) -> Self {
-        let unattended = registration.unattended();
-        unattended.count.fetch_add(1, Ordering::AcqRel);
-        // Told after the branch counts, so whoever hears it finds the branch.
-        unattended.appeared.notify_one();
-        Self(registration.clone())
-    }
-}
-
-impl Drop for UnattendedBranch {
-    fn drop(&mut self) {
-        self.0.unattended().count.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-/// The inboxes one branch's part of a relay keeps, one for each graph node whose branches read for
-/// themselves.
+/// The inboxes the tasks of one branch read, one for each graph node whose branches read for
+/// themselves. A graph node without a task for this branch has none here.
+///
+/// Whoever ends a registration goes over the parts and takes its inboxes out of them. So an inbox
+/// that is still here is found by whoever ended its registration, with everything handed to it.
 #[derive(Debug, Default)]
-pub(super) struct BranchReaders(BTreeMap<NodeRef, BranchReader>);
+pub(super) struct BranchReaders(BTreeMap<NodeRef, Arc<BranchInbox>>);
 
+/// What a task finds as it attaches to its branch.
 #[derive(Debug)]
-struct BranchReader {
-    inbox: Arc<BranchInbox>,
-    /// How many tasks read the inbox. The task that takes over may come before the one it replaces
-    /// is gone.
-    tasks: usize,
-    /// There while the inbox has batches and no task takes them.
-    unattended: Option<UnattendedBranch>,
-}
-
-/// A task's way into the inbox of its branch.
-#[derive(Debug)]
-#[must_use = "the inbox an ended registration left behind is still to be given up"]
 pub(super) struct AttachedReader {
     pub(super) inbox: Arc<BranchInbox>,
-    /// The inbox of an earlier registration of the same reader, which nobody reads any more.
+    /// The inbox of an earlier registration of the same reader. Whoever ended that one has not come
+    /// by this part yet and finds the inbox here no more.
     pub(super) former: Option<Arc<BranchInbox>>,
 }
 
 impl BranchReaders {
-    /// Hands `reader`'s branch its share of a batch, `unread`, which `registration` counts. A share
-    /// nobody comes to take is answered at once.
-    ///
-    /// What comes back is the inbox of an earlier registration of the reader, which the caller gives
-    /// up once it let go of the part.
-    #[must_use = "the inbox an ended registration left behind is still to be given up"]
+    /// Hands `reader`'s branch its share of a batch, `unread`, which `registration` counts. The
+    /// share waits with the unit while no task reads the branch, and when it `goes_behind` a batch
+    /// of the branch that waits there.
     pub(super) fn hand_over(
-        &mut self,
+        &self,
         reader: &NodeRef,
         registration: &Arc<ReaderRegistration>,
         unread: UnreadBatch,
-    ) -> Option<Arc<BranchInbox>> {
-        // Whoever ends a registration records it before it goes over the parts. So either that one
-        // finds the batch here, or the end is read here.
-        if registration.has_ended() {
-            registration.give_up(unread);
-            return None;
+        goes_behind: bool,
+    ) {
+        match self.0.get(reader) {
+            Some(inbox) if inbox.is_of(registration) && !goes_behind => inbox.hand_over(unread),
+            Some(_) | None => registration.keep(unread),
         }
-        if let Some(branch) = self.0.get_mut(reader)
-            && branch.inbox.is_of(registration)
-        {
-            branch.hand_over(unread);
-            return None;
-        }
-        let mut branch = BranchReader {
-            inbox: BranchInbox::new(reader, registration),
-            tasks: 0,
-            unattended: None,
-        };
-        branch.hand_over(unread);
-        let former = self.0.insert(reader.clone(), branch)?;
-        Some(former.inbox)
     }
 
-    /// Attaches a task that reads the branch for `reader`, whose `registration` the caller holds. A
+    /// Attaches a task that reads `branch` for `reader`, whose `registration` the caller holds. The
+    /// task finds what an earlier task of the branch still had, and then what waits with the unit. A
     /// registration that a change ended has nothing left to read, so its task finds the end.
     pub(super) fn attach(
         &mut self,
         reader: &NodeRef,
         registration: &Arc<ReaderRegistration>,
+        branch: Option<BranchKeyFingerprint>,
     ) -> AttachedReader {
-        if let Some(branch) = self.0.get_mut(reader)
-            && branch.inbox.is_of(registration)
-        {
-            branch.tasks = branch
-                .tasks
-                .checked_add(1)
-                .assured("each task that reads a branch is a value in memory");
-            branch.unattended = None;
-            return AttachedReader {
-                inbox: branch.inbox.clone(),
-                former: None,
-            };
-        }
         let inbox = BranchInbox::new(reader, registration);
+        // Whoever ends a registration records it before it goes over the parts. So either the end
+        // is read here, or that one finds the inbox.
         if registration.has_ended() {
             inbox.unread.end();
             return AttachedReader {
@@ -257,31 +185,52 @@ impl BranchReaders {
                 former: None,
             };
         }
-        let branch = BranchReader {
-            inbox: inbox.clone(),
-            tasks: 1,
-            unattended: None,
-        };
-        let former = self.0.insert(reader.clone(), branch);
-        AttachedReader {
-            inbox,
-            former: former.map(|former| former.inbox),
+        let mut former = self.0.insert(reader.clone(), inbox.clone());
+        if let Some(before) = former.take_if(|before| before.is_of(registration)) {
+            for unread in before.give_back() {
+                inbox.hand_over(unread);
+            }
+        }
+        for unread in registration.take_of(branch) {
+            inbox.hand_over(unread);
+        }
+        AttachedReader { inbox, former }
+    }
+
+    /// Hands the task that reads `branch` for `reader` what waits for the branch with the unit, and
+    /// says whether there is such a task.
+    pub(super) fn hand_on(
+        &self,
+        reader: &NodeRef,
+        registration: &Arc<ReaderRegistration>,
+        branch: Option<BranchKeyFingerprint>,
+    ) -> bool {
+        match self.0.get(reader) {
+            Some(inbox) if inbox.is_of(registration) => {
+                for unread in registration.take_of(branch) {
+                    inbox.hand_over(unread);
+                }
+                true
+            }
+            Some(_) | None => false,
         }
     }
 
-    /// Detaches one task from `inbox`. What it leaves unread waits for the branch's next task.
-    pub(super) fn detach(&mut self, inbox: &Arc<BranchInbox>) {
-        let Some(branch) = self.0.get_mut(&inbox.reader) else {
-            return;
-        };
-        if !Arc::ptr_eq(&branch.inbox, inbox) {
-            return;
+    /// Detaches the task that read `branch` through `inbox`. What it leaves waits with the unit from
+    /// here on, ahead of every later batch of the branch. A registration that ended takes nothing,
+    /// so what comes back is for the caller to give up once it let go of the part.
+    #[must_use = "a batch the unit does not take is still to be answered"]
+    pub(super) fn detach(
+        &mut self,
+        inbox: &Arc<BranchInbox>,
+        branch: Option<BranchKeyFingerprint>,
+    ) -> Vec<UnreadBatch> {
+        match self.0.get(&inbox.reader) {
+            Some(current) if Arc::ptr_eq(current, inbox) => {}
+            Some(_) | None => return Vec::new(),
         }
-        branch.tasks = branch
-            .tasks
-            .checked_sub(1)
-            .assured("each task that reads a branch leaves it once");
-        branch.mark_unattended();
+        self.0.remove(&inbox.reader);
+        inbox.registration.take_back(inbox.give_back(), branch)
     }
 
     /// Takes out the inbox of `reader`'s ended `registration`.
@@ -290,33 +239,24 @@ impl BranchReaders {
         reader: &NodeRef,
         registration: &Arc<ReaderRegistration>,
     ) -> Option<Arc<BranchInbox>> {
-        if !self.0.get(reader)?.inbox.is_of(registration) {
+        if !self.0.get(reader)?.is_of(registration) {
             return None;
         }
-        let branch = self.0.remove(reader)?;
-        Some(branch.inbox)
-    }
-
-    /// Whether `reader`'s branch has batches here and no task that takes them.
-    pub(super) fn is_unattended(&self, reader: &NodeRef) -> bool {
-        match self.0.get(reader) {
-            Some(branch) => branch.unattended.is_some(),
-            None => false,
-        }
+        self.0.remove(reader)
     }
 
     /// Keeps `wait` from ending until every batch that is unread here now was taken or given up.
     pub(super) fn hold_up(&self, wait: &TaskTracker) {
-        for branch in self.0.values() {
-            branch.inbox.unread.hold_up(wait);
+        for inbox in self.0.values() {
+            inbox.unread.hold_up(wait);
         }
     }
 
     /// Answers what the branch has not taken, because the relay ended here as `end` says. The task
     /// that still reads the branch finds the end.
     pub(super) fn end(self, end: RelayEnd) {
-        for branch in self.0.into_values() {
-            for unread in branch.inbox.give_back() {
+        for inbox in self.0.into_values() {
+            for unread in inbox.give_back() {
                 match end {
                     RelayEnd::Stopped => unread.refuse(&RelayRefusal::ServiceLifetimeEnded),
                     RelayEnd::Dropped => unread.release_as_done(),
@@ -326,21 +266,11 @@ impl BranchReaders {
     }
 }
 
-impl BranchReader {
-    fn hand_over(&mut self, unread: UnreadBatch) {
-        if let Err(unread) = self.inbox.unread.push(unread) {
-            self.inbox.registration.give_up(unread);
-            return;
-        }
-        self.mark_unattended();
-    }
-
-    /// Counts the branch as unattended if it has batches and no task, unless it counts already.
-    fn mark_unattended(&mut self) {
-        if self.tasks == 0 && self.unattended.is_none() && !self.inbox.unread.is_empty() {
-            self.unattended = Some(UnattendedBranch::of(&self.inbox.registration));
-        }
-    }
+/// A batch that waits with a unit, because no task of its branch reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct WaitingBatch {
+    pub(super) ticket: Ticket,
+    pub(super) key: Option<BranchKey>,
 }
 
 /// A unit's end of a relay that each of the unit's branches reads for itself.
@@ -375,15 +305,43 @@ impl RelayBranchReaders {
         })
     }
 
-    /// Resolves once a branch got batches that no task takes, since the last time this resolved. It
-    /// says so once, however many branches there are.
-    pub(super) async fn unattended_appeared(&self) {
-        self.hold.registration().unattended().appeared().await;
+    /// Hands the task that reads the branch `key` in its lifetime `incarnation` what waits here for
+    /// that key, and says whether a task reads the branch. A batch waits here beside such a task
+    /// when it came through an earlier lifetime of the key, or before this node knew the key.
+    pub(super) fn hand_on(
+        &self,
+        key: &Option<BranchKey>,
+        incarnation: Option<u64>,
+    ) -> Result<bool, RelayRefusal> {
+        let branches = &self.branches;
+        let part = branches.relay.bind_part(&branches.unit, key, incarnation)?;
+        Ok(part
+            .part()
+            .hand_on_to_branch_reader(&branches.reader, self.hold.registration()))
     }
 
-    /// Whether a branch has batches now that no task takes.
-    pub(super) fn has_unattended(&self) -> bool {
-        self.hold.registration().unattended().exist()
+    /// Finds the oldest batch waiting here that came after the one `seen` names, or the oldest of
+    /// all. The batch stays where it is. There is none any more once the reader's registration ended
+    /// and nothing is left after `seen`.
+    pub(super) fn poll_waiting(
+        &self,
+        seen: Option<Ticket>,
+        cx: &std::task::Context<'_>,
+    ) -> std::task::Poll<Option<WaitingBatch>> {
+        self.hold.registration().unread().poll_look(seen, cx)
+    }
+
+    /// Takes the batch `ticket` names out of the relay for the unit to answer, unless it no longer
+    /// waits here. The node counts it as its work before the relay stops counting it as unread.
+    pub(super) fn take_waiting(
+        &self,
+        ticket: Ticket,
+        counters: &Arc<NodeQuiesceCounters>,
+    ) -> Option<(RelayRecordBatch, NodeQuiesceWorkGuard)> {
+        self.hold
+            .registration()
+            .unread()
+            .take_with_quiesce(ticket, counters)
     }
 
     /// Ends the reader as the drop that destroys it does, and gives back what none of its branches
@@ -398,7 +356,8 @@ impl RelayBranchReaders {
     }
 }
 
-/// The end of a relay through which one task reads one branch.
+/// The end of a relay through which one task reads one branch. What the task has not taken when it
+/// lets go of its end waits with the unit for the branch's next task.
 #[derive(Debug)]
 #[must_use = "a branch whose task let go of its end needs another task"]
 pub(super) struct RelayBranchFanIn {
@@ -434,6 +393,13 @@ impl RelayBranchFanIn {
 }
 
 impl Drop for RelayBranchFanIn {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a branch's task lets go of its end of each relay it read once"
+        )
+    )]
     fn drop(&mut self) {
         self.part.part().detach_branch_reader(&self.inbox);
     }

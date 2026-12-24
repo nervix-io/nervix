@@ -456,7 +456,8 @@ pub(super) struct LocalReader {
 pub(super) enum ReaderIntake {
     /// With the reader's registration, because one task reads every branch.
     Together,
-    /// In the branch's own part of the relay, because each branch has a task that reads it.
+    /// In the branch's own part of the relay, because each branch has a task that reads it. While a
+    /// branch has none, its share waits with the registration.
     EachBranch,
 }
 
