@@ -408,7 +408,9 @@ def rate_limit_table(surface, explanations):
         throttled = ", ".join(f"`{mode}`" for mode in limit["throttled"]) or "None"
         refused = ", ".join(f"`{mode}`" for mode in limit["refused"]) or "None"
         rows.append((f"`{row['entity']}`", held, throttled, refused, explanations[limit["class"]]))
-    return table(rows, ("Entity", "Holds source in", "Raises `THROTTLED` in", "Refuses `RATE LIMIT` in", "Why"))
+    headers = ("Entity", "Budgets source reads in", "Uses ordinary read or submission window in",
+               "Refuses `RATE LIMIT` in", "Why")
+    return table(rows, headers)
 
 
 def classified_table(surface, field, explanations):

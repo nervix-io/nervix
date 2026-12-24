@@ -122,6 +122,7 @@ mod statement;
 mod timestamp;
 mod udf;
 mod unit_placement;
+mod vhost_hostnames;
 mod wasm_state_generation;
 mod wasm_state_inspection;
 mod window_model_digest;
@@ -593,6 +594,9 @@ pub use udf::{CreateUdf, UdfArgument, UdfLanguage, UdfReturn};
 pub use unit_placement::{
     DomainPlacement, NodePlacement, OwnershipStateRecoveryOutcome, OwnershipStateReset,
     OwnershipStateResetCause, OwnershipTransition, RecordGeneration, ScheduledUnit, UnitRecord,
+};
+pub use vhost_hostnames::{
+    HostnameClaim, HostnameOwner, HostnameOwners, comparable_hostname, vhosts_among,
 };
 pub use wasm_state_generation::{
     InvalidWasmStateGeneration, WasmSavedStateRejection, WasmStateGeneration, WasmStateGenerations,

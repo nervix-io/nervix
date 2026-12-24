@@ -252,6 +252,7 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/paced.plexus`, `fixtures/generate-paced.jq` | The paced domain's graph and its two interleaved branches |
 | `fixtures/graceful-stop.plexus`, `fixtures/generate-graceful-stop.jq` | The [graceful-stop](#graceful-stop) domain's graph and its burst payloads: one JSON array of records per lane and source, on two interleaved branches |
 | `fixtures/stopped-intake.plexus`, `fixtures/generate-stopped-intake.jq` | The [stopped-intake](#stopped-intake) domain's graph, whose ingestor route takes tens of milliseconds per record, and its payloads: one JSON array of records per call, on two interleaved branches |
+| `fixtures/stopped-rate-limit.plexus` | The [stopped-rate-limit](#stopped-rate-limit) graph and its measured Kafka limit |
 | `fixtures/stopped-poll.plexus`, `fixtures/generate-stopped-poll.jq` | The [stopped-poll](#stopped-poll) domain's graph, whose ingestor polls one Prometheus query, and the answers its server gives out: eight samples each, on two interleaved branches |
 | `fixtures/correlator-comparison.plexus`, `fixtures/generate-correlator-comparison.jq` | The [correlator-comparison](#correlator-comparison) domain's graph and its burst records: orders on two interleaved branches from a source that acknowledges and one without acknowledgements, and one payment for each order with a payment of zero units ahead of every fifth order's |
 | `fixtures/window-terminal.plexus`, `fixtures/generate-window-terminal.jq` | The [window-terminal](#window-terminal) domain's graph and its burst readings: two interleaved branches per source, an acknowledged and an unacknowledged one, five bursts that leave one uncounted reading in every window between two of them, and a zero-sum first window on each acknowledged branch |
@@ -340,7 +341,7 @@ A run needs a Linux Docker host with the following.
   coreutils' does. Suite cleanup reads process state from `/proc` and `ps`.
 - **The local Docker socket.** `/var/run/docker.sock` must exist. Every scenario except
   `baseline`, `backup`, `backup-cycles`, `restore-fresh-cluster`, `restore-volume`,
-  `stopped-intake`, `stopped-poll`, `alteration-handover`, `key-failures`,
+  `stopped-intake`, `stopped-rate-limit`, `stopped-poll`, `alteration-handover`, `key-failures`,
   `correlator-comparison`, `window-result`, `paused-endpoint`, `stopped-requests`,
   `kept-connections`, `crowded-relays`, `many-rows`, `parameter-live`, `acknowledgements`,
   `inferencer-errors`, `state-defaults`, `slow-replica` and `credential-renewal` mounts it into
@@ -533,7 +534,7 @@ take. Besides the scenarios the table names for it, [held-rows](#held-rows) take
 | `--max-backlog N`, `--min-throughput-pct N` | `degraded-links` | 1 to 1,000, default 200; 1 to 100, default 50 |
 | `--max-recovery-backlog N`, `--max-memory-bytes N`, `--max-pending N` | `degraded-links`, `mixed-instability` | 0 to `--max-backlog`, default 20; at least 1 MiB, default 1 GiB; at least 1, default 128 |
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
-| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `stopped-intake`, `stopped-poll`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `window-terminal`, `returning-branch`, `moved-branch`, `replaced-owner`, `replaced-state`, `relocated-chain`, `observed-handoff`, `moved-partition`, `traded-keys`, `new-keys`, `backup-moving-keys`, `paused-endpoint`, `stopped-requests`, `stopped-confirmations`, `iceberg-commit-drop`, `paused-subscriber`, `state-defaults`, `slow-replica`, `kept-connections`, `kept-records`, `wasm-replica-loss`, `wasm-reset-owner-loss`, `crowded-relays` and `many-rows` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
+| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `stopped-intake`, `stopped-rate-limit`, `stopped-poll`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `window-terminal`, `returning-branch`, `moved-branch`, `replaced-owner`, `replaced-state`, `relocated-chain`, `observed-handoff`, `moved-partition`, `traded-keys`, `new-keys`, `backup-moving-keys`, `paused-endpoint`, `stopped-requests`, `stopped-confirmations`, `iceberg-commit-drop`, `paused-subscriber`, `state-defaults`, `slow-replica`, `kept-connections`, `kept-records`, `wasm-replica-loss`, `wasm-reset-owner-loss`, `crowded-relays` and `many-rows` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
 
 `hostname-handover` takes `--expect-failure` as well; [its section](#hostname-handover) shows the
 command.
@@ -562,7 +563,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-repartition-verifiers` | The option rules of [repartition](#repartition), its reader and window predicates, and its recovery and transition verdicts against synthetic transcripts: a replicated holder crash that reported every forced recovery, a moved unit with no recovery report or still on the killed node, a replicated deployment that reset a holding unit, a fault whose node owned nothing, a holder crash without replicas that reported every reset and one whose holder lost a key without naming its component or reported a promotion; a killed leader that owned no stateful unit, one whose units reported their recovery and one whose moved unit reported none; a transition open at the fault that retired, one whose holder had already given its key away, one that never retired or had retired before the fault, a node still in the previous epoch or counting a pending key, a retirement logged before the fault, a change to another count and a materialized row lost while the transition retired; and a [sequential growth](#sequential-growth) whose fault and restart landed while the sources disagreed and whose agreed layout was published once, one whose fault came after the sources agreed or while a reader still read, one whose reader resumed or waited for something else before the second source grew or listed fewer units, one whose parametrizer left its previous layout before the second source grew, and one that logged a failed topology publication after the sources agreed. The stateful self-test judges the processors' reported resets and the partitioned emitter's order |
 | `just test-chaos-inspection-verifiers` | The option rules of `--inspect-state`; its [reads](#state-inspection-during-failover) through the production CLI requests, which take the answer from stdout when the report of a refused read lands inside it or comes first, when a JSON Lines read is refused after its records and when other output on stderr lands inside its records or inside `DESCRIBE CLUSTER`; the observation normalizer; and the verdict on passing evidence and on each way a report can name the wrong owner, process or stage, lose durable state, hold rows its input never carried, or resume a continuation that is refused, leaves out a key or returns one again |
 | `just test-chaos-lifetimes-verifiers` | The option rules of `lifetimes`, and its [verdicts](#lifetimes) against synthetic ledgers: records enriched with their branch's profile, with an ignored lower or equal timestamp's version, or before a replacement applied; a lost parked record; repeats with and without a fault, before and past the milestone; generated rows of a state never held or going back; malformed and lost windows; a rotation that evicted nothing; an expiring branch that never expired or kept its first profile; a lost late record; and buffered records that were not held or waited for their flush interval |
-| `just test-chaos-endpoint-verifiers` | The option rules of `endpoints`, and its [route and WebSocket verdicts](#endpoints) against synthetic ledgers: accepted records that reach both domains, or a withdrawn domain's route; a lost, repeated, altered or unsent record; a record never accepted or abandoned; a client that stopped early; a bound route that answered 404; a retained connection that was refused with 1013, closed otherwise or not probed; a delivered probe; and a lost, repeated or altered frame |
+| `just test-chaos-endpoint-verifiers` | The option rules of `endpoints`, and its [route and WebSocket verdicts](#endpoints) against synthetic ledgers: accepted records that reach the output; a lost, repeated, altered or unsent record; a record never accepted or abandoned; a client that stopped early; a route that answered 404; a retained connection that was refused with 1013, closed otherwise or not probed; a delivered probe; and a lost, repeated or altered frame |
 | `just test-chaos-correctness-harness` | The [correctness harness](#correctness-reproductions) against stand-ins and synthetic evidence: the rules of `--expect-failure`; a burst's record and accepted ledger, including a producer that delivered part of it; negative-outcome counters that stayed, rose through ended waits, failed trees or unsent records, went back, are missing, or cannot be read; message-error counters that rose, went back or cannot be read, and only of the named node; the strict verdict on an exact delivery, on replay duplicates, a lost, changed or unexpected record, rising counters, an error event inside the window, thousands of error events and of lost records, an expected error event counted apart from them, a quiet window an observer did not follow throughout, and sources that share an event ID; its expected failures reported once and never delivered, delivered, reported short or over, beside another error event or a lost record, not accepted, or without their counters; and every outcome of an expected failure |
 | `just test-chaos-acknowledgements` | What [acknowledgements](#acknowledgements) observes, with only the required run tools on the `PATH`: the refused oversized row in node 1's log, and not a log without it, one Docker could not read, or a refusal of another relay's row or for another node; both rows at the junction; the oversized source's replay; the healthy source's acknowledgement; and the output row. Also a wait that needs a program the host does not have, which ends as a setup error naming it, and one whose container lacks a program, which times out |
 | `just test-chaos-key-failures` | The option rules of [key-failures](#key-failures), its fixture generator, its strict verdict with expected failures on the fixed deduplicator and reorderer and on one that gives every failing record the same empty key, and the one verdict it combines from both outputs, which fails with either and names the path of every symptom |
@@ -1177,6 +1178,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `domain-time` | 1 or 3; one node only with no fault or a cluster restart | None, or each voter in turn crashed, paused, isolated or stopped, or a cluster restart | 1 s, and `paced-load` at 250 ms | 1,000, 2,700 s |
 | `graceful-stop` | 3 | A domain `STOP` while records rest in every buffer and a slow destination holds a publish on the wire, then a `START` | 1 s, and two [burst loads](#burst-loads) of an acknowledged and an unacknowledged source | 1,000, 1,800 s |
 | `stopped-intake` | 1 or 3 | None; a domain `STOP` while an ingestor without acknowledgements computes the route of 500 records it has read, and nothing else of the domain is in motion, then a `START` | 1 s, and three payloads of one unacknowledged source | 1,000, 1,800 s |
+| `stopped-rate-limit` | 1 or 3 | None. A measured Kafka limit refuses a record at intake, and a domain `STOP` followed by `START` keeps the admitted orders. | 1 s, and three individual Kafka messages | 1,000, 1,800 s |
 | `stopped-poll` | 1 or 3 | None; a domain `STOP` while an ingestor without acknowledgements still reads the answer to a poll, and nothing else of the domain is in motion, then a `START` | 1 s, and three answers of one unacknowledged Prometheus source | 1,000, 1,800 s |
 | `mixed-instability` | 3 | A seeded or explicit plan of the families above, alone and combined | 1 s | Twice the planned timeline plus 15 minutes of records, at most 20,000; the duration plus the larger of the duration and 20 minutes, at most 6 hours |
 | `alteration-handover` | 1 or 3 | None; while a burst is in motion, an alteration replaces a deduplicator holding 6,000 branches, after `DOMAIN_DRAIN_TIMEOUT` is lowered to 1.5 s, or with `--replaces error-arm` a junction together with the reader of the relay its own error arm sends to | 1 s, and two burst loads per source | 1,000, 1,800 s |
@@ -2847,15 +2849,14 @@ just chaos run endpoints --image nervix:al2023 --fault cluster-restart
 just chaos run endpoints --image nervix:al2023 --nodes 1 --fault cluster-restart
 ```
 
-**The graphs.** The baseline path keeps its own traffic and exact ledger in its domain. Two more
-domains, `chaos_edge_primary` and `chaos_edge_peer`, each install `fixtures/endpoints.plexus`. Each
-declares the VHOST `chaos-edge.example` and the HTTP endpoint `/events` on it, so the two domains
-share one host and path. In each domain, an `HTTP ENDPOINT` ingestor in `MODE ACK MAX 64 ACK TIMEOUT
-10s` feeds a relay and an attached Kafka emitter, each with its own output topic. The primary also
-installs `fixtures/endpoints-websocket.plexus`: a `WEBSOCKETS ENDPOINT` ingestor in `MODE NO ACK` on
-`/stream`, with its own relay, emitter and topic. Endpoint ingestors serve on every node. On three
-nodes, one acknowledged `RELOCATE` in each domain moves the relays and emitters onto the observed
-follower that the faults target.
+**The graphs.** The baseline path keeps its own traffic and exact ledger in its domain. One more
+domain, `chaos_edge_primary`, installs `fixtures/endpoints.plexus`, which declares the VHOST
+`chaos-edge.example` and the HTTP endpoint `/events` on it. An `HTTP ENDPOINT` ingestor in `MODE ACK
+MAX 64 ACK TIMEOUT 10s` feeds a relay and an attached Kafka emitter with its own output topic. The
+domain also installs `fixtures/endpoints-websocket.plexus`: a `WEBSOCKETS ENDPOINT` ingestor in `MODE
+NO ACK` on `/stream`, with its own relay, emitter and topic. Endpoint ingestors serve on every node.
+On three nodes, one acknowledged `RELOCATE` moves the relays and emitters onto the observed follower
+that the faults target.
 
 **The client.** `endpoint-client.py` runs in the pinned Python image and sends its records through
 every node's HTTP listener in turn, one record due every 250 ms. It finishes every attempt of a
@@ -2867,16 +2868,13 @@ boundary is a record.
 
 **The phases.**
 
-1. **Shared route.** Records 1 to 40 reach both domains.
-2. **Withdrawn route.** The run stops the peer domain, and records 41 to 80 reach the primary
-   alone. The route stays published for the primary while the peer's binding is withdrawn.
-3. **Shared again.** The run starts the peer domain again, and records 81 to 120 reach both.
-4. **WebSocket.** While the HTTP client holds, a second client opens a WebSocket through a node
+1. **Route.** Records 1 to 120 reach the domain.
+2. **WebSocket.** While the HTTP client holds, a second client opens a WebSocket through a node
    other than the endpoint owner and sends 20 frames. The run then stops and starts the primary
    domain, which replaces the ingestor. The retained connection then sends one more frame, and
    the endpoint must close it with code 1013. The client then opens a new connection and sends
    20 more frames.
-5. **The fault.** The HTTP client sends records 121 to 160, then the rest of its 400 records while
+3. **The fault.** The HTTP client sends records 121 to 160, then the rest of its 400 records while
    the fault strikes. `--fault` selects the fault:
    - `none` holds no fault
    - `owner-crash` kills the endpoint owner, requires the endpoint work to leave it while it is
@@ -2889,19 +2887,15 @@ boundary is a record.
    cannot complete, ends without HTTP 200. The client attempts it again through the next node
    until a node accepts it.
 
-**The verdicts.** `verify-endpoint-evidence.sh` judges each domain's HTTP output against the
-client's ledger, and the WebSocket output against the WebSocket client's ledger. `START` and `STOP`
-complete only once every node's listener has its route or has withdrawn it, so a record
-belongs to exactly one phase.
+**The verdicts.** `verify-endpoint-evidence.sh` judges the HTTP output against the client's ledger,
+and the WebSocket output against the WebSocket client's ledger.
 
-- **Delivery.** Every record answered with HTTP 200 while a domain's route was bound reaches that
-  domain's output, with its exact content.
-- **Withdrawal.** No record of the peer's withdrawal reaches the peer.
-- **Duplicates.** A record may reach a domain more than once, or without a 200, only when one of
+- **Delivery.** Every record answered with HTTP 200 reaches the output, with its exact content.
+- **Duplicates.** A record may reach the output more than once, or without a 200, only when one of
   its attempts ended without an answer, or with an answer that does not refuse admission. A 404,
   a 400 or a `not_admitted` outcome refuses admission.
 - **Completion.** Every record is eventually answered with HTTP 200, none is abandoned at the
-  client's four-minute deadline, the client reaches the end of its input, and no bound route
+  client's four-minute deadline, the client reaches the end of its input, and the route never
   answers 404.
 - **WebSocket.**
   - Both connections are accepted.
@@ -3382,6 +3376,24 @@ records.
 observations, the counters, the observers' transcripts, `delivery.json` and `verdict.json`.
 `results/stopped-intake-progress.json` summarizes them. `just test-chaos-stopped-intake` checks the
 option rules, the payload generator and the verdict without Docker.
+
+### Stopped Rate Limit
+
+```sh
+just chaos run stopped-rate-limit --image nervix:al2023
+just chaos run stopped-rate-limit --image <base-image> --expect-failure unreported-throttle
+```
+
+Kafka sends two orders whose combined size is higher than the burst. The first fits and leaves room
+for the source to read again. The second exceeds the remaining allowance. The scenario observes
+two reads and one throttled refusal before issuing `STOP`. After `START` a third order arrives.
+The output must contain exactly the first and third orders, in order and with their original
+contents. The stop must report that all admitted work finished.
+
+An image with the old intake wait records a hold and zero refusals by the time `STOP` runs. The
+verdict names this `unreported-throttle`. The scenario also reports a failed stop or a differing
+output ledger. `stopped-rate-limit/` keeps the metric snapshots, command replies and delivered
+orders. `results/stopped-rate-limit-progress.json` holds the verdict and evidence paths.
 
 ### Stopped Poll
 
@@ -5260,7 +5272,8 @@ path of the next one, and never a mix or nothing in between. A node that install
 own must show the hostname gone.
 
 **The graphs.** Four domains each install `fixtures/hostname-handover.plexus` with their own
-hostnames, path, node and output topic:
+hostnames, path, node and output topic. A hostname belongs to one domain, so a next owner installs
+its graph only once the former owner released the hostname:
 
 | Hostname | Given up by | Taken over by |
 | --- | --- | --- |
@@ -5282,14 +5295,16 @@ A worker posts at most one record every 100 ms.
 
 **The sequence.**
 
-1. The four graphs are installed, and `START` follows in the two domains that hold the hostnames. The
-   first client starts, and within 90 seconds every route of the held node must have answered ten
-   times as the former owner's set does: 200 on its own paths, and 404 on `/claimed`.
+1. The two former owners install their graphs and `START` follows in each, and the two next owners
+   are created without a graph. The first client starts, and within 90 seconds every route of the
+   held node must have answered ten times as the former owner's set does: 200 on its own paths, and
+   404 on `/claimed`.
 2. Peer-side rules isolate the held node. It keeps its clients and the broker, and every packet
    between it and the other nodes is dropped. Its posts go on.
 3. Once the leader records the node as lost, each former owner drops its ingestors, endpoints and
-   VHOST in one transaction. The second client starts, and three seconds later `START` runs in each
-   next owner. The connected nodes therefore install the release and the claim one after the other.
+   VHOST in one transaction, which finishes without the isolated node. The second client starts, and
+   three seconds later each next owner installs its graph and `START` runs in it. The connected nodes
+   therefore install the release and the claim one after the other.
    The second client asks nothing earlier, because a request a connected node took for a former owner
    would wait for the relay on the isolated node.
 4. Three seconds after the connected nodes serve both next owners, the isolation heals, and the held
@@ -6678,7 +6693,7 @@ shards:
 | 3 | `mixed-seed-136` (seed 136, `temporary-quorum-loss`) 60; `ingestor-owner-crash` 6; `ingestor-instances-owner-crash` 7; `emitter-owner-crash` 5; `stale-follower` 4; `former-owner-restart` 10; `kept-connections-3` 15; `wasm-reset-owner-loss` 15 |
 | 4 | `mixed-rotating-preserve` 60; `rolling-restart-1` 5; `rolling-restart-3` 7; `backup-1` 4; `backup-3` 4; `paused-endpoint-1` 12; `kept-connections-1` 12; `moved-branch-holder-crash` (`--fault holder-crash`) 15 |
 | 5 | `mixed-rotating-temporary` 60; `mixed-burst-loss-leader-peer` 15; `pause-resume` 14; `database-failure-node-volume` (`--fault node-volume`) 20 |
-| 6 | `partition-follower` 9; `partition-asymmetric` 7; `partition-leader` 7; `partition-quorum-loss` 8; `degraded-delay`, `degraded-jitter`, `degraded-random-loss`, `degraded-burst-loss`, `degraded-rate-limit`, `degraded-combined` 10 each; `paused-subscriber` 12; `state-defaults` 8; `stopped-poll-1` 10 |
+| 6 | `partition-follower` 9; `partition-asymmetric` 7; `partition-leader` 7; `partition-quorum-loss` 8; `degraded-delay`, `degraded-jitter`, `degraded-random-loss`, `degraded-burst-loss`, `degraded-rate-limit`, `degraded-combined` 10 each; `paused-subscriber` 12; `state-defaults` 8; `stopped-rate-limit` 10; `stopped-poll-1` 10 |
 | 7 | `domain-time-1` 7; `domain-time-1-cluster-restart` 8; `domain-time-3` 7; `domain-time-3-cluster-restart` 10; `domain-time-3-voter-crash` 12; `domain-time-3-voter-pause` 20; `domain-time-3-voter-stop` 15; `paused-endpoint-3` 12; `stopped-poll-3` 12; `stopped-confirmations` 12 |
 | 8 | `stateful-1` 20; `stateful-1-cluster-restart` 22; `stateful-3` 20; `stateful-3-owner-crash` 20; `stopped-intake-3` 12; `hostname-handover` 12; `moved-partition` 12 |
 | 9 | `stateful-3-owner-pause` 20; `stateful-3-owner-partition` 25; `stateful-3-cluster-restart` 22; `domain-time-3-voter-partition` 25; `crowded-relays` 12; `many-rows` 12 |

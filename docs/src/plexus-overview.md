@@ -1034,6 +1034,10 @@ CREATE [IF NOT EXISTS] VHOST <name> <hostname>, ...
   [WITH TLS <resource> VERSION <n> | LATEST];
 ```
 
+A hostname belongs to the one domain whose VHOST serves it: a VHOST that names a hostname a VHOST of
+another domain serves is refused until that VHOST is dropped. See
+[Ingestors](./ingestors.md#http-endpoint-and-websockets-endpoint).
+
 Every resource binding names its version: `WITH TLS` on a VHOST, `USING RESOURCE` on a protobuf
 codec, protobuf signaling protocol, inferencer, or WASM processor, `FROM RESOURCE` on a hash map,
 and `MOUNT` on a client. `VERSION <n>` binds that completed version. `VERSION LATEST` binds the

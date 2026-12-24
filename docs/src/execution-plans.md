@@ -233,8 +233,9 @@ An ingestor plan also carries its typed rate-limit plan: each `RATE LIMIT` claus
 into the allowance's quota, within the engine's bounds, and the charge a payload pays in it, one
 unit, a payload fact read directly such as `payload.bytes`, or a measure lowered into the program
 the host compiles against the payload facts, metadata and headers the entity declares. The plan
-also states whether an empty allowance holds the source or consumes an excess payload immediately
-as a `THROTTLED` error, as the entity and delivery mode declare. A clause
+also states whether the ingestor's entity and delivery mode can use an empty allowance to hold
+the source before a read. Every payload the ingestor reads that exceeds its current allowance
+is consumed as a `THROTTLED` error. A clause
 the conversion refuses fails the plan as `EntrypointPlanError::InvalidRateLimit`; `CREATE` and
 `ALTER` refuse it before through the same conversion. Binding compiles each measure once per node
 with the projection of what the measures read, and every execution unit's allowance starts from
@@ -475,9 +476,11 @@ owns a cut's refusal and resumption after its pause commits beyond that deadline
 ### Hostnames That Pass Between Domains
 
 A hostname can pass from one domain to another. Say `orders` drops the VHOST of `shop.example.com`
-with its endpoints and ingestors, and `billing` starts with a VHOST of the same name. These are two
-changes, but a node often installs both at once: it was away for a while, or the second one committed
-while it was still installing something else. The node goes through its domains one after another, and
+with its endpoints and ingestors, and `billing` starts with a VHOST of the same name. A hostname
+belongs to one domain, so `billing` can declare it only once `orders` released it
+([Ingestors](./ingestors.md)). These are two changes, but a node can install both at once, for
+example when it was cut off for a while and the cluster went on without it. The node goes through
+its domains one after another, and
 the ingestors of `billing` start only in the activation, after every node prepared the revision. In
 between, a request must find every path of `orders` or every path of `billing`, never some of each and
 never none. So the node hands the hostname over in four steps.
