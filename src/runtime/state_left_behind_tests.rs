@@ -19,7 +19,7 @@ use nervix_primitives::time::timeout;
 
 use super::*;
 use crate::{
-    runtime::test_fixtures::{node_running, relay_services, swap_running_domain},
+    runtime::test_fixtures::running_domain::{node_running, relay_services, swap_running_domain},
     runtime_ack::{AckCompletion, AckOutcome, AckSet},
     runtime_schema::{RuntimeValue, test_runtime_row},
 };

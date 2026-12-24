@@ -86,6 +86,7 @@ impl Drop for ToldOfStateLeftBehind {
     }
 }
 
-#[cfg(test)]
+// The tests fail a swap through the swap fault injection, which only a test build carries.
+#[cfg(all(test, feature = "testing"))]
 #[path = "state_left_behind_tests.rs"]
 mod tests;

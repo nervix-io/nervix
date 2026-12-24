@@ -1,0 +1,84 @@
+//! A node that runs a whole domain, and the change of that domain in place.
+//!
+//! Layer: test harness.
+//! - **Owns.** Building a running domain from a schedule, applying the next schedule to it the way a
+//!   node does, and how its parts are parametrized by the fixtures' one parametrizer.
+//! - **Depends on.** The production rebuild and swap, and the runtime's other fixtures.
+//! - **Must not know.** What a test expects of the change.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "owns the test harness boundary declared above")
+)]
+
+use super::*;
+use crate::registry::ExecutionDelta;
+
+/// The runtime of the node `name`, attached to a cluster of its own, which runs `scheduled` as the
+/// unpaced `domain`.
+pub(in crate::runtime) async fn node_running(
+    name: &str,
+    domain: &DomainName,
+    scheduled: ScheduledDomain,
+) -> Runtime {
+    let node = named::<ClusterNodeName>(name);
+    let runtime = Runtime::default();
+    attach_loopback_cluster(&runtime, &node).await;
+    runtime.sync_domains(&BTreeMap::from([(
+        domain.clone(),
+        unpaced_domain_state(domain.as_str()),
+    )]));
+    runtime
+        .rebuild_domain_from_schedule(&node, domain, Some(scheduled), true)
+        .await
+        .assured("the fixture builds a running domain");
+    runtime
+}
+
+/// The boundary services of `relay` in the running `domain`.
+pub(in crate::runtime) fn relay_services(
+    runtime: &Runtime,
+    domain: &DomainName,
+    relay: &str,
+) -> Arc<RelayBoundaryServices> {
+    let execution = runtime
+        .inner
+        .executions
+        .get(domain)
+        .assured("the test domain keeps its execution installed");
+    execution
+        .relay_services
+        .get(&named::<RelayName>(relay))
+        .assured("the fixture declares the relay")
+        .clone()
+}
+
+/// Makes `desired` of the running `domain` in place, as a node does with the next committed
+/// schedule after `installed`.
+///
+/// The future of a swap is large in a debug build, and the thread of a test has a small stack, so
+/// it lives on the heap.
+pub(in crate::runtime) async fn swap_running_domain(
+    runtime: &Runtime,
+    domain: &DomainName,
+    installed: &ScheduledDomain,
+    desired: &ScheduledDomain,
+) -> error_stack::Result<(), RuntimeError> {
+    let ExecutionDelta::EntitySwap(swap) = ExecutionDelta::between(Some(installed), Some(desired))
+    else {
+        panic!("the change swaps parts of the running domain");
+    };
+    let revision = ExecutionRevision::from_scheduled(desired)
+        .assured("the fixture schedules a complete revision");
+    Box::pin(runtime.swap_scheduled_nodes(domain, revision, &swap)).await
+}
+
+/// How a relay or processor that runs once for each tenant is parametrized, by the one partition
+/// of `by_tenant`.
+pub(in crate::runtime) fn resolved_by_tenant() -> ResolvedParametrization {
+    ResolvedParametrization::parametrized(
+        named("by_tenant"),
+        tenant_key_schema(),
+        nervix_models::ResolvedParametrizerPartitions::ONE,
+    )
+}

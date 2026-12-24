@@ -929,6 +929,8 @@ impl StagedIdentities {
     }
 }
 
-#[cfg(test)]
+// The tests also fail and pause swaps through the swap fault injection, which only a test build
+// carries.
+#[cfg(all(test, feature = "testing"))]
 #[path = "swap_stops_tests.rs"]
 mod tests;

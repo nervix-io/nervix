@@ -34,8 +34,10 @@ use crate::{
     runtime::{
         parametrizer_partition::TestBranchPartition,
         test_fixtures::{
-            node_running, relay_services, resolved_by_tenant, single_partition_nodes,
-            swap_running_domain,
+            running_domain::{
+                node_running, relay_services, resolved_by_tenant, swap_running_domain,
+            },
+            single_partition_nodes,
         },
     },
     runtime_ack::{AckCompletion, AckOutcome, AckSet},

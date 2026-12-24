@@ -19,6 +19,11 @@ use std::{
 
 use nervix_primitives::{sync::StdArc, unmodeled::sync::OnceLock};
 
+// The tests that change a running domain also fail and pause its swaps through the swap fault
+// injection, which only a test build carries.
+#[cfg(feature = "testing")]
+pub(super) mod running_domain;
+
 pub(in crate::runtime) const STUPID_CHANNEL_CAPACITY_REMOVE_ME: NonZeroUsize = NonZeroUsize::MIN;
 
 use std::time::Duration;
@@ -52,7 +57,7 @@ use super::{
     *,
 };
 use crate::{
-    registry::{EntrypointPlans, ExecutionDelta},
+    registry::EntrypointPlans,
     runtime_ack::AckSet,
     runtime_schema::{
         RuntimeRecordBatch, RuntimeRow, RuntimeValue, compile_schema, test_runtime_row,
@@ -554,65 +559,6 @@ pub(super) async fn attach_loopback_cluster_over(
     let incarnation = cluster.local_incarnation();
     runtime.attach_remote_dispatcher(Arc::new(cluster), interconnect);
     incarnation
-}
-
-/// The runtime of the node `name`, attached to a cluster of its own, which runs `scheduled` as the
-/// unpaced `domain`.
-pub(super) async fn node_running(
-    name: &str,
-    domain: &DomainName,
-    scheduled: ScheduledDomain,
-) -> Runtime {
-    let node = named::<ClusterNodeName>(name);
-    let runtime = Runtime::default();
-    attach_loopback_cluster(&runtime, &node).await;
-    runtime.sync_domains(&BTreeMap::from([(
-        domain.clone(),
-        unpaced_domain_state(domain.as_str()),
-    )]));
-    runtime
-        .rebuild_domain_from_schedule(&node, domain, Some(scheduled), true)
-        .await
-        .assured("the fixture builds a running domain");
-    runtime
-}
-
-/// The boundary services of `relay` in the running `domain`.
-pub(super) fn relay_services(
-    runtime: &Runtime,
-    domain: &DomainName,
-    relay: &str,
-) -> Arc<RelayBoundaryServices> {
-    let execution = runtime
-        .inner
-        .executions
-        .get(domain)
-        .assured("the test domain keeps its execution installed");
-    execution
-        .relay_services
-        .get(&named::<RelayName>(relay))
-        .assured("the fixture declares the relay")
-        .clone()
-}
-
-/// Makes `desired` of the running `domain` in place, as a node does with the next committed
-/// schedule after `installed`.
-///
-/// The future of a swap is large in a debug build, and the thread of a test has a small stack, so
-/// it lives on the heap.
-pub(super) async fn swap_running_domain(
-    runtime: &Runtime,
-    domain: &DomainName,
-    installed: &ScheduledDomain,
-    desired: &ScheduledDomain,
-) -> error_stack::Result<(), RuntimeError> {
-    let ExecutionDelta::EntitySwap(swap) = ExecutionDelta::between(Some(installed), Some(desired))
-    else {
-        panic!("the change swaps parts of the running domain");
-    };
-    let revision = ExecutionRevision::from_scheduled(desired)
-        .assured("the fixture schedules a complete revision");
-    Box::pin(runtime.swap_scheduled_nodes(domain, revision, &swap)).await
 }
 
 /// What a materialized relay offers its replicas, read in the place of the announcer that would send
@@ -1809,16 +1755,6 @@ fn tenant_key_schema() -> CreateSchema {
             sensitive: false,
         }],
     }
-}
-
-/// How a relay or processor that runs once for each tenant is parametrized, by the one partition
-/// of `by_tenant`.
-pub(super) fn resolved_by_tenant() -> ResolvedParametrization {
-    ResolvedParametrization::parametrized(
-        named("by_tenant"),
-        tenant_key_schema(),
-        nervix_models::ResolvedParametrizerPartitions::ONE,
-    )
 }
 
 /// `domain` with `by_tenant`, a parametrizer of one partition which `owner` owns.
