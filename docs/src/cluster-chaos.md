@@ -4635,6 +4635,12 @@ four orders in a branch the first rows are on their way to the relay at once, an
 they get there long before the last of them is handed over. With 250 orders in each of four branches
 the change was done before the first rows were ready, and nothing was lost.
 
+**On the base revision.** node-3 gives the junction up about a second after it resumes. The error arm
+sends the four orders of its first branch, and they wait at the relay the change has already closed.
+Then the change gives the relay up, node-3 logs `runtime node failed to flush message errors`, and
+these four orders never arrive. The other 996 do. The arm sends one branch after another, so it gets
+to them only after the change, when the way leads to the relay's new owner.
+
 The verdict is strict. [`verify-strict-delivery.sh`](#the-strict-verdict) requires every order exactly
 once, with every field unchanged and no duplicate of any kind, and names `missing-records`,
 `duplicate-records`, `changed-records` and `unexpected-records`. `resumed-owner/` holds the counters
@@ -6396,6 +6402,14 @@ A few soak entries need explanation:
   without the verifier self-check, which a suite runs once for every entry. More than two of them
   went to the time the reorderer holds its rows, which no image shortens. The first runs on the CI
   worker measure it again.
+- **`resumed-owner`.** The chaos reproduction of [Let a server hand over a junction together with the
+  relay it writes into while the junction still holds a
+  record](https://app.clickup.com/t/1k5v1m797qr), so a node that closes a relay before the rows
+  meant for it have left cannot return unnoticed. It joins soak shard 9, one of the lightest, with 12
+  minutes. On a developer worker, a run against an image with the defect took under six minutes
+  without the verifier self-check, which a suite runs once for every entry. Two of them went to the
+  wait for orders that never arrive there. The first runs on the CI worker against the image of the
+  fix measure it again.
 - **`relocated-chain`.** The chaos reproduction of [Keep every row when one RELOCATE moves two graph
   nodes that feed each other](https://app.clickup.com/t/1k5v1m78y2z), so a planned move that leaves
   rows behind cannot return unnoticed. It joins the lightest shard with 15 minutes. On a developer
