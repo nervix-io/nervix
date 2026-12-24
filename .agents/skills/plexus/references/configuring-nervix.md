@@ -419,6 +419,10 @@ connection, retry and deadline limits.
   type, such as `bytea[]` for `VEC<BYTES>`. Check the array shape and precision rules in
   [Emitters → Postgres](../../../../docs/src/emitters.md#postgres) before choosing column types
   or writing an explicit conversion in `VALUES`.
+- For decimal mappings, check the [destination column rules](../../../../docs/src/emitters.md#decimal-columns).
+  Use `numeric[]` for a PostgreSQL decimal list and text storage for a MySQL or MariaDB decimal
+  list. Send the emitter's validation errors to a relay so a row the column would round names
+  the column that refused it.
 - Every MongoDB emitter maps integers that fit the BSON signed 64-bit range. A `U64` value above
   that range is rejected through the emitter's error arms instead of being written or used as an
   `ON CONFLICT` target, so map such a column to `STRING` when the full unsigned range must reach
