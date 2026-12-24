@@ -2,8 +2,8 @@
 //!
 //! Layer: test harness, outside the product layer order.
 //! - **Owns.** That a page finds a unit's records in the state installed for the unit or for each
-//!   branch, or else in the copy stored last, that a record shows once the relay's task applied
-//!   it, the columns a relay adds to its records, and the memory of a row.
+//!   branch, or, once the domain is stopped, in the copy stored last, that a record shows once the
+//!   relay's task applied it, the columns a relay adds to its records, and the memory of a row.
 //! - **Depends on.** The page reader, its fixtures, the relay's fan-out and its state task.
 //! - **Must not know.** How a page walks its branches and where it ends, which the page driver's
 //!   tests own.
@@ -201,9 +201,29 @@ async fn records_are_found_in_the_states_of_their_branches() {
     );
 }
 
-/// A node that runs no state of the relay, as after its domain stopped, lists the copy it stored
-/// last. It has no branch table then, so the copy gives the order of its keys, whatever order it
-/// was written in.
+/// A node can still store what it kept of a unit when it ran the unit before. While the domain runs,
+/// that copy says nothing about the records the unit has now, and a page is refused until the node
+/// has the unit's state.
+#[nervix_primitives::test]
+async fn a_running_relay_is_not_read_from_the_copy_stored_last() {
+    let directory = tempfile::tempdir().assured("the test host has a temporary directory");
+    let runtime = persistent_runtime(directory.path());
+    let node = TableNode::of_tenants(runtime, ModelKind::Relay, "events", ["acme"]);
+    let stored = [(Some("acme"), text_record("from before the unit left", 1))];
+    node.store_records(&text_schema(), stored).await;
+
+    let table = StateTableRef::Relay(RelayName::from(&node.node.identifier));
+    let read = node.read(&table, &layout(&text_columns()));
+    let refused = node.refusal(&read).await;
+    assert!(matches!(
+        refused.current_context(),
+        ProcessorStatePageError::Unrestored
+    ));
+}
+
+/// A node whose domain is stopped runs no state of the relay and lists the copy it stored last. It
+/// has no branch table then, so the copy gives the order of its keys, whatever order it was written
+/// in.
 #[nervix_primitives::test]
 async fn a_stopped_relay_lists_the_records_stored_last_in_the_order_of_their_keys() {
     let directory = tempfile::tempdir().assured("the test host has a temporary directory");
@@ -214,7 +234,7 @@ async fn a_stopped_relay_lists_the_records_stored_last_in_the_order_of_their_key
     );
     let stored = [("gamma", 1), ("acme", 2), ("beta", 3)];
     let records = stored.map(|(name, at)| (Some(name), text_record(name, at)));
-    node.store_records(&text_schema(), records).await;
+    node.stop_with_records(&text_schema(), records).await;
 
     let table = StateTableRef::Relay(RelayName::from(&node.node.identifier));
     let mut read = node.read(&table, &layout(&text_columns()));

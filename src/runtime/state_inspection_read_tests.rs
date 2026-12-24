@@ -2,8 +2,9 @@
 //!
 //! Layer: test harness, outside the product layer order.
 //! - **Owns.** That a count covers every record the unit holds and takes no memory for them, that
-//!   it counts the copies its reader chose between the units and refuses when the keys changed
-//!   since, and that a listing of keys is charged what it allocates.
+//!   it takes a stored copy for the unit's state only in a stopped domain, that it counts the copies
+//!   its reader chose between the units and refuses when the keys changed since, and that a listing
+//!   of keys is charged what it allocates.
 //! - **Depends on.** A relay's installed and stored records, bounded execution and the test build's
 //!   counting allocator.
 //! - **Must not know.** Sessions, the interconnect, or how the units' counts are added up.
@@ -20,7 +21,8 @@ use nervix_models::{
 
 use super::*;
 use crate::runtime::state_table_read::fixtures::{
-    RecordedRelay, TableNode, hold_all_but, persistent_runtime, tenant, text_record, text_schema,
+    RecordedRelay, TableNode, hold_all_but, moved_here, persistent_runtime, tenant, text_record,
+    text_schema,
 };
 
 /// How long the text of each record is.
@@ -79,10 +81,45 @@ async fn a_count_covers_every_record_and_takes_no_memory_for_them() {
     );
 }
 
-/// A node that only stores a copy of the unit counts the records of the copy. They take none of its
-/// memory.
+/// A count covers a unit that this node has installed as the committed state places it. Neither a
+/// unit it never had nor one that left and came back is that.
 #[nervix_primitives::test]
-async fn a_count_covers_the_stored_records_of_a_unit_without_an_installed_state() {
+async fn a_unit_is_installed_once_the_node_has_it_as_it_is_placed_now() {
+    let node = TableNode::unparametrized(Runtime::default(), ModelKind::Relay, "events");
+    let has_installed = |unit: Unit, placed: &ScheduledUnit| {
+        let unit = NodeUnitRef::new(node.node.clone(), unit);
+        node.runtime.has_installed_unit(&node.domain, &unit, placed)
+    };
+    let [left, came_back] = ["the first move", "the second move"].map(moved_here);
+    node.install_unit(Unit::SINGLE, &left);
+    assert!(has_installed(Unit::SINGLE, &left));
+    assert!(!has_installed(Unit::SINGLE, &came_back));
+    assert!(!has_installed(Unit::partition(100), &left));
+    node.install_unit(Unit::SINGLE, &came_back);
+    assert!(has_installed(Unit::SINGLE, &came_back));
+}
+
+/// While the domain runs, the copy a node stored last can be from before the unit left it. A count
+/// is refused until the node has the unit's state.
+#[nervix_primitives::test]
+async fn a_count_of_a_running_unit_takes_no_stored_copy_for_its_state() {
+    let directory = tempfile::tempdir().assured("the test host has a temporary directory");
+    let runtime = persistent_runtime(directory.path());
+    let node = TableNode::of_tenants(runtime, ModelKind::Relay, "events", ["acme"]);
+    let stored = [(Some("acme"), text_record("from before the unit left", 1))];
+    node.store_records(&text_schema(), stored).await;
+    let refused = count(&node, None).await.err();
+    let refused = refused.assured("the node has no state of the unit installed");
+    assert!(matches!(
+        refused.current_context(),
+        StateCountError::NotReady
+    ));
+}
+
+/// A node whose domain is stopped counts the records of the copy it stored last. They take none of
+/// its memory.
+#[nervix_primitives::test]
+async fn a_count_covers_the_stored_records_of_a_stopped_unit() {
     let directory = tempfile::tempdir().assured("the test host has a temporary directory");
     let runtime = persistent_runtime(directory.path());
     let node = TableNode::without_partition(runtime, ModelKind::Relay, "events");
@@ -95,7 +132,7 @@ async fn a_count_covers_the_stored_records_of_a_unit_without_an_installed_state(
         .iter()
         .map(|(_, row)| held_row_bytes(row))
         .sum::<u64>();
-    node.store_records(&text_schema(), records).await;
+    node.stop_with_records(&text_schema(), records).await;
     let counts = count(&node, None)
         .await
         .assured("a node counts the records it stores");

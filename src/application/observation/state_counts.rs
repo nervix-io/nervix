@@ -15,7 +15,7 @@
 use nervix_client_wire::DescribeUnitResult;
 use nervix_interconnect::{InterconnectRequest, StateCountsResponse};
 use nervix_models::{
-    ClusterNodeIdentity, ClusterNodeName, DomainName, NodeRef, StateInspectionCounts,
+    ClusterNodeIdentity, ClusterNodeName, DomainName, NodeRef, NodeUnitRef, StateInspectionCounts,
     StateInspectionRejection, Unit,
 };
 
@@ -43,7 +43,8 @@ pub(super) struct CountLabels<'a> {
 
 impl SessionServiceImpl {
     /// Refuses a count this node cannot give: another process was asked for it, this node has
-    /// applied another committed state than the reader planned under, or the unit runs elsewhere.
+    /// applied another committed state than the reader planned under or not installed the unit as
+    /// that state places it, or the unit runs elsewhere.
     pub(super) async fn check_counted_unit(
         &self,
         counted: CountedUnit<'_>,
@@ -84,6 +85,14 @@ impl SessionServiceImpl {
             .ok_or(StateInspectionRejection::UnknownEntity)?;
         if !node.unit_executes_on(unit, self.inner.consensus.local_node_id()) {
             return Err(StateInspectionRejection::OwnerUnavailable);
+        }
+        let placed = node
+            .placement
+            .unit(unit)
+            .ok_or(StateInspectionRejection::OwnerUnavailable)?;
+        let unit = NodeUnitRef::new(entity.clone(), unit);
+        if !self.inner.runtime.has_installed_unit(domain, &unit, placed) {
+            return Err(StateInspectionRejection::NotReady);
         }
         Ok(())
     }

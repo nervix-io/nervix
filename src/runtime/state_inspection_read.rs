@@ -126,7 +126,7 @@ impl Runtime {
     }
 
     /// Shows `visitor` every record this node holds for `unit` of `relay`: those of the states
-    /// installed for the unit or, when none is, those this node last stored.
+    /// installed for the unit or, when the domain is stopped, those this node last stored.
     async fn visit_unit_records<V: RecordVisitor>(
         &self,
         executor: &Executor,
@@ -163,6 +163,10 @@ impl Runtime {
         .await?;
         if installed {
             return Ok(visitor);
+        }
+        // The copy a running domain's node stored can be from before the unit was here last.
+        if !self.has_stopped_execution(domain) {
+            return Err(Report::new(StateCountError::NotReady));
         }
         let stored = self
             .open_stored_materialized_snapshot(executor, None, &visible.placement)

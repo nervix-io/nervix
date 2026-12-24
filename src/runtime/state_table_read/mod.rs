@@ -44,7 +44,7 @@ use nervix_execution::Executor;
 use nervix_interconnect::StateTableCopies;
 use nervix_models::{
     BranchKeyPosition, DomainName, ModelKind, PartitionEpochNumber, ProcessorStateSection,
-    SchemaFingerprint, StateTableBranchPosition, StateTableRef, Unit,
+    ScheduledUnit, SchemaFingerprint, StateTableBranchPosition, StateTableRef, Unit,
 };
 use nervix_primitives::{sync::StdArc, time::Instant};
 
@@ -76,6 +76,8 @@ pub(crate) struct StateTableRead<'a> {
     pub(crate) domain: &'a DomainName,
     pub(crate) table: &'a StateTableRef,
     pub(crate) unit: Unit,
+    /// How the committed state places the unit on this node.
+    pub(crate) placed: &'a ScheduledUnit,
     /// The identity of the state that the condition, the seek and the layout were planned for.
     pub(crate) schema: SchemaFingerprint,
     /// The columns of the table's rows: those of the state, then those of an ordering key.
@@ -135,7 +137,7 @@ impl Runtime {
         read: &StateTableRead<'_>,
         progress: &ReadProgress,
     ) -> ReadResult<StateTablePage> {
-        let branches = self.table_branches(read.read_unit())?;
+        let branches = self.table_branches(read.read_unit(), read.placed)?;
         match read.table {
             StateTableRef::Relay(relay) => {
                 self.read_relay_records(executor, read, relay, &branches, progress)

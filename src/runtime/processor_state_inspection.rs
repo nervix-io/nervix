@@ -494,6 +494,14 @@ pub(crate) enum ProcessorStatePageError {
     Filter,
 }
 
+impl ProcessorStatePageError {
+    /// Whether the node has another graph installed than the read was planned for, or none, so that
+    /// it can answer once it has installed the committed one.
+    pub(super) fn awaits_installation(&self) -> bool {
+        matches!(self, Self::Unavailable | Self::Unapplied)
+    }
+}
+
 /// Compiled `WHERE` filter context for owner-side processor state-table reads.
 pub(crate) struct ProcessorStateTableFilter {
     pub(crate) filter: CompiledStateTableFilter,

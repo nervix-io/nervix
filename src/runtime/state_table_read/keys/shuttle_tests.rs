@@ -1,10 +1,11 @@
-//! A page that waits for the branch tables it walks while they reach its node, explored under
-//! Shuttle.
+//! A page that waits until its node runs the unit it reads and shows the branch tables it walks,
+//! explored under Shuttle.
 //!
 //! Layer: test harness.
-//! - **Owns.** The wake-up invariant of such a page: whenever its partitions get their tables, and
-//!   whenever the domain's next revision puts another partition in the place of one of them, the
-//!   page goes on once its node shows the table of every partition it walks, and not before.
+//! - **Owns.** The wake-up invariant of such a page: whenever the domain's next revision brings the
+//!   unit to the node, whenever it puts another partition in the place of one the page walks, and
+//!   whenever a partition gets its table, the page goes on once its node has all of it, and not
+//!   before.
 //! - **Depends on.** The production wait, the partitions' views and the announcements of installed
 //!   revisions, and the server Shuttle runner.
 //! - **Must not know.** What a page reads of a branch, or how an owner sends its table.
@@ -24,7 +25,8 @@ const MODEL_TASK_JOINS: &str =
     "Shuttle fails the whole execution when a model task panics, so no join observes one";
 
 /// A page walks the tables of two partitions. One of them gets its table. The other never does: the
-/// domain's next revision puts another partition in its place, and that one gets a table.
+/// domain's next revision, which also brings the page's unit to the node, puts another partition in
+/// its place, and that one gets a table.
 fn a_page_beside_the_tables_it_waits_for() {
     shuttle::future::block_on(async {
         let page = Arc::new(AwaitedPage::planned());
@@ -43,9 +45,7 @@ fn a_page_beside_the_tables_it_waits_for() {
             async move { former.replace(1, [(tenant(&page.moving[0]), 1)]) }
         });
         let current = page.install(AwaitedPage::CURRENT);
-        page.node
-            .runtime
-            .announce_installed_revision(&page.node.domain);
+        page.take_over();
         current.replace(1, [(tenant(&page.moving[1]), 1)]);
         owner.await.assured(MODEL_TASK_JOINS);
         reader.await.assured(MODEL_TASK_JOINS);

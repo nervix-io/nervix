@@ -24,6 +24,7 @@
 use error_stack::ResultExt as _;
 use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
 use nervix_execution::{Executor, HeldBytes};
+use nervix_models::ScheduledUnit;
 
 #[cfg(test)]
 use super::domain_rebuild::ActivatedDomainSurfaces;
@@ -789,9 +790,40 @@ impl Runtime {
         installation
     }
 
-    /// Announces that this node installed a new execution revision of `domain`, to every wait that
-    /// reads what the installed revision commits for it. Each place that installs a revision calls
-    /// it once the revision is installed, never while it holds the domain's execution.
+    /// Whether this node has installed `unit` of `domain` where and as `placed` says the committed
+    /// state has it, so that what it keeps of the unit is the unit's state and not a copy from
+    /// before the unit moved.
+    pub(crate) fn has_installed_unit(
+        &self,
+        domain: &DomainName,
+        unit: &NodeUnitRef,
+        placed: &ScheduledUnit,
+    ) -> bool {
+        let Some(execution) = self.inner.executions.get(domain) else {
+            return false;
+        };
+        let Some(node) = execution.revision.nodes.get(&unit.node) else {
+            return false;
+        };
+        match node.units.get(&unit.unit) {
+            Some(installed) => installed.is_placed_as(placed),
+            None => false,
+        }
+    }
+
+    /// Whether `domain` is stopped on this node. Its execution runs nothing then, and what the node
+    /// last stored is all there is of its state.
+    pub(super) fn has_stopped_execution(&self, domain: &DomainName) -> bool {
+        self.inner
+            .executions
+            .get(domain)
+            .is_some_and(|execution| execution.passive_only)
+    }
+
+    /// Announces that this node installed a new execution revision of `domain`, or failed to, to
+    /// every wait that reads what the installed revision commits for it. Each place that installs a
+    /// revision calls it once the revision is installed, never while it holds the domain's
+    /// execution.
     pub(super) fn announce_installed_revision(&self, domain: &DomainName) {
         let Some(state) = self.inner.domains.get(domain) else {
             // A domain whose lifecycle this node does not hold has no unit, so nothing waits on it.

@@ -2,9 +2,10 @@
 //!
 //! Layer: test harness, outside the product layer order.
 //! - **Owns.** That a stored copy is walked as the branch table is, which copies of its keys a unit
-//!   lists while the partitions of a parametrizer move, and that a page waits for the branch tables
-//!   its node does not show yet.
-//! - **Depends on.** The branches of a page, and a test node with the branch tables it follows.
+//!   lists while the partitions of a parametrizer move, and that a page waits until its node has
+//!   installed the unit and shows the branch tables it walks.
+//! - **Depends on.** The branches of a page, and a test node with the units it has installed and the
+//!   branch tables it follows.
 //! - **Must not know.** What state a branch has, or how the pages of several units are merged.
 
 #![cfg_attr(
@@ -22,7 +23,7 @@ use nervix_models::{
 use nervix_primitives::time::timeout;
 
 use super::{
-    super::fixtures::{PATIENCE, TableNode, layout, tenant, tenant_of},
+    super::fixtures::{PATIENCE, TableNode, layout, moved_here, tenant, tenant_of},
     *,
 };
 use crate::runtime::{
@@ -122,7 +123,7 @@ async fn a_stored_copy_is_walked_as_the_branch_table_is() {
                 read.until = until.clone();
                 let branches = node
                     .runtime
-                    .table_branches(read.read_unit())
+                    .table_branches(read.read_unit(), read.placed)
                     .assured("the node is installed as the read names it");
                 let from_table = branches
                     .published(&node.runtime, &read, &node.node)
@@ -227,7 +228,7 @@ async fn a_moving_key_is_found_wherever_its_entry_stands() {
     read.copies = StateTableCopies::PlacedIn(Unit::partition(2));
     let refused = node
         .runtime
-        .table_branches(read.read_unit())
+        .table_branches(read.read_unit(), read.placed)
         .and_then(|branches| branches.published(&node.runtime, &read, &node.node))
         .err()
         .assured("this node follows neither partition the read needs");
@@ -237,11 +238,14 @@ async fn a_moving_key_is_found_wherever_its_entry_stands() {
     ));
 }
 
-/// A page of the keys of partition 3 while a parametrizer goes from two partitions to four, on a
-/// node that has installed neither partition 3 nor partition 1, where those keys may still lie.
+/// A page of the keys of partition 3 while a parametrizer goes from two partitions to four. A move
+/// has just brought the page's unit to the node, which has yet to install it as the move places it.
+/// It has installed neither partition 3 nor partition 1, where those keys may still lie.
 pub(super) struct AwaitedPage {
     pub(super) node: TableNode,
     epoch: PartitionEpochNumber,
+    /// How the committed state places the page's unit.
+    placed: ScheduledUnit,
     /// Two tenants of partition 3, in the order of their keys.
     pub(super) moving: Vec<String>,
 }
@@ -259,8 +263,21 @@ impl AwaitedPage {
         Self {
             node,
             epoch: number,
+            placed: moved_here("the move the page was planned after"),
             moving: tenants_of(direct(4), Self::CURRENT, 2),
         }
+    }
+
+    /// The same page once the node has taken its unit over.
+    fn taken_over() -> Self {
+        let page = Self::planned();
+        page.take_over();
+        page
+    }
+
+    /// Installs the domain's next revision, in which the node runs the page's unit.
+    pub(super) fn take_over(&self) {
+        self.node.install_unit(Self::CURRENT, &self.placed);
     }
 
     /// Installs partition `unit`, whose table is still to come.
@@ -272,6 +289,7 @@ impl AwaitedPage {
         let mut read = self.node.read(table, &layout(&[]));
         read.epoch = self.epoch;
         read.unit = Self::CURRENT;
+        read.placed = &self.placed;
         read.copies = StateTableCopies::PlacedIn(Self::CURRENT);
         read
     }
@@ -282,7 +300,7 @@ impl AwaitedPage {
         let read = self.read(&table);
         self.node
             .runtime
-            .follow_branch_tables(read.read_unit())
+            .follow_read_unit(read.read_unit(), read.placed)
             .await;
     }
 
@@ -296,11 +314,93 @@ impl AwaitedPage {
     }
 }
 
+/// A unit that has just moved to a node may stand there as the node had it before, or as nothing at
+/// all, until the node has installed the committed state. A page is refused then, and one that waits
+/// goes on when the node has taken the unit over.
+#[nervix_primitives::test]
+async fn a_page_waits_until_its_node_has_taken_its_unit_over() {
+    let page = AwaitedPage::planned();
+    page.install(AwaitedPage::FORMER)
+        .replace(1, [(tenant(&page.moving[0]), 1)]);
+    page.install(AwaitedPage::CURRENT)
+        .replace(1, [(tenant(&page.moving[1]), 1)]);
+    let table = table();
+    let read = page.read(&table);
+    let refused = page
+        .node
+        .runtime
+        .table_branches(read.read_unit(), read.placed)
+        .err()
+        .assured("the node has the unit from before the move");
+    assert!(matches!(
+        refused.current_context(),
+        ProcessorStatePageError::Unapplied
+    ));
+
+    let mut followed = pin!(page.follow());
+    assert!(futures_util::poll!(followed.as_mut()).is_pending());
+    page.node
+        .install_unit(AwaitedPage::CURRENT, &moved_here("an earlier move"));
+    assert!(
+        futures_util::poll!(followed.as_mut()).is_pending(),
+        "the unit is there as an earlier move brought it"
+    );
+    page.take_over();
+    timeout(PATIENCE, followed)
+        .await
+        .assured("the node runs the unit as the committed state has it");
+    page.assert_comes_to(&page.moving);
+}
+
+/// A rebuild of the domain takes everything it runs away before it installs the next graph.
+#[nervix_primitives::test]
+async fn a_page_waits_while_its_domain_is_rebuilt() {
+    let page = AwaitedPage::taken_over();
+    page.install(AwaitedPage::FORMER)
+        .replace(1, [(tenant(&page.moving[0]), 1)]);
+    page.install(AwaitedPage::CURRENT).replace(1, []);
+    let executions = &page.node.runtime.inner.executions;
+    let (domain, rebuilt) = executions
+        .remove(&page.node.domain)
+        .assured("the fixture installed the domain");
+    let mut followed = pin!(page.follow());
+    assert!(futures_util::poll!(followed.as_mut()).is_pending());
+    executions.insert(domain, rebuilt);
+    page.node
+        .runtime
+        .announce_installed_revision(&page.node.domain);
+    timeout(PATIENCE, followed)
+        .await
+        .assured("the node runs the domain again");
+    page.assert_comes_to(&page.moving[..1]);
+}
+
+/// Nothing says when an installation that failed will succeed, so a page does not wait for it. One
+/// that already waits is told of the failure.
+#[nervix_primitives::test]
+async fn a_page_waits_for_no_installation_that_failed() {
+    let page = AwaitedPage::planned();
+    let mut followed = pin!(page.follow());
+    assert!(futures_util::poll!(followed.as_mut()).is_pending());
+    let runtime = &page.node.runtime;
+    runtime
+        .inner
+        .domain_instantiation_errors
+        .insert(page.node.domain.clone(), "the test's failure".to_owned());
+    runtime.announce_installed_revision(&page.node.domain);
+    timeout(PATIENCE, followed)
+        .await
+        .assured("the failure ends the wait");
+    timeout(PATIENCE, page.follow())
+        .await
+        .assured("a page that comes later finds the failure");
+}
+
 /// A node shows no branch of a partition it has just installed until the partition's owner has sent
 /// its table. A page waits for every table it walks, and then comes to the branches of them all.
 #[nervix_primitives::test]
 async fn a_page_waits_until_its_node_shows_the_tables_it_walks() {
-    let page = AwaitedPage::planned();
+    let page = AwaitedPage::taken_over();
     let former = page.install(AwaitedPage::FORMER);
     let current = page.install(AwaitedPage::CURRENT);
     let mut followed = pin!(page.follow());
@@ -322,7 +422,7 @@ async fn a_page_waits_until_its_node_shows_the_tables_it_walks() {
 /// the partition that is there.
 #[nervix_primitives::test]
 async fn a_page_waits_for_the_table_of_the_partition_that_is_there_now() {
-    let page = AwaitedPage::planned();
+    let page = AwaitedPage::taken_over();
     page.install(AwaitedPage::FORMER).replace(1, []);
     // Whoever still holds the replaced partition keeps its announcements open, and none comes.
     let _replaced = page.install(AwaitedPage::CURRENT);
@@ -344,7 +444,7 @@ async fn a_page_waits_for_the_table_of_the_partition_that_is_there_now() {
 /// at once then, so that its reader learns what is missing, or reads what a stopped domain stored.
 #[nervix_primitives::test]
 async fn a_page_waits_for_no_partition_its_node_has_not_installed() {
-    let page = AwaitedPage::planned();
+    let page = AwaitedPage::taken_over();
     timeout(PATIENCE, page.follow())
         .await
         .assured("the node follows neither partition");
@@ -352,7 +452,9 @@ async fn a_page_waits_for_no_partition_its_node_has_not_installed() {
     let stopped = TableNode::without_partition(Runtime::default(), ModelKind::Relay, "events");
     let table = table();
     let read = stopped.read(&table, &layout(&[]));
-    let followed = stopped.runtime.follow_branch_tables(read.read_unit());
+    let followed = stopped
+        .runtime
+        .follow_read_unit(read.read_unit(), read.placed);
     timeout(PATIENCE, followed)
         .await
         .assured("a stopped domain has no branch table");
@@ -466,7 +568,7 @@ async fn a_unit_without_its_holdings_refuses_to_tell_its_copies_apart() {
         read.copies = copies;
         let refused = node
             .runtime
-            .table_branches(read.read_unit())
+            .table_branches(read.read_unit(), read.placed)
             .and_then(|branches| branches.published(&node.runtime, &read, &node.node))
             .err()
             .assured("the unit has published no holdings");

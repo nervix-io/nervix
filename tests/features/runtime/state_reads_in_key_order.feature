@@ -429,6 +429,82 @@ Feature: State reads in key order
       | node-2 |
       | node-3 |
 
+  # A node learns that a partition is its own now before it has taken the partition over. A reply that
+  # asks it meanwhile has to wait, for the node has none of the partition's rows yet and must not
+  # answer that there are none. Here node-2 already knows which branches the partition has, because
+  # it runs another relay of the same branches.
+  Scenario Outline: A reply through <reader> waits until a partition's new node has taken it over
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    # The reply waits while the partition moves, and that must not use up its time.
+    And node-1 starts with state-inspection-read-timeout = 5m
+    And node-2 starts with state-inspection-read-timeout = 5m
+    And node-3 starts with state-inspection-read-timeout = 5m
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE JAQ JSON CODEC event_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY copied_events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE VHOST edge taken-over-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE JUNCTION copier FROM events PARAMETRIZED BY by_tenant
+        TO copied_events INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      RELOCATE RELAY events PARTITION 0 ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE RELAY events PARTITION 1 ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE RELAY copied_events PARTITION 1 ONTO NODE node-2 IGNORE PREFERENCES;
+      """
+    When http payload is posted to node "node-1" with host "taken-over-{{test_id}}.example.com" path "/events"
+      """
+      [
+        {"tenant":"beta","seq":1}, {"tenant":"eta","seq":2}, {"tenant":"gamma","seq":3},
+        {"tenant":"kappa","seq":4}, {"tenant":"lambda","seq":5}, {"tenant":"xi","seq":6}
+      ]
+      """
+    Then within "30s" a client of every node sees relay "events" hold 6 materialized rows
+    And within "30s" a client of every node sees relay "copied_events" hold 6 materialized rows
+    Given client "reader" is connected to node "<reader>"
+    And the next page of partition 1 of RELAY "events" is held before a reply asks for it
+    When client "reader" begins executing these Plexus commands in the background
+      """
+      SHOW RELAY events MATERIALIZED STATE record FORMAT JSON;
+      """
+    Then a reply is held before it asks for the page of partition 1 of RELAY "events"
+    When runtime installation on node "node-2" is paused
+    And these Plexus commands begin executing in the background as "move"
+      """
+      RELOCATE RELAY events PARTITION 1 ONTO NODE node-2 IGNORE PREFERENCES;
+      """
+    Then node "node-2" reaches its runtime installation pause
+    When the held page of partition 1 of RELAY "events" is released
+    Then the background Plexus execution is still running after "2s"
+    When runtime installation on node "node-2" is released
+    Then within "60s" background Plexus execution "move" reaches a successful outcome
+    And within "60s" the background Plexus execution reaches a successful outcome
+    And the last command output is a state table with exactly these rows in this order
+      | partition | branch.tenant | state.seq |
+      | 0         | eta           | 2         |
+      | 0         | lambda        | 5         |
+      | 0         | xi            | 6         |
+      | 1         | beta          | 1         |
+      | 1         | gamma         | 3         |
+      | 1         | kappa         | 4         |
+
+    Examples:
+      | reader |
+      | node-1 |
+      | node-2 |
+
   # While a partition count changes, some keys still lie in partitions that only the former count
   # had. Once the last of them has moved those partitions are gone, also for a reply that was about
   # to ask one of them. It goes on by the partitions there are and reads every key once.

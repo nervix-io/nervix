@@ -1,10 +1,11 @@
 //! The branches one page of a state table comes to.
 //!
 //! Layer: data plane.
-//! - **Owns.** Which branches a unit answers for, their order, and where among them a page begins
-//!   and ends.
-//! - **Depends on.** The published branch tables of a parametrizer's partitions, its committed
-//!   partition epoch, and what units publish about the keys they hold outside their partition.
+//! - **Owns.** When this node can answer for a unit, which branches the unit answers for, their
+//!   order, and where among them a page begins and ends.
+//! - **Depends on.** The installed revision, the published branch tables of a parametrizer's
+//!   partitions, its committed partition epoch, and what units publish about the keys they hold
+//!   outside their partition.
 //! - **Must not know.** What state a branch has, which rows a condition selects, or what other
 //!   units answered.
 
@@ -25,8 +26,8 @@ use meticulous::OptionExt as _;
 use nervix_interconnect::StateTableCopies;
 use nervix_models::{
     BranchKeyPosition, DomainName, DomainNodeRef, DomainNodeUnitRef, NodeRef, ParametrizerName,
-    PartitionEpochNumber, ResolvedParametrization, StateTableBranchPosition, StateTableBranchRows,
-    StateTableRowPosition, Unit,
+    PartitionEpochNumber, ResolvedParametrization, ScheduledUnit, StateTableBranchPosition,
+    StateTableBranchRows, StateTableRowPosition, Unit,
 };
 use nervix_primitives::sync::{Arc, StdArc, watch};
 use nervix_recovery::Discarded as _;
@@ -276,55 +277,93 @@ impl Iterator for StoredKeys {
 /// How the branches of one graph node are ordered and divided, as this node has applied it.
 pub(in crate::runtime) struct TableBranches {
     divided: Option<DividedBranches>,
+    /// Whether the node's domain is stopped here, so that nothing of its state is left but what
+    /// this node stored.
+    pub(super) stopped: bool,
+}
+
+/// What a page still waits for before its node can answer it.
+enum AwaitedStep {
+    /// The node has yet to install the unit as the committed state places it.
+    Installation,
+    /// A partition the page walks has yet to get the table its owner decides by.
+    BranchTable(watch::Receiver<u64>),
 }
 
 impl Runtime {
-    /// Waits until this node shows every branch table that a page of `read` walks.
+    /// Waits until this node runs the unit of `read` where and as `placed` says the committed state
+    /// has it, and shows every branch table that a page of the unit walks.
     ///
-    /// A partition this node has just installed shows an empty table until the partition's owner
-    /// has sent the one it decides by. A page waits for that table before it takes any memory, and
-    /// its caller bounds the wait. What else a page may miss, such as a domain that does not run
-    /// here, does not arrive by waiting, and the page then says so.
-    pub(crate) async fn follow_branch_tables(&self, read: ReadUnit<'_>) {
+    /// A node has applied a committed state before it has installed all of it. A unit that has just
+    /// moved to it can still be missing here then, or stand here as this node last had it. And a
+    /// partition it has just installed shows an empty table until the partition's owner has sent
+    /// the one it decides by. A page waits for both before it takes any memory, and its caller
+    /// bounds the wait. What else a page may miss does not arrive by waiting, and the page then
+    /// says so.
+    pub(crate) async fn follow_read_unit(&self, read: ReadUnit<'_>, placed: &ScheduledUnit) {
         loop {
             nervix_primitives::task::consume_budget().await;
-            // Joined first: whatever this node installs from now on can put another partition in
-            // the place of the one whose table is awaited.
+            // Joined first: whatever this node installs from now on can be what the page waits for,
+            // or put another partition in the place of the one whose table is awaited.
             let Some(mut installed) = self.installed_revisions(read.domain) else {
                 return;
             };
-            let Some(mut table) = self.awaited_branch_table(read) else {
+            let Some(awaited) = self.awaited_step(read, placed) else {
                 return;
             };
-            nervix_primitives::select! {
-                announced = table.changed() => announced.discarded(
-                    "the announcements end with a partition this node no longer has, and the \
-                     tables are looked up again either way",
-                ),
-                announced = installed.changed() => announced.discarded(
-                    "the announcements end with a domain this node no longer has, and the tables \
-                     are looked up again either way",
-                ),
+            let installation = async {
+                installed.changed().await.discarded(
+                    "the announcements end with a domain this node no longer has, and the unit is \
+                     looked up again either way",
+                );
+            };
+            match awaited {
+                AwaitedStep::Installation => installation.await,
+                AwaitedStep::BranchTable(mut table) => nervix_primitives::select! {
+                    announced = table.changed() => announced.discarded(
+                        "the announcements end with a partition this node no longer has, and the \
+                         tables are looked up again either way",
+                    ),
+                    () = installation => {}
+                },
             }
         }
     }
 
-    /// The announcements of the first branch table a page of `read` walks and this node does not
-    /// show yet.
-    fn awaited_branch_table(&self, read: ReadUnit<'_>) -> Option<watch::Receiver<u64>> {
-        let divided = self.table_branches(read).ok()?.divided?;
+    /// What a page of `read` has to wait for next, or nothing when waiting brings it no further.
+    fn awaited_step(&self, read: ReadUnit<'_>, placed: &ScheduledUnit) -> Option<AwaitedStep> {
+        let branches = match self.table_branches(read, placed) {
+            Ok(branches) => branches,
+            Err(refused) => {
+                // An installation that failed is not known to come, and its failure is announced as
+                // an installation is.
+                let failed = self
+                    .inner
+                    .domain_instantiation_errors
+                    .contains_key(read.domain);
+                if failed || !refused.current_context().awaits_installation() {
+                    return None;
+                }
+                return Some(AwaitedStep::Installation);
+            }
+        };
+        let divided = branches.divided?;
         for unit in divided.table_units(read) {
             let table = self.awaited_partition_table(read.domain, &divided.parametrizer, unit);
-            if table.is_some() {
-                return table;
+            if let Some(table) = table {
+                return Some(AwaitedStep::BranchTable(table));
             }
         }
         None
     }
 
     /// How the branches of the table's graph node are ordered and divided, when this node has
-    /// applied the state identity and the partition epoch that `read` was planned under.
-    pub(super) fn table_branches(&self, read: ReadUnit<'_>) -> ReadResult<TableBranches> {
+    /// installed the graph `read` was planned under, and the unit as `placed` has it.
+    pub(super) fn table_branches(
+        &self,
+        read: ReadUnit<'_>,
+        placed: &ScheduledUnit,
+    ) -> ReadResult<TableBranches> {
         let execution = self
             .inner
             .executions
@@ -335,16 +374,26 @@ impl Runtime {
             .nodes
             .get(&read.table.entity())
             .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?;
-        if applied.schema_fingerprint != read.schema {
+        let is_placed = match applied.units.get(&read.unit) {
+            Some(unit) => unit.is_placed_as(placed),
+            None => false,
+        };
+        if !is_placed || applied.schema_fingerprint != read.schema {
             return Err(Report::new(ProcessorStatePageError::Unapplied));
         }
+        let stopped = execution.passive_only;
+        let whole = TableBranches {
+            divided: None,
+            stopped,
+        };
         let Some(parametrization) = &applied.resolved_parametrization else {
-            return Ok(TableBranches { divided: None });
+            return Ok(whole);
         };
         let (parametrizer, schema, partitions) = match parametrization {
-            ResolvedParametrization::Unparametrized => return Ok(TableBranches { divided: None }),
+            ResolvedParametrization::Unparametrized => return Ok(whole),
+            // The external system has not named its partitions, so nothing divides the keys yet.
             ResolvedParametrization::AwaitingTopology { .. } => {
-                return Err(Report::new(ProcessorStatePageError::Unapplied));
+                return Err(Report::new(ProcessorStatePageError::Unrestored));
             }
             ResolvedParametrization::Parametrized {
                 parametrizer,
@@ -373,6 +422,7 @@ impl Runtime {
         }
         Ok(TableBranches {
             divided: Some(divided),
+            stopped,
         })
     }
 }

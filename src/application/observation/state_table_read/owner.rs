@@ -1,9 +1,9 @@
 //! What a node answers to a read of a state table whose units it keeps.
 //!
 //! Layer: control plane.
-//! - **Owns.** How this node looks for the rows a read selects, the memory and the time a page may
-//!   take, answering the pages other nodes ask for, and telling a read whose plan a later committed
-//!   state has outdated.
+//! - **Owns.** How this node looks for the rows a read selects, when it runs a unit as the
+//!   committed state has it, the memory and the time a page may take, answering the pages other
+//!   nodes ask for, and telling a read whose plan a later committed state has outdated.
 //! - **Depends on.** The table's committed layout and the state this node has applied, the data
 //!   plane's page read, the condition compiler, the key seek and the page exchange.
 //! - **Must not know.** What other units answer, how pages become a reply, Row frames or
@@ -18,13 +18,14 @@ use std::pin::pin;
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
+use nervix_consensus::{AppliedUnit, CommittedUnit};
 use nervix_execution::{Executor, MemoryClass};
 use nervix_interconnect::{
     ReadStateTablePage, StatePageTime, StateTablePageRefusal, StreamHandlerError, StreamingResponse,
 };
 use nervix_models::{
-    BranchKeyPosition, DomainName, StateInspectionRejection, StateTableBranchPosition,
-    StateTableRef, Unit,
+    BranchKeyPosition, DomainName, NodeUnitRef, ScheduledUnit, StateInspectionRejection,
+    StateTableBranchPosition, StateTableRef, Unit,
 };
 use nervix_primitives::time::{Instant, timeout_at};
 
@@ -79,6 +80,15 @@ pub(super) struct PageTime {
     pub(super) begins_by: Instant,
 }
 
+/// A page of a unit this node keeps, and how the node looks for its rows.
+struct KeptPage<'a> {
+    query: &'a TableQuery,
+    search: &'a TableSearch,
+    ask: &'a PageAsk,
+    /// How the committed state places the unit on this node.
+    placed: &'a ScheduledUnit,
+}
+
 impl SessionServiceImpl {
     /// How this node looks for the rows `query` selects.
     pub(super) fn table_search(
@@ -127,11 +137,19 @@ impl SessionServiceImpl {
             copies: ask.source.copies,
         };
         let page = async {
-            self.inner.runtime.follow_branch_tables(read).await;
+            let placed = match self.settled_unit(read).await {
+                Ok(placed) => placed,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let page = &KeptPage {
+                query,
+                search,
+                ask,
+                placed: &placed,
+            };
             within_owner_page_shares(executor, share, |page_executor| async move {
                 progress.begin();
-                self.unit_page(&page_executor, query, search, ask, reply, progress)
-                    .await
+                self.unit_page(&page_executor, page, reply, progress).await
             })
             .await
         };
@@ -146,6 +164,53 @@ impl SessionServiceImpl {
             Some(Ok(answer)) => answer,
             Some(Err(refusal)) => Err(owner_page_refusal(refusal)),
             None => Ok(StateTablePage::unexamined()),
+        }
+    }
+
+    /// How the committed state places the unit of `read` on this node, once the node runs the unit
+    /// so and shows the branch tables that a page of it walks.
+    ///
+    /// A node applies a committed state before it has installed all of it. Until then it may still
+    /// keep an old copy of a unit that has just moved to it, or none. A later state can also take
+    /// the unit away while a page waits, so the wait looks at the committed state again whenever
+    /// that changes. It holds nothing, and its caller bounds it.
+    async fn settled_unit(
+        &self,
+        read: ReadUnit<'_>,
+    ) -> Result<ScheduledUnit, StateInspectionRejection> {
+        let consensus = &self.inner.consensus;
+        let unit = NodeUnitRef::new(read.table.entity(), read.unit);
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let AppliedUnit {
+                revision,
+                unit: committed,
+            } = consensus.applied_unit(read.domain, &unit).await;
+            let Some(CommittedUnit {
+                schema,
+                epoch,
+                placement,
+            }) = committed
+            else {
+                return Err(StateInspectionRejection::OwnerUnavailable);
+            };
+            if !placement.is_primary_on(consensus.local_node_id()) {
+                return Err(StateInspectionRejection::OwnerUnavailable);
+            }
+            if schema != read.schema || epoch != read.epoch {
+                return Err(StateInspectionRejection::NotReady);
+            }
+            nervix_primitives::select! {
+                biased;
+                () = self.inner.runtime.follow_read_unit(read, &placement) => {
+                    return Ok(placement);
+                }
+                later = consensus.wait_for_runtime_revision_after(revision) => {
+                    if later.is_none() {
+                        return Err(StateInspectionRejection::OwnerUnavailable);
+                    }
+                }
+            }
         }
     }
 
@@ -184,17 +249,20 @@ impl SessionServiceImpl {
         );
     }
 
-    /// Reads the page `ask` describes from a unit this node keeps, within the allowances of
-    /// `executor`.
+    /// Reads `page` within the allowances of `executor`.
     async fn unit_page(
         &self,
         executor: &Executor,
-        query: &TableQuery,
-        search: &TableSearch,
-        ask: &PageAsk,
+        page: &KeptPage<'_>,
         reply: StateTableReply,
         progress: &ReadProgress,
     ) -> Result<StateTablePage, StateInspectionRejection> {
+        let KeptPage {
+            query,
+            search,
+            ask,
+            placed,
+        } = page;
         let runtime = &self.inner.runtime;
         let condition = match &search.condition {
             Some(filter) => Some(ProcessorStateTableFilter {
@@ -217,6 +285,7 @@ impl SessionServiceImpl {
             domain: &query.domain,
             table: &query.columns.table,
             unit: ask.source.unit,
+            placed,
             schema: query.schema,
             layout: query.layout.clone(),
             epoch: query.partitions.epoch,
@@ -296,7 +365,8 @@ impl SessionServiceImpl {
         let progress = &ReadProgress::default();
         let page = async {
             // The reader may have applied the state its plan is of before this node has. The page
-            // waits for that state, and then for the branch tables it walks, while it holds nothing.
+            // waits for that state, and then until this node runs the unit so, while it holds
+            // nothing.
             if !self.has_applied(request.control_revision).await {
                 let refusal = StateInspectionRejection::OwnerUnavailable.into();
                 return Ok(stream_state_table_page(executor, Err(refusal), max_bytes).await);
@@ -309,11 +379,18 @@ impl SessionServiceImpl {
                 epoch: request.epoch,
                 copies: request.copies,
             };
-            self.inner.runtime.follow_branch_tables(read).await;
+            let placed = match self.settled_unit(read).await {
+                Ok(placed) => placed,
+                Err(reason) => {
+                    let refusal = self.page_refusal(reason, request.control_revision).await;
+                    return Ok(stream_state_table_page(executor, Err(refusal), max_bytes).await);
+                }
+            };
+            let placed = &placed;
             within_owner_page_shares(executor, share, |page_executor| async move {
                 progress.begin();
                 let answer = self
-                    .requested_page(&page_executor, request, time, reply, progress)
+                    .requested_page(&page_executor, request, placed, time, reply, progress)
                     .await;
                 let answer = match answer {
                     Ok(page) => Ok(page),
@@ -339,6 +416,7 @@ impl SessionServiceImpl {
         &self,
         executor: &Executor,
         request: &ReadStateTablePage,
+        placed: &ScheduledUnit,
         time: PageTime,
         reply: StateTableReply,
         progress: &ReadProgress,
@@ -379,8 +457,13 @@ impl SessionServiceImpl {
             bytes: request.max_bytes,
             time,
         };
-        self.unit_page(executor, &query, &search, &ask, reply, progress)
-            .await
+        let page = KeptPage {
+            query: &query,
+            search: &search,
+            ask: &ask,
+            placed,
+        };
+        self.unit_page(executor, &page, reply, progress).await
     }
 }
 
@@ -406,9 +489,9 @@ impl PageTime {
 }
 
 /// Waits for `page`, or answers nothing when it has examined nothing by the time it had to begin:
-/// it still waits for the committed state of its plan, for a branch table or for memory, and holds
-/// nothing. A page that has examined something stops looking for rows by itself, and is waited for
-/// while it puts together what it found.
+/// it still waits for the committed state of its plan, for this node to run its unit so, for a
+/// branch table or for memory, and holds nothing. A page that has examined something stops looking
+/// for rows by itself, and is waited for while it puts together what it found.
 async fn begun_in_time<T>(
     time: PageTime,
     progress: &ReadProgress,

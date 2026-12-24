@@ -1,10 +1,10 @@
 //! A graph node of one test runtime, and the pages a test reads of its state tables.
 //!
 //! Layer: test harness, outside the product layer order.
-//! - **Owns.** What a page read asks the runtime for beside the state itself: the node in the
-//!   installed revision, the branch table of its partition, the plan its unit runs by, and a unit
-//!   task that has restored. Also a materialized relay with its records, whose table, counts and
-//!   transfer several modules test.
+//! - **Owns.** What a page read asks the runtime for beside the state itself: the node and its
+//!   units in the installed revision, the branch table of its partition, the plan its unit runs by,
+//!   and a unit task that has restored. Also a materialized relay with its records, whose table,
+//!   counts and transfer several modules test.
 //! - **Depends on.** The page reader, the runtime and its test fixtures.
 //! - **Must not know.** What a processor keeps.
 
@@ -27,9 +27,10 @@ use nervix_execution::{
 use nervix_interconnect::StateTableCopies;
 use nervix_models::{
     AckMode, CheckpointLineage, ClusterNodeName, DomainName, ModelKind, ModelName, NodeRef,
-    NodeUnitRef, ParametrizerPartitionEpoch, ParseAsType, PartitionEpochNumber,
-    ProcessorStateSection, RelayName, ResolvedParametrization, SchemaField, SchemaFingerprint,
-    StateInspectionCounts, StateSnapshotInterval, StateTableReach, StateTableRef, Timestamp, Unit,
+    NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipTransition, ParametrizerPartitionEpoch,
+    ParseAsType, PartitionEpochNumber, ProcessorStateSection, RelayName, ResolvedParametrization,
+    ScheduledUnit, SchemaField, SchemaFingerprint, StateInspectionCounts, StateSnapshotInterval,
+    StateTableReach, StateTableRef, Timestamp, Unit,
 };
 use nervix_primitives::{
     sync::{Arc, StdArc, mpsc, watch},
@@ -42,8 +43,9 @@ use super::{
 };
 use crate::{
     registry::{
-        ExecutionNode, ParametrizedProcessorNodeSpec, ParametrizedProcessorOperationSpec,
-        ParametrizedProcessorOutputsSpec, ParametrizedProcessorSpec,
+        ExecutionNode, ExecutionUnit, ParametrizedProcessorNodeSpec,
+        ParametrizedProcessorOperationSpec, ParametrizedProcessorOutputsSpec,
+        ParametrizedProcessorSpec,
     },
     runtime::{
         BranchKey, CompiledSchema, DomainRoutingSnapshot, HeldRowOrdering,
@@ -80,6 +82,9 @@ const SCHEMA: [u8; 32] = [7; 32];
 /// The parametrizer of a test node with branches.
 const PARAMETRIZER: &str = "test_branch";
 
+/// How many partitions a test node has installed a unit for. No test reads one beyond them.
+const PARTITIONS: u32 = 8;
+
 fn tenant_parametrization() -> ResolvedParametrization {
     test_parametrization(&[("tenant", ParseAsType::String)])
 }
@@ -87,6 +92,32 @@ fn tenant_parametrization() -> ResolvedParametrization {
 /// The cluster node a test's runtime stands for.
 fn this_node() -> ClusterNodeName {
     ClusterNodeName::parse("node-1").assured("the fixture's node name is valid")
+}
+
+/// How the committed state places every unit of a test node: on the test's own cluster node, where
+/// it has always been.
+fn placed_here() -> ScheduledUnit {
+    ScheduledUnit {
+        primary_node: Some(this_node()),
+        assigned_nodes: vec![this_node()],
+        ownership_transition: None,
+        wasm_state_generations: None,
+        wasm_state_reset: None,
+        wasm_state_recoveries: None,
+    }
+}
+
+/// The same for a unit that came to the test's cluster node by the move `id`.
+pub(in crate::runtime) fn moved_here(id: &str) -> ScheduledUnit {
+    let mut placed = placed_here();
+    placed.ownership_transition = Some(OwnershipTransition {
+        id: id.to_owned(),
+        source: ClusterNodeName::parse("node-2").assured("the fixture's node name is valid"),
+        destination: this_node(),
+        state_recovery: OwnershipStateRecoveryOutcome::Complete,
+        resets: Vec::new(),
+    });
+    placed
 }
 
 /// The key of the branch whose `tenant` is `name`, as a test partition lists it.
@@ -186,6 +217,8 @@ pub(in crate::runtime) struct TableNode {
     pub(in crate::runtime) runtime: Runtime,
     pub(in crate::runtime) domain: DomainName,
     pub(in crate::runtime) node: NodeRef,
+    /// How the committed state places the units of the node.
+    placed: ScheduledUnit,
     /// The branches of a node with one partition.
     partition: Option<TestBranchPartition>,
     /// What the unit says about its restore. A unit that dropped it has ended.
@@ -278,6 +311,12 @@ impl TableNode {
         let node = NodeRef::new(kind, identifier.clone());
         install_unpaced_test_domain(&runtime, &domain);
         publish_state_identity(&runtime, &domain, kind, identifier.clone());
+        let placed = placed_here();
+        let mut units = IndexMap::new();
+        units.insert(Unit::SINGLE, ExecutionUnit::from(&placed));
+        for partition in 0..PARTITIONS {
+            units.insert(Unit::partition(partition), ExecutionUnit::from(&placed));
+        }
         let mut revision = test_execution_revision(&domain, Vec::new());
         let building = Arc::get_mut(&mut revision)
             .assured("the revision was built above and is not shared yet");
@@ -289,7 +328,7 @@ impl TableNode {
                 resolved_parametrization: Some(parametrization),
                 schema_fingerprint: SchemaFingerprint::from_digest(SCHEMA),
                 inferencer_model: None,
-                units: IndexMap::new(),
+                units,
                 materialized_relay: kind == ModelKind::Relay,
                 parametrizer: None,
                 ownership_state_components: Vec::new(),
@@ -329,10 +368,42 @@ impl TableNode {
             runtime,
             domain,
             node,
+            placed,
             partition: None,
             restore,
             reads: Some(reads),
         }
+    }
+
+    /// Installs the domain's next revision, in which `unit` of the node is placed as `placed` says.
+    pub(in crate::runtime) fn install_unit(&self, unit: Unit, placed: &ScheduledUnit) {
+        let mut execution = self
+            .runtime
+            .inner
+            .executions
+            .get_mut(&self.domain)
+            .assured("the fixture installed the domain");
+        let revision = Arc::get_mut(&mut execution.revision)
+            .assured("nothing but the installed domain keeps a test's revision");
+        let node = revision.nodes.get_mut(&self.node);
+        node.assured("the fixture installed the node")
+            .units
+            .insert(unit, ExecutionUnit::from(placed));
+        drop(execution);
+        self.runtime.announce_installed_revision(&self.domain);
+    }
+
+    /// Stops the domain on this node, which keeps the graph installed and runs none of it.
+    fn stop(&self) {
+        let mut execution = self
+            .runtime
+            .inner
+            .executions
+            .get_mut(&self.domain)
+            .assured("the fixture installed the domain");
+        execution.routing.passive_only = true;
+        drop(execution);
+        self.route(|routing| routing.passive_only = true);
     }
 
     /// The table of the node's branches, whose owner's decisions a test publishes.
@@ -436,7 +507,17 @@ impl TableNode {
         });
     }
 
-    /// Stores `records` as the last copy this node kept of a relay it has no state installed of.
+    /// Stops the domain after it stored `records` as the last copy this node keeps of the relay.
+    pub(in crate::runtime) async fn stop_with_records<'a>(
+        &self,
+        schema: &CompiledSchema,
+        records: impl IntoIterator<Item = (Option<&'a str>, RuntimeRow)>,
+    ) {
+        self.store_records(schema, records).await;
+        self.stop();
+    }
+
+    /// Stores `records` as the last copy this node keeps of a relay it has no state installed of.
     pub(in crate::runtime) async fn store_records<'a>(
         &self,
         schema: &CompiledSchema,
@@ -537,6 +618,7 @@ impl TableNode {
             domain: &self.domain,
             table,
             unit: Unit::SINGLE,
+            placed: &self.placed,
             schema: SchemaFingerprint::from_digest(SCHEMA),
             layout: layout.clone(),
             epoch: PartitionEpochNumber::FIRST,
@@ -563,7 +645,7 @@ impl TableNode {
     /// The branches `read` comes to in the node's branch table.
     pub(in crate::runtime) fn branches(&self, read: &StateTableRead<'_>) -> PageBranches {
         self.runtime
-            .table_branches(read.read_unit())
+            .table_branches(read.read_unit(), read.placed)
             .and_then(|branches| branches.published(&self.runtime, read, &self.node))
             .assured("the fixture installed the node and its complete branch table")
     }
@@ -710,12 +792,19 @@ impl TableNode {
         columns: &[SchemaField],
     ) -> Report<ProcessorStatePageError> {
         let table = self.section(section);
-        let read = self.read(&table, &layout(columns));
+        self.refusal(&self.read(&table, &layout(columns))).await
+    }
+
+    /// Why the node refuses the page `read` asks for.
+    pub(in crate::runtime) async fn refusal(
+        &self,
+        read: &StateTableRead<'_>,
+    ) -> Report<ProcessorStatePageError> {
         let executor = self.runtime.inspection_executor();
         let progress = ReadProgress::default();
         let page = self
             .runtime
-            .read_state_table_page(executor, &read, &progress);
+            .read_state_table_page(executor, read, &progress);
         timeout(PATIENCE, page)
             .await
             .assured("a refusal waits for nothing")

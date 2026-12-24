@@ -101,6 +101,11 @@ impl Runtime {
             let branches = branches.published(self, read, &read.table.entity())?;
             return read_page(executor, source, branches, read, progress).await;
         }
+        // The copy a running domain's node stored can be from before the unit was here last. Only a
+        // domain that runs nothing is read from it.
+        if !branches.stopped {
+            return Err(Report::new(ProcessorStatePageError::Unrestored));
+        }
         let stored = self
             .open_stored_records(executor, read, relay, branches)
             .await?;
@@ -112,7 +117,7 @@ impl Runtime {
         read_page(executor, source, branches, read, progress).await
     }
 
-    /// Opens the records this node last stored for a unit it has no installed state of.
+    /// Opens the records this node last stored for a unit of a stopped domain.
     async fn open_stored_records(
         &self,
         executor: &Executor,

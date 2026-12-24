@@ -452,6 +452,8 @@ impl Runtime {
                 self.inner
                     .domain_instantiation_errors
                     .insert(domain.clone(), format!("{error:#}"));
+                // A wait for this installation has nothing to wait for any more.
+                self.announce_installed_revision(domain);
             }
         }
         rebuilt

@@ -20,7 +20,8 @@ use nervix_models::{
     DynamicModelUpdate, EntityGateTargets, FlushPolicy, ModelKind, ModelName, NodeRef, NodeUnitRef,
     OwnershipStateComponent, OwnershipStateRecoveryOutcome, OwnershipTransition, ParametrizerName,
     ParametrizerPartitionEpoch, PlacedNode, ResolvedParametrization, ScheduledDomain,
-    ScheduledNode, SchemaFingerprint, StatePurge, Unit, WasmStateGenerations, WasmStateReset,
+    ScheduledNode, ScheduledUnit, SchemaFingerprint, StatePurge, Unit, WasmStateGenerations,
+    WasmStateReset,
 };
 use nervix_primitives::sync::Arc;
 use thiserror::Error;
@@ -70,6 +71,18 @@ pub(crate) struct ExecutionUnit {
     pub(crate) wasm_state_reset: Option<nervix_models::WasmStateReset>,
 }
 
+impl From<&ScheduledUnit> for ExecutionUnit {
+    fn from(committed: &ScheduledUnit) -> Self {
+        Self {
+            primary_node: committed.primary_node.clone(),
+            assigned_nodes: committed.assigned_nodes.clone(),
+            ownership_transition: committed.ownership_transition.clone(),
+            wasm_state_generations: committed.wasm_state_generations.clone(),
+            wasm_state_reset: committed.wasm_state_reset.clone(),
+        }
+    }
+}
+
 impl ExecutionUnit {
     pub(crate) fn execution_node(&self) -> Option<&ClusterNodeName> {
         self.primary_node
@@ -85,6 +98,14 @@ impl ExecutionUnit {
             .iter()
             .filter(|node| Some(*node) != self.primary_node.as_ref())
             .collect()
+    }
+
+    /// Whether the unit is where `committed` has it, and came there by the same move. Every move has
+    /// an identity of its own, so a unit that left a node and came back is not taken for one that
+    /// stayed.
+    pub(crate) fn is_placed_as(&self, committed: &ScheduledUnit) -> bool {
+        self.execution_node() == committed.execution_node()
+            && self.ownership_transition == committed.ownership_transition
     }
 
     fn is_assigned_to(&self, node: &ClusterNodeName) -> bool {
@@ -207,18 +228,7 @@ impl ExecutionNode {
             units: placement
                 .units
                 .iter()
-                .map(|(unit, placed)| {
-                    (
-                        *unit,
-                        ExecutionUnit {
-                            primary_node: placed.primary_node.clone(),
-                            assigned_nodes: placed.assigned_nodes.clone(),
-                            ownership_transition: placed.ownership_transition.clone(),
-                            wasm_state_generations: placed.wasm_state_generations.clone(),
-                            wasm_state_reset: placed.wasm_state_reset.clone(),
-                        },
-                    )
-                })
+                .map(|(unit, placed)| (*unit, ExecutionUnit::from(placed)))
                 .collect(),
             materialized_relay,
             parametrizer,
