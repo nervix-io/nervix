@@ -172,7 +172,7 @@ impl CountingUnit {
     /// node runs under, or `None` while no branch of the key runs in that generation.
     fn counted(&self, key: &BranchKey) -> Option<u64> {
         let states = &self.unit.runtime.inner.replicated_wasm_processor_states;
-        let state = states.get(&self.guest_placement(key))?.clone();
+        let state = states.get(&self.unit.guest_placement(key))?.clone();
         let saved = state
             .newest_save()
             .expect("the key's branch has not left the unit")?;

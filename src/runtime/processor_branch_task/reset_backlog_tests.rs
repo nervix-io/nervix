@@ -31,6 +31,9 @@ use crate::{
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
 
+#[path = "reset_backlog_properties.rs"]
+mod properties;
+
 const EVERY_KEY: WasmStateResetScope = WasmStateResetScope::AllBranches;
 
 fn tenant(name: &str) -> BranchKey {
