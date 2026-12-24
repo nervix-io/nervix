@@ -147,6 +147,7 @@ mod session_backpressure;
 mod shutdown_handoff;
 mod standalone_transaction;
 mod start_placement;
+mod state_change;
 mod state_count_answer;
 mod state_replica_offers;
 mod stop_delays;

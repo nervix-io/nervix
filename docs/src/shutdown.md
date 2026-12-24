@@ -81,7 +81,7 @@ Shutdown reports four phases in order. Each logs when it finishes and with what 
 | --- | --- | --- |
 | Stop admission | `shutdown admission phase finished` | Advertising the terminating incarnation, closing the public listeners and the client connections they had accepted, and ending the service work the node runs |
 | Save | `shutdown save phase finished` | Closing intake, letting the work in motion come to rest, cutting the held work that has no saved form yet, and writing the final checkpoints of every domain the node runs |
-| Moves | `shutdown move phase finished` | Moving the node's units to other nodes within the shutdown timeout |
+| Moves | `shutdown move phase finished` | Moving the node's units to other nodes within the shutdown timeout, and telling the statements that change state on the node how far they came |
 | Terminal teardown | `shutdown terminal-teardown phase finished` | Stopping the node's tasks, then the runtime, failure detection, consensus, cluster membership, and the interconnect, and releasing its storage |
 
 ```text
@@ -157,6 +157,8 @@ Every other wait of a shutdown has a bound of its own:
 - The release of the cordon the moves set waits for what remains of the shutdown timeout, and for
   at least four Raft heartbeats, as [Releasing The Drain Cordon](#releasing-the-drain-cordon)
   describes.
+- Telling other nodes how far their state changes came waits for what remains of the shutdown
+  timeout, as [Moving The Node's Units](#moving-the-nodes-units) describes.
 - Terminal teardown's final stops — the installation of the committed state still under way, the
   runtime, failure detection, consensus, cluster membership, and the interconnect — run to
   completion rather than being cut short, because stopping them is what releases the node's tasks,
@@ -971,6 +973,15 @@ node stops at once, nothing moves: the node logs `no other node can take this no
 stay saved here and a restart restores them`, and its moves report `NowhereToMove`. A node whose
 units all moved logs `every unit of this node moved to another node`, and its moves report
 `Moved`.
+
+Another node may be running a [statement that changes state](./state-inspection.md#changing-state)
+in units of the stopping node. Once those units have moved or are saved, none of their rows changes
+any more. The node then tells each node that asked for such a change how far the change came in every
+unit, so the statement goes on exactly there when the unit runs again. The node waits until each of
+them has that answer. It does not wait for a node that is not live, and not past its shutdown
+timeout: then it logs `timed out telling the nodes that asked for state changes how far they came`,
+and a statement it could not tell starts the unit over, as it does after a crash. The outcome the
+moves report stays the same. A node that no statement asked for a change waits for nothing.
 
 ### When Units Do Not Move
 
@@ -2093,9 +2104,15 @@ pinned version, file, state declaration and the inputs that read state, so a dif
 cannot reopen its tensors. Its frame records the snapshot revision, tensor shapes, exact float bits
 and branch incarnation. A checkpoint written under a replaced fingerprint is never restored as the
 new layout, served, replicated, handed over, or selected by a forced recovery. Applying the
-committed schedule of a running domain removes it. Until the node has applied a schedule that names
-an entity, it has no fingerprint for that entity's schema-bound state and does not place that state
-at all.
+committed schedule of a running domain removes it, and with it everything the node holds in memory
+under that fingerprint: the unit's list of branches, its states and their replication. A later
+change can bring the fingerprint back, as dropping a field that an earlier change added does. The
+unit then begins with nothing under it, on its owner and on every replica that applied both changes,
+and its copies reach the replicas like those of any other unit. While a domain is stopped nothing is
+removed, so a change that is taken back before the next `START` keeps the state the stop saved.
+What a node holds in memory for a unit that leaves the schedule ends with the unit, whether the
+domain runs or is stopped. Until the node has applied a schedule that names an entity, it has no
+fingerprint for that entity's schema-bound state and does not place that state at all.
 
 Within one placement, each checkpoint also records an owner history from the committed Raft log
 and a local revision within that history. The former changes when the owner changes, the unit is
@@ -2204,6 +2221,7 @@ The phase records are the primary signal:
 | `info` | `every unit of this node moved to another node` |
 | `info` | `no other node can take this node's units, so they stay saved here and a restart restores them` |
 | `error` | `this node's units did not all move before the shutdown timeout passed or their move failed, so the units left stay saved here and a restart restores them: a cluster disruption` |
+| `warn` | `timed out telling the nodes that asked for state changes how far they came` |
 | `info` | `shutdown move phase finished` |
 | `warn` | `terminal teardown is still running past the shutdown timeout` |
 | `info` | `shutdown terminal-teardown phase finished` |

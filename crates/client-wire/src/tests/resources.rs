@@ -213,6 +213,7 @@ fn raw_description(raw: RawDescription<'_>) -> Bytes {
             restore: None,
             drop_report: None,
             stop_report: None,
+            state_change: None,
         },
     );
     finish_reply(

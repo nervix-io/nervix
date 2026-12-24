@@ -781,6 +781,29 @@ every other command, and for a `STOP` that was refused or cancelled.
 The outcome's message renders the same values, so a program reads the fields and shows the message.
 An outcome recovered under its execution reference keeps both.
 
+## Read What A State Change Did
+
+`CommandOutcome::state_change` says what a `DELETE ... STATE <table>` changed. It is present for every
+such statement that began, also when it was cancelled or failed on part of the table, and `None` for
+every other command and for a statement refused before it changed anything. The `StateChangeReport`
+names the graph node, the `StateTable` and the `StateChangeOperation`. Its `partitions` hold one
+`PartitionStateChange` for each `Unit` of the graph node, in their order, with its
+`StateChangeCounts` (branches examined and changed, rows changed, and rows left alone because a
+message that brought them is still in flight) and a `PartitionChangeOutcome`: `Applied`, `Cancelled`
+with its `StateChangeCancellation`, or `Failed` with its `StateChangeFailure`. `failed_branches`
+names the first hundred branches on which the change went wrong, by fingerprint, and
+`FailedBranchChanges::not_shown` counts the others. `is_applied` says whether every partition was
+changed as asked, and `totals` adds the counts up.
+
+The outcome's disposition is `Completed` only when every partition was changed; otherwise it is
+`Failed`, and what the report counts as changed stays changed. Cancelling the call through
+`execute_prepared_with_cancellation` ends the statement on the server, and the call returns the
+outcome with its report rather than `UncertainCommand`. The server records nothing about the
+statement, so its execution reference recovers no outcome: when a session is lost, the client repeats
+the statement on the next one, where it runs again on the rows that match then, and the report counts
+that run alone. [Changing State](state-inspection.md#changing-state) owns what the statement
+guarantees.
+
 ## Transaction Handles And Attach
 
 `SHOW LABELS ON <entity> FORMAT TEXT|JSON` also returns

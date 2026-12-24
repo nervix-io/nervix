@@ -736,6 +736,12 @@ impl NodeQuiesceCounters {
         self.admitted.is_observed() || self.outstanding.is_observed()
     }
 
+    /// Waits until no drain waits for this node's work. Every drain registers with the admitted
+    /// work, whatever else it reads.
+    pub(super) async fn undrained(&self) {
+        self.admitted.unobserved().await;
+    }
+
     /// Counts `items` of work this node has admitted.
     pub(super) fn admit(&self, items: usize) {
         self.outstanding.add(items);
@@ -1123,6 +1129,7 @@ impl OwnershipHandoffFreezeState {
     }
 }
 
+#[derive(Clone)]
 pub(in crate::runtime) struct OwnershipHandoffFreezeWatch {
     state: Arc<OwnershipHandoffFreezeState>,
 }
@@ -1186,6 +1193,18 @@ impl OwnershipHandoffFreezeWatch {
         let changed = self.state.changed.notified();
         let frozen = self.state.is_frozen();
         OwnershipHandoffFreeze { frozen, changed }
+    }
+
+    /// Waits until the unit is not frozen.
+    pub(in crate::runtime) async fn thawed(&self) {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let freeze = self.observe();
+            if !freeze.is_frozen() {
+                return;
+            }
+            freeze.changed().await;
+        }
     }
 }
 
@@ -1583,6 +1602,7 @@ impl Runtime {
                     )
                     .await
                 else {
+                    operation.end_lease();
                     let failure = EntityGateOperationError::RelayFenceDeadline {
                         domain: domain.clone(),
                     };
@@ -1618,6 +1638,7 @@ impl Runtime {
                 ),
         };
         if !gates.wait_quiescent().await {
+            operation.end_lease();
             gates.release();
             let failure = EntityGateOperationError::RelayFenceDeadline {
                 domain: domain.clone(),
@@ -1976,6 +1997,48 @@ impl Runtime {
             // A hold whose lease ended is on its way out of the registry and holds nothing up.
             if !operation.has_ended() {
                 return Some(operation);
+            }
+        }
+        None
+    }
+
+    /// Resolves once no operation holds `unit` on this node: no change of the graph that replaces
+    /// the unit, and no planned move of it.
+    ///
+    /// Such an operation drains the unit once. What it does to the unit after that, the unit's own
+    /// counts no longer show, so work that must not meet it waits for the end of the hold.
+    pub(in crate::runtime) async fn until_no_operation_holds(&self, unit: &DomainNodeUnitRef) {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let Some(operation) = self.operation_holding(unit) else {
+                return;
+            };
+            operation.wait_until_ended().await;
+        }
+    }
+
+    /// Whether an operation holds `unit` on this node.
+    ///
+    /// A hold is registered before anything reads the counts of its units. So work that was counted
+    /// before this read finds no hold is seen by the drain of every hold that follows.
+    pub(in crate::runtime) fn is_held_by_an_operation(&self, unit: &DomainNodeUnitRef) -> bool {
+        self.operation_holding(unit).is_some()
+    }
+
+    /// An operation that holds `unit` on this node, if one does. A node has one hold for each
+    /// change and each planned move in flight that it takes part in, and none of them reads this
+    /// on the path of a message.
+    fn operation_holding(&self, unit: &DomainNodeUnitRef) -> Option<Arc<EntityGateOperation>> {
+        let member = NodeUnitRef::new(unit.entity.node.clone(), unit.unit);
+        for entry in self.inner.entity_gate_holds.iter() {
+            let operation = entry.value();
+            let scope = operation.scope();
+            // A hold whose lease ended is on its way out of the registry and holds nothing up.
+            if scope.domain == unit.entity.domain
+                && scope.targets.contains(&member)
+                && !operation.has_ended()
+            {
+                return Some(operation.clone());
             }
         }
         None
@@ -2693,4 +2756,4 @@ mod tests;
 
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "entity_gate_shuttle_tests.rs"]
-mod shuttle_tests;
+pub(in crate::runtime) mod shuttle_tests;

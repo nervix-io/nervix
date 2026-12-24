@@ -17,21 +17,23 @@
     )
 )]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use arch_into::ArchInto;
 use error_stack::{Report, ResultExt as _};
 use futures_util::{StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::LeaderTenure;
-#[cfg(test)]
-use nervix_interconnect::RemoteOperationSubject;
 use nervix_interconnect::{
     DomainDrainStatusEnvelope, DomainRestEnvelope, EmitterPublishingDrainStateEnvelope,
     EmitterPublishingDrainStatusEnvelope, EntityDrainRequest, EntityDrainStatusEnvelope,
     EntityDrainStep, EntityGatePurpose, EntityGateReleaseRequest as RemoteEntityGateReleaseRequest,
-    EntityGateRequest as RemoteEntityGateRequest, ExchangeDeadline, RemoteOperationFailure,
-    RequestError,
+    EntityGateReleaseResponse as RemoteEntityGateReleaseResponse,
+    EntityGateRequest as RemoteEntityGateRequest, EntityGateResponse as RemoteEntityGateResponse,
+    ExchangeDeadline, RemoteOperationFailure, RemoteOperationSubject, RequestError,
 };
 use nervix_models::{
     ClusterNodeName, CoordinationIdentity, DomainName, EntityGateTargets, PauseRequirement,
@@ -44,6 +46,7 @@ use nervix_primitives::{
 use tracing::{debug, warn};
 
 use super::{
+    AppError,
     domain_lifecycle::DomainAlterError,
     session_service::SessionServiceImpl,
     transaction::{QuiescenceAttempt, TransactionStepImpactRecorder},
@@ -60,7 +63,7 @@ use crate::{
 
 mod drain_exchange;
 mod record_delivery;
-pub(super) use drain_exchange::{AskAgain, DrainAskError, DrainPeers, UnansweredDrain};
+pub(super) use drain_exchange::{AskAgain, AskedPeer, DrainAskError, DrainPeers, UnansweredDrain};
 use record_delivery::WaitingParticipants;
 
 #[derive(Debug, Clone, Copy, strum::Display)]
@@ -664,6 +667,72 @@ impl SessionServiceImpl {
             )
             .await
             .map(entity_drain_status_envelope)
+    }
+
+    /// Answers the nodes that ask this one to hold an entity while they change it, and to end that
+    /// hold.
+    pub(in crate::application) fn register_entity_gate_handlers(
+        &self,
+    ) -> error_stack::Result<(), AppError> {
+        let interconnect = &self.inner.interconnect;
+        let entity_gate_service = self.clone();
+        interconnect
+            .register_handler::<RemoteEntityGateRequest, _, _>(move |_context, request| {
+                let service = entity_gate_service.clone();
+                async move {
+                    let subject = RemoteOperationSubject::domain(&request.domain);
+                    let deadline = nervix_primitives::time::Instant::now()
+                        .checked_add(Duration::from_millis(request.deadline_millis));
+                    let result = match deadline {
+                        Some(deadline) => {
+                            service
+                                .engage_requested_entity_gate(
+                                    &request,
+                                    EntityGateLease {
+                                        deadline,
+                                        reason: &request.reason,
+                                    },
+                                )
+                                .await
+                        }
+                        None => Err(RemoteOperationFailure::failed(
+                            subject,
+                            "entity gate deadline exceeds the monotonic clock",
+                        )),
+                    };
+                    #[cfg(feature = "testing")]
+                    if result.is_ok() {
+                        service
+                            .pause_entity_gate_response_if_armed(&request.domain)
+                            .await;
+                    }
+                    RemoteEntityGateResponse { result }
+                }
+            })
+            .change_context(AppError::RegisterInterconnectRequestHandler)?;
+
+        let entity_gate_release_service = self.clone();
+        interconnect
+            .register_handler::<RemoteEntityGateReleaseRequest, _, _>(move |_context, request| {
+                let service = entity_gate_release_service.clone();
+                async move {
+                    RemoteEntityGateReleaseResponse {
+                        result: service
+                            .release_local_entity_gate(
+                                &request.coordination,
+                                &request.domain,
+                                request.settled_at,
+                            )
+                            .await
+                            .map_err(|error| {
+                                error.current_context().as_remote_failure(
+                                    RemoteOperationSubject::domain(&request.domain),
+                                )
+                            }),
+                    }
+                }
+            })
+            .change_context(AppError::RegisterInterconnectRequestHandler)
     }
 
     #[cfg(feature = "testing")]

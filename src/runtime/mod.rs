@@ -424,12 +424,16 @@ mod shared_clients;
 mod shared_loads;
 mod signaling_protocols;
 mod state_assignment;
+pub(crate) mod state_change;
 mod state_checkpoint_transfer;
 pub(crate) mod state_memory;
 mod state_replication;
 mod state_snapshot_exchange;
 mod state_snapshot_transfer;
 mod state_store;
+#[cfg(feature = "benchmarks")]
+#[doc(hidden)]
+pub mod state_unit_benchmark;
 mod stop_step;
 pub(crate) use stop_step::RuntimeStopStep;
 mod subscription_interests;
@@ -767,7 +771,7 @@ use test_fixtures::{
     accepted_work_after_cpu_room, accepted_zero_charge_work_after_cpu_room,
     assert_no_runtime_events, attach_loopback_cluster, batch_value, bind_ingestor_route_for_test,
     branch_key, branch_lifecycle_snapshot, construction, course_that_runs_on, domain,
-    end_test_domain_stop, execute_filter_map_for_test, expression, forwarded_row,
+    end_test_domain_stop, execute_filter_map_for_test, expression, forwarded_row, holder_start,
     ingest_metadata_for_test, install_test_domain_execution, install_test_domain_revision,
     install_test_domain_status, install_unpaced_test_domain, junction_branch_template, key_label,
     named, nonzero_capacity, offloaded_route_program, offloaded_vm_settings, paced_domain_state,

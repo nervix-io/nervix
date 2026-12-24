@@ -1151,8 +1151,8 @@ async fn a_stopping_domain_waits_however_long_it_takes_for_a_materialized_relays
             Unit::SINGLE,
         ),
         PlacementTasks {
-            replication: Vec::new(),
             checkpoints: vec![writer],
+            ..PlacementTasks::default()
         },
     );
     let holders = hold_bulk_memory(checkpoints.runtime.executor());
@@ -1229,6 +1229,7 @@ fn relay_state_task_applying_as_it_stops(
         task,
         unit,
         commands,
+        change_turn: crate::runtime::state_change::ChangeTurn::default(),
     }
 }
 
@@ -1273,8 +1274,8 @@ async fn a_stopping_domain_writes_a_materialized_relays_last_checkpoint_once_its
             Unit::SINGLE,
         ),
         PlacementTasks {
-            replication: Vec::new(),
             checkpoints: vec![writer],
+            ..PlacementTasks::default()
         },
     );
 

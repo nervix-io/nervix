@@ -128,6 +128,7 @@ pub enum Statement {
     ShowRelayMaterializedState(ShowRelayMaterializedState),
     ShowProcessorState(ShowProcessorState),
     ShowWasmProcessorState(ShowWasmProcessorState),
+    DeleteState(crate::DeleteState),
     ShowClusterStatus(ShowClusterStatus),
     ShowTransactions(ShowTransactions),
     DescribeTransaction(DescribeTransaction),
@@ -240,6 +241,7 @@ impl Statement {
             | Self::ShowRelayMaterializedState(_)
             | Self::ShowProcessorState(_)
             | Self::ShowWasmProcessorState(_)
+            | Self::DeleteState(_)
             | Self::ShowClusterStatus(_)
             | Self::ShowNodes(_)
             | Self::ShowTransactions(_)
@@ -587,7 +589,8 @@ pub struct ShowProcessorState {
     pub format: InspectionFormat,
 }
 
-/// A stateful processor that `SHOW <kind> <name> STATE` reads, named with its kind.
+/// A stateful processor whose state tables a statement reads or changes as `<kind> <name> STATE`,
+/// named with its kind.
 #[derive(
     Debug,
     Clone,

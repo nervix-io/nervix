@@ -5444,6 +5444,11 @@ workloads = [
 ]
 
 [[owner]]
+gap = "No registered workload undoes a failed schedule change, so none reaches the tracked maintenance-handle lock read for a partition service that is put back. The lock is taken and released in one expression, with no other tracked lock held. The two tests of service_restore_tests run this path outside the lane. The partition registry's async owner lock and immutable branch-table publication are outside Deloxide; no Deloxide claim covers this file."
+path = "src/runtime/parametrizer_partition/service_restore.rs"
+workloads = []
+
+[[owner]]
 path = "src/runtime/branch_runtime.rs"
 workloads = [
   "scenario.inherited-kafka-readers",
