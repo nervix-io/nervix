@@ -45,6 +45,8 @@
 
 # shellcheck source=branch-saves.sh
 source "${script_dir}/branch-saves.sh"
+# shellcheck source=partition-moves.sh
+source "${script_dir}/partition-moves.sh"
 
 branch_saves_scenario=moved-branch
 branch_saves_domain=chaos_moved
@@ -78,27 +80,12 @@ moved_branch_change_bound=120
 # The bound on the moves of the rows in a holder-crash run exceeds that interval, because the new
 # partitions of the relay save the rows they took over after one.
 moved_branch_rows_bound=240
-moved_branch_placement_bound=60
-# DESCRIBE PARAMETRIZER waits for the owner of every partition without a limit of its own.
-moved_branch_describe_bound=30
 # The node a holder-crash run puts the former partitions on, and the others.
 moved_branch_holder=''
 moved_branch_other_nodes=()
 # When a holder-crash run began to install its interval. The former partitions of the relay save
 # their rows an interval after they installed it, and again an interval after that.
 moved_branch_interval_set_ms=''
-
-# Reads what the parametrizer says about its partitions and their moves into OUTPUT.txt and parses it
-# into OUTPUT.json.
-moved_branch_describe() {
-    local output="$1"
-    local compose_call_timeout="${moved_branch_describe_bound}"
-    rm -f "${output}.json"
-    branch_saves_cli "DESCRIBE PARAMETRIZER ${branch_saves_parametrizer};" "${output}.stderr" \
-        >"${output}.txt" || return 1
-    jq -Rs -L "${script_dir}" 'include "parametrizer-description"; parametrizer_description' \
-        "${output}.txt" >"${output}.json"
-}
 
 # True when the description in OUTPUT.json shows an open change, and every partition of ENTITY that
 # COUNTS names with those counts, no claim of its own and no record that waits for one.
@@ -122,7 +109,7 @@ moved_branch_shows() {
 moved_branch_taken_over() {
     local output="$1"
     shift
-    moved_branch_describe "${output}" || return 1
+    partition_moves_describe "${output}" || return 1
     local part
     for part in "$@"; do
         case "${part}" in
@@ -154,7 +141,7 @@ moved_branch_note_holdings() {
 moved_branch_describe_after_crash() {
     local case_dir="$1"
     local output="$2"
-    moved_branch_describe "${output}" || return 1
+    partition_moves_describe "${output}" || return 1
     moved_branch_note_holdings "${case_dir}" after-crash "${output}"
 }
 
@@ -200,33 +187,6 @@ moved_branch_choose_holder() {
         --args "${moved_branch_other_nodes[@]}" >"${case_dir}/placement/nodes.json"
 }
 
-# Runs STATEMENT, CORDON NODE or UNCORDON NODE, for each of NODES. A cordoned node takes no new work
-# and keeps what it has.
-moved_branch_cordon() {
-    local case_dir="$1"
-    local statement="$2"
-    shift 2
-    local node
-    for node in "$@"; do
-        printf '%s %s;\n' "${statement}" "${node}" >>"${case_dir}/placement/cordons.txt"
-        cli_command "${statement} ${node};" >>"${case_dir}/placement/cordons.txt" 2>&1 \
-            || recovery_fail product "${statement} ${node} was refused; see moved-branch/placement/cordons.txt"
-    done
-}
-
-# True once SHOW CLUSTER STATUS, kept in OUTPUT, puts every unit of the domain on the holder.
-moved_branch_on_holder() {
-    local output="$1"
-    cli_command 'SHOW CLUSTER STATUS;' "${output}.stderr" >"${output}.txt" || return 1
-    jq -Rs -L "${script_dir}" --arg domain "${branch_saves_domain}" '
-        include "cluster-status-units";
-        [status_units[] | select(.domain == $domain and .owner != "-") | {kind, name, unit, owner}]' \
-        "${output}.txt" >"${output}.json" || return 1
-    jq -e --arg holder "${moved_branch_holder}" --argjson partitions "${moved_branch_partitions}" '
-        (map(select(.unit | startswith("partition:")) | .unit) | unique | length) == $partitions
-        and all(.[]; .owner == $holder)' "${output}.json" >/dev/null
-}
-
 # True when the description in FILE puts exactly the former partitions of every entity on the holder.
 moved_branch_partitions_apart() {
     local file="$1"
@@ -246,28 +206,19 @@ moved_branch_install() {
     branch_saves_phase placement
     mkdir -p "${case_dir}/placement"
     moved_branch_choose_holder "${case_dir}"
-    moved_branch_cordon "${case_dir}" 'CORDON NODE' "${moved_branch_other_nodes[@]}"
-    branch_saves_install "${case_dir}"
-    wait_for "the graph on ${moved_branch_holder}" "${moved_branch_placement_bound}" \
-        moved_branch_on_holder "${case_dir}/placement/installed" \
-        || recovery_fail injection "the graph is not on ${moved_branch_holder}; see moved-branch/placement/installed.txt"
-    moved_branch_cordon "${case_dir}" 'UNCORDON NODE' "${moved_branch_other_nodes[@]}"
+    partition_moves_install_on "${case_dir}" "${moved_branch_holder}" "${moved_branch_partitions}" \
+        "${moved_branch_other_nodes[@]}"
 }
 
 # Changes the partition count, which moves four of the five branches. A holder-crash run keeps the new
 # partitions off the holder.
 moved_branch_change_partitions() {
     local case_dir="$1"
-    branch_saves_phase 'partition change'
+    local away=()
     if [[ "${fault}" == holder-crash ]]; then
-        moved_branch_cordon "${case_dir}" 'CORDON NODE' "${moved_branch_holder}"
+        away=("${moved_branch_holder}")
     fi
-    branch_saves_cli "ALTER PARAMETRIZER ${branch_saves_parametrizer} SET PARTITIONS ${moved_branch_changed_partitions};" \
-        >"${case_dir}/change.txt" 2>&1 \
-        || recovery_fail product 'the partition change was refused; see moved-branch/change.txt'
-    if [[ "${fault}" == holder-crash ]]; then
-        moved_branch_cordon "${case_dir}" 'UNCORDON NODE' "${moved_branch_holder}"
-    fi
+    partition_moves_change "${case_dir}" "${moved_branch_changed_partitions}" "${away[@]}"
 }
 
 # Changes the partition count and moves the windows of beta, gamma and delta while every list's
