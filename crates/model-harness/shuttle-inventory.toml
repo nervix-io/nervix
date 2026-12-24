@@ -136,6 +136,9 @@ checks = [
   "topic::delivery::shuttle_tests::shuttle_a_publish_that_reads_a_report_finds_its_record_no_longer_retained",
   "topic::delivery::shuttle_tests::shuttle_the_count_holds_every_record_until_its_report_is_served",
   "topic::ingestor::control::shuttle_tests::shuttle_a_cancelled_read_leaves_its_rebalance_ordered_before_the_next_read",
+  "topic::ingestor::control::shuttle_tests::shuttle_a_hold_or_read_stopped_anywhere_leaves_the_next_read_no_paused_partition",
+  "topic::ingestor::control::shuttle_tests::shuttle_a_hold_pauses_anew_after_a_rebalance_whose_failure_nobody_saw",
+  "topic::ingestor::control::shuttle_tests::shuttle_a_hold_pauses_anew_after_an_acknowledgement_ended_a_failed_rebalance",
   "topic::ingestor::rejection::shuttle_tests::shuttle_a_commit_past_the_rejected_record_lets_the_group_resume_from_the_committed_offset",
   "topic::ingestor::rejection::shuttle_tests::shuttle_a_rejected_record_is_read_again_whenever_its_group_takes_the_partition_away",
 ]
