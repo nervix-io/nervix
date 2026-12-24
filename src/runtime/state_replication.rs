@@ -1727,7 +1727,6 @@ impl Runtime {
 
     fn remove_runtime_state_for_unit(&self, unit: &DomainNodeUnitRef) {
         self.inner.state_replication_routing.retire_unit(unit);
-        let matches_entity = |placement: &RuntimeStatePlacement| placement.unit_ref() == *unit;
         if unit.entity.kind() == ModelKind::Ingestor {
             self.withdraw_ingestor_unit_metrics(
                 &unit.entity.domain,
@@ -1735,33 +1734,7 @@ impl Runtime {
                 unit.unit,
             );
         }
-        self.inner
-            .replicated_deduplicator_states
-            .retain(|placement, _| !matches_entity(placement));
-        self.inner
-            .replicated_kafka_offset_states
-            .retain(|placement, _| !matches_entity(placement));
-        self.inner
-            .replicated_materialized_stream_states
-            .retain(|placement, _| !matches_entity(placement));
-        self.inner
-            .restored_materialized_stream_states
-            .retain(|placement, _| !matches_entity(placement));
-        self.inner
-            .replicated_window_processor_states
-            .retain(|placement, _| !matches_entity(placement));
-        self.inner
-            .replicated_wasm_processor_states
-            .retain(|placement, _| !matches_entity(placement));
-        self.inner
-            .replicated_branch_aggregated_states
-            .retain(|placement, _| !matches_entity(placement));
-        self.inner
-            .replicated_branch_lifecycles
-            .retain(|placement, _| !matches_entity(placement));
-        self.inner
-            .passive_runtime_state_snapshots
-            .retain(|placement, _| !matches_entity(placement));
+        self.end_held_states(|placement| placement.unit_ref() == *unit);
         self.inner
             .projected_ingestor_unit_copies
             .retain(|slice, _| !slice.is_of(unit));
