@@ -5,13 +5,12 @@
 //! - **Owns.** The compiled form of an ingestor's rate-limit plan; one execution unit's allowance;
 //!   the read budget an on-demand source is asked for; what each payload costs in each clause,
 //!   measured once per read before its codec decodes it; admission; and the rejection of a payload
-//!   no allowance can ever admit, whose measure fails, or whose push-style source exceeds the
-//!   allowance, offered to the ingestor's own error arms and counted.
+//!   whose cost exceeds its burst or current allowance, or whose measure fails. The rejection is
+//!   counted and offered to the ingestor's own error arms.
 //! - **Depends on.** The typed rate-limit plan, the allowance engine, compiled measure programs,
 //!   the ingest metadata projection, and the node's executor, metrics and runtime events.
 //! - **Must not know.** A connector driver, the codec, how a payload's position is settled, or how
-//!   a caller waits: an admission that must wait returns the instant, and its caller waits on the
-//!   boundary's timer and asks again.
+//!   a caller schedules the next source read.
 //!
 //! An allowance belongs to one execution unit and is owned by the one task that admits the unit's
 //! payloads, so admitting takes no lock: the engine's exclusive borrow is the whole transaction.
@@ -28,7 +27,7 @@ use std::{
 
 use arrow_array::RecordBatchOptions;
 use error_stack::ResultExt as _;
-use nervix_connector::{IngestMetadataRow, IngestorReadBudget};
+use nervix_connector::{IngestMetadataRow, IngestorReadBudget, physical_time::actual_utc_now};
 use nervix_models::{DurationValue, IngestorPayloadField, RateLimitHandling};
 use nervix_primitives::time::uuid_v7;
 use nervix_rate_limit::{Admission, Charge, Clause, Limiter, Quota, UnitCapacity};
@@ -135,21 +134,9 @@ pub(super) struct UnitAllowance {
 }
 
 /// What admitting one payload decided.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AllowanceDecision {
     Admitted,
-    /// No room before this instant: the caller waits on the boundary's timer and asks again.
-    WaitUntil {
-        clause: usize,
-        until: Instant,
-        retry_after: Duration,
-    },
-    /// The payload costs more than the clause at this position, from 1, can ever hold.
-    AboveBurst {
-        clause: usize,
-        cost: u64,
-        burst: NonZeroU32,
-    },
+    Rejected(RateLimitRejection),
 }
 
 /// What one payload costs, clause by clause, or why no allowance can take it.
@@ -193,9 +180,8 @@ impl UnitAllowance {
         self.bound.handling
     }
 
-    /// The error of a payload a push-style source already sent when this allowance had no room.
-    pub(super) fn throttled(
-        &self,
+    /// The error of a payload the ingestor read when the allowance had no room.
+    fn throttled(
         clause: usize,
         retry_after: Duration,
         metadata: &IngestMetadataRow<'_>,
@@ -459,15 +445,23 @@ impl UnitAllowance {
         Ok(measured)
     }
 
-    /// Admits one payload whose cost is `charges` at this instant of the node's monotonic clock.
+    /// Decides immediately whether a payload can be admitted through its measured `cost`.
     pub(super) fn admit(
         &mut self,
-        charges: &[Charge],
+        cost: PayloadCost,
+        metadata: &IngestMetadataRow<'_>,
     ) -> Result<AllowanceDecision, Report<AllowanceError>> {
+        let charges = match cost {
+            PayloadCost::Charges(charges) => charges,
+            PayloadCost::Rejected { clause, cause } => {
+                let rejection = RateLimitRejection::new(clause, cause, metadata, actual_utc_now());
+                return Ok(AllowanceDecision::Rejected(rejection));
+            }
+        };
         let now = Instant::now();
         match self
             .limiter
-            .admit_at(charges, now)
+            .admit_at(&charges, now)
             .change_context(AllowanceError::Admission)?
         {
             Admission::Admitted => Ok(AllowanceDecision::Admitted),
@@ -475,23 +469,24 @@ impl UnitAllowance {
                 let retry_after = until.checked_duration_since(now).verified(
                     "an exhausted allowance returns an instant after this admission attempt",
                 );
-                Ok(AllowanceDecision::WaitUntil {
-                    clause,
-                    until,
-                    retry_after,
-                })
+                let rejection = Self::throttled(clause, retry_after, metadata, actual_utc_now());
+                Ok(AllowanceDecision::Rejected(rejection))
             }
             Admission::NeverAdmissible {
                 clause,
                 cost,
                 burst,
-            } => Ok(AllowanceDecision::AboveBurst {
-                clause: clause
+            } => {
+                let clause = clause
                     .checked_add(1)
-                    .verified("a body's clauses are far fewer than usize::MAX"),
-                cost: cost.get().into(),
-                burst,
-            }),
+                    .verified("a body's clauses are far fewer than usize::MAX");
+                let cause = RateLimitRejectionCause::AboveBurst {
+                    cost: cost.get().into(),
+                    burst,
+                };
+                let rejection = RateLimitRejection::new(clause, cause, metadata, actual_utc_now());
+                Ok(AllowanceDecision::Rejected(rejection))
+            }
             // No clause of this allowance is keyed, so no key budget can run out.
             Admission::KeyBudgetExhausted { .. } => Err(Report::new(AllowanceError::Admission)),
         }
@@ -520,9 +515,8 @@ impl UnitAllowance {
     }
 
     /// Consumes the payload `rejection` stands for: counts it and offers its error to the
-    /// ingestor's own arms. Whatever the arms do, the payload is consumed, because presenting it
-    /// again would meet the same refusal; `refused.acks` resolves once what they send of it is
-    /// accepted.
+    /// ingestor's own arms. The ingestor consumes the payload and resolves `refused.acks` once
+    /// the graph accepts what the arms send.
     pub(super) async fn reject(&self, rejection: &RateLimitRejection, refused: RefusedPayload<'_>) {
         match rejection.cause {
             RateLimitRejectionCause::AboveBurst { .. } => self.reporting.counters.rejected.inc(),
@@ -557,8 +551,7 @@ impl UnitAllowance {
     }
 }
 
-/// Why a payload's `RATE LIMIT` rejected it. The rejection consumes the payload rather than
-/// presenting it again, which would only meet the same refusal.
+/// Why an ingestor's `RATE LIMIT` consumed a payload at intake.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[cfg_attr(
     nervix_lint,

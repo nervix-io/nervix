@@ -1026,7 +1026,7 @@ whose ingestor writes no `RATE LIMIT` has none of them.
 | Family | Type | Meaning |
 | --- | --- | --- |
 | `nervix_ingestor_rate_limit_held_total` | Counter | Every time the unit held its source back because its allowance had no room: before a read, or for a payload already read whose measured cost did not fit yet. A hold counts as it starts, so a long one is visible while it lasts. |
-| `nervix_ingestor_rate_limit_throttled_total` | Counter | Payloads consumed as `THROTTLED` errors because a source that cannot be held back reached an allowance with no room. |
+| `nervix_ingestor_rate_limit_throttled_total` | Counter | Already-read payloads and submitted client batches consumed as `THROTTLED` errors when the allowance had no room. |
 | `nervix_ingestor_rate_limit_hold_seconds_total` | Counter | The seconds those holds lasted on the node's physical clock, added as each ends, a hold that a quiesce change or a stop ended included. |
 | `nervix_ingestor_rate_limit_rejected_total` | Counter | Payloads consumed because they cost more than a clause's `BURST`, each offered with operation `rate_limit` to the ingestor's own error arms. |
 | `nervix_ingestor_rate_limit_program_rejections_total` | Counter | Payloads consumed because a clause's measure failed on them, reported the same way. |

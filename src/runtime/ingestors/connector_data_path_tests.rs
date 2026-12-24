@@ -751,55 +751,6 @@ async fn a_quiesce_makes_the_open_group_due_at_once() {
     fixture.finish().await;
 }
 
-/// No drain waits for a payload the unit's allowance holds back, and every drain waits for the rows
-/// admitted before it. A quiesce that meets the hold therefore sends those rows on at once, and the
-/// payload stays held.
-#[nervix_primitives::test]
-async fn a_quiesce_flushes_the_open_group_of_an_intake_its_allowance_holds_back() {
-    let mut fixture = UnfoldingDomain::start().await;
-    let quiesce = quiesce_control(&fixture, IngestQuiesceMode::Suspend);
-    let (shutdown_tx, shutdown) = watch::channel(false);
-    let mut host = fixture
-        .host(quiesce.clone(), shutdown, GROUPED_INTAKE)
-        .await;
-    take_in_unacknowledged(&mut host, 7)
-        .await
-        .expect("a data-path permit is free for the batch");
-    // Neither the group's idle close nor the allowance's return ends within the test.
-    let far = Instant::now() + Duration::from_secs(3_600);
-    host.collector.flush_at = Some(far);
-    let (services, mut serviced) = watch::channel(Vec::new());
-    let holding = nervix_primitives::task::spawn(async move {
-        let mut hold = RecordingHold { services };
-        host.hold_intake(far, Some(&mut hold)).await
-    });
-    nervix_primitives::time::timeout(
-        Duration::from_secs(10),
-        serviced.wait_for(|services| !services.is_empty()),
-    )
-    .await
-    .expect("the host services the transport while the allowance holds the intake back")
-    .expect("the hold publishes its services while the intake is held back");
-    assert_eq!(fixture.admitted_work(), 1);
-
-    quiesce.engage(IngestorQuiesceCause::EntityHold);
-    assert_eq!(
-        fixture.delivered_user_ids(1).await,
-        vec![Some(RuntimeValue::I64(7))]
-    );
-    eventually("the flushed group leaves nothing in hand", || {
-        fixture.admitted_work() == 0
-    })
-    .await;
-    assert!(!holding.is_finished(), "a quiesce ends no hold");
-
-    shutdown_tx.send_replace(true);
-    let held = holding.await.expect("the held intake does not panic");
-    let ended = held.expect_err("the ingestor's stop ends the hold");
-    assert!(ended.current_context().stopped(), "{ended:?}");
-    fixture.finish().await;
-}
-
 /// The rows a unit took in before its transport failed do not wait for the transport: the loop sends
 /// them on before it waits to try the transport again, however long that wait is.
 #[nervix_primitives::test]
@@ -1852,33 +1803,5 @@ async fn a_failed_service_beside_a_waiting_batch_is_tried_again_on_the_cadence_a
         fixture.delivered_user_ids(1).await,
         vec![Some(RuntimeValue::I64(7))]
     );
-    fixture.finish().await;
-}
-
-/// A hold for the unit's allowance services the transport again on the same cadence, and lasts as
-/// long as the allowance needs whatever the services answered.
-#[nervix_primitives::test]
-async fn a_failed_service_of_an_allowance_hold_is_tried_again_on_the_cadence_and_shown() {
-    let mut fixture = UnfoldingDomain::start().await;
-    let (_shutdown_tx, shutdown) = watch::channel(false);
-    let quiesce = fixture.quiesce();
-    let mut host = fixture.host(quiesce, shutdown, WAITING_INTAKE).await;
-    let status = host.status.clone();
-    let (services, serviced) = watch::channel(Vec::new());
-    let mut hold = FailingHold { services };
-
-    let until = Instant::now() + Duration::from_secs(1);
-    let held = host.hold_intake(until, Some(&mut hold)).await;
-    assert!(
-        matches!(held, Ok(())),
-        "a failed service ends no hold: {held:?}"
-    );
-    assert!(Instant::now() >= until);
-    let services = serviced.borrow().clone();
-    assert!(
-        services.len() >= 5,
-        "the transport is serviced again for as long as the hold lasts: {services:?}"
-    );
-    assert_serviced_on_the_cadence(&services, &status);
     fixture.finish().await;
 }

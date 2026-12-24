@@ -864,6 +864,13 @@
           "run": ["stopped-intake", "--nodes", "3"]
         },
         {
+          "id": "stopped-rate-limit",
+          "shard": 6,
+          "budget_minutes": 10,
+          "note": "an excess record is refused when read and accepted orders survive a STOP",
+          "run": ["stopped-rate-limit", "--nodes", "3"]
+        },
+        {
           "id": "stopped-poll-1",
           "shard": 6,
           "budget_minutes": 10,

@@ -29,9 +29,8 @@
 //!
 //! An ingestor that writes `RATE LIMIT` gives its execution one allowance, which the admission
 //! intake owns and charges for every batch before decoding it, whichever producer sent it. A batch
-//! the allowance has no room for waits in intake, the batches behind it wait in the endpoint's
-//! queue, and producers are told admission is open throughout, since sending again would not help.
-//! A batch no allowance can ever admit is answered `processing_failed` with cause `rejected`.
+//! the allowance has no room for is answered `processing_failed` with cause `rejected` as soon as
+//! intake can judge its cost. Ordinary admission credit still governs the producer's submissions.
 
 #![cfg_attr(
     nervix_lint,
@@ -1803,12 +1802,10 @@ async fn watch_client_intake(
 enum BatchAllowance {
     /// The allowance admitted the batch, which the worker validates and dispatches.
     Admitted,
-    /// No allowance can ever admit the batch, which is consumed as this rejection.
+    /// The batch exceeds its allowance or cannot be costed, and is consumed as this rejection.
     Rejected(RateLimitRejection),
     /// The worker answers the batch with this refusal without charging it.
     Refused(ClientSubmissionRefusal),
-    /// The execution stopped while the batch waited for the allowance.
-    Stopped,
 }
 
 impl ClientIntake {
@@ -1822,20 +1819,12 @@ impl ClientIntake {
             };
             let attachment = job.attachment;
             let submission = job.submission;
-            let allowance = self
-                .wait_for_allowance(&job, &mut submissions.shutdown)
-                .await;
+            let allowance = self.decide_allowance(&job, &mut submissions.shutdown).await;
             let result = match allowance {
                 BatchAllowance::Admitted => self.admit(job, &mut submissions.shutdown).await,
                 BatchAllowance::Rejected(rejection) => self.consume_rejected(&rejection).await,
                 BatchAllowance::Refused(refusal) => AdmissionResult::Refused {
                     refusal,
-                    detail: None,
-                },
-                // Nothing of the batch was dispatched, so its producer sends it again once the
-                // ingestor runs again, as it does a batch the stopping worker never took.
-                BatchAllowance::Stopped => AdmissionResult::Refused {
-                    refusal: ClientSubmissionRefusal::Suspended,
                     detail: None,
                 },
             };
@@ -1855,14 +1844,11 @@ impl ClientIntake {
         }
     }
 
-    /// Holds the batch `job` carries until the execution's allowance admits it, costing it once
-    /// before it is decoded, in its encoded bytes, its rows and its producer's identity.
-    ///
-    /// A batch whose framing its decoder refuses is not charged: decoding refuses it with nothing
-    /// dispatched. The wait is on the boundary's timer, and the allowance is asked again when it
-    /// ends. A stop ends the costing and the wait; a quiesce does not, and the fence the worker
-    /// checks once the batch is admitted refuses it if a quiesce engaged meanwhile.
-    async fn wait_for_allowance(
+    /// Decides admission for `job` before decoding its payload, using encoded bytes, row count
+    /// and producer identity. A batch whose framing is invalid proceeds to the ordinary decode
+    /// refusal without spending allowance. A stop can end the costing step, and the normal
+    /// admission fence checks the current quiesce before taking in the result.
+    async fn decide_allowance(
         &mut self,
         job: &AdmissionJob,
         shutdown: &mut watch::Receiver<bool>,
@@ -1907,79 +1893,24 @@ impl ClientIntake {
                 return BatchAllowance::Refused(ClientSubmissionRefusal::Busy);
             }
         };
-        let charges = match cost {
-            PayloadCost::Charges(charges) => charges,
-            PayloadCost::Rejected { clause, cause } => {
-                return BatchAllowance::Rejected(RateLimitRejection::new(
-                    clause,
-                    cause,
-                    &metadata,
-                    actual_utc_now(),
-                ));
+        match allowance.admit(cost, &metadata) {
+            Ok(AllowanceDecision::Admitted) => BatchAllowance::Admitted,
+            Ok(AllowanceDecision::Rejected(rejection)) => BatchAllowance::Rejected(rejection),
+            Err(error) => {
+                debug!(
+                    domain = self.request.context.domain.as_str(),
+                    ingestor = self.request.context.ingestor.as_str(),
+                    error = %format_args!("{error:#}"),
+                    "a client batch could not be admitted through its RATE LIMIT allowance"
+                );
+                BatchAllowance::Refused(ClientSubmissionRefusal::Busy)
             }
-        };
-        let mut held_since: Option<Instant> = None;
-        let decided = loop {
-            nervix_primitives::task::consume_budget().await;
-            let decision = match allowance.admit(&charges) {
-                Ok(decision) => decision,
-                Err(error) => {
-                    debug!(
-                        domain = self.request.context.domain.as_str(),
-                        ingestor = self.request.context.ingestor.as_str(),
-                        error = %format_args!("{error:#}"),
-                        "a client batch could not be admitted through its RATE LIMIT allowance"
-                    );
-                    break BatchAllowance::Refused(ClientSubmissionRefusal::Busy);
-                }
-            };
-            let until = match decision {
-                AllowanceDecision::Admitted => break BatchAllowance::Admitted,
-                AllowanceDecision::AboveBurst {
-                    clause,
-                    cost,
-                    burst,
-                } => {
-                    break BatchAllowance::Rejected(RateLimitRejection::new(
-                        clause,
-                        RateLimitRejectionCause::AboveBurst { cost, burst },
-                        &metadata,
-                        actual_utc_now(),
-                    ));
-                }
-                AllowanceDecision::WaitUntil { until, .. } => until,
-            };
-            if held_since.is_none() {
-                held_since = Some(Instant::now());
-                allowance.record_hold_started();
-            }
-            // A stop an earlier wait already saw on this receiver changes it no more.
-            if *shutdown.borrow() {
-                break BatchAllowance::Stopped;
-            }
-            // The deadline is the boundary's timer; once it passes, the allowance is asked again.
-            let changed = nervix_primitives::declare_timer!(
-                pacing,
-                "Hold a client batch until its allowance returns",
-                timeout_at(until, shutdown.changed())
-            )
-            .await;
-            if let Ok(changed) = changed
-                && (changed.is_err() || *shutdown.borrow())
-            {
-                break BatchAllowance::Stopped;
-            }
-        };
-        if let Some(started) = held_since {
-            allowance.record_hold_ended(started.elapsed());
         }
-        decided
     }
 
-    /// Consumes a batch no allowance can ever admit: offers its error to the ingestor's own arms,
-    /// counts it, and answers it `processing_failed` with cause `rejected` through an ACK root
-    /// that fails at once. Under a quiesce the batch is refused instead and charged nothing, since
-    /// its producer sends it again once admission reopens.
+    /// Consumes a rate-limited batch, offers its error to the ingestor's arms and answers it
+    /// `processing_failed` with cause `rejected` through its ACK root. The normal admission fence
+    /// still governs a batch on the way into a quiesced ingestor.
     async fn consume_rejected(&self, rejection: &RateLimitRejection) -> AdmissionResult {
         // The batch counts among the ingestor's work until its own arms handled the rejection.
         let AdmittedClientBatch {

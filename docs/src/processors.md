@@ -1662,9 +1662,10 @@ refused (the value that failed, for a payload read value by value), those of a p
 LIMIT` refused, or the body of an HTTP poll's answer its `ON RESPONSE` arms refuse or cannot read,
 which only an ingestor's own arms receive, and is null otherwise;
 see [Errors Before The Routes](ingestors.md#errors-before-the-routes).
-`error.retry_after` is an optional `DURATION`; a `THROTTLED` rate-limit error fills it with the
-allowance engine's wait for that payload's cost. Its `error.operation_index` names the limiting
-clause from 1. Both fields can be read in an arm's `WHERE` and `SET`.
+`error.retry_after` is an optional `DURATION`. In a `THROTTLED` rate-limit error it gives the
+time the allowance would take to refill enough for the refused payload. Its
+`error.operation_index` names the limiting clause from 1. Both fields can be read in an arm's
+`WHERE` and `SET`.
 `partial_output` is an all-optional view of the failed route output. An arm may also read the
 original `input` (or correlator `left` and `right`; a generator and a window's routes offer none)
 and the exact `relay_state` snapshot. Its `WHERE` and the `SET` of each `SEND TO` read the same
