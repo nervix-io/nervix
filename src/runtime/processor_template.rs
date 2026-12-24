@@ -791,8 +791,8 @@ impl RelayProcessorTemplate {
                             .cloned()
                             .map(|program| program.map(Box::new))
                             .collect(),
-                        state: CorrelatorBranchState::counted(&super::state_memory::line(
-                            runtime.executor(),
+                        state: Box::new(CorrelatorBranchState::counted(
+                            &super::state_memory::line(runtime.executor()),
                         )),
                     }
                 }

@@ -470,7 +470,9 @@ pub(super) enum RelayProcessorOperationNode {
         timeout_policy: CorrelationTimeoutPolicy,
         compiled_where_program: Option<Box<CompiledCorrelatorWhereProgram>>,
         compiled_output_programs: Vec<Option<Box<CompiledCorrelatorOutputProgram>>>,
-        state: CorrelatorBranchState,
+        /// Boxed, because it is much larger than what a branch of any other processor keeps, and
+        /// each of those branches would otherwise take up the same room.
+        state: Box<CorrelatorBranchState>,
     },
     Junction {
         output_routes: RelayProcessorOutputsNode,

@@ -44,7 +44,7 @@
 
 use std::collections::BTreeMap;
 
-use nervix_interconnect::{DomainDrainStatusEnvelope, PausedDrainStep};
+use nervix_interconnect::PausedDrainStep;
 use nervix_models::{ClusterNodeName, NodeRef};
 
 use super::{PausedPart, PausedParts};
@@ -201,7 +201,7 @@ impl PausedDrainRounds {
 
 #[cfg(test)]
 mod tests {
-    use nervix_interconnect::DomainRestEnvelope;
+    use nervix_interconnect::{DomainDrainStatusEnvelope, DomainRestEnvelope};
     use nervix_models::ModelKind;
 
     use super::{super::super::test_fixtures::named, *};
