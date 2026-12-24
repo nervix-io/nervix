@@ -29,7 +29,10 @@ use super::{
     transition_tests::{begin_transition, changed_epoch, first_epoch, inherited},
     *,
 };
-use crate::{runtime::test_fixtures::named, runtime_schema::RuntimeValue};
+use crate::{
+    runtime::test_fixtures::{named, string_branch_key},
+    runtime_schema::RuntimeValue,
+};
 
 /// The tenants and areas of the test's customers, each in the order of their values. The text of
 /// the areas sorts another way, and one tenant's name begins the next one's.
@@ -424,6 +427,71 @@ fn bolero_every_table_holds_the_registrys_branches_in_the_order_of_their_keys() 
                 partition.take(*step);
             }
         });
+}
+
+/// The canonical texts of the keys of `table`, in the order it holds them.
+fn listed(table: &BranchMap) -> Vec<String> {
+    let mut keys = Vec::new();
+    for branch in table.values() {
+        keys.push(branch.key.as_str().to_owned());
+    }
+    keys
+}
+
+/// A partition of many branches, which a search tree keeps in more than one of its nodes, holds
+/// them in the order of their keys while others take their places and while they expire.
+#[test]
+fn a_table_of_many_branches_keeps_their_order_while_most_of_them_go() {
+    const BRANCHES: usize = 700;
+    let mut owner = ParametrizerPartition::new(
+        subject(),
+        nonzero!(BRANCHES),
+        std::time::Duration::from_millis(500),
+        Vec::new(),
+        tenant_order(),
+        nervix_models::CheckpointLineage::new(1).into(),
+    );
+    let mut follower = BranchTableView::of_table(&owner.table, owning());
+    let assert_ordered = |owner: &ParametrizerPartition, follower: &BranchTableView| {
+        let mut registered = Vec::new();
+        for branch in owner.registry.snapshot_entries() {
+            assert!(owner.table.entry(&branch.key).is_some());
+            registered.push(branch.key.as_str().to_owned());
+        }
+        registered.sort_unstable();
+        assert_eq!(listed(&owner.table.branches), registered);
+        assert_eq!(listed(&follower.branches), registered);
+        registered.len()
+    };
+    let mut now = 0;
+    // Half of the branches of each round are there already, and the others take the places of those
+    // without a record for longest.
+    for round in 0..3 {
+        for step in 0..BRANCHES {
+            // The stride and the count share no divisor, so neighbours in the order arrive apart.
+            let number = round * BRANCHES / 2 + step * 37 % BRANCHES;
+            let key = string_branch_key("tenant", &number.to_string())
+                .assured("one text forms a branch key");
+            let key = tenant_order()
+                .ordered(key)
+                .assured("a tenant is a key of the declared schema");
+            now += 1;
+            if let Some(change) = owner.place(key, at(now)).publication {
+                follower = follower
+                    .apply(&change)
+                    .assured("the follower took every change before this one");
+            }
+        }
+        assert_eq!(assert_ordered(&owner, &follower), BRANCHES);
+    }
+    let change = owner
+        .expire(at(now + 200))
+        .assured("the branches of the first records are past their time");
+    let follower = follower
+        .apply(&change)
+        .assured("the follower took every change before this one");
+    let left = assert_ordered(&owner, &follower);
+    assert!((1..BRANCHES).contains(&left), "{left} branches are left");
 }
 
 /// A customer's key as a peer may send it: often with one thing wrong about it.
