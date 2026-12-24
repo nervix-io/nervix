@@ -90,11 +90,11 @@ Feature: The records an ingestor keeps during a pause reach its next copy
     And the relay subscription does not receive a payload within "2s"
 
     Examples:
-      | nodes | broker | source       | client                                                                                          | input                                                                                                                            | message            | address |
-      | 1     | NATS   | NATS SUBJECT | NATS CLIENT broker CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 }            | SUBJECT 'kept_{{test_id}}' QUEUE GROUP 'kept_{{test_id}}' INSTANCES 1 MODE NO ACK                                                | One NATS message   | subject |
-      | 3     | NATS   | NATS SUBJECT | NATS CLIENT broker CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 }            | SUBJECT 'kept_{{test_id}}' QUEUE GROUP 'kept_{{test_id}}' INSTANCES 1 MODE NO ACK                                                | One NATS message   | subject |
-      | 1     | MQTT   | MQTT TOPIC   | MQTT CLIENT broker CONFIG { 'addr' = '{{mqtt_addr}}', 'client_id' = 'nervix-kept-{{test_id}}' } | TOPIC 'kept_{{test_id}}' SESSION PERSISTENT QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 200ms         | MQTT QoS 1 message | topic   |
-      | 3     | MQTT   | MQTT TOPIC   | MQTT CLIENT broker CONFIG { 'addr' = '{{mqtt_addr}}', 'client_id' = 'nervix-kept-{{test_id}}' } | TOPIC 'kept_{{test_id}}' SESSION PERSISTENT QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 200ms         | MQTT QoS 1 message | topic   |
+      | nodes | broker | source       | client                                                                                          | input                                                                                                                     | message            | address |
+      | 1     | NATS   | NATS SUBJECT | NATS CLIENT broker CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 }            | SUBJECT 'kept_{{test_id}}' QUEUE GROUP 'kept_{{test_id}}' INSTANCES 1 MODE NO ACK                                         | One NATS message   | subject |
+      | 3     | NATS   | NATS SUBJECT | NATS CLIENT broker CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 }            | SUBJECT 'kept_{{test_id}}' QUEUE GROUP 'kept_{{test_id}}' INSTANCES 1 MODE NO ACK                                         | One NATS message   | subject |
+      | 1     | MQTT   | MQTT TOPIC   | MQTT CLIENT broker CONFIG { 'addr' = '{{mqtt_addr}}', 'client_id' = 'nervix-kept-{{test_id}}' } | TOPIC 'kept_{{test_id}}' SESSION PERSISTENT QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 200ms | MQTT QoS 1 message | topic   |
+      | 3     | MQTT   | MQTT TOPIC   | MQTT CLIENT broker CONFIG { 'addr' = '{{mqtt_addr}}', 'client_id' = 'nervix-kept-{{test_id}}' } | TOPIC 'kept_{{test_id}}' SESSION PERSISTENT QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 200ms | MQTT QoS 1 message | topic   |
 
   # An ingestor that polls goes on polling during a pause and keeps the answers. The server gives
   # each scripted answer once, so an answer the ingestor lost would be gone.
