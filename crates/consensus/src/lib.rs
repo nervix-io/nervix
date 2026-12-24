@@ -176,6 +176,7 @@ pub use command_execution::{
 use domain_change::validate_same_reads;
 pub use domain_change::{
     CountedNodes, DomainChange, DomainPlanningInputs, DomainReadConflict, DomainReads,
+    DomainRecords,
 };
 pub use domain_mutation::{
     DomainMutationError, DomainMutationLease, DomainMutationOwner, DomainMutationRecoveryFence,
@@ -4249,6 +4250,11 @@ impl Observer {
         reads: &DomainReads,
     ) -> error_stack::Result<(), DomainReadConflict> {
         self.inner.store.inner.state().validate_domain_reads(reads)
+    }
+
+    /// The committed records of `domain` in this node's applied state.
+    pub fn domain_records(&self, domain: &DomainName) -> DomainRecords {
+        self.inner.store.inner.state().domain_records(domain)
     }
 
     pub async fn transaction_control_snapshot(

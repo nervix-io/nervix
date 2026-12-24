@@ -7,8 +7,9 @@
 //!   drops; the expiry of an inherited branch during its transition and after it; what keeps a
 //!   branch that was taken over in a full partition, and whom that makes wait; what a claim in
 //!   progress keeps from another partition's claim, a copy of its owner, another request and a
-//!   retirement; what the followers of both partitions learn of a claim that ends early; and what
-//!   the former partition keeps of a claim whose owner was already replaced.
+//!   retirement; what the followers of both partitions learn of a claim that ends early; what the
+//!   former partition keeps of a claim whose owner was already replaced; and what a backup's cut
+//!   keeps from the former partition.
 //! - **Depends on.** The production schedule application, partition owner services and a loopback
 //!   cluster of one node.
 //! - **Must not know.** How the leader finds a transition settled, or how a processor or relay unit
@@ -19,8 +20,9 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::{collections::BTreeMap, num::NonZeroU16, time::Duration};
+use std::{collections::BTreeMap, num::NonZeroU16, pin::pin, time::Duration};
 
+use futures_util::FutureExt as _;
 use meticulous::ResultExt as _;
 use nervix_interconnect::{
     BranchPublicationResponse, PartitionCatalogKey, PartitionTransitionAnswer,
@@ -1082,6 +1084,27 @@ async fn a_repeated_forget_tells_the_followers_that_the_first_one_did_not_reach(
         (vec![None, None], 0),
         "the partition answers only once its follower knows that the branch left"
     );
+}
+
+/// A backup reads each partition on that partition's own node. When it reads the claimant before the
+/// claimant took a branch over, and the former partition after it forgot the branch, the archive
+/// holds the branch nowhere. So the former partition forgets nothing from the moment a quiesced cut
+/// asks for its instant until that cut has ended.
+#[nervix_primitives::test]
+async fn a_branch_is_forgotten_only_after_a_cut_that_asked_before_it() {
+    let (node, moving) = KeyToMove::start().await;
+    let cut = node.runtime.hold_backup_cut(&domain("default"));
+    let mut forget = pin!(node.ask(moving.forget()));
+    assert!(
+        forget.as_mut().now_or_never().is_none(),
+        "the former partition waits for the cut"
+    );
+    assert_eq!(node.reported_branches(), 1, "the cut finds the branch");
+
+    drop(cut);
+
+    assert_eq!(forget.await, Ok(PartitionTransitionAnswer::Forgotten));
+    assert!(!node.holds(moving.holder, &moving.key).await);
 }
 
 /// A topic that grew can still hold older records of a key in the partition the key moved away from.

@@ -1299,11 +1299,13 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   See the reset section in `Runtime Nodes` and `Command Completion` before suggesting it.
 - To inspect WASM guest-state progress, use
   `SHOW WASM PROCESSOR <processor> STATE [FOR ...] [LIMIT <n> [AFTER '<continuation>']] [FORMAT TEXT|JSONL];`.
-  Read each unit's reset phase, generation and readiness beside every selected branch's checkpoint
-  revision, stage and replica counts and the guest's description of that checkpoint, whose values
-  are always withheld; follow a returned continuation with `AFTER` to page the rest.
-  `DESCRIBE WASM PROCESSOR <processor>;` prints only the binding and per-unit summary counts. See
-  `Runtime Nodes` and `WASM Processor Guests` for the meaning of each stage.
+  Read each unit's reset phase, generation and readiness. For every selected branch, read the
+  revision of the guest's newest save in the owner's memory, the one on the owner's disk, the one
+  each replica holds, and the guest's description of its newest save, whose values are always
+  withheld; follow a returned continuation with `AFTER` to page the rest. Copies that trail the
+  published revision hold no message up. `DESCRIBE WASM PROCESSOR <processor>;` prints only the
+  binding and each unit's summary of those counts and revisions. See `Runtime Nodes` and
+  `WASM Processor Guests` for the meaning of each revision.
 - Write error arms as `ON <class> ERROR [WHERE <condition>] <action> ... [RETHROW]` after a route's
   `FLUSH`, or an emitter's, or once before a node's first `TO` for the node's own failures before
   any route (codec, `RATE LIMIT`, admission, `FILTER WHERE`, keys, `CORRELATE WHERE`, window

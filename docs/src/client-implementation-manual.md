@@ -1824,9 +1824,13 @@ record, it uses the continuation to resume rather than automatically replaying t
 
 Clients MUST decode the read's `WasmStateBinding` and every unit's `WasmUnitStateFacts` into typed values:
 the default generation, the latest reset with its request reference, scope union, phase, reason,
-generation and readiness, the complete entry, checkpoint-stage and recovery-outcome counts, and every
-returned branch entry in order with its optional fingerprint, checkpoint, recovery and guest-state
-description: the restored generation and optional revision, and either the sections with their
+generation and readiness, the complete entry, checkpoint and recovery-outcome counts, the unit's
+newest published, persisted and replica revisions, and every returned branch entry in order with its
+optional fingerprint, checkpoint, recovery and guest-state description. A checkpoint holds its
+generation, its optional published and persisted revisions, every assigned replica in schedule order
+with the revision it reported, if any, and whether the latest save failed. An absent revision means
+that nothing reached that copy yet; clients MUST NOT show it as zero. A description holds the
+restored generation and optional revision, and either the sections with their
 names, fields and row counts or the failed render's stage and diagnostic. Guest state is always
 sensitive: clients MUST present every guest section field as withheld and MUST NOT expect a value.
 Clients MUST refuse a zero generation or revision, an unordered or stateless entry, more returned
