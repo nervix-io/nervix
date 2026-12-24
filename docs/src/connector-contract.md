@@ -4834,6 +4834,16 @@ scheduled, so a capped hint reads shorter there.
   product that links two; [Cryptography](cryptography.md) owns that rule and lists what librdkafka
   and the libcurl of its OAUTHBEARER token requests implement themselves.
 
+  Nervix pins a commit of the fork's
+  [`nervix-integration` branch](https://github.com/nervix-io/rust-rdkafka/tree/nervix-integration),
+  which carries these changes and bundles librdkafka from the
+  [branch of the same name](https://github.com/nervix-io/librdkafka/tree/nervix-integration) in
+  Nervix's fork of librdkafka. A further change gets a branch and a pull request of its own in the
+  fork it belongs to. Merge the branch into `nervix-integration` and leave the pull request open. To
+  take an upstream release, merge it into librdkafka's `nervix-integration` first and then into
+  `rust-rdkafka`'s, and drop each change the release already has. Move the commit in `Cargo.toml` and
+  `Cargo.lock` together, and run the Kafka crate's tests and the Kafka scenarios on it.
+
 - **Pulsar client.** The Pulsar ingestor and emitter build on Nervix's fork of `pulsar-rs`,
   `nervix-io/pulsar-rs`, because the released crate discards delivered redelivery counts and
   `CommandConnected`, and returns from an
